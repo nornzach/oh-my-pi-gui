@@ -20,6 +20,8 @@ import { agentDir } from "./agent-paths";
 const RING_BUFFER_SIZE = 1000;
 const FLUSH_INTERVAL_MS = 150;
 const FALLBACK_POLL_MS = 15_000;
+/** Bounded concurrency for initial/periodic log-file `stat` discovery. */
+const DISCOVER_CONCURRENCY = 16;
 /** A log file untouched this long belongs to a process that is gone. */
 const IDLE_LOG_MS = 24 * 60 * 60 * 1000;
 
@@ -44,6 +46,7 @@ export class LogWatcher {
 	#dirWatcher: FSWatcher | null = null;
 	#running = false;
 	#generation = 0;
+	#startPromise: Promise<void> | null = null;
 
 	onLines: ((lines: string[]) => void) | null = null;
 
@@ -51,21 +54,35 @@ export class LogWatcher {
 		this.#logsDir = logsDir ?? join(agentDir(), "..", "logs");
 	}
 
-	async start(): Promise<void> {
-		if (this.#running) return;
+	get isRunning(): boolean {
+		return this.#running;
+	}
+
+	/** Lazily start watching (or await the in-flight startup scan). */
+	ensureStarted(): Promise<void> {
+		return this.start();
+	}
+
+	start(): Promise<void> {
+		if (this.#running) return this.#startPromise ?? Promise.resolve();
 		this.#running = true;
 		const generation = ++this.#generation;
-		await this.#discoverFiles(false, generation);
-		if (!this.#running || this.#generation !== generation) return;
-		this.#watchDirectory(generation);
-		// Safety net only — fs.watch drives the hot path.
-		this.#pollTimer = setInterval(() => this.#poll(generation), FALLBACK_POLL_MS);
-		this.#pollTimer.unref?.();
+		const promise = (async () => {
+			await this.#discoverFiles(false, generation);
+			if (!this.#running || this.#generation !== generation) return;
+			this.#watchDirectory(generation);
+			// Safety net only — fs.watch drives the hot path.
+			this.#pollTimer = setInterval(() => this.#poll(generation), FALLBACK_POLL_MS);
+			this.#pollTimer.unref?.();
+		})();
+		this.#startPromise = promise;
+		return promise;
 	}
 
 	stop(): void {
 		this.#running = false;
 		this.#generation++;
+		this.#startPromise = null;
 		if (this.#pollTimer) {
 			clearInterval(this.#pollTimer);
 			this.#pollTimer = null;
@@ -100,15 +117,31 @@ export class LogWatcher {
 	async #discoverFiles(includeIdle = false, generation = this.#generation): Promise<void> {
 		try {
 			const entries = await readdir(this.#logsDir);
+			const candidates: string[] = [];
 			for (const entry of entries) {
-				if (!this.#running || this.#generation !== generation) return;
 				if (entry.startsWith("omp.") && entry.endsWith(".log")) {
 					const fullPath = join(this.#logsDir, entry);
 					if (!this.#files.has(fullPath) && (includeIdle || !this.#idle.has(fullPath))) {
-						await this.#watchFile(fullPath, generation);
+						candidates.push(fullPath);
 					}
 				}
 			}
+			if (candidates.length === 0) return;
+			let cursor = 0;
+			const laneCount = Math.min(DISCOVER_CONCURRENCY, candidates.length);
+			const lanes: Promise<void>[] = [];
+			for (let lane = 0; lane < laneCount; lane++) {
+				lanes.push(
+					(async () => {
+						while (cursor < candidates.length) {
+							if (!this.#running || this.#generation !== generation) return;
+							const fullPath = candidates[cursor++]!;
+							await this.#watchFile(fullPath, generation);
+						}
+					})(),
+				);
+			}
+			await Promise.all(lanes);
 		} catch {
 			// Directory may not exist yet
 		}

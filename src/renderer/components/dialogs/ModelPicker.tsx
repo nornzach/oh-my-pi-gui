@@ -36,6 +36,7 @@ import {
 	useState,
 } from "react";
 import { createPortal } from "react-dom";
+import type { StoreApi } from "zustand/vanilla";
 import type {
 	LoginProvider,
 	ModelInfo,
@@ -52,6 +53,7 @@ import { cx, formatDuration, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { IS_MAC } from "../../lib/keymap";
+import { formatCost as formatModelRate } from "../../lib/model-cost";
 import { useNowTick } from "../../lib/now-tick";
 import {
 	extractPickerRecentRows,
@@ -62,13 +64,12 @@ import {
 	rememberRecentModel,
 	resolveRecentModels,
 } from "../../lib/recent-models";
-import { type ModelStore, useModelStore } from "../../stores/model";
+import { getWorkspaceModelCatalog, type ModelStore, useModelStore } from "../../stores/model";
 import { useSessionStore } from "../../stores/session";
-import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runtime-context";
+import { sessionRuntimeStore, useRuntimeTabId, useSessionRuntime } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Badge, Spinner } from "../common";
-import { formatCost as formatModelRate } from "../settings/ModelCompare";
 
 export type ModelPickerSpeed = "standard" | "fast" | "ultrafast" | "slow";
 
@@ -112,14 +113,31 @@ function modelTrigger(tabId: string | null | undefined): HTMLButtonElement | und
 	);
 }
 
+let persistedExpandedProviders: ReadonlySet<string> = new Set();
+let persistedRecentExpanded = true;
+
 export function ModelPicker() {
+	const open = useUiStore(state => state.modelPickerOpen);
+	if (!open) return null;
+	return <ModelPickerOpen open={open} />;
+}
+
+function ModelPickerOpen({ open }: { open: boolean }) {
 	const tabRpc = useTabRpc();
+	const runtime = useSessionRuntime();
 	const tabId = useRuntimeTabId();
 	const t = useT();
-	const open = useUiStore(state => state.modelPickerOpen);
 	const close = useUiStore(state => state.closeModelPicker);
-	const availableModels = useModelStore(state => state.availableModels);
-	const catalogProviders = useModelStore(state => state.providers);
+	const storeAvailableModels = useModelStore(state => state.availableModels);
+	const storeCatalogProviders = useModelStore(state => state.providers);
+	const catalogGeneration = useModelStore(state => state.catalogGeneration);
+	const catalogPushCount = useModelStore(state => state.catalogPushCount);
+	const cwd = useSessionStore(state => state.cwd);
+	const workspaceSeed =
+		storeAvailableModels.length === 0 && catalogGeneration === 0 && cwd ? getWorkspaceModelCatalog(cwd) : undefined;
+	const availableModels = workspaceSeed ? workspaceSeed.models : storeAvailableModels;
+	const catalogProviders =
+		storeCatalogProviders.length > 0 ? storeCatalogProviders : (workspaceSeed?.providers ?? storeCatalogProviders);
 	const current = useModelStore(state => state.model);
 	const preferredModel = useModelStore(state => state.preferredModel);
 	const now = useNowTick(open && preferredModel !== null && preferredModel.resetsAt !== undefined);
@@ -161,11 +179,11 @@ export function ModelPicker() {
 	const [position, setPosition] = useState<CSSProperties>();
 	const listboxId = useId();
 	/** Providers the user opened; persists across picker opens. */
-	const [expandedProviders, setExpandedProviders] = useState<ReadonlySet<string>>(() => new Set());
+	const [expandedProviders, setExpandedProviders] = useState<ReadonlySet<string>>(() => persistedExpandedProviders);
 	/** While searching every matching provider is open; these were closed for the current query. */
 	const [searchCollapsed, setSearchCollapsed] = useState<ReadonlySet<string>>(() => new Set());
 	/** Top Recent group starts expanded and stays user-toggleable. */
-	const [recentExpanded, setRecentExpanded] = useState(true);
+	const [recentExpanded, setRecentExpanded] = useState(() => persistedRecentExpanded);
 	/** Core `get_model_picker` Recent block (`null` when sidecar lacks the command → localStorage fallback). */
 	const [pickerRecentRows, setPickerRecentRows] = useState<RpcModelPickerRow[] | null>(null);
 	/** Role chips per `provider/id` returned by Core `get_model_picker`. */
@@ -181,8 +199,17 @@ export function ModelPicker() {
 
 	const requestVersion = useRef(0);
 	const roleSearchVersion = useRef(0);
+	const seenCatalogGenRef = useRef(catalogGeneration);
+	const seenCatalogPushCountRef = useRef(catalogPushCount);
+	const ownCatalogRefreshVersionRef = useRef(0);
 	const switchingTabsRef = useRef(new Set<string>());
 	const settingDefaultRef = useRef(false);
+
+	useEffect(() => {
+		void tabId;
+		setPickerRecentRows(null);
+		setRolesByKey(new Map());
+	}, [tabId]);
 
 	const dismiss = useCallback(() => {
 		if (!useUiStore.getState().modelPickerOpen) return;
@@ -240,6 +267,14 @@ export function ModelPicker() {
 		};
 	}, [close, dismiss, open, tabId]);
 
+	const resolveScopedModelStore = useCallback(
+		() =>
+			(runtime?.stores.get("model") as StoreApi<ModelStore> | undefined) ??
+			(tabId ? sessionRuntimeStore<ModelStore>(tabId, "model") : null) ??
+			useModelStore,
+		[runtime, tabId],
+	);
+
 	const applyPickerBrowseData = useCallback(
 		(result: RpcModelPickerResult | undefined, fallback: readonly RecentModelRef[]) => {
 			if (!result || !Array.isArray(result.rows)) {
@@ -248,8 +283,9 @@ export function ModelPicker() {
 				return;
 			}
 			if (result.preferredModel !== undefined) {
-				const modelStore = (tabId ? sessionRuntimeStore<ModelStore>(tabId, "model") : null) ?? useModelStore;
-				modelStore.getState().setPreferredModel(result.preferredModel ?? null);
+				resolveScopedModelStore()
+					.getState()
+					.setPreferredModel(result.preferredModel ?? null);
 			}
 			setPickerRecentRows(extractPickerRecentRows(result, fallback, MAX_RECENT_MODELS));
 			const nextRoles = new Map<string, RpcModelPickerRole[]>();
@@ -260,7 +296,7 @@ export function ModelPicker() {
 			}
 			setRolesByKey(nextRoles);
 		},
-		[tabId],
+		[resolveScopedModelStore],
 	);
 
 	const refreshPickerMetadata = useCallback(
@@ -287,41 +323,87 @@ export function ModelPicker() {
 	const load = useCallback(
 		async (forceRefresh: boolean, failedCopy?: string): Promise<void> => {
 			const version = ++requestVersion.current;
-			setLoading(true);
+			const modelStore = resolveScopedModelStore();
+			if (cwd) {
+				modelStore.getState().bindWorkspaceCwd(cwd);
+			}
+			const hasCachedModels = modelStore.getState().availableModels.length > 0;
+			setLoading(!hasCachedModels);
 			setError(null);
 			if (!sidecarReady) {
 				setError(t("modelPicker.notConnected"));
 				setLoading(false);
 				return;
 			}
-			const modelStore = (tabId ? sessionRuntimeStore<ModelStore>(tabId, "model") : null) ?? useModelStore;
 			const knownProviderIds = new Set(modelStore.getState().providers.map(item => item.id));
 			const needsProviderRefresh =
 				forceRefresh ||
 				knownProviderIds.size === 0 ||
 				modelStore.getState().availableModels.some(model => !knownProviderIds.has(model.provider));
-			const [providersResult, modelsResult, pickerResult] = await Promise.allSettled([
-				tabRpc.getLoginProviders(),
-				needsProviderRefresh
-					? refreshProviders(forceRefresh).catch(() => refreshAvailableModels(forceRefresh))
-					: refreshAvailableModels(forceRefresh),
-				collabGuest ? Promise.resolve(null) : tabRpc.getModelPicker("", 1000),
-			]);
-			if (version !== requestVersion.current) return;
-			setLoading(false);
-			if (!collabGuest && pickerResult.status === "fulfilled" && pickerResult.value?.success) {
-				applyPickerBrowseData(pickerResult.value.data as RpcModelPickerResult | undefined, loadRecentModels());
+			const providersPromise = tabRpc.getLoginProviders();
+			ownCatalogRefreshVersionRef.current = version;
+			const modelsPromise = needsProviderRefresh
+				? refreshProviders(forceRefresh).catch(() => refreshAvailableModels(forceRefresh))
+				: refreshAvailableModels(forceRefresh);
+			const pickerPromise = collabGuest ? Promise.resolve(null) : tabRpc.getModelPicker("", 1000);
+
+			// Commit each RPC incrementally so cached models paint on frame 0 and a slow
+			// login-provider or recent/roles query never blanks or stalls the list (#142).
+			// Record the catalog generation committed by `load()`'s own refresh so the
+			// external `model_catalog_update` watcher does not fire a duplicate `get_model_picker`.
+			void modelsPromise
+				.then(() => {
+					if (version !== requestVersion.current) return;
+					seenCatalogGenRef.current = modelStore.getState().catalogGeneration;
+					if (modelStore.getState().availableModels.length > 0) {
+						setLoading(false);
+					}
+				})
+				.catch(() => {})
+				.finally(() => {
+					if (ownCatalogRefreshVersionRef.current === version) {
+						seenCatalogGenRef.current = modelStore.getState().catalogGeneration;
+						ownCatalogRefreshVersionRef.current = 0;
+					}
+				});
+
+			void providersPromise
+				.then(res => {
+					if (version !== requestVersion.current) return;
+					if (res.success) {
+						const data = res.data as { providers?: LoginProvider[] } | undefined;
+						setProviders(data?.providers ?? []);
+					}
+				})
+				.catch(() => {});
+
+			if (!collabGuest) {
+				void pickerPromise
+					.then(res => {
+						if (version !== requestVersion.current) return;
+						if (res?.success) {
+							applyPickerBrowseData(res.data as RpcModelPickerResult | undefined, loadRecentModels());
+						} else if (res && /unknown command/i.test(res.error ?? "")) {
+							setPickerRecentRows(null);
+							setRolesByKey(new Map());
+						}
+					})
+					.catch(() => {
+						// Keep warm recent/role metadata across transient RPC hiccups;
+						// fresh opens start at null so older sidecars still fall back cleanly.
+					});
 			} else {
 				setPickerRecentRows(null);
 				setRolesByKey(new Map());
 			}
+
+			const [providersResult, modelsResult] = await Promise.allSettled([providersPromise, modelsPromise]);
+			if (version !== requestVersion.current) return;
+			setLoading(false);
 			const providersOk = providersResult.status === "fulfilled" && providersResult.value.success;
-			if (providersOk) {
-				const data = providersResult.value.data as { providers?: LoginProvider[] } | undefined;
-				setProviders(data?.providers ?? []);
+			if (providersOk || modelsResult.status === "fulfilled" || modelStore.getState().availableModels.length > 0) {
 				return;
 			}
-			if (modelsResult.status === "fulfilled") return;
 			const reason = (settled: PromiseSettledResult<unknown>): string | null => {
 				if (settled.status === "rejected") {
 					return describeProviderError(settled.reason);
@@ -331,7 +413,17 @@ export function ModelPicker() {
 			};
 			setError(failedCopy ?? reason(providersResult) ?? reason(modelsResult) ?? t("modelPicker.notResponding"));
 		},
-		[applyPickerBrowseData, collabGuest, refreshAvailableModels, refreshProviders, sidecarReady, t, tabId, tabRpc],
+		[
+			applyPickerBrowseData,
+			collabGuest,
+			cwd,
+			refreshAvailableModels,
+			refreshProviders,
+			resolveScopedModelStore,
+			sidecarReady,
+			t,
+			tabRpc,
+		],
 	);
 
 	useEffect(() => {
@@ -344,10 +436,15 @@ export function ModelPicker() {
 		setFallbackRecent(loadRecentModels());
 		// The current model's provider always opens with the picker. Read via
 		// getState so a model switch while open does not re-run this effect.
-		const modelStore = (tabId ? sessionRuntimeStore<ModelStore>(tabId, "model") : null) ?? useModelStore;
+		const modelStore = resolveScopedModelStore();
 		const currentProvider = modelStore.getState().model?.provider;
 		if (currentProvider) {
-			setExpandedProviders(prev => (prev.has(currentProvider) ? prev : new Set(prev).add(currentProvider)));
+			setExpandedProviders(prev => {
+				if (prev.has(currentProvider)) return prev;
+				const next = new Set(prev).add(currentProvider);
+				persistedExpandedProviders = next;
+				return next;
+			});
 		}
 		requestAnimationFrame(() => inputRef.current?.focus());
 		void load(false);
@@ -355,7 +452,19 @@ export function ModelPicker() {
 			requestVersion.current++;
 			roleSearchVersion.current++;
 		};
-	}, [open, load, tabId]);
+	}, [open, load, resolveScopedModelStore]);
+
+	// When a background `model_catalog_update` lands while the picker is open,
+	// refresh picker metadata (recent/role badges) without flashing the list.
+	useEffect(() => {
+		const isExternalPush = catalogPushCount !== seenCatalogPushCountRef.current;
+		seenCatalogPushCountRef.current = catalogPushCount;
+		if (catalogGeneration === seenCatalogGenRef.current && !isExternalPush) return;
+		seenCatalogGenRef.current = catalogGeneration;
+		if (!open) return;
+		if (!isExternalPush && ownCatalogRefreshVersionRef.current === requestVersion.current) return;
+		void refreshPickerMetadata(requestVersion.current);
+	}, [catalogGeneration, catalogPushCount, open, refreshPickerMetadata]);
 
 	const authByProvider = useMemo(() => {
 		const map = new Map<string, LoginProvider>();
@@ -411,6 +520,7 @@ export function ModelPicker() {
 
 	// Live `@` quick-role lookup via Core `get_model_picker`, generation-guarded.
 	useEffect(() => {
+		void catalogGeneration;
 		const version = ++roleSearchVersion.current;
 		if (!open || roleQuery === null || !sidecarReady || collabGuest) {
 			setRoleSearch(null);
@@ -444,7 +554,7 @@ export function ModelPicker() {
 			clearTimeout(timer);
 			roleSearchVersion.current++;
 		};
-	}, [collabGuest, open, roleQuery, sidecarReady, tabRpc]);
+	}, [catalogGeneration, collabGuest, open, roleQuery, sidecarReady, tabRpc]);
 
 	const parsedQuery = useMemo(() => parseModelPickerQuery(query), [query]);
 
@@ -509,8 +619,15 @@ export function ModelPicker() {
 			if (!next.delete(provider)) next.add(provider);
 			return next;
 		};
-		if (searching) setSearchCollapsed(toggle);
-		else setExpandedProviders(toggle);
+		if (searching) {
+			setSearchCollapsed(toggle);
+		} else {
+			setExpandedProviders(prev => {
+				const next = toggle(prev);
+				persistedExpandedProviders = next;
+				return next;
+			});
+		}
 	};
 
 	// Flat row order over open groups (Recent → provider groups, or `@` quick roles) for keyboard navigation.
@@ -1278,7 +1395,11 @@ export function ModelPicker() {
 											aria-expanded={recentExpanded}
 											className="omp-pressable flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-1 text-left hover:bg-(--omp-bg-tertiary)"
 											onClick={() => {
-												setRecentExpanded(prev => !prev);
+												setRecentExpanded(prev => {
+													const next = !prev;
+													persistedRecentExpanded = next;
+													return next;
+												});
 												inputRef.current?.focus();
 											}}
 											onMouseDown={event => event.preventDefault()}

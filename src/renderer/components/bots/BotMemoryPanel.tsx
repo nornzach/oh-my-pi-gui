@@ -7,6 +7,7 @@ import { isImeKeyEvent } from "../../lib/ime";
 import { useBotHostStore } from "../../stores/bot-host";
 import { Button, ConfirmDialog, Input } from "../common";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
+import { useBotWorkspaceActive } from "./bot-workspace-context";
 
 export interface BotMemoryPanelProps {
 	botId?: string | null;
@@ -17,6 +18,7 @@ const KINDS: readonly BotMemoryKind[] = ["fact", "preference", "procedure", "dec
 
 export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 	const t = useT();
+	const workspaceActive = useBotWorkspaceActive();
 	const hostMode = useBotHostStore(s => s.hostMode);
 	const connected = useBotHostStore(s => s.connected);
 	const connectionState = useBotHostStore(s => s.connectionState);
@@ -29,10 +31,11 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 	const [scope, setScope] = useState<BotMemoryScope>(defaultScope);
 	const [query, setQuery] = useState("");
 	const [items, setItems] = useState<BotMemoryItem[]>([]);
-	const [loading, setLoading] = useState(false);
+	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState<string | null>(null);
 	const requestIdRef = useRef(0);
 	const mountedRef = useRef(true);
+	const prevQueryRef = useRef("");
 	const savingRef = useRef(false);
 	const deletingRef = useRef(false);
 	const busyItemIdsRef = useRef<Set<string>>(new Set());
@@ -112,11 +115,19 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: memoryRev triggers live reload when bot writes memory
 	useEffect(() => {
+		const queryChanged = prevQueryRef.current !== query;
+		prevQueryRef.current = query;
+		// Only debounce live search typing; initial open and scope changes load immediately
+		// so the panel never flashes "No memories yet" for 120ms (#139).
+		if (!queryChanged) {
+			void refresh();
+			return;
+		}
 		const timer = window.setTimeout(() => {
 			void refresh();
 		}, 120);
 		return () => window.clearTimeout(timer);
-	}, [refresh, memoryRev]);
+	}, [refresh, memoryRev, query]);
 
 	const handleAdd = async (event: FormEvent) => {
 		event.preventDefault();
@@ -473,7 +484,7 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 				)}
 			</div>
 			<ConfirmDialog
-				open={deleteTarget !== null}
+				open={workspaceActive && deleteTarget !== null}
 				busy={deleting}
 				confirmDisabled={!canQuery}
 				title={t("bots.memory.deleteTitle")}

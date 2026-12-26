@@ -9,9 +9,9 @@
  * sidecar's snapshot instead, and `seq` keeps the snapshot and the live frames
  * from printing anything twice.
  */
-import { FitAddon } from "@xterm/addon-fit";
-import { SearchAddon } from "@xterm/addon-search";
-import { type ITheme, Terminal } from "@xterm/xterm";
+import type { FitAddon } from "@xterm/addon-fit";
+import type { SearchAddon } from "@xterm/addon-search";
+import type { ITheme, Terminal } from "@xterm/xterm";
 import { create } from "zustand";
 import type {
 	RpcCommand,
@@ -26,6 +26,36 @@ import { registerTerminalLinks, terminalLinkHandler } from "../lib/terminal-link
 import { unseenOutput } from "../lib/terminal-output";
 import { isTabClosed, isTabClosing } from "./tabs";
 
+interface XtermRuntime {
+	Terminal: typeof Terminal;
+	FitAddon: typeof FitAddon;
+	SearchAddon: typeof SearchAddon;
+}
+
+let xtermRuntime: XtermRuntime | null = null;
+let xtermPromise: Promise<XtermRuntime> | null = null;
+let configuredFontFamily: string | null = null;
+
+function loadXterm(): Promise<XtermRuntime> {
+	if (xtermRuntime) return Promise.resolve(xtermRuntime);
+	if (!xtermPromise) {
+		xtermPromise = Promise.all([import("@xterm/xterm"), import("@xterm/addon-fit"), import("@xterm/addon-search")])
+			.then(([xtermMod, fitMod, searchMod]) => {
+				xtermRuntime = {
+					Terminal: xtermMod.Terminal,
+					FitAddon: fitMod.FitAddon,
+					SearchAddon: searchMod.SearchAddon,
+				};
+				return xtermRuntime;
+			})
+			.catch(err => {
+				xtermPromise = null;
+				throw err;
+			});
+	}
+	return xtermPromise;
+}
+
 export interface TabTerminals {
 	terminals: RpcTerminalInfo[];
 	activeId: string | null;
@@ -37,9 +67,16 @@ interface TerminalsStore {
 	reveal: { tabId: string; terminalId: string; nonce: number } | null;
 	/** Shared font size across all mounted terminal panels. */
 	fontSize: number;
+	/** Bumped once a lazy xterm view instance finishes initializing. */
+	viewVersion: number;
 }
 
-export const useTerminalsStore = create<TerminalsStore>()(() => ({ byTab: {}, reveal: null, fontSize: 12 }));
+export const useTerminalsStore = create<TerminalsStore>()(() => ({
+	byTab: {},
+	reveal: null,
+	fontSize: 12,
+	viewVersion: 0,
+}));
 
 const EMPTY: TabTerminals = { terminals: [], activeId: null };
 
@@ -137,6 +174,7 @@ export function applyTerminalTheme(): void {
 
 export function applyTerminalFontFamily(fontFamily: string): void {
 	const resolved = fontFamily || "monospace";
+	configuredFontFamily = resolved;
 	for (const view of views.values()) view.term.options.fontFamily = resolved;
 }
 
@@ -177,12 +215,15 @@ export function readTerminalQuoteText(tabId: string, terminalId: string, maxLine
 	return lines.reverse().join("\n").trim();
 }
 
-function createView(tabId: string, info: RpcTerminalInfo): TerminalView {
+const pendingBootFrames = new Map<string, RpcTerminalFrame[]>();
+const creatingViews = new Map<string, Promise<TerminalView | null>>();
+
+function createViewSync(runtime: XtermRuntime, tabId: string, info: RpcTerminalInfo): TerminalView {
 	const styles = getComputedStyle(document.documentElement);
-	const term = new Terminal({
+	const term = new runtime.Terminal({
 		cols: info.cols,
 		rows: info.rows,
-		fontFamily: styles.getPropertyValue("--font-mono").trim() || "monospace",
+		fontFamily: configuredFontFamily || styles.getPropertyValue("--font-mono").trim() || "monospace",
 		fontSize: useTerminalsStore.getState().fontSize,
 		lineHeight: 1.15,
 		cursorBlink: true,
@@ -190,8 +231,8 @@ function createView(tabId: string, info: RpcTerminalInfo): TerminalView {
 		theme: terminalTheme(),
 		linkHandler: terminalLinkHandler,
 	});
-	const fit = new FitAddon();
-	const search = new SearchAddon();
+	const fit = new runtime.FitAddon();
+	const search = new runtime.SearchAddon();
 	term.loadAddon(fit);
 	term.loadAddon(search);
 	registerTerminalLinks(term);
@@ -217,7 +258,51 @@ function createView(tabId: string, info: RpcTerminalInfo): TerminalView {
 		if (!view.exited) void command(tabId, { type: "terminal_resize", terminalId, cols, rows }).catch(() => {});
 	});
 	views.set(viewKey(tabId, terminalId), view);
+	useTerminalsStore.setState(state => ({ viewVersion: state.viewVersion + 1 }));
 	return view;
+}
+
+async function ensureView(tabId: string, info: RpcTerminalInfo, holdPending = false): Promise<TerminalView | null> {
+	const key = viewKey(tabId, info.terminalId);
+	const existing = views.get(key);
+	if (existing) return existing;
+	if (xtermRuntime) {
+		const created = createViewSync(xtermRuntime, tabId, info);
+		if (holdPending) created.pending = [];
+		return created;
+	}
+	const inFlight = creatingViews.get(key);
+	if (inFlight) return inFlight;
+	if (!pendingBootFrames.has(key)) pendingBootFrames.set(key, []);
+	const promise = loadXterm()
+		.then(runtime => {
+			creatingViews.delete(key);
+			const queued = pendingBootFrames.get(key);
+			pendingBootFrames.delete(key);
+			if (!queued || isTabClosed(tabId) || isTabClosing(tabId)) return null;
+			const created = views.get(key) ?? createViewSync(runtime, tabId, info);
+			if (holdPending) created.pending = [];
+			for (const frame of queued) {
+				if (frame.type === "terminal_output") {
+					if (created.pending) created.pending.push(frame);
+					else writeOutput(created, frame);
+				} else if (frame.type === "terminal_exit") {
+					markExited(tabId, frame.terminalId, frame.exitCode);
+				} else if (frame.type === "terminal_closed") {
+					disposeView(tabId, frame.terminalId);
+					removeInfo(tabId, frame.terminalId);
+					return null;
+				}
+			}
+			return created;
+		})
+		.catch(() => {
+			creatingViews.delete(key);
+			pendingBootFrames.delete(key);
+			return null;
+		});
+	creatingViews.set(key, promise);
+	return promise;
 }
 
 export function terminalView(tabId: string, terminalId: string): TerminalView | undefined {
@@ -226,6 +311,8 @@ export function terminalView(tabId: string, terminalId: string): TerminalView | 
 
 function disposeView(tabId: string, terminalId: string): void {
 	const key = viewKey(tabId, terminalId);
+	pendingBootFrames.delete(key);
+	creatingViews.delete(key);
 	const view = views.get(key);
 	if (!view) return;
 	views.delete(key);
@@ -260,7 +347,8 @@ export function handleTerminalFrame(tabId: string, frame: RpcTerminalFrame): voi
 	switch (frame.type) {
 		case "terminal_opened": {
 			const { terminal } = frame;
-			if (!views.has(viewKey(tabId, terminal.terminalId))) createView(tabId, terminal);
+			const key = viewKey(tabId, terminal.terminalId);
+			if (!views.has(key) && !creatingViews.has(key)) void ensureView(tabId, terminal);
 			upsertInfo(tabId, terminal, frame.reveal === true);
 			if (frame.reveal) {
 				useTerminalsStore.setState({ reveal: { tabId, terminalId: terminal.terminalId, nonce: Date.now() } });
@@ -268,16 +356,38 @@ export function handleTerminalFrame(tabId: string, frame: RpcTerminalFrame): voi
 			return;
 		}
 		case "terminal_output": {
-			const view = views.get(viewKey(tabId, frame.terminalId));
+			const key = viewKey(tabId, frame.terminalId);
+			const bootQueue = pendingBootFrames.get(key);
+			if (bootQueue) {
+				bootQueue.push(frame);
+				return;
+			}
+			const view = views.get(key);
 			// A terminal this window never saw open: its snapshot includes this frame.
 			if (!view) void syncTerminals(tabId);
 			else if (view.pending) view.pending.push(frame);
 			else writeOutput(view, frame);
 			return;
 		}
-		case "terminal_exit":
+		case "terminal_exit": {
+			const key = viewKey(tabId, frame.terminalId);
+			const bootQueue = pendingBootFrames.get(key);
+			if (bootQueue) {
+				bootQueue.push(frame);
+				const info = useTerminalsStore
+					.getState()
+					.byTab[tabId]?.terminals.find(t => t.terminalId === frame.terminalId);
+				if (info)
+					upsertInfo(
+						tabId,
+						{ ...info, running: false, ...(frame.exitCode === undefined ? {} : { exitCode: frame.exitCode }) },
+						false,
+					);
+				return;
+			}
 			markExited(tabId, frame.terminalId, frame.exitCode);
 			return;
+		}
 		case "terminal_closed":
 			disposeView(tabId, frame.terminalId);
 			removeInfo(tabId, frame.terminalId);
@@ -287,8 +397,8 @@ export function handleTerminalFrame(tabId: string, frame: RpcTerminalFrame): voi
 
 async function adoptTerminal(tabId: string, info: RpcTerminalInfo): Promise<void> {
 	if (isTabClosed(tabId) || isTabClosing(tabId)) return;
-	const view = createView(tabId, info);
-	view.pending = [];
+	const view = await ensureView(tabId, info, true);
+	if (!view) return;
 	try {
 		const response = await command(tabId, { type: "terminal_snapshot", terminalId: info.terminalId });
 		if (isTabClosed(tabId) || isTabClosing(tabId)) {
@@ -339,7 +449,8 @@ export function syncTerminals(tabId: string): Promise<void> {
 			removeInfo(tabId, terminal.terminalId);
 		}
 		for (const terminal of terminals) {
-			if (!views.has(viewKey(tabId, terminal.terminalId))) void adoptTerminal(tabId, terminal);
+			const key = viewKey(tabId, terminal.terminalId);
+			if (!views.has(key) && !creatingViews.has(key)) void adoptTerminal(tabId, terminal);
 			upsertInfo(tabId, terminal, false);
 		}
 	})().finally(() => syncing.delete(tabId));
@@ -357,8 +468,16 @@ export async function openTerminal(tabId: string, size?: { cols: number; rows: n
 		void command(tabId, { type: "terminal_close", terminalId: info.terminalId }).catch(() => {});
 		return null;
 	}
-	if (!views.has(viewKey(tabId, info.terminalId))) createView(tabId, info);
-	upsertInfo(tabId, info, true);
+	const key = viewKey(tabId, info.terminalId);
+	const view = views.get(key) ?? (await ensureView(tabId, info));
+	if (isTabClosed(tabId) || isTabClosing(tabId)) {
+		disposeView(tabId, info.terminalId);
+		void command(tabId, { type: "terminal_close", terminalId: info.terminalId }).catch(() => {});
+		return null;
+	}
+	if (!view || !views.has(key)) return null;
+	const latestInfo = useTerminalsStore.getState().byTab[tabId]?.terminals.find(t => t.terminalId === info.terminalId);
+	upsertInfo(tabId, latestInfo ?? (view.exited ? { ...info, running: false } : info), true);
 	return info.terminalId;
 }
 
@@ -375,7 +494,7 @@ export async function closeTerminal(tabId: string, terminalId: string): Promise<
 /** The tab closed: its sidecar and terminals are gone. */
 export function forgetTabTerminals(tabId: string): void {
 	const prefix = `${tabId}\u0000`;
-	for (const key of [...views.keys()]) {
+	for (const key of new Set([...views.keys(), ...creatingViews.keys(), ...pendingBootFrames.keys()])) {
 		if (!key.startsWith(prefix)) continue;
 		disposeView(tabId, key.slice(prefix.length));
 	}

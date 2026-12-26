@@ -930,4 +930,57 @@ describe("BotChatPanel hardening", () => {
 		});
 		expect(document.querySelector("[data-bot-action-error]")?.textContent).toContain("Not connected to a bot host.");
 	});
+
+	it("cancels pending draft debounce timer on programmatic Edit & resend even when nextText equals lastSyncedRef", async () => {
+		vi.useFakeTimers();
+		try {
+			const originalText = "Ship release v1";
+			const userMsg: BotMessage = {
+				id: "msg-user-edit",
+				botId: BASE_BOT.id,
+				runId: "run-1",
+				role: "user",
+				content: originalText,
+				createdAt: Date.now() - 1000,
+			};
+			useBotHostStore.setState({
+				hostMode: "local",
+				connectionState: "connected",
+				bots: [BASE_BOT],
+				messagesLoadedByBot: { [BASE_BOT.id]: true },
+				messages: { [BASE_BOT.id]: [userMsg] },
+				draftsByTarget: { [`bot:${BASE_BOT.id}`]: { text: originalText, attachments: [] } },
+			});
+
+			await mount(<BotChatPanel bot={BASE_BOT} />);
+			const textarea = document.querySelector("textarea") as HTMLTextAreaElement;
+			expect(textarea.value).toBe(originalText);
+
+			// User types a debounced edit within the 250ms window (store still holds originalText === lastSyncedRef).
+			await act(async () => {
+				const props = getReactProps(textarea) as
+					| { onChange?: (e: { target: { value: string } }) => void }
+					| undefined;
+				props?.onChange?.({ target: { value: "stale debounced typing" } });
+			});
+			expect(textarea.value).toBe("stale debounced typing");
+
+			// Programmatically click Edit & resend with originalText (equals lastSyncedRef.current!) before 250ms elapses.
+			const editBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Edit & resend"]');
+			expect(editBtn).not.toBeNull();
+			await act(async () => {
+				editBtn?.click();
+			});
+			expect(textarea.value).toBe(originalText);
+
+			// Advance past the 250ms debounce window: cancelled timer must NOT overwrite the programmatic draft.
+			await act(async () => {
+				vi.advanceTimersByTime(350);
+			});
+			expect(textarea.value).toBe(originalText);
+			expect(useBotHostStore.getState().draftsByTarget[`bot:${BASE_BOT.id}`]?.text).toBe(originalText);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });

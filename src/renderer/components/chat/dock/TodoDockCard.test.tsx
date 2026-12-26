@@ -163,7 +163,7 @@ describe("TodoDockCard", () => {
 			</>,
 		);
 
-		expect(container.querySelector("aside button")?.getAttribute("aria-label")).toContain("1/1 done");
+		expect(container.querySelector("aside")).toBeNull();
 		expect(container.querySelector("details")?.textContent).toContain("Saved review task");
 	});
 

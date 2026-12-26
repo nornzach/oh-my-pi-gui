@@ -837,4 +837,44 @@ describe("Supervisor HTTP/WS integration", () => {
 		expect(badRes.status).toBe(400);
 		expect(await fs.stat(path.join(tmpOutside, "pwn.txt")).catch(() => null)).toBeNull();
 	});
+
+	test("validates >4 KB stdout lines via JSON.parse so malformed brace lines are wrapped as logs, not raw frames", async () => {
+		const botId = "44444444-4444-4444-8444-444444444444";
+		const pad = "x".repeat(5000);
+		const validLarge = JSON.stringify({ type: "custom_large", payload: pad });
+		const malformedLarge = `{"type":"broken_large","payload":"${pad}" unescaped_garbage }`;
+		const script = [
+			'console.log(JSON.stringify({ type: "ready" }));',
+			'console.log(JSON.stringify({ type: "response", id: "bot-negotiate", command: "negotiate_protocol", success: true, data: {} }));',
+			`console.log(${JSON.stringify(validLarge)});`,
+			`console.log(${JSON.stringify(malformedLarge)});`,
+		].join("\n");
+
+		const { client } = startTestSupervisor({
+			inspectContainer: async () => ({ exists: true, attached: true, state: "running" }),
+			spawnExec: () =>
+				Bun.spawn([process.execPath, "-e", script], { stdin: "pipe", stdout: "pipe", stderr: "pipe" }),
+		});
+
+		const frames: Array<Record<string, unknown>> = [];
+		const closed = Promise.withResolvers<void>();
+		await client.connectExec(
+			makeBot(botId),
+			"r".repeat(43),
+			frame => {
+				if (frame && typeof frame === "object") frames.push(frame as Record<string, unknown>);
+			},
+			() => closed.resolve(),
+		);
+		await closed.promise;
+
+		expect(frames.some(f => f.type === "custom_large" && f.payload === pad)).toBe(true);
+		expect(frames.some(f => f.type === "broken_large")).toBe(false);
+		expect(
+			frames.some(
+				f =>
+					f.type === "log" && f.level === "info" && typeof f.message === "string" && f.message === malformedLarge,
+			),
+		).toBe(true);
+	});
 });

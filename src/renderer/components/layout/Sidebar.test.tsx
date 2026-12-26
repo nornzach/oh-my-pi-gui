@@ -252,10 +252,10 @@ describe("Sidebar menus and pinned ordering", () => {
 		await mount(<Sidebar />);
 
 		const navigation = container.querySelector("[data-sidebar-navigation]");
-		for (const label of ["New session", "Commands", "Agent Hub", "Tools", "PR Center", "More"]) {
+		for (const label of ["New session", "Commands", "Search messages", "Bots", "Scheduled Tasks", "More"]) {
 			expect(navigation?.textContent).toContain(label);
 		}
-		// App-wide tools do not compete with the task list until asked for.
+		// Secondary hubs and app-wide tools live in More until pinned.
 		expect(navigation?.textContent).not.toContain("Providers & login");
 		expect(document.body.querySelector('[role="menu"]')).toBeNull();
 
@@ -263,12 +263,21 @@ describe("Sidebar menus and pinned ordering", () => {
 		await fire(more, "onClick");
 		expect(more?.getAttribute("aria-expanded")).toBe("true");
 		const labels = menuItemLabels();
-		for (const label of ["Plugins", "Providers & login", "Usage & quotas", "Session stats", "Keyboard shortcuts"]) {
+		for (const label of [
+			"Agent Hub",
+			"Tools",
+			"Plugins",
+			"Providers & login",
+			"Usage & quotas",
+			"Session stats",
+			"Keyboard shortcuts",
+		]) {
 			expect(labels.some(item => item.includes(label))).toBe(true);
 		}
-		await fire(more, "onClick");
-		const tools = navigation?.querySelector('[data-nav-item="capabilities"]');
-		await fire(tools as unknown as Element, "onClick");
+		const tools = [...document.body.querySelectorAll('[role="menu"] button')].find(button =>
+			(button.textContent ?? "").includes("Tools"),
+		);
+		await fire(tools as Element, "onClick");
 		expect(useUiStore.getState().toolsOpen).toBe(true);
 		expect(useUiStore.getState().workspacePage).toBe("toolsOpen");
 		expect(document.body.querySelector('[role="menu"]')).toBeNull();
@@ -1955,5 +1964,24 @@ describe("Sidebar navigation drag-and-drop sorting (#135)", () => {
 		});
 		expect(plainEsc.defaultPrevented).toBe(true);
 		expect(document.body.querySelector("[data-sidebar-more-menu]")).toBeNull();
+	});
+
+	it("marks providers, usage, stats, and hotkeys navigation items as active when their workspace page is open", async () => {
+		installMockOmp(LIST);
+		seedStores();
+		useSidebarPrefs.setState({ pinnedNavIds: ["providers", "usage", "stats", "hotkeys"] });
+		await mount(<Sidebar />);
+
+		const cases = [
+			["providers", () => useUiStore.getState().openProviders()],
+			["usage", () => useUiStore.getState().openUsage()],
+			["stats", () => useUiStore.getState().openStatsDashboard()],
+			["hotkeys", () => useUiStore.getState().openHotkeys()],
+		] as const;
+
+		for (const [id, open] of cases) {
+			await act(async () => open());
+			expect(container.querySelector(`[data-nav-item="${id}"]`)?.getAttribute("aria-current")).toBe("page");
+		}
 	});
 });

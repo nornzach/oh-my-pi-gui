@@ -30,13 +30,14 @@ import type {
 import { cx } from "../../lib/format";
 import { useLang, useT } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
-import { useModelStore } from "../../stores/model";
 import { Button, ConfirmDialog, Input, Modal, TextArea } from "../common";
 import { Glide } from "../common/Glide";
 import { SwitchTrack } from "../common/SwitchTrack";
+import { ModelValueSelect } from "../settings/ModelValueSelect";
 import { BotAvatar } from "./avatar/BotAvatar";
 import { AVATAR_COLORS, AVATAR_PRESETS } from "./avatar/presets";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
+import { useBotWorkspaceActive } from "./bot-workspace-context";
 
 export interface BotSettingsPanelProps {
 	activeBot: BotProfile | null;
@@ -68,6 +69,7 @@ function isBuiltInPresetInstructions(text: string): boolean {
 export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, onDirtyChange }: BotSettingsPanelProps) {
 	const t = useT();
 	const { lang } = useLang();
+	const workspaceActive = useBotWorkspaceActive();
 	const fieldId = useId();
 	const isZh = isChineseLocale(lang);
 	const hostMode = useBotHostStore(s => s.hostMode);
@@ -93,13 +95,11 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	const remoteModelsLoaded = useBotHostStore(s => s.remoteModelsLoaded);
 	const remoteModelsError = useBotHostStore(s => s.remoteModelsError);
 	const loadRemoteModels = useBotHostStore(s => s.loadRemoteModels);
-	const availableModels = useModelStore(s => s.availableModels);
 
 	// Active bot draft state
 	const [botName, setBotName] = useState("");
 	const [botRole, setBotRole] = useState("");
 	const [botModel, setBotModel] = useState("");
-	const [botCustomModel, setBotCustomModel] = useState("");
 	const [botShape, setBotShape] = useState("");
 	const [botColor, setBotColor] = useState("");
 	const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
@@ -151,19 +151,10 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	}, [hostMode, connectionState, activeBot?.id, loadRemoteModels]);
 
 	const modelsLoading = hostMode !== "local" && connectionState === "connected" && !remoteModelsLoaded;
-	const modelOptions = useMemo(() => {
-		const source = hostMode !== "local" ? remoteModels : availableModels;
-		const seen = new Set<string>();
-		const list: Array<{ id: string; label: string }> = [];
-		for (const item of source) {
-			const full = item.provider ? `${item.provider}/${item.id}` : item.id;
-			if (!seen.has(full)) {
-				seen.add(full);
-				list.push({ id: full, label: item.name ? `${item.name} (${full})` : full });
-			}
-		}
-		return list;
-	}, [availableModels, hostMode, remoteModels]);
+	const remoteCandidates = useMemo(
+		() => remoteModels.map(item => ({ provider: item.provider, id: item.id, name: item.name })),
+		[remoteModels],
+	);
 
 	const activeBotId = activeBot?.id;
 	const activeGroupId = activeGroup?.id;
@@ -191,7 +182,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	const isDirty = useMemo(() => {
 		const synced = syncedBotRef.current;
 		if (!synced || !activeBot || synced.id !== activeBot.id) return false;
-		const draftModel = botModel === "__custom__" ? botCustomModel.trim() : botModel.trim();
+		const draftModel = botModel.trim();
 		const syncedProfile: BotContainerProfile = synced.containerProfile === "headless" ? "headless" : "desktop";
 		const syncedQuota = `${synced.containerCpus ?? (syncedProfile === "headless" ? 1 : 2)}-${synced.containerMemoryMb ?? (syncedProfile === "headless" ? 1024 : 4096)}`;
 		const syncedDaily = synced.dailyBudgetUsd != null ? String(synced.dailyBudgetUsd) : "";
@@ -218,7 +209,6 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		botShape,
 		botColor,
 		botModel,
-		botCustomModel,
 		botApprovalMode,
 		botComputerEnabled,
 		botComputerTakeover,
@@ -283,17 +273,10 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 						patched = { ...patched, avatarColor: activeBot.avatarColor };
 					}
 				}
-				const draftModel = botModel === "__custom__" ? botCustomModel.trim() : botModel.trim();
+				const draftModel = botModel.trim();
 				if (activeBot.model !== prevSynced.model) {
 					if (draftModel === (prevSynced.model ?? "")) {
-						const nextModel = activeBot.model ?? "";
-						if (!nextModel || modelsLoading || modelOptions.some(opt => opt.id === nextModel)) {
-							setBotModel(nextModel);
-							setBotCustomModel("");
-						} else {
-							setBotModel("__custom__");
-							setBotCustomModel(nextModel);
-						}
+						setBotModel(activeBot.model ?? "");
 						patched = { ...patched, model: activeBot.model };
 					} else if (draftModel === (activeBot.model ?? "")) {
 						patched = { ...patched, model: activeBot.model };
@@ -399,14 +382,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		setBotRole(activeBot.role ?? "");
 		setBotShape(activeBot.avatarShape ?? AVATAR_PRESETS[0]?.id ?? "squircle");
 		setBotColor(activeBot.avatarColor ?? AVATAR_COLORS[0] ?? "#4F7DF3");
-		const nextModel = activeBot.model ?? "";
-		if (!nextModel || modelsLoading || modelOptions.some(opt => opt.id === nextModel)) {
-			setBotModel(nextModel);
-			setBotCustomModel("");
-		} else {
-			setBotModel("__custom__");
-			setBotCustomModel(nextModel);
-		}
+		setBotModel(activeBot.model ?? "");
 		setBotApprovalMode(normalizeBotApprovalDraft(activeBot.approvalMode));
 		setBotComputerEnabled(Boolean(activeBot.computerEnabled));
 		setBotComputerTakeover(activeBot.computerTakeover ?? "fallback");
@@ -431,7 +407,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 			setAvatarPickerOpen(false);
 			setSettingsError(null);
 		}
-	}, [activeBot, activeBotId, modelOptions, modelsLoading]);
+	}, [activeBot, activeBotId]);
 
 	const resolvePreferredGroupAdmin = (memberIds: string[], preferredAdminId: string | null | undefined): string => {
 		if (memberIds.length === 0) return "";
@@ -572,7 +548,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		setSavingBotId(targetBotId);
 		setSettingsError(null);
 		try {
-			const resolvedModel = botModel === "__custom__" ? botCustomModel.trim() : botModel.trim();
+			const resolvedModel = botModel.trim();
 			const updated = await updateBot(targetBotId, {
 				name: botName.trim(),
 				role: botRole.trim().slice(0, 48),
@@ -601,14 +577,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 				setBotRole(updated.role ?? "");
 				setBotShape(updated.avatarShape ?? AVATAR_PRESETS[0]?.id ?? "squircle");
 				setBotColor(updated.avatarColor ?? AVATAR_COLORS[0] ?? "#4F7DF3");
-				const nextModel = updated.model ?? "";
-				if (!nextModel || modelsLoading || modelOptions.some(opt => opt.id === nextModel)) {
-					setBotModel(nextModel);
-					setBotCustomModel("");
-				} else {
-					setBotModel("__custom__");
-					setBotCustomModel(nextModel);
-				}
+				setBotModel(updated.model ?? "");
 				setBotApprovalMode(normalizeBotApprovalDraft(updated.approvalMode));
 				setBotComputerEnabled(Boolean(updated.computerEnabled));
 				setBotComputerTakeover(updated.computerTakeover ?? "fallback");
@@ -831,32 +800,23 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 								<label htmlFor={`${fieldId}-bot-model`} className="text-(--omp-muted)">
 									{t("bots.model")}
 								</label>
-								<select
+								<ModelValueSelect
 									id={`${fieldId}-bot-model`}
+									kind="model"
 									value={botModel}
-									onChange={event => setBotModel(event.target.value)}
-									className="h-8 w-full min-w-0 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none"
-								>
-									<option value="">{t("bots.modelDefault")}</option>
-									{botModel && botModel !== "__custom__" && !modelOptions.some(opt => opt.id === botModel) && (
-										<option value={botModel}>{botModel}</option>
-									)}
-									{hostMode !== "local" && modelOptions.length === 0 && (
-										<option value="__models_status__" disabled>
-											{modelsLoading
-												? t("bots.modelsLoading")
-												: remoteModelsError
-													? remoteModelsError
-													: t("bots.modelsEmpty")}
-										</option>
-									)}
-									{modelOptions.map(opt => (
-										<option key={opt.id} value={opt.id}>
-											{opt.label}
-										</option>
-									))}
-									<option value="__custom__">{t("bots.modelCustom")}</option>
-								</select>
+									onCommit={setBotModel}
+									placeholder={t("bots.modelDefault")}
+									candidates={hostMode !== "local" ? remoteCandidates : undefined}
+									candidatesLoading={hostMode !== "local" ? modelsLoading : undefined}
+									candidatesError={hostMode !== "local" ? remoteModelsError : undefined}
+									onRetryCandidates={
+										hostMode !== "local" && !isRemoteDisconnected
+											? () => void loadRemoteModels(activeBot?.id)
+											: undefined
+									}
+									allowCustom
+									triggerClassName="h-8 py-1 text-omp-xs"
+								/>
 								{hostMode !== "local" && remoteModelsError && !modelsLoading && (
 									<div
 										role="alert"
@@ -891,16 +851,6 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 								</select>
 							</label>
 						</div>
-
-						{botModel === "__custom__" && (
-							<Input
-								compact
-								aria-label={t("bots.modelCustomLabel")}
-								value={botCustomModel}
-								onChange={event => setBotCustomModel(event.target.value)}
-								placeholder="provider/model-id"
-							/>
-						)}
 
 						{/* Instructions + Role Presets */}
 						<div className="flex flex-col gap-1.5 text-omp-xxs">
@@ -1374,7 +1324,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 
 			{activeBot && (
 				<ConfirmDialog
-					open={deleteBotOpen}
+					open={workspaceActive && deleteBotOpen}
 					busy={deletingBot}
 					confirmDisabled={isRemoteDisconnected}
 					warning={isRemoteDisconnected ? t("bots.error.notConnected") : undefined}
@@ -1418,7 +1368,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 
 			{activeGroup && (
 				<ConfirmDialog
-					open={deleteGroupOpen}
+					open={workspaceActive && deleteGroupOpen}
 					busy={deletingGroup}
 					confirmDisabled={isRemoteDisconnected}
 					warning={isRemoteDisconnected ? t("bots.error.notConnected") : undefined}
@@ -1460,7 +1410,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 
 			{activeBot && (
 				<Modal
-					open={promptEditorOpen}
+					open={workspaceActive && promptEditorOpen}
 					onClose={() => setPromptEditorOpen(false)}
 					title={t("bots.prompt.modalTitle", { name: botName.trim() || activeBot.name })}
 					size="lg"
@@ -1564,7 +1514,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 
 			{pendingPreset && (
 				<ConfirmDialog
-					open
+					open={workspaceActive}
 					onCancel={() => setPendingPreset(null)}
 					onConfirm={() => {
 						applyPresetNow(pendingPreset);

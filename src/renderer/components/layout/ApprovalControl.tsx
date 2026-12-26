@@ -114,12 +114,9 @@ export function ApprovalControl() {
 				aria-haspopup="menu"
 				onClick={() => setOpen(value => !value)}
 				title={triggerTitle}
-				className={cx(
-					"omp-pressable flex h-8 items-center gap-1.5 rounded-full px-2.5 text-omp-md font-medium hover:bg-[var(--omp-selected-bg)]",
-					mode === "yolo" ? "text-[var(--omp-warning)]" : "text-[var(--omp-muted)]",
-				)}
+				className="omp-pressable flex h-8 items-center gap-1.5 rounded-full px-2.5 text-omp-md font-medium text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)]"
 			>
-				<ShieldCheck size={14} />
+				<ShieldCheck size={14} className={mode === "yolo" ? "text-[var(--omp-warning)]" : undefined} />
 				<span className="omp-composer-control-label hidden sm:inline">{t(`input.approval.${mode}`)}</span>
 				{overridden ? (
 					<span

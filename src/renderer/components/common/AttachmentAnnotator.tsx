@@ -19,6 +19,14 @@ export function AttachmentAnnotator({
 	const [dirty, setDirty] = useState(false);
 	const [failed, setFailed] = useState(false);
 	const [ready, setReady] = useState(false);
+	const [saving, setSaving] = useState(false);
+	const mountedRef = useRef(true);
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
 	useEffect(() => {
 		let cancelled = false;
 		pointer.current = null;
@@ -114,22 +122,67 @@ export function AttachmentAnnotator({
 					{t("common.cancel")}
 				</Button>
 				<Button
-					disabled={!dirty || failed}
+					disabled={!dirty || failed || saving}
 					onClick={() => {
-						try {
-							const preview = canvas.current?.toDataURL("image/png");
-							if (!preview?.startsWith("data:image/png;base64,")) {
+						const surface = canvas.current;
+						if (!surface || saving) return;
+						const commitDataUrl = (dataUrl: string, blob?: Blob) => {
+							if (!dataUrl.startsWith("data:image/png;base64,")) {
 								setFailed(true);
+								setSaving(false);
 								return;
 							}
+							let preview = dataUrl;
+							if (blob && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+								try {
+									const url = URL.createObjectURL(blob);
+									if (typeof url === "string" && url.startsWith("blob:")) preview = url;
+								} catch {
+									/* fall back to data URL */
+								}
+							}
+							setSaving(false);
 							onSave({
 								preview,
 								content: {
 									type: "image",
 									mimeType: "image/png",
-									data: preview.slice(preview.indexOf(",") + 1),
+									data: dataUrl.slice(dataUrl.indexOf(",") + 1),
 								},
 							});
+						};
+						if (typeof surface.toBlob === "function") {
+							setSaving(true);
+							try {
+								surface.toBlob(blob => {
+									if (!mountedRef.current) return;
+									if (!blob) {
+										setFailed(true);
+										setSaving(false);
+										return;
+									}
+									const reader = new FileReader();
+									reader.onload = () => {
+										if (!mountedRef.current) return;
+										commitDataUrl(String(reader.result ?? ""), blob);
+									};
+									reader.onerror = () => {
+										if (!mountedRef.current) return;
+										setFailed(true);
+										setSaving(false);
+									};
+									reader.readAsDataURL(blob);
+								}, "image/png");
+								return;
+							} catch {
+								setSaving(false);
+								setFailed(true);
+								return;
+							}
+						}
+						try {
+							const preview = surface.toDataURL("image/png");
+							commitDataUrl(preview);
 						} catch {
 							setFailed(true);
 						}

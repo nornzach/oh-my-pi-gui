@@ -1,7 +1,5 @@
 import {
-	ChevronRight,
 	Command,
-	Database,
 	FolderOpen,
 	Gauge,
 	GitBranch,
@@ -10,48 +8,51 @@ import {
 	MoreHorizontal,
 	PanelLeft,
 	PanelRight,
-	ScrollText,
+	Pencil,
 	Share2,
-	Wrench,
+	SlidersHorizontal,
 } from "lucide-react";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { SessionStats } from "../../../shared/rpc-types";
+import { useActiveTabRouteReady } from "../../hooks/use-active-tab-route";
 import { useSessionList } from "../../hooks/use-session-list";
 import { useWorkingTreeChangeCount } from "../../hooks/use-working-tree-changes";
-import { basename, cx, formatCost, formatDuration, formatPercent, formatTokens } from "../../lib/format";
+import { cx, formatCost, formatDuration, formatPercent, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { onEscape } from "../../lib/keymap";
 import { useNowTick } from "../../lib/now-tick";
 import { isRecording, subscribeRecording, toggleRecording } from "../../lib/recording";
-import { accessLocalDirectory } from "../../lib/session-directory";
 import { sessionDisplayTitle } from "../../lib/session-title";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { headerHasAppMenu } from "../../lib/window-chrome";
+import { pickAndMoveSession } from "../../lib/workspace-dirs";
 import { useAgentPagesStore, useShownAgentPage } from "../../stores/agent-pages";
 import { useMessagesStore } from "../../stores/messages";
 import { useModelStore } from "../../stores/model";
 import { type SessionStore, useSessionStore } from "../../stores/session";
 import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runtime-context";
-import { useSidebarPrefs } from "../../stores/sidebar-prefs";
 import { useActiveTabKind } from "../../stores/tabs";
 import { toast } from "../../stores/toast";
 import { type ToolsStore, useToolsStore } from "../../stores/tools";
-import { useUiStore } from "../../stores/ui";
-import { AgentCrumbs, AgentTitleFacts, AgentTitleStatus } from "../agents/AgentTitle";
+import { activeWorkspacePage, useUiStore } from "../../stores/ui";
+import { AgentCrumbs, AgentTitleStatus } from "../agents/AgentTitle";
 import { ContextMenu, type ContextMenuAnchor, type ContextMenuItem } from "../common/ContextMenu";
-import { WorkspaceDialog } from "../dialogs/WorkspaceDialog";
 import { NotificationBell } from "./NotificationBell";
-import { sessionCacheHitPercent, sessionExecutionDurationMs } from "./session-metrics";
-import { TitleBarTools } from "./TitleBarTools";
+import {
+	buildSettledExecutionRanges,
+	sessionCacheHitPercent,
+	sessionExecutionDurationFromSettled,
+} from "./session-metrics";
 import { TokenMeterPopover } from "./TokenMeterPopover";
 import { ViewControlsPopover } from "./ViewControlsPopover";
 
 /**
- * Native desktop toolbar. Session controls stay here; model and execution
- * controls live beside the composer where they affect the next message.
+ * Unified compact desktop toolbar (36px single-row with embedded tabs).
+ * Right cluster holds only global notifications + current-session controls:
+ * [status dot] [NotificationBell] ["..." session & view menu] [PanelRight].
  */
-export function TitleBar() {
+export function TitleBar({ tabs }: { tabs?: ReactNode } = {}) {
 	const tabRpc = useTabRpc();
 	const t = useT();
 	const tabId = useRuntimeTabId();
@@ -59,62 +60,54 @@ export function TitleBar() {
 	const pageAgentId = useShownAgentPage(tabId);
 	const sessionId = useSessionStore(s => s.sessionId);
 	const sessionName = useSessionStore(s => s.sessionName);
-	const cwd = useSessionStore(s => s.cwd);
 	const status = useSessionStore(s => s.status);
 	const isStreaming = useSessionStore(s => s.isStreaming);
 	const advisorStatus = useSessionStore(s => s.advisorStatus);
-	const recording = useSyncExternalStore(subscribeRecording, isRecording);
+	const recording = useSyncExternalStore(subscribeRecording, isRecording, () => false);
 	const isCompacting = useSessionStore(s => s.isCompacting);
+	const isBackgroundCompacting = useSessionStore(s => s.isBackgroundCompacting);
+	const collabReadOnly = useSessionStore(s => s.collab?.readOnly === true);
 	// A manual compaction or handoff sends no agent event; its request marks the tab busy.
 	const manualMaintenance = useSessionStore(s => s.manualMaintenance);
 	const statsPulse = useSessionStore(s => s.statsPulse);
 	const isChat = useActiveTabKind() === "chat";
+	const routeReady = useActiveTabRouteReady();
 
 	const planModeEnabled = useSessionStore(s => s.planModeEnabled);
 	const awaitingModelSince = useSessionStore(s => s.awaitingModelSince);
 	const messages = useMessagesStore(s => s.messages);
 	const streamingMessage = useMessagesStore(s => s.streamingMessage);
-	// Subscribe only to tool start/end transitions (ignoring 16ms streamingArgs/partialResult churn).
-	const toolsTimingKey = useToolsStore(s => {
-		let key = `${s.activeTools.size}`;
-		for (const tool of s.activeTools.values()) {
-			key += `|${tool.startTime}:${tool.endTime ?? ""}`;
-		}
-		return key;
-	});
+	// Subscribe only to tool start/end transitions (O(1) version counter; ignores 16ms streamingArgs/partialResult churn).
+	const toolsTimingVersion = useToolsStore(s => s.timingVersion);
 	const hasRunningTool = useToolsStore(s => {
+		if (s.liveToolCount === 0) return false;
 		for (const tool of s.activeTools.values()) {
-			if (tool.endTime === null) return true;
+			if ((tool.status === "running" || tool.status === "pending") && tool.endTime === null) return true;
 		}
 		return false;
 	});
 	const sidebarVisible = useUiStore(s => s.sidebarVisible);
 	const toggleSidebar = useUiStore(s => s.toggleSidebar);
 	const panelVisible = useUiStore(s => s.panelVisible);
+	const panelTab = useUiStore(s => s.panelTab);
+	const workspacePageOpen = useUiStore(s => activeWorkspacePage(s) !== null);
 	const togglePanel = useUiStore(s => s.togglePanel);
+	const openChanges = useUiStore(s => s.openChanges);
 	const openCommandPalette = useUiStore(s => s.openCommandPalette);
-	const openUsage = useUiStore(s => s.openUsage);
-	const openStatsDashboard = useUiStore(s => s.openStatsDashboard);
-	const openImportDialog = useUiStore(s => s.openImportDialog);
-	const openContextReport = useUiStore(s => s.openContextReport);
-	const openActiveTools = useUiStore(s => s.openActiveTools);
 	const openShareSession = useUiStore(s => s.openShareSession);
 	const openSessionInfo = useUiStore(s => s.openSessionInfo);
 	const openBranchPicker = useUiStore(s => s.openBranchPicker);
 	const openSessionTree = useUiStore(s => s.openSessionTree);
-	const openLogs = useUiStore(s => s.openLogs);
 	const { sessions } = useSessionList("local");
-	const projectAlias = useSidebarPrefs(s => s.groupAliases[cwd]);
-	const projectName = !isChat && cwd ? (projectAlias ?? (basename(cwd) || cwd)) : t("titlebar.openProject");
 
 	const renameRequested = useUiStore(state => state.renameDialogOpen);
 	const [nameTarget, setNameTarget] = useState<{ tabId: string | null; sessionId: string } | null>(null);
 	const editingName = nameTarget !== null && nameTarget.tabId === tabId && nameTarget.sessionId === sessionId;
-	const [workspaceIntent, setWorkspaceIntent] = useState<"switch" | "new-session" | null>(null);
 	const [actionsMenu, setActionsMenu] = useState<ContextMenuAnchor | null>(null);
+	const [viewControlsOpen, setViewControlsOpen] = useState(false);
+	const [movingWorkspace, setMovingWorkspace] = useState(false);
 	const actionsButtonRef = useRef<HTMLButtonElement | null>(null);
 	const [meterAnchor, setMeterAnchor] = useState<{ x: number; y: number } | null>(null);
-	const meterButtonRef = useRef<HTMLButtonElement | null>(null);
 	const nameSettledRef = useRef(false);
 	const [draft, setDraft] = useState("");
 	const [stats, setStats] = useState<SessionStats | null>(null);
@@ -148,9 +141,10 @@ export function TitleBar() {
 			nameInputRef.current?.select();
 		}
 	}, [editingName]);
-	// biome-ignore lint/correctness/useExhaustiveDependencies: close the meter popover when switching tabs or entering an agent page.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: close transient popovers when switching tabs or entering an agent page.
 	useEffect(() => {
 		setMeterAnchor(null);
+		setViewControlsOpen(false);
 	}, [pageAgentId, tabId]);
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: the settled transcript and the snapshot pulse both refresh the cost figures even when the session ID is stable.
@@ -186,21 +180,20 @@ export function TitleBar() {
 	}, [sessionId, statsTrigger, status, tabRpc.getSessionStats, tabId, isCompacting]);
 
 	const current = sessions.find(s => s.id === sessionId);
-	// Same display-title contract as the tab strip and sidebar: an explicit name,
-	// then the generated title, then the first prompt — so the header never says
-	// "New session" while the tab beside it already shows the conversation.
 	const displayName = sessionName || (current ? sessionDisplayTitle(current, "") : "") || t("sidebar.newSession");
 	const visibleStats = stats?.sessionId === sessionId ? stats : null;
 	const modelCost = useModelStore(state => state.model?.cost);
 	const modelPricingStatus = useModelStore(state => state.model?.pricingStatus);
 	const cacheHit = sessionCacheHitPercent(visibleStats);
 	const usedTokens = visibleStats ? (visibleStats.history?.totalTokens ?? visibleStats.tokens.total) : 0;
-	void toolsTimingKey;
 	const toolsStore = sessionRuntimeStore<ToolsStore>(tabId, "tools") ?? useToolsStore;
-	const executionDuration = sessionExecutionDurationMs({
-		messages,
+	// Pre-memoize settled execution ranges so 1Hz streaming ticks merge in O(1).
+	const settledExecution = useMemo(() => {
+		void toolsTimingVersion;
+		return buildSettledExecutionRanges(messages, toolsStore.getState().activeTools);
+	}, [messages, toolsTimingVersion, toolsStore]);
+	const executionDuration = sessionExecutionDurationFromSettled(settledExecution, {
 		streamingMessage,
-		tools: toolsStore.getState().activeTools,
 		awaitingModelSince,
 		isStreaming,
 		now,
@@ -220,6 +213,7 @@ export function TitleBar() {
 				: null,
 		executionDuration > 0 ? formatDuration(executionDuration) : null,
 	].filter((part): part is string => part !== null);
+	const metricsSummary = metricParts.join(" · ");
 	const metricsTitle = [
 		`${t(visibleStats?.history ? "titlebar.metric.historyTokens" : "titlebar.metric.tokens")}: ${visibleStats ? formatTokens(usedTokens) : "—"}`,
 		`${t(visibleStats?.history ? "titlebar.metric.historyCost" : "titlebar.metric.cost")}: ${isIncludedPlan ? t("modelCompare.included") : visibleStats ? formatCost(usedCost, 4) : "—"}`,
@@ -230,10 +224,21 @@ export function TitleBar() {
 		.filter((line): line is string => line !== null)
 		.join("\n");
 	const changeCount = useWorkingTreeChangeCount(!isChat);
-	const reviewLabel =
-		changeCount && changeCount > 0
-			? t("titlebar.review.changes", { count: changeCount, plural: changeCount === 1 ? "" : "s" })
-			: t("titlebar.togglePanel");
+	const hasChanges = changeCount != null && changeCount > 0;
+	const togglePanelLabel = t("titlebar.togglePanel");
+	const reviewLabel = hasChanges
+		? t("titlebar.review.changes", { count: changeCount, plural: changeCount === 1 ? "" : "s" })
+		: togglePanelLabel;
+	const inspectorOpen = panelVisible && !workspacePageOpen;
+	const diffActive = inspectorOpen && panelTab === "diff";
+	const changeWorkspaceDisabled =
+		collabReadOnly ||
+		!routeReady ||
+		status !== "ready" ||
+		isStreaming ||
+		isCompacting ||
+		isBackgroundCompacting ||
+		movingWorkspace;
 
 	const commitName = () => {
 		if (nameSettledRef.current) return;
@@ -255,8 +260,19 @@ export function TitleBar() {
 			});
 	};
 
+	const openMeterFromActions = () => {
+		const rect = actionsButtonRef.current?.getBoundingClientRect();
+		const viewportWidth = Number.isFinite(window.innerWidth) && window.innerWidth > 0 ? window.innerWidth : 1024;
+		const right = rect && Number.isFinite(rect.right) ? rect.right : viewportWidth - 12;
+		const bottom = rect && Number.isFinite(rect.bottom) ? rect.bottom : 36;
+		setMeterAnchor({
+			x: Math.max(8, Math.min(right - 360, viewportWidth - 368)),
+			y: bottom + 6,
+		});
+	};
+
 	const iconButton =
-		"no-drag omp-pressable flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]";
+		"no-drag omp-pressable flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]";
 	const working = isStreaming || isCompacting || manualMaintenance != null;
 	const statusActive = working || status === "starting" || status === "restarting";
 	const statusLabel = working
@@ -271,35 +287,70 @@ export function TitleBar() {
 	const statusColor = working
 		? "var(--omp-accent)"
 		: status === "ready"
-			? "var(--omp-dim)"
+			? "var(--omp-success)"
 			: status === "error" || status === "exited"
 				? "var(--omp-error)"
 				: "var(--omp-warning)";
+	const statusTooltip = metricsSummary ? `${statusLabel}\n${metricsTitle}` : statusLabel;
 
+	// Streamlined overflow menu: strictly current-session & reading-view actions,
+	// single-line and scroll-free (workspace/global/experimental tools stay in
+	// Sidebar, Command Palette, and the composer context meter).
 	const actionMenuItems: ContextMenuItem[] = [
+		...(!pageAgentId && (metricParts.length > 0 || isStreaming)
+			? [
+					{
+						id: "session-metrics",
+						label: metricsSummary || t("titlebar.metric.tokens"),
+						icon: Gauge,
+						onSelect: () => {
+							setActionsMenu(null);
+							openMeterFromActions();
+						},
+					},
+				]
+			: []),
 		{
-			id: "new-session",
-			label: t("workspaces.newSessionTitle"),
-			icon: FolderOpen,
+			id: "view-controls",
+			label: t("chat.quickView.label"),
+			icon: SlidersHorizontal,
 			onSelect: () => {
 				setActionsMenu(null);
-				setWorkspaceIntent("new-session");
+				setMeterAnchor(null);
+				setViewControlsOpen(true);
 			},
 		},
 		{
-			id: "import",
-			label: t("cmd.import"),
-			description: t("cmd.import.desc"),
-			icon: FolderOpen,
+			id: "rename-session",
+			dividerBefore: true,
+			label: t("titlebar.rename"),
+			disabled: status !== "ready",
+			icon: Pencil,
 			onSelect: () => {
 				setActionsMenu(null);
-				openImportDialog();
+				setDraft(sessionName ?? "");
+				setNameTarget({ tabId, sessionId });
 			},
 		},
+		...(!isChat && !pageAgentId
+			? [
+					{
+						id: "change-workspace",
+						label: t("titlebar.changeWorkspace"),
+						disabled: changeWorkspaceDisabled,
+						icon: FolderOpen,
+						onSelect: () => {
+							setActionsMenu(null);
+							if (changeWorkspaceDisabled) return;
+							setMovingWorkspace(true);
+							void pickAndMoveSession(tabId).finally(() => setMovingWorkspace(false));
+						},
+					},
+				]
+			: []),
 		{
 			id: "branch",
 			label: t("cmd.branch"),
-			description: t("cmd.branch.desc"),
 			icon: GitBranch,
 			onSelect: () => {
 				setActionsMenu(null);
@@ -309,7 +360,6 @@ export function TitleBar() {
 		{
 			id: "tree",
 			label: t("cmd.tree"),
-			description: t("cmd.tree.desc"),
 			disabled: isChat,
 			icon: GitBranch,
 			onSelect: () => {
@@ -318,34 +368,8 @@ export function TitleBar() {
 			},
 		},
 		{
-			id: "session-info",
-			label: t("cmd.session"),
-			description: t("cmd.session.desc"),
-			icon: Info,
-			onSelect: () => {
-				setActionsMenu(null);
-				openSessionInfo();
-			},
-		},
-		...(visibleStats?.localDirectory
-			? [
-					{
-						id: "session-folder",
-						label: t("parity.directory"),
-						icon: FolderOpen,
-						onSelect: () => {
-							setActionsMenu(null);
-							void accessLocalDirectory("open", tabRpc).catch(cause =>
-								toast({ variant: "error", message: String(cause) }),
-							);
-						},
-					},
-				]
-			: []),
-		{
 			id: "share",
 			label: t("cmd.share"),
-			description: t("cmd.share.desc"),
 			icon: Share2,
 			onSelect: () => {
 				setActionsMenu(null);
@@ -353,59 +377,18 @@ export function TitleBar() {
 			},
 		},
 		{
-			id: "context",
-			label: t("cmd.context"),
-			description: t("cmd.context.desc"),
-			icon: Gauge,
+			id: "session-info",
+			label: t("cmd.session"),
+			icon: Info,
 			onSelect: () => {
 				setActionsMenu(null);
-				openContextReport();
-			},
-		},
-		{
-			id: "tools",
-			label: t("cmd.tools"),
-			description: t("cmd.tools.desc"),
-			icon: Wrench,
-			onSelect: () => {
-				setActionsMenu(null);
-				openActiveTools();
-			},
-		},
-		{
-			id: "usage",
-			label: t("cmd.usage"),
-			description: t("cmd.usage.desc"),
-			icon: Gauge,
-			onSelect: () => {
-				setActionsMenu(null);
-				openUsage();
-			},
-		},
-		{
-			id: "stats",
-			label: t("cmd.stats"),
-			description: t("cmd.stats.desc"),
-			icon: Database,
-			onSelect: () => {
-				setActionsMenu(null);
-				openStatsDashboard();
-			},
-		},
-		{
-			id: "logs",
-			label: t("cmd.logs"),
-			description: t("cmd.logs.desc"),
-			icon: ScrollText,
-			onSelect: () => {
-				setActionsMenu(null);
-				openLogs();
+				openSessionInfo();
 			},
 		},
 	];
 
 	return (
-		<header className="omp-titlebar drag-region flex h-12 min-w-0 shrink-0 items-center gap-1 overflow-hidden bg-[var(--omp-titlebar-bg)] px-2.5">
+		<header className="omp-titlebar drag-region flex min-h-9 min-w-0 shrink-0 items-start gap-1 overflow-hidden bg-[var(--omp-titlebar-bg)] px-2 py-1.5">
 			{headerHasAppMenu() && (
 				<button
 					type="button"
@@ -417,233 +400,208 @@ export function TitleBar() {
 					title={t("titlebar.appMenu")}
 					className={iconButton}
 				>
-					<Menu size={18} />
+					<Menu size={14} />
 				</button>
 			)}
-			<button
-				type="button"
-				aria-label={t("titlebar.toggleSidebar")}
-				onClick={toggleSidebar}
-				title={t("titlebar.toggleSidebar")}
-				className={iconButton}
-			>
-				<PanelLeft size={18} className={cx(sidebarVisible && "text-[var(--omp-text)]")} />
-			</button>
-			{/* The sidebar carries the labelled Command Center entry; this shortcut
-			    only stands in for it while the sidebar is hidden. */}
+			{/* When the sidebar is open, its collapse button lives inside the sidebar's
+			    top-left whitespace. When closed, keep the expand toggle here. */}
 			{!sidebarVisible && (
-				<button
-					type="button"
-					aria-label={t("titlebar.commands")}
-					title={t("titlebar.commands")}
-					onClick={openCommandPalette}
-					className={iconButton}
-				>
-					<Command aria-hidden="true" size={16} />
-				</button>
-			)}
-
-			<div className="omp-titlebar-identity no-drag flex min-w-0 items-center gap-1.5">
-				<button
-					className="omp-pressable flex min-w-0 max-w-48 shrink-0 items-center gap-2 truncate rounded-lg px-2 py-1.5 text-omp-lg font-medium text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)] disabled:cursor-not-allowed disabled:text-[var(--omp-dim)]"
-					disabled={isStreaming}
-					onClick={() => setWorkspaceIntent("switch")}
-					title={
-						isStreaming
-							? t("titlebar.abortHint")
-							: !isChat && cwd
-								? `${t("titlebar.openProject")} — ${projectName}`
-								: t("titlebar.openProject")
-					}
-					type="button"
-				>
-					<FolderOpen className="shrink-0" size={15} />
-					<span className="omp-titlebar-project-name truncate">{projectName}</span>
-				</button>
-				<ChevronRight size={14} className="text-[var(--omp-dim)]" />
-				{editingName ? (
-					<input
-						ref={nameInputRef}
-						aria-label={t("rename.label")}
-						maxLength={120}
-						value={draft}
-						onChange={event => setDraft(event.target.value)}
-						onBlur={commitName}
-						onKeyDown={event => {
-							if (isImeKeyEvent(event)) return;
-							if (event.key === "Enter") commitName();
-							onEscape(event, () => {
-								nameSettledRef.current = true;
-								setNameTarget(null);
-							});
-						}}
-						className="min-w-0 max-w-56 rounded-lg border border-[var(--omp-input-focus-border)] bg-[var(--omp-input-bg)] px-2.5 py-1.5 text-omp-lg font-medium text-[var(--omp-text)] outline-none"
-					/>
-				) : (
+				<div className="flex h-6 shrink-0 items-center gap-0.5">
 					<button
 						type="button"
-						title={pageAgentId ? t("agents.title.showConversation") : t("titlebar.rename")}
-						onClick={() => {
-							if (pageAgentId && tabId) {
-								useAgentPagesStore.getState().show(tabId, null);
-								return;
-							}
-							setDraft(sessionName ?? "");
-							setNameTarget({ tabId, sessionId });
-						}}
-						className={cx(
-							"omp-pressable min-w-0 max-w-72 truncate rounded-lg px-2 py-1.5 text-omp-lg hover:bg-[var(--omp-selected-bg)]",
-							pageAgentId
-								? "font-medium text-[var(--omp-muted)] hover:text-[var(--omp-text)]"
-								: "font-semibold text-[var(--omp-text)]",
-						)}
+						aria-label={t("titlebar.toggleSidebar")}
+						onClick={toggleSidebar}
+						title={t("titlebar.toggleSidebar")}
+						className={iconButton}
 					>
-						{displayName}
+						<PanelLeft size={14} />
 					</button>
-				)}
-				{pageAgentId && tabId && <AgentCrumbs agentId={pageAgentId} tabId={tabId} />}
-			</div>
-
-			{pageAgentId ? (
-				<AgentTitleStatus agentId={pageAgentId} />
-			) : (
-				<div className="omp-titlebar-status no-drag flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--omp-border-muted)] bg-[var(--omp-selected-bg)]/50 px-2.5 py-0.5 text-omp-xs font-medium text-[var(--omp-muted)]">
-					<span
-						role="img"
-						aria-label={statusLabel}
-						title={statusLabel}
-						className={cx("omp-signal-light", statusActive && "omp-signal-light--active")}
-						style={{ color: statusColor }}
-					/>
-					<span className="omp-titlebar-status-label">{statusLabel}</span>
+					<button
+						type="button"
+						aria-label={t("titlebar.commands")}
+						title={t("titlebar.commands")}
+						onClick={openCommandPalette}
+						className={iconButton}
+					>
+						<Command aria-hidden="true" size={14} />
+					</button>
 				</div>
 			)}
 
-			{planModeEnabled && (
-				<span
-					className="no-drag shrink-0 rounded-full border border-[var(--omp-border-accent)] bg-[var(--omp-accent-dim)] px-2 py-1 text-omp-xs font-semibold text-[var(--omp-accent)]"
-					title={t("titlebar.planMode")}
-				>
-					{t("titlebar.plan")}
-				</span>
+			{editingName && (
+				<input
+					ref={nameInputRef}
+					aria-label={t("rename.label")}
+					maxLength={120}
+					value={draft}
+					onChange={event => setDraft(event.target.value)}
+					onBlur={commitName}
+					onKeyDown={event => {
+						if (isImeKeyEvent(event)) return;
+						if (event.key === "Enter") commitName();
+						onEscape(event, () => {
+							nameSettledRef.current = true;
+							setNameTarget(null);
+						});
+					}}
+					className="no-drag h-6 min-w-0 max-w-56 shrink-0 rounded-md border border-[var(--omp-input-focus-border)] bg-[var(--omp-input-bg)] px-2 text-omp-xs font-medium text-[var(--omp-text)] outline-none"
+				/>
 			)}
 
-			{recording && (
+			{!editingName && pageAgentId && tabId && (
+				<div className="omp-titlebar-identity no-drag flex h-6 min-w-0 shrink-0 items-center gap-1">
+					<button
+						type="button"
+						title={t("agents.title.showConversation")}
+						onClick={() => useAgentPagesStore.getState().show(tabId, null)}
+						className="omp-pressable min-w-0 max-w-40 truncate rounded-md px-1.5 py-0.5 text-omp-xs font-medium text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
+					>
+						{displayName}
+					</button>
+					<AgentCrumbs agentId={pageAgentId} tabId={tabId} />
+				</div>
+			)}
+
+			{tabs ?? <div className="flex-1" />}
+
+			{/* Right cluster: status dot + notifications + overflow ("...") + right panel toggle. */}
+			<div className="flex h-6 shrink-0 items-center gap-1">
+				{planModeEnabled && (
+					<span
+						className="no-drag shrink-0 rounded-full border border-[var(--omp-border-accent)] bg-[var(--omp-accent-dim)] px-1.5 py-0.5 text-omp-xxs font-semibold text-[var(--omp-accent)]"
+						title={t("titlebar.planMode")}
+					>
+						{t("titlebar.plan")}
+					</span>
+				)}
+
+				{recording && (
+					<button
+						type="button"
+						className="no-drag flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[var(--omp-error)] px-1.5 py-0.5 text-omp-xxs font-semibold text-[var(--omp-error)]"
+						title={t("record.stopHint")}
+						onClick={() => void toggleRecording()}
+					>
+						<span className="omp-rec-dot inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--omp-error)]" />
+						{t("record.badge")}
+					</button>
+				)}
+
+				{tabs && <span aria-hidden="true" className="mx-0.5 h-3.5 w-px shrink-0 bg-[var(--omp-border-muted)]" />}
+
+				{pageAgentId ? (
+					<AgentTitleStatus agentId={pageAgentId} dotOnly />
+				) : (
+					<span
+						role="img"
+						aria-label={statusLabel}
+						title={statusTooltip}
+						className={cx(
+							"omp-titlebar-status omp-signal-light no-drag mx-1 shrink-0",
+							statusActive && "omp-signal-light--active",
+						)}
+						style={{ color: statusColor }}
+					/>
+				)}
+				<NotificationBell className={iconButton} iconSize={14} />
 				<button
+					ref={actionsButtonRef}
 					type="button"
-					className="no-drag flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[var(--omp-error)] px-2 py-1 text-omp-xs font-semibold text-[var(--omp-error)]"
-					title={t("record.stopHint")}
-					onClick={() => void toggleRecording()}
-				>
-					<span className="omp-rec-dot inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--omp-error)]" />
-					{t("record.badge")}
-				</button>
-			)}
-
-			<div className="flex-1" />
-
-			{/* One quiet readout: only figures that carry information are printed
-			    (a row of zeros is noise); the full breakdown is in the tooltip. */}
-			{pageAgentId && <AgentTitleFacts agentId={pageAgentId} />}
-			{!pageAgentId && (metricParts.length > 0 || isStreaming) && (
-				<button
-					aria-expanded={meterAnchor !== null}
-					aria-haspopup="dialog"
-					className="omp-session-metrics no-drag omp-pressable flex shrink-0 items-center gap-1.5 rounded-lg px-1.5 text-omp-sm tabular-nums text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
+					aria-label={t("titlebar.actions")}
+					aria-expanded={actionsMenu !== null}
+					aria-haspopup="menu"
+					title={t("titlebar.actions")}
 					onClick={event => {
-						if (meterAnchor) {
-							setMeterAnchor(null);
+						setViewControlsOpen(false);
+						setMeterAnchor(null);
+						if (actionsMenu) {
+							setActionsMenu(null);
 							return;
 						}
 						const rect = event.currentTarget.getBoundingClientRect();
-						setMeterAnchor({
-							x: Math.max(8, Math.min(rect.left, window.innerWidth - 368)),
-							y: (Number.isFinite(rect.bottom) ? rect.bottom : 40) + 6,
+						setActionsMenu({
+							x: Number.isFinite(rect.left) ? rect.left : 8,
+							y: (Number.isFinite(rect.bottom) ? rect.bottom : 36) + 4,
 						});
 					}}
-					ref={meterButtonRef}
-					title={metricsTitle}
-					type="button"
+					className={iconButton}
 				>
-					{metricParts.map((part, index) => (
-						<span className="flex items-center gap-1.5" key={part}>
-							{index > 0 && <span aria-hidden="true">·</span>}
-							{part}
-						</span>
-					))}
+					<MoreHorizontal aria-hidden="true" size={14} />
 				</button>
-			)}
-			{meterAnchor && !pageAgentId && (
-				<TokenMeterPopover
-					anchor={meterAnchor}
-					anchorRef={meterButtonRef}
-					cost={modelCost}
-					pricingStatus={modelPricingStatus}
-					isStreaming={isStreaming}
-					messages={messages}
-					onClose={() => setMeterAnchor(null)}
-					stats={visibleStats}
-				/>
-			)}
-			<TitleBarTools iconButton={iconButton} sidebarVisible={sidebarVisible} />
-			<ViewControlsPopover className={iconButton} />
-			<NotificationBell className={iconButton} />
-			<button
-				ref={actionsButtonRef}
-				type="button"
-				aria-label={t("titlebar.actions")}
-				aria-expanded={actionsMenu !== null}
-				aria-haspopup="menu"
-				title={t("titlebar.actions")}
-				onClick={event => {
-					if (actionsMenu) {
-						setActionsMenu(null);
-						return;
-					}
-					const rect = event.currentTarget.getBoundingClientRect();
-					setActionsMenu({
-						x: Number.isFinite(rect.left) ? rect.left : 8,
-						y: (Number.isFinite(rect.bottom) ? rect.bottom : 40) + 4,
-					});
-				}}
-				className={iconButton}
-			>
-				<MoreHorizontal aria-hidden="true" size={17} />
-			</button>
-			{actionsMenu && (
-				<ContextMenu
-					x={actionsMenu.x}
-					y={actionsMenu.y}
-					trigger={actionsButtonRef.current}
-					onClose={() => setActionsMenu(null)}
-					items={actionMenuItems}
-				/>
-			)}
-			{/* The review drawer's entry says why it is worth opening: how many
-			    files the checkout has changed. */}
-			<button
-				type="button"
-				aria-label={reviewLabel}
-				aria-pressed={panelVisible}
-				onClick={togglePanel}
-				title={reviewLabel}
-				className={cx(
-					"omp-review-toggle no-drag omp-pressable flex h-8 min-w-8 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2 text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]",
-					panelVisible && "bg-[var(--omp-selected-bg)] text-[var(--omp-text)]",
+				{actionsMenu && (
+					<ContextMenu
+						x={actionsMenu.x}
+						y={actionsMenu.y}
+						trigger={actionsButtonRef.current}
+						onClose={() => setActionsMenu(null)}
+						items={actionMenuItems}
+					/>
 				)}
-			>
-				<PanelRight size={17} />
-				{changeCount != null && changeCount > 0 && (
-					<span className="omp-review-count font-mono text-omp-sm tabular-nums" aria-hidden="true">
-						{changeCount > 99 ? "99+" : changeCount}
-					</span>
+				{meterAnchor && !pageAgentId && (
+					<TokenMeterPopover
+						anchor={meterAnchor}
+						anchorRef={actionsButtonRef}
+						cost={modelCost}
+						pricingStatus={modelPricingStatus}
+						isStreaming={isStreaming}
+						messages={messages}
+						onClose={() => setMeterAnchor(null)}
+						stats={visibleStats}
+					/>
 				)}
-			</button>
-			<WorkspaceDialog
-				open={workspaceIntent !== null}
-				intent={workspaceIntent ?? "switch"}
-				onClose={() => setWorkspaceIntent(null)}
-			/>
+				<ViewControlsPopover
+					hideTrigger
+					controlledOpen={viewControlsOpen}
+					onControlledClose={() => setViewControlsOpen(false)}
+					anchorRef={actionsButtonRef}
+				/>
+				{/* Right inspector panel toggle + dedicated uncommitted-changes review badge when dirty. */}
+				{hasChanges ? (
+					<div className="omp-review-toggle no-drag flex h-6 shrink-0 items-center overflow-hidden rounded-md border border-[var(--omp-border-muted)]">
+						<button
+							type="button"
+							aria-label={togglePanelLabel}
+							aria-pressed={inspectorOpen}
+							onClick={togglePanel}
+							title={togglePanelLabel}
+							className={cx(
+								"omp-pressable flex h-full w-6 shrink-0 items-center justify-center text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]",
+								inspectorOpen && "bg-[var(--omp-selected-bg)] text-[var(--omp-text)]",
+							)}
+						>
+							<PanelRight size={14} />
+						</button>
+						<span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-[var(--omp-border-muted)]" />
+						<button
+							type="button"
+							aria-label={reviewLabel}
+							aria-pressed={diffActive}
+							onClick={() => openChanges("repository")}
+							title={reviewLabel}
+							className={cx(
+								"omp-review-count omp-pressable flex h-full shrink-0 items-center justify-center px-1.5 font-mono text-omp-xxs tabular-nums text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]",
+								diffActive && "bg-[var(--omp-selected-bg)] font-medium text-[var(--omp-text)]",
+							)}
+						>
+							{changeCount > 99 ? "99+" : changeCount}
+						</button>
+					</div>
+				) : (
+					<button
+						type="button"
+						aria-label={togglePanelLabel}
+						aria-pressed={inspectorOpen}
+						onClick={togglePanel}
+						title={togglePanelLabel}
+						className={cx(
+							"omp-review-toggle no-drag omp-pressable flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]",
+							inspectorOpen && "bg-[var(--omp-selected-bg)] text-[var(--omp-text)]",
+						)}
+					>
+						<PanelRight size={14} />
+					</button>
+				)}
+			</div>
 		</header>
 	);
 }

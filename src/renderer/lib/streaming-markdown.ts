@@ -89,6 +89,42 @@ function listContentColumn(line: string): number | null {
 	return leadingColumns(line) + marker.length + 1;
 }
 
+interface StreamScanCheckpoint {
+	prefix: string;
+	offset: number;
+	blocks: StableMarkdownBlock[];
+}
+
+const MAX_SCAN_CHECKPOINTS = 8;
+const scanCheckpoints: StreamScanCheckpoint[] = [];
+
+function findScanCheckpoint(text: string): StreamScanCheckpoint | null {
+	for (let i = 0; i < scanCheckpoints.length; i++) {
+		const entry = scanCheckpoints[i]!;
+		if (text.length >= entry.offset && text.startsWith(entry.prefix)) {
+			if (i > 0) {
+				scanCheckpoints.splice(i, 1);
+				scanCheckpoints.unshift(entry);
+			}
+			return entry;
+		}
+	}
+	return null;
+}
+
+function saveScanCheckpoint(prefix: string, offset: number, blocks: readonly StableMarkdownBlock[]): void {
+	if (offset <= 0 || blocks.length === 0) return;
+	for (let i = 0; i < scanCheckpoints.length; i++) {
+		const existing = scanCheckpoints[i]!;
+		if (prefix.startsWith(existing.prefix) || existing.prefix.startsWith(prefix)) {
+			scanCheckpoints.splice(i, 1);
+			break;
+		}
+	}
+	scanCheckpoints.unshift({ prefix, offset, blocks: [...blocks] });
+	if (scanCheckpoints.length > MAX_SCAN_CHECKPOINTS) scanCheckpoints.pop();
+}
+
 /**
  * Split a growing Markdown stream into immutable blocks and one mutable tail.
  *
@@ -98,9 +134,12 @@ function listContentColumn(line: string): number | null {
  * remains cheap plain text until its structure is complete.
  */
 export function segmentStreamingMarkdown(text: string): StreamingMarkdownSegments {
-	const blocks: StableMarkdownBlock[] = [];
-	let blockStart = 0;
-	let offset = 0;
+	const hit = findScanCheckpoint(text);
+	const blocks: StableMarkdownBlock[] = hit ? [...hit.blocks] : [];
+	let blockStart = hit ? hit.offset : 0;
+	let offset = hit ? hit.offset : 0;
+	let lastCleanOffset = hit ? hit.offset : 0;
+	let lastCleanBlockCount = blocks.length;
 	let fence: FenceState | null = null;
 	let displayMath: "$$" | "\\]" | null = null;
 	const directiveOpen: number[] = [];
@@ -246,6 +285,24 @@ export function segmentStreamingMarkdown(text: string): StreamingMarkdownSegment
 		}
 
 		offset = end;
+		if (
+			blockStart === offset &&
+			fence === null &&
+			displayMath === null &&
+			directiveOpen.length === 0 &&
+			topDirectiveName === null &&
+			pendingGroup === null &&
+			listColumn === null &&
+			!sawFirstLine &&
+			pendingBoundary === null
+		) {
+			lastCleanOffset = offset;
+			lastCleanBlockCount = blocks.length;
+		}
+	}
+
+	if (lastCleanOffset > (hit?.offset ?? 0) && lastCleanBlockCount > 0) {
+		saveScanCheckpoint(text.slice(0, lastCleanOffset), lastCleanOffset, blocks.slice(0, lastCleanBlockCount));
 	}
 
 	return {

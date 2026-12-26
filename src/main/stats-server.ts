@@ -15,18 +15,29 @@ import { MAX_RESTART_ATTEMPTS, RestartBudget, type Revive } from "./stats-restar
 
 // Bind a private ephemeral port; separate GUI instances must not share an index or listener.
 const DEFAULT_PORT = 0;
+/** Shut down an idle stats server after 30 minutes with no dashboard reads. */
+export const DEFAULT_STATS_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+
+export interface StatsServerOptions {
+	/** Idle shutdown timeout in ms (0 disables auto-shutdown; default: 30 minutes). */
+	idleTimeoutMs?: number;
+}
 
 export class StatsServerManager extends EventEmitter {
 	#child: ChildProcess | null = null;
 	#budget = new RestartBudget();
 	#restartTimer: NodeJS.Timeout | null = null;
+	#idleTimer: NodeJS.Timeout | null = null;
+	#started = false;
 	#disposed = false;
 	#port = DEFAULT_PORT;
 	readonly #binaryPath: string;
+	readonly #idleTimeoutMs: number;
 
-	constructor(binaryPath: string) {
+	constructor(binaryPath: string, options?: StatsServerOptions) {
 		super();
 		this.#binaryPath = binaryPath;
+		this.#idleTimeoutMs = options?.idleTimeoutMs ?? DEFAULT_STATS_IDLE_TIMEOUT_MS;
 	}
 
 	get port(): number {
@@ -35,20 +46,60 @@ export class StatsServerManager extends EventEmitter {
 
 	start(): void {
 		if (this.#disposed) return;
+		this.#started = true;
+		if (this.#port > 0) this.#resetIdleTimer();
+		if (this.#child || this.#restartTimer) return;
 		this.#spawn();
+	}
+
+	/** Reset the idle shutdown timer whenever stats are accessed. */
+	touchActivity(): void {
+		if (this.#disposed) return;
+		if (this.#port > 0) {
+			this.#resetIdleTimer();
+		}
 	}
 
 	/**
 	 * Bring the server up because something now wants to read it. Without this,
 	 * a manager that spent its restart budget stays at port 0 for the rest of the
 	 * session and every dashboard read answers "not ready" forever.
+	 * When deferred cold-boot (or idle shutdown) has not spawned the server yet,
+	 * starts it immediately without consuming a crash-revive round.
 	 */
 	ensureRunning(): Revive {
 		if (this.#disposed) return "exhausted";
-		if (this.#child || this.#restartTimer) return "already-pending";
+		if (this.#child || this.#restartTimer) {
+			if (this.#port > 0) this.#resetIdleTimer();
+			return "already-pending";
+		}
+		if (!this.#started) {
+			this.#started = true;
+			this.#spawn();
+			return "scheduled";
+		}
 		const verdict = this.#budget.revive(Date.now());
-		if (verdict === "scheduled") this.#spawn();
+		if (verdict === "scheduled") {
+			this.#spawn();
+		}
 		return verdict;
+	}
+
+	#resetIdleTimer(): void {
+		this.#clearIdleTimer();
+		if (this.#disposed || this.#idleTimeoutMs <= 0) return;
+		this.#idleTimer = setTimeout(() => {
+			this.#idleTimer = null;
+			this.stop();
+		}, this.#idleTimeoutMs);
+		this.#idleTimer.unref?.();
+	}
+
+	#clearIdleTimer(): void {
+		if (this.#idleTimer) {
+			clearTimeout(this.#idleTimer);
+			this.#idleTimer = null;
+		}
 	}
 
 	#spawn(): void {
@@ -90,6 +141,7 @@ export class StatsServerManager extends EventEmitter {
 				portCaptured = true;
 				this.#port = Number(match[1]);
 				this.#budget.noteReady();
+				this.#resetIdleTimer();
 				console.log(`[stats-server] ready on http://localhost:${this.#port}`);
 				this.emit("ready", this.#port);
 				stdout = "";
@@ -123,6 +175,7 @@ export class StatsServerManager extends EventEmitter {
 		this.emit("exit", null);
 		const delay = this.#budget.nextDelay();
 		if (delay === null) {
+			this.#clearIdleTimer();
 			console.error(`[stats-server] failed after ${MAX_RESTART_ATTEMPTS} attempts: ${reason}`);
 			return;
 		}
@@ -133,14 +186,37 @@ export class StatsServerManager extends EventEmitter {
 		}, delay);
 	}
 
+	/**
+	 * Gracefully stop the stats server (e.g. after idle timeout) while allowing
+	 * future `ensureRunning()` calls to spawn a fresh instance on demand.
+	 */
+	stop(): void {
+		this.#clearIdleTimer();
+		if (this.#restartTimer) {
+			clearTimeout(this.#restartTimer);
+			this.#restartTimer = null;
+		}
+		this.#started = false;
+		const child = this.#child;
+		this.#child = null;
+		const hadPort = this.#port !== 0;
+		this.#port = 0;
+		if (child) {
+			child.kill("SIGTERM");
+			if (!this.#disposed && hadPort) this.emit("exit", 0);
+		}
+	}
+
 	kill(): void {
 		this.#disposed = true;
+		this.#clearIdleTimer();
 		if (this.#restartTimer) {
 			clearTimeout(this.#restartTimer);
 			this.#restartTimer = null;
 		}
 		const child = this.#child;
 		this.#child = null;
+		this.#port = 0;
 		child?.kill("SIGTERM");
 	}
 }

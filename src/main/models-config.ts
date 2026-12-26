@@ -13,7 +13,8 @@
  * upserts merge over the existing entry instead of replacing it, so a rich
  * hand-written config never loses data to a GUI edit.
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { type Document, isMap, parseDocument } from "yaml";
@@ -95,10 +96,35 @@ function isValidProviderId(id: string): boolean {
 	);
 }
 
-function readModelsFile(): ModelsFile {
-	const file = modelsPath();
-	if (!existsSync(file)) return { doc: parseDocument(""), providers: {} };
-	const doc = parseDocument(readFileSync(file, "utf8"));
+async function fileExists(target: string): Promise<boolean> {
+	try {
+		await fsp.access(target);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function resolveModelsPathAsync(): Promise<string> {
+	const dir = agentDir();
+	const yml = path.join(dir, "models.yml");
+	if (await fileExists(yml)) return yml;
+	const legacy = path.join(dir, "models.yaml");
+	return (await fileExists(legacy)) ? legacy : yml;
+}
+
+async function readModelsFile(): Promise<ModelsFile> {
+	const file = await resolveModelsPathAsync();
+	let raw: string;
+	try {
+		raw = await fsp.readFile(file, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+			return { doc: parseDocument(""), providers: {} };
+		}
+		throw error;
+	}
+	const doc = parseDocument(raw);
 	const issue = doc.errors[0] ?? doc.warnings[0];
 	if (doc.errors.length > 0) throw new Error(`${file}: ${issue?.message ?? "invalid YAML"}`);
 	const contents = doc.toJS();
@@ -110,23 +136,33 @@ function readModelsFile(): ModelsFile {
 }
 
 let tmpCounter = 0;
+let writeQueue: Promise<void> = Promise.resolve();
+
+function withWriteLock<R>(fn: () => Promise<R>): Promise<R> {
+	const run = writeQueue.then(fn, fn);
+	writeQueue = run.then(
+		() => {},
+		() => {},
+	);
+	return run;
+}
 
 /**
  * Swap the file in one step. The agent watches this path and live-reloads it,
  * so a truncate-then-write leaves a window where a concurrent read sees an empty
  * or half-written config — and a crash inside it destroys every provider.
  */
-function writeModelsFile(doc: Document): void {
-	const file = modelsPath();
-	mkdirSync(path.dirname(file), { recursive: true });
+async function writeModelsFile(doc: Document): Promise<void> {
+	const file = await resolveModelsPathAsync();
+	await fsp.mkdir(path.dirname(file), { recursive: true });
 	const tmp = `${file}.tmp-${process.pid}-${tmpCounter++}`;
 	try {
 		// models.yml holds plaintext custom provider apiKey values: enforce 0o600 permissions.
-		writeFileSync(tmp, String(doc), { encoding: "utf8", mode: 0o600 });
-		chmodSync(tmp, 0o600);
-		renameSync(tmp, file);
+		await fsp.writeFile(tmp, String(doc), { encoding: "utf8", mode: 0o600 });
+		await fsp.chmod(tmp, 0o600);
+		await fsp.rename(tmp, file);
 	} catch (error) {
-		rmSync(tmp, { force: true });
+		await fsp.rm(tmp, { force: true }).catch(() => {});
 		throw error;
 	}
 }
@@ -316,8 +352,8 @@ function toView(id: string, raw: unknown): CustomProviderView & { apiKey?: strin
 }
 
 /** List configured providers (custom + user overrides), apiKey masked. */
-export function listModelsProviders(): CustomProviderView[] {
-	const { providers } = readModelsFile();
+export async function listModelsProviders(): Promise<CustomProviderView[]> {
+	const { providers } = await readModelsFile();
 	return Object.entries(providers).map(([id, raw]) => {
 		const { apiKey: _secret, ...view } = toView(id, raw);
 		return view;
@@ -411,7 +447,7 @@ function validateModelNumbers(model: CustomProviderModelInput): void {
 
 /** Insert or update a custom provider. Keeps the stored apiKey unless the input
  * re-supplies one or sets `clearApiKey`. */
-export function upsertModelsProvider(input: CustomProviderInput): void {
+export async function upsertModelsProvider(input: CustomProviderInput): Promise<void> {
 	if (!isValidProviderId(input.id)) {
 		throw new Error(`Invalid provider id: "${input.id}"`);
 	}
@@ -430,116 +466,124 @@ export function upsertModelsProvider(input: CustomProviderInput): void {
 	if (BUILTIN_PROVIDERS.has(input.id)) {
 		throw new Error(`"${input.id}" is a built-in provider id; choose a distinct custom id.`);
 	}
-	const data = readModelsFile();
-	const existingRaw = Object.hasOwn(data.providers, input.id) ? data.providers[input.id] : undefined;
-	const existing = toView(input.id, existingRaw);
-	if (
-		input.type !== undefined &&
-		input.type !== "" &&
-		!(PROVIDER_ENDPOINT_TYPES as readonly string[]).includes(input.type) &&
-		input.type !== existing.type
-	) {
-		throw new Error(`Unsupported provider endpoint type: ${input.type}`);
-	}
-	const apiKey = input.clearApiKey
-		? undefined
-		: input.apiKey && input.apiKey.trim().length > 0
-			? input.apiKey.trim()
-			: existing.apiKey;
-	const entry: Record<string, unknown> =
-		existingRaw && typeof existingRaw === "object" ? { ...(existingRaw as Record<string, unknown>) } : {};
-	entry.baseUrl = input.baseUrl;
-	entry.api = input.api;
-	setOrDelete(entry, "type", input.type);
-	setOrDelete(entry, "apiKey", apiKey);
-	setOrDelete(entry, "auth", input.auth);
-	setOrDelete(entry, "authHeader", input.authHeader);
-	setOrDelete(entry, "headers", input.headers && Object.keys(input.headers).length > 0 ? input.headers : undefined);
-	if (input.clearDiscovery) delete entry.discovery;
-	else if (input.discovery) {
-		const previous =
-			entry.discovery && typeof entry.discovery === "object" ? (entry.discovery as Record<string, unknown>) : {};
-		const next =
-			previous.type === input.discovery.type ? { ...previous, ...input.discovery } : { ...input.discovery };
-		setOrDelete(next, "timeoutMs", input.discovery.timeoutMs);
-		entry.discovery = next;
-	}
-	setOrDelete(entry, "disableStrictTools", input.disableStrictTools);
-	setOrDelete(entry, "transport", input.transport);
-	// compat: merge extraBody into the existing compat object (other flags survive).
-	const compat =
-		entry.compat && typeof entry.compat === "object" ? { ...(entry.compat as Record<string, unknown>) } : {};
-	setOrDelete(
-		compat,
-		"extraBody",
-		input.extraBody && Object.keys(input.extraBody).length > 0 ? input.extraBody : undefined,
-	);
-	if (Object.keys(compat).length > 0) entry.compat = compat;
-	else delete entry.compat;
-	if (
-		customProviderNeedsApiKey({ auth: input.auth, hasApiKey: apiKey !== undefined, modelCount: input.models.length })
-	) {
-		throw new Error(
-			`"${input.id}" lists models but has no API key. Add a key, or set the auth mode to none for a server that needs no key.`,
+	await withWriteLock(async () => {
+		const data = await readModelsFile();
+		const existingRaw = Object.hasOwn(data.providers, input.id) ? data.providers[input.id] : undefined;
+		const existing = toView(input.id, existingRaw);
+		if (
+			input.type !== undefined &&
+			input.type !== "" &&
+			!(PROVIDER_ENDPOINT_TYPES as readonly string[]).includes(input.type) &&
+			input.type !== existing.type
+		) {
+			throw new Error(`Unsupported provider endpoint type: ${input.type}`);
+		}
+		const apiKey = input.clearApiKey
+			? undefined
+			: input.apiKey && input.apiKey.trim().length > 0
+				? input.apiKey.trim()
+				: existing.apiKey;
+		const entry: Record<string, unknown> =
+			existingRaw && typeof existingRaw === "object" ? { ...(existingRaw as Record<string, unknown>) } : {};
+		entry.baseUrl = input.baseUrl;
+		entry.api = input.api;
+		setOrDelete(entry, "type", input.type);
+		setOrDelete(entry, "apiKey", apiKey);
+		setOrDelete(entry, "auth", input.auth);
+		setOrDelete(entry, "authHeader", input.authHeader);
+		setOrDelete(entry, "headers", input.headers && Object.keys(input.headers).length > 0 ? input.headers : undefined);
+		if (input.clearDiscovery) delete entry.discovery;
+		else if (input.discovery) {
+			const previous =
+				entry.discovery && typeof entry.discovery === "object" ? (entry.discovery as Record<string, unknown>) : {};
+			const next =
+				previous.type === input.discovery.type ? { ...previous, ...input.discovery } : { ...input.discovery };
+			setOrDelete(next, "timeoutMs", input.discovery.timeoutMs);
+			entry.discovery = next;
+		}
+		setOrDelete(entry, "disableStrictTools", input.disableStrictTools);
+		setOrDelete(entry, "transport", input.transport);
+		// compat: merge extraBody into the existing compat object (other flags survive).
+		const compat =
+			entry.compat && typeof entry.compat === "object" ? { ...(entry.compat as Record<string, unknown>) } : {};
+		setOrDelete(
+			compat,
+			"extraBody",
+			input.extraBody && Object.keys(input.extraBody).length > 0 ? input.extraBody : undefined,
 		);
-	}
-	const mergedModels = input.models.map(m => mergeModel(entry.models, m));
-	const checkKind = (id: string, api: string | undefined, kind: unknown) => {
-		if (api && typeof kind === "string" && !modelApiSupportsKind(api, kind))
-			throw new Error(`${id}: protocol ${api} does not support model kind ${kind}`);
-	};
-	for (const model of mergedModels) checkKind(String(model.id), asString(model.api) ?? input.api, model.kind);
-	if (entry.modelOverrides && typeof entry.modelOverrides === "object") {
-		for (const [id, override] of Object.entries(entry.modelOverrides)) {
-			if (!override || typeof override !== "object") continue;
-			const model = mergedModels.find(model => model.id === id);
-			checkKind(id, asString(override.api) ?? (model && (asString(model.api) ?? input.api)), override.kind);
+		if (Object.keys(compat).length > 0) entry.compat = compat;
+		else delete entry.compat;
+		if (
+			customProviderNeedsApiKey({
+				auth: input.auth,
+				hasApiKey: apiKey !== undefined,
+				modelCount: input.models.length,
+			})
+		) {
+			throw new Error(
+				`"${input.id}" lists models but has no API key. Add a key, or set the auth mode to none for a server that needs no key.`,
+			);
 		}
-	}
-	entry.models = mergedModels;
-	if (existingRaw && typeof existingRaw === "object" && !Array.isArray(existingRaw)) {
-		const raw = existingRaw as Record<string, unknown>;
-		const view = toView(input.id, entry);
-		for (const key of new Set([...Object.keys(raw), ...Object.keys(entry)])) {
-			if (
-				key !== "discovery" &&
-				key !== "models" &&
-				key !== "compat" &&
-				key in existing &&
-				isDeepStrictEqual(Reflect.get(existing, key), Reflect.get(view, key))
-			)
-				continue;
-			if (isDeepStrictEqual(raw[key], entry[key])) continue;
-			if (key in entry) data.doc.setIn(["providers", input.id, key], entry[key]);
-			else data.doc.deleteIn(["providers", input.id, key]);
+		const mergedModels = input.models.map(m => mergeModel(entry.models, m));
+		const checkKind = (id: string, api: string | undefined, kind: unknown) => {
+			if (api && typeof kind === "string" && !modelApiSupportsKind(api, kind))
+				throw new Error(`${id}: protocol ${api} does not support model kind ${kind}`);
+		};
+		for (const model of mergedModels) checkKind(String(model.id), asString(model.api) ?? input.api, model.kind);
+		if (entry.modelOverrides && typeof entry.modelOverrides === "object") {
+			for (const [id, override] of Object.entries(entry.modelOverrides)) {
+				if (!override || typeof override !== "object") continue;
+				const model = mergedModels.find(model => model.id === id);
+				checkKind(id, asString(override.api) ?? (model && (asString(model.api) ?? input.api)), override.kind);
+			}
 		}
-	} else {
-		// Ensure root `providers` is a YAML map (handles empty `providers:`, `providers: null`, or non-map).
-		if (!isMap(data.doc.get("providers", true))) {
-			data.doc.set("providers", data.doc.createNode({}));
+		entry.models = mergedModels;
+		if (existingRaw && typeof existingRaw === "object" && !Array.isArray(existingRaw)) {
+			const raw = existingRaw as Record<string, unknown>;
+			const view = toView(input.id, entry);
+			for (const key of new Set([...Object.keys(raw), ...Object.keys(entry)])) {
+				if (
+					key !== "discovery" &&
+					key !== "models" &&
+					key !== "compat" &&
+					key in existing &&
+					isDeepStrictEqual(Reflect.get(existing, key), Reflect.get(view, key))
+				)
+					continue;
+				if (isDeepStrictEqual(raw[key], entry[key])) continue;
+				if (key in entry) data.doc.setIn(["providers", input.id, key], entry[key]);
+				else data.doc.deleteIn(["providers", input.id, key]);
+			}
+		} else {
+			// Ensure root `providers` is a YAML map (handles empty `providers:`, `providers: null`, or non-map).
+			if (!isMap(data.doc.get("providers", true))) {
+				data.doc.set("providers", data.doc.createNode({}));
+			}
+			data.doc.setIn(["providers", input.id], entry);
 		}
-		data.doc.setIn(["providers", input.id], entry);
-	}
-	writeModelsFile(data.doc);
+		await writeModelsFile(data.doc);
+	});
 }
 
 /** Delete a custom provider entry (built-ins cannot be removed here). */
-export function deleteModelsProvider(id: string): void {
+export async function deleteModelsProvider(id: string): Promise<void> {
 	if (!isValidProviderId(id)) {
 		throw new Error(`Invalid provider id: "${id}"`);
 	}
 	if (BUILTIN_PROVIDERS.has(id)) {
 		throw new Error(`"${id}" is a built-in provider and cannot be removed from the GUI.`);
 	}
-	const data = readModelsFile();
-	if (!Object.hasOwn(data.providers, id)) return;
-	data.doc.deleteIn(["providers", id]);
-	writeModelsFile(data.doc);
+	await withWriteLock(async () => {
+		const data = await readModelsFile();
+		if (!Object.hasOwn(data.providers, id)) return;
+		data.doc.deleteIn(["providers", id]);
+		await writeModelsFile(data.doc);
+	});
 }
 
 /** Read root `fallbackImageCountBudget` from models.yml (`null` = unset / Core default 5). */
-export function getFallbackImageCountBudget(): number | "off" | null {
-	const { doc } = readModelsFile();
+export async function getFallbackImageCountBudget(): Promise<number | "off" | null> {
+	const { doc } = await readModelsFile();
 	const raw = doc.get("fallbackImageCountBudget");
 	if (raw === "off") return "off";
 	if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 1) return raw;
@@ -547,19 +591,21 @@ export function getFallbackImageCountBudget(): number | "off" | null {
 }
 
 /** Write or clear root `fallbackImageCountBudget` in models.yml without disturbing providers. */
-export function setFallbackImageCountBudget(value: number | "off" | null): void {
+export async function setFallbackImageCountBudget(value: number | "off" | null): Promise<void> {
 	if (value !== null && value !== "off" && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1)) {
 		throw new Error("fallbackImageCountBudget must be 'off', a positive integer, or null.");
 	}
-	const { doc } = readModelsFile();
-	if (value === null) {
-		if (!isMap(doc.contents)) return;
-		doc.delete("fallbackImageCountBudget");
-	} else {
-		if (!isMap(doc.contents)) doc.contents = doc.createNode({});
-		doc.set("fallbackImageCountBudget", value);
-	}
-	writeModelsFile(doc);
+	await withWriteLock(async () => {
+		const { doc } = await readModelsFile();
+		if (value === null) {
+			if (!isMap(doc.contents)) return;
+			doc.delete("fallbackImageCountBudget");
+		} else {
+			if (!isMap(doc.contents)) doc.contents = doc.createNode({});
+			doc.set("fallbackImageCountBudget", value);
+		}
+		await writeModelsFile(doc);
+	});
 }
 
 /** Protocol options for the add-provider form (ApiSchema in models-config-schema). */

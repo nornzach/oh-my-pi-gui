@@ -63,7 +63,15 @@ afterEach(async () => {
 	await act(async () => root.unmount());
 	container.remove();
 	useToolsHubStore.getState().reset();
-	useUiStore.setState({ toolsOpen: false, workspacePage: null, providersOpen: false });
+	useUiStore.setState({
+		toolsOpen: false,
+		workspacePage: null,
+		workspaceReturnSettingsTab: null,
+		workspaceReturnBots: false,
+		settingsOpen: false,
+		botsOpen: false,
+		providersOpen: false,
+	});
 	if (initialOmp === undefined) delete ompWindow.omp;
 	else ompWindow.omp = initialOmp;
 });
@@ -93,5 +101,43 @@ describe("ToolsHub", () => {
 		await click(providers.querySelector("button"));
 		expect(useUiStore.getState().providersOpen).toBe(true);
 		expect(useToolsHubStore.getState().recentIds[0]).toBe("providers");
+	});
+
+	it("returns to the originating settings tab or bots surface via returnFromWorkspacePage", async () => {
+		useUiStore.setState({
+			settingsOpen: true,
+			settingsTab: "mcp",
+			botsOpen: false,
+			workspacePage: null,
+		});
+		useUiStore.getState().openTools();
+		await mount(<ToolsHub />);
+
+		const backFromSettings = container.querySelector('button[aria-label="Back to settings"]');
+		expect(backFromSettings).not.toBeNull();
+		await click(backFromSettings);
+		expect(useUiStore.getState()).toMatchObject({
+			workspacePage: null,
+			settingsOpen: true,
+			settingsTab: "mcp",
+		});
+
+		useUiStore.setState({ settingsOpen: false, botsOpen: true, workspacePage: null });
+		useUiStore.getState().openTools();
+		await act(async () =>
+			root.render(
+				<I18nProvider>
+					<ToolsHub />
+				</I18nProvider>,
+			),
+		);
+
+		const backFromBots = container.querySelector('button[aria-label="Back to bots"]');
+		expect(backFromBots).not.toBeNull();
+		await click(backFromBots);
+		expect(useUiStore.getState()).toMatchObject({
+			workspacePage: null,
+			botsOpen: true,
+		});
 	});
 });

@@ -20,11 +20,13 @@ import { useTabRpc } from "../../lib/tab-rpc";
  * read defensively below and degrade to "—" when unavailable.
  */
 
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
 	ArrowDown,
 	ArrowUp,
 	ArrowUpDown,
 	Check,
+	ChevronDown,
 	Film,
 	RefreshCw,
 	ScatterChart,
@@ -32,7 +34,8 @@ import {
 	Table2,
 	Volume2,
 } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { quotaPercentText } from "../../../shared/quotas";
 import type {
 	ModelInfo,
@@ -46,12 +49,18 @@ import type {
 } from "../../../shared/rpc-types";
 import { cx, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
+import { formatCost } from "../../lib/model-cost";
 import { limitRemainingFraction, remainingQuotaColor } from "../../lib/quota-rows";
 import { useModelStore } from "../../stores/model";
 import { useSessionStore } from "../../stores/session";
+import { useRuntimeTabId } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 import { Badge, Button, Modal, ProgressBar, Spinner } from "../common";
+import { isTopmostFloatingLayer, registerFloatingLayer } from "../common/dialog-layer";
 import { ModelFrontierChart } from "./ModelFrontierChart";
+
+export * from "../../lib/model-cost";
 
 // ============================================================================
 // Derived row + helpers
@@ -98,14 +107,6 @@ function tightestLimit(report: UsageReport): { limit: UsageLimit; fraction: numb
 		if (!best || fraction < best.fraction) best = { limit, fraction };
 	}
 	return best;
-}
-
-/** "$3" / "$0.15" / "$75" — trims insignificant zeros. */
-export function formatCost(perMillion: number): string {
-	const raw =
-		perMillion >= 100 ? perMillion.toFixed(0) : perMillion >= 1 ? perMillion.toFixed(2) : perMillion.toFixed(3);
-	const trimmed = raw.includes(".") ? raw.replace(/0+$/, "").replace(/\.$/, "") : raw;
-	return `$${trimmed}`;
 }
 
 function cmpNumber(a: number | null, b: number | null, dir: 1 | -1): number {
@@ -282,25 +283,453 @@ function RoleTag({ role, metadata }: { role: ModelRoleEntry; metadata?: ModelRol
 // Window
 // ============================================================================
 
+const MODEL_COMPARE_VIRTUALIZE_THRESHOLD = 40;
+const MAX_MODEL_COMPARE_SWR_ENTRIES = 16;
+
+interface CachedModelCompareFeeds {
+	roles: ModelRoleEntry[] | null;
+	roleMeta: ModelRoleMetadata[] | null;
+	usage: UsageReport[] | null;
+	keylessProviders: ReadonlySet<string>;
+}
+
+const modelCompareSwrCache = new Map<string, CachedModelCompareFeeds>();
+
+function modelCompareScopeKey(tabId: string | null, cwd: string): string {
+	return `${tabId ?? "__default__"}::${cwd}`;
+}
+
+function updateModelCompareSwrCache(key: string, patch: Partial<CachedModelCompareFeeds>): void {
+	const prev = modelCompareSwrCache.get(key) ?? {
+		roles: null,
+		roleMeta: null,
+		usage: null,
+		keylessProviders: new Set<string>(),
+	};
+	if (modelCompareSwrCache.has(key)) modelCompareSwrCache.delete(key);
+	modelCompareSwrCache.set(key, { ...prev, ...patch });
+	while (modelCompareSwrCache.size > MAX_MODEL_COMPARE_SWR_ENTRIES) {
+		const oldest = modelCompareSwrCache.keys().next().value;
+		if (oldest === undefined) break;
+		modelCompareSwrCache.delete(oldest);
+	}
+}
+
+interface RoleMenuPosition {
+	top?: number;
+	bottom?: number;
+	right: number;
+	maxHeight: number;
+}
+
+function RoleMultiSelect({
+	row,
+	assignableRolesList,
+	metaById,
+	roleNameOf,
+	busy,
+	rolesLoaded,
+	sidecarReady,
+	onToggleRole,
+	onClearRoles,
+}: {
+	row: Row;
+	assignableRolesList: ModelRoleEntry[];
+	metaById: ReadonlyMap<string, ModelRoleMetadata>;
+	roleNameOf: (roleId: string) => string;
+	busy: boolean;
+	rolesLoaded: boolean;
+	sidecarReady: boolean;
+	onToggleRole: (row: Row, roleId: string, assign: boolean) => void;
+	onClearRoles: (row: Row) => void;
+}) {
+	const t = useT();
+	const [open, setOpen] = useState(false);
+	const [pos, setPos] = useState<RoleMenuPosition | null>(null);
+	const triggerRef = useRef<HTMLButtonElement>(null);
+	const menuRef = useRef<HTMLDivElement>(null);
+	const disabled = busy || !rolesLoaded || !sidecarReady || assignableRolesList.length === 0;
+	const assignedIds = useMemo(() => new Set(row.roles.map(role => role.id)), [row.roles]);
+
+	const closeMenu = useCallback(() => setOpen(false), []);
+
+	useLayoutEffect(() => {
+		if (!open) {
+			setPos(null);
+			return;
+		}
+		const rect =
+			typeof triggerRef.current?.getBoundingClientRect === "function"
+				? triggerRef.current.getBoundingClientRect()
+				: { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
+		const vw = window.innerWidth || 1024;
+		const vh = window.innerHeight || 768;
+		const gap = 4;
+		const spaceBelow = vh - rect.bottom - gap - 8;
+		const spaceAbove = rect.top - gap - 8;
+		const openAbove = spaceBelow < 160 && spaceAbove > spaceBelow;
+		const right = Math.max(8, vw - rect.right);
+		setPos(
+			openAbove
+				? { bottom: vh - rect.top + gap, right, maxHeight: Math.min(260, Math.max(120, spaceAbove)) }
+				: { top: rect.bottom + gap, right, maxHeight: Math.min(260, Math.max(120, spaceBelow)) },
+		);
+	}, [open]);
+
+	const menuVisible = open && pos !== null;
+
+	useEffect(() => {
+		if (!menuVisible) return;
+		const unregister = registerFloatingLayer(menuRef.current, triggerRef.current, closeMenu);
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.defaultPrevented || isImeKeyEvent(event)) return;
+			if (event.key !== "Escape") return;
+			if (!isTopmostFloatingLayer(menuRef.current)) return;
+			event.preventDefault();
+			event.stopImmediatePropagation();
+			event.stopPropagation();
+			closeMenu();
+			triggerRef.current?.focus();
+		};
+		const onPointerDown = (event: PointerEvent) => {
+			const target = event.target as Node | null;
+			if (menuRef.current?.contains(target) || triggerRef.current?.contains(target)) return;
+			closeMenu();
+		};
+		const onScroll = (event: Event) => {
+			const target = event.target as Node | null;
+			if (target && menuRef.current?.contains(target)) return;
+			closeMenu();
+		};
+		document.addEventListener("keydown", onKeyDown, true);
+		document.addEventListener("pointerdown", onPointerDown, true);
+		window.addEventListener("scroll", onScroll, true);
+		window.addEventListener("resize", closeMenu);
+		return () => {
+			unregister();
+			document.removeEventListener("keydown", onKeyDown, true);
+			document.removeEventListener("pointerdown", onPointerDown, true);
+			window.removeEventListener("scroll", onScroll, true);
+			window.removeEventListener("resize", closeMenu);
+		};
+	}, [menuVisible, closeMenu]);
+
+	const triggerLabel =
+		row.roles.length === 0
+			? t("modelCompare.noRole")
+			: row.roles.length === 1
+				? roleNameOf(row.roles[0]!.id)
+				: `${roleNameOf(row.roles[0]!.id)} +${row.roles.length - 1}`;
+
+	return (
+		<>
+			<button
+				ref={triggerRef}
+				aria-expanded={open}
+				aria-haspopup="menu"
+				aria-label={t("modelCompare.assignRole")}
+				className={cx(
+					"inline-flex h-6 max-w-[150px] items-center gap-1 rounded border border-(--omp-border-muted) bg-(--omp-input-bg) px-1.5 text-omp-xs transition-colors hover:border-(--omp-border-strong) focus:border-(--omp-border-accent) focus:outline-none disabled:cursor-not-allowed disabled:opacity-45",
+					row.roles.length > 0 ? "text-(--omp-text)" : "text-(--omp-muted)",
+				)}
+				disabled={disabled}
+				onClick={() => setOpen(prev => !prev)}
+				title={!sidecarReady ? t("modelCompare.notConnected") : t("modelCompare.assignRole")}
+				type="button"
+			>
+				<span className="min-w-0 truncate">{triggerLabel}</span>
+				<ChevronDown aria-hidden="true" className="shrink-0 opacity-70" size={11} />
+			</button>
+			{menuVisible &&
+				createPortal(
+					<div
+						ref={menuRef}
+						aria-label={t("modelCompare.assignRole")}
+						className="fixed z-[130] min-w-[190px] overflow-y-auto rounded-lg border border-(--omp-modal-border) bg-(--omp-modal-bg) p-1 shadow-(--omp-shadow-lg)"
+						data-floating-portal=""
+						data-owns-escape=""
+						onClick={event => event.stopPropagation()}
+						role="menu"
+						style={{
+							top: pos.top,
+							bottom: pos.bottom,
+							right: pos.right,
+							maxHeight: pos.maxHeight,
+						}}
+					>
+						{assignableRolesList.map(role => {
+							const assigned = assignedIds.has(role.id);
+							const metadata = metaById.get(role.id);
+							const tag = metadata?.tag ?? role.tag;
+							return (
+								<button
+									key={role.id}
+									aria-checked={assigned}
+									className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-omp-xs text-(--omp-text) transition-colors hover:bg-(--omp-bg-tertiary) disabled:opacity-45"
+									disabled={busy || !sidecarReady}
+									onClick={() => onToggleRole(row, role.id, !assigned)}
+									role="menuitemcheckbox"
+									type="button"
+								>
+									<span
+										aria-hidden="true"
+										className={cx(
+											"flex size-3.5 shrink-0 items-center justify-center rounded border",
+											assigned
+												? "border-(--omp-accent) bg-(--omp-selected-bg) text-(--omp-accent)"
+												: "border-(--omp-border-muted) text-transparent",
+										)}
+									>
+										<Check size={10} />
+									</span>
+									<span className="min-w-0 flex-1 truncate">{roleNameOf(role.id)}</span>
+									{tag && <RoleTag metadata={metadata} role={role} />}
+								</button>
+							);
+						})}
+						{row.roles.length > 0 && (
+							<>
+								<div className="my-1 border-t border-(--omp-border-muted)" role="separator" />
+								<button
+									className="flex w-full items-center justify-center rounded-md px-2 py-1 text-omp-xs text-(--omp-muted) transition-colors hover:bg-(--omp-bg-tertiary) hover:text-(--omp-text) disabled:opacity-45"
+									disabled={busy || !sidecarReady}
+									onClick={() => {
+										onClearRoles(row);
+										closeMenu();
+									}}
+									role="menuitem"
+									type="button"
+								>
+									{t("common.clear")}
+								</button>
+							</>
+						)}
+					</div>,
+					document.body,
+				)}
+		</>
+	);
+}
+
+interface ModelCompareTableRowProps {
+	row: Row;
+	index?: number;
+	measureRef?: (node: Element | null) => void;
+	active: boolean;
+	busy: boolean;
+	anyBusy: boolean;
+	sidecarReady: boolean;
+	rolesLoaded: boolean;
+	assignableRolesList: ModelRoleEntry[];
+	metaById: ReadonlyMap<string, ModelRoleMetadata>;
+	roleNameOf: (roleId: string) => string;
+	onAssignSession: (row: Row) => void;
+	onToggleRole: (row: Row, roleId: string, assign: boolean) => void;
+	onClearRoles: (row: Row) => void;
+}
+
+const ModelCompareTableRow = memo(function ModelCompareTableRow({
+	row,
+	index,
+	measureRef,
+	active,
+	busy,
+	anyBusy,
+	sidecarReady,
+	rolesLoaded,
+	assignableRolesList,
+	metaById,
+	roleNameOf,
+	onAssignSession,
+	onToggleRole,
+	onClearRoles,
+}: ModelCompareTableRowProps) {
+	const t = useT();
+	const blocked = active ? null : unusableReason(row);
+	return (
+		<tr
+			data-index={index}
+			ref={measureRef}
+			className={cx(
+				"border-b border-(--omp-border-muted) transition-colors last:border-b-0",
+				blocked ? "cursor-not-allowed opacity-60" : "cursor-pointer hover:bg-(--omp-bg-tertiary)",
+				active && "bg-(--omp-selected-bg)",
+			)}
+			onClick={() => onAssignSession(row)}
+			title={
+				blocked
+					? t(blocked === "disabled" ? "modelCompare.blockedDisabled" : "modelCompare.blockedNoAuth")
+					: t("modelCompare.useHint")
+			}
+		>
+			<td className={cx("border-l-2 px-3 py-2", active ? "border-(--omp-accent)" : "border-transparent")}>
+				<div className="flex items-center gap-2">
+					<span className="font-medium whitespace-nowrap text-(--omp-text)">{row.providerName}</span>
+					<AuthBadge row={row} t={t} />
+					{row.disabled && <Badge variant="warning">{t("providers.badge.disabled")}</Badge>}
+				</div>
+			</td>
+			<td className="max-w-[260px] px-3 py-2">
+				<div className="flex min-w-0 flex-col">
+					<div className="flex items-center gap-1.5">
+						<span className="truncate font-mono text-omp-sm text-(--omp-text)">{row.id}</span>
+						{active && (
+							<Badge dot variant="info">
+								{t("modelCompare.current")}
+							</Badge>
+						)}
+						{row.supportsAudio && (
+							<span
+								role="img"
+								aria-label={t("modelPicker.badge.audioHint")}
+								className="inline-flex shrink-0 items-center gap-0.5 text-omp-xxs text-(--omp-muted)"
+								title={t("modelPicker.badge.audioHint")}
+							>
+								<Volume2 aria-hidden="true" size={11} />
+							</span>
+						)}
+						{row.supportsVideo && (
+							<span
+								role="img"
+								aria-label={t("modelPicker.badge.videoHint")}
+								className="inline-flex shrink-0 items-center gap-0.5 text-omp-xxs text-(--omp-muted)"
+								title={t("modelPicker.badge.videoHint")}
+							>
+								<Film aria-hidden="true" size={11} />
+							</span>
+						)}
+					</div>
+					{row.name && <span className="truncate text-omp-xs text-(--omp-dim)">{row.name}</span>}
+				</div>
+			</td>
+			<td className="px-3 py-2 text-right whitespace-nowrap tabular-nums">
+				{row.contextWindow !== null ? (
+					<span className="text-(--omp-text)">{formatTokens(row.contextWindow)}</span>
+				) : (
+					<span className="text-(--omp-dim)">—</span>
+				)}
+			</td>
+			<td className="px-3 py-2 text-right whitespace-nowrap tabular-nums">
+				{row.pricingStatus === "included" ? (
+					<span className="inline-flex items-baseline justify-end gap-1.5">
+						{row.costIn !== null && row.costOut !== null && (row.costIn > 0 || row.costOut > 0) && (
+							<span className="line-through text-(--omp-dim)">
+								{formatCost(row.costIn)} / {formatCost(row.costOut)}
+							</span>
+						)}
+						<span className="text-(--omp-success)">({t("modelCompare.included")})</span>
+					</span>
+				) : row.costIn !== null && row.costOut !== null ? (
+					row.costIn === 0 &&
+					row.costOut === 0 &&
+					row.pricingStatus !== "unknown" &&
+					row.pricingStatus !== "variable" ? (
+						<span className="text-(--omp-success)">{t("modelCompare.free")}</span>
+					) : row.costIn === 0 && row.costOut === 0 ? (
+						<span className="text-(--omp-dim)">—</span>
+					) : (
+						<span className="text-(--omp-text)">
+							{formatCost(row.costIn)}
+							<span className="text-(--omp-dim)"> / </span>
+							{formatCost(row.costOut)}
+						</span>
+					)
+				) : (
+					<span className="text-(--omp-dim)">—</span>
+				)}
+			</td>
+			<td className="min-w-[110px] px-3 py-2">
+				{row.quota ? (
+					<span
+						className="block"
+						title={`${row.quota.limit.label}${row.quota.limit.windowLabel ? ` · ${row.quota.limit.windowLabel}` : ""}`}
+					>
+						<ProgressBar
+							height={4}
+							value={row.quota.fraction}
+							color={remainingQuotaColor(row.quota.fraction)}
+							valueText={quotaPercentText(row.quota.fraction)}
+						/>
+					</span>
+				) : (
+					<span className="text-(--omp-dim)">—</span>
+				)}
+			</td>
+			<td className="px-3 py-2">
+				<div className="flex flex-wrap items-center gap-1">
+					{row.roles.map(role => (
+						<RoleTag key={role.id} metadata={metaById.get(role.id)} role={role} />
+					))}
+					{row.roles.length === 0 && <span className="text-(--omp-dim)">—</span>}
+				</div>
+			</td>
+			<td className="px-3 py-2" onClick={event => event.stopPropagation()}>
+				<div className="flex items-center justify-end gap-1.5">
+					<RoleMultiSelect
+						assignableRolesList={assignableRolesList}
+						busy={busy}
+						metaById={metaById}
+						onClearRoles={onClearRoles}
+						onToggleRole={onToggleRole}
+						roleNameOf={roleNameOf}
+						rolesLoaded={rolesLoaded}
+						row={row}
+						sidecarReady={sidecarReady}
+					/>
+					{active ? (
+						<span className="flex h-6 w-6 items-center justify-center text-(--omp-accent)">
+							<Check size={14} />
+						</span>
+					) : (
+						<Button
+							disabled={!sidecarReady || anyBusy || blocked !== null}
+							icon={<Check size={12} />}
+							loading={busy}
+							onClick={() => onAssignSession(row)}
+							size="sm"
+							title={!sidecarReady ? t("modelCompare.notConnected") : undefined}
+							variant="ghost"
+						>
+							{t("modelCompare.use")}
+						</Button>
+					)}
+				</div>
+			</td>
+		</tr>
+	);
+});
+
 export interface ModelCompareProps {
 	open: boolean;
 	onClose: () => void;
 }
 
 export function ModelCompare({ open, onClose }: ModelCompareProps) {
+	if (!open) return null;
+	return <ModelCompareOpen onClose={onClose} open={open} />;
+}
+
+function ModelCompareOpen({ open, onClose }: ModelCompareProps) {
 	const tabRpc = useTabRpc();
+	const tabId = useRuntimeTabId();
 	const t = useT();
 	const sidecarReady = useSessionStore(s => s.status) === "ready";
+	const cwd = useSessionStore(s => s.cwd);
+	const scopeKey = modelCompareScopeKey(tabId, cwd);
+	const initialFeeds = modelCompareSwrCache.get(scopeKey);
 	const current = useModelStore(s => s.model);
 	const models = useModelStore(s => s.availableModels);
 	const providers = useModelStore(s => s.providers);
 	const refreshProviders = useModelStore(s => s.refreshProviders);
 
-	const [roles, setRoles] = useState<ModelRoleEntry[] | null>(null);
-	const [roleMeta, setRoleMeta] = useState<ModelRoleMetadata[] | null>(null);
-	const [usage, setUsage] = useState<UsageReport[] | null>(null);
-	const [keylessProviders, setKeylessProviders] = useState<ReadonlySet<string>>(() => new Set());
+	const [roles, setRoles] = useState<ModelRoleEntry[] | null>(() => initialFeeds?.roles ?? null);
+	const [roleMeta, setRoleMeta] = useState<ModelRoleMetadata[] | null>(() => initialFeeds?.roleMeta ?? null);
+	const [usage, setUsage] = useState<UsageReport[] | null>(() => initialFeeds?.usage ?? null);
+	const [keylessProviders, setKeylessProviders] = useState<ReadonlySet<string>>(
+		() => initialFeeds?.keylessProviders ?? new Set(),
+	);
 	const [loading, setLoading] = useState(false);
+	const [hasLoaded, setHasLoaded] = useState(false);
 	const [fatalError, setFatalError] = useState<string | null>(null);
 	const [failedSections, setFailedSections] = useState<string[]>([]);
 	const [query, setQuery] = useState("");
@@ -310,80 +739,146 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 	const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: "provider", dir: 1 });
 	const [busyKey, setBusyKey] = useState<string | null>(null);
 	const loadSeqRef = useRef(0);
-
-	const load = useCallback(async () => {
-		const seq = ++loadSeqRef.current;
-		setLoading(true);
+	const tableScrollRef = useRef<HTMLDivElement>(null);
+	const [activeScopeKey, setActiveScopeKey] = useState(scopeKey);
+	if (scopeKey !== activeScopeKey) {
+		setActiveScopeKey(scopeKey);
+		const nextFeeds = modelCompareSwrCache.get(scopeKey);
+		setRoles(nextFeeds?.roles ?? null);
+		setRoleMeta(nextFeeds?.roleMeta ?? null);
+		setUsage(nextFeeds?.usage ?? null);
+		setKeylessProviders(nextFeeds?.keylessProviders ?? new Set());
+		setHasLoaded(false);
 		setFatalError(null);
 		setFailedSections([]);
-		if (!sidecarReady) {
-			setFatalError(t("modelCompare.notConnected"));
+		setProviderFilter("all");
+	}
+
+	const load = useCallback(
+		async (forceRefresh = false) => {
+			const seq = ++loadSeqRef.current;
+			setLoading(true);
+			setFatalError(null);
+			setFailedSections([]);
+			if (!sidecarReady) {
+				setFatalError(t("modelCompare.notConnected"));
+				setHasLoaded(true);
+				setLoading(false);
+				return;
+			}
+			// Non-forced on open paints cached models on frame 0 while revalidating;
+			// manual Refresh / Retry passes forceRefresh=true. Commit each feed
+			// incrementally so slow network quota checks (`getUsage`) never block
+			// the catalog table, roles, or keyless provider badges.
+			const catalogP = refreshProviders(forceRefresh);
+			const rolesP = tabRpc.getModelRoles();
+			const metaP = tabRpc.getModelRoleMetadata();
+			const usageP = tabRpc.getUsage();
+			const customP = window.omp?.models?.listProviders ? window.omp.models.listProviders() : Promise.resolve([]);
+
+			const targetScopeKey = scopeKey;
+			void customP
+				.then(list => {
+					if (loadSeqRef.current !== seq || !Array.isArray(list)) return;
+					const keyless = new Set(list.filter(cfg => !cfg.builtin && cfg.auth === "none").map(cfg => cfg.id));
+					setKeylessProviders(keyless);
+					updateModelCompareSwrCache(targetScopeKey, { keylessProviders: keyless });
+				})
+				.catch(() => {});
+
+			void rolesP
+				.then(res => {
+					if (loadSeqRef.current !== seq) return;
+					if (res.success) {
+						const nextRoles = (res.data as ModelRolesResult | undefined)?.roles ?? [];
+						setRoles(nextRoles);
+						updateModelCompareSwrCache(targetScopeKey, { roles: nextRoles });
+					}
+				})
+				.catch(() => {});
+
+			void metaP
+				.then(res => {
+					if (loadSeqRef.current !== seq) return;
+					if (res.success) {
+						const nextMeta = (res.data as { roles?: ModelRoleMetadata[] } | undefined)?.roles ?? [];
+						setRoleMeta(nextMeta);
+						updateModelCompareSwrCache(targetScopeKey, { roleMeta: nextMeta });
+					}
+				})
+				.catch(() => {});
+
+			void usageP
+				.then(res => {
+					if (loadSeqRef.current !== seq) return;
+					if (res.success) {
+						const nextUsage = (res.data as UsageResult | undefined)?.reports ?? [];
+						setUsage(nextUsage);
+						updateModelCompareSwrCache(targetScopeKey, { usage: nextUsage });
+					}
+				})
+				.catch(() => {});
+
+			void catalogP
+				.then(() => {
+					if (loadSeqRef.current !== seq) return;
+					setHasLoaded(true);
+				})
+				.catch(() => {});
+
+			const [catalogR, rolesR, metaR, usageR] = await Promise.allSettled([catalogP, rolesP, metaP, usageP, customP]);
+			if (loadSeqRef.current !== seq) return;
+			const failed: string[] = [];
+
+			if (catalogR.status === "rejected") {
+				setFatalError(
+					catalogR.reason instanceof Error
+						? catalogR.reason.message
+						: String(catalogR.reason ?? t("modelCompare.unknownError")),
+				);
+			}
+
+			if (!(rolesR.status === "fulfilled" && rolesR.value.success)) {
+				setRoles(null);
+				failed.push("roles");
+			}
+
+			if (!(metaR.status === "fulfilled" && metaR.value.success)) {
+				setRoleMeta(null);
+			}
+
+			if (!(usageR.status === "fulfilled" && usageR.value.success)) {
+				setUsage(null);
+				failed.push("usage");
+			}
+
+			setFailedSections(failed);
+			setHasLoaded(true);
 			setLoading(false);
-			return;
-		}
-		// One forced read for both catalog columns: models and providers must come
-		// from the same generation, and a non-forced one is satisfied by a
-		// still-fresh cache row after a credential or models.yml change.
-		const [catalogR, rolesR, metaR, usageR, customR] = await Promise.allSettled([
-			refreshProviders(true),
-			tabRpc.getModelRoles(),
-			tabRpc.getModelRoleMetadata(),
-			tabRpc.getUsage(),
-			window.omp?.models?.listProviders ? window.omp.models.listProviders() : Promise.resolve([]),
-		]);
-		if (loadSeqRef.current !== seq) return;
-		if (customR.status === "fulfilled" && Array.isArray(customR.value)) {
-			setKeylessProviders(
-				new Set(customR.value.filter(cfg => !cfg.builtin && cfg.auth === "none").map(cfg => cfg.id)),
-			);
-		}
-		const failed: string[] = [];
-
-		if (catalogR.status === "rejected") {
-			setFatalError(
-				catalogR.reason instanceof Error
-					? catalogR.reason.message
-					: String(catalogR.reason ?? t("modelCompare.unknownError")),
-			);
-		}
-
-		if (rolesR.status === "fulfilled" && rolesR.value.success) {
-			setRoles((rolesR.value.data as ModelRolesResult | undefined)?.roles ?? []);
-		} else {
-			setRoles(null);
-			failed.push("roles");
-		}
-
-		if (metaR.status === "fulfilled" && metaR.value.success) {
-			setRoleMeta((metaR.value.data as { roles?: ModelRoleMetadata[] } | undefined)?.roles ?? []);
-		} else {
-			setRoleMeta(null);
-		}
-
-		if (usageR.status === "fulfilled" && usageR.value.success) {
-			setUsage((usageR.value.data as UsageResult | undefined)?.reports ?? []);
-		} else {
-			setUsage(null);
-			failed.push("usage");
-		}
-
-		setFailedSections(failed);
-		setLoading(false);
-	}, [sidecarReady, t, refreshProviders, tabRpc.getModelRoles, tabRpc.getUsage, tabRpc.getModelRoleMetadata]);
+		},
+		[scopeKey, sidecarReady, t, refreshProviders, tabRpc.getModelRoles, tabRpc.getUsage, tabRpc.getModelRoleMetadata],
+	);
 
 	useEffect(() => {
-		if (open) void load();
-	}, [open, load]);
+		void load(false);
+		return () => {
+			loadSeqRef.current += 1;
+		};
+	}, [load]);
 
 	const reloadRoles = useCallback(async () => {
 		if (!sidecarReady) return;
 		try {
 			const res = await tabRpc.getModelRoles();
-			if (res.success) setRoles((res.data as ModelRolesResult | undefined)?.roles ?? []);
+			if (res.success) {
+				const nextRoles = (res.data as ModelRolesResult | undefined)?.roles ?? [];
+				setRoles(nextRoles);
+				updateModelCompareSwrCache(scopeKey, { roles: nextRoles });
+			}
 		} catch {
 			/* keep stale role list; the next full load retries */
 		}
-	}, [sidecarReady, tabRpc.getModelRoles]);
+	}, [scopeKey, sidecarReady, tabRpc.getModelRoles]);
 
 	const metaById = useMemo(() => new Map((roleMeta ?? []).map(m => [m.id, m])), [roleMeta]);
 
@@ -452,20 +947,17 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 		[busyKey, isCurrent, sidecarReady, t, tabRpc.setModel],
 	);
 
-	const assignRole = useCallback(
-		async (row: Row, roleId: string) => {
-			const currentRoleId = row.roles[0]?.id ?? "";
-			if (!sidecarReady || roleId === currentRoleId || busyKey !== null) return;
+	const toggleRole = useCallback(
+		async (row: Row, roleId: string, assign: boolean) => {
+			if (!sidecarReady || busyKey !== null) return;
 			setBusyKey(row.key);
 			try {
-				const res = roleId
-					? await tabRpc.setModelRole(roleId, row.key)
-					: await tabRpc.setModelRole(currentRoleId, null);
+				const res = assign ? await tabRpc.setModelRole(roleId, row.key) : await tabRpc.setModelRole(roleId, null);
 				if (res.success) {
 					const receipt = res.data as { savedToPreset?: string; savedToSession?: boolean } | undefined;
-					const message = roleId
+					const message = assign
 						? t("modelCompare.roleSet", { role: roleId, model: row.key })
-						: t("modelCompare.roleCleared", { role: currentRoleId });
+						: t("modelCompare.roleCleared", { role: roleId });
 					if (receipt?.savedToPreset) {
 						toast({
 							variant: "info",
@@ -485,6 +977,50 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 				} else {
 					toast({ variant: "error", title: t("modelCompare.roleFailed"), message: res.error });
 				}
+			} catch (cause) {
+				toast({ variant: "error", title: t("modelCompare.roleFailed"), message: String(cause) });
+			} finally {
+				setBusyKey(null);
+			}
+		},
+		[busyKey, reloadRoles, sidecarReady, t, tabRpc.setModelRole],
+	);
+
+	const clearRoles = useCallback(
+		async (row: Row) => {
+			if (!sidecarReady || busyKey !== null || row.roles.length === 0) return;
+			setBusyKey(row.key);
+			const roleIds = row.roles.map(role => role.id);
+			try {
+				let lastReceipt: { savedToPreset?: string; savedToSession?: boolean } | undefined;
+				let clearedAny = false;
+				for (const roleId of roleIds) {
+					const res = await tabRpc.setModelRole(roleId, null);
+					if (!res.success) {
+						toast({ variant: "error", title: t("modelCompare.roleFailed"), message: res.error });
+						if (clearedAny) await reloadRoles();
+						return;
+					}
+					clearedAny = true;
+					lastReceipt = res.data as { savedToPreset?: string; savedToSession?: boolean } | undefined;
+				}
+				const message = t("modelCompare.roleCleared", { role: roleIds.join(", ") });
+				if (lastReceipt?.savedToPreset) {
+					toast({
+						variant: "info",
+						title: message,
+						message: t("modelRoles.presets.sessionLocalNote", { preset: lastReceipt.savedToPreset }),
+					});
+				} else if (lastReceipt?.savedToSession) {
+					toast({
+						variant: "info",
+						title: message,
+						message: t("modelRoles.sessionOnlyNote"),
+					});
+				} else {
+					toast({ variant: "success", message });
+				}
+				await reloadRoles();
 			} catch (cause) {
 				toast({ variant: "error", title: t("modelCompare.roleFailed"), message: String(cause) });
 			} finally {
@@ -546,19 +1082,49 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 		[assignSession, isCurrent, t, visibleRowByKey],
 	);
 
+	const handleAssignSessionRow = useCallback(
+		(row: Row) => {
+			void assignSession(row);
+		},
+		[assignSession],
+	);
+
+	const handleToggleRoleRow = useCallback(
+		(row: Row, roleId: string, assign: boolean) => {
+			void toggleRole(row, roleId, assign);
+		},
+		[toggleRole],
+	);
+
+	const handleClearRolesRow = useCallback(
+		(row: Row) => {
+			void clearRoles(row);
+		},
+		[clearRoles],
+	);
+
+	const shouldVirtualizeTable = viewMode === "table" && visibleRows.length >= MODEL_COMPARE_VIRTUALIZE_THRESHOLD;
+	const rowVirtualizer = useVirtualizer({
+		count: shouldVirtualizeTable ? visibleRows.length : 0,
+		getScrollElement: () => tableScrollRef.current,
+		estimateSize: () => 45,
+		overscan: 12,
+		initialRect: { width: 1024, height: 640 },
+	});
+
 	let body: ReactNode;
-	if (fatalError !== null) {
+	if (fatalError !== null && models.length === 0) {
 		body = (
 			<div className="flex flex-1 flex-col items-center justify-center gap-3 py-12">
 				<span className="text-omp-xs text-(--omp-error)">
 					{t("modelCompare.modelsFailed")}: {fatalError}
 				</span>
-				<Button icon={<RefreshCw size={12} />} onClick={() => void load()} size="sm" variant="secondary">
+				<Button icon={<RefreshCw size={12} />} onClick={() => void load(true)} size="sm" variant="secondary">
 					{t("modelCompare.retry")}
 				</Button>
 			</div>
 		);
-	} else if (loading && models.length === 0) {
+	} else if ((loading || (open && sidecarReady && !hasLoaded && fatalError === null)) && models.length === 0) {
 		body = (
 			<div className="flex flex-1 items-center justify-center py-16">
 				<Spinner />
@@ -579,8 +1145,16 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 	} else if (viewMode === "frontier") {
 		body = <ModelFrontierChart rows={frontierRows} onSelectRow={handleFrontierSelect} />;
 	} else {
+		const virtualItems = shouldVirtualizeTable ? rowVirtualizer.getVirtualItems() : [];
+		const totalSize = shouldVirtualizeTable ? rowVirtualizer.getTotalSize() : 0;
+		const paddingTop = virtualItems.length > 0 ? (virtualItems[0]?.start ?? 0) : 0;
+		const paddingBottom =
+			virtualItems.length > 0 ? Math.max(0, totalSize - (virtualItems[virtualItems.length - 1]?.end ?? 0)) : 0;
 		body = (
-			<div className="min-h-0 flex-1 overflow-auto rounded-lg border border-(--omp-border-muted)">
+			<div
+				ref={tableScrollRef}
+				className="min-h-0 flex-1 overflow-auto rounded-lg border border-(--omp-border-muted)"
+			>
 				<table className="w-full border-collapse text-left text-omp-md">
 					<thead
 						className={
@@ -617,178 +1191,63 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 						</tr>
 					</thead>
 					<tbody>
-						{visibleRows.map(row => {
-							const active = isCurrent(row);
-							const busy = busyKey === row.key;
-							const blocked = active ? null : unusableReason(row);
-							return (
-								<tr
-									className={cx(
-										"border-b border-(--omp-border-muted) transition-colors last:border-b-0",
-										blocked ? "cursor-not-allowed opacity-60" : "cursor-pointer hover:bg-(--omp-bg-tertiary)",
-										active && "bg-(--omp-selected-bg)",
-									)}
+						{shouldVirtualizeTable ? (
+							<>
+								{paddingTop > 0 && (
+									<tr aria-hidden="true">
+										<td colSpan={7} style={{ height: `${paddingTop}px`, padding: 0, border: 0 }} />
+									</tr>
+								)}
+								{virtualItems.map(virtualRow => {
+									const row = visibleRows[virtualRow.index];
+									if (!row) return null;
+									return (
+										<ModelCompareTableRow
+											key={row.key}
+											active={isCurrent(row)}
+											anyBusy={busyKey !== null}
+											assignableRolesList={assignableRoles(row)}
+											busy={busyKey === row.key}
+											index={virtualRow.index}
+											measureRef={
+												typeof ResizeObserver === "function" ? rowVirtualizer.measureElement : undefined
+											}
+											metaById={metaById}
+											onAssignSession={handleAssignSessionRow}
+											onClearRoles={handleClearRolesRow}
+											onToggleRole={handleToggleRoleRow}
+											roleNameOf={roleNames}
+											rolesLoaded={roles !== null}
+											row={row}
+											sidecarReady={sidecarReady}
+										/>
+									);
+								})}
+								{paddingBottom > 0 && (
+									<tr aria-hidden="true">
+										<td colSpan={7} style={{ height: `${paddingBottom}px`, padding: 0, border: 0 }} />
+									</tr>
+								)}
+							</>
+						) : (
+							visibleRows.map(row => (
+								<ModelCompareTableRow
 									key={row.key}
-									onClick={() => void assignSession(row)}
-									title={
-										blocked
-											? t(
-													blocked === "disabled"
-														? "modelCompare.blockedDisabled"
-														: "modelCompare.blockedNoAuth",
-												)
-											: t("modelCompare.useHint")
-									}
-								>
-									<td
-										className={cx(
-											"border-l-2 px-3 py-2",
-											active ? "border-(--omp-accent)" : "border-transparent",
-										)}
-									>
-										<div className="flex items-center gap-2">
-											<span className="font-medium whitespace-nowrap text-(--omp-text)">
-												{row.providerName}
-											</span>
-											<AuthBadge row={row} t={t} />
-											{row.disabled && <Badge variant="warning">{t("providers.badge.disabled")}</Badge>}
-										</div>
-									</td>
-									<td className="max-w-[260px] px-3 py-2">
-										<div className="flex min-w-0 flex-col">
-											<div className="flex items-center gap-1.5">
-												<span className="truncate font-mono text-omp-sm text-(--omp-text)">{row.id}</span>
-												{active && (
-													<Badge dot variant="info">
-														{t("modelCompare.current")}
-													</Badge>
-												)}
-												{row.supportsAudio && (
-													<span
-														role="img"
-														aria-label={t("modelPicker.badge.audioHint")}
-														className="inline-flex shrink-0 items-center gap-0.5 text-omp-xxs text-(--omp-muted)"
-														title={t("modelPicker.badge.audioHint")}
-													>
-														<Volume2 aria-hidden="true" size={11} />
-													</span>
-												)}
-												{row.supportsVideo && (
-													<span
-														role="img"
-														aria-label={t("modelPicker.badge.videoHint")}
-														className="inline-flex shrink-0 items-center gap-0.5 text-omp-xxs text-(--omp-muted)"
-														title={t("modelPicker.badge.videoHint")}
-													>
-														<Film aria-hidden="true" size={11} />
-													</span>
-												)}
-											</div>
-											{row.name && <span className="truncate text-omp-xs text-(--omp-dim)">{row.name}</span>}
-										</div>
-									</td>
-									<td className="px-3 py-2 text-right whitespace-nowrap tabular-nums">
-										{row.contextWindow !== null ? (
-											<span className="text-(--omp-text)">{formatTokens(row.contextWindow)}</span>
-										) : (
-											<span className="text-(--omp-dim)">—</span>
-										)}
-									</td>
-									<td className="px-3 py-2 text-right whitespace-nowrap tabular-nums">
-										{row.pricingStatus === "included" ? (
-											<span className="inline-flex items-baseline justify-end gap-1.5">
-												{row.costIn !== null &&
-													row.costOut !== null &&
-													(row.costIn > 0 || row.costOut > 0) && (
-														<span className="line-through text-(--omp-dim)">
-															{formatCost(row.costIn)} / {formatCost(row.costOut)}
-														</span>
-													)}
-												<span className="text-(--omp-success)">({t("modelCompare.included")})</span>
-											</span>
-										) : row.costIn !== null && row.costOut !== null ? (
-											row.costIn === 0 &&
-											row.costOut === 0 &&
-											row.pricingStatus !== "unknown" &&
-											row.pricingStatus !== "variable" ? (
-												<span className="text-(--omp-success)">{t("modelCompare.free")}</span>
-											) : row.costIn === 0 && row.costOut === 0 ? (
-												<span className="text-(--omp-dim)">—</span>
-											) : (
-												<span className="text-(--omp-text)">
-													{formatCost(row.costIn)}
-													<span className="text-(--omp-dim)"> / </span>
-													{formatCost(row.costOut)}
-												</span>
-											)
-										) : (
-											<span className="text-(--omp-dim)">—</span>
-										)}
-									</td>
-									<td className="min-w-[110px] px-3 py-2">
-										{row.quota ? (
-											<span
-												className="block"
-												title={`${row.quota.limit.label}${row.quota.limit.windowLabel ? ` · ${row.quota.limit.windowLabel}` : ""}`}
-											>
-												<ProgressBar
-													height={4}
-													value={row.quota.fraction}
-													color={remainingQuotaColor(row.quota.fraction)}
-													valueText={quotaPercentText(row.quota.fraction)}
-												/>
-											</span>
-										) : (
-											<span className="text-(--omp-dim)">—</span>
-										)}
-									</td>
-									<td className="px-3 py-2">
-										<div className="flex flex-wrap items-center gap-1">
-											{row.roles.map(role => (
-												<RoleTag key={role.id} metadata={metaById.get(role.id)} role={role} />
-											))}
-											{row.roles.length === 0 && <span className="text-(--omp-dim)">—</span>}
-										</div>
-									</td>
-									<td className="px-3 py-2" onClick={event => event.stopPropagation()}>
-										<div className="flex items-center justify-end gap-1.5">
-											<select
-												aria-label={t("modelCompare.assignRole")}
-												className="h-6 max-w-[140px] rounded border border-(--omp-border-muted) bg-(--omp-input-bg) px-1.5 text-omp-xs text-(--omp-text) focus:border-(--omp-border-accent) focus:outline-none disabled:opacity-45"
-												disabled={busy || roles === null || !sidecarReady}
-												onChange={event => void assignRole(row, event.target.value)}
-												title={!sidecarReady ? t("modelCompare.notConnected") : undefined}
-												value={row.roles[0]?.id ?? ""}
-											>
-												<option value="">{t("modelCompare.noRole")}</option>
-												{assignableRoles(row).map(role => (
-													<option key={role.id} value={role.id}>
-														{roleNames(role.id)}
-													</option>
-												))}
-											</select>
-											{active ? (
-												<span className="flex h-6 w-6 items-center justify-center text-(--omp-accent)">
-													<Check size={14} />
-												</span>
-											) : (
-												<Button
-													disabled={!sidecarReady || busyKey !== null || blocked !== null}
-													icon={<Check size={12} />}
-													loading={busy}
-													onClick={() => void assignSession(row)}
-													size="sm"
-													title={!sidecarReady ? t("modelCompare.notConnected") : undefined}
-													variant="ghost"
-												>
-													{t("modelCompare.use")}
-												</Button>
-											)}
-										</div>
-									</td>
-								</tr>
-							);
-						})}
+									active={isCurrent(row)}
+									anyBusy={busyKey !== null}
+									assignableRolesList={assignableRoles(row)}
+									busy={busyKey === row.key}
+									metaById={metaById}
+									onAssignSession={handleAssignSessionRow}
+									onClearRoles={handleClearRolesRow}
+									onToggleRole={handleToggleRoleRow}
+									roleNameOf={roleNames}
+									rolesLoaded={roles !== null}
+									row={row}
+									sidecarReady={sidecarReady}
+								/>
+							))
+						)}
 					</tbody>
 				</table>
 			</div>
@@ -874,7 +1333,7 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 						disabled={!sidecarReady}
 						icon={<RefreshCw size={12} />}
 						loading={loading}
-						onClick={() => void load()}
+						onClick={() => void load(true)}
 						size="sm"
 						title={!sidecarReady ? t("modelCompare.notConnected") : t("modelCompare.refresh")}
 						variant="ghost"
@@ -887,6 +1346,17 @@ export function ModelCompare({ open, onClose }: ModelCompareProps) {
 						</span>
 					)}
 				</div>
+
+				{fatalError !== null && models.length > 0 && (
+					<div className="flex shrink-0 items-center justify-between gap-2 rounded-md border border-[color-mix(in_srgb,var(--omp-error)_35%,transparent)] px-3 py-2 text-omp-sm text-(--omp-error)">
+						<span>
+							{t("modelCompare.modelsFailed")}: {fatalError}
+						</span>
+						<Button icon={<RefreshCw size={12} />} onClick={() => void load(true)} size="sm" variant="secondary">
+							{t("modelCompare.retry")}
+						</Button>
+					</div>
+				)}
 
 				{failedSections.length > 0 && (
 					<div className="shrink-0 rounded-md border border-[color-mix(in_srgb,var(--omp-warning)_35%,transparent)] bg-transparent px-3 py-2 text-omp-sm text-(--omp-warning)">

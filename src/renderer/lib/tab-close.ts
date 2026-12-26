@@ -8,7 +8,6 @@
  * (explicit window close stays on ⇧⌘W / the window close button).
  */
 
-import { hasDirtyFileDraftsForCwd } from "../components/panels/WorkspaceFileEditor";
 import { newSessionNow } from "../hooks/use-session-switch";
 import { useAgentPagesStore } from "../stores/agent-pages";
 import { type ComposerStore, useComposerStore } from "../stores/composer";
@@ -17,11 +16,12 @@ import { type MessagesStore, useMessagesStore } from "../stores/messages";
 import { type PlanApprovalStore, usePlanApprovalStore } from "../stores/plan-approval";
 import { type QueueStore, useQueueStore } from "../stores/queue";
 import { type SessionStore, useSessionStore } from "../stores/session";
-import { useSessionFolders } from "../stores/session-folders";
+import { DEFAULT_FOLDER, folderTabs, useSessionFolders } from "../stores/session-folders";
 import { sessionRuntimeStore } from "../stores/session-runtime-context";
 import { isTabClosing, type SessionTab, useTabsStore } from "../stores/tabs";
 import { toast } from "../stores/toast";
 import { useUiStore } from "../stores/ui";
+import { hasDirtyFileDraftsForCwd } from "./file-drafts";
 import { translate } from "./i18n";
 import { tabSignalPresentation } from "./tab-signal";
 
@@ -33,10 +33,36 @@ export interface LiveTabRuntime {
 	compacting: boolean;
 }
 
+/** True when another folder besides the active one currently displays `tab`. */
+export function isTabShownInOtherFolder(tab: SessionTab): boolean {
+	const folders = useSessionFolders.getState();
+	if (folders.folders.length === 0) return false;
+	const stateTabs = useTabsStore.getState().tabs;
+	const tabs = stateTabs.some(entry => entry.id === tab.id) ? stateTabs : [...stateTabs, tab];
+	const allFolderIds = [DEFAULT_FOLDER, ...folders.folders.map(folder => folder.id)];
+	return allFolderIds.some(
+		folderId => folderId !== folders.active && folderTabs(tabs, folders, folderId).some(entry => entry.id === tab.id),
+	);
+}
+
 /** True when closing this tab destroys work, so the close needs a confirmation. */
 export function tabNeedsCloseConfirm(tab: SessionTab, live: LiveTabRuntime): boolean {
 	const activeRuntime = tab.id === live.activeTabId && (live.streaming || live.compacting);
-	if (tabSignalPresentation(tab, activeRuntime).running || tab.status === "starting") return true;
+	if (tabSignalPresentation(tab, activeRuntime).running || tab.status === "starting" || tab.status === "restarting")
+		return true;
+	const composer =
+		sessionRuntimeStore<ComposerStore>(tab.id, "composer")?.getState() ??
+		(tab.id === live.activeTabId ? useComposerStore.getState() : undefined);
+	if (
+		composer &&
+		(composer.draft.trim().length > 0 ||
+			composer.images.length > 0 ||
+			composer.audios.length > 0 ||
+			composer.files.length > 0 ||
+			composer.sending)
+	) {
+		return true;
+	}
 	if (tab.cwd && hasDirtyFileDraftsForCwd(tab.cwd)) {
 		const anotherTabSharesCwd = useTabsStore
 			.getState()
@@ -166,7 +192,8 @@ async function resetLastTabToBlank(tab: SessionTab, live: LiveTabRuntime): Promi
 export function performTabClose(tab: SessionTab): TabCloseOutcome {
 	const ui = useUiStore.getState();
 	ui.cancelCloseTab();
-	if (useSessionFolders.getState().folders.length > 0) {
+	const folderMode = useSessionFolders.getState().folders.length > 0;
+	if (folderMode && isTabShownInOtherFolder(tab)) {
 		void useTabsStore.getState().closeFolderTab(tab.id);
 		return "closed";
 	}
@@ -174,6 +201,10 @@ export function performTabClose(tab: SessionTab): TabCloseOutcome {
 	if (tab.worktree) {
 		ui.openWorktreeClosePrompt(tab.id);
 		return "worktree-prompt";
+	}
+	if (folderMode) {
+		void useTabsStore.getState().closeFolderTab(tab.id, { forceRelease: true });
+		return "closed";
 	}
 	const tabsStore = useTabsStore.getState();
 	const remainingOpenCount = tabsStore.tabs.filter(entry => !isTabClosing(entry.id)).length;
@@ -198,7 +229,8 @@ export function closeActiveTab(): TabCloseOutcome {
 		pages.close(target.id, page);
 		return "page";
 	}
-	if (useSessionFolders.getState().folders.length > 0) return performTabClose(target);
+	const folderMode = useSessionFolders.getState().folders.length > 0;
+	if (folderMode && isTabShownInOtherFolder(target)) return performTabClose(target);
 	if (resettingLastTabs.has(target.id)) return "reset";
 	const live = liveRuntimeFromStore(activeTabId);
 	const ui = useUiStore.getState();

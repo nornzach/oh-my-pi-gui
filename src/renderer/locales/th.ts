@@ -3526,6 +3526,7 @@ export const th: Record<string, string> = {
 	"chat.exec.noOutput": "(ไม่มีเอาต์พุต)",
 	"chat.exec.truncated": "… เอาต์พุตถูกตัดทอน …",
 	"ansi.outputClipped": "… ละเว้นอักขระก่อนหน้า {count} ตัว …",
+	"ansi.showFullOutput": "แสดงเอาต์พุตทั้งหมด",
 	"chat.transcript.label": "บทบันทึกการสนทนา",
 	"chat.context.compacted": "ย่อบริบทแล้ว",
 	"chat.context.compactedBy": "{method}",
@@ -4050,6 +4051,7 @@ export const th: Record<string, string> = {
 	"subagent.loadingTranscript": "กำลังโหลดบทสนทนา…",
 	"subagent.noEntries": "ยังไม่มีรายการในบทสนทนา",
 	"subagent.loadMore": "โหลดเพิ่มเติม",
+	"subagent.loadEarlier": "โหลดก่อนหน้านี้ ({count})",
 
 	// Subagent panel
 	"subagentPanel.viewAria": "มุมมองซับเอเจนต์",
@@ -5422,7 +5424,7 @@ export const th: Record<string, string> = {
 	"chat.commandOutput": "ผลลัพธ์คำสั่ง",
 	"context.compactions": "บีบอัดแล้ว {count}×",
 	"context.compactionsBadge": "×{count}",
-	"schedule.button": "ตั้งเวลาส่ง",
+	"schedule.button": "ส่งภายหลัง",
 	"schedule.title": "ส่งภายหลัง",
 	"schedule.whenPlaceholder": "เช่น 15m, 2h30m, 14:30 หรือ reset",
 	"schedule.preset5m": "ใน 5 นาที",
@@ -6196,4 +6198,8 @@ export const th: Record<string, string> = {
 	"bots.hostSwitcher.reconnecting": "กำลังเชื่อมต่อใหม่…",
 	"bots.hostUpgrade.timedOut":
 		"เริ่มอัปเกรดแล้ว แต่โฮสต์ยังไม่กลับมาออนไลน์ภายในเวลาที่กำหนด โปรดตรวจสอบเซิร์ฟเวอร์หรือติดตั้งใหม่ผ่าน SSH",
+	"settings.backToSettings": "กลับไปที่การตั้งค่า",
+	"settings.backToBots": "กลับไปที่บอต",
+	"settings.providers.advancedProtocol": "การตั้งค่าโปรโตคอลและการส่งข้อมูลขั้นสูง",
+	"titlebar.changeWorkspace": "เปลี่ยนโฟลเดอร์พื้นที่ทำงาน…",
 };

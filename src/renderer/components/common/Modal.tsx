@@ -9,6 +9,7 @@ import { createPortal } from "react-dom";
 import { useOverlayPresence } from "../../hooks/use-overlay-presence";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
+import { useUiStore } from "../../stores/ui";
 import {
 	DIALOG_FOCUSABLE,
 	DIALOG_OVERLAY_Z,
@@ -74,6 +75,21 @@ function WorkspacePage({ open, onClose, title, ariaLabel, bodyClassName = "px-4 
 	const t = useT();
 	const titleId = useId();
 	const sectionRef = useRef<HTMLElement>(null);
+	const workspaceReturnSettingsTab = useUiStore(state => state.workspaceReturnSettingsTab);
+	const workspaceReturnBots = useUiStore(state => state.workspaceReturnBots);
+	const hasReturnTarget = workspaceReturnSettingsTab !== null || workspaceReturnBots;
+	const backLabel = workspaceReturnSettingsTab
+		? t("settings.backToSettings")
+		: workspaceReturnBots
+			? t("settings.backToBots")
+			: t("settings.backToChat");
+	const handleBack = () => {
+		if (hasReturnTarget) {
+			useUiStore.getState().returnFromWorkspacePage();
+			return;
+		}
+		onClose();
+	};
 	useEffect(() => {
 		if (!open) return;
 		const section = sectionRef.current;
@@ -103,20 +119,22 @@ function WorkspacePage({ open, onClose, title, ariaLabel, bodyClassName = "px-4 
 				) {
 					event.preventDefault();
 					event.stopPropagation();
-					onClose();
+					handleBack();
 				}
 			}}
 		>
-			<header className="omp-workspace-page-header drag-region flex h-12 shrink-0 items-center gap-3 border-b border-(--omp-border-muted) px-4">
+			<header className="omp-workspace-page-header flex h-10 shrink-0 items-center gap-2.5 border-b border-(--omp-border-muted) px-4">
 				<button
-					aria-label={t("settings.backToChat")}
-					title={t("settings.backToChat")}
-					className="no-drag flex size-8 shrink-0 items-center justify-center rounded-lg text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
-					onClick={onClose}
+					aria-label={backLabel}
+					title={backLabel}
+					className="flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2 text-omp-sm text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+					onClick={handleBack}
 					type="button"
 				>
-					<ArrowLeft size={16} />
+					<ArrowLeft aria-hidden="true" size={14} />
+					<span className="truncate">{backLabel}</span>
 				</button>
+				<span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-(--omp-border-muted)" />
 				<h2 id={titleId} className="min-w-0 truncate text-omp-lg font-semibold">
 					{title}
 				</h2>

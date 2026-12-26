@@ -127,6 +127,19 @@ const SELECT_CLASS =
 
 /** String settings holding a prompt: a one-line field is too narrow to read or write one. */
 const PROMPT_SETTINGS = new Set(["chat.systemPrompt"]);
+const MODEL_ARRAY_PATHS = new Set(["enabledModels", "task.perCallModelAllow"]);
+const PROVIDER_ARRAY_PATHS = new Set([
+	"enabledProviders",
+	"disabledProviders",
+	"auth.unpausedProviders",
+	"modelProviderOrder",
+]);
+const MODEL_KEYED_RECORD_PATHS = new Set([
+	"compaction.modelThresholds",
+	"edit.modelVariants",
+	"task.maxEffortByModel",
+	"tools.textToolCallModels",
+]);
 
 function SchemaSettingRow({
 	entry,
@@ -389,14 +402,24 @@ function SchemaSettingRow({
 							{ value: "deny", label: t("settings.editors.approval.deny") },
 						]
 					: undefined;
-			// Model-valued records (modelRoles) get a model dropdown per value cell.
+			// Model-valued records (modelRoles) get a model dropdown per value cell;
+			// model-keyed records (compaction.modelThresholds, etc.) get one per key cell.
 			const modelValued = entry.path === "modelRoles";
+			const modelKeyed = MODEL_KEYED_RECORD_PATHS.has(entry.path);
 			// Per-provider concurrency caps get the dedicated provider+number editor.
 			const providerLimits =
 				entry.path === "providers.maxInFlightRequests" &&
 				value !== null &&
 				typeof value === "object" &&
 				!Array.isArray(value);
+			const arrayRefKind =
+				stringArray && !entry.options
+					? MODEL_ARRAY_PATHS.has(entry.path)
+						? ("model" as const)
+						: PROVIDER_ARRAY_PATHS.has(entry.path)
+							? ("provider" as const)
+							: null
+					: null;
 			const bashPatterns = entry.path === "bash.patterns";
 			return (
 				<div className="omp-settings-row transition-colors">
@@ -420,7 +443,27 @@ function SchemaSettingRow({
 							</Button>
 						</div>
 					) : stringArray ? (
-						<div className="mt-2">
+						<div className="mt-2 space-y-1.5">
+							{arrayRefKind !== null && (
+								<ModelValueSelect
+									allowDisabledOptions={arrayRefKind === "provider"}
+									disabled={saving}
+									kind={arrayRefKind}
+									onCommit={selected => {
+										const next = selected.trim();
+										const current = value as string[];
+										if (!next || current.includes(next)) return;
+										void commit([...current, next]);
+									}}
+									placeholder={t("modelValue.searchPlaceholder", {
+										noun:
+											arrayRefKind === "model"
+												? t("modelValue.noun.models")
+												: t("modelValue.noun.providers"),
+									})}
+									value=""
+								/>
+							)}
 							<ArrayChipEditor
 								disabled={saving}
 								onCommit={next => void commit(next)}
@@ -461,6 +504,7 @@ function SchemaSettingRow({
 						<div className="mt-2">
 							<RecordKvEditor
 								disabled={saving}
+								keyKind={modelKeyed ? "model" : undefined}
 								onCommit={next => void commit(next)}
 								value={value as Record<string, unknown>}
 								valueKind={modelValued ? "model" : undefined}
@@ -588,8 +632,29 @@ function SchemaSettingRow({
 		// enum / number / string share a label-left, control-right row.
 		let control: React.ReactNode;
 		const options = entry.options ?? [];
-		// A text or numeric setting that lists its choices is picked from them too.
-		if (entry.type === "enum" || ((entry.type === "string" || entry.type === "number") && options.length > 0)) {
+		const stringOptionRefKind =
+			entry.type === "string" && entry.secret !== true && options.length > 0 ? settingRefKind(entry.path) : null;
+		// String model/provider settings that list recommended choices (e.g. spotlight.model)
+		// prepend those presets to the live catalog via ModelValueSelect rather than masking
+		// live models or locking to a closed <select>.
+		if (stringOptionRefKind !== null) {
+			control = (
+				<ModelValueSelect
+					allowCustom
+					disabled={saving}
+					kind={stringOptionRefKind}
+					onCommit={next => void commit(next)}
+					presetOptions={options.map(option => ({
+						id: option.value,
+						name: schemaOptionText(lang, option.label),
+					}))}
+					value={typeof value === "string" ? value : ""}
+				/>
+			);
+		} else if (
+			entry.type === "enum" ||
+			((entry.type === "string" || entry.type === "number") && options.length > 0)
+		) {
 			const isNumberChoice = entry.type === "number";
 			const current =
 				typeof value === "string"

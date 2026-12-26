@@ -735,4 +735,63 @@ describe("GroupChatPanel audit & regression fixes", () => {
 		expect(plainRes.defaultPrevented).toBe(true);
 		expect(el.querySelector("#bot-group-mention-listbox")).toBeNull();
 	});
+
+	it("cancels pending draft debounce timer on programmatic Edit & resend even when nextText equals lastSyncedRef", async () => {
+		vi.useFakeTimers();
+		try {
+			const originalText = "Coordinate deploy";
+			const userMsg: BotGroupMessage = {
+				id: "gmsg-user-edit",
+				groupId: baseGroup.id,
+				senderKind: "user",
+				senderBotId: null,
+				content: originalText,
+				mentions: [],
+				intent: "invite",
+				runId: null,
+				createdAt: Date.now() - 1000,
+			};
+			useBotHostStore.setState({
+				bots: [chief, ops],
+				groups: [baseGroup],
+				groupMessagesLoaded: { [baseGroup.id]: true },
+				groupMessages: { [baseGroup.id]: [userMsg] },
+				draftsByTarget: { [`group:${baseGroup.id}`]: { text: originalText, attachments: [] } },
+			});
+
+			const el = mount(<GroupChatPanel group={baseGroup} />);
+			const textarea = el.querySelector("textarea") as HTMLTextAreaElement;
+			expect(textarea.value).toBe(originalText);
+
+			// User types within the 250ms debounce window while store still holds originalText.
+			const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(textarea), "value");
+			desc?.set?.call(textarea, "stale group typing");
+			textarea.selectionStart = "stale group typing".length;
+			textarea.selectionEnd = "stale group typing".length;
+			const rec = textarea as unknown as Record<string, unknown>;
+			const propsKey = Object.getOwnPropertyNames(rec).find(k => k.startsWith("__reactProps$"));
+			const props = propsKey ? (rec[propsKey] as { onChange?: (e: object) => void } | undefined) : undefined;
+			await act(async () => {
+				props?.onChange?.({ target: textarea, currentTarget: textarea });
+			});
+			expect(textarea.value).toBe("stale group typing");
+
+			// Click Edit & resend on the message with originalText before debounce fires.
+			const editBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Edit & resend"]');
+			expect(editBtn).not.toBeNull();
+			await act(async () => {
+				editBtn?.click();
+			});
+			expect(textarea.value).toBe(originalText);
+
+			// Advance past 250ms debounce: stale typing must NEVER overwrite originalText.
+			await act(async () => {
+				vi.advanceTimersByTime(350);
+			});
+			expect(textarea.value).toBe(originalText);
+			expect(useBotHostStore.getState().draftsByTarget[`group:${baseGroup.id}`]?.text).toBe(originalText);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });

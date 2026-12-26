@@ -398,6 +398,74 @@ function clampStoreLimit(limit: number, fallback: number, max: number): number {
 	return Math.max(1, Math.min(max, Math.floor(limit)));
 }
 
+const HIDDEN_STUB_TRIM_CHARS = " \t\n\r\f\v\u00A0\u3000.。,，:：;；-–—•·…!?！？";
+const MAX_TOOL_ARG_STRING_CHARS = 4096;
+const MAX_TOOL_ARG_ARRAY_ITEMS = 64;
+const MAX_TOOL_ARG_DEPTH = 6;
+
+function truncateToolArgValue(value: unknown, depth = 0): unknown {
+	if (typeof value === "string") {
+		if (value.length <= MAX_TOOL_ARG_STRING_CHARS) return value;
+		return `${value.slice(0, MAX_TOOL_ARG_STRING_CHARS)}… [truncated ${value.length - MAX_TOOL_ARG_STRING_CHARS} chars]`;
+	}
+	if (value === null || typeof value !== "object") return value;
+	if (depth >= MAX_TOOL_ARG_DEPTH) return "[nested]";
+	if (Array.isArray(value)) {
+		const capped = value.length > MAX_TOOL_ARG_ARRAY_ITEMS ? value.slice(0, MAX_TOOL_ARG_ARRAY_ITEMS) : value;
+		const out = capped.map(item => truncateToolArgValue(item, depth + 1));
+		if (value.length > MAX_TOOL_ARG_ARRAY_ITEMS) {
+			out.push(`… [${value.length - MAX_TOOL_ARG_ARRAY_ITEMS} more items]`);
+		}
+		return out;
+	}
+	const out: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+		out[k] = truncateToolArgValue(v, depth + 1);
+	}
+	return out;
+}
+
+function truncateToolArgs(args: Record<string, unknown>): Record<string, unknown> {
+	return truncateToolArgValue(args, 0) as Record<string, unknown>;
+}
+
+interface LightweightPreviewRow {
+	role?: BotMessage["role"];
+	sender_kind?: BotGroupMessage["senderKind"];
+	content: string;
+	view_card_json: string | null;
+	attachments_json: string | null;
+	created_at: number;
+}
+
+function resolveLatestSummaryFromLightRows(rows: LightweightPreviewRow[]): {
+	lastMessageAt: number | null;
+	lastPreview: string | null;
+} {
+	for (const row of rows) {
+		const contentOnly = { role: row.role, senderKind: row.sender_kind, content: row.content };
+		const quickPreview = summarizeBotMessagePreview(contentOnly, 120);
+		if (quickPreview !== null) {
+			return { lastMessageAt: row.created_at, lastPreview: quickPreview };
+		}
+		const viewCard = row.view_card_json
+			? (() => {
+					try {
+						return JSON.parse(row.view_card_json) as BotMessage["viewCard"];
+					} catch {
+						return null;
+					}
+				})()
+			: null;
+		const attachments = parseAttachmentsJson(row.attachments_json);
+		const fullInput = { role: row.role, senderKind: row.sender_kind, content: row.content, viewCard, attachments };
+		if (!isHiddenBotStubMessage(fullInput)) {
+			return { lastMessageAt: row.created_at, lastPreview: summarizeBotMessagePreview(fullInput, 120) };
+		}
+	}
+	return { lastMessageAt: null, lastPreview: null };
+}
+
 function normalizeContainerProfile(raw: unknown): BotContainerProfile {
 	return raw === "headless" ? "headless" : "desktop";
 }
@@ -634,13 +702,28 @@ const auditFromRow = (row: AuditRow): BotAuditEntry => ({
 	createdAt: row.created_at,
 });
 
+const LOG_BATCH_INTERVAL_MS = 40;
+const LOG_BATCH_MAX_SIZE = 64;
+
+interface QueuedLogInput {
+	botId: string;
+	level: BotLogEntry["level"];
+	message: string;
+	runId: string | null;
+	now: number;
+	onFlushed?: (entry: BotLogEntry) => void;
+}
+
 export class BotStore {
 	readonly #db: Database;
 	readonly #memory: BotMemoryEngine;
+	#queuedLogs: QueuedLogInput[] = [];
+	#logFlushTimer: NodeJS.Timeout | null = null;
+	#closed = false;
 
 	constructor(path: string) {
 		this.#db = new Database(path);
-		this.#db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
+		this.#db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
 		this.#db.exec(`
 			CREATE TABLE IF NOT EXISTS bots (
 				id TEXT PRIMARY KEY,
@@ -662,6 +745,7 @@ export class BotStore {
 				created_at INTEGER NOT NULL
 			);
 			CREATE INDEX IF NOT EXISTS messages_bot_idx ON messages(bot_id, created_at);
+			CREATE INDEX IF NOT EXISTS messages_bot_recent_idx ON messages(bot_id, created_at DESC);
 			CREATE TABLE IF NOT EXISTS routines (
 				id TEXT PRIMARY KEY,
 				bot_id TEXT NOT NULL,
@@ -760,6 +844,7 @@ export class BotStore {
 				intent TEXT NOT NULL,
 				created_at INTEGER NOT NULL
 			);
+			CREATE INDEX IF NOT EXISTS group_messages_recent_idx ON group_messages(group_id, created_at DESC);
 			CREATE TABLE IF NOT EXISTS delegations (
 				id TEXT PRIMARY KEY,
 				work_ref TEXT NOT NULL,
@@ -967,6 +1052,9 @@ export class BotStore {
 	}
 
 	close(): void {
+		if (this.#closed) return;
+		this.flushLogs();
+		this.#closed = true;
 		this.#db.close();
 	}
 
@@ -1257,6 +1345,7 @@ export class BotStore {
 	}
 
 	deleteBot(id: string): void {
+		this.flushLogs();
 		this.#db.transaction(() => {
 			this.#db.query("DELETE FROM messages WHERE bot_id = ?").run(id);
 			this.#db.query("DELETE FROM tool_steps WHERE bot_id = ?").run(id);
@@ -1400,89 +1489,111 @@ export class BotStore {
 		for (const row of cursorRows) cursors.set(row.target_key, row.last_read_at);
 
 		const summaries: Record<string, BotTargetSummary> = {};
-		const botMessagesByBot = new Map<string, BotMessage[]>();
-		const botMsgRows = this.#db
-			.query(`
-				SELECT * FROM (
-					SELECT m.*, ROW_NUMBER() OVER (PARTITION BY m.bot_id ORDER BY m.created_at DESC, m.rowid DESC) AS rn
-					FROM messages m
-				) WHERE rn <= 80
-				ORDER BY bot_id, rn ASC
-			`)
-			.all() as MessageRow[];
-		for (const row of botMsgRows) {
-			const list = botMessagesByBot.get(row.bot_id);
-			const msg = messageFromRow(row);
-			if (list) list.push(msg);
-			else botMessagesByBot.set(row.bot_id, [msg]);
-		}
+		const botPreviewStmt = this.#db.query(
+			"SELECT role, content, view_card_json, attachments_json, created_at FROM messages WHERE bot_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 5",
+		);
+		const botPreviewFallbackStmt = this.#db.query(
+			"SELECT role, content, view_card_json, attachments_json, created_at FROM messages WHERE bot_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 80",
+		);
+		const botLatestUserAtStmt = this.#db.query(
+			"SELECT COALESCE(MAX(created_at), 0) AS ts FROM messages WHERE bot_id = ? AND role = 'user'",
+		);
+		const botUnreadWithCursorStmt = this.#db.query(
+			`SELECT COUNT(*) AS cnt FROM messages
+			WHERE bot_id = ? AND role = 'assistant' AND created_at > ?
+				AND (
+					view_card_json IS NOT NULL
+					OR (attachments_json IS NOT NULL AND attachments_json != '[]' AND attachments_json != 'null')
+					OR TRIM(content, ?) != ''
+				)`,
+		);
+		const botUnreadNoCursorStmt = this.#db.query(
+			`SELECT COUNT(*) AS cnt FROM messages
+			WHERE bot_id = ? AND role = 'assistant' AND run_id IS NOT NULL AND created_at > ?
+				AND (
+					view_card_json IS NOT NULL
+					OR (attachments_json IS NOT NULL AND attachments_json != '[]' AND attachments_json != 'null')
+					OR TRIM(content, ?) != ''
+				)`,
+		);
 		for (const bot of this.listBots()) {
 			const key = `bot:${bot.id}`;
 			const lastReadAt = cursors.get(key) ?? null;
-			const rows = botMessagesByBot.get(bot.id) ?? [];
-			let lastMessageAt: number | null = null;
-			let lastPreview: string | null = null;
-			let latestUserAt = 0;
-			for (const msg of rows) {
-				if (msg.role === "user" && msg.createdAt > latestUserAt) {
-					latestUserAt = msg.createdAt;
-				}
-				if (lastMessageAt === null && !isHiddenBotStubMessage(msg)) {
-					lastMessageAt = msg.createdAt;
-					lastPreview = summarizeBotMessagePreview(msg, 120);
-				}
+			const lightRows = botPreviewStmt.all(bot.id) as LightweightPreviewRow[];
+			let { lastMessageAt, lastPreview } = resolveLatestSummaryFromLightRows(lightRows);
+			if (lastMessageAt === null && lightRows.length === 5) {
+				const extendedRows = botPreviewFallbackStmt.all(bot.id) as LightweightPreviewRow[];
+				({ lastMessageAt, lastPreview } = resolveLatestSummaryFromLightRows(extendedRows));
 			}
 			let unreadCount = 0;
-			for (const msg of rows) {
-				if (msg.role !== "assistant" || isHiddenBotStubMessage(msg)) continue;
+			if (lightRows.length > 0) {
 				if (lastReadAt !== null) {
-					if (msg.createdAt > lastReadAt) unreadCount += 1;
-				} else if (msg.runId !== null && msg.createdAt > latestUserAt) {
-					unreadCount += 1;
+					const row = botUnreadWithCursorStmt.get(bot.id, lastReadAt, HIDDEN_STUB_TRIM_CHARS) as {
+						cnt: number;
+					} | null;
+					unreadCount = Number(row?.cnt ?? 0);
+				} else {
+					const userRow = botLatestUserAtStmt.get(bot.id) as { ts: number } | null;
+					const latestUserAt = Number(userRow?.ts ?? 0);
+					const row = botUnreadNoCursorStmt.get(bot.id, latestUserAt, HIDDEN_STUB_TRIM_CHARS) as {
+						cnt: number;
+					} | null;
+					unreadCount = Number(row?.cnt ?? 0);
 				}
 			}
 			summaries[key] = { lastMessageAt, lastPreview, unreadCount, lastReadAt };
 		}
 
-		const groupMessagesByGroup = new Map<string, BotGroupMessage[]>();
-		const groupMsgRows = this.#db
-			.query(`
-				SELECT * FROM (
-					SELECT g.*, ROW_NUMBER() OVER (PARTITION BY g.group_id ORDER BY g.created_at DESC, g.rowid DESC) AS rn
-					FROM group_messages g
-				) WHERE rn <= 80
-				ORDER BY group_id, rn ASC
-			`)
-			.all() as GroupMessageRow[];
-		for (const row of groupMsgRows) {
-			const list = groupMessagesByGroup.get(row.group_id);
-			const msg = groupMessageFromRow(row);
-			if (list) list.push(msg);
-			else groupMessagesByGroup.set(row.group_id, [msg]);
-		}
+		const groupPreviewStmt = this.#db.query(
+			"SELECT sender_kind, content, view_card_json, attachments_json, created_at FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 5",
+		);
+		const groupPreviewFallbackStmt = this.#db.query(
+			"SELECT sender_kind, content, view_card_json, attachments_json, created_at FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 80",
+		);
+		const groupLatestUserAtStmt = this.#db.query(
+			"SELECT COALESCE(MAX(created_at), 0) AS ts FROM group_messages WHERE group_id = ? AND sender_kind = 'user'",
+		);
+		const groupUnreadWithCursorStmt = this.#db.query(
+			`SELECT COUNT(*) AS cnt FROM group_messages
+			WHERE group_id = ? AND sender_kind = 'bot' AND created_at > ?
+				AND (
+					view_card_json IS NOT NULL
+					OR (attachments_json IS NOT NULL AND attachments_json != '[]' AND attachments_json != 'null')
+					OR TRIM(content, ?) != ''
+				)`,
+		);
+		const groupUnreadNoCursorStmt = this.#db.query(
+			`SELECT COUNT(*) AS cnt FROM group_messages
+			WHERE group_id = ? AND sender_kind = 'bot' AND run_id IS NOT NULL AND created_at > ?
+				AND (
+					view_card_json IS NOT NULL
+					OR (attachments_json IS NOT NULL AND attachments_json != '[]' AND attachments_json != 'null')
+					OR TRIM(content, ?) != ''
+				)`,
+		);
 		for (const group of this.listGroups()) {
 			const key = `group:${group.id}`;
 			const lastReadAt = cursors.get(key) ?? null;
-			const rows = groupMessagesByGroup.get(group.id) ?? [];
-			let lastMessageAt: number | null = null;
-			let lastPreview: string | null = null;
-			let latestUserAt = 0;
-			for (const msg of rows) {
-				if (msg.senderKind === "user" && msg.createdAt > latestUserAt) {
-					latestUserAt = msg.createdAt;
-				}
-				if (lastMessageAt === null && !isHiddenBotStubMessage(msg)) {
-					lastMessageAt = msg.createdAt;
-					lastPreview = summarizeBotMessagePreview(msg, 120);
-				}
+			const lightRows = groupPreviewStmt.all(group.id) as LightweightPreviewRow[];
+			let { lastMessageAt, lastPreview } = resolveLatestSummaryFromLightRows(lightRows);
+			if (lastMessageAt === null && lightRows.length === 5) {
+				const extendedRows = groupPreviewFallbackStmt.all(group.id) as LightweightPreviewRow[];
+				({ lastMessageAt, lastPreview } = resolveLatestSummaryFromLightRows(extendedRows));
 			}
 			let unreadCount = 0;
-			for (const msg of rows) {
-				if (msg.senderKind !== "bot" || isHiddenBotStubMessage(msg)) continue;
+			if (lightRows.length > 0) {
 				if (lastReadAt !== null) {
-					if (msg.createdAt > lastReadAt) unreadCount += 1;
-				} else if (msg.runId !== null && msg.createdAt > latestUserAt) {
-					unreadCount += 1;
+					const row = groupUnreadWithCursorStmt.get(group.id, lastReadAt, HIDDEN_STUB_TRIM_CHARS) as {
+						cnt: number;
+					} | null;
+					unreadCount = Number(row?.cnt ?? 0);
+				} else {
+					const userRow = groupLatestUserAtStmt.get(group.id) as { ts: number } | null;
+					const latestUserAt = Number(userRow?.ts ?? 0);
+					const row = groupUnreadNoCursorStmt.get(group.id, latestUserAt, HIDDEN_STUB_TRIM_CHARS) as {
+						cnt: number;
+					} | null;
+					unreadCount = Number(row?.cnt ?? 0);
 				}
 			}
 			summaries[key] = { lastMessageAt, lastPreview, unreadCount, lastReadAt };
@@ -1894,28 +2005,93 @@ export class BotStore {
 		runId: string | null = null,
 		now = Date.now(),
 	): BotLogEntry {
-		const entry: BotLogEntry = {
+		return this.addLogs([{ botId, level, message, runId, now }])[0]!;
+	}
+
+	addLogs(
+		inputs: ReadonlyArray<{
+			botId: string;
+			level: BotLogEntry["level"];
+			message: string;
+			runId?: string | null;
+			now?: number;
+		}>,
+	): BotLogEntry[] {
+		if (inputs.length === 0) return [];
+		const fallbackNow = Date.now();
+		const entries: BotLogEntry[] = inputs.map(item => ({
 			id: randomUUID(),
-			botId,
-			runId,
-			level,
-			message: redactBotSecrets(message).slice(0, 4_000),
-			createdAt: now,
-		};
-		this.#db
-			.query("INSERT INTO bot_logs(id, bot_id, run_id, level, message, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-			.run(entry.id, entry.botId, entry.runId, entry.level, entry.message, entry.createdAt);
-		this.#db
-			.query(
-				`DELETE FROM bot_logs WHERE bot_id = ? AND id NOT IN (
-					SELECT id FROM bot_logs WHERE bot_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 500
-				)`,
-			)
-			.run(botId, botId);
-		return entry;
+			botId: item.botId,
+			runId: item.runId ?? null,
+			level: item.level,
+			message: redactBotSecrets(item.message).slice(0, 4_000),
+			createdAt: item.now ?? fallbackNow,
+		}));
+		const insertStmt = this.#db.query(
+			"INSERT INTO bot_logs(id, bot_id, run_id, level, message, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+		);
+		const pruneStmt = this.#db.query(
+			`DELETE FROM bot_logs WHERE bot_id = ? AND rowid NOT IN (
+				SELECT rowid FROM bot_logs WHERE bot_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 500
+			)`,
+		);
+		const touchedBots = new Set<string>();
+		this.#db.transaction(() => {
+			for (const entry of entries) {
+				insertStmt.run(entry.id, entry.botId, entry.runId, entry.level, entry.message, entry.createdAt);
+				touchedBots.add(entry.botId);
+			}
+			for (const botId of touchedBots) {
+				pruneStmt.run(botId, botId);
+			}
+		})();
+		return entries;
+	}
+
+	queueLog(
+		botId: string,
+		level: BotLogEntry["level"],
+		message: string,
+		runId: string | null = null,
+		onFlushed?: (entry: BotLogEntry) => void,
+		now = Date.now(),
+	): void {
+		if (this.#closed) return;
+		this.#queuedLogs.push({ botId, level, message, runId, now, onFlushed });
+		if (this.#queuedLogs.length >= LOG_BATCH_MAX_SIZE) {
+			this.flushLogs();
+			return;
+		}
+		if (this.#logFlushTimer === null) {
+			this.#logFlushTimer = setTimeout(() => {
+				this.#logFlushTimer = null;
+				this.flushLogs();
+			}, LOG_BATCH_INTERVAL_MS);
+			this.#logFlushTimer.unref?.();
+		}
+	}
+
+	flushLogs(): void {
+		if (this.#logFlushTimer !== null) {
+			clearTimeout(this.#logFlushTimer);
+			this.#logFlushTimer = null;
+		}
+		if (this.#queuedLogs.length === 0 || this.#closed) {
+			this.#queuedLogs = [];
+			return;
+		}
+		const batch = this.#queuedLogs;
+		this.#queuedLogs = [];
+		const persisted = this.addLogs(batch);
+		for (let i = 0; i < batch.length; i++) {
+			const cb = batch[i]?.onFlushed;
+			const entry = persisted[i];
+			if (cb && entry) cb(entry);
+		}
 	}
 
 	listLogs(botId?: string, limit = 200): BotLogEntry[] {
+		this.flushLogs();
 		const safeLimit = clampStoreLimit(limit, 200, 500);
 		const rows = botId
 			? (this.#db
@@ -2051,6 +2227,7 @@ export class BotStore {
 		const routineExecutions = Number(
 			this.#db.query("DELETE FROM routine_executions WHERE created_at < ?").run(cutoff).changes,
 		);
+		this.flushLogs();
 		const logs = Number(this.#db.query("DELETE FROM bot_logs WHERE created_at < ?").run(cutoff).changes);
 		const approvals = Number(
 			this.#db
@@ -2158,13 +2335,34 @@ export class BotStore {
 		return row ? approvalFromRow(row) : null;
 	}
 
-	listApprovals(botId?: string): BotApproval[] {
-		const rows = botId
+	listApprovals(botId?: string, limit = 200): BotApproval[] {
+		const safeLimit = clampStoreLimit(limit, 200, 1000);
+		const pendingRows = botId
 			? (this.#db
-					.query("SELECT * FROM approvals WHERE bot_id = ? ORDER BY created_at DESC")
+					.query("SELECT * FROM approvals WHERE bot_id = ? AND state = 'pending' ORDER BY created_at DESC")
 					.all(botId) as ApprovalRow[])
-			: (this.#db.query("SELECT * FROM approvals ORDER BY created_at DESC").all() as ApprovalRow[]);
-		return rows.map(approvalFromRow);
+			: (this.#db
+					.query("SELECT * FROM approvals WHERE state = 'pending' ORDER BY created_at DESC")
+					.all() as ApprovalRow[]);
+		const remaining = Math.max(0, safeLimit - pendingRows.length);
+		if (remaining === 0) return pendingRows.map(approvalFromRow);
+		const settledRows = botId
+			? (this.#db
+					.query(
+						"SELECT * FROM approvals WHERE bot_id = ? AND state != 'pending' ORDER BY created_at DESC LIMIT ?",
+					)
+					.all(botId, remaining) as ApprovalRow[])
+			: (this.#db
+					.query("SELECT * FROM approvals WHERE state != 'pending' ORDER BY created_at DESC LIMIT ?")
+					.all(remaining) as ApprovalRow[]);
+		return [...pendingRows, ...settledRows].map(approvalFromRow);
+	}
+
+	hasApprovalForRun(runId: string): boolean {
+		const row = this.#db.query("SELECT 1 AS hit FROM approvals WHERE run_id = ? LIMIT 1").get(runId) as {
+			hit: number;
+		} | null;
+		return row !== null;
 	}
 
 	listPendingApprovals(runId?: string): BotApproval[] {
@@ -2233,13 +2431,14 @@ export class BotStore {
 		args: Record<string, unknown>,
 		groupId: string | null = null,
 	): BotToolStep {
+		const truncatedArgs = truncateToolArgs(args);
 		const step: BotToolStep = {
 			id: randomUUID(),
 			botId,
 			groupId,
 			runId,
 			toolName,
-			args,
+			args: truncatedArgs,
 			state: "running",
 			outputPreview: null,
 			startedAt: Date.now(),
@@ -2255,7 +2454,7 @@ export class BotStore {
 				step.groupId ?? null,
 				step.runId,
 				step.toolName,
-				JSON.stringify(step.args),
+				JSON.stringify(truncatedArgs),
 				step.state,
 				step.outputPreview ?? null,
 				step.startedAt,
@@ -2264,15 +2463,18 @@ export class BotStore {
 		return step;
 	}
 
-	finishToolStep(id: string, ok: boolean, outputPreview: string | null): BotToolStep | null {
-		const row = this.#db.query("SELECT * FROM tool_steps WHERE id = ?").get(id) as ToolStepRow | null;
-		if (!row) return null;
+	finishToolStep(
+		id: string,
+		ok: boolean,
+		outputPreview: string | null,
+	): Pick<BotToolStep, "id" | "state" | "outputPreview" | "endedAt"> | null {
 		const endedAt = Date.now();
 		const state: BotToolStep["state"] = ok ? "succeeded" : "failed";
-		this.#db
+		const res = this.#db
 			.query("UPDATE tool_steps SET state = ?, output_preview = ?, ended_at = ? WHERE id = ?")
 			.run(state, outputPreview, endedAt, id);
-		return { ...toolStepFromRow(row), state, outputPreview, endedAt };
+		if (res.changes === 0) return null;
+		return { id, state, outputPreview, endedAt };
 	}
 
 	failRunningToolStepsForRun(runId: string, endedAt = Date.now()): BotToolStep[] {

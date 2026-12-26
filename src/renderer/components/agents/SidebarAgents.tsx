@@ -201,7 +201,7 @@ function SidebarAgentRows({
 			))}
 			{cut.hidden > 0 && (
 				<button
-					className="omp-sidebar-agent-row omp-color-fade relative flex h-7 w-full items-center rounded-lg pr-2 text-left text-omp-sm text-[var(--omp-dim)] hover:bg-[var(--omp-sidebar-item-hover)]"
+					className="omp-sidebar-agent-row omp-color-fade relative flex h-[22px] w-full items-center rounded-md pr-2 text-left text-omp-xxs text-[var(--omp-dim)] hover:bg-[var(--omp-sidebar-item-hover)]"
 					onClick={openDrawer}
 					style={{ paddingLeft: 8 + INDENT + 16 + 8 + layout.offset }}
 					type="button"
@@ -274,7 +274,7 @@ function SidebarAgentRow({
 			aria-current={selected ? "page" : undefined}
 			aria-label={t("agents.sidebar.rowLabel", { title: fullTitle, state })}
 			className={cx(
-				"omp-sidebar-agent-row omp-color-fade relative flex h-7 w-full items-center rounded-lg pr-2 text-left",
+				"omp-sidebar-agent-row omp-color-fade relative flex h-[22px] w-full items-center rounded-md pr-2 text-left",
 				selected ? "bg-[var(--omp-selected-bg)]" : "hover:bg-[var(--omp-sidebar-item-hover)]",
 			)}
 			onClick={event => useAgentPagesStore.getState().open(tabId, row.agent.id, { beside: event.altKey })}
@@ -291,10 +291,10 @@ function SidebarAgentRow({
 					style={{ left: 15 + offset }}
 				/>
 			)}
-			<span aria-hidden className="mr-2 flex w-4 shrink-0 justify-center">
+			<span aria-hidden className="mr-1.5 flex w-4 shrink-0 justify-center">
 				<AgentSignal activity={row.activity} />
 			</span>
-			<span className="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden text-omp-sm">
+			<span className="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden text-omp-xs">
 				{handlePrefix && (
 					<span
 						className={cx(
@@ -321,7 +321,7 @@ function SidebarAgentRow({
 				</span>
 			</span>
 			{row.activity === "failed" && (
-				<span className="ml-2 shrink-0 text-omp-xs text-[var(--omp-error)]">{state}</span>
+				<span className="ml-1.5 shrink-0 text-omp-xxs text-[var(--omp-error)]">{state}</span>
 			)}
 		</button>
 	);

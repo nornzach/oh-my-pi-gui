@@ -1,15 +1,7 @@
 /** Model role assignments and eligible candidates are owned by the backend. */
 
-import { ChevronDown, RefreshCw, Save, Search, Tag, Trash2, X } from "lucide-react";
-import {
-	type KeyboardEvent as ReactKeyboardEvent,
-	useCallback,
-	useEffect,
-	useId,
-	useMemo,
-	useRef,
-	useState,
-} from "react";
+import { RefreshCw, Save, Tag, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
 	ActiveModelPreset,
 	ModelPresetEntry,
@@ -28,6 +20,7 @@ import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runti
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { AsyncSection, Button, Modal } from "../common";
+import { ModelValueSelect } from "./ModelValueSelect";
 
 const COLOR_MAP: Record<string, string> = {
 	success: "var(--omp-success)",
@@ -94,82 +87,6 @@ function RoleRow({
 	const savedOnly = role.model && !currentCandidate;
 	const savedLevel = role.selected?.thinkingLevel ?? "inherit";
 	const levelOptions = currentCandidate?.thinkingLevels ?? [];
-	const [open, setOpen] = useState(false);
-	const [query, setQuery] = useState("");
-	const rootRef = useRef<HTMLDivElement>(null);
-	const searchRef = useRef<HTMLInputElement>(null);
-	const triggerRef = useRef<HTMLButtonElement>(null);
-	const listId = useId();
-
-	const moveOptionFocus = useCallback((direction: -1 | 1, edge?: "first" | "last") => {
-		const options = rootRef.current
-			? Array.from(rootRef.current.querySelectorAll<HTMLButtonElement>('[role="option"]'))
-			: [];
-		if (options.length === 0) return;
-		const active = document.activeElement as HTMLButtonElement | null;
-		const currentIndex = active ? options.indexOf(active) : -1;
-		const nextIndex =
-			edge === "first"
-				? 0
-				: edge === "last"
-					? options.length - 1
-					: currentIndex < 0
-						? direction > 0
-							? 0
-							: options.length - 1
-						: (currentIndex + direction + options.length) % options.length;
-		options[nextIndex]?.focus();
-	}, []);
-	const closePicker = useCallback(() => {
-		setOpen(false);
-		triggerRef.current?.focus();
-	}, []);
-	const handleOptionKeyDown = useCallback(
-		(event: ReactKeyboardEvent<HTMLButtonElement>) => {
-			if (event.key === "ArrowDown") {
-				event.preventDefault();
-				moveOptionFocus(1);
-			} else if (event.key === "ArrowUp") {
-				event.preventDefault();
-				moveOptionFocus(-1);
-			} else if (event.key === "Home") {
-				event.preventDefault();
-				moveOptionFocus(1, "first");
-			} else if (event.key === "End") {
-				event.preventDefault();
-				moveOptionFocus(-1, "last");
-			} else if (event.key === "Escape") {
-				if (isImeKeyEvent(event)) return;
-				event.preventDefault();
-				event.stopPropagation();
-				closePicker();
-			}
-		},
-		[closePicker, moveOptionFocus],
-	);
-
-	useEffect(() => {
-		if (!open) return;
-		const onPointerDown = (event: PointerEvent) => {
-			if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
-		};
-		document.addEventListener("pointerdown", onPointerDown);
-		requestAnimationFrame(() => searchRef.current?.focus());
-		return () => document.removeEventListener("pointerdown", onPointerDown);
-	}, [open]);
-
-	useEffect(() => {
-		if (!sidecarReady) setOpen(false);
-	}, [sidecarReady]);
-
-	const needle = query.trim().toLowerCase();
-	const providerGroups = new Map<string, ModelRoleCandidate[]>();
-	for (const model of candidates) {
-		if (!model.name.toLowerCase().includes(needle) && !candidateKey(model).toLowerCase().includes(needle)) continue;
-		const group = providerGroups.get(model.provider) ?? [];
-		group.push(model);
-		providerGroups.set(model.provider, group);
-	}
 	const currentLabel = currentCandidate
 		? `${currentCandidate.name} — ${currentCandidate.provider}/${currentCandidate.id}`
 		: savedOnly
@@ -201,125 +118,35 @@ function RoleRow({
 					<span className="text-omp-xs text-[var(--omp-dim)]">{t("modelRoles.noCandidates")}</span>
 				)}
 			</div>
-			<div className="relative min-w-[180px] max-w-[50%] flex-1" ref={rootRef}>
-				<button
-					aria-expanded={open}
-					aria-controls={open ? listId : undefined}
-					aria-haspopup="listbox"
-					aria-label={t("modelRoles.select", { role: role.name })}
-					className="flex h-7 w-full items-center gap-1 rounded-md border border-[var(--omp-border-muted)] bg-[var(--omp-input-bg)] px-2 text-left text-omp-sm text-[var(--omp-text)] focus:border-[var(--omp-border-accent)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+			<div className="relative min-w-[180px] max-w-[50%] flex-1">
+				<ModelValueSelect
+					allowCustom={false}
+					ariaLabel={t("modelRoles.select", { role: role.name })}
+					candidates={candidates}
+					defaultOptionLabel={t("modelRoles.default")}
 					disabled={busy || !sidecarReady}
-					onClick={() => {
-						setQuery("");
-						setOpen(value => !value);
+					groupByProvider
+					kind="model"
+					onCommit={next => {
+						if (!next) {
+							onChange({ role: role.id, modelId: null });
+							return;
+						}
+						const picked = candidates.find(model => candidateKey(model) === next);
+						if (picked) {
+							onChange(modelPickChange(role, picked));
+						} else {
+							onChange({ role: role.id, modelId: next });
+						}
 					}}
-					ref={triggerRef}
+					placeholder={t("modelRoles.default")}
+					savedOptionLabel={saved => t("modelRoles.savedSelector", { model: saved })}
+					searchPlaceholder={t("modelRoles.search")}
 					title={!sidecarReady ? t("modelRoles.notConnected") : undefined}
-					type="button"
-				>
-					<span className="min-w-0 flex-1 truncate font-mono">{currentLabel}</span>
-					<ChevronDown className="shrink-0 text-[var(--omp-dim)]" size={12} />
-				</button>
-				{open && (
-					<div
-						className="absolute right-0 z-30 mt-1 max-h-72 w-[min(30rem,calc(100vw-2rem))] overflow-y-auto rounded-lg border border-[var(--omp-border)] bg-[var(--omp-panel-bg)] p-1 shadow-[var(--omp-shadow-lg)]"
-						data-owns-escape
-						id={listId}
-						role="listbox"
-					>
-						<div className="flex items-center gap-1 border-b border-[var(--omp-border-muted)] px-2 py-1">
-							<Search className="shrink-0 text-[var(--omp-dim)]" size={12} />
-							<input
-								aria-label={t("modelRoles.search")}
-								className="min-w-0 flex-1 bg-transparent text-omp-sm text-[var(--omp-text)] outline-none"
-								onChange={event => setQuery(event.target.value)}
-								onKeyDown={event => {
-									if (isImeKeyEvent(event)) return;
-									if (event.key === "Escape") {
-										event.preventDefault();
-										event.stopPropagation();
-										closePicker();
-									} else if (event.key === "ArrowDown") {
-										event.preventDefault();
-										moveOptionFocus(1);
-									} else if (event.key === "ArrowUp") {
-										event.preventDefault();
-										moveOptionFocus(-1);
-									}
-								}}
-								placeholder={t("modelRoles.search")}
-								ref={searchRef}
-								value={query}
-							/>
-						</div>
-						<button
-							aria-selected={!role.model}
-							className="flex w-full items-center rounded px-2 py-1.5 text-left text-omp-sm hover:bg-[var(--omp-selected-bg)]"
-							disabled={!sidecarReady}
-							onClick={() => {
-								closePicker();
-								onChange({ role: role.id, modelId: null });
-							}}
-							role="option"
-							onKeyDown={handleOptionKeyDown}
-							tabIndex={-1}
-							title={!sidecarReady ? t("modelRoles.notConnected") : undefined}
-							type="button"
-						>
-							{t("modelRoles.default")}
-						</button>
-						{savedOnly && (
-							<button
-								aria-selected
-								className="flex w-full items-center rounded px-2 py-1.5 text-left text-omp-sm hover:bg-[var(--omp-selected-bg)]"
-								disabled={!sidecarReady}
-								onClick={() => {
-									closePicker();
-									onChange({ role: role.id, modelId: role.model ?? null });
-								}}
-								role="option"
-								onKeyDown={handleOptionKeyDown}
-								tabIndex={-1}
-								title={!sidecarReady ? t("modelRoles.notConnected") : undefined}
-								type="button"
-							>
-								{t("modelRoles.savedSelector", { model: role.model! })}
-							</button>
-						)}
-						{[...providerGroups].map(([provider, models]) => (
-							<div aria-label={provider} key={provider} role="group">
-								<div className="px-2 pt-2 pb-0.5 text-omp-xxs font-semibold text-[var(--omp-dim)]">
-									{provider}
-								</div>
-								{models.map(model => {
-									const value = candidateKey(model);
-									return (
-										<button
-											key={value}
-											aria-selected={value === selectedKey}
-											className="flex w-full items-center rounded px-2 py-1.5 text-left text-omp-sm hover:bg-[var(--omp-selected-bg)]"
-											disabled={!sidecarReady}
-											onClick={() => {
-												closePicker();
-												onChange(modelPickChange(role, model));
-											}}
-											onKeyDown={handleOptionKeyDown}
-											role="option"
-											tabIndex={-1}
-											title={!sidecarReady ? t("modelRoles.notConnected") : undefined}
-											type="button"
-										>
-											<span className="min-w-0 flex-1 truncate">{model.name}</span>
-											<span className="ml-2 shrink-0 font-mono text-omp-xs text-[var(--omp-dim)]">
-												{model.provider}/{model.id}
-											</span>
-										</button>
-									);
-								})}
-							</div>
-						))}
-					</div>
-				)}
+					triggerClassName="h-7 rounded-md py-0 text-omp-sm"
+					triggerContent={<span className="min-w-0 flex-1 truncate font-mono">{currentLabel}</span>}
+					value={selectedKey ?? ""}
+				/>
 			</div>
 			{currentCandidate && levelOptions.length > 0 && (
 				<select
@@ -369,8 +196,14 @@ export function ModelRolesWindow() {
 	const [saveDraftName, setSaveDraftName] = useState("");
 	const [savingAsNew, setSavingAsNew] = useState(false);
 	const [loading, setLoading] = useState(false);
+	const [hasLoaded, setHasLoaded] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [busyRole, setBusyRole] = useState<string | null>(null);
+
+	useEffect(() => {
+		void tabId;
+		setHasLoaded(false);
+	}, [tabId]);
 
 	const syncSessionPreset = useCallback(
 		(patch: { activeModelPreset?: ActiveModelPreset | null; defaultModelPreset?: string | null }) => {
@@ -393,6 +226,7 @@ export function ModelRolesWindow() {
 			// Not connecting is a distinct state from an empty answer: the list keeps
 			// whatever it last showed and says why it cannot refresh.
 			setError(t("modelRoles.notConnected"));
+			setHasLoaded(true);
 			setLoading(false);
 			return;
 		}
@@ -425,7 +259,10 @@ export function ModelRolesWindow() {
 			if (loadSeq.current !== seq) return;
 			setError(describeError(cause));
 		} finally {
-			if (loadSeq.current === seq) setLoading(false);
+			if (loadSeq.current === seq) {
+				setHasLoaded(true);
+				setLoading(false);
+			}
 		}
 	}, [sidecarReady, syncSessionPreset, t, tabRpc]);
 
@@ -593,7 +430,7 @@ export function ModelRolesWindow() {
 
 	return (
 		<Modal dockable open={open} onClose={close} title={t("modelRoles.title")} size="lg">
-			<div className="flex max-h-[70vh] flex-col gap-4 overflow-y-auto">
+			<div className="mx-auto flex w-full max-w-5xl flex-col gap-4">
 				<div className="flex items-center justify-between">
 					<span className="omp-section-label">{t("modelRoles.header")}</span>
 					<Button
@@ -735,7 +572,7 @@ export function ModelRolesWindow() {
 					error={error}
 					errorTitle={t("modelRoles.loadFailed")}
 					hasData={sections.length > 0}
-					loading={loading}
+					loading={loading || (open && sidecarReady && !hasLoaded && error === null)}
 					onRetry={() => void load()}
 					staleLabel={t("modelRoles.stale")}
 				>

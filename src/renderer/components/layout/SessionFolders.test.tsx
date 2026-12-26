@@ -1,12 +1,13 @@
 import { parseHTML } from "linkedom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../lib/i18n";
 import { useSessionStore } from "../../stores/session";
 import { useSessionFolders } from "../../stores/session-folders";
+import { useSidebarPrefs } from "../../stores/sidebar-prefs";
 import { useTabsStore } from "../../stores/tabs";
-import { SessionFolderTree } from "./SessionFolders";
+import { EmptyFolderView, SessionFolderTree } from "./SessionFolders";
 
 const { document, window, Event, HTMLElement, Element, Node } = parseHTML("<html><body></body></html>");
 Object.assign(globalThis as Record<string, unknown>, {
@@ -34,8 +35,10 @@ afterEach(async () => {
 	container = null;
 	document.body.innerHTML = "";
 	useSessionFolders.setState({ folders: [], active: "default", views: {}, hidden: [] });
+	useSidebarPrefs.getState().reset();
 	useTabsStore.getState().reset();
 	useSessionStore.getState().reset();
+	vi.restoreAllMocks();
 });
 
 describe("SessionFolderTree", () => {
@@ -74,5 +77,53 @@ describe("SessionFolderTree", () => {
 			trigger?.click();
 		});
 		expect(document.body.querySelector('[role="menu"]')).toBeNull();
+	});
+});
+
+describe("EmptyFolderView", () => {
+	it("opens a new session in the most recent known project cwd, falling back to work only when none exist", async () => {
+		const openTab = vi.fn(async () => "t-new");
+		useTabsStore.setState({
+			tabs: [{ id: "t-other", cwd: "/work/recent-repo", status: "ready", kind: "agent", unreadDone: false }],
+			activeTabId: null,
+			openTab,
+		});
+		useSessionFolders.setState({
+			folders: [{ id: "f1", name: "Work", parentId: "default", sessions: [] }],
+			active: "f1",
+			views: {},
+			hidden: [],
+		});
+		(window as unknown as { omp?: unknown }).omp = {
+			sessions: { list: vi.fn(async () => []) },
+			events: { onSessionsChanged: vi.fn(() => () => {}) },
+		};
+
+		container = document.createElement("div") as unknown as HTMLElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<EmptyFolderView />
+				</I18nProvider>,
+			);
+		});
+
+		const startBtn = container.querySelector("button") as HTMLButtonElement | null;
+		expect(startBtn).not.toBeNull();
+		await act(async () => {
+			startBtn?.click();
+		});
+		expect(openTab).toHaveBeenCalledWith({ cwd: "/work/recent-repo", folderId: "f1" });
+
+		// When no open tabs, sessions, or sidebar workspaces exist, fall back to work: true.
+		openTab.mockClear();
+		useTabsStore.setState({ tabs: [], activeTabId: null, openTab });
+		await act(async () => {
+			startBtn?.click();
+		});
+		expect(openTab).toHaveBeenCalledWith({ work: true, folderId: "f1" });
 	});
 });

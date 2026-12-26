@@ -18,7 +18,7 @@ import {
 	SlidersHorizontal,
 	Sun,
 } from "lucide-react";
-import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
+import { type CSSProperties, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useOverlayPresence } from "../../hooks/use-overlay-presence";
 import { setDisplayPreference, useDisplayPreference } from "../../lib/display-preferences";
@@ -71,13 +71,35 @@ function QuickToggleRow({
 	);
 }
 
-export function ViewControlsPopover({ className }: { className: string }) {
+export interface ViewControlsPopoverProps {
+	className?: string;
+	/** Controlled open state when triggered externally (e.g. from the TitleBar overflow menu). */
+	controlledOpen?: boolean;
+	onControlledClose?: () => void;
+	anchorRef?: RefObject<HTMLElement | null>;
+	hideTrigger?: boolean;
+}
+
+export function ViewControlsPopover({
+	className,
+	controlledOpen,
+	onControlledClose,
+	anchorRef,
+	hideTrigger = false,
+}: ViewControlsPopoverProps) {
 	const t = useT();
-	const [open, setOpen] = useState(false);
+	const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+	const isControlled = controlledOpen !== undefined;
+	const open = isControlled ? controlledOpen : uncontrolledOpen;
+	const closePopover = useCallback(() => {
+		if (isControlled) onControlledClose?.();
+		else setUncontrolledOpen(false);
+	}, [isControlled, onControlledClose]);
 	const [style, setStyle] = useState<CSSProperties | null>(null);
 	const { mounted, closing } = useOverlayPresence(open);
 	const buttonRef = useRef<HTMLButtonElement>(null);
 	const panelRef = useRef<HTMLDivElement>(null);
+	const effectiveAnchorRef = anchorRef ?? buttonRef;
 
 	const theme = useUiStore(s => s.theme);
 	const chatWidth = useUiStore(s => s.chatWidth);
@@ -98,13 +120,18 @@ export function ViewControlsPopover({ className }: { className: string }) {
 	});
 
 	const place = useCallback(() => {
-		const rect = buttonRef.current?.getBoundingClientRect();
-		if (!rect) return;
+		const rect = effectiveAnchorRef.current?.getBoundingClientRect();
 		const viewportWidth = Number.isFinite(window.innerWidth) && window.innerWidth > 0 ? window.innerWidth : 1024;
 		const width = Math.min(PANEL_WIDTH, viewportWidth - VIEWPORT_EDGE * 2);
-		const left = Math.max(VIEWPORT_EDGE, Math.min(rect.right - width, viewportWidth - width - VIEWPORT_EDGE));
-		setStyle({ left, top: rect.bottom + 6, width });
-	}, []);
+		const right = rect && Number.isFinite(rect.right) ? rect.right : viewportWidth - VIEWPORT_EDGE;
+		const bottom = rect && Number.isFinite(rect.bottom) ? rect.bottom : 36;
+		const left = Math.max(VIEWPORT_EDGE, Math.min(right - width, viewportWidth - width - VIEWPORT_EDGE));
+		setStyle({ left, top: bottom + 6, width });
+	}, [effectiveAnchorRef]);
+
+	useLayoutEffect(() => {
+		if (open) place();
+	}, [open, place]);
 
 	useEffect(() => {
 		if (!open) return;
@@ -112,8 +139,8 @@ export function ViewControlsPopover({ className }: { className: string }) {
 		const unregister = registerDialogLayer(panel);
 		const onPointerDown = (event: PointerEvent) => {
 			const target = event.target as Node | null;
-			if (buttonRef.current?.contains(target) || panelRef.current?.contains(target)) return;
-			setOpen(false);
+			if (effectiveAnchorRef.current?.contains(target) || panelRef.current?.contains(target)) return;
+			closePopover();
 		};
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (event.defaultPrevented || isImeKeyEvent(event) || event.key !== "Escape") return;
@@ -124,7 +151,7 @@ export function ViewControlsPopover({ className }: { className: string }) {
 			// Claim Escape so the app-wide handler does not abort an active turn.
 			event.preventDefault();
 			event.stopPropagation();
-			setOpen(false);
+			closePopover();
 		};
 		window.addEventListener("resize", place);
 		document.addEventListener("pointerdown", onPointerDown);
@@ -135,7 +162,7 @@ export function ViewControlsPopover({ className }: { className: string }) {
 			document.removeEventListener("pointerdown", onPointerDown);
 			document.removeEventListener("keydown", onKeyDown, true);
 		};
-	}, [open, place]);
+	}, [open, place, closePopover, effectiveAnchorRef]);
 
 	const themeOptions: readonly { value: ThemeMode; label: string; icon: typeof Sun }[] = [
 		{ value: "light", label: t("chat.quickView.themeLight"), icon: Sun },
@@ -157,29 +184,32 @@ export function ViewControlsPopover({ className }: { className: string }) {
 
 	return (
 		<>
-			<button
-				ref={buttonRef}
-				type="button"
-				data-view-controls-trigger=""
-				aria-label={t("chat.quickView.label")}
-				aria-expanded={open}
-				aria-haspopup="dialog"
-				title={t("chat.quickView.label")}
-				onClick={() => {
-					place();
-					setOpen(value => !value);
-				}}
-				className={cx(className, "relative", open && "bg-[var(--omp-selected-bg)] text-[var(--omp-text)]")}
-			>
-				<SlidersHorizontal aria-hidden="true" size={16} />
-				{chatWidth !== "standard" && (
-					<span
-						aria-hidden="true"
-						data-view-width-indicator={chatWidth}
-						className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-[var(--omp-accent)]"
-					/>
-				)}
-			</button>
+			{!hideTrigger && (
+				<button
+					ref={buttonRef}
+					type="button"
+					data-view-controls-trigger=""
+					aria-label={t("chat.quickView.label")}
+					aria-expanded={open}
+					aria-haspopup="dialog"
+					title={t("chat.quickView.label")}
+					onClick={() => {
+						place();
+						if (isControlled) closePopover();
+						else setUncontrolledOpen(value => !value);
+					}}
+					className={cx(className, "relative", open && "bg-[var(--omp-selected-bg)] text-[var(--omp-text)]")}
+				>
+					<SlidersHorizontal aria-hidden="true" size={16} />
+					{chatWidth !== "standard" && (
+						<span
+							aria-hidden="true"
+							data-view-width-indicator={chatWidth}
+							className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-[var(--omp-accent)]"
+						/>
+					)}
+				</button>
+			)}
 
 			{mounted &&
 				style &&
@@ -204,7 +234,7 @@ export function ViewControlsPopover({ className }: { className: string }) {
 								type="button"
 								data-view-open-themes=""
 								onClick={() => {
-									setOpen(false);
+									closePopover();
 									useUiStore.getState().openThemePicker();
 								}}
 								className="omp-pressable inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-omp-xs font-medium text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
@@ -428,7 +458,7 @@ export function ViewControlsPopover({ className }: { className: string }) {
 								type="button"
 								data-view-all-settings=""
 								onClick={() => {
-									setOpen(false);
+									closePopover();
 									useUiStore.getState().openSettings("gui");
 								}}
 								className="omp-pressable flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-omp-sm text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"

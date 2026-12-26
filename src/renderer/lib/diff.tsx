@@ -1,7 +1,7 @@
 import { diffWords } from "diff";
 import type { HLJSApi } from "highlight.js";
 import { Check, Copy } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { memo, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { copyText, cx, languageFromPath } from "./format";
 import { getLoadedHljs, loadHljs } from "./highlight";
 import { useT } from "./i18n";
@@ -219,10 +219,46 @@ function indentGlyphs(content: string): { glyphs: string; width: number } {
 }
 
 const HIGHLIGHT_CHAR_CAP = 20_000;
+const DIFF_HIGHLIGHT_CACHE_MAX_ENTRIES = 256;
+const DIFF_HIGHLIGHT_CACHE_MAX_CHARS = 1_000_000;
+const EMPTY_INTRA_MAP = new Map<number, IntraSegment[]>();
 
 interface HighlightToken {
 	className: string | null;
 	text: string;
+}
+
+const contextHighlightCache = new Map<string, { lines: HighlightToken[][]; chars: number }>();
+let contextHighlightCacheChars = 0;
+
+function readContextHighlightCache(key: string): HighlightToken[][] | undefined {
+	const hit = contextHighlightCache.get(key);
+	if (!hit) return undefined;
+	contextHighlightCache.delete(key);
+	contextHighlightCache.set(key, hit);
+	return hit.lines;
+}
+
+function writeContextHighlightCache(key: string, lines: HighlightToken[][], chars: number): void {
+	if (chars > DIFF_HIGHLIGHT_CACHE_MAX_CHARS) return;
+	const prev = contextHighlightCache.get(key);
+	if (prev) {
+		contextHighlightCacheChars -= prev.chars;
+		contextHighlightCache.delete(key);
+	}
+	contextHighlightCache.set(key, { lines, chars });
+	contextHighlightCacheChars += chars;
+	while (
+		(contextHighlightCache.size > DIFF_HIGHLIGHT_CACHE_MAX_ENTRIES ||
+			contextHighlightCacheChars > DIFF_HIGHLIGHT_CACHE_MAX_CHARS) &&
+		contextHighlightCache.size > 1
+	) {
+		const oldest = contextHighlightCache.keys().next().value;
+		if (oldest === undefined) break;
+		const entry = contextHighlightCache.get(oldest);
+		if (entry) contextHighlightCacheChars -= entry.chars;
+		contextHighlightCache.delete(oldest);
+	}
 }
 
 const HIGHLIGHT_ENTITY_RE = /&(amp|lt|gt|quot|#x27);/g;
@@ -292,7 +328,12 @@ function highlightContextRows(rows: DiffRow[], hljs: HLJSApi, lang: string): Map
 		const joined = runContents.join("\n");
 		if (joined.length <= HIGHLIGHT_CHAR_CAP) {
 			try {
-				const perLine = splitHighlightedLines(hljs.highlight(joined, { language: lang }).value);
+				const cacheKey = `${lang}\u0000${joined}`;
+				let perLine = readContextHighlightCache(cacheKey);
+				if (perLine === undefined) {
+					perLine = splitHighlightedLines(hljs.highlight(joined, { language: lang }).value);
+					writeContextHighlightCache(cacheKey, perLine, joined.length);
+				}
 				for (let k = 0; k < runIndices.length; k++) {
 					const html = perLine[k];
 					if (html !== undefined) map.set(runIndices[k]!, html);
@@ -381,6 +422,8 @@ interface DiffViewProps {
 	diff: string;
 	/** Path of the edited file — infers the context-line highlight language. */
 	filePath?: string;
+	/** While streaming a live edit preview, skip Myers word-diff and hljs tokenization. */
+	isPartial?: boolean;
 	className?: string;
 }
 
@@ -389,7 +432,7 @@ interface DiffViewProps {
  * intra-line highlight on single-line replacements, leading-whitespace
  * visualization, syntax-highlighted context lines, and gap ellipsis rows.
  */
-export function DiffView({ diff, filePath, className }: DiffViewProps) {
+export const DiffView = memo(function DiffView({ diff, filePath, isPartial = false, className }: DiffViewProps) {
 	const t = useT();
 	const allRows = useMemo(() => parseDiffRows(diff), [diff]);
 	/**
@@ -402,7 +445,7 @@ export function DiffView({ diff, filePath, className }: DiffViewProps) {
 	useEffect(() => setRowBudget(INITIAL_RENDER_ROWS), [diff]);
 	const rendered = Math.min(rowBudget, allRows.length, MAX_RENDER_ROWS);
 	const rows = useMemo(() => allRows.slice(0, rendered), [allRows, rendered]);
-	const intra = useMemo(() => computeIntraLine(rows), [rows]);
+	const intra = useMemo(() => (isPartial ? EMPTY_INTRA_MAP : computeIntraLine(rows)), [rows, isPartial]);
 	const lang = languageFromPath(filePath);
 
 	const [copied, setCopied] = useState(false);
@@ -427,7 +470,7 @@ export function DiffView({ diff, filePath, className }: DiffViewProps) {
 
 	const [hljs, setHljs] = useState(getLoadedHljs);
 	useEffect(() => {
-		if (hljs || lang === "plaintext") return;
+		if (isPartial || hljs || lang === "plaintext") return;
 		let cancelled = false;
 		void loadHljs().then(loaded => {
 			if (!cancelled) setHljs(loaded);
@@ -435,11 +478,11 @@ export function DiffView({ diff, filePath, className }: DiffViewProps) {
 		return () => {
 			cancelled = true;
 		};
-	}, [hljs, lang]);
+	}, [isPartial, hljs, lang]);
 
 	const highlights = useMemo(
-		() => (hljs && lang !== "plaintext" ? highlightContextRows(rows, hljs, lang) : null),
-		[rows, hljs, lang],
+		() => (!isPartial && hljs && lang !== "plaintext" ? highlightContextRows(rows, hljs, lang) : null),
+		[isPartial, rows, hljs, lang],
 	);
 
 	/** Rows the budget still hides, and the part of them one click reveals. */
@@ -583,4 +626,4 @@ export function DiffView({ diff, filePath, className }: DiffViewProps) {
 			</div>
 		</div>
 	);
-}
+});

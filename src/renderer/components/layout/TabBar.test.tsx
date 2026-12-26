@@ -18,6 +18,7 @@ import { useMessagesStore } from "../../stores/messages";
 import { useModelStore } from "../../stores/model";
 import { useQueueStore } from "../../stores/queue";
 import { useSessionStore } from "../../stores/session";
+import { DEFAULT_FOLDER, useSessionFolders } from "../../stores/session-folders";
 import { useSidebarPrefs } from "../../stores/sidebar-prefs";
 import { useSubagentsStore } from "../../stores/subagents";
 import { useTabsStore } from "../../stores/tabs";
@@ -270,7 +271,14 @@ afterEach(async () => {
 	// The arm-confirm and worktree-prompt flags live in the UI store; a chip left
 	// armed by the previous test renders ✓/✕ instead of ×, so the next test's
 	// `[aria-label="Close tab"]` query finds nothing.
-	useUiStore.setState({ armedCloseTab: null, worktreeClosePrompt: null });
+	useSessionFolders.setState({ active: DEFAULT_FOLDER, folders: [], views: {}, hidden: [] });
+	useUiStore.setState({
+		armedCloseTab: null,
+		worktreeClosePrompt: null,
+		workspacePage: null,
+		toolsOpen: false,
+		statsDashboardOpen: false,
+	});
 	vi.restoreAllMocks();
 	omp = installMockOmp();
 });
@@ -631,7 +639,7 @@ describe("TabBar", () => {
 		expect(omp.tabs.spawn).toHaveBeenCalledWith({ cwd: "/beta", sessionPath: undefined, kind: "agent" });
 	});
 
-	it("the chat button spawns a chat tab in one click", async () => {
+	it("the new-tab variants chevron spawns a chat tab", async () => {
 		useTabsStore.setState({
 			tabs: [{ kind: "agent", id: "t0", cwd: "/beta", status: "ready", unreadDone: false }],
 			activeTabId: "t0",
@@ -640,13 +648,18 @@ describe("TabBar", () => {
 		useSessionStore.setState({ cwd: "/beta" });
 		await mount(<TabBar />);
 
-		const chatButton = container.querySelector('[aria-label="New Chat Tab"]');
-		expect(chatButton).not.toBeNull();
-		await click(chatButton!);
+		const variantsButton = container.querySelector('[aria-label="Tab actions"]');
+		expect(variantsButton).not.toBeNull();
+		await click(variantsButton!);
+		const chatItem = Array.from(document.querySelectorAll("[data-menu-item]")).find(el =>
+			el.textContent?.includes("New Chat Tab"),
+		) as unknown as TestElement | undefined;
+		expect(chatItem).toBeDefined();
+		await click(chatItem!);
 		expect(omp.tabs.spawn).toHaveBeenCalledWith({ cwd: "/beta", sessionPath: undefined, kind: "chat" });
 	});
 
-	it("agent and chat creation buttons are visible with labeled affordances", async () => {
+	it("consolidated new-tab control exposes primary + and variant chevron without clutter", async () => {
 		useTabsStore.setState({
 			tabs: [{ kind: "agent", id: "t0", cwd: "/beta", status: "ready", unreadDone: false }],
 			activeTabId: "t0",
@@ -654,10 +667,8 @@ describe("TabBar", () => {
 		});
 		await mount(<TabBar />);
 
-		// Discoverability contract: both session types are one visible click away —
-		// nothing behind right-click or a collapsed menu.
 		expect(container.querySelector('[aria-label="New Agent Tab"]')).not.toBeNull();
-		expect(container.querySelector('[aria-label="New Chat Tab"]')).not.toBeNull();
+		expect(container.querySelector('[aria-label="Tab actions"]')).not.toBeNull();
 		expect(container.querySelector('[role="menu"]')).toBeNull();
 	});
 
@@ -1075,5 +1086,59 @@ describe("TabBar chip labels (F-HYDRATE)", () => {
 		await mount(<TabBar />);
 
 		expect(container.querySelector('[aria-label="Tab actions"]')).not.toBeNull();
+	});
+
+	it("returns to conversation when clicking any tab or + while a workspace page is open", async () => {
+		useTabsStore.setState({
+			tabs: [
+				{ kind: "agent", id: "t0", cwd: "/alpha", status: "ready", unreadDone: false },
+				{ kind: "agent", id: "t1", cwd: "/beta", status: "ready", unreadDone: false },
+			],
+			activeTabId: "t0",
+			bundles: new Map(),
+		});
+		useUiStore.getState().openTools();
+		await mount(<TabBar />);
+
+		// Clicking the already-active tab immediately exits the workspace page.
+		expect(useUiStore.getState().workspacePage).toBe("toolsOpen");
+		await click(chips()[0]!);
+		expect(useUiStore.getState().workspacePage).toBeNull();
+
+		// Clicking another tab while Stats Dashboard is open also returns to conversation.
+		useUiStore.getState().openStatsDashboard();
+		expect(useUiStore.getState().workspacePage).toBe("statsDashboardOpen");
+		await click(chips()[1]!);
+		expect(useUiStore.getState().workspacePage).toBeNull();
+		expect(useTabsStore.getState().activeTabId).toBe("t1");
+
+		// Clicking + while a workspace page is open returns to conversation and spawns a new tab.
+		useUiStore.getState().openTools();
+		await click(container.querySelector('[aria-label="New Agent Tab"]')!);
+		expect(useUiStore.getState().workspacePage).toBeNull();
+		expect(omp.tabs.spawn).toHaveBeenCalled();
+	});
+
+	it("arms inline confirm for a running tab closed from its only folder and kills it on confirm", async () => {
+		useSessionFolders.setState({
+			active: "work",
+			folders: [{ id: "work", name: "Work", parentId: DEFAULT_FOLDER, sessions: ["tab:t0"] }],
+			views: { work: { order: ["tab:t0"], focused: "tab:t0" } },
+			hidden: [],
+		});
+		useTabsStore.setState({
+			tabs: [{ kind: "agent", id: "t0", cwd: "/alpha", status: "running", unreadDone: false }],
+			activeTabId: "t0",
+			bundles: new Map(),
+		});
+		await mount(<TabBar />);
+
+		await click(chips()[0]!.querySelector('[aria-label="Close tab"]')!);
+		expect(omp.tabs.close).not.toHaveBeenCalled();
+		expect(useUiStore.getState().armedCloseTab).toEqual({ tabId: "t0" });
+
+		await click(chips()[0]!.querySelector('[aria-label="Confirm"]')!);
+		expect(omp.tabs.close).toHaveBeenCalledWith("t0");
+		expect(useTabsStore.getState().tabs).toEqual([]);
 	});
 });

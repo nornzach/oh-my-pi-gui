@@ -112,7 +112,7 @@ export function TasksWindow() {
 						</Button>
 					</div>
 				</div>
-				<div className="omp-fade-in min-h-0 flex-1" key={view}>
+				<div className="min-h-0 flex-1" key={view}>
 					{view === "tasks" && <TasksView onNew={newTask} />}
 					{view === "runs" && <RunsView />}
 					{view === "review" && <ReviewView />}

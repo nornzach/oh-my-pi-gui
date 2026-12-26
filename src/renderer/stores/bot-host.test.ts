@@ -2665,4 +2665,106 @@ describe("Bot Host store", () => {
 			(globalThis as Record<string, unknown>).window = previousWindow;
 		}
 	});
+
+	it("marks messagesLoadedByBot / groupMessagesLoaded true across createBot, createGroup, resetBotSession, empty bootstrap, and failed message fetches", async () => {
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith("/api/bots") && init?.method === "POST") {
+				return jsonResponse({ bot: bot("bot-created") });
+			}
+			if (url.endsWith("/api/bots/bot-created/messages")) {
+				return jsonResponse({ messages: [] });
+			}
+			if (url.endsWith("/api/bots/bot-created/computer")) {
+				return jsonResponse({
+					computer: {
+						botId: "bot-created",
+						state: "stopped",
+						containerId: null,
+						ip: null,
+						takeover: false,
+					},
+				});
+			}
+			if (url.endsWith("/api/groups") && init?.method === "POST") {
+				return jsonResponse({
+					group: {
+						id: "grp-created",
+						name: "New Team",
+						notice: "",
+						memberIds: ["bot-created"],
+						adminBotId: "bot-created",
+						mode: "everyone",
+						workDir: null,
+						createdAt: 1,
+						updatedAt: 1,
+					},
+				});
+			}
+			if (url.endsWith("/api/groups/grp-created/messages")) {
+				return jsonResponse({ messages: [] });
+			}
+			if (url.endsWith("/api/bots/bot-reset/reset-session") && init?.method === "POST") {
+				return jsonResponse({ ok: true });
+			}
+			if (url.endsWith("/api/bots/bot-fail/messages")) {
+				return jsonResponse({ error: "Upstream unavailable" }, 500);
+			}
+			if (url.endsWith("/api/groups/grp-fail/messages")) {
+				return jsonResponse({ error: "Upstream unavailable" }, 500);
+			}
+			return jsonResponse({}, 404);
+		}) as unknown as typeof fetch;
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection,
+			connected: true,
+			connectionState: "connected",
+			bots: [bot("bot-reset"), bot("bot-fail")],
+			groups: [
+				{
+					id: "grp-fail",
+					name: "Broken Group",
+					notice: "",
+					memberIds: ["bot-fail"],
+					adminBotId: "bot-fail",
+					mode: "everyone",
+					workDir: null,
+					createdAt: 1,
+					updatedAt: 1,
+				},
+			],
+		});
+
+		const createdBot = await useBotHostStore.getState().createBot({ name: "Created Bot" });
+		expect(createdBot.id).toBe("bot-created");
+		expect(useBotHostStore.getState().messagesLoadedByBot["bot-created"]).toBe(true);
+		expect(useBotHostStore.getState().hasMoreMessagesByBot["bot-created"]).toBe(false);
+
+		const createdGroup = await useBotHostStore.getState().createGroup({
+			name: "New Team",
+			memberIds: ["bot-created"],
+		});
+		expect(createdGroup.id).toBe("grp-created");
+		expect(useBotHostStore.getState().groupMessagesLoaded["grp-created"]).toBe(true);
+		expect(useBotHostStore.getState().hasMoreGroupMessages["grp-created"]).toBe(false);
+
+		// resetBotSession marks messagesLoadedByBot[id] = true even when previously undefined
+		expect(useBotHostStore.getState().messagesLoadedByBot["bot-reset"]).toBeUndefined();
+		await useBotHostStore.getState().resetBotSession("bot-reset");
+		expect(useBotHostStore.getState().messagesLoadedByBot["bot-reset"]).toBe(true);
+		expect(useBotHostStore.getState().messages["bot-reset"]).toEqual([]);
+
+		// Failed loadMessages / loadGroupMessages on active targets resolve cleanly and clear loading state
+		useBotHostStore.getState().setActiveTarget({ kind: "bot", id: "bot-fail" });
+		await vi.waitFor(() => {
+			expect(useBotHostStore.getState().messagesLoadedByBot["bot-fail"]).toBe(true);
+		});
+
+		useBotHostStore.getState().setActiveTarget({ kind: "group", id: "grp-fail" });
+		await vi.waitFor(() => {
+			expect(useBotHostStore.getState().groupMessagesLoaded["grp-fail"]).toBe(true);
+		});
+	});
 });

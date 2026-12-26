@@ -135,10 +135,13 @@ describe("CreateBotDialog", () => {
 		expect(submitBtn?.disabled).toBe(false);
 	});
 
-	it("validates custom model ID, avoids duplicate empty option values, and updates preset default names", async () => {
+	it("supports ModelValueSelect custom model IDs without leaking local models on remote hosts and updates preset names", async () => {
 		const createBot = vi.fn(async () => makeBot());
 		const onClose = vi.fn();
 
+		useModelStore.setState({
+			availableModels: [{ provider: "local-only", id: "should-not-leak", name: "Local Only" }],
+		});
 		useBotHostStore.setState({
 			...initialBotState,
 			hostMode: "remote",
@@ -152,11 +155,6 @@ describe("CreateBotDialog", () => {
 		});
 
 		await mount(<CreateBotDialog open onClose={onClose} />);
-
-		// Ensure there is only ONE option with value="" (status option uses sentinel value).
-		const modelSelect = document.querySelector<HTMLSelectElement>("form select");
-		const emptyValueOptions = [...(modelSelect?.querySelectorAll("option") ?? [])].filter(opt => opt.value === "");
-		expect(emptyValueOptions).toHaveLength(1);
 
 		// Switching between presets replaces default preset name ("Pulse" -> "Forge") but preserves custom user name.
 		const analystBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find(b =>
@@ -176,13 +174,26 @@ describe("CreateBotDialog", () => {
 		await click(analystBtn ?? null);
 		expect(nameInput.value).toBe("CustomBot");
 
-		// Choosing custom model with blank input disables submit.
-		await setControlValue(modelSelect, "__custom__");
-		const submitBtn = document.querySelector<HTMLButtonElement>('button[type="submit"]')!;
-		expect(submitBtn.disabled).toBe(true);
+		// Open ModelValueSelect dropdown: remote empty candidates must NOT leak local sidecar models.
+		const modelTrigger = document.querySelector<HTMLButtonElement>('button[aria-haspopup="listbox"]');
+		expect(modelTrigger).not.toBeNull();
+		await click(modelTrigger);
+		const listbox = document.querySelector('[role="listbox"]');
+		expect(listbox).not.toBeNull();
+		expect(listbox?.textContent).not.toContain("local-only/should-not-leak");
 
-		const customInput = document.querySelector<HTMLInputElement>('input[placeholder="provider/model-id"]');
-		await setControlValue(customInput, "anthropic/claude-sonnet-4");
+		// Typing a custom model ID into the searchable dropdown lets the user commit it cleanly.
+		const searchInput = document.querySelector<HTMLInputElement>('input[aria-label="Search models"]');
+		expect(searchInput).not.toBeNull();
+		await setControlValue(searchInput, "anthropic/claude-sonnet-4");
+		const useCustomBtn = [...document.querySelectorAll<HTMLButtonElement>('[role="listbox"] button')].find(b =>
+			b.textContent?.includes("anthropic/claude-sonnet-4"),
+		);
+		expect(useCustomBtn).toBeDefined();
+		await click(useCustomBtn ?? null);
+		expect(modelTrigger?.textContent).toContain("anthropic/claude-sonnet-4");
+
+		const submitBtn = document.querySelector<HTMLButtonElement>('button[type="submit"]')!;
 		expect(submitBtn.disabled).toBe(false);
 
 		await act(async () => {
@@ -255,10 +266,6 @@ describe("CreateBotDialog", () => {
 
 		await mount(<CreateBotDialog open onClose={vi.fn()} />);
 
-		const modelSelect = document.querySelector<HTMLSelectElement>("form select");
-		expect(modelSelect?.textContent).toContain("HTTP 502: Upstream model catalog timeout");
-		expect(modelSelect?.textContent).not.toContain("No remote models available");
-
 		const alertEl = document.querySelector('[role="alert"]');
 		expect(alertEl?.textContent).toContain("HTTP 502: Upstream model catalog timeout");
 		const retryBtn = [...(alertEl?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find(
@@ -268,5 +275,12 @@ describe("CreateBotDialog", () => {
 		loadRemoteModels.mockClear();
 		await click(retryBtn ?? null);
 		expect(loadRemoteModels).toHaveBeenCalledTimes(1);
+
+		// Opening the model picker also surfaces the error and retry button inside the listbox.
+		const modelTrigger = document.querySelector<HTMLButtonElement>('button[aria-haspopup="listbox"]');
+		await click(modelTrigger);
+		const listbox = document.querySelector('[role="listbox"]');
+		expect(listbox?.textContent).toContain("HTTP 502: Upstream model catalog timeout");
+		expect(listbox?.textContent).not.toContain("No models available");
 	});
 });

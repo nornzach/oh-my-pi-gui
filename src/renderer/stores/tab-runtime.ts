@@ -1,8 +1,8 @@
 import { useSyncExternalStore } from "react";
 import type { AudioContent, ImageContent, RpcCommand, RpcResponse, RpcResponseError } from "../../shared/rpc-types";
-import { dropUnreferencedPastes, expandPasteMarkers } from "../lib/paste-blobs";
+import { dropUnreferencedPastes, expandPasteMarkers, hasStoredPastes } from "../lib/paste-blobs";
 import { createBtwStore } from "./btw";
-import { audioContentToComposerAudio, type ComposerStore, createComposerStore } from "./composer";
+import { audioContentToComposerAudio, type ComposerStore, createComposerStore, revokeBlobUrl } from "./composer";
 import { createExtensionUiStore } from "./extension-ui";
 import { createMessagesStore } from "./messages";
 import { createModelStore } from "./model";
@@ -74,6 +74,9 @@ export function releaseTabPastes(tabId: string): void {
 	prunePastesExcept(tabId);
 }
 
+const DRAFT_SYNC_DEBOUNCE_MS = 120;
+const DRAFT_SYNC_PASTE_DEBOUNCE_MS = 600;
+
 export function createTabRuntime(tabId: string, composer = createComposerStore()): SessionRuntime {
 	let generation = 0;
 	const sessionStore = createSessionStore();
@@ -98,7 +101,7 @@ export function createTabRuntime(tabId: string, composer = createComposerStore()
 	};
 	const schedule = () => {
 		clearTimeout(timer);
-		timer = setTimeout(flushDraft, 120);
+		timer = setTimeout(flushDraft, hasStoredPastes() ? DRAFT_SYNC_PASTE_DEBOUNCE_MS : DRAFT_SYNC_DEBOUNCE_MS);
 	};
 	// The chat's status row shows a manual compaction or handoff for as long as
 	// its request is out, however it was started (composer, palette, dialogs).
@@ -166,6 +169,9 @@ export function createTabRuntime(tabId: string, composer = createComposerStore()
 		clearTimeout(timer);
 		stopDraft();
 		stopSession();
+		if (!runtime.recovering) {
+			for (const image of composer.getState().images) revokeBlobUrl(image.preview);
+		}
 	};
 	return registerSessionRuntime(runtime);
 }
@@ -180,7 +186,11 @@ export function ensureTabRuntime(tabId: string): SessionRuntime {
  * provider left on the old one serves that session's stores (gui#29).
  */
 export function useTabRuntime(tabId: string | null): SessionRuntime | null {
-	useSyncExternalStore(onSessionRuntimeListChange, () => sessionRuntime(tabId));
+	useSyncExternalStore(
+		onSessionRuntimeListChange,
+		() => sessionRuntime(tabId),
+		() => sessionRuntime(tabId),
+	);
 	return tabId ? ensureTabRuntime(tabId) : null;
 }
 

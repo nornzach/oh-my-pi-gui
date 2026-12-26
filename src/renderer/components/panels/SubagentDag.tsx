@@ -10,7 +10,7 @@
  */
 
 import { Bot, RefreshCw, Terminal, X } from "lucide-react";
-import { type MouseEvent, memo, useEffect, useId, useMemo, useState } from "react";
+import { type MouseEvent, memo, useCallback, useEffect, useId, useMemo, useState } from "react";
 import type { SubagentSnapshot } from "../../../shared/rpc-types";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -65,7 +65,7 @@ const DagAgentNode = memo(function DagAgentNode({
 	y: number;
 	selected: boolean;
 	now: number;
-	onSelect: (event: MouseEvent<HTMLButtonElement>) => void;
+	onSelect: (id: string, event: MouseEvent<HTMLButtonElement>) => void;
 }) {
 	const t = useT();
 	const meta = statusMeta(agent.status);
@@ -84,7 +84,7 @@ const DagAgentNode = memo(function DagAgentNode({
 				(agent.status === "completed" || agent.status === "cancelled") && "opacity-70",
 				selected && "ring-1 ring-(--omp-link)",
 			)}
-			onClick={onSelect}
+			onClick={event => onSelect(agent.id, event)}
 			style={{ left: x, top: y, width: DAG_NODE_WIDTH, height: DAG_NODE_HEIGHT }}
 			type="button"
 		>
@@ -170,6 +170,13 @@ export function SubagentDag({
 	);
 
 	const selected = selectedId ? (subagents.get(selectedId) ?? null) : null;
+	const handleSelectNode = useCallback(
+		(nodeId: string, event: MouseEvent<HTMLButtonElement>) => {
+			if (onOpen) onOpen(nodeId, event.altKey);
+			else setSelectedId(prev => (prev === nodeId ? null : nodeId));
+		},
+		[onOpen],
+	);
 
 	if (agents.length === 0 && loadError) {
 		return (
@@ -179,7 +186,12 @@ export function SubagentDag({
 					<br />
 					{loadError}
 				</p>
-				<Button icon={<RefreshCw size={12} />} onClick={() => void refresh()} size="sm" variant="secondary">
+				<Button
+					icon={<RefreshCw size={12} />}
+					onClick={() => void refresh({ force: true })}
+					size="sm"
+					variant="secondary"
+				>
 					{t("common.retry")}
 				</Button>
 			</div>
@@ -224,12 +236,8 @@ export function SubagentDag({
 							<DagAgentNode
 								agent={node.agent}
 								key={node.id}
-								now={now}
-								onSelect={event =>
-									onOpen
-										? onOpen(node.id, event.altKey)
-										: setSelectedId(node.id === selectedId ? null : node.id)
-								}
+								now={isLiveSubagentStatus(node.agent.status) ? now : 0}
+								onSelect={handleSelectNode}
 								selected={node.id === selectedId}
 								x={node.x}
 								y={node.y}

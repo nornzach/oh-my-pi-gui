@@ -27,9 +27,12 @@ const VENDOR_CHUNK_RULES: ReadonlyArray<readonly [RegExp, string]> = [
 	],
 	// KaTeX (pulled in by rehype-katex; kept separate so the markdown chunk stays lean).
 	[/[\\/]node_modules[\\/]katex[\\/]/, "katex"],
+	// DOMPurify may resolve under node_modules/mermaid/node_modules/dompurify;
+	// match it BEFORE mermaid so DocumentPreview never pulls 3+ MB of Mermaid on boot.
+	[/[\\/]node_modules[\\/]dompurify[\\/]/, "dompurify"],
 	// Mermaid + its rendering stack (lazy-imported).
 	[
-		/[\\/]node_modules[\\/](mermaid|@mermaid-js|d3[^\\/]*|dagre[^\\/]*|@dagrejs|elkjs|dompurify|khroma|cytoscape|stylis|ts-dedent|marked|lodash-es|dayjs|uuid|robust-predicates|topojson-client)[\\/]/,
+		/[\\/]node_modules[\\/](mermaid|@mermaid-js|d3[^\\/]*|dagre[^\\/]*|@dagrejs|elkjs|khroma|cytoscape|stylis|ts-dedent|marked|lodash-es|dayjs|uuid|robust-predicates|topojson-client)[\\/]/,
 		"mermaid",
 	],
 	// chart.js + react-chartjs-2.
@@ -47,6 +50,10 @@ const VENDOR_CHUNK_RULES: ReadonlyArray<readonly [RegExp, string]> = [
 ];
 
 function manualChunks(id: string): string | undefined {
+	if (id.endsWith(".css")) return undefined;
+	if (id.includes("vite/preload-helper") || id.includes("commonjsHelpers")) {
+		return "react";
+	}
 	if (!id.includes("node_modules")) return undefined;
 	for (const [pattern, chunk] of VENDOR_CHUNK_RULES) {
 		if (pattern.test(id)) return chunk;
@@ -83,8 +90,12 @@ export default defineConfig({
 			},
 		},
 		build: {
+			minify: "esbuild",
 			rollupOptions: {
-				input: { index: resolve(__dirname, "src/renderer/index.html") },
+				input: {
+					index: resolve(__dirname, "src/renderer/index.html"),
+					quickLauncher: resolve(__dirname, "src/renderer/quick-launcher.html"),
+				},
 				output: { manualChunks },
 			},
 		},

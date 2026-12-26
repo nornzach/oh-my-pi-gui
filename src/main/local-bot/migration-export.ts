@@ -1,7 +1,11 @@
 import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { gzipSync } from "node:zlib";
+import { promisify } from "node:util";
+import { gzip, gzipSync } from "node:zlib";
+
+const gzipAsync = promisify(gzip);
+
 import type {
 	BotMigrationBotRecord,
 	BotMigrationBundle,
@@ -96,7 +100,7 @@ function splitUstarName(relPath: string): { name: string; prefix: string } | nul
 	return null;
 }
 
-export function packEntriesTarGz(entries: readonly TarEntry[]): Buffer {
+function buildEntriesTarBuffer(entries: readonly TarEntry[]): Buffer {
 	const chunks: Buffer[] = [];
 	for (const entry of entries) {
 		const split = splitUstarName(entry.relPath);
@@ -130,7 +134,15 @@ export function packEntriesTarGz(entries: readonly TarEntry[]): Buffer {
 		}
 	}
 	chunks.push(Buffer.alloc(1024, 0));
-	return gzipSync(Buffer.concat(chunks), { level: 9 });
+	return Buffer.concat(chunks);
+}
+
+export function packEntriesTarGz(entries: readonly TarEntry[]): Buffer {
+	return gzipSync(buildEntriesTarBuffer(entries), { level: 6 });
+}
+
+export async function packEntriesTarGzAsync(entries: readonly TarEntry[]): Promise<Buffer> {
+	return await gzipAsync(buildEntriesTarBuffer(entries), { level: 6 });
 }
 
 export async function packWorkspaceDirTarGzBase64(
@@ -237,7 +249,7 @@ export async function packWorkspaceDirTarGzBase64(
 	}
 	if (entries.length === 0) return { base64: null, fileCount: 0, skippedCount, truncated };
 	return {
-		base64: packEntriesTarGz(entries).toString("base64"),
+		base64: (await packEntriesTarGzAsync(entries)).toString("base64"),
 		fileCount: entries.length,
 		skippedCount,
 		truncated,

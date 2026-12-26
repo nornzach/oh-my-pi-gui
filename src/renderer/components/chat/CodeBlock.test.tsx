@@ -2,8 +2,9 @@ import { parseHTML } from "linkedom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { loadHljs } from "../../lib/highlight";
 import { I18nProvider } from "../../lib/i18n";
-import { CodeBlock, highlightPatternInHtml } from "./CodeBlock";
+import { CodeBlock, clearCodeHighlightCache, highlightPatternInHtml } from "./CodeBlock";
 
 const { document, window, Event, HTMLElement, Element, Node } = parseHTML("<html><body></body></html>");
 Object.assign(globalThis as Record<string, unknown>, {
@@ -120,5 +121,49 @@ describe("CodeBlock copy timer lifecycle", () => {
 			root = null;
 		});
 		expect(() => vi.advanceTimersByTime(2000)).not.toThrow();
+	});
+
+	it("skips highlightAuto on unlabeled/unknown fences and caches known-language highlights", async () => {
+		clearCodeHighlightCache();
+		const hljs = await loadHljs();
+		const highlightSpy = vi.spyOn(hljs, "highlight");
+		const autoSpy = vi.spyOn(hljs, "highlightAuto");
+
+		container = document.createElement("div") as unknown as HTMLElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<CodeBlock code="2026-12-26 INFO server started <ok>" />
+					<CodeBlock code="key = 'value'" language="unknown-custom-dsl" />
+				</I18nProvider>,
+			);
+		});
+		expect(autoSpy).not.toHaveBeenCalled();
+		expect(highlightSpy).not.toHaveBeenCalled();
+		expect(container.textContent).toContain("2026-12-26 INFO server started <ok>");
+
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<CodeBlock code="const cached = 42;" language="ts" />
+				</I18nProvider>,
+			);
+		});
+		expect(highlightSpy).toHaveBeenCalledTimes(1);
+
+		// Remounting the same code + language hits the LRU cache without re-tokenizing.
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<div key="remount">
+						<CodeBlock code="const cached = 42;" language="ts" />
+					</div>
+				</I18nProvider>,
+			);
+		});
+		expect(highlightSpy).toHaveBeenCalledTimes(1);
 	});
 });

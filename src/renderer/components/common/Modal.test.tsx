@@ -5,10 +5,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { isApprovalRequest } from "../../../shared/approval-prompt";
 import { OVERLAY_EXIT_MS } from "../../hooks/use-overlay-presence";
 import { I18nProvider } from "../../lib/i18n";
+import { useUiStore } from "../../stores/ui";
 import { ApprovalDialog } from "../dialogs/ApprovalDialog";
 import { ContextMenu } from "./ContextMenu";
 import { DIALOG_OVERLAY_Z } from "./dialog-layer";
-import { Modal } from "./Modal";
+import { Modal, WorkspacePageContext } from "./Modal";
 
 const { document, window, Event, HTMLElement, Node } = parseHTML("<html><body></body></html>");
 
@@ -130,6 +131,15 @@ afterEach(async () => {
 	container?.remove();
 	document.body.innerHTML = "";
 	activeElement = null;
+	useUiStore.setState({
+		workspacePage: null,
+		workspaceReturnSettingsTab: null,
+		workspaceReturnBots: false,
+		settingsOpen: false,
+		settingsTab: "gui",
+		botsOpen: false,
+		providersOpen: false,
+	});
 	vi.restoreAllMocks();
 });
 
@@ -470,5 +480,99 @@ describe("Modal", () => {
 		// Second Escape closes the Modal.
 		await pressEscape();
 		expect(closeModal).toHaveBeenCalledTimes(1);
+	});
+
+	it("renders a compact h-10 docked header with context-aware Back to settings / Back to bots / Back to chat", async () => {
+		const onClose = vi.fn();
+		// Opened from Settings while Bots was underneath.
+		useUiStore.setState({
+			settingsOpen: true,
+			settingsTab: "capabilities",
+			botsOpen: true,
+		});
+		useUiStore.getState().openProviders();
+		expect(useUiStore.getState()).toMatchObject({
+			providersOpen: true,
+			settingsOpen: false,
+			botsOpen: false,
+			workspaceReturnSettingsTab: "capabilities",
+			workspaceReturnBots: true,
+		});
+
+		await mount(
+			<WorkspacePageContext.Provider value>
+				<Modal dockable open onClose={onClose} title="Providers">
+					<span>Body</span>
+				</Modal>
+			</WorkspacePageContext.Provider>,
+		);
+
+		const header = document.querySelector(".omp-workspace-page-header");
+		expect(header?.className).toContain("h-10");
+		expect(header?.className).not.toContain("drag-region");
+
+		const backToSettingsBtn = header?.querySelector(
+			'button[aria-label="Back to settings"]',
+		) as HTMLButtonElement | null;
+		expect(backToSettingsBtn).not.toBeNull();
+		expect(backToSettingsBtn?.textContent).toContain("Back to settings");
+
+		await act(async () => {
+			backToSettingsBtn?.click();
+		});
+		expect(onClose).not.toHaveBeenCalled();
+		expect(useUiStore.getState()).toMatchObject({
+			providersOpen: false,
+			workspacePage: null,
+			settingsOpen: true,
+			settingsTab: "capabilities",
+			botsOpen: true,
+			workspaceReturnSettingsTab: null,
+			workspaceReturnBots: false,
+		});
+
+		// Opened directly from Bots.
+		await act(async () => {
+			useUiStore.setState({ settingsOpen: false, botsOpen: true });
+			useUiStore.getState().openProviders();
+		});
+		await render(
+			<WorkspacePageContext.Provider value>
+				<Modal dockable open onClose={onClose} title="Providers">
+					<span>Body</span>
+				</Modal>
+			</WorkspacePageContext.Provider>,
+		);
+
+		const backToBotsBtn = document.querySelector('button[aria-label="Back to bots"]') as HTMLButtonElement | null;
+		expect(backToBotsBtn).not.toBeNull();
+		await act(async () => {
+			backToBotsBtn?.click();
+		});
+		expect(useUiStore.getState()).toMatchObject({
+			providersOpen: false,
+			workspacePage: null,
+			botsOpen: true,
+			workspaceReturnBots: false,
+		});
+
+		// Opened from normal chat: falls back to Back to chat + onClose.
+		await act(async () => {
+			useUiStore.setState({ settingsOpen: false, botsOpen: false });
+			useUiStore.getState().openProviders();
+		});
+		await render(
+			<WorkspacePageContext.Provider value>
+				<Modal dockable open onClose={onClose} title="Providers">
+					<span>Body</span>
+				</Modal>
+			</WorkspacePageContext.Provider>,
+		);
+		const backToChatBtn = document.querySelector('button[aria-label="Back to chat"]') as HTMLButtonElement | null;
+		expect(backToChatBtn).not.toBeNull();
+		await act(async () => {
+			backToChatBtn?.click();
+		});
+		expect(onClose).toHaveBeenCalledTimes(1);
 	});
 });

@@ -18,6 +18,9 @@ import { BotActivityPanel } from "./BotActivityPanel";
 import { BotMemoryPanel } from "./BotMemoryPanel";
 import { BotComposerQuickControls } from "./BotMessageActions";
 import { BotSettingsPanel } from "./BotSettingsPanel";
+import { BotWorkspaceActiveContext } from "./bot-workspace-context";
+import { DelegationCard } from "./DelegationCard";
+import { HostSettingsModal } from "./HostSettingsModal";
 import { RoutineProposalCard } from "./RoutineProposalCard";
 import { RoutinesPanel } from "./RoutinesPanel";
 
@@ -875,7 +878,7 @@ describe("BotActivityPanel", () => {
 });
 
 describe("Cycle 1 remote model error & disconnected gate regressions", () => {
-	it("BotSettingsPanel avoids duplicate empty option value, displays remoteModelsError with Retry, and gates open delete ConfirmDialog when disconnected", async () => {
+	it("BotSettingsPanel uses ModelValueSelect, displays remoteModelsError with Retry, and gates open delete ConfirmDialog when disconnected", async () => {
 		const loadRemoteModels = vi.fn(async () => []);
 		const deleteBot = vi.fn(async () => {});
 		const nonMainBot: BotProfile = { ...BOT_A, id: "bot-worker", name: "Worker", isMain: false };
@@ -894,12 +897,18 @@ describe("Cycle 1 remote model error & disconnected gate regressions", () => {
 
 		await mount(<BotSettingsPanel activeBot={nonMainBot} activeGroup={null} />);
 
-		// No duplicate <option value=""> inside model select.
-		const modelSelect = document.querySelector<HTMLSelectElement>("select")!;
-		const emptyOpts = Array.from(modelSelect.querySelectorAll("option")).filter(o => o.value === "");
-		expect(emptyOpts).toHaveLength(1);
-		expect(modelSelect.textContent).toContain("Model catalog HTTP 503");
-		expect(modelSelect.textContent).not.toContain("No remote models available");
+		// ModelValueSelect trigger opens listbox surfacing the remote catalog error and Retry action.
+		const modelTrigger = document.querySelector<HTMLButtonElement>('button[aria-haspopup="listbox"]');
+		expect(modelTrigger).not.toBeNull();
+		await act(async () => {
+			modelTrigger?.click();
+		});
+		const listbox = document.querySelector('[role="listbox"]');
+		expect(listbox?.textContent).toContain("Model catalog HTTP 503");
+		expect(listbox?.textContent).not.toContain("No models available");
+		await act(async () => {
+			modelTrigger?.click();
+		});
 
 		const retryBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="alert"] button')).find(
 			b => b.textContent?.trim() === "Retry",
@@ -1084,5 +1093,65 @@ describe("Cycle 1 remote model error & disconnected gate regressions", () => {
 		expect(document.querySelector<HTMLButtonElement>('button[aria-label="Pause routine"]')?.disabled).toBe(true);
 		expect(document.querySelector<HTMLButtonElement>('button[aria-label="Delete"]')?.disabled).toBe(true);
 		expect(deleteRoutine).not.toHaveBeenCalled();
+	});
+
+	it("mounts zero DOM when HostSettingsModal is closed and pauses minute ticks in DelegationCard / RoutineProposalCard when workspace is inactive", async () => {
+		const loadSavedRemoteHosts = vi.fn(async () => []);
+		useBotHostStore.setState({ loadSavedRemoteHosts });
+
+		await mount(<HostSettingsModal open={false} onClose={vi.fn()} />);
+		expect(container?.innerHTML).toBe("");
+		expect(loadSavedRemoteHosts).not.toHaveBeenCalled();
+
+		const setIntervalSpy = vi.spyOn(window, "setInterval");
+		const clearIntervalSpy = vi.spyOn(window, "clearInterval");
+
+		const delegation = {
+			id: "del-1",
+			workRef: "w-1",
+			fromBotId: BOT_A.id,
+			toBotId: BOT_B.id,
+			goal: "Audit metrics",
+			state: "running" as const,
+			result: null,
+			createdAt: Date.now(),
+			updatedAt: Date.now(),
+		};
+		const proposal: BotRoutineProposal = {
+			id: "prop-tick-1",
+			botId: BOT_A.id,
+			runId: "run-1",
+			action: "create",
+			routineId: null,
+			name: "Hourly Check",
+			prompt: "Check health",
+			schedule: { kind: "interval", everyMs: 3_600_000, anchor: 1000 },
+			enabled: true,
+			expectedUpdatedAt: null,
+			state: "pending",
+			createdAt: Date.now(),
+			resolvedAt: null,
+			resultRoutineId: null,
+			error: null,
+		};
+
+		// Mount active: shared 60s clock starts once
+		await rerender(
+			<BotWorkspaceActiveContext.Provider value={true}>
+				<DelegationCard delegation={delegation} fromBot={BOT_A} toBot={BOT_B} />
+				<RoutineProposalCard proposal={proposal} />
+			</BotWorkspaceActiveContext.Provider>,
+		);
+		expect(setIntervalSpy.mock.calls.some(([, ms]) => ms === 60_000)).toBe(true);
+
+		// Transition to inactive: shared 60s clock unsubscribes all listeners and clears its interval
+		clearIntervalSpy.mockClear();
+		await rerender(
+			<BotWorkspaceActiveContext.Provider value={false}>
+				<DelegationCard delegation={delegation} fromBot={BOT_A} toBot={BOT_B} />
+				<RoutineProposalCard proposal={proposal} />
+			</BotWorkspaceActiveContext.Provider>,
+		);
+		expect(clearIntervalSpy).toHaveBeenCalled();
 	});
 });

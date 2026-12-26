@@ -67,7 +67,15 @@ export type RpcCommand =
 	| { id?: string; type: "set_ask_dialog"; enabled: boolean; form?: boolean; searchSelect?: boolean }
 	| { id?: string; type: "search_select_query"; requestId: string; query: string; cursor?: string }
 	| { id?: string; type: "get_subagents" }
-	| { id?: string; type: "get_subagent_messages"; subagentId?: string; sessionFile?: string; fromByte?: number }
+	| {
+			id?: string;
+			type: "get_subagent_messages";
+			subagentId?: string;
+			sessionFile?: string;
+			fromByte?: number;
+			includeEntries?: boolean;
+			maxBytes?: number;
+	  }
 	| {
 			id?: string;
 			type: "set_model";
@@ -119,7 +127,7 @@ export type RpcCommand =
 	| { id?: string; type: "set_entry_label"; entryId: string; label?: string }
 	| { id?: string; type: "handoff"; customInstructions?: string; local?: boolean }
 	| { id?: string; type: "get_messages" }
-	| { id?: string; type: "get_messages_page"; cursor?: string; limit?: number }
+	| { id?: string; type: "get_messages_page"; cursor?: string; limit?: number; tail?: boolean }
 	| { id?: string; type: "get_login_providers" }
 	| { id?: string; type: "login"; providerId: string }
 	| { id?: string; type: "set_api_key"; providerId: string; apiKey: string }
@@ -144,7 +152,7 @@ export type RpcCommand =
 	| { id?: string; type: "set_precise_mode"; enabled: boolean }
 	| { id?: string; type: "get_precise_mode" }
 	| { id?: string; type: "cancel_pending_cold_compaction" }
-	| { id?: string; type: "get_model_roles" }
+	| { id?: string; type: "get_model_roles"; deduplicatePools?: boolean }
 	| {
 			id?: string;
 			type: "set_model_role";
@@ -222,6 +230,7 @@ export type RpcCommand =
 			type: "get_transcript_page";
 			cursor?: string;
 			limit?: number;
+			tail?: boolean;
 			afterEntryId?: string;
 			expectedSessionId?: string;
 			expectedBodyRevision?: number;
@@ -2377,6 +2386,7 @@ export interface AgentProgress {
 	lastIntent?: string;
 	currentTool?: string;
 	currentToolArgs?: string;
+	currentToolIntent?: string;
 	currentToolStartMs?: number;
 	recentTools: Array<{ tool: string; args: string; endMs: number }>;
 	recentOutput: string[];
@@ -2659,10 +2669,20 @@ export interface MessagesPage {
 	messages: AgentMessage[];
 	totalMessages: number;
 	nextCursor?: string;
+	prevCursor?: string;
+	startOffset?: number;
 	sessionId?: string;
 	bodyRevision?: number;
 	incremental?: boolean;
 	anchorFound?: boolean;
+}
+
+export interface RpcSubagentMessagesResult {
+	messages: AgentMessage[];
+	nextByte: number;
+	reset?: boolean;
+	hasMore?: boolean;
+	entries?: unknown[];
 }
 
 // ============================================================================
@@ -2927,6 +2947,8 @@ export interface ModelRoleEntry extends ModelRoleMetadata {
 	/** Set when `model` names one of `candidates`; absent for aliases and fallback chains. */
 	selected?: ModelRoleSelection;
 	source: string;
+	/** Shared key into `ModelRolesResult.candidatePools` when `deduplicatePools` is enabled. */
+	candidatePool?: string;
 	/** Backend-filtered eligible models; never shared with the chat picker. */
 	candidates: ModelRoleCandidate[];
 }
@@ -2954,6 +2976,7 @@ export interface ModelPresetsResult {
 
 export interface ModelRolesResult {
 	roles: ModelRoleEntry[];
+	candidatePools?: Record<string, ModelRoleCandidate[]>;
 	activeModelPreset?: ActiveModelPreset | null;
 	defaultModelPreset?: string | null;
 	modelRoleStorage?: "global" | "project" | "session";

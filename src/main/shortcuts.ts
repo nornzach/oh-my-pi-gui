@@ -6,7 +6,6 @@
  */
 
 import { globalShortcut } from "electron";
-import Store from "electron-store";
 import {
 	type KeyboardLayout,
 	keyboardLayout,
@@ -16,21 +15,18 @@ import {
 } from "../shared/chord";
 import { KEYMAP_DISABLED_PREF, KEYMAP_OVERRIDES_PREF, type NativeChordId, nativeAccelerator } from "../shared/hotkeys";
 import type { IpcWindowToggleStatus } from "../shared/ipc-types";
+import { getPrefsCache, getSharedStoreCache, type MainPrefsCache } from "./prefs-cache";
 
-// Lazy electron-store getters so --user-data-dir and app.setName("omp") take effect first.
-let prefsStore: Store<Record<string, unknown>> | null = null;
-function getPrefs(): Store<Record<string, unknown>> {
-	prefsStore ??= new Store<Record<string, unknown>>({ name: "prefs" });
-	return prefsStore;
+// Lazy cache getters so --user-data-dir and app.setName("omp") take effect first.
+function getPrefs(): MainPrefsCache<Record<string, unknown>> {
+	return getPrefsCache<Record<string, unknown>>();
 }
 const mac = process.platform === "darwin";
 // The layout the renderer last reported, kept so the first registration at
 // startup already lands on the right key.
-let layoutStoreRef: Store<{ layout?: Record<string, string> }> | null = null;
 let layoutHydrated = false;
-function getLayoutStore(): Store<{ layout?: Record<string, string> }> {
-	layoutStoreRef ??= new Store<{ layout?: Record<string, string> }>({ name: "keyboard-layout" });
-	return layoutStoreRef;
+function getLayoutStore(): MainPrefsCache<{ layout?: Record<string, string> }> {
+	return getSharedStoreCache<{ layout?: Record<string, string> }>("keyboard-layout");
 }
 function ensureStoredLayoutLoaded(): void {
 	if (layoutHydrated) return;

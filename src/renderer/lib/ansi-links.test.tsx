@@ -1,8 +1,12 @@
 /**
  * Contracts for web addresses in captured terminal output: a dev server's
  * "Local: http://localhost:5173/" must be a link the user can open or copy,
- * whether the output is plain or colored, and the text around it must survive.
+ * whether the output is plain or colored, and long plain output stays bounded
+ * at 20k chars until the user clicks to expand it.
  */
+import { parseHTML } from "linkedom";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { AnsiText, OutputText } from "./ansi";
@@ -42,12 +46,45 @@ describe("AnsiText web addresses", () => {
 });
 
 describe("OutputText", () => {
-	it("shows long plain output whole, with its address linked", () => {
-		// Tool cards showed plain output as raw text; routing it through the
-		// colored path would tail-clip it at 20k characters.
-		const output = `${"build line\n".repeat(2_500)}  Local:   http://localhost:5173/\n`;
+	it("tail-caps long plain output at 20k chars with links intact and expands on click", async () => {
+		const output = `HEAD_MARKER\n${"build line\n".repeat(2_500)}  Local:   http://localhost:5173/\n`;
 		const html = render(output, OutputText);
 		expect(anchors(html)).toEqual([{ href: "http://localhost:5173/", text: "http://localhost:5173/" }]);
-		expect(visibleText(html)).toBe(output);
+		expect(html).toContain("earlier characters omitted");
+		expect(html).toContain("Show full output");
+		expect(html).not.toContain("HEAD_MARKER");
+
+		const { document, window, Event, HTMLElement, Element, Node } = parseHTML("<html><body></body></html>");
+		Object.assign(globalThis as Record<string, unknown>, {
+			document,
+			window,
+			Event,
+			HTMLElement,
+			Element,
+			Node,
+			IS_REACT_ACT_ENVIRONMENT: true,
+		});
+		const host = document.createElement("div");
+		document.body.appendChild(host);
+		const root = createRoot(host);
+		try {
+			await act(async () => {
+				root.render(
+					<I18nProvider>
+						<OutputText text={output} />
+					</I18nProvider>,
+				);
+			});
+			expect(host.textContent).not.toContain("HEAD_MARKER");
+			const expandBtn = host.querySelector<HTMLButtonElement>("button");
+			expect(expandBtn?.textContent).toBe("Show full output");
+			await act(async () => {
+				expandBtn?.click();
+			});
+			expect(host.textContent).toBe(output);
+		} finally {
+			await act(async () => root.unmount());
+			host.remove();
+		}
 	});
 });

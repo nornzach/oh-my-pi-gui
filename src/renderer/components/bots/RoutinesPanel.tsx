@@ -29,6 +29,7 @@ import { SwitchTrack } from "../common/SwitchTrack";
 import { scheduleLabel, untilLabel } from "../tasks/task-format";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
 import { formatBotExactDateTime, formatBotMessageTimestamp } from "./bot-time";
+import { useBotWorkspaceActive } from "./bot-workspace-context";
 import { RoutineProposalCard } from "./RoutineProposalCard";
 
 const DEFAULT_DAILY_ROUTINE_CAP = 24;
@@ -112,6 +113,7 @@ function inferConsecutiveFailures(routine: BotRoutine, runs: BotRun[]): number {
 
 export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () => void }) {
 	const t = useT();
+	const workspaceActive = useBotWorkspaceActive();
 	const hostMode = useBotHostStore(state => state.hostMode);
 	const connected = useBotHostStore(state => state.connected);
 	const connectionState = useBotHostStore(state => state.connectionState);
@@ -137,7 +139,7 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 	const updateFileWatch = useBotHostStore(state => state.updateFileWatch);
 	const deleteFileWatch = useBotHostStore(state => state.deleteFileWatch);
 
-	const now = useMinuteTick(true);
+	const now = useMinuteTick(workspaceActive);
 
 	const routines = useMemo(() => {
 		const filtered = allRoutines.filter(routine => routine.botId === bot.id);
@@ -1105,7 +1107,7 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 				</div>
 			</form>
 			<Modal
-				open={editorOpen}
+				open={workspaceActive && editorOpen}
 				onClose={() => {
 					if (!savingEditor) setEditorOpen(false);
 				}}
@@ -1242,7 +1244,7 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 					}
 				}}
 				onConfirm={() => void confirmDelete()}
-				open={deleteTarget !== null}
+				open={workspaceActive && deleteTarget !== null}
 				title={t("bots.deleteRoutineTitle")}
 				warning={isRemoteDisconnected ? t("bots.error.notConnected") : deleteRoutineError}
 			/>
@@ -1258,7 +1260,7 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 					}
 				}}
 				onConfirm={() => void confirmDeleteTrigger()}
-				open={deleteTriggerTarget !== null}
+				open={workspaceActive && deleteTriggerTarget !== null}
 				title={t("bots.triggers.deleteTitle")}
 				warning={isRemoteDisconnected ? t("bots.error.notConnected") : deleteTriggerError}
 			/>

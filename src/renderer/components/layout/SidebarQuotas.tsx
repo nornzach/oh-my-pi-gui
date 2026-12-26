@@ -39,7 +39,7 @@ const RING_LENGTH = 2 * Math.PI * RING_RADIUS;
 function QuotaRing({ window }: { window: TrayQuotaWindow }) {
 	const shown = remainingQuotaFraction(window.fraction, window.exhausted);
 	return (
-		<svg viewBox="0 0 16 16" aria-hidden="true" className="size-[1.3em] shrink-0 -rotate-90">
+		<svg viewBox="0 0 16 16" aria-hidden="true" className="size-[1.15em] shrink-0 -rotate-90">
 			<circle
 				cx="8"
 				cy="8"
@@ -96,14 +96,14 @@ function QuotaRow({ quota, fetchedAt }: { quota: TrayQuota; fetchedAt: number })
 			title={summary}
 			aria-label={summary}
 			onClick={() => useUiStore.getState().openUsage()}
-			className="omp-pressable flex w-full flex-wrap items-center gap-x-2 gap-y-0.5 rounded-md px-2 py-1 text-left hover:bg-[var(--omp-selected-bg)]"
+			className="omp-pressable flex w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-md px-1.5 py-0.5 text-left hover:bg-[var(--omp-selected-bg)]"
 		>
-			<span className="flex max-w-full min-w-0 flex-[1_0_auto] items-baseline text-omp-sm text-[var(--omp-text-secondary)]">
+			<span className="flex max-w-full min-w-0 flex-[1_0_auto] items-baseline text-omp-xxs text-[var(--omp-text-secondary)]">
 				{/* The provider keeps its whole name while it fits the row; the account gives way first. */}
 				<span className="max-w-full shrink-0 truncate">{quota.name}</span>
 				{quota.account && <span className="min-w-0 truncate text-[var(--omp-muted)]">&nbsp;· {quota.account}</span>}
 			</span>
-			<span className="ml-auto flex shrink-0 items-center gap-2 text-omp-xxs text-[var(--omp-muted)] tabular-nums">
+			<span className="ml-auto flex shrink-0 items-center gap-1.5 text-omp-xxs text-[var(--omp-muted)] tabular-nums">
 				{quota.windows.map(window => (
 					<span key={window.window} data-quota-window={window.window} className="flex items-center gap-[0.2em]">
 						<QuotaRing window={window} />
@@ -139,7 +139,7 @@ export function SidebarQuotas() {
 			data-sidebar-quotas
 			aria-label={t("usage.providerQuotas")}
 			onContextMenu={event => setMenu(anchorFromEvent(event))}
-			className="shrink-0 border-t border-[var(--omp-border-muted)] px-2 py-1.5"
+			className="shrink-0 border-t border-[var(--omp-border-muted)] px-1.5 py-0.5"
 		>
 			{top.map(quota => (
 				<QuotaRow key={`${quota.name}\u0000${quota.account ?? ""}`} quota={quota} fetchedAt={fetchedAt} />
@@ -149,7 +149,7 @@ export function SidebarQuotas() {
 					type="button"
 					data-quota-more
 					onClick={() => useUiStore.getState().openUsage()}
-					className="omp-pressable flex w-full items-center rounded-md px-2 py-1 text-left text-omp-xs text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text-secondary)]"
+					className="omp-pressable flex w-full items-center rounded-md px-1.5 py-0.5 text-left text-omp-xxs text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text-secondary)]"
 				>
 					{t("sidebar.quotas.more", { count: more.length })}
 				</button>

@@ -156,6 +156,7 @@ import {
 } from "./models-config";
 import { PluginCatalog } from "./plugin-catalog";
 import { getPrComments, mergePr, submitPrReview } from "./pr-ops";
+import { getPrefsCache } from "./prefs-cache";
 import { deletePromptTemplate, listPromptTemplates, savePromptTemplate } from "./prompt-templates";
 import {
 	isQuickLauncherWindow,
@@ -194,11 +195,17 @@ export interface IpcDeps {
 	statsClient: StatsClient;
 	/** Demand-driven revive for the bundled stats server (no server → "exhausted"). */
 	statsRestart: () => Revive;
+	/** Reset the stats server's idle shutdown timer on active reads. */
+	statsTouch?: () => void;
 	logWatcher: LogWatcher;
 	memoryWatcher: MemoryWatcher;
 	customThemesWatcher: CustomThemesWatcher;
 	/** Message-level session search; null when its database could not be opened. */
 	conversationIndex: ConversationIndex | null;
+	/** Lazy initializer for conversationIndex when deferred past cold boot. */
+	ensureConversationIndex?: () => Promise<ConversationIndex | null>;
+	/** Live accessor for conversationIndex without forcing initialization. */
+	getConversationIndex?: () => ConversationIndex | null;
 	windowManager: WindowManager;
 	benchmarkBinaryPath: string | null;
 	benchmarkEnv: () => Promise<NodeJS.ProcessEnv>;
@@ -206,6 +213,8 @@ export interface IpcDeps {
 	proxyEnv?: () => Promise<Record<string, string>>;
 	/** Proxies kept from the agent on its next spawn, for the configuration banner. */
 	proxyWarnings: () => Promise<DroppedProxy[]>;
+	/** Drop cached system/GUI proxy resolution immediately when proxy prefs change. */
+	invalidateProxyCache?: () => void;
 	/** Spawn a window with its own sidecar (index.ts's pool-backed helper). */
 	spawnWindow: SpawnWindow;
 	/** Where to start when the caller has no cwd. Never the volume root: a
@@ -213,9 +222,17 @@ export interface IpcDeps {
 	initialCwd: () => string;
 	/** Scheduled tasks: owns `schedule_task` calls and hides run sessions from the sidebar. */
 	schedulerHost: SchedulerHost | null;
+	/** Lazy initializer for schedulerHost when deferred past cold boot. */
+	ensureSchedulerReady?: () => Promise<SchedulerHost | null>;
+	/** Live accessor for schedulerHost without forcing initialization. */
+	getSchedulerHost?: () => SchedulerHost | null;
 	localBots?: LocalBotRuntime | null;
+	/** Lazy initializer for local bots/docker/deployer when deferred past cold boot. */
+	ensureBotsReady?: () => Promise<LocalBotRuntime | null>;
 	localDocker?: LocalDockerManager | null;
+	getLocalDocker?: () => LocalDockerManager | null;
 	remoteDeployer?: SshBotDeployer | null;
+	getRemoteDeployer?: () => SshBotDeployer | null;
 	ensurePrivateProxyBypass?: () => Promise<void>;
 }
 
@@ -584,7 +601,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	};
 	const { sidecarPool, sessionIndex, statsClient, logWatcher, memoryWatcher, customThemesWatcher, windowManager } =
 		deps;
-	const prefsStore = new Store<PrefsSchema>({ name: "prefs" });
+	const prefsStore = getPrefsCache<PrefsSchema>();
 	const botHostEncryption =
 		process.platform === "darwin"
 			? createFileBackedEncryption(path.join(app.getPath("userData"), ".bot-host.key"))
@@ -694,163 +711,196 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		return botHostCredentials.removeSavedHost(id.trim());
 	});
 
-	const requireLocalBots = (): LocalBotRuntime => {
-		if (!deps.localBots) throw new Error("Local bot runtime is unavailable.");
-		return deps.localBots;
+	const requireLocalBots = async (): Promise<LocalBotRuntime> => {
+		const runtime = deps.ensureBotsReady ? await deps.ensureBotsReady() : (deps.localBots ?? null);
+		if (!runtime) throw new Error("Local bot runtime is unavailable.");
+		return runtime;
 	};
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_BOOTSTRAP, () => requireLocalBots().getBootstrap());
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CREATE_BOT, (_event, input) => requireLocalBots().createBot(input));
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_BOT, (_event, botId: string, patch) =>
-		requireLocalBots().updateBot(botId, patch),
+	const resolveLocalDocker = async (): Promise<LocalDockerManager | null> => {
+		if (deps.ensureBotsReady) await deps.ensureBotsReady();
+		return deps.getLocalDocker ? deps.getLocalDocker() : (deps.localDocker ?? null);
+	};
+	const resolveRemoteDeployer = async (): Promise<SshBotDeployer | null> => {
+		if (deps.ensureBotsReady) await deps.ensureBotsReady();
+		return deps.getRemoteDeployer ? deps.getRemoteDeployer() : (deps.remoteDeployer ?? null);
+	};
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_BOOTSTRAP, async () => (await requireLocalBots()).getBootstrap());
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CREATE_BOT, async (_event, input) =>
+		(await requireLocalBots()).createBot(input),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DELETE_BOT, (_event, botId: string) => requireLocalBots().deleteBot(botId));
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_BOT, async (_event, botId: string, patch) =>
+		(await requireLocalBots()).updateBot(botId, patch),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DELETE_BOT, async (_event, botId: string) =>
+		(await requireLocalBots()).deleteBot(botId),
+	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_SEND_MESSAGE,
-		(_event, botId: string, content: string, attachments?: BotAttachment[], clientMessageId?: string) =>
-			requireLocalBots().sendMessage(botId, content, attachments, clientMessageId),
+		async (_event, botId: string, content: string, attachments?: BotAttachment[], clientMessageId?: string) =>
+			(await requireLocalBots()).sendMessage(botId, content, attachments, clientMessageId),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_LOAD_MESSAGES,
-		(_event, botId: string, options?: { limit?: number; beforeCreatedAt?: number }) =>
-			requireLocalBots().listMessages(botId, options?.limit, options?.beforeCreatedAt),
+		async (_event, botId: string, options?: { limit?: number; beforeCreatedAt?: number }) =>
+			(await requireLocalBots()).listMessages(botId, options?.limit, options?.beforeCreatedAt),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RESET_SESSION, (_event, botId: string) =>
-		requireLocalBots().resetSession(botId),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RESET_SESSION, async (_event, botId: string) =>
+		(await requireLocalBots()).resetSession(botId),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CREATE_ROUTINE, (_event, input) => requireLocalBots().createRoutine(input));
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_ROUTINE, (_event, routineId: string, patch) =>
-		requireLocalBots().updateRoutine(routineId, patch),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CREATE_ROUTINE, async (_event, input) =>
+		(await requireLocalBots()).createRoutine(input),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DELETE_ROUTINE, (_event, routineId: string) =>
-		requireLocalBots().deleteRoutine(routineId),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_ROUTINE, async (_event, routineId: string, patch) =>
+		(await requireLocalBots()).updateRoutine(routineId, patch),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_TOGGLE_ROUTINE, (_event, routineId: string) =>
-		requireLocalBots().toggleRoutine(routineId),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DELETE_ROUTINE, async (_event, routineId: string) =>
+		(await requireLocalBots()).deleteRoutine(routineId),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RUN_ROUTINE, (_event, routineId: string) =>
-		requireLocalBots().runManualRoutine(routineId),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_TOGGLE_ROUTINE, async (_event, routineId: string) =>
+		(await requireLocalBots()).toggleRoutine(routineId),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RESOLVE_ROUTINE_PROPOSAL, (_event, proposalId: string, approved: boolean) =>
-		requireLocalBots().resolveRoutineProposal(proposalId, approved),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RUN_ROUTINE, async (_event, routineId: string) =>
+		(await requireLocalBots()).runManualRoutine(routineId),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UNDO_ROUTINE_PROPOSAL, (_event, proposalId: string) =>
-		requireLocalBots().undoRoutineProposal(proposalId),
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_RESOLVE_ROUTINE_PROPOSAL,
+		async (_event, proposalId: string, approved: boolean) =>
+			(await requireLocalBots()).resolveRoutineProposal(proposalId, approved),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_WORKSPACE_SETTINGS, (_event, patch) =>
-		requireLocalBots().updateWorkspaceSettings(patch),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UNDO_ROUTINE_PROPOSAL, async (_event, proposalId: string) =>
+		(await requireLocalBots()).undoRoutineProposal(proposalId),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CANCEL_RUN, (_event, runId: string) => requireLocalBots().cancelRun(runId));
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_WORKSPACE_SETTINGS, async (_event, patch) =>
+		(await requireLocalBots()).updateWorkspaceSettings(patch),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CANCEL_RUN, async (_event, runId: string) =>
+		(await requireLocalBots()).cancelRun(runId),
+	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_RESOLVE_APPROVAL,
-		(_event, approvalId: string, approved: boolean, choice?: string) =>
-			requireLocalBots().resolveApproval(approvalId, approved, choice),
+		async (_event, approvalId: string, approved: boolean, choice?: string) =>
+			(await requireLocalBots()).resolveApproval(approvalId, approved, choice),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_TAKEOVER,
-		(_event, botId: string, options?: { preserveActiveRun?: boolean }) => requireLocalBots().takeover(botId, options),
+		async (_event, botId: string, options?: { preserveActiveRun?: boolean }) =>
+			(await requireLocalBots()).takeover(botId, options),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RELEASE, (_event, botId: string) => requireLocalBots().release(botId));
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_FILES, (_event, botId: string, relPath?: string) =>
-		requireLocalBots().listFiles(botId, relPath),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RELEASE, async (_event, botId: string) =>
+		(await requireLocalBots()).release(botId),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_READ_FILE, (_event, botId: string, relPath: string) =>
-		requireLocalBots().readFile(botId, relPath),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_FILES, async (_event, botId: string, relPath?: string) =>
+		(await requireLocalBots()).listFiles(botId, relPath),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_READ_FILE_BYTES, (_event, botId: string, relPath: string) =>
-		requireLocalBots().readFileBytes(botId, relPath),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_READ_FILE, async (_event, botId: string, relPath: string) =>
+		(await requireLocalBots()).readFile(botId, relPath),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_READ_FILE_BYTES, async (_event, botId: string, relPath: string) =>
+		(await requireLocalBots()).readFileBytes(botId, relPath),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_WRITE_FILE,
-		(_event, botId: string, relPath: string, content: string | Uint8Array | ArrayBuffer) =>
-			requireLocalBots().writeFile(botId, relPath, content),
+		async (_event, botId: string, relPath: string, content: string | Uint8Array | ArrayBuffer) =>
+			(await requireLocalBots()).writeFile(botId, relPath, content),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RUN_TERMINAL, (_event, botId: string, command: string) =>
-		requireLocalBots().runTerminal(botId, command),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RUN_TERMINAL, async (_event, botId: string, command: string) =>
+		(await requireLocalBots()).runTerminal(botId, command),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CREATE_GROUP, (_event, input) => requireLocalBots().createGroup(input));
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_GROUP, (_event, groupId: string, patch) =>
-		requireLocalBots().updateGroup(groupId, patch),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CREATE_GROUP, async (_event, input) =>
+		(await requireLocalBots()).createGroup(input),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DELETE_GROUP, (_event, groupId: string) =>
-		requireLocalBots().deleteGroup(groupId),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_GROUP, async (_event, groupId: string, patch) =>
+		(await requireLocalBots()).updateGroup(groupId, patch),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DELETE_GROUP, async (_event, groupId: string) =>
+		(await requireLocalBots()).deleteGroup(groupId),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_SEND_GROUP_MESSAGE,
-		(_event, groupId: string, content: string, attachments?: BotAttachment[], clientMessageId?: string) =>
-			requireLocalBots().sendGroupMessage(groupId, content, attachments, clientMessageId),
+		async (_event, groupId: string, content: string, attachments?: BotAttachment[], clientMessageId?: string) =>
+			(await requireLocalBots()).sendGroupMessage(groupId, content, attachments, clientMessageId),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_LOAD_GROUP_MESSAGES,
-		(_event, groupId: string, options?: { limit?: number; beforeCreatedAt?: number }) =>
-			requireLocalBots().listGroupMessages(groupId, options?.limit, options?.beforeCreatedAt),
+		async (_event, groupId: string, options?: { limit?: number; beforeCreatedAt?: number }) =>
+			(await requireLocalBots()).listGroupMessages(groupId, options?.limit, options?.beforeCreatedAt),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MARK_READ, (_event, targetKey: string, readAt?: number) => {
-		requireLocalBots().markRead(targetKey, readAt);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MARK_READ, async (_event, targetKey: string, readAt?: number) => {
+		(await requireLocalBots()).markRead(targetKey, readAt);
 	});
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_GET_COMPUTER, (_event, botId: string) =>
-		requireLocalBots().getComputer(botId),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_GET_COMPUTER, async (_event, botId: string) =>
+		(await requireLocalBots()).getComputer(botId),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_GET_STATS, (_event, botId: string) =>
-		requireLocalBots().getResourceStats(botId),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_GET_STATS, async (_event, botId: string) =>
+		(await requireLocalBots()).getResourceStats(botId),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_LOGS, (_event, botId?: string, limit?: number) =>
-		requireLocalBots().listLogs(botId, limit),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_LOGS, async (_event, botId?: string, limit?: number) =>
+		(await requireLocalBots()).listLogs(botId, limit),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MEMORY_LIST, (_event, filter) => requireLocalBots().listMemories(filter));
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MEMORY_ADD, (_event, input) => requireLocalBots().addMemory(input));
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MEMORY_UPDATE, (_event, id: string, patch) =>
-		requireLocalBots().updateMemory(id, patch),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MEMORY_LIST, async (_event, filter) =>
+		(await requireLocalBots()).listMemories(filter),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MEMORY_DELETE, (_event, id: string) => requireLocalBots().deleteMemory(id));
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WATCHES_LIST, (_event, botId?: string) =>
-		requireLocalBots().listFileWatches(botId),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MEMORY_ADD, async (_event, input) =>
+		(await requireLocalBots()).addMemory(input),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WATCHES_CREATE, (_event, input) => requireLocalBots().createFileWatch(input));
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WATCHES_UPDATE, (_event, id: string, patch) =>
-		requireLocalBots().updateFileWatch(id, patch),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MEMORY_UPDATE, async (_event, id: string, patch) =>
+		(await requireLocalBots()).updateMemory(id, patch),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WATCHES_DELETE, (_event, id: string) =>
-		requireLocalBots().deleteFileWatch(id),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MEMORY_DELETE, async (_event, id: string) =>
+		(await requireLocalBots()).deleteMemory(id),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WATCHES_LIST, async (_event, botId?: string) =>
+		(await requireLocalBots()).listFileWatches(botId),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WATCHES_CREATE, async (_event, input) =>
+		(await requireLocalBots()).createFileWatch(input),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WATCHES_UPDATE, async (_event, id: string, patch) =>
+		(await requireLocalBots()).updateFileWatch(id, patch),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WATCHES_DELETE, async (_event, id: string) =>
+		(await requireLocalBots()).deleteFileWatch(id),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_CONNECTORS_SEARCH,
-		(
+		async (
 			_event,
 			query?: string,
 			options?: { refresh?: boolean; botId?: string; limit?: number; bootIfNeeded?: boolean; allowSeed?: boolean },
-		) => requireLocalBots().searchConnectors(query, options),
+		) => (await requireLocalBots()).searchConnectors(query, options),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CONNECTOR_ACTION, (_event, input, botId?: string) =>
-		requireLocalBots().runConnectorAction(input, botId),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CONNECTOR_ACTION, async (_event, input, botId?: string) =>
+		(await requireLocalBots()).runConnectorAction(input, botId),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_OAUTH_SUBMIT, (_event, requestId: string, code: string) =>
-		requireLocalBots().submitConnectorOAuth(requestId, code),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_OAUTH_SUBMIT, async (_event, requestId: string, code: string) =>
+		(await requireLocalBots()).submitConnectorOAuth(requestId, code),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_OAUTH_CANCEL,
-		(_event, botId: string, connectorId?: string, requestId?: string) =>
-			requireLocalBots().cancelConnectorOAuth(botId, connectorId, requestId),
+		async (_event, botId: string, connectorId?: string, requestId?: string) =>
+			(await requireLocalBots()).cancelConnectorOAuth(botId, connectorId, requestId),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_SKILLS, (_event, botId?: string) =>
-		requireLocalBots().listSkills(botId),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_SKILLS, async (_event, botId?: string) =>
+		(await requireLocalBots()).listSkills(botId),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_ANSWER_VIEW_CARD,
-		(_event, targetKind: "bot" | "group", messageId: string, answer: string, dismissed?: boolean) =>
-			requireLocalBots().answerViewCard(targetKind, messageId, answer, dismissed),
+		async (_event, targetKind: "bot" | "group", messageId: string, answer: string, dismissed?: boolean) =>
+			(await requireLocalBots()).answerViewCard(targetKind, messageId, answer, dismissed),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_ANSWER_DELEGATION, (_event, workRef: string, answer: string) =>
-		requireLocalBots().answerDelegation(workRef, answer),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_ANSWER_DELEGATION, async (_event, workRef: string, answer: string) =>
+		(await requireLocalBots()).answerDelegation(workRef, answer),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES, (_event, query: string, limit?: number) =>
-		requireLocalBots().searchMessages(query, limit),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES, async (_event, query: string, limit?: number) =>
+		(await requireLocalBots()).searchMessages(query, limit),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_EXPORT_MIGRATION, (_event, options) =>
-		requireLocalBots().exportMigrationBundle(options),
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_EXPORT_MIGRATION, async (_event, options) =>
+		(await requireLocalBots()).exportMigrationBundle(options),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_DOCKER_STATUS, () =>
-		deps.localDocker
-			? deps.localDocker.getStatus()
+	ipcMain.handle(IPC_COMMANDS.BOTS_DOCKER_STATUS, async () => {
+		const docker = await resolveLocalDocker();
+		return docker
+			? docker.getStatus()
 			: {
 					available: false,
 					running: false,
@@ -859,30 +909,35 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 					pairingCode: null,
 					imageReady: false,
 					error: "Docker manager unavailable.",
-				},
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_DOCKER_START, () => {
-		if (!deps.localDocker) throw new Error("Docker manager unavailable.");
-		return deps.localDocker.start();
+				};
 	});
-	ipcMain.handle(IPC_COMMANDS.BOTS_DOCKER_STOP, () => {
-		if (!deps.localDocker) throw new Error("Docker manager unavailable.");
-		return deps.localDocker.stop();
+	ipcMain.handle(IPC_COMMANDS.BOTS_DOCKER_START, async () => {
+		const docker = await resolveLocalDocker();
+		if (!docker) throw new Error("Docker manager unavailable.");
+		return docker.start();
+	});
+	ipcMain.handle(IPC_COMMANDS.BOTS_DOCKER_STOP, async () => {
+		const docker = await resolveLocalDocker();
+		if (!docker) throw new Error("Docker manager unavailable.");
+		return docker.stop();
 	});
 	ipcMain.handle(IPC_COMMANDS.BOTS_REMOTE_PREFLIGHT, async (_event, request) => {
-		if (!deps.remoteDeployer) throw new Error("Remote SSH deployer is unavailable.");
-		return await deps.remoteDeployer.preflight(request);
+		const deployer = await resolveRemoteDeployer();
+		if (!deployer) throw new Error("Remote SSH deployer is unavailable.");
+		return await deployer.preflight(request);
 	});
 	ipcMain.handle(IPC_COMMANDS.BOTS_REMOTE_DEPLOY, async (_event, request) => {
-		if (!deps.remoteDeployer) throw new Error("Remote SSH deployer is unavailable.");
-		const result = await deps.remoteDeployer.deploy(request);
+		const deployer = await resolveRemoteDeployer();
+		if (!deployer) throw new Error("Remote SSH deployer is unavailable.");
+		const result = await deployer.deploy(request);
 		if (result.exposureMode === "direct") {
 			await deps.ensurePrivateProxyBypass?.();
 		}
 		return result;
 	});
 	ipcMain.handle(IPC_COMMANDS.BOTS_REMOTE_DEPLOY_CANCEL, () => {
-		deps.remoteDeployer?.cancel();
+		const deployer = deps.getRemoteDeployer ? deps.getRemoteDeployer() : (deps.remoteDeployer ?? null);
+		deployer?.cancel();
 	});
 
 	// Track last applied progress aggregate so redundant pushes don't churn OS dock/taskbar APIs.
@@ -924,7 +979,8 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	// boolean tells the pool whether the tool was answered inline; only
 	// renderer-forwarded calls get request-id → origin tracking (F-UI-ORIGIN).
 	sidecarPool.hostToolExecutor = (sidecar, request, win) => {
-		if (deps.schedulerHost?.handleToolCall(sidecar, request, sidecarPool.tabForSidecar(sidecar))) return true;
+		const schedulerHost = deps.getSchedulerHost ? deps.getSchedulerHost() : deps.schedulerHost;
+		if (schedulerHost?.handleToolCall(sidecar, request, sidecarPool.tabForSidecar(sidecar))) return true;
 		const result = executeGuiHostTool(request.toolName, request.arguments);
 		if (result !== undefined) {
 			// The agent reads `result` as an AgentToolResult and drops a frame without a content array.
@@ -1032,7 +1088,12 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			return [];
 		}
 	});
-	ipcMain.handle(IPC_COMMANDS.LOG_SNAPSHOT, () => logWatcher.getSnapshot());
+	ipcMain.handle(IPC_COMMANDS.LOG_SNAPSHOT, async () => {
+		if (typeof logWatcher.ensureStarted === "function") {
+			await logWatcher.ensureStarted();
+		}
+		return logWatcher.getSnapshot();
+	});
 
 	// RPC command passthrough — always returns a response, never throws.
 	// Throwing here causes "Error occurred in handler" console spam AND
@@ -1224,15 +1285,17 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		// through the local bot sidecar so TTS and /skill:* still work (#22).
 		if (
 			(sidecar?.status !== "ready" || !sidecar.rpcClient) &&
-			deps.localBots &&
 			(payload.command.type === "synthesize_speech" ||
 				payload.command.type === "get_skills" ||
 				payload.command.type === "get_settings")
 		) {
-			try {
-				return await deps.localBots.runSidecarCommand(payload.command, undefined, payload.timeoutMs ?? 20_000);
-			} catch {
-				// Fall through to standard error response below.
+			const localBots = deps.ensureBotsReady ? await deps.ensureBotsReady() : (deps.localBots ?? null);
+			if (localBots) {
+				try {
+					return await localBots.runSidecarCommand(payload.command, undefined, payload.timeoutMs ?? 20_000);
+				} catch {
+					// Fall through to standard error response below.
+				}
 			}
 		}
 		return dispatchRpcCommand(win, sidecar, issuerTabId, payload);
@@ -1303,9 +1366,12 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	// Sessions
 	ipcMain.handle(IPC_COMMANDS.SESSIONS_LIST, async (event, payload: IpcSessionsListPayload) => {
 		const scope = payload?.scope === "local" ? "local" : "global";
-		const sessions = await sessionIndex.list(scope, cwdFor(deps, event) ?? undefined);
+		const [sessions, schedulerHost] = await Promise.all([
+			sessionIndex.list(scope, cwdFor(deps, event) ?? undefined),
+			deps.ensureSchedulerReady ? deps.ensureSchedulerReady() : Promise.resolve(deps.schedulerHost),
+		]);
 		// Scheduled runs write ordinary session files; they open from the Tasks window instead.
-		const runSessions = deps.schedulerHost?.runSessionPaths();
+		const runSessions = schedulerHost?.runSessionPaths();
 		return runSessions?.size ? sessions.filter(session => !runSessions.has(session.path)) : sessions;
 	});
 
@@ -1552,8 +1618,11 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		async (event, payload: IpcSessionsSearchPayload): Promise<SessionContentMatch[]> => {
 			const scope = payload?.scope === "local" ? "local" : "global";
 			const query = typeof payload?.query === "string" ? payload.query : "";
-			const allCandidates = await sessionIndex.list(scope, cwdFor(deps, event) ?? undefined);
-			const runSessions = deps.schedulerHost?.runSessionPaths();
+			const [allCandidates, schedulerHost] = await Promise.all([
+				sessionIndex.list(scope, cwdFor(deps, event) ?? undefined),
+				deps.ensureSchedulerReady ? deps.ensureSchedulerReady() : Promise.resolve(deps.schedulerHost),
+			]);
+			const runSessions = schedulerHost?.runSessionPaths();
 			const candidates = runSessions?.size
 				? allCandidates.filter(session => !runSessions.has(session.path))
 				: allCandidates;
@@ -1563,9 +1632,13 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			);
 			if (matchedPaths.length === 0) return [];
 			let snippets = new Map<string, string>();
-			if (deps.conversationIndex) {
+			const convIndex = deps.getConversationIndex ? deps.getConversationIndex() : deps.conversationIndex;
+			if (convIndex) {
 				try {
-					snippets = deps.conversationIndex.snippetsForPaths(query, matchedPaths);
+					snippets =
+						typeof convIndex.snippetsForPathsAsync === "function"
+							? await convIndex.snippetsForPathsAsync(query, matchedPaths)
+							: convIndex.snippetsForPaths(query, matchedPaths);
 				} catch {
 					// Best-effort enrichment: keep matched paths even if SQLite lookup fails.
 				}
@@ -1594,7 +1667,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	ipcMain.handle(
 		IPC_COMMANDS.CONVERSATIONS_SEARCH,
 		async (_event, payload: IpcConversationSearchPayload): Promise<ConversationSearchResponse> => {
-			const index = deps.conversationIndex;
+			const index = deps.ensureConversationIndex ? await deps.ensureConversationIndex() : deps.conversationIndex;
 			if (!index) return { results: [], indexed: 0, indexing: null, unavailable: true };
 			const rawQuery = typeof payload?.query === "string" ? payload.query : "";
 			const cwd = typeof payload?.cwd === "string" && payload.cwd ? payload.cwd : null;
@@ -1626,9 +1699,22 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 				unavailable: revive !== "exhausted",
 			};
 		}
+		deps.statsTouch?.();
 		try {
 			return await statsClient.fetch(payload.path, payload.params);
 		} catch (err) {
+			// If the stats server stopped mid-request (e.g. idle timeout raced with the
+			// request), revive it on demand so the caller retries cleanly.
+			if (!statsClient.port) {
+				const revive = deps.statsRestart();
+				return {
+					error:
+						revive === "exhausted"
+							? "The bundled stats server is not running."
+							: "The bundled stats server is not ready. Please retry shortly.",
+					unavailable: revive !== "exhausted",
+				};
+			}
 			// A request that reached the server and failed is a failure, not a
 			// booting server: the dashboard must show it, not retry for a budget.
 			const msg = err instanceof Error ? err.message : String(err);
@@ -1642,6 +1728,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			const revive = deps.statsRestart();
 			return { url: null, unavailable: revive !== "exhausted" };
 		}
+		deps.statsTouch?.();
 		return { url: `http://127.0.0.1:${statsClient.port}` };
 	});
 
@@ -2028,8 +2115,11 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			throw new Error("Invalid preference key");
 		}
 		prefsStore.set(payload.key, payload.value);
-		// The proxy is spawn-time env: a spare booted under the old one must go.
-		if (payload.key === "proxyUrl" || payload.key === "proxyDirect") sidecarPool.refreshSpare();
+		// The proxy is spawn-time env: invalidate cached PAC resolution and refresh warm spares.
+		if (payload.key === "proxyUrl" || payload.key === "proxyDirect") {
+			deps.invalidateProxyCache?.();
+			sidecarPool.refreshSpare();
+		}
 		if (payload.key === "language" && isLanguage(payload.value)) {
 			createMenu(windowManager, deps.spawnWindow, deps.browserHost);
 			for (const window of BrowserWindow.getAllWindows()) {
@@ -2166,6 +2256,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		if (!staged) throw new Error("Import preview expired. Please pick the settings file again.");
 		const result = await applySettingsTransferBundle(settingsTransferEnv(), staged.bundle, request.categories);
 		stagedSettingsImports.delete(request.previewId);
+		if ("proxyUrl" in result.appliedGuiPrefs || "proxyDirect" in result.appliedGuiPrefs) {
+			deps.invalidateProxyCache?.();
+		}
 		if (
 			"proxyUrl" in result.appliedGuiPrefs ||
 			"proxyDirect" in result.appliedGuiPrefs ||
@@ -2269,11 +2362,11 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	});
 
 	ipcMain.handle(IPC_COMMANDS.MODELS_PROVIDER_UPSERT, (_event, input: CustomProviderInput) => {
-		upsertModelsProvider(input);
+		return upsertModelsProvider(input);
 	});
 
 	ipcMain.handle(IPC_COMMANDS.MODELS_PROVIDER_DELETE, (_event, id: string) => {
-		deleteModelsProvider(id);
+		return deleteModelsProvider(id);
 	});
 
 	ipcMain.handle(IPC_COMMANDS.MODELS_IMAGE_BUDGET_GET, () => {
@@ -2281,7 +2374,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	});
 
 	ipcMain.handle(IPC_COMMANDS.MODELS_IMAGE_BUDGET_SET, (_event, value: number | "off" | null) => {
-		setFallbackImageCountBudget(value);
+		return setFallbackImageCountBudget(value);
 	});
 
 	// "Edit config" — open the agent's models.yml in the configured editor. The

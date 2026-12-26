@@ -32,6 +32,7 @@ import {
 	MessageSquareWarning,
 	MoreHorizontal,
 	Palette,
+	PanelLeft,
 	Pencil,
 	Pin,
 	PinOff,
@@ -97,7 +98,7 @@ import { useTabRpc } from "../../lib/tab-rpc";
 import { tabSignalPresentation } from "../../lib/tab-signal";
 import { pickWorkspaceDirectory } from "../../lib/workspace-dirs";
 import { useAgentPagesStore } from "../../stores/agent-pages";
-import { computeBotTotalAttention, useBotHostStore } from "../../stores/bot-host";
+import { useBotAttentionStore } from "../../stores/bot-attention";
 import { useSchedulerStore } from "../../stores/scheduler";
 import { useSessionStore } from "../../stores/session";
 import { DEFAULT_FOLDER, folderMembership, tabFolderKey, useSessionFolders } from "../../stores/session-folders";
@@ -559,11 +560,12 @@ export function Sidebar() {
 	// tool approval) overrides the running signal on both active AND background tabs.
 	const awaitingConfirmation = useAwaitingConfirmation();
 	const awaitingTabIds = useAwaitingConfirmationTabIds();
+	const toggleSidebar = useUiStore(s => s.toggleSidebar);
 	const openThemePicker = useUiStore(s => s.openThemePicker);
 	const openSessionPicker = useUiStore(s => s.openSessionPicker);
 	const pendingSkillReviews = usePendingSkillReviews();
 	const pendingTaskReviews = useSchedulerStore(state => state.snapshot?.reviewCount ?? 0);
-	const botAttentionCount = useBotHostStore(computeBotTotalAttention);
+	const botAttentionCount = useBotAttentionStore(s => s.totalAttention);
 	const notificationBadges = useUiStore(state => state.notificationBadges);
 	const unreadTaskNotices = useSchedulerUnreadNoticeCount();
 
@@ -687,10 +689,24 @@ export function Sidebar() {
 	const listedCount = (list: readonly SessionInfo[]) => list.filter(session => !isSubagentSession(session)).length;
 	const projectlessCollapsed = collapsed.__projectless__ ?? false;
 	const archivedCollapsed = collapsed.__archived__ ?? true;
+	const { tabsByPath, tabsById } = useMemo(() => {
+		const byPath = new Map<string, (typeof tabs)[number]>();
+		const byId = new Map<string, (typeof tabs)[number]>();
+		for (const tab of tabs) {
+			if (tab.sessionPath && !byPath.has(tab.sessionPath)) byPath.set(tab.sessionPath, tab);
+			if (tab.sessionId && !byId.has(tab.sessionId)) byId.set(tab.sessionId, tab);
+		}
+		return { tabsByPath: byPath, tabsById: byId };
+	}, [tabs]);
 	// A tab knows its session file from the start; the id comes later, from the sidecar.
-	const tabForSession = (session: SessionInfo) =>
-		tabs.find(tab => tab.sessionPath === session.path || (tab.sessionId && tab.sessionId === session.id)) ??
-		(session.id === sessionId ? activeTab : undefined);
+	const tabForSession = useCallback(
+		(session: SessionInfo) =>
+			tabsByPath.get(session.path) ??
+			(session.id ? tabsById.get(session.id) : undefined) ??
+			(session.id === sessionId ? activeTab : undefined),
+		[tabsByPath, tabsById, sessionId, activeTab],
+	);
+	const pinnedSessionsSet = useMemo(() => new Set(pinnedSessions), [pinnedSessions]);
 	// Child sessions nest under the parent named by parentSessionPath. Roots are
 	// ordered by the family's newest activity, so a subagent that just ran does
 	// not leave its parent behind in the list. A session open in a tab lists its
@@ -698,102 +714,142 @@ export function Sidebar() {
 	// agents shown there are not listed a second time. Its other transcripts
 	// (agents of earlier turns), forks and continuations still are, and so is a
 	// transcript open in a tab of its own.
-	const rowsOf = (list: readonly SessionInfo[]): SessionRowSpec[] => {
-		const forest = orderSessionForest(buildSessionTree(list), {
-			pinned: session => pinnedSessions.includes(session.path),
-			recency: modifiedAt,
-		});
-		const byPath = new Map(forest.map(node => [node.session.path, node]));
-		const placed = new Set<string>();
-		const specs: SessionRowSpec[] = [];
-		const listedChildren = (node: SessionNode): SessionNode[] => {
-			const tab = tabForSession(node.session);
-			if (!tab || !sessionRuntime(tab.id)) return node.children;
-			// Until the agent rows have said which transcripts they show: all of them.
-			const shown = agentTranscripts[node.session.path];
-			return node.children.filter(
-				child =>
-					!isSubagentSession(child.session) ||
-					tabForSession(child.session) !== undefined ||
-					(shown !== undefined && !shown.has(transcriptKey(child.session.path))),
-			);
-		};
-		const holdsActive = (node: SessionNode): boolean =>
-			listedChildren(node).some(child => child.session.id === sessionId || holdsActive(child));
-		const familyOpen = (node: SessionNode) => openFamilies[node.session.path] ?? holdsActive(node);
-		const appendChildren = (
-			node: SessionNode,
-			children: readonly SessionNode[],
-			depth: number,
-			guides: readonly number[],
-		) => {
-			children.forEach((child, index) => {
-				appendNode(child, depth, node.session.path, index < children.length - 1, guides);
+	const rowsOf = useCallback(
+		(list: readonly SessionInfo[]): SessionRowSpec[] => {
+			if (list.length === 0) return [];
+			const forest = orderSessionForest(buildSessionTree(list), {
+				pinned: session => pinnedSessionsSet.has(session.path),
+				recency: modifiedAt,
 			});
-		};
-		// The pair frame the rows being appended are drawn in.
-		let frame: string | undefined;
-		const appendNode = (
-			node: SessionNode,
-			depth: number,
-			parentPath: string | undefined,
-			moreSiblings: boolean,
-			guides: readonly number[],
-		) => {
-			const children = listedChildren(node);
-			const expanded = children.length > 0 && familyOpen(node);
-			specs.push({
-				session: node.session,
-				depth,
-				childCount: children.length,
-				expanded,
-				parentPath,
-				moreSiblings,
-				guides,
-				holdsActive: !expanded && holdsActive(node),
-				inPair: false,
-				frame,
-			});
-			if (!expanded) return;
-			// Below a child that has a later sibling, that sibling line runs on.
-			appendChildren(node, children, depth + 1, depth > 0 && moreSiblings ? [...guides, depth] : guides);
-		};
-		for (const node of forest) {
-			if (placed.has(node.session.path)) continue;
-			const pair = sessionPairs.get(node.session.path);
-			if (pair && byPath.has(pair.first) && byPath.has(pair.second)) {
-				const first = byPath.get(pair.first);
-				const second = byPath.get(pair.second);
-				if (!first || !second) continue;
-				placed.add(pair.first);
-				placed.add(pair.second);
-				// Each member is followed by its own family, inside the frame.
-				frame = pair.key;
-				for (const member of [first, second]) {
-					const start = specs.length;
-					appendNode(member, 0, undefined, false, []);
-					const lead = specs[start];
-					if (lead) specs[start] = { ...lead, inPair: true, pair };
+			const byPath = new Map(forest.map(node => [node.session.path, node]));
+			const placed = new Set<string>();
+			const specs: SessionRowSpec[] = [];
+			const childrenCache = new Map<SessionNode, SessionNode[]>();
+			const activeCache = new Map<SessionNode, boolean>();
+			const listedChildren = (node: SessionNode): SessionNode[] => {
+				const hit = childrenCache.get(node);
+				if (hit) return hit;
+				const tab = tabForSession(node.session);
+				if (!tab || !sessionRuntime(tab.id)) {
+					childrenCache.set(node, node.children);
+					return node.children;
 				}
-				frame = undefined;
-				continue;
+				// Until the agent rows have said which transcripts they show: all of them.
+				const shown = agentTranscripts[node.session.path];
+				const filtered = node.children.filter(
+					child =>
+						!isSubagentSession(child.session) ||
+						tabForSession(child.session) !== undefined ||
+						(shown !== undefined && !shown.has(transcriptKey(child.session.path))),
+				);
+				childrenCache.set(node, filtered);
+				return filtered;
+			};
+			const holdsActive = (node: SessionNode): boolean => {
+				const hit = activeCache.get(node);
+				if (hit !== undefined) return hit;
+				const active = listedChildren(node).some(child => child.session.id === sessionId || holdsActive(child));
+				activeCache.set(node, active);
+				return active;
+			};
+			const familyOpen = (node: SessionNode) => openFamilies[node.session.path] ?? holdsActive(node);
+			const appendChildren = (
+				node: SessionNode,
+				children: readonly SessionNode[],
+				depth: number,
+				guides: readonly number[],
+			) => {
+				children.forEach((child, index) => {
+					appendNode(child, depth, node.session.path, index < children.length - 1, guides);
+				});
+			};
+			// The pair frame the rows being appended are drawn in.
+			let frame: string | undefined;
+			const appendNode = (
+				node: SessionNode,
+				depth: number,
+				parentPath: string | undefined,
+				moreSiblings: boolean,
+				guides: readonly number[],
+			) => {
+				const children = listedChildren(node);
+				const expanded = children.length > 0 && familyOpen(node);
+				specs.push({
+					session: node.session,
+					depth,
+					childCount: children.length,
+					expanded,
+					parentPath,
+					moreSiblings,
+					guides,
+					holdsActive: !expanded && holdsActive(node),
+					inPair: false,
+					frame,
+				});
+				if (!expanded) return;
+				// Below a child that has a later sibling, that sibling line runs on.
+				appendChildren(node, children, depth + 1, depth > 0 && moreSiblings ? [...guides, depth] : guides);
+			};
+			for (const node of forest) {
+				if (placed.has(node.session.path)) continue;
+				const pair = sessionPairs.get(node.session.path);
+				if (pair && byPath.has(pair.first) && byPath.has(pair.second)) {
+					const first = byPath.get(pair.first);
+					const second = byPath.get(pair.second);
+					if (!first || !second) continue;
+					placed.add(pair.first);
+					placed.add(pair.second);
+					// Each member is followed by its own family, inside the frame.
+					frame = pair.key;
+					for (const member of [first, second]) {
+						const start = specs.length;
+						appendNode(member, 0, undefined, false, []);
+						const lead = specs[start];
+						if (lead) specs[start] = { ...lead, inPair: true, pair };
+					}
+					frame = undefined;
+					continue;
+				}
+				placed.add(node.session.path);
+				appendNode(node, 0, undefined, false, []);
 			}
-			placed.add(node.session.path);
-			appendNode(node, 0, undefined, false, []);
+			return specs;
+		},
+		[pinnedSessionsSet, tabForSession, agentTranscripts, sessionId, openFamilies, sessionPairs],
+	);
+	const pendingDeleteSessionPath = pendingDelete?.kind === "session" ? pendingDelete.session.path : null;
+	const sectionRowsCache = useMemo(() => {
+		const map = new Map<string, SessionRowSpec[]>();
+		for (const group of groups) {
+			map.set(group.cwd, rowsOf(group.sessions));
 		}
-		return specs;
-	};
-	const keepOverflowRowVisible = (spec: SessionRowSpec) =>
-		spec.session.id === sessionId ||
-		spec.holdsActive ||
-		selection?.has(spec.session.path) === true ||
-		renamingSessionPath === spec.session.path ||
-		(pendingDelete?.kind === "session" && pendingDelete.session.path === spec.session.path);
+		map.set("__projectless__", rowsOf(projectlessSessions));
+		map.set("__archived__", rowsOf(archivedSessions));
+		return map;
+	}, [groups, projectlessSessions, archivedSessions, rowsOf]);
 
-	const sectionSlices = new Map<string, SectionSlice>();
+	const sectionSlices = useMemo(() => {
+		const keepOverflowRowVisible = (spec: SessionRowSpec) =>
+			spec.session.id === sessionId ||
+			spec.holdsActive ||
+			selection?.has(spec.session.path) === true ||
+			renamingSessionPath === spec.session.path ||
+			pendingDeleteSessionPath === spec.session.path;
+		const map = new Map<string, SectionSlice>();
+		for (const [sectionId, rows] of sectionRowsCache.entries()) {
+			map.set(sectionId, sliceSectionSpecs(rows, keepOverflowRowVisible, expandedSections[sectionId] === true));
+		}
+		return map;
+	}, [sectionRowsCache, sessionId, selection, renamingSessionPath, pendingDeleteSessionPath, expandedSections]);
 	const sliceSection = (sectionId: string, list: readonly SessionInfo[]): SectionSlice => {
 		const cached = sectionSlices.get(sectionId);
 		if (cached) return cached;
+		const keepOverflowRowVisible = (spec: SessionRowSpec) =>
+			spec.session.id === sessionId ||
+			spec.holdsActive ||
+			selection?.has(spec.session.path) === true ||
+			renamingSessionPath === spec.session.path ||
+			pendingDeleteSessionPath === spec.session.path;
 		const slice = sliceSectionSpecs(rowsOf(list), keepOverflowRowVisible, expandedSections[sectionId] === true);
 		sectionSlices.set(sectionId, slice);
 		return slice;
@@ -1072,7 +1128,7 @@ export function Sidebar() {
 	}, [selecting]);
 
 	const rowActionButton =
-		"omp-sidebar-action flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]";
+		"omp-sidebar-action flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]";
 
 	const renderSessionRow = (spec: SessionRowSpec) => {
 		// Sessions open in a tab list this turn's agents under them (plan/24 §3.1).
@@ -1143,10 +1199,10 @@ export function Sidebar() {
 					data-sidebar-show-more={!expanded ? sectionId : undefined}
 					data-sidebar-show-less={expanded ? sectionId : undefined}
 					onClick={() => setExpandedSections(prev => ({ ...prev, [sectionId]: !expanded }))}
-					className="omp-color-fade flex h-[28px] w-full cursor-pointer select-none items-center rounded-lg px-2 text-left text-omp-xs text-[var(--omp-dim)] hover:bg-[var(--omp-sidebar-item-hover)] hover:text-[var(--omp-text)]"
+					className="omp-color-fade flex h-[22px] w-full cursor-pointer select-none items-center rounded-md px-2 text-left text-omp-xxs text-[var(--omp-dim)] hover:bg-[var(--omp-sidebar-item-hover)] hover:text-[var(--omp-text)]"
 				>
-					<span aria-hidden className="mr-2 flex w-4 shrink-0 items-center justify-center">
-						{expanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+					<span aria-hidden className="mr-1.5 flex w-4 shrink-0 items-center justify-center">
+						{expanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
 					</span>
 					<span className="min-w-0 flex-1 truncate">
 						{expanded ? t("sidebar.sessions.showLess") : t("sidebar.sessions.showMore", { count: hiddenCount })}
@@ -1275,7 +1331,7 @@ export function Sidebar() {
 				data-session-parent={spec.parentPath}
 				style={level > 0 ? { paddingLeft: 8 + level * 14 } : undefined}
 				className={cx(
-					"omp-sidebar-session-row omp-color-fade group relative flex h-[30px] cursor-pointer items-center rounded-lg px-2 select-none",
+					"omp-sidebar-session-row omp-color-fade group relative flex h-[24px] cursor-pointer items-center rounded-md px-2 select-none",
 					selected || (active && !selecting && !agents?.pageShown)
 						? "bg-[var(--omp-selected-bg)]"
 						: "hover:bg-[var(--omp-sidebar-item-hover)]",
@@ -1374,12 +1430,12 @@ export function Sidebar() {
 							});
 						}}
 						onClick={event => event.stopPropagation()}
-						className="min-w-0 flex-1 rounded-md border border-[var(--omp-input-focus-border)] bg-[var(--omp-input-bg)] px-1.5 py-0.5 text-omp-md text-[var(--omp-text)] outline-none"
+						className="min-w-0 flex-1 rounded-md border border-[var(--omp-input-focus-border)] bg-[var(--omp-input-bg)] px-1.5 py-0.5 text-omp-xs text-[var(--omp-text)] outline-none"
 					/>
 				) : (
 					<SidebarRowTitle
 						className={cx(
-							"text-omp-md leading-5",
+							"text-omp-xs leading-4",
 							active ? "text-[var(--omp-text)]" : "text-[var(--omp-text-secondary)]",
 						)}
 						prefix={session.subagent ? subagentHandlePrefix(session.subagentHandle, title) : null}
@@ -1447,7 +1503,7 @@ export function Sidebar() {
 					</button>
 				)}
 				{!renaming && recency > 0 && (
-					<span className="omp-sidebar-time ml-2 shrink-0 text-omp-xs tabular-nums text-[var(--omp-dim)]">
+					<span className="omp-sidebar-time ml-1.5 shrink-0 text-omp-xxs tabular-nums text-[var(--omp-dim)]">
 						{formatTimeAgo(new Date(recency).toISOString(), { compact: true })}
 					</span>
 				)}
@@ -1514,7 +1570,7 @@ export function Sidebar() {
 			data-workspace-group={id.startsWith("__") ? undefined : id}
 			onContextMenu={onContextMenu}
 			className={cx(
-				"omp-sidebar-workspace-row omp-color-fade group/header flex h-[30px] w-full items-center rounded-lg px-2 text-omp-md",
+				"omp-sidebar-workspace-row omp-color-fade group/header flex h-[24px] w-full items-center rounded-md px-2 text-omp-xs",
 				current ? "text-[var(--omp-text)]" : "text-[var(--omp-muted)] hover:text-[var(--omp-text)]",
 				"hover:bg-[var(--omp-sidebar-item-hover)]",
 			)}
@@ -1525,25 +1581,25 @@ export function Sidebar() {
 				aria-expanded={!collapsedState}
 				className="flex min-w-0 flex-1 items-center text-left"
 			>
-				<span className="omp-sidebar-group-icon relative mr-2 flex size-4 shrink-0 items-center justify-center">
+				<span className="omp-sidebar-group-icon relative mr-1.5 flex size-4 shrink-0 items-center justify-center">
 					<Icon
 						aria-hidden="true"
 						data-sidebar-workspace-icon={id.startsWith("__") ? undefined : true}
-						size={15}
+						size={13}
 						strokeWidth={1.75}
 					/>
 					<ChevronRight
 						aria-hidden="true"
-						size={13}
+						size={12}
 						className={cx("omp-disclosure-chevron absolute", !collapsedState && "rotate-90")}
 					/>
 				</span>
 				{pinned && (
-					<Pin size={11} className="mr-1.5 shrink-0 text-[var(--omp-dim)]" aria-label={t("sidebar.pinned")} />
+					<Pin size={10} className="mr-1 shrink-0 text-[var(--omp-dim)]" aria-label={t("sidebar.pinned")} />
 				)}
 				<SidebarRowTitle className="text-left font-medium" title={name} />
 			</button>
-			<span className="omp-sidebar-group-count ml-2 shrink-0 text-omp-xs tabular-nums text-[var(--omp-dim)]">
+			<span className="omp-sidebar-group-count ml-1.5 shrink-0 text-omp-xxs tabular-nums text-[var(--omp-dim)]">
 				{count}
 			</span>
 			{actions && (
@@ -1654,19 +1710,28 @@ export function Sidebar() {
 		},
 		{
 			id: "providers",
+			page: "providersOpen",
 			icon: Plug,
 			label: t("titlebar.providers"),
 			onClick: () => useUiStore.getState().openProviders(),
 		},
-		{ id: "usage", icon: Coins, label: t("titlebar.usage"), onClick: () => useUiStore.getState().openUsage() },
+		{
+			id: "usage",
+			page: "usageOpen",
+			icon: Coins,
+			label: t("titlebar.usage"),
+			onClick: () => useUiStore.getState().openUsage(),
+		},
 		{
 			id: "stats",
+			page: "statsDashboardOpen",
 			icon: BarChart3,
 			label: t("titlebar.stats"),
 			onClick: () => useUiStore.getState().openStatsDashboard(),
 		},
 		{
 			id: "hotkeys",
+			page: "hotkeysOpen",
 			icon: Keyboard,
 			label: t("titlebar.hotkeys"),
 			shortcut: actionChords.get("hotkeys")?.[0],
@@ -1743,7 +1808,7 @@ export function Sidebar() {
 		finishNavDrag();
 	};
 	const navigationRow =
-		"omp-pressable group/nav relative flex h-8 w-full min-w-0 items-center gap-2.5 rounded-lg px-2 text-left text-omp-md text-[var(--omp-text-secondary)] hover:bg-[var(--omp-sidebar-item-hover)] hover:text-[var(--omp-text)]";
+		"omp-pressable group/nav relative flex h-[25px] w-full min-w-0 items-center gap-2 rounded-md px-2 text-left text-omp-xs text-[var(--omp-text-secondary)] hover:bg-[var(--omp-sidebar-item-hover)] hover:text-[var(--omp-text)]";
 	const renderNavigationItem = (item: NavigationItem) => {
 		const Icon = item.icon;
 		const selected = item.page !== undefined && item.page === workspacePage;
@@ -1789,14 +1854,14 @@ export function Sidebar() {
 					draggingNavId === item.id && "opacity-50",
 				)}
 			>
-				<Icon aria-hidden="true" className="shrink-0 text-[var(--omp-muted)]" size={16} strokeWidth={1.75} />
+				<Icon aria-hidden="true" className="shrink-0 text-[var(--omp-muted)]" size={14} strokeWidth={1.75} />
 				<span className="min-w-0 flex-1 truncate">{item.label}</span>
 				{item.unread && (
 					<span
 						role="img"
 						aria-label={t("notices.unread", { count: unreadTaskNotices })}
 						data-nav-unread=""
-						className="size-2 shrink-0 rounded-full bg-(--omp-error)"
+						className="size-1.5 shrink-0 rounded-full bg-(--omp-error)"
 					/>
 				)}
 				{item.badge ? (
@@ -1805,7 +1870,7 @@ export function Sidebar() {
 					</span>
 				) : null}
 				{!item.badge && item.shortcut && (
-					<span className="shrink-0 text-omp-xs tracking-wide text-[var(--omp-dim)] opacity-0 transition-opacity group-hover/nav:opacity-100 group-focus-visible/nav:opacity-100">
+					<span className="shrink-0 text-omp-xxs tracking-wide text-[var(--omp-dim)] opacity-0 transition-opacity group-hover/nav:opacity-100 group-focus-visible/nav:opacity-100">
 						{item.shortcut}
 					</span>
 				)}
@@ -1814,24 +1879,34 @@ export function Sidebar() {
 	};
 
 	const utilityButton =
-		"omp-pressable flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]";
+		"omp-pressable flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]";
 	return (
 		<>
 			<aside
 				className="omp-session-sidebar relative flex h-full shrink-0 flex-col border-r border-[var(--omp-border-muted)] bg-[var(--omp-sidebar-bg)]"
 				style={{ width: visibleSidebarWidth }}
 			>
-				<div aria-hidden className="omp-window-caption drag-region" />
+				<div className="omp-sidebar-caption drag-region flex shrink-0 items-center justify-end pr-2">
+					<button
+						type="button"
+						aria-label={t("titlebar.toggleSidebar")}
+						onClick={toggleSidebar}
+						title={t("titlebar.toggleSidebar")}
+						className="no-drag omp-pressable flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
+					>
+						<PanelLeft size={14} />
+					</button>
+				</div>
 				{/* Primary action + navigation. */}
-				<div className="shrink-0 px-2 pt-1 pb-3" data-sidebar-navigation>
-					<div className="mb-1 flex items-center gap-1">
+				<div className="shrink-0 px-2 pt-0.5 pb-1.5" data-sidebar-navigation>
+					<div className="mb-0.5 flex items-center gap-1">
 						<button
 							type="button"
 							data-sidebar-new-agent
 							onClick={startNew}
-							className="omp-pressable group/nav flex h-8 min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 text-left text-omp-md font-medium text-[var(--omp-text)] hover:bg-[var(--omp-sidebar-item-hover)]"
+							className="omp-pressable group/nav flex h-[25px] min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left text-omp-xs font-medium text-[var(--omp-text)] hover:bg-[var(--omp-sidebar-item-hover)]"
 						>
-							<SquarePen aria-hidden="true" size={16} strokeWidth={1.75} className="shrink-0" />
+							<SquarePen aria-hidden="true" size={14} strokeWidth={1.75} className="shrink-0" />
 							<span className="min-w-0 flex-1 truncate">{t("sidebar.newSession")}</span>
 						</button>
 						<button
@@ -1839,14 +1914,14 @@ export function Sidebar() {
 							onClick={openSessionPicker}
 							title={t("sidebar.search")}
 							aria-label={t("sidebar.search")}
-							className="omp-pressable flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
+							className="omp-pressable flex h-[25px] w-[25px] shrink-0 items-center justify-center rounded-md text-[var(--omp-muted)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
 						>
-							<Search aria-hidden="true" size={15} />
+							<Search aria-hidden="true" size={13} />
 						</button>
 					</div>
 					<div
 						className={cx(
-							"space-y-px rounded-lg transition-colors",
+							"space-y-0 rounded-md transition-colors",
 							draggingNavId !== null &&
 								navDropTarget?.kind === "end" &&
 								"bg-(--omp-accent-dim)/30 ring-1 ring-(--omp-accent)",
@@ -1901,8 +1976,9 @@ export function Sidebar() {
 							onDrop={dropOnMoreNav}
 							className={cx(
 								navigationRow,
-								"mt-px",
-								moreMenu && "bg-[var(--omp-sidebar-item-hover)] text-[var(--omp-text)]",
+								(moreMenu ||
+									secondaryNavigation.some(item => item.page !== undefined && item.page === workspacePage)) &&
+									"bg-[var(--omp-sidebar-item-hover)] text-[var(--omp-text)]",
 								draggingNavId !== null &&
 									navDropTarget?.kind === "more" &&
 									"ring-2 ring-inset ring-(--omp-accent)",
@@ -1911,7 +1987,7 @@ export function Sidebar() {
 							<MoreHorizontal
 								aria-hidden="true"
 								className="shrink-0 text-[var(--omp-muted)]"
-								size={16}
+								size={14}
 								strokeWidth={1.75}
 							/>
 							<span className="min-w-0 flex-1 truncate">{t("sidebar.navigation.more")}</span>
@@ -1920,8 +1996,8 @@ export function Sidebar() {
 				</div>
 
 				<SessionFolderTree />
-				<div className="flex h-7 shrink-0 items-center ps-4 pe-2.5">
-					<span className="min-w-0 flex-1 truncate text-omp-xs font-medium text-[var(--omp-dim)]">
+				<div className="flex h-6 shrink-0 items-center ps-3.5 pe-2">
+					<span className="min-w-0 flex-1 truncate text-omp-xxs font-medium text-[var(--omp-dim)]">
 						{t("sidebar.projects")}
 					</span>
 					<button
@@ -1941,7 +2017,7 @@ export function Sidebar() {
 						}
 						className={rowActionButton}
 					>
-						<FolderPlus aria-hidden="true" size={14} />
+						<FolderPlus aria-hidden="true" size={12} />
 					</button>
 					<button
 						type="button"
@@ -1949,12 +2025,12 @@ export function Sidebar() {
 						title={t(workspaceSort === "name" ? "sidebar.sort.byNameHint" : "sidebar.sort.byRecentHint")}
 						aria-label={t(workspaceSort === "name" ? "sidebar.sort.byNameHint" : "sidebar.sort.byRecentHint")}
 						data-workspace-sort={workspaceSort}
-						className="omp-pressable flex h-6 w-6 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
+						className="omp-pressable flex h-5 w-5 items-center justify-center rounded-md text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]"
 					>
 						{workspaceSort === "name" ? (
-							<ArrowDownAZ aria-hidden="true" size={13} />
+							<ArrowDownAZ aria-hidden="true" size={12} />
 						) : (
-							<ClockArrowDown aria-hidden="true" size={13} />
+							<ClockArrowDown aria-hidden="true" size={12} />
 						)}
 					</button>
 					<button
@@ -1965,22 +2041,22 @@ export function Sidebar() {
 						onClick={() => (selecting ? endSelection() : startSelection([]))}
 						title={t("sidebar.bulk.selectHint")}
 						className={cx(
-							"omp-pressable flex size-6 shrink-0 items-center justify-center rounded-md",
+							"omp-pressable flex size-5 shrink-0 items-center justify-center rounded-md",
 							selecting
 								? "bg-[var(--omp-selected-bg)] text-[var(--omp-text)]"
 								: "text-[var(--omp-dim)] hover:bg-[var(--omp-selected-bg)] hover:text-[var(--omp-text)]",
 						)}
 					>
-						<ListChecks aria-hidden="true" size={13} />
+						<ListChecks aria-hidden="true" size={12} />
 					</button>
 				</div>
 
-				<div className="shrink-0 space-y-1 px-2.5 pb-1.5">
-					<div className="flex items-center gap-1.5 rounded-md border border-[var(--omp-border-muted)] px-2 py-0.5 focus-within:border-[var(--omp-accent)]">
+				<div className="shrink-0 space-y-1 px-2 pb-1">
+					<div className="flex h-[24px] items-center gap-1.5 rounded-md border border-[var(--omp-border-muted)] px-2 focus-within:border-[var(--omp-accent)]">
 						<Search aria-hidden="true" size={11} className="shrink-0 text-[var(--omp-dim)]" />
 						<input
 							aria-label={t("sidebar.filterPlaceholder")}
-							className="min-w-0 flex-1 bg-transparent text-omp-xs text-[var(--omp-text)] outline-none placeholder:text-[var(--omp-dim)]"
+							className="min-w-0 flex-1 bg-transparent text-omp-xxs text-[var(--omp-text)] outline-none placeholder:text-[var(--omp-dim)]"
 							onChange={e => setQuickFilter(e.target.value)}
 							onKeyDown={e => {
 								if (quickFilter) onEscape(e, () => setQuickFilter(""));
@@ -2033,7 +2109,7 @@ export function Sidebar() {
 					)}
 				</div>
 
-				<div className="omp-sidebar-list relative min-h-0 flex-1 overflow-y-auto px-2 pb-3 [overflow-anchor:none]">
+				<div className="omp-sidebar-list relative min-h-0 flex-1 overflow-y-auto px-2 pb-1.5 [overflow-anchor:none]">
 					<Glide activeKey={sessionId ?? null} selector="[data-glide-target]" variant="pill" />
 					{listError && sessions.length > 0 && (
 						<p role="alert" className="mx-2 mb-1 break-words text-omp-xs text-[var(--omp-error)]">
@@ -2066,7 +2142,7 @@ export function Sidebar() {
 						const menuOpen = groupMenu?.group.cwd === group.cwd;
 						const newSessionLabel = t("sidebar.newSessionInProject", { name: group.name });
 						return (
-							<div key={group.cwd} className="mb-1">
+							<div key={group.cwd} className="mb-0.5">
 								{renderGroupHeader({
 									id: group.cwd,
 									name: group.name,
@@ -2089,7 +2165,7 @@ export function Sidebar() {
 												className={rowActionButton}
 												onClick={() => startProjectSession(group.cwd)}
 											>
-												<Plus aria-hidden="true" size={14} />
+												<Plus aria-hidden="true" size={12} />
 											</button>
 											<button
 												type="button"
@@ -2111,7 +2187,7 @@ export function Sidebar() {
 													);
 												}}
 											>
-												<MoreHorizontal aria-hidden="true" size={13} />
+												<MoreHorizontal aria-hidden="true" size={12} />
 											</button>
 										</>
 									),
@@ -2121,7 +2197,7 @@ export function Sidebar() {
 								    debounced refresh just to hide it. */}
 								{!groupCollapsed && (
 									<div className="omp-sidebar-group" data-session-group={group.cwd} data-state="expanded">
-										<div className="omp-sidebar-group-content space-y-px">
+										<div className="omp-sidebar-group-content space-y-0">
 											{renderSessionRows(group.cwd, group.sessions)}
 										</div>
 									</div>
@@ -2130,7 +2206,7 @@ export function Sidebar() {
 						);
 					})}
 					{projectlessSessions.length > 0 && (
-						<div className="mb-1" data-projectless-section>
+						<div className="mb-0.5" data-projectless-section>
 							{renderGroupHeader({
 								id: "__projectless__",
 								name: t("sidebar.recent"),
@@ -2141,7 +2217,7 @@ export function Sidebar() {
 							})}
 							{!projectlessCollapsed && (
 								<div className="omp-sidebar-group" data-session-group="__projectless__" data-state="expanded">
-									<div className="omp-sidebar-group-content space-y-px">
+									<div className="omp-sidebar-group-content space-y-0">
 										{renderSessionRows("__projectless__", projectlessSessions)}
 									</div>
 								</div>
@@ -2149,7 +2225,7 @@ export function Sidebar() {
 						</div>
 					)}
 					{archivedSessions.length > 0 && (
-						<div className="mt-2 mb-1" data-archived-section>
+						<div className="mt-1 mb-0.5" data-archived-section>
 							{renderGroupHeader({
 								id: "__archived__",
 								name: t("sidebar.archived"),
@@ -2160,7 +2236,7 @@ export function Sidebar() {
 							})}
 							{!archivedCollapsed && (
 								<div className="omp-sidebar-group" data-session-group="__archived__" data-state="expanded">
-									<div className="omp-sidebar-group-content space-y-px">
+									<div className="omp-sidebar-group-content space-y-0">
 										{renderSessionRows("__archived__", archivedSessions)}
 									</div>
 								</div>
@@ -2261,8 +2337,8 @@ export function Sidebar() {
 
 				<SidebarQuotas />
 
-				{/* Footer: app-level controls that are not tied to a session. */}
-				<div className="flex h-11 shrink-0 items-center gap-0.5 border-t border-[var(--omp-border-muted)] px-2">
+				{/* Footer: ultra-compact 28px bar with Settings on the left and Theme/Language on the right. */}
+				<div className="flex h-7 shrink-0 items-center gap-0.5 border-t border-[var(--omp-border-muted)] px-1.5">
 					<button
 						type="button"
 						data-sidebar-settings
@@ -2271,7 +2347,7 @@ export function Sidebar() {
 						aria-label={t("titlebar.settings")}
 						className={utilityButton}
 					>
-						<Settings aria-hidden="true" size={15} strokeWidth={1.75} />
+						<Settings aria-hidden="true" size={13} strokeWidth={1.75} />
 					</button>
 					<div className="flex-1" />
 					<button
@@ -2281,9 +2357,9 @@ export function Sidebar() {
 						aria-label={t("themePicker.aria")}
 						className={utilityButton}
 					>
-						<Palette size={15} strokeWidth={1.75} />
+						<Palette aria-hidden="true" size={13} strokeWidth={1.75} />
 					</button>
-					<LangSwitcher className={utilityButton} />
+					<LangSwitcher className={utilityButton} iconSize={13} placement="above" />
 				</div>
 				<div
 					role="separator"
@@ -2319,6 +2395,7 @@ export function Sidebar() {
 					>
 						{secondaryNavigation.map(item => {
 							const Icon = item.icon;
+							const selected = item.page !== undefined && item.page === workspacePage;
 							return (
 								<div
 									key={item.id}
@@ -2328,12 +2405,14 @@ export function Sidebar() {
 									onDragEnd={finishNavDrag}
 									className={cx(
 										"group/more flex items-center gap-1 rounded-lg pr-1 hover:bg-(--omp-sidebar-item-hover)",
+										selected && "bg-(--omp-sidebar-item-hover) font-medium",
 										draggingNavId === item.id && "opacity-50",
 									)}
 								>
 									<button
 										type="button"
 										role="menuitem"
+										aria-current={selected ? "page" : undefined}
 										onClick={() => {
 											setMoreMenu(null);
 											item.onClick();

@@ -3485,6 +3485,7 @@ export const ru: Record<string, string> = {
 	"chat.exec.noOutput": "(нет вывода)",
 	"chat.exec.truncated": "… вывод усечён …",
 	"ansi.outputClipped": "… пропущено предыдущих символов: {count} …",
+	"ansi.showFullOutput": "Показать весь вывод",
 	"chat.transcript.label": "Расшифровка переписки",
 	"chat.context.compacted": "Контекст сжат",
 	"chat.context.compactedBy": "{method}",
@@ -4015,6 +4016,7 @@ export const ru: Record<string, string> = {
 	"subagent.loadingTranscript": "Загрузка расшифровки…",
 	"subagent.noEntries": "В расшифровке пока нет записей.",
 	"subagent.loadMore": "Загрузить ещё",
+	"subagent.loadEarlier": "Загрузить более ранние ({count})",
 	"subagentPanel.viewAria": "Представление субагентов",
 	"subagentPanel.list": "Список",
 	"subagentPanel.graph": "Граф",
@@ -5369,7 +5371,7 @@ export const ru: Record<string, string> = {
 	"chat.commandOutput": "Вывод команды",
 	"context.compactions": "Сжато {count}×",
 	"context.compactionsBadge": "×{count}",
-	"schedule.button": "Отложить отправку",
+	"schedule.button": "Отправить позже",
 	"schedule.title": "Отправить позже",
 	"schedule.whenPlaceholder": "напр. 15m, 2h30m, 14:30 или reset",
 	"schedule.preset5m": "Через 5 мин",
@@ -6166,4 +6168,8 @@ export const ru: Record<string, string> = {
 	"bots.hostSwitcher.reconnecting": "Переподключение…",
 	"bots.hostUpgrade.timedOut":
 		"Обновление запущено, но хост не вернулся в сеть вовремя. Проверьте сервер или переустановите по SSH.",
+	"settings.backToSettings": "Назад в настройки",
+	"settings.backToBots": "Назад к ботам",
+	"settings.providers.advancedProtocol": "Расширенные настройки протокола и транспорта",
+	"titlebar.changeWorkspace": "Сменить папку рабочей области…",
 };

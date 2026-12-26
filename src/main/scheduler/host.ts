@@ -70,6 +70,49 @@ const idOf = (payload: unknown, key: string): string => {
 	return value;
 };
 
+export const SCHEDULER_IPC_CHANNELS = [
+	IPC_COMMANDS.SCHEDULER_GET_SNAPSHOT,
+	IPC_COMMANDS.SCHEDULER_VALIDATE,
+	IPC_COMMANDS.SCHEDULER_CREATE,
+	IPC_COMMANDS.SCHEDULER_UPDATE,
+	IPC_COMMANDS.SCHEDULER_SET_ENABLED,
+	IPC_COMMANDS.SCHEDULER_ARCHIVE,
+	IPC_COMMANDS.SCHEDULER_DELETE,
+	IPC_COMMANDS.SCHEDULER_RUN_NOW,
+	IPC_COMMANDS.SCHEDULER_CANCEL_RUN,
+	IPC_COMMANDS.SCHEDULER_REVIEW,
+	IPC_COMMANDS.SCHEDULER_SET_PAUSED,
+	IPC_COMMANDS.SCHEDULER_SET_LIMITS,
+	IPC_COMMANDS.SCHEDULER_INSIGHTS,
+	IPC_COMMANDS.SCHEDULER_GET_RUN,
+	IPC_COMMANDS.SCHEDULER_TASK_RUNS,
+	IPC_COMMANDS.SCHEDULER_REVISIONS,
+	IPC_COMMANDS.SCHEDULER_GET_NOTICES,
+	IPC_COMMANDS.SCHEDULER_MARK_NOTICES_READ,
+] as const;
+
+export type SchedulerIpcChannel = (typeof SCHEDULER_IPC_CHANNELS)[number];
+
+/**
+ * Pre-register all scheduler IPC channels before the window loads so deferred
+ * `SchedulerHost` startup never races a renderer invoking Tasks on ms 1.
+ * Returns a cleanup callback that removes the handlers on teardown.
+ */
+export function registerDeferredSchedulerIpc(ensureReady: () => Promise<SchedulerHost | null>): () => void {
+	for (const channel of SCHEDULER_IPC_CHANNELS) {
+		ipcMain.handle(channel, async (event, payload: unknown) => {
+			const host = await ensureReady();
+			if (!host) throw new Error("Scheduler is unavailable.");
+			return host.invokeIpc(channel, event, payload);
+		});
+	}
+	return () => {
+		for (const channel of SCHEDULER_IPC_CHANNELS) {
+			ipcMain.removeHandler(channel);
+		}
+	};
+}
+
 export class SchedulerHost {
 	readonly scheduler: Scheduler;
 	readonly #deps: SchedulerHostDeps;
@@ -118,8 +161,10 @@ export class SchedulerHost {
 
 	#onPowerWake = () => this.scheduler.wake();
 
-	start(): void {
-		this.#registerIpc();
+	start(options?: { registerIpc?: boolean }): void {
+		if (options?.registerIpc !== false) {
+			this.#registerIpc();
+		}
 		powerMonitor.on("resume", this.#onPowerWake);
 		powerMonitor.on("unlock-screen", this.#onPowerWake);
 		this.scheduler.start();
@@ -349,81 +394,86 @@ export class SchedulerHost {
 	}
 
 	#registerIpc(): void {
+		for (const channel of SCHEDULER_IPC_CHANNELS) {
+			this.#handle(channel, (event, payload: unknown) => this.invokeIpc(channel, event, payload));
+		}
+	}
+
+	/** Dispatch one scheduler IPC command (used directly by deferred IPC handlers and `#registerIpc`). */
+	invokeIpc(channel: SchedulerIpcChannel, _event: Electron.IpcMainInvokeEvent, payload: unknown): unknown {
 		const scheduler = this.scheduler;
-		this.#handle(IPC_COMMANDS.SCHEDULER_GET_SNAPSHOT, () => scheduler.snapshot());
-		this.#handle(IPC_COMMANDS.SCHEDULER_VALIDATE, (_event, payload: unknown) => {
-			const draft = asTaskDraft(isRecord(payload) ? payload.draft : undefined);
-			if (!draft) throw new Error("Invalid task draft");
-			const editingId = isRecord(payload) && typeof payload.editingId === "string" ? payload.editingId : undefined;
-			return scheduler.validate(draft, editingId);
-		});
-		this.#handle(IPC_COMMANDS.SCHEDULER_CREATE, (_event, payload: unknown) => {
-			const draft = asTaskDraft(isRecord(payload) ? payload.draft : undefined);
-			if (!draft) throw new Error("Invalid task draft");
-			return scheduler.createTask(draft);
-		});
-		this.#handle(IPC_COMMANDS.SCHEDULER_UPDATE, (_event, payload: unknown) => {
-			const config = asTaskConfig(isRecord(payload) ? payload.config : undefined);
-			if (!config) throw new Error("Invalid task settings");
-			return scheduler.updateTask(idOf(payload, "taskId"), config);
-		});
-		this.#handle(IPC_COMMANDS.SCHEDULER_SET_ENABLED, (_event, payload: unknown) =>
-			scheduler.setTaskEnabled(idOf(payload, "taskId"), isRecord(payload) && payload.enabled === true),
-		);
-		this.#handle(IPC_COMMANDS.SCHEDULER_ARCHIVE, (_event, payload: unknown) =>
-			scheduler.archiveTask(idOf(payload, "taskId"), isRecord(payload) && payload.cancelLive === true),
-		);
-		this.#handle(IPC_COMMANDS.SCHEDULER_DELETE, (_event, payload: unknown) =>
-			scheduler.deleteTask(idOf(payload, "taskId")),
-		);
-		this.#handle(IPC_COMMANDS.SCHEDULER_RUN_NOW, (_event, payload: unknown) =>
-			scheduler.runNow(idOf(payload, "taskId")),
-		);
-		this.#handle(IPC_COMMANDS.SCHEDULER_CANCEL_RUN, (_event, payload: unknown) =>
-			scheduler.cancelRun(idOf(payload, "runId")),
-		);
-		this.#handle(IPC_COMMANDS.SCHEDULER_REVIEW, (_event, payload: unknown) => {
-			const decision = isRecord(payload) ? payload.decision : undefined;
-			if (decision !== "accepted" && decision !== "rejected") throw new Error("Invalid review decision");
-			const note = isRecord(payload) && typeof payload.note === "string" ? payload.note.slice(0, 2000) : undefined;
-			return scheduler.review(idOf(payload, "runId"), decision, note);
-		});
-		this.#handle(IPC_COMMANDS.SCHEDULER_SET_PAUSED, (_event, payload: unknown) =>
-			scheduler.setPaused(isRecord(payload) && payload.paused === true),
-		);
-		this.#handle(IPC_COMMANDS.SCHEDULER_SET_LIMITS, (_event, payload: unknown) => {
-			const patch = isRecord(payload) && isRecord(payload.patch) ? payload.patch : {};
-			const next: Partial<Pick<SchedulerLimits, "maxConcurrentRuns" | "retainDays">> = {};
-			if (typeof patch.maxConcurrentRuns === "number") next.maxConcurrentRuns = patch.maxConcurrentRuns;
-			if (typeof patch.retainDays === "number") next.retainDays = patch.retainDays;
-			scheduler.setLimits(next);
-		});
-		this.#handle(IPC_COMMANDS.SCHEDULER_INSIGHTS, (_event, payload: unknown) => {
-			const days =
-				isRecord(payload) && typeof payload.periodDays === "number" && Number.isFinite(payload.periodDays)
-					? payload.periodDays
-					: 30;
-			const taskId = isRecord(payload) && typeof payload.taskId === "string" ? payload.taskId : undefined;
-			return scheduler.insights(Math.min(365, Math.max(1, Math.round(days))), taskId);
-		});
-		this.#handle(IPC_COMMANDS.SCHEDULER_GET_RUN, (_event, payload: unknown) =>
-			scheduler.getRun(idOf(payload, "runId")),
-		);
-		this.#handle(IPC_COMMANDS.SCHEDULER_TASK_RUNS, (_event, payload: unknown): TaskRun[] =>
-			scheduler.listTaskRuns(idOf(payload, "taskId")),
-		);
-		this.#handle(IPC_COMMANDS.SCHEDULER_REVISIONS, (_event, payload: unknown) =>
-			scheduler.listRevisions(idOf(payload, "taskId")),
-		);
-		this.#handle(IPC_COMMANDS.SCHEDULER_GET_NOTICES, () => this.#notices);
-		this.#handle(IPC_COMMANDS.SCHEDULER_MARK_NOTICES_READ, (_event, payload: unknown) => {
-			const ids =
-				isRecord(payload) && Array.isArray(payload.ids)
-					? payload.ids.filter(id => typeof id === "string")
-					: undefined;
-			const next = markNoticesRead(this.#notices, ids);
-			if (next.some((notice, index) => notice !== this.#notices[index])) this.#setNotices(next);
-		});
+		switch (channel) {
+			case IPC_COMMANDS.SCHEDULER_GET_SNAPSHOT:
+				return scheduler.snapshot();
+			case IPC_COMMANDS.SCHEDULER_VALIDATE: {
+				const draft = asTaskDraft(isRecord(payload) ? payload.draft : undefined);
+				if (!draft) throw new Error("Invalid task draft");
+				const editingId =
+					isRecord(payload) && typeof payload.editingId === "string" ? payload.editingId : undefined;
+				return scheduler.validate(draft, editingId);
+			}
+			case IPC_COMMANDS.SCHEDULER_CREATE: {
+				const draft = asTaskDraft(isRecord(payload) ? payload.draft : undefined);
+				if (!draft) throw new Error("Invalid task draft");
+				return scheduler.createTask(draft);
+			}
+			case IPC_COMMANDS.SCHEDULER_UPDATE: {
+				const config = asTaskConfig(isRecord(payload) ? payload.config : undefined);
+				if (!config) throw new Error("Invalid task settings");
+				return scheduler.updateTask(idOf(payload, "taskId"), config);
+			}
+			case IPC_COMMANDS.SCHEDULER_SET_ENABLED:
+				return scheduler.setTaskEnabled(idOf(payload, "taskId"), isRecord(payload) && payload.enabled === true);
+			case IPC_COMMANDS.SCHEDULER_ARCHIVE:
+				return scheduler.archiveTask(idOf(payload, "taskId"), isRecord(payload) && payload.cancelLive === true);
+			case IPC_COMMANDS.SCHEDULER_DELETE:
+				return scheduler.deleteTask(idOf(payload, "taskId"));
+			case IPC_COMMANDS.SCHEDULER_RUN_NOW:
+				return scheduler.runNow(idOf(payload, "taskId"));
+			case IPC_COMMANDS.SCHEDULER_CANCEL_RUN:
+				return scheduler.cancelRun(idOf(payload, "runId"));
+			case IPC_COMMANDS.SCHEDULER_REVIEW: {
+				const decision = isRecord(payload) ? payload.decision : undefined;
+				if (decision !== "accepted" && decision !== "rejected") throw new Error("Invalid review decision");
+				const note =
+					isRecord(payload) && typeof payload.note === "string" ? payload.note.slice(0, 2000) : undefined;
+				return scheduler.review(idOf(payload, "runId"), decision, note);
+			}
+			case IPC_COMMANDS.SCHEDULER_SET_PAUSED:
+				return scheduler.setPaused(isRecord(payload) && payload.paused === true);
+			case IPC_COMMANDS.SCHEDULER_SET_LIMITS: {
+				const patch = isRecord(payload) && isRecord(payload.patch) ? payload.patch : {};
+				const next: Partial<Pick<SchedulerLimits, "maxConcurrentRuns" | "retainDays">> = {};
+				if (typeof patch.maxConcurrentRuns === "number") next.maxConcurrentRuns = patch.maxConcurrentRuns;
+				if (typeof patch.retainDays === "number") next.retainDays = patch.retainDays;
+				return scheduler.setLimits(next);
+			}
+			case IPC_COMMANDS.SCHEDULER_INSIGHTS: {
+				const days =
+					isRecord(payload) && typeof payload.periodDays === "number" && Number.isFinite(payload.periodDays)
+						? payload.periodDays
+						: 30;
+				const taskId = isRecord(payload) && typeof payload.taskId === "string" ? payload.taskId : undefined;
+				return scheduler.insights(Math.min(365, Math.max(1, Math.round(days))), taskId);
+			}
+			case IPC_COMMANDS.SCHEDULER_GET_RUN:
+				return scheduler.getRun(idOf(payload, "runId"));
+			case IPC_COMMANDS.SCHEDULER_TASK_RUNS:
+				return scheduler.listTaskRuns(idOf(payload, "taskId")) as TaskRun[];
+			case IPC_COMMANDS.SCHEDULER_REVISIONS:
+				return scheduler.listRevisions(idOf(payload, "taskId"));
+			case IPC_COMMANDS.SCHEDULER_GET_NOTICES:
+				return this.#notices;
+			case IPC_COMMANDS.SCHEDULER_MARK_NOTICES_READ: {
+				const ids =
+					isRecord(payload) && Array.isArray(payload.ids)
+						? payload.ids.filter(id => typeof id === "string")
+						: undefined;
+				const next = markNoticesRead(this.#notices, ids);
+				if (next.some((notice, index) => notice !== this.#notices[index])) this.#setNotices(next);
+				return;
+			}
+		}
 	}
 }
 

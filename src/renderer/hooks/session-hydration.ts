@@ -29,6 +29,7 @@ import { ensureTabRuntime } from "../stores/tab-runtime";
 import { isTabClosed, useTabsStore } from "../stores/tabs";
 import { type TodoStore, todoHistoryFromMessages, useTodoStore } from "../stores/todo";
 import { type ToolsStore, useToolsStore } from "../stores/tools";
+import { TRANSCRIPT_FOCUS_TTL_MS, useTranscriptFocusStore } from "../stores/transcript-focus";
 
 /** Apply the usage half of a snapshot; caller must already be runtime-scoped. */
 function writeUsage(state: RpcSessionState): void {
@@ -344,8 +345,49 @@ interface HydrationWatermark {
 	hydratedActiveToolsRef: ToolsStore["activeTools"] | null;
 }
 
+interface InflightTabHydration {
+	promise: Promise<void>;
+	eventVersion: number | undefined;
+	sessionId: string | null;
+	pendingSessionPath: string | null;
+	initialStateIdentity: string | null;
+	needsTranscriptSync: boolean;
+	messagesRef: AgentMessage[];
+	liveMessagesRef: AgentMessage[];
+	activeToolsRef: ToolsStore["activeTools"] | null;
+}
+
+export interface HydrateTabSessionOptions {
+	/** Opt in to coalescing concurrent passive boot/focus/status waves. */
+	coalesce?: boolean;
+}
+
+function initialStateSessionIdentity(initialState: RpcResponse | undefined): string | null {
+	if (!initialState?.success || !initialState.data || typeof initialState.data !== "object") return null;
+	const state = initialState.data as Partial<RpcSessionState>;
+	const sessionId = typeof state.sessionId === "string" ? state.sessionId : "";
+	const sessionFile = typeof state.sessionFile === "string" ? state.sessionFile : "";
+	if (!sessionId && !sessionFile) return null;
+	return `${sessionId}\u0000${sessionFile}`;
+}
+
+function hasPendingTranscriptFocusForTab(tabId: string, sessionStore: SessionStore | undefined): boolean {
+	const target = useTranscriptFocusStore.getState().target;
+	if (!target) return false;
+	if (Date.now() - target.requestedAt > TRANSCRIPT_FOCUS_TTL_MS) return false;
+	const tab = useTabsStore.getState().tabs.find(entry => entry.id === tabId);
+	const tabSessionPath = tab?.pendingSessionPath || tab?.sessionPath || sessionStore?.sessionFile || "";
+	const tabSessionId = tab?.sessionId || sessionStore?.sessionId || "";
+	if (!tabSessionPath && !tabSessionId) return true;
+	if (tabSessionPath && target.sessionPath === tabSessionPath) return true;
+	if (tabSessionId && target.sessionId !== undefined && target.sessionId === tabSessionId) return true;
+	if (!tabSessionPath && target.sessionId === undefined) return true;
+	return false;
+}
+
 const hydrationVersions = new WeakMap<SessionRuntime, number>();
 const hydrationWatermarks = new WeakMap<SessionRuntime, HydrationWatermark>();
+const inflightTabHydrations = new WeakMap<SessionRuntime, InflightTabHydration>();
 let legacyHydrationVersion = 0;
 let legacyHydrationWatermark: HydrationWatermark | undefined;
 
@@ -459,7 +501,12 @@ async function resolveHydratedTranscript(params: {
 		anchorIndex >= 0 && beforeMessages.slice(anchorIndex + 1).some(message => message.localOnly !== true);
 
 	if (!sessionVerified || anchorIndex < 0 || hasPersistedAfterAnchor) {
-		const fullResponse = await fetchFull();
+		let fullResponse: RpcResponse;
+		try {
+			fullResponse = await fetchFull();
+		} catch {
+			return null;
+		}
 		if (!fullResponse.success) return null;
 		const fullData = fullResponse.data as TranscriptFetchData | undefined;
 		return {
@@ -487,6 +534,8 @@ async function applyHydratedTranscript(params: {
 	data: TranscriptFetchData | undefined;
 	beforeMessages: AgentMessage[];
 	beforeLiveMessages: AgentMessage[];
+	partialTailCommitted?: boolean;
+	partialTailBaseline?: AgentMessage[] | null;
 	beforeSessionId: string | null;
 	beforeEventVersion: number | undefined;
 	wireSessionId: string | null;
@@ -508,7 +557,17 @@ async function applyHydratedTranscript(params: {
 		wireSessionId: params.wireSessionId,
 		fetchFull: params.fetchFull,
 	});
-	if (!params.isStillValid() || !resolved) return;
+	if (!params.isStillValid()) return;
+	if (!resolved) {
+		const messagesStore = params.getMessagesStore();
+		if (params.partialTailCommitted) {
+			messagesStore?.setTranscriptHydrated(false);
+			messagesStore?.setTranscriptBackfilling(false);
+		} else {
+			messagesStore?.markTranscriptHydrated();
+		}
+		return;
+	}
 
 	const { fetched, unchangedIncremental } = resolved;
 	const messagesStore = params.getMessagesStore();
@@ -531,6 +590,7 @@ async function applyHydratedTranscript(params: {
 		params.watermark?.hydratedTurnIsLive === params.stateIsStreaming &&
 		params.watermark?.hydratedActiveToolsRef === currentToolsRef;
 	const skipHeavyHydration =
+		!params.partialTailCommitted &&
 		unchangedIncremental &&
 		current === params.beforeMessages &&
 		params.beforeLiveMessages.length === 0 &&
@@ -538,6 +598,7 @@ async function applyHydratedTranscript(params: {
 		alreadyHydratedTools;
 
 	if (skipHeavyHydration) {
+		messagesStore?.markTranscriptHydrated();
 		params.setWatermark({
 			sessionId: nextSessionId,
 			bodyRevision: nextBodyRevision,
@@ -548,20 +609,27 @@ async function applyHydratedTranscript(params: {
 		return;
 	}
 
+	const mergeBaseline = params.partialTailBaseline ?? params.beforeMessages;
 	if (
+		params.partialTailCommitted ||
 		!unchangedIncremental ||
 		current !== params.beforeMessages ||
 		params.beforeLiveMessages.length > 0 ||
 		currentLiveMessages.length > 0
 	) {
-		messagesStore?.reconcileFetched(mergeFetchedTranscript(fetched, params.beforeMessages, current));
+		messagesStore?.reconcileFetched(mergeFetchedTranscript(fetched, mergeBaseline, current));
+	} else {
+		messagesStore?.markTranscriptHydrated();
 	}
+	messagesStore?.setTranscriptBackfilling(false);
 	if (eventsUnchanged && params.stateIsIdle && params.getMessagesStore()?.liveMessages === params.beforeLiveMessages) {
 		params.getMessagesStore()?.clearDeliveredLiveMessages();
 	}
 	const latestMessages = params.getMessagesStore()?.messages ?? [];
 	if (eventsUnchanged) {
 		params.getToolsStore()?.hydrateMessages(latestMessages, { turnIsLive: params.stateIsStreaming });
+	} else if (params.partialTailCommitted) {
+		params.getToolsStore()?.mergeHistoricalMessages(latestMessages);
 	}
 	// Only a live tab archives plan changes: a reopened one replays them.
 	params.getTodoStore()?.seedHistory(todoHistoryFromMessages(latestMessages));
@@ -650,6 +718,8 @@ export async function hydrateLegacySession(fallbackName?: string, initialState?:
 			getTodoStore: () => useTodoStore.getState(),
 			fetchFull: () => createSessionRpcClient(activeTabCommand).getTranscript(),
 		});
+	} else if (focusUnchanged) {
+		useMessagesStore.getState().markTranscriptHydrated();
 	}
 	await subagents;
 	await secondary;
@@ -688,138 +758,255 @@ export function repairStaleRunState(
 }
 
 /** Reload every renderer store belonging to one visible tab. */
-export async function hydrateTabSession(tabId: string, fallbackName?: string): Promise<void> {
-	if (isTabClosed(tabId)) return;
+export function hydrateTabSession(
+	tabId: string,
+	fallbackName?: string,
+	initialState?: RpcResponse,
+	options?: HydrateTabSessionOptions,
+): Promise<void> {
+	if (isTabClosed(tabId)) return Promise.resolve();
 	const runtime = ensureTabRuntime(tabId);
-	const version = (hydrationVersions.get(runtime) ?? 0) + 1;
-	hydrationVersions.set(runtime, version);
-	const isCurrent = (): boolean => hydrationVersions.get(runtime) === version && sessionRuntime(tabId) === runtime;
 	// Capture before the fetch: committed agent_end rows arriving while the
 	// transcript RPC is in flight must survive the merge below.
 	const initialMessagesStore = sessionRuntimeStore<MessagesStore>(tabId, "messages")?.getState();
 	const beforeMessages = initialMessagesStore?.messages ?? [];
 	const beforeLiveMessages = initialMessagesStore?.liveMessages ?? [];
+	const beforeNeedsTranscriptSync = initialMessagesStore?.needsTranscriptSync === true;
+	const beforeTranscriptBackfilling = initialMessagesStore?.transcriptBackfilling === true;
 	const initialSessionStore = sessionRuntimeStore<SessionStore>(tabId, "session")?.getState();
 	const beforeSessionId = initialSessionStore?.sessionId ?? null;
 	const beforeEventVersion = initialSessionStore?.getEventVersion();
-	const fetchOptions = buildTranscriptFetchOptions(
-		beforeMessages,
-		initialMessagesStore?.needsTranscriptSync === true,
-		beforeSessionId,
-		hydrationWatermarks.get(runtime),
-	);
+	const beforeActiveToolsRef = sessionRuntimeStore<ToolsStore>(tabId, "tools")?.getState().activeTools ?? null;
+	const beforePendingSessionPath =
+		useTabsStore.getState().tabs.find(entry => entry.id === tabId)?.pendingSessionPath ?? null;
+	const initialStateIdentity = initialStateSessionIdentity(initialState);
 
-	const coreResult = Promise.allSettled([
-		runtime.command({ type: "get_state" }),
-		createSessionRpcClient(runtime.command).getTranscript(fetchOptions),
-	]);
-	const subagentsResult = sessionRuntimeStore<SubagentsStore>(tabId, "subagents")
-		?.getState()
-		.refresh({ expect: isCurrent });
-	const queue = sessionRuntimeStore<QueueStore>(tabId, "queue")?.getState();
-	const settings = sessionRuntimeStore<SettingsStore>(tabId, "settings")?.getState();
-	const secondaryResult = Promise.allSettled([
-		// Goal state isn't on the get_state wire — fetch alongside so the
-		// composer chip reflects an active goal after boot/session switches,
-		// not only on goal_updated events.
-		syncGoal(tabId, runtime.command, isCurrent),
-		// Loop and vibe mode likewise: loop_mode_update frames keep loop fresh
-		// afterwards; vibe emits nothing, so the Modes window mirrors toggles.
-		syncLoopMode(tabId, runtime.command, isCurrent),
-		syncVibeMode(tabId, runtime.command, isCurrent),
-		// Neither has a payload-bearing event: config_warnings_changed and the
-		// advisor_* frames only announce a change, so hydrate reads both.
-		refreshConfigWarnings(tabId),
-		refreshProxyWarnings(tabId),
-		refreshAdvisorStatus(tabId),
-		// Queue snapshot: queue_update frames keep it fresh afterwards;
-		// get_queue is only the hydrate fallback (boot/reconnect/session
-		// switch all land here). refresh() swallows its own failures.
-		queue?.refresh(),
-		// Project-scoped agent settings can differ between tab workspaces. The
-		// settings store is per-tab (each runtime owns one bound to its own
-		// command channel), so re-read this tab's sidecar on every hydrate; both
-		// methods already reject stale out-of-order replies.
-		settings?.syncDisplaySettings(),
-		settings?.syncApproval(),
-	]);
-	const [stateResult, messagesResult] = await coreResult;
-	if (!isCurrent()) return;
-	const eventsUnchanged =
-		sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().getEventVersion() === beforeEventVersion;
-	const wireState =
-		stateResult.status === "fulfilled" && stateResult.value.success && stateResult.value.data != null
-			? (stateResult.value.data as RpcSessionState)
-			: null;
-	// `get_state` is the only witness to a live turn. A failed read counts as not
-	// live: a card left spinning never resolves, while a wrongly aborted card is
-	// repaired by the next execution event.
-	const stateIsStreaming = wireState?.isStreaming === true;
-	const stateIsIdle = wireState != null && !stateIsStreaming;
-
-	if (eventsUnchanged && wireState != null) {
-		withSessionRuntime(tabId, () => applySessionState(wireState, fallbackName));
-		// Mid-run attach (launch/reconnect/session switch while the agent is
-		// streaming) missed the agent_start that arms the status row — re-arm
-		// it like the TUI's ensureLoadingAnimation on guest attach, unless a
-		// live marker already carries a more accurate start time. When content
-		// is actively streaming the row stays hidden behind StreamingRows.
-		const session = sessionRuntimeStore<SessionStore>(tabId, "session");
-		const messages = sessionRuntimeStore<MessagesStore>(tabId, "messages");
-		if (wireState.isStreaming && session?.getState().awaitingModelSince === null) {
-			session.setState({ awaitingModelSince: Date.now() });
-		}
-		if (!wireState.isStreaming) {
-			// Zombie settle: the run finished while this tab sat in the
-			// background, so its message_end/agent_end never forwarded and the
-			// restored bundle still paints partial assistant content. Clear only
-			// those stream buffers (and the waiting marker agent_end would have
-			// cleared) here; the transcript merge below separately removes
-			// delivered live rows while preserving an unsent local prompt.
-			messages?.getState().clearStreaming();
-			session?.setState({ awaitingModelSince: null });
-		}
-		// Per-tab subagent subscription (F-HYDRATE), re-asserted on every
-		// successful hydrate: the runtime's command channel routes to THIS tab's
-		// sidecar. Tabs that report ready while active also subscribe via the
-		// status handlers — this covers tabs that booted or settled in the
-		// background, whose frames would otherwise stay silent on return.
-		// Idempotent server-side.
-		void runtime.command({ type: "set_subagent_subscription", level: SUBAGENT_SUBSCRIPTION_LEVEL });
-	} else {
-		if (wireState != null) {
-			withSessionRuntime(tabId, () => applyNonEventSessionFields(wireState));
-		}
-		if (!sessionRuntimeStore<ModelStore>(tabId, "model")?.getState().model) {
-			void refreshModelState(tabId);
+	// Coalesce concurrent passive hydration waves (e.g. sidecar ready +
+	// reconcileTabs + onTabStatus firing within the same boot tick) only when
+	// explicitly opted in and when neither the runtime nor its inputs changed.
+	if (options?.coalesce === true) {
+		const existingInflight = inflightTabHydrations.get(runtime);
+		if (
+			existingInflight &&
+			!fallbackName &&
+			existingInflight.eventVersion === beforeEventVersion &&
+			existingInflight.sessionId === beforeSessionId &&
+			existingInflight.pendingSessionPath === beforePendingSessionPath &&
+			(initialStateIdentity === null || existingInflight.initialStateIdentity === initialStateIdentity) &&
+			existingInflight.needsTranscriptSync === beforeNeedsTranscriptSync &&
+			existingInflight.messagesRef === beforeMessages &&
+			existingInflight.liveMessagesRef === beforeLiveMessages &&
+			existingInflight.activeToolsRef === beforeActiveToolsRef
+		) {
+			return existingInflight.promise;
 		}
 	}
 
-	if (messagesResult.status === "fulfilled" && messagesResult.value.success) {
-		await applyHydratedTranscript({
-			data: messagesResult.value.data as TranscriptFetchData | undefined,
+	const version = (hydrationVersions.get(runtime) ?? 0) + 1;
+	hydrationVersions.set(runtime, version);
+	const isCurrent = (): boolean => hydrationVersions.get(runtime) === version && sessionRuntime(tabId) === runtime;
+
+	const entry: InflightTabHydration = {
+		promise: Promise.resolve(),
+		eventVersion: beforeEventVersion,
+		sessionId: beforeSessionId,
+		pendingSessionPath: beforePendingSessionPath,
+		initialStateIdentity,
+		needsTranscriptSync: beforeNeedsTranscriptSync,
+		messagesRef: beforeMessages,
+		liveMessagesRef: beforeLiveMessages,
+		activeToolsRef: beforeActiveToolsRef,
+	};
+	const clearInflight = () => {
+		if (inflightTabHydrations.get(runtime) === entry) {
+			inflightTabHydrations.delete(runtime);
+		}
+	};
+
+	const run = async (): Promise<void> => {
+		const fetchOptions = buildTranscriptFetchOptions(
 			beforeMessages,
-			beforeLiveMessages,
+			beforeNeedsTranscriptSync,
 			beforeSessionId,
-			beforeEventVersion,
-			wireSessionId: wireState?.sessionId ?? null,
-			stateIsStreaming,
-			stateIsIdle,
-			watermark: hydrationWatermarks.get(runtime),
-			setWatermark: next => {
-				hydrationWatermarks.set(runtime, next);
-			},
-			isStillValid: isCurrent,
-			getEventVersion: () => sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().getEventVersion(),
-			getMessagesStore: () => sessionRuntimeStore<MessagesStore>(tabId, "messages")?.getState(),
-			getToolsStore: () => sessionRuntimeStore<ToolsStore>(tabId, "tools")?.getState(),
-			getTodoStore: () => sessionRuntimeStore<TodoStore>(tabId, "todo")?.getState(),
-			fetchFull: () => createSessionRpcClient(runtime.command).getTranscript(),
-		});
-	}
+			hydrationWatermarks.get(runtime),
+		);
+		let partialTailCommitted = false;
+		let partialTailBaseline: AgentMessage[] | null = null;
+		const allowPartialTail =
+			!fetchOptions &&
+			beforeMessages.length === 0 &&
+			initialSessionStore?.isStreaming !== true &&
+			!hasPendingTranscriptFocusForTab(tabId, initialSessionStore);
+		const transcriptOptions: TranscriptFetchOptions | undefined = allowPartialTail
+			? {
+					onPartialPage: tailPage => {
+						if (!isCurrent() || tailPage.messages.length === 0) return;
+						const currentTab = useTabsStore.getState().tabs.find(tab => tab.id === tabId);
+						if (currentTab?.pendingSessionPath) return;
+						const currentSession = sessionRuntimeStore<SessionStore>(tabId, "session")?.getState();
+						if (currentSession?.getEventVersion() !== beforeEventVersion) return;
+						if (hasPendingTranscriptFocusForTab(tabId, currentSession)) return;
+						const currentMessages = sessionRuntimeStore<MessagesStore>(tabId, "messages")?.getState();
+						if (!currentMessages || currentMessages.messages.length > 0) return;
+						partialTailCommitted = true;
+						currentMessages.reconcileFetched(tailPage.messages, { backfilling: true });
+						partialTailBaseline =
+							sessionRuntimeStore<MessagesStore>(tabId, "messages")?.getState().messages ?? tailPage.messages;
+						sessionRuntimeStore<ToolsStore>(tabId, "tools")
+							?.getState()
+							.hydrateMessages(partialTailBaseline, { turnIsLive: currentSession?.isStreaming === true });
+					},
+				}
+			: fetchOptions;
 
-	// Subagents and secondary chips do not hold the transcript hostage. Their
-	// requests still begin in parallel, but the core session can paint first.
-	await subagentsResult;
-	await secondaryResult;
+		const coreResult = Promise.allSettled([
+			initialState ? Promise.resolve(initialState) : runtime.command({ type: "get_state" }),
+			createSessionRpcClient(runtime.command).getTranscript(transcriptOptions),
+		]);
+		const subagentsResult = sessionRuntimeStore<SubagentsStore>(tabId, "subagents")
+			?.getState()
+			.refresh({ expect: isCurrent });
+		const queue = sessionRuntimeStore<QueueStore>(tabId, "queue")?.getState();
+		const settings = sessionRuntimeStore<SettingsStore>(tabId, "settings")?.getState();
+		const secondaryResult = Promise.allSettled([
+			// Goal state isn't on the get_state wire — fetch alongside so the
+			// composer chip reflects an active goal after boot/session switches,
+			// not only on goal_updated events.
+			syncGoal(tabId, runtime.command, isCurrent),
+			// Loop and vibe mode likewise: loop_mode_update frames keep loop fresh
+			// afterwards; vibe emits nothing, so the Modes window mirrors toggles.
+			syncLoopMode(tabId, runtime.command, isCurrent),
+			syncVibeMode(tabId, runtime.command, isCurrent),
+			// Neither has a payload-bearing event: config_warnings_changed and the
+			// advisor_* frames only announce a change, so hydrate reads both.
+			refreshConfigWarnings(tabId),
+			refreshProxyWarnings(tabId),
+			refreshAdvisorStatus(tabId),
+			// Queue snapshot: queue_update frames keep it fresh afterwards;
+			// get_queue is only the hydrate fallback (boot/reconnect/session
+			// switch all land here). refresh() swallows its own failures.
+			queue?.refresh(),
+			// Project-scoped agent settings can differ between tab workspaces. The
+			// settings store is per-tab (each runtime owns one bound to its own
+			// command channel), so re-read this tab's sidecar on every hydrate; both
+			// methods already reject stale out-of-order replies.
+			settings?.syncDisplaySettings(),
+			settings?.syncApproval(),
+		]);
+		let shouldAwaitSecondary = false;
+		try {
+			const [stateResult, messagesResult] = await coreResult;
+			if (!isCurrent()) return;
+			const eventsUnchanged =
+				sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().getEventVersion() === beforeEventVersion;
+			const wireState =
+				stateResult.status === "fulfilled" && stateResult.value.success && stateResult.value.data != null
+					? (stateResult.value.data as RpcSessionState)
+					: null;
+			// While a tab's `pendingSessionPath` has not bound on the sidecar yet, never
+			// hydrate the pre-switch blank default session (which would stamp
+			// `transcriptHydrated: true` on 0 messages and flash the start screen).
+			const currentTab = useTabsStore.getState().tabs.find(tab => tab.id === tabId);
+			if (currentTab?.pendingSessionPath && wireState?.sessionFile !== currentTab.pendingSessionPath) {
+				if (partialTailCommitted || beforeTranscriptBackfilling) {
+					const messagesStore = sessionRuntimeStore<MessagesStore>(tabId, "messages")?.getState();
+					messagesStore?.setTranscriptHydrated(false);
+					messagesStore?.setTranscriptBackfilling(false);
+				}
+				return;
+			}
+			// `get_state` is the only witness to a live turn. A failed read counts as not
+			// live: a card left spinning never resolves, while a wrongly aborted card is
+			// repaired by the next execution event.
+			const stateIsStreaming = wireState?.isStreaming === true;
+			const stateIsIdle = wireState != null && !stateIsStreaming;
+
+			if (eventsUnchanged && wireState != null) {
+				withSessionRuntime(tabId, () => applySessionState(wireState, fallbackName));
+				// Mid-run attach (launch/reconnect/session switch while the agent is
+				// streaming) missed the agent_start that arms the status row — re-arm
+				// it like the TUI's ensureLoadingAnimation on guest attach, unless a
+				// live marker already carries a more accurate start time. When content
+				// is actively streaming the row stays hidden behind StreamingRows.
+				const session = sessionRuntimeStore<SessionStore>(tabId, "session");
+				const messages = sessionRuntimeStore<MessagesStore>(tabId, "messages");
+				if (wireState.isStreaming && session?.getState().awaitingModelSince === null) {
+					session.setState({ awaitingModelSince: Date.now() });
+				}
+				if (!wireState.isStreaming) {
+					// Zombie settle: the run finished while this tab sat in the
+					// background, so its message_end/agent_end never forwarded and the
+					// restored bundle still paints partial assistant content. Clear only
+					// those stream buffers (and the waiting marker agent_end would have
+					// cleared) here; the transcript merge below separately removes
+					// delivered live rows while preserving an unsent local prompt.
+					messages?.getState().clearStreaming();
+					session?.setState({ awaitingModelSince: null });
+				}
+				// Per-tab subagent subscription (F-HYDRATE), re-asserted on every
+				// successful hydrate: the runtime's command channel routes to THIS tab's
+				// sidecar. Tabs that report ready while active also subscribe via the
+				// status handlers — this covers tabs that booted or settled in the
+				// background, whose frames would otherwise stay silent on return.
+				// Idempotent server-side.
+				void runtime.command({ type: "set_subagent_subscription", level: SUBAGENT_SUBSCRIPTION_LEVEL });
+			} else {
+				if (wireState != null) {
+					withSessionRuntime(tabId, () => applyNonEventSessionFields(wireState));
+				}
+				if (!sessionRuntimeStore<ModelStore>(tabId, "model")?.getState().model) {
+					void refreshModelState(tabId);
+				}
+			}
+
+			if (messagesResult.status === "fulfilled" && messagesResult.value.success) {
+				await applyHydratedTranscript({
+					data: messagesResult.value.data as TranscriptFetchData | undefined,
+					beforeMessages,
+					beforeLiveMessages,
+					partialTailCommitted: partialTailCommitted || beforeTranscriptBackfilling,
+					partialTailBaseline,
+					beforeSessionId,
+					beforeEventVersion,
+					wireSessionId: wireState?.sessionId ?? null,
+					stateIsStreaming,
+					stateIsIdle,
+					watermark: hydrationWatermarks.get(runtime),
+					setWatermark: next => {
+						hydrationWatermarks.set(runtime, next);
+					},
+					isStillValid: isCurrent,
+					getEventVersion: () => sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().getEventVersion(),
+					getMessagesStore: () => sessionRuntimeStore<MessagesStore>(tabId, "messages")?.getState(),
+					getToolsStore: () => sessionRuntimeStore<ToolsStore>(tabId, "tools")?.getState(),
+					getTodoStore: () => sessionRuntimeStore<TodoStore>(tabId, "todo")?.getState(),
+					fetchFull: () => createSessionRpcClient(runtime.command).getTranscript(),
+				});
+			} else {
+				const messagesStore = sessionRuntimeStore<MessagesStore>(tabId, "messages")?.getState();
+				if (partialTailCommitted || beforeTranscriptBackfilling) {
+					messagesStore?.setTranscriptHydrated(false);
+					messagesStore?.setTranscriptBackfilling(false);
+				} else {
+					messagesStore?.markTranscriptHydrated();
+				}
+			}
+			shouldAwaitSecondary = true;
+		} finally {
+			// Release the coalescer immediately once core hydration settles so slow
+			// secondary RPCs never trap subsequent hydration waves.
+			clearInflight();
+		}
+
+		// Subagents and secondary chips do not hold the transcript hostage. Their
+		// requests still begin in parallel, but the core session can paint first.
+		if (shouldAwaitSecondary) {
+			await subagentsResult;
+			await secondaryResult;
+		}
+	};
+
+	entry.promise = run();
+	inflightTabHydrations.set(runtime, entry);
+	return entry.promise;
 }

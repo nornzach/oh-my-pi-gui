@@ -1,4 +1,5 @@
 import { Terminal } from "lucide-react";
+import { memo, useMemo } from "react";
 import { truncateMiddle } from "../../../shared/text";
 import { OutputText } from "../../lib/ansi";
 import { cx, extractImageDataUrls, formatBytes, resultText, sanitizeToolText } from "../../lib/format";
@@ -211,12 +212,18 @@ function artifactIdFromPath(path: string): string {
 }
 
 /** Bash: command line, terminal-style output, exit-code badge, stats footer. */
-export function BashRenderer({ args, result, isError, isPartial, partialResult }: ToolRendererProps) {
+export const BashRenderer = memo(function BashRenderer({
+	args,
+	result,
+	isError,
+	isPartial,
+	partialResult,
+}: ToolRendererProps) {
 	const t = useT();
 	const command = typeof args.command === "string" ? args.command : typeof args.cmd === "string" ? args.cmd : "";
 	const effective = isPartial ? partialResult : result;
-	const parsed = parseBashResult(effective, isError);
-	const images = extractImageDataUrls(effective);
+	const parsed = useMemo(() => parseBashResult(effective, isError), [effective, isError]);
+	const images = useMemo(() => extractImageDataUrls(effective), [effective]);
 	const hasOutput = parsed.output.length > 0;
 
 	return (
@@ -269,4 +276,4 @@ export function BashRenderer({ args, result, isError, isPartial, partialResult }
 			{isError && !hasOutput && <div className="text-omp-sm text-[var(--omp-error)]">{t("tools.bash.failed")}</div>}
 		</div>
 	);
-}
+});

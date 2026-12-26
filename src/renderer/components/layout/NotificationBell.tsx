@@ -1,5 +1,14 @@
 import { Bell, BellOff } from "lucide-react";
-import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+	type CSSProperties,
+	type RefObject,
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
 import { createPortal } from "react-dom";
 import type { TaskNotice } from "../../../shared/scheduler-types";
 import { useOverlayPresence } from "../../hooks/use-overlay-presence";
@@ -65,7 +74,24 @@ export function useUnreadNoticeCount(): number {
  * task's notify setting chooses), newest first. A red count marks the unread
  * ones; opening a notice lands on its run and marks it read.
  */
-export function NotificationBell({ className }: { className: string }) {
+export interface NotificationBellProps {
+	className?: string;
+	iconSize?: number;
+	/** Controlled open state when triggered externally (e.g. from the TitleBar overflow menu). */
+	controlledOpen?: boolean;
+	onControlledClose?: () => void;
+	anchorRef?: RefObject<HTMLElement | null>;
+	hideTrigger?: boolean;
+}
+
+export function NotificationBell({
+	className,
+	iconSize = 16,
+	controlledOpen,
+	onControlledClose,
+	anchorRef,
+	hideTrigger = false,
+}: NotificationBellProps) {
 	const t = useT();
 	const notices = useSchedulerStore(state => state.notices);
 	const appNotices = useNotificationsStore(state => state.items);
@@ -101,33 +127,45 @@ export function NotificationBell({ className }: { className: string }) {
 	const setNotifications = useUiStore(state => state.setNotifications);
 	const setNotificationsWhenFocused = useUiStore(state => state.setNotificationsWhenFocused);
 	const setNotificationBadges = useUiStore(state => state.setNotificationBadges);
-	const [open, setOpen] = useState(false);
+	const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+	const isControlled = controlledOpen !== undefined;
+	const open = isControlled ? controlledOpen : uncontrolledOpen;
+	const closePopover = useCallback(() => {
+		if (isControlled) onControlledClose?.();
+		else setUncontrolledOpen(false);
+	}, [isControlled, onControlledClose]);
 	const [style, setStyle] = useState<CSSProperties | null>(null);
 	const { mounted, closing } = useOverlayPresence(open);
 	const buttonRef = useRef<HTMLButtonElement>(null);
 	const panelRef = useRef<HTMLDivElement>(null);
+	const effectiveAnchorRef = anchorRef ?? buttonRef;
 
 	const place = useCallback(() => {
-		const rect = buttonRef.current?.getBoundingClientRect();
-		if (!rect) return;
+		const rect = effectiveAnchorRef.current?.getBoundingClientRect();
 		const viewportWidth = Number.isFinite(window.innerWidth) && window.innerWidth > 0 ? window.innerWidth : 1024;
 		const width = Math.min(PANEL_WIDTH, viewportWidth - VIEWPORT_EDGE * 2);
-		const left = Math.max(VIEWPORT_EDGE, Math.min(rect.right - width, viewportWidth - width - VIEWPORT_EDGE));
-		setStyle({ left, top: rect.bottom + 6, width });
-	}, []);
+		const right = rect && Number.isFinite(rect.right) ? rect.right : viewportWidth - VIEWPORT_EDGE;
+		const bottom = rect && Number.isFinite(rect.bottom) ? rect.bottom : 36;
+		const left = Math.max(VIEWPORT_EDGE, Math.min(right - width, viewportWidth - width - VIEWPORT_EDGE));
+		setStyle({ left, top: bottom + 6, width });
+	}, [effectiveAnchorRef]);
+
+	useLayoutEffect(() => {
+		if (open) place();
+	}, [open, place]);
 
 	useEffect(() => {
 		if (!open) return;
 		const onPointerDown = (event: PointerEvent) => {
 			const target = event.target as Node | null;
-			if (buttonRef.current?.contains(target) || panelRef.current?.contains(target)) return;
-			setOpen(false);
+			if (effectiveAnchorRef.current?.contains(target) || panelRef.current?.contains(target)) return;
+			closePopover();
 		};
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (isImeKeyEvent(event) || event.key !== "Escape") return;
 			// Claim it: the app-wide Escape handler would otherwise abort the running turn.
 			event.preventDefault();
-			setOpen(false);
+			closePopover();
 		};
 		window.addEventListener("resize", place);
 		document.addEventListener("pointerdown", onPointerDown);
@@ -137,42 +175,45 @@ export function NotificationBell({ className }: { className: string }) {
 			document.removeEventListener("pointerdown", onPointerDown);
 			document.removeEventListener("keydown", onKeyDown);
 		};
-	}, [open, place]);
+	}, [open, place, closePopover, effectiveAnchorRef]);
 
 	const showUnreadBadge = notificationBadges && unread > 0;
 	const label = showUnreadBadge ? t("notices.unread", { count: unread }) : t("notices.title");
 
 	return (
 		<>
-			<button
-				ref={buttonRef}
-				type="button"
-				aria-label={label}
-				aria-expanded={open}
-				aria-haspopup="dialog"
-				title={label}
-				data-notification-bell=""
-				onClick={() => {
-					place();
-					setOpen(value => !value);
-				}}
-				className={cx(className, "relative", open && "bg-[var(--omp-selected-bg)] text-[var(--omp-text)]")}
-			>
-				{notifications ? (
-					<Bell aria-hidden="true" size={16} />
-				) : (
-					<BellOff aria-hidden="true" size={16} className="opacity-60" />
-				)}
-				{showUnreadBadge && (
-					<span
-						aria-hidden="true"
-						data-notification-count=""
-						className="absolute top-1 right-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-(--omp-error) px-1 text-omp-xxs leading-none font-semibold text-white tabular-nums"
-					>
-						{unread > 9 ? "9+" : unread}
-					</span>
-				)}
-			</button>
+			{!hideTrigger && (
+				<button
+					ref={buttonRef}
+					type="button"
+					aria-label={label}
+					aria-expanded={open}
+					aria-haspopup="dialog"
+					title={label}
+					data-notification-bell=""
+					onClick={() => {
+						place();
+						if (isControlled) closePopover();
+						else setUncontrolledOpen(value => !value);
+					}}
+					className={cx(className, "relative", open && "bg-[var(--omp-selected-bg)] text-[var(--omp-text)]")}
+				>
+					{notifications ? (
+						<Bell aria-hidden="true" size={iconSize} />
+					) : (
+						<BellOff aria-hidden="true" size={iconSize} className="opacity-60" />
+					)}
+					{showUnreadBadge && (
+						<span
+							aria-hidden="true"
+							data-notification-count=""
+							className="absolute -top-0.5 -right-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-(--omp-error) px-0.5 text-omp-xxs leading-none font-semibold text-white tabular-nums"
+						>
+							{unread > 9 ? "9+" : unread}
+						</span>
+					)}
+				</button>
+			)}
 			{mounted &&
 				style &&
 				createPortal(
@@ -223,7 +264,7 @@ export function NotificationBell({ className }: { className: string }) {
 											type="button"
 											data-notice={entry.read ? "read" : "unread"}
 											onClick={() => {
-												setOpen(false);
+												closePopover();
 												if (entry.source === "scheduler") {
 													useSchedulerStore.getState().openNotice(entry.notice);
 												} else {

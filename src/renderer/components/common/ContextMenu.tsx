@@ -26,6 +26,8 @@ export interface ContextMenuItem {
 	disabledReason?: string;
 	checked?: boolean;
 	current?: boolean;
+	/** Render a subtle hairline separator above this menu item. */
+	dividerBefore?: boolean;
 	onDragOver?: DragEventHandler<HTMLElement>;
 	onDrop?: DragEventHandler<HTMLElement>;
 	onSelect: () => void;
@@ -176,48 +178,61 @@ export function ContextMenu({ items, editor, x, y, placement = "below", label, t
 		>
 			{editor ??
 				items.map((item, index) => (
-					<button
+					<div
 						key={item.id}
-						type="button"
-						role={item.checked === undefined ? "menuitem" : "menuitemcheckbox"}
-						aria-checked={item.checked}
-						aria-current={item.current ? "page" : undefined}
-						onDragOver={event => {
-							item.onDragOver?.(event);
-							if (event.defaultPrevented) setActiveIndex(index);
-						}}
-						onDrop={item.onDrop}
-						data-menu-item
-						disabled={item.disabled}
-						title={item.disabled ? item.disabledReason : item.label}
-						onClick={() => {
-							if (item.disabled) return;
-							item.onSelect();
-						}}
-						onMouseEnter={() => setActiveIndex(index)}
 						className={cx(
-							"flex w-full items-center gap-2 px-3 py-2 text-left text-omp-md hover:bg-[var(--omp-selected-bg)]",
-							item.danger ? "text-[var(--omp-error)]" : "text-[var(--omp-text)]",
-							index === activeIndex && "bg-[var(--omp-selected-bg)]",
-							item.disabled && "cursor-not-allowed opacity-70",
+							item.dividerBefore && index > 0 && "mt-1 border-t border-[var(--omp-border-muted)] pt-1",
 						)}
 					>
-						{item.icon && (
-							<item.icon
-								size={13}
-								className={cx("shrink-0", item.danger ? "text-[var(--omp-error)]" : "text-[var(--omp-muted)]")}
-							/>
-						)}
-						<span className="min-w-0 flex-1">
-							<span className="block truncate">{item.label}</span>
-							{item.description && (
-								<span className="mt-0.5 block text-omp-xs font-normal text-[var(--omp-dim)]">
-									{item.description}
+						<button
+							type="button"
+							role={item.checked === undefined ? "menuitem" : "menuitemcheckbox"}
+							aria-checked={item.checked}
+							aria-current={item.current ? "page" : undefined}
+							onDragOver={event => {
+								item.onDragOver?.(event);
+								if (event.defaultPrevented) setActiveIndex(index);
+							}}
+							onDrop={item.onDrop}
+							data-menu-item
+							disabled={item.disabled}
+							title={item.disabled ? item.disabledReason : item.label}
+							onClick={() => {
+								if (item.disabled) return;
+								item.onSelect();
+							}}
+							onMouseEnter={() => setActiveIndex(index)}
+							className={cx(
+								"flex w-full items-center gap-2 px-3 py-1.5 text-left text-omp-sm hover:bg-[var(--omp-selected-bg)]",
+								item.danger ? "text-[var(--omp-error)]" : "text-[var(--omp-text)]",
+								index === activeIndex && "bg-[var(--omp-selected-bg)]",
+								item.disabled && "cursor-not-allowed opacity-70",
+							)}
+						>
+							{item.icon && (
+								<item.icon
+									size={13}
+									className={cx(
+										"shrink-0",
+										item.danger ? "text-[var(--omp-error)]" : "text-[var(--omp-muted)]",
+									)}
+								/>
+							)}
+							<span className="min-w-0 flex-1">
+								<span className="block truncate">{item.label}</span>
+								{item.description && (
+									<span className="mt-0.5 block text-omp-xs font-normal text-[var(--omp-dim)]">
+										{item.description}
+									</span>
+								)}
+							</span>
+							{item.hint && (
+								<span className="max-w-[45%] shrink-0 truncate text-omp-xs text-[var(--omp-dim)]">
+									{item.hint}
 								</span>
 							)}
-						</span>
-						{item.hint && <span className="text-omp-xs text-[var(--omp-dim)]">{item.hint}</span>}
-					</button>
+						</button>
+					</div>
 				))}
 		</div>,
 		document.body,

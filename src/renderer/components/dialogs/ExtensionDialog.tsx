@@ -11,8 +11,6 @@
  * dropped silently.
  */
 
-import { json } from "@codemirror/lang-json";
-import { EditorView } from "@codemirror/view";
 import {
 	AlertTriangle,
 	Bot,
@@ -755,37 +753,48 @@ function EditorDialog({
 		// The editor view is rebuilt per request — resync the submit ref so text
 		// left over from a previous request can't leak into this one's value.
 		valueRef.current = request.prefill ?? "";
-		const view = new EditorView({
-			doc: request.prefill ?? "",
-			extensions: [
-				EditorView.lineWrapping,
-				...(looksLikeJson(request.prefill ?? "") ? [json()] : []),
-				EditorView.theme({
-					"&": {
-						backgroundColor: "var(--omp-code-bg)",
-						color: "var(--omp-text)",
-						fontSize: "12px",
-						height: "100%",
-					},
-					"&.cm-focused": { outline: "none" },
-					".cm-content": { fontFamily: "var(--font-mono, monospace)", padding: "8px 0" },
-					".cm-line": { padding: "0 10px" },
-					".cm-cursor": { borderLeftColor: "var(--omp-accent)" },
-					".cm-selectionBackground": { backgroundColor: "var(--omp-selected-bg) !important" },
-					".cm-gutters": {
-						backgroundColor: "transparent",
-						borderRight: "1px solid var(--omp-border-muted)",
-						color: "var(--omp-dim)",
-					},
-				}),
-				EditorView.updateListener.of(update => {
-					if (update.docChanged) valueRef.current = update.state.doc.toString();
-				}),
-			],
-			parent: host,
-		});
-		view.focus();
-		return () => view.destroy();
+		let cancelled = false;
+		let view: { destroy(): void } | null = null;
+		void Promise.all([import("@codemirror/view"), import("@codemirror/lang-json")]).then(
+			([{ EditorView }, { json }]) => {
+				if (cancelled) return;
+				const created = new EditorView({
+					doc: request.prefill ?? "",
+					extensions: [
+						EditorView.lineWrapping,
+						...(looksLikeJson(request.prefill ?? "") ? [json()] : []),
+						EditorView.theme({
+							"&": {
+								backgroundColor: "var(--omp-code-bg)",
+								color: "var(--omp-text)",
+								fontSize: "12px",
+								height: "100%",
+							},
+							"&.cm-focused": { outline: "none" },
+							".cm-content": { fontFamily: "var(--font-mono, monospace)", padding: "8px 0" },
+							".cm-line": { padding: "0 10px" },
+							".cm-cursor": { borderLeftColor: "var(--omp-accent)" },
+							".cm-selectionBackground": { backgroundColor: "var(--omp-selected-bg) !important" },
+							".cm-gutters": {
+								backgroundColor: "transparent",
+								borderRight: "1px solid var(--omp-border-muted)",
+								color: "var(--omp-dim)",
+							},
+						}),
+						EditorView.updateListener.of(update => {
+							if (update.docChanged) valueRef.current = update.state.doc.toString();
+						}),
+					],
+					parent: host,
+				});
+				view = created;
+				created.focus();
+			},
+		);
+		return () => {
+			cancelled = true;
+			view?.destroy();
+		};
 	}, [request.prefill]);
 
 	return (

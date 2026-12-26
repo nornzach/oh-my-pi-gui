@@ -1,4 +1,4 @@
-import { memo, type ReactNode, useMemo } from "react";
+import { memo, type ReactNode, useMemo, useState } from "react";
 import { WebLink } from "../components/common/Links";
 import { useT } from "./i18n";
 import { findTextLinks } from "./terminal-links";
@@ -368,9 +368,50 @@ export const AnsiText = memo(function AnsiText({ text }: { text: string }) {
 });
 
 /**
+ * Plain-text output capped to a bounded tail window (matching `AnsiText`) so
+ * multi-thousand-line streaming logs never freeze the DOM, with an inline
+ * expand toggle so users can still inspect the full output on click.
+ */
+const PLAIN_OUTPUT_CHAR_CAP = ANSI_PARSE_CHAR_CAP;
+
+const PlainOutputText = memo(function PlainOutputText({ text }: { text: string }) {
+	const t = useT();
+	const [showFull, setShowFull] = useState(false);
+	const clipped = !showFull && text.length > PLAIN_OUTPUT_CHAR_CAP;
+	const displayText = useMemo(() => {
+		if (!clipped) return text;
+		const cut = text.length - PLAIN_OUTPUT_CHAR_CAP;
+		const nextNewline = text.indexOf("\n", cut);
+		// Snap forward to a nearby newline so the first visible line isn't cut mid-word.
+		const start = nextNewline !== -1 && nextNewline - cut <= 200 ? nextNewline + 1 : cut;
+		return text.slice(start);
+	}, [text, clipped]);
+	const linked = useMemo(() => withWebLinks(displayText), [displayText]);
+
+	if (!clipped) return <>{linked}</>;
+	const omitted = text.length - displayText.length;
+	return (
+		<>
+			<span className="inline-flex flex-wrap items-center gap-1.5 opacity-65">
+				<span>{t("ansi.outputClipped", { count: omitted })}</span>
+				<button
+					type="button"
+					onClick={() => setShowFull(true)}
+					className="underline decoration-dotted underline-offset-2 hover:opacity-100"
+				>
+					{t("ansi.showFullOutput")}
+				</button>
+			</span>
+			{"\n"}
+			{linked}
+		</>
+	);
+});
+
+/**
  * Captured output as tool cards show it: colored output styled by AnsiText,
- * plain output shown whole (never tail-clipped) with its web addresses as links.
+ * plain output bounded to a 20k-char tail preview with expand-all toggle and web links.
  */
 export const OutputText = memo(function OutputText({ text }: { text: string }) {
-	return hasAnsi(text) ? <AnsiText text={text} /> : withWebLinks(text);
+	return hasAnsi(text) ? <AnsiText text={text} /> : <PlainOutputText text={text} />;
 });

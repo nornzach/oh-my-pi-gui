@@ -4,12 +4,20 @@
  */
 
 import { Archive, CalendarClock, ChevronRight, Pause, Pencil, Play, RotateCcw, Trash2, Zap } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import type { ScheduledTask, SchedulerInsights, TaskRevision, TaskRun } from "../../../shared/scheduler-types";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type {
+	ScheduledTask,
+	SchedulerInsights,
+	SchedulerSnapshot,
+	TaskRevision,
+	TaskRun,
+} from "../../../shared/scheduler-types";
+import { describeError } from "../../lib/errors";
 import { cx, formatClock, formatCost, formatDuration, formatPercent, shortenPath } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useSchedulerStore } from "../../stores/scheduler";
-import { Badge, Button } from "../common";
+import { toast } from "../../stores/toast";
+import { Badge, Button, Spinner } from "../common";
 import { Collapse } from "../common/Collapse";
 import { InlineConfirm } from "../common/InlineConfirm";
 import { DayChart } from "./InsightsView";
@@ -528,9 +536,62 @@ export function EmptyState({
 	);
 }
 
-export function TasksView({ onNew }: { onNew: () => void }) {
+export function useEnsureSchedulerSnapshot(): {
+	snapshot: SchedulerSnapshot | null;
+	loading: boolean;
+	loadFailed: boolean;
+	retry: () => void;
+} {
 	const t = useT();
 	const snapshot = useSchedulerStore(state => state.snapshot);
+	const [loading, setLoading] = useState(
+		() => snapshot === null && typeof window.omp?.scheduler?.snapshot === "function",
+	);
+	const [loadFailed, setLoadFailed] = useState(false);
+	const [retryNonce, setRetryNonce] = useState(0);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: retryNonce explicitly triggers manual retries when snapshot() previously failed
+	useEffect(() => {
+		if (snapshot !== null) {
+			setLoading(false);
+			setLoadFailed(false);
+			return;
+		}
+		const api = window.omp?.scheduler;
+		if (typeof api?.snapshot !== "function") {
+			setLoading(false);
+			return;
+		}
+		let active = true;
+		setLoading(true);
+		setLoadFailed(false);
+		void (async () => {
+			try {
+				const next = await api.snapshot();
+				if (!active) return;
+				if (next && useSchedulerStore.getState().snapshot === null) {
+					useSchedulerStore.setState({ snapshot: next });
+				}
+			} catch (error) {
+				if (!active) return;
+				setLoadFailed(true);
+				toast({ variant: "error", title: t("tasks.error.title"), message: describeError(error) });
+			} finally {
+				if (active) setLoading(false);
+			}
+		})();
+		return () => {
+			active = false;
+		};
+	}, [snapshot, retryNonce, t]);
+
+	const retry = useCallback(() => setRetryNonce(n => n + 1), []);
+	return { snapshot, loading, loadFailed, retry };
+}
+
+export function TasksView({ onNew }: { onNew: () => void }) {
+	const t = useT();
+	const { snapshot, loading, loadFailed, retry } = useEnsureSchedulerSnapshot();
 	const selectedTaskId = useSchedulerStore(state => state.selectedTaskId);
 	const selectTask = useSchedulerStore(state => state.selectTask);
 	const [showArchived, setShowArchived] = useState(false);
@@ -556,17 +617,31 @@ export function TasksView({ onNew }: { onNew: () => void }) {
 		}
 	}, [selectedTaskId]);
 
+	if (snapshot === null && loading) {
+		return (
+			<div className="flex h-full items-center justify-center">
+				<Spinner size="sm" />
+			</div>
+		);
+	}
+
 	if (tasks.length === 0) {
 		return (
 			<EmptyState
 				action={
-					<Button icon={<CalendarClock size={13} />} onClick={onNew} variant="primary">
-						{t("tasks.new")}
-					</Button>
+					loadFailed ? (
+						<Button icon={<RotateCcw size={13} />} onClick={retry} variant="secondary">
+							{t("common.retry")}
+						</Button>
+					) : (
+						<Button icon={<CalendarClock size={13} />} onClick={onNew} variant="primary">
+							{t("tasks.new")}
+						</Button>
+					)
 				}
 				body={t("tasks.empty.body")}
 				icon={<CalendarClock size={20} />}
-				title={t("tasks.empty.title")}
+				title={t(loadFailed ? "tasks.error.title" : "tasks.empty.title")}
 			/>
 		);
 	}

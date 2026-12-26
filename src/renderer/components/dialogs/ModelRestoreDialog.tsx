@@ -16,6 +16,7 @@ import { useTabsStore } from "../../stores/tabs";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Button, Modal } from "../common";
+import { ModelValueSelect } from "../settings/ModelValueSelect";
 
 export function ModelRestoreDialog() {
 	const t = useT();
@@ -84,25 +85,22 @@ export function ModelRestoreDialog() {
 						{t("modelRestore.openWith", { model: currentLabel })}
 					</Button>
 				) : models.length ? (
-					<select
-						className="min-w-0 max-w-full rounded-md border border-(--omp-border) bg-(--omp-bg-elevated) px-2 py-1.5 text-omp-sm"
-						aria-label={t("modelRestore.choose")}
-						value=""
-						disabled={busy}
-						onChange={event => {
-							const picked = models.find(model => `${model.provider}/${model.id}` === event.target.value);
-							if (picked) void openWith(picked);
-						}}
-					>
-						<option disabled value="">
-							{t("modelRestore.choose")}
-						</option>
-						{models.map(model => (
-							<option key={`${model.provider}/${model.id}`} value={`${model.provider}/${model.id}`}>
-								{model.provider}/{model.id}
-							</option>
-						))}
-					</select>
+					<div className="min-w-48 max-w-full">
+						<ModelValueSelect
+							allowCustom={false}
+							ariaLabel={t("modelRestore.choose")}
+							candidates={models}
+							disabled={busy}
+							kind="model"
+							onCommit={selected => {
+								const picked = models.find(model => `${model.provider}/${model.id}` === selected);
+								if (picked) void openWith(picked);
+							}}
+							placeholder={t("modelRestore.choose")}
+							triggerClassName="py-1.5 text-omp-sm"
+							value=""
+						/>
+					</div>
 				) : null}
 			</div>
 		</Modal>

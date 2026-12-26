@@ -9,7 +9,8 @@ import { onEscape } from "../../lib/keymap";
 import { scrollStripOnWheel, useActiveChipInView } from "../../lib/strip-scroll";
 import { applyBrowserState, useTabBrowser } from "../../stores/browser";
 import { useTabsStore } from "../../stores/tabs";
-import { useUiStore } from "../../stores/ui";
+import { useToastStore } from "../../stores/toast";
+import { activeWorkspacePage, useUiStore } from "../../stores/ui";
 import { FindBar } from "./BrowserFindBar";
 import { PanelEmpty, ToolbarIconButton } from "./workspace-ui";
 
@@ -34,12 +35,6 @@ function intersects(a: DOMRect, b: DOMRect): boolean {
 	return a.width > 0 && a.height > 0 && a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
 }
 
-function isNonOverlayStreamMutation(record: MutationRecord): boolean {
-	const node = record.target instanceof Element ? record.target : record.target.parentElement;
-	if (!node) return false;
-	return Boolean(node.closest(".omp-transcript-scroll, .omp-terminal-viewport"));
-}
-
 /** True while an overlay (dialog, menu, popover) covers part of `ref`. */
 function useOcclusion(ref: RefObject<HTMLElement | null>, enabled: boolean): boolean {
 	const [occluded, setOccluded] = useState(false);
@@ -58,9 +53,10 @@ function useOcclusion(ref: RefObject<HTMLElement | null>, enabled: boolean): boo
 			}
 			const rect = element.getBoundingClientRect();
 			let covered = Boolean(element.closest("[inert]"));
-			if (!covered) {
+			if (!covered && rect.width > 0 && rect.height > 0) {
 				for (const overlay of document.querySelectorAll<HTMLElement>(OVERLAY_SELECTOR)) {
 					if (element.contains(overlay) || overlay.contains(element)) continue;
+					if (overlay.closest('[inert], [aria-hidden="true"]')) continue;
 					if (intersects(overlay.getBoundingClientRect(), rect)) {
 						covered = true;
 						break;
@@ -72,26 +68,33 @@ function useOcclusion(ref: RefObject<HTMLElement | null>, enabled: boolean): boo
 		const schedule = (): void => {
 			if (!frame) frame = requestAnimationFrame(check);
 		};
-		const observer = new MutationObserver(records => {
-			// Skip high-frequency transcript/terminal streaming mutations so we don't
-			// force layout across the document at 60fps while the agent streams.
-			for (const record of records) {
-				if (!isNonOverlayStreamMutation(record)) {
-					schedule();
-					return;
-				}
-			}
-		});
-		observer.observe(document.body, {
-			childList: true,
-			subtree: true,
-			attributes: true,
-			attributeFilter: ["class", "style", "open", "aria-hidden", "inert"],
-		});
+		// Narrow observation only (NO subtree:true on document.body):
+		// 1. Direct children of document.body catch all createPortal(..., document.body) overlays.
+		// 2. Direct children of the app shell catch inline top-level overlays (CommandPalette, ConversationSearchDialog, Bots shell).
+		// 3. Ancestors of `element` catch inert / hidden state transitions on the inspector chain.
+		// 4. UI & toast store subscriptions catch modal/toast state changes without scanning chat/bot subtrees.
+		const observer = new MutationObserver(schedule);
+		observer.observe(document.body, { childList: true });
+		const element = ref.current;
+		const appShell =
+			element?.closest("[data-inspector]") ?? document.getElementById("root")?.firstElementChild ?? null;
+		if (appShell && appShell !== document.body) {
+			observer.observe(appShell, { childList: true });
+		}
+		for (let cur = element; cur && cur !== document.body; cur = cur.parentElement) {
+			observer.observe(cur, {
+				attributes: true,
+				attributeFilter: ["inert", "aria-hidden", "hidden", "class", "style"],
+			});
+		}
+		const unsubUi = useUiStore.subscribe(schedule);
+		const unsubToast = useToastStore.subscribe(schedule);
 		window.addEventListener("resize", schedule);
 		schedule();
 		return () => {
 			observer.disconnect();
+			unsubUi();
+			unsubToast();
 			window.removeEventListener("resize", schedule);
 			if (frame) cancelAnimationFrame(frame);
 		};
@@ -180,9 +183,10 @@ export function BrowserPanel() {
 	const addressRef = useRef<HTMLInputElement>(null);
 	const [address, setAddress] = useState("");
 	const [editing, setEditing] = useState(false);
+	const overlaid = useUiStore(s => s.botsOpen || activeWorkspacePage(s) !== null);
 	/** "+" was pressed: the next address opens a new page instead of navigating the shown one. */
 	const [pendingNew, setPendingNew] = useState(false);
-	const occluded = useOcclusion(viewportRef, activePage !== null);
+	const occluded = useOcclusion(viewportRef, activePage !== null && !overlaid);
 	/** The live page is hidden behind a still because an overlay covers it. */
 	const [still, setStill] = useState<{ image: string | null } | null>(null);
 	const findRef = useRef<HTMLInputElement>(null);
@@ -242,8 +246,9 @@ export function BrowserPanel() {
 		};
 	}, [tabId, occluded]);
 
-	// Keep the live page over the viewport.
-	const showLive = activePage !== null && still === null;
+	// Keep the live page over the viewport. Fullscreen Bots/Workspace overlays drop
+	// the native view synchronously without waiting for an async capture() round-trip (#140).
+	const showLive = activePage !== null && !overlaid && still === null;
 	useLayoutEffect(() => {
 		const element = viewportRef.current;
 		if (!tabId) return;

@@ -1,9 +1,9 @@
 import { app } from "electron";
-import Store from "electron-store";
 import { isLanguage, type Language, languageFromLocale } from "../shared/languages";
 import { KO_MAIN_TEXT } from "./native-ko";
 import { RU_MAIN_TEXT } from "./native-ru";
 import { TH_MAIN_TEXT } from "./native-th";
+import { getPrefsCache, type MainPrefsCache } from "./prefs-cache";
 
 export type MainLanguage = Language;
 
@@ -262,10 +262,8 @@ const TEXT: Record<MainTextKey, Record<Exclude<MainLanguage, "ko" | "ru" | "th">
 	},
 };
 
-let prefsStore: Store<{ language?: MainLanguage }> | null = null;
-function getPrefs(): Store<{ language?: MainLanguage }> {
-	prefsStore ??= new Store<{ language?: MainLanguage }>({ name: "prefs" });
-	return prefsStore;
+function getPrefs(): MainPrefsCache<{ language?: MainLanguage }> {
+	return getPrefsCache<{ language?: MainLanguage }>();
 }
 
 export function getMainLanguage(): MainLanguage {

@@ -139,4 +139,13 @@ describe("preload OmpApi", () => {
 			expect(ipcRendererMock.send).toHaveBeenCalledTimes(5);
 		});
 	});
+
+	it("reports unsaved file drafts via synchronous ipcRenderer.sendSync before a native close can run", () => {
+		api.app.setUnsavedFiles(true);
+		api.app.setUnsavedFiles(false);
+
+		expect(ipcRendererMock.send).not.toHaveBeenCalled();
+		expect(ipcRendererMock.sendSync).toHaveBeenNthCalledWith(1, IPC_COMMANDS.APP_FILE_DRAFTS, true);
+		expect(ipcRendererMock.sendSync).toHaveBeenNthCalledWith(2, IPC_COMMANDS.APP_FILE_DRAFTS, false);
+	});
 });

@@ -2,6 +2,7 @@ import { parseHTML } from "linkedom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { RpcResponse } from "../../../shared/rpc-types";
 import { I18nProvider, translate } from "../../lib/i18n";
 import { type ComposerStore, useComposerStore } from "../../stores/composer";
 import { type ModelStore, useModelStore } from "../../stores/model";
@@ -40,7 +41,13 @@ Object.assign(globalThis as Record<string, unknown>, {
 const htmlProto = HTMLElement.prototype as unknown as { setSelectionRange?: () => void };
 if (typeof htmlProto.setSelectionRange !== "function") htmlProto.setSelectionRange = () => {};
 
-const commandForTab = vi.fn(async () => ({ type: "response" as const, command: "noop", success: true as const }));
+const commandForTab = vi.fn(
+	async (_tabId?: string, _cmd?: { type?: string }): Promise<RpcResponse> => ({
+		type: "response",
+		command: "noop",
+		success: true,
+	}),
+);
 const events = {
 	onTabCommandsUpdate: vi.fn(() => () => {}),
 	onCommandsUpdate: vi.fn(() => () => {}),
@@ -300,5 +307,115 @@ describe("InputArea audit regressions", () => {
 		});
 		expect(container.querySelector('[role="dialog"]')).not.toBeNull();
 		covering.remove();
+	});
+
+	it("keeps resolving getAvailableCommands() when sessionId binds mid-flight and drops stale replies after runtime replacement", async () => {
+		const runtime = ensureTabRuntime("tab-a");
+		sessionRuntimeStore<SessionStore>("tab-a", "session")?.setState({
+			sessionId: "",
+			status: "ready",
+			cwd: "/work",
+			availableCommands: [],
+		});
+		useTabsStore.setState({
+			tabs: [{ id: "tab-a", cwd: "/work", status: "ready", kind: "agent", unreadDone: false }],
+			activeTabId: "tab-a",
+		});
+		setFocusedSessionRuntime("tab-a");
+
+		const commandsGate = Promise.withResolvers<{
+			type: "response";
+			command: string;
+			success: true;
+			data: { commands: Array<{ name: string; description: string; source: "extension" }> };
+		}>();
+		let getCommandsCalls = 0;
+		commandForTab.mockImplementation(async (_tabId?: string, cmd?: { type?: string }) => {
+			if (cmd?.type === "get_available_commands") {
+				getCommandsCalls += 1;
+				return commandsGate.promise;
+			}
+			return { type: "response" as const, command: cmd?.type ?? "noop", success: true as const };
+		});
+
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<SessionRuntimeProvider runtime={runtime}>
+						<InputArea />
+					</SessionRuntimeProvider>
+				</I18nProvider>,
+			);
+		});
+		expect(getCommandsCalls).toBe(1);
+
+		// Bind sessionId mid-flight (triggers effect cleanup + re-run).
+		await act(async () => {
+			sessionRuntimeStore<SessionStore>("tab-a", "session")?.setState({ sessionId: "sess-bound" });
+		});
+		// Must not issue a duplicate RPC while the first is in flight.
+		expect(getCommandsCalls).toBe(1);
+
+		// Resolving the original fetch must still populate availableCommands on originStore.
+		await act(async () => {
+			commandsGate.resolve({
+				type: "response",
+				command: "get_available_commands",
+				success: true,
+				data: { commands: [{ name: "review", description: "Review code", source: "extension" }] },
+			});
+			await commandsGate.promise;
+		});
+		expect(sessionRuntimeStore<SessionStore>("tab-a", "session")?.getState().availableCommands).toEqual([
+			{ name: "review", description: "Review code", source: "extension" },
+		]);
+
+		// Replacing the tab runtime mid-flight must drop the stale store's response.
+		const staleGate = Promise.withResolvers<{
+			type: "response";
+			command: string;
+			success: true;
+			data: { commands: Array<{ name: string; description: string; source: "extension" }> };
+		}>();
+		const runtimeB = ensureTabRuntime("tab-b");
+		sessionRuntimeStore<SessionStore>("tab-b", "session")?.setState({
+			sessionId: "",
+			status: "ready",
+			cwd: "/b",
+			availableCommands: [],
+		});
+		useTabsStore.setState({
+			tabs: [{ id: "tab-b", cwd: "/b", status: "ready", kind: "agent", unreadDone: false }],
+			activeTabId: "tab-b",
+		});
+		setFocusedSessionRuntime("tab-b");
+		commandForTab.mockImplementation(async (_tabId?: string, cmd?: { type?: string }) => {
+			if (cmd?.type === "get_available_commands") return staleGate.promise;
+			return { type: "response" as const, command: cmd?.type ?? "noop", success: true as const };
+		});
+
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<SessionRuntimeProvider runtime={runtimeB}>
+						<InputArea />
+					</SessionRuntimeProvider>
+				</I18nProvider>,
+			);
+		});
+		const oldStore = sessionRuntimeStore<SessionStore>("tab-b", "session");
+		deleteSessionRuntime("tab-b");
+		ensureTabRuntime("tab-b");
+		await act(async () => {
+			staleGate.resolve({
+				type: "response",
+				command: "get_available_commands",
+				success: true,
+				data: { commands: [{ name: "stale", description: "Stale", source: "extension" }] },
+			});
+			await staleGate.promise;
+		});
+		expect(oldStore?.getState().availableCommands).toEqual([]);
+		expect(sessionRuntimeStore<SessionStore>("tab-b", "session")?.getState().availableCommands).toEqual([]);
 	});
 });

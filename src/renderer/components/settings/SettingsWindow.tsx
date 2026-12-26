@@ -32,6 +32,7 @@ import {
 	Folder,
 	HardDriveDownload,
 	Keyboard,
+	KeyRound,
 	Minus,
 	Network,
 	Palette,
@@ -49,6 +50,7 @@ import {
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { GpuFallbackStatus } from "../../../shared/ipc-types";
+import { LANGUAGES } from "../../../shared/languages";
 import {
 	flagsToCommandLine,
 	type LaunchProfile,
@@ -89,7 +91,12 @@ import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { CodeBlock } from "../chat/CodeBlock";
 import { Button, Input, Spinner, type TabItem, TextArea } from "../common";
-import { hasBlockingPopup, isTopmostDialog, registerDialogLayer } from "../common/dialog-layer";
+import {
+	floatingPortalForDialog,
+	hasBlockingPopup,
+	isTopmostDialog,
+	registerDialogLayer,
+} from "../common/dialog-layer";
 import { ExtensionSettingsPage } from "../panels/ExtensionsPanel";
 import { InventorySettingsPage, type TabId as InventoryTabId } from "../panels/InventoryPanel";
 import { ConfigEditorSetting } from "./ConfigEditorSetting";
@@ -98,6 +105,7 @@ import { ArrayChipEditor } from "./editors/ArrayChipEditor";
 import { Section } from "./editors/Section";
 import { SegmentedField } from "./editors/SegmentedField";
 import { Toggle } from "./editors/Toggle";
+import { ProvidersCatalogBody } from "./ProvidersWindow";
 import { AdvancedTab } from "./pages/AdvancedTab";
 import { CapabilitiesHome, type CapabilityTarget } from "./pages/CapabilitiesHome";
 import { SchemaTabContent } from "./pages/SchemaTabContent";
@@ -130,6 +138,7 @@ import {
 	MANAGEMENT_TAB_IDS,
 	MCP_TAB_ID,
 	matchesGuiSettingSearch,
+	PROVIDERS_TAB_ID,
 	RESOURCES_TAB_ID,
 	SECURITY_TAB_ID,
 	type SettingsResponseData,
@@ -152,7 +161,7 @@ const SETTINGS_NAV_ICONS: Record<string, typeof SlidersHorizontal> = {
 	[UPDATES_TAB_ID]: HardDriveDownload,
 	[SHORTCUTS_TAB_ID]: Keyboard,
 	model: Cpu,
-	providers: Network,
+	[PROVIDERS_TAB_ID]: KeyRound,
 	files: Folder,
 	shell: SquareTerminal,
 };
@@ -344,10 +353,43 @@ export function SettingsConnectionNotice({
 	);
 }
 
+interface CachedSettingsSnapshot {
+	schema: SettingsSchemaResult;
+	values: Record<string, unknown>;
+	advisorActive?: boolean;
+}
+
+const MAX_SETTINGS_SWR_ENTRIES = 16;
+const settingsSwrCache = new Map<string, CachedSettingsSnapshot>();
+
+function settingsSwrKey(tabId: string | null, cwd: string): string {
+	return `${tabId ?? "__default__"}::${cwd}`;
+}
+
+function writeSettingsSwrCache(key: string, snapshot: CachedSettingsSnapshot): void {
+	if (settingsSwrCache.has(key)) settingsSwrCache.delete(key);
+	settingsSwrCache.set(key, snapshot);
+	while (settingsSwrCache.size > MAX_SETTINGS_SWR_ENTRIES) {
+		const oldest = settingsSwrCache.keys().next().value;
+		if (oldest === undefined) break;
+		settingsSwrCache.delete(oldest);
+	}
+}
+
+export function clearSettingsSwrCache(): void {
+	settingsSwrCache.clear();
+}
+
 export function SettingsWindow() {
+	const open = useUiStore(state => state.settingsOpen);
+	if (!open) return null;
+	return <SettingsWindowOpen open={open} />;
+}
+
+function SettingsWindowOpen({ open }: { open: boolean }) {
 	const tabRpc = useTabRpc();
 	const t = useT();
-	const { lang } = useLang();
+	const { lang, setLang } = useLang();
 	const contentRef = useRef<HTMLDivElement>(null);
 	const searchInputRef = useRef<HTMLInputElement>(null);
 	const [focusedSetting, setFocusedSetting] = useState<string | null>(null);
@@ -357,8 +399,8 @@ export function SettingsWindow() {
 	const [codeFontDraft, setCodeFontDraft] = useState(codeFont);
 	useEffect(() => setInterfaceFontDraft(interfaceFont), [interfaceFont]);
 	useEffect(() => setCodeFontDraft(codeFont), [codeFont]);
-	const open = useUiStore(state => state.settingsOpen);
 	const requestedTab = useUiStore(state => state.settingsTab);
+	const botsOpen = useUiStore(state => state.botsOpen);
 	const close = useUiStore(state => state.closeSettings);
 	const theme = useUiStore(state => state.theme);
 	const pasteMenuThreshold = useDisplayPreference("pasteMenuThreshold");
@@ -404,29 +446,35 @@ export function SettingsWindow() {
 	const clearSidecarError = useUiStore(state => state.clearSidecarError);
 
 	const initialTarget = resolveSettingsTarget(requestedTab);
-	const [tab, setTab] = useState(open ? initialTarget.tab : CAPABILITIES_TAB_ID);
+	const [tab, setTab] = useState(initialTarget.tab);
 	const [resourceTab, setResourceTab] = useState<InventoryTabId>(
-		open && initialTarget.resourceTab ? initialTarget.resourceTab : "plugins",
+		initialTarget.resourceTab ? initialTarget.resourceTab : "plugins",
 	);
 	const [query, setQuery] = useState("");
-	const [prevOpen, setPrevOpen] = useState(open);
 	const [prevRequestedTab, setPrevRequestedTab] = useState(requestedTab);
-	if (open !== prevOpen || requestedTab !== prevRequestedTab) {
-		setPrevOpen(open);
+	if (requestedTab !== prevRequestedTab) {
 		setPrevRequestedTab(requestedTab);
-		if (open) {
-			const target = resolveSettingsTarget(requestedTab);
-			if (target.resourceTab) setResourceTab(target.resourceTab);
-			setTab(target.tab);
-			setQuery("");
-			setFocusedSetting(null);
-			setPasteThresholdDraft(null);
-		}
+		const target = resolveSettingsTarget(requestedTab);
+		if (target.resourceTab) setResourceTab(target.resourceTab);
+		setTab(target.tab);
+		setQuery("");
+		setFocusedSetting(null);
+		setPasteThresholdDraft(null);
 	}
-	const [loadState, setLoadState] = useState<LoadState>("loading");
+	const cwd = useSessionStore(state => state.cwd);
+	const runtimeTabId = useRuntimeTabId();
+	const cacheKey = settingsSwrKey(runtimeTabId, cwd);
+	const initialCached = settingsSwrCache.get(cacheKey) ?? null;
+	const [loadState, setLoadState] = useState<LoadState>(() =>
+		initialCached !== null && sidecarReady ? "ready" : "loading",
+	);
 	const [loadError, setLoadError] = useState<string | null>(null);
-	const [schema, setSchema] = useState<SettingsSchemaResult | null>(null);
-	const [values, setValues] = useState<Record<string, unknown>>({});
+	const [schema, setSchema] = useState<SettingsSchemaResult | null>(() => initialCached?.schema ?? null);
+	const schemaRef = useRef<SettingsSchemaResult | null>(schema);
+	schemaRef.current = schema;
+	const [values, setValues] = useState<Record<string, unknown>>(() =>
+		initialCached ? { ...initialCached.values } : {},
+	);
 	const [proxyDraft, setProxyDraft] = useState<string | null>(null);
 	const [savedProxy, setSavedProxy] = useState("");
 	const [proxyDirect, setProxyDirect] = useState(false);
@@ -442,7 +490,6 @@ export function SettingsWindow() {
 	const [codeLineNumbers, setCodeLineNumbers] = useState(false);
 	const [gpuStatus, setGpuStatus] = useState<GpuFallbackStatus | null>(null);
 	const [gpuReenabling, setGpuReenabling] = useState(false);
-	const cwd = useSessionStore(state => state.cwd);
 	// Never restart out from under a model run, compaction, or foreground
 	// composer execution. Bash/eval pending bubbles are the live execution
 	// signal and disappear only after their RPC settles.
@@ -454,7 +501,6 @@ export function SettingsWindow() {
 		),
 	);
 	const sidecarBusy = sessionBusy || executionBusy;
-	const runtimeTabId = useRuntimeTabId();
 	const pendingRestarts = usePendingRestarts(runtimeTabId);
 	const restartForPendingSettings = async () => {
 		const runtime = focusedSessionRuntime();
@@ -466,9 +512,23 @@ export function SettingsWindow() {
 		}
 	};
 	const [reloadToken, setReloadToken] = useState(0);
-	const [advisorActive, setAdvisorActive] = useState<boolean>();
+	const [attempt, setAttempt] = useState(0);
+	const [advisorActive, setAdvisorActive] = useState<boolean | undefined>(() => initialCached?.advisorActive);
+	const [activeCacheKey, setActiveCacheKey] = useState(cacheKey);
+	if (cacheKey !== activeCacheKey) {
+		setActiveCacheKey(cacheKey);
+		const nextCached = settingsSwrCache.get(cacheKey) ?? null;
+		schemaRef.current = nextCached?.schema ?? null;
+		setSchema(nextCached?.schema ?? null);
+		setValues(nextCached ? { ...nextCached.values } : {});
+		setAdvisorActive(nextCached?.advisorActive);
+		setLoadState(nextCached !== null && sidecarReady ? "ready" : "loading");
+		setLoadError(null);
+		setAttempt(0);
+	}
 	const retrySettingsConnection = useCallback(() => {
 		clearSidecarError();
+		setAttempt(current => current + 1);
 		setReloadToken(token => token + 1);
 		if (sidecarBusy || sidecarStatus === "ready" || sidecarStatus === "starting" || sidecarStatus === "restarting")
 			return;
@@ -482,44 +542,69 @@ export function SettingsWindow() {
 	}, [clearSidecarError, sidecarBusy, sidecarStatus, t]);
 
 	// Hydrate the schema, current values, and GUI prefs each time the window
-	// opens or the sidecar reconnects.
-	// biome-ignore lint/correctness/useExhaustiveDependencies: reloadToken is the explicit retry trigger.
+	// opens, switches tab/project, or the sidecar reconnects. Reopens paint the
+	// tab+cwd-scoped cached schema on frame 0 and revalidate silently in the
+	// background (SWR) so Settings never flashes a blank spinner or serves stale
+	// settings from another tab/project.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reloadToken and attempt are explicit retry triggers.
 	useEffect(() => {
 		if (!open || !sidecarReady) return;
 		let cancelled = false;
 		const version = ++settingsVersion.current;
-		setLoadState("loading");
+		const targetCacheKey = cacheKey;
+		const cachedForScope = attempt === 0 ? (settingsSwrCache.get(targetCacheKey) ?? null) : null;
+		const hasCachedSchema = cachedForScope !== null;
+		if (!hasCachedSchema && schemaRef.current === null) {
+			setLoadState("loading");
+		} else if (hasCachedSchema) {
+			setLoadState("ready");
+		}
 		setLoadError(null);
 		void (async () => {
 			try {
 				const [schemaRes, settingsRes] = await Promise.all([tabRpc.getSettingsSchema(), tabRpc.getSettings()]);
 				if (cancelled) return;
 				if (!schemaRes.success) {
-					setSchema(null);
-					setLoadError(schemaRes.error);
-					setLoadState("error");
+					if (!hasCachedSchema && schemaRef.current === null) {
+						setSchema(null);
+						setLoadError(schemaRes.error);
+						setLoadState("error");
+					}
 					return;
 				}
 				const result = schemaRes.data as SettingsSchemaResult | undefined;
 				if (!result || !Array.isArray(result.entries) || !Array.isArray(result.tabs)) {
-					setSchema(null);
-					setLoadError(t("settings.schemaMalformed"));
-					setLoadState("error");
+					if (!hasCachedSchema && schemaRef.current === null) {
+						setSchema(null);
+						setLoadError(t("settings.schemaMalformed"));
+						setLoadState("error");
+					}
 					return;
 				}
 				const nextValues: Record<string, unknown> = {};
 				for (const entry of result.entries) nextValues[entry.path] = entry.value;
+				let nextAdvisorActive: boolean | undefined;
 				if (settingsRes.success) {
 					const data = settingsRes.data as SettingsResponseData | undefined;
 					if (data?.values) Object.assign(nextValues, data.values);
 					if (typeof data?.advisorEnabled === "boolean") nextValues["advisor.enabled"] = data.advisorEnabled;
-					setAdvisorActive(data?.advisorActive);
+					nextAdvisorActive = data?.advisorActive;
+					setAdvisorActive(nextAdvisorActive);
 				}
 				setSchema(result);
-				setValues(previous => (version === settingsVersion.current ? nextValues : { ...nextValues, ...previous }));
+				setValues(previous => {
+					const merged = version === settingsVersion.current ? nextValues : { ...nextValues, ...previous };
+					writeSettingsSwrCache(targetCacheKey, {
+						schema: result,
+						values: merged,
+						advisorActive: nextAdvisorActive,
+					});
+					return merged;
+				});
+				setAttempt(0);
 				setLoadState("ready");
 			} catch (err) {
-				if (!cancelled) {
+				if (!cancelled && !hasCachedSchema && schemaRef.current === null) {
 					setSchema(null);
 					setLoadError(describeError(err));
 					setLoadState("error");
@@ -529,7 +614,7 @@ export function SettingsWindow() {
 		return () => {
 			cancelled = true;
 		};
-	}, [open, reloadToken, sidecarReady, t, tabRpc]);
+	}, [attempt, cacheKey, open, reloadToken, sidecarReady, t, tabRpc]);
 
 	useEffect(() => {
 		if (!open) return;
@@ -553,10 +638,20 @@ export function SettingsWindow() {
 		setLoadError(null);
 	}, [open, sidecarReady]);
 
-	const handleCommitted = useCallback((path: string, value: unknown) => {
-		settingsVersion.current++;
-		setValues(prev => ({ ...prev, [path]: value }));
-	}, []);
+	const handleCommitted = useCallback(
+		(path: string, value: unknown) => {
+			settingsVersion.current++;
+			setValues(prev => {
+				const next = { ...prev, [path]: value };
+				const existing = settingsSwrCache.get(cacheKey);
+				if (existing) {
+					writeSettingsSwrCache(cacheKey, { ...existing, values: next });
+				}
+				return next;
+			});
+		},
+		[cacheKey],
+	);
 
 	// External edits (TUI selector, composer controls, another window) push
 	// config_update — refresh the displayed values or this window goes stale
@@ -565,6 +660,7 @@ export function SettingsWindow() {
 	useEffect(() => {
 		if (!open) return;
 		let cancelled = false;
+		const targetCacheKey = cacheKey;
 		const unsubscribe = window.omp.events.onConfigUpdate(() => {
 			const version = ++settingsVersion.current;
 			void tabRpc
@@ -575,19 +671,28 @@ export function SettingsWindow() {
 					if (!data?.values) return;
 					const nextValues = { ...data.values };
 					if (typeof data.advisorEnabled === "boolean") nextValues["advisor.enabled"] = data.advisorEnabled;
-					setValues(prev => ({ ...prev, ...nextValues }));
-					if (data.provenance)
-						setSchema(previous =>
-							previous
-								? {
-										...previous,
-										entries: previous.entries.map(entry => ({
-											...entry,
-											provenance: data.provenance?.[entry.path] ?? entry.provenance,
-										})),
-									}
-								: previous,
-						);
+					let updatedSchema = schemaRef.current;
+					if (data.provenance && updatedSchema) {
+						updatedSchema = {
+							...updatedSchema,
+							entries: updatedSchema.entries.map(entry => ({
+								...entry,
+								provenance: data.provenance?.[entry.path] ?? entry.provenance,
+							})),
+						};
+						setSchema(updatedSchema);
+					}
+					setValues(prev => {
+						const merged = { ...prev, ...nextValues };
+						if (updatedSchema) {
+							writeSettingsSwrCache(targetCacheKey, {
+								schema: updatedSchema,
+								values: merged,
+								advisorActive: data.advisorActive,
+							});
+						}
+						return merged;
+					});
 					setAdvisorActive(data.advisorActive);
 				})
 				.catch(() => {});
@@ -596,9 +701,10 @@ export function SettingsWindow() {
 			cancelled = true;
 			unsubscribe();
 		};
-	}, [open, tabRpc.getSettings]);
+	}, [cacheKey, open, tabRpc.getSettings]);
 
-	const navItems = useMemo(() => buildSettingsNavGroups(schema).flatMap(group => group.items), [schema]);
+	const navGroups = useMemo(() => buildSettingsNavGroups(schema), [schema]);
+	const navItems = useMemo(() => navGroups.flatMap(group => group.items), [navGroups]);
 	const activeNavRef = useRef<HTMLButtonElement>(null);
 	useLayoutEffect(() => {
 		if (open && navItems.some(item => item.id === tab)) {
@@ -956,6 +1062,8 @@ export function SettingsWindow() {
 		if (!focusedSetting || query) return;
 		const target = document.getElementById(focusedSetting);
 		if (target) {
+			const enclosingDetails = target.closest("details");
+			if (enclosingDetails && !enclosingDetails.open) enclosingDetails.open = true;
 			target.scrollIntoView({ block: "center" });
 			target.querySelector<HTMLElement>("button, input, select, textarea")?.focus({ preventScroll: true });
 			target.animate?.([{ backgroundColor: "var(--omp-selected-bg)" }, { backgroundColor: "transparent" }], {
@@ -984,6 +1092,28 @@ export function SettingsWindow() {
 		const onKey = (event: KeyboardEvent) => {
 			if (!isTopmostDialog(dialogRef.current)) return;
 			if (event.key !== "Tab" || !dialogRef.current) return;
+			const active = document.activeElement as HTMLElement | null;
+			const ownedPortal = floatingPortalForDialog(dialogRef.current, active);
+			if (ownedPortal) {
+				const portalFocusables = [
+					...ownedPortal.querySelectorAll<HTMLElement>(
+						'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+					),
+				];
+				const pFirst = portalFocusables[0];
+				const pLast = portalFocusables[portalFocusables.length - 1];
+				if (!pFirst) {
+					event.preventDefault();
+					ownedPortal.focus();
+				} else if (event.shiftKey && (active === pFirst || active === ownedPortal)) {
+					event.preventDefault();
+					(pLast ?? pFirst).focus();
+				} else if (!event.shiftKey && (active === pLast || active === ownedPortal)) {
+					event.preventDefault();
+					pFirst.focus();
+				}
+				return;
+			}
 			const focusables = [
 				...dialogRef.current.querySelectorAll<HTMLElement>(
 					'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
@@ -992,7 +1122,6 @@ export function SettingsWindow() {
 			if (focusables.length === 0) return;
 			const first = focusables[0];
 			const last = focusables[focusables.length - 1];
-			const active = document.activeElement as HTMLElement | null;
 			if (event.shiftKey && (active === first || !dialogRef.current.contains(active))) {
 				event.preventDefault();
 				last.focus();
@@ -1023,11 +1152,24 @@ export function SettingsWindow() {
 		return () => document.removeEventListener("keydown", onKey, true);
 	}, [open, close]);
 
+	const openWorkspaceFromSettings = useCallback(
+		(openPage: () => void) => {
+			// Record the active Settings tab while Settings is still open so
+			// workspacePagePatch captures it as the return target before closing Settings.
+			useUiStore.setState({ settingsTab: tab });
+			openPage();
+		},
+		[tab],
+	);
+
 	const openCapabilityTarget = useCallback(
 		(target: CapabilityTarget) => {
 			const external = (openWindow: () => void) => {
 				close();
 				openWindow();
+			};
+			const workspace = (openPage: () => void) => {
+				openWorkspaceFromSettings(openPage);
 			};
 			const settingsPage = (nextTab: string) => {
 				setTab(nextTab);
@@ -1049,25 +1191,25 @@ export function SettingsWindow() {
 					external(() => useUiStore.getState().openModelPicker());
 					return;
 				case "modelRoles":
-					external(() => useUiStore.getState().openModelRoles());
+					workspace(() => useUiStore.getState().openModelRoles());
 					return;
 				case "modelCompare":
-					external(() => useUiStore.getState().openModelCompare());
+					workspace(() => useUiStore.getState().openModelCompare());
 					return;
 				case "benchmark":
 					external(() => useUiStore.getState().openBenchmark());
 					return;
 				case "providers":
-					external(() => useUiStore.getState().openProviders());
+					workspace(() => useUiStore.getState().openProviders());
 					return;
 				case "providerConfig":
-					external(() => useUiStore.getState().openProviderConfig());
+					external(() => useUiStore.getState().openProviderConfig("new"));
 					return;
 				case "usage":
-					external(() => useUiStore.getState().openUsage());
+					workspace(() => useUiStore.getState().openUsage());
 					return;
 				case "agents":
-					external(() => useUiStore.getState().openAgentHub());
+					workspace(() => useUiStore.getState().openAgentHub());
 					return;
 				case "skills":
 					settingsPage(SKILLS_TAB_ID);
@@ -1107,10 +1249,10 @@ export function SettingsWindow() {
 					settingsPage(UPDATES_TAB_ID);
 					return;
 				case "modes":
-					external(() => useUiStore.getState().openModes());
+					workspace(() => useUiStore.getState().openModes());
 					return;
 				case "vibe":
-					external(() => useUiStore.getState().openModes("vibe"));
+					workspace(() => useUiStore.getState().openModes("vibe"));
 					return;
 				case "collab":
 					external(() => useUiStore.getState().openCollab());
@@ -1119,7 +1261,7 @@ export function SettingsWindow() {
 					external(() => useUiStore.getState().openLive());
 					return;
 				case "debug":
-					external(() => useUiStore.getState().openDebug());
+					workspace(() => useUiStore.getState().openDebug());
 					return;
 				case "clear":
 					runAsync(() => clearSessionContext());
@@ -1128,10 +1270,10 @@ export function SettingsWindow() {
 					external(() => useUiStore.getState().openImportDialog());
 					return;
 				case "sessionInfo":
-					external(() => useUiStore.getState().openSessionInfo());
+					workspace(() => useUiStore.getState().openSessionInfo());
 					return;
 				case "sessionTree":
-					external(() => useUiStore.getState().openSessionTree());
+					workspace(() => useUiStore.getState().openSessionTree());
 					return;
 				case "share":
 					external(() => useUiStore.getState().openShareSession());
@@ -1178,25 +1320,25 @@ export function SettingsWindow() {
 					prefill("-> ");
 					return;
 				case "workspaceDirs":
-					external(() => useUiStore.getState().openWorkspaceDirs());
+					workspace(() => useUiStore.getState().openWorkspaceDirs());
 					return;
 				case "prCenter":
-					external(() => useUiStore.getState().openPrCenter());
+					workspace(() => useUiStore.getState().openPrCenter());
 					return;
 				case "context":
-					external(() => useUiStore.getState().openContextReport());
+					workspace(() => useUiStore.getState().openContextReport());
 					return;
 				case "tools":
-					external(() => useUiStore.getState().openActiveTools());
+					workspace(() => useUiStore.getState().openActiveTools());
 					return;
 				case "stats":
-					external(() => useUiStore.getState().openStatsDashboard());
+					workspace(() => useUiStore.getState().openStatsDashboard());
 					return;
 				case "jobs":
-					external(() => useUiStore.getState().openJobs());
+					workspace(() => useUiStore.getState().openJobs());
 					return;
 				case "hotkeys":
-					external(() => useUiStore.getState().openHotkeys());
+					workspace(() => useUiStore.getState().openHotkeys());
 					return;
 				case "theme":
 					external(() => useUiStore.getState().openThemePicker());
@@ -1205,7 +1347,7 @@ export function SettingsWindow() {
 					settingsPage(GUI_TAB_ID);
 					return;
 				case "changelog":
-					external(() => useUiStore.getState().openChangelog());
+					workspace(() => useUiStore.getState().openChangelog());
 					return;
 				case "copy":
 					external(() => useUiStore.getState().openCopySelector());
@@ -1214,7 +1356,7 @@ export function SettingsWindow() {
 					external(() => useUiStore.getState().openForceTool());
 			}
 		},
-		[close, t],
+		[close, openWorkspaceFromSettings, t],
 	);
 
 	if (!open) return null;
@@ -1248,7 +1390,7 @@ export function SettingsWindow() {
 							type="button"
 						>
 							<ArrowLeft aria-hidden="true" size={15} />
-							{t("settings.backToChat")}
+							{t(botsOpen ? "settings.backToBots" : "settings.backToChat")}
 						</button>
 						<div className="mb-2 px-2 text-omp-lg font-semibold">{t("settings.title")}</div>
 						{showGlobalSearch && (
@@ -1270,29 +1412,42 @@ export function SettingsWindow() {
 						)}
 					</div>
 					<div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-3 pb-4">
-						{navItems.map(item => {
-							const active = item.id === tab;
-							const Icon = SETTINGS_NAV_ICONS[item.id] ?? SlidersHorizontal;
-							const title = tabTitle(item);
-							return (
-								<button
-									aria-current={active ? "page" : undefined}
-									className="settings-nav-item flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-left text-omp-md text-(--omp-muted) transition-colors hover:bg-(--omp-bg-tertiary) hover:text-(--omp-text)"
-									key={item.id}
-									onClick={() => {
-										setTab(item.id);
-										setQuery("");
-										setFocusedSetting(null);
-									}}
-									ref={active ? activeNavRef : undefined}
-									title={title}
-									type="button"
+						{navGroups.map((group, groupIndex) => (
+							<Fragment key={group.id}>
+								<div
+									className={cx(
+										"settings-nav-group-label px-2.5 pb-1 text-omp-xxs font-semibold tracking-[0.04em] text-(--omp-dim) uppercase max-[600px]:hidden",
+										groupIndex > 0 ? "pt-3" : "pt-0.5",
+									)}
+									data-settings-nav-group={group.id}
 								>
-									<Icon aria-hidden="true" className="shrink-0" size={15} />
-									<span className="settings-nav-label min-w-0 truncate">{title}</span>
-								</button>
-							);
-						})}
+									{t(group.labelKey)}
+								</div>
+								{group.items.map(item => {
+									const active = item.id === tab;
+									const Icon = SETTINGS_NAV_ICONS[item.id] ?? SlidersHorizontal;
+									const title = tabTitle(item);
+									return (
+										<button
+											aria-current={active ? "page" : undefined}
+											className="settings-nav-item flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-left text-omp-md text-(--omp-muted) transition-colors hover:bg-(--omp-bg-tertiary) hover:text-(--omp-text)"
+											key={item.id}
+											onClick={() => {
+												setTab(item.id);
+												setQuery("");
+												setFocusedSetting(null);
+											}}
+											ref={active ? activeNavRef : undefined}
+											title={title}
+											type="button"
+										>
+											<Icon aria-hidden="true" className="shrink-0" size={15} />
+											<span className="settings-nav-label min-w-0 truncate">{title}</span>
+										</button>
+									);
+								})}
+							</Fragment>
+						))}
 					</div>
 				</nav>
 				<main className="settings-main-canvas flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -1322,7 +1477,7 @@ export function SettingsWindow() {
 							<div
 								key={searchGroups === null ? tab : "__search__"}
 								className={cx(
-									"settings-content omp-surface-enter",
+									"settings-content",
 									// Forms keep a reading measure so a switch stays beside its label;
 									// management pages (lists with detail panes) use the full column.
 									!wideTab && "settings-form-measure",
@@ -1378,18 +1533,17 @@ export function SettingsWindow() {
 													setTab("context");
 													setQuery("ttsr");
 												}}
-												onOpenAgents={() => {
-													close();
-													useUiStore.getState().openAgentHub("definitions");
-												}}
-												onOpenGoal={() => {
-													close();
-													useUiStore.getState().openModes("goal");
-												}}
-												onOpenLoop={() => {
-													close();
-													useUiStore.getState().openModes("loop");
-												}}
+												onOpenAgents={() =>
+													openWorkspaceFromSettings(() =>
+														useUiStore.getState().openAgentHub("definitions"),
+													)
+												}
+												onOpenGoal={() =>
+													openWorkspaceFromSettings(() => useUiStore.getState().openModes("goal"))
+												}
+												onOpenLoop={() =>
+													openWorkspaceFromSettings(() => useUiStore.getState().openModes("loop"))
+												}
 												onOpenMemory={() => {
 													setTab("memory");
 													setQuery("");
@@ -1403,10 +1557,9 @@ export function SettingsWindow() {
 													useUiStore.getState().openCommandPalette();
 												}}
 												onOpenTarget={openCapabilityTarget}
-												onOpenModelRoles={() => {
-													close();
-													useUiStore.getState().openModelRoles();
-												}}
+												onOpenModelRoles={() =>
+													openWorkspaceFromSettings(() => useUiStore.getState().openModelRoles())
+												}
 												ready={loadState === "ready" && sidecarReady}
 												ttsrEnabled={values["ttsr.enabled"] === true}
 											/>
@@ -1417,7 +1570,19 @@ export function SettingsWindow() {
 												{/* 1. Appearance & Typography */}
 												<Section title={t("settings.gui.group.appearance")}>
 													<div className="space-y-3 divide-y divide-(--omp-border-muted)/70">
-														<div id="setting-gui-theme" className="scroll-mt-4 space-y-2.5">
+														<div id="setting-gui-language" className="scroll-mt-4 pb-1">
+															<SegmentedField
+																label={t("lang.switch")}
+																onChange={setLang}
+																options={LANGUAGES.map(item => ({
+																	value: item.id,
+																	label: item.name,
+																}))}
+																value={lang}
+															/>
+														</div>
+
+														<div id="setting-gui-theme" className="scroll-mt-4 space-y-2.5 pt-3">
 															<SegmentedField
 																label={t("settings.gui.themeSection")}
 																onChange={applyThemeModePreference}
@@ -2339,6 +2504,8 @@ export function SettingsWindow() {
 											</>
 										)}
 
+										{tab === PROVIDERS_TAB_ID && <ProvidersCatalogBody active={open} embedded />}
+
 										{showsSchemaSettings && sidecarReady && loadState === "loading" && (
 											<div className="flex items-center justify-center gap-2 py-10">
 												<Spinner size="sm" />
@@ -2356,7 +2523,10 @@ export function SettingsWindow() {
 													{t("settings.schemaUnavailable")}
 												</span>
 												<Button
-													onClick={() => setReloadToken(token => token + 1)}
+													onClick={() => {
+														setAttempt(current => current + 1);
+														setReloadToken(token => token + 1);
+													}}
 													size="sm"
 													type="button"
 													variant="secondary"
@@ -2371,22 +2541,54 @@ export function SettingsWindow() {
 										{loadState === "ready" &&
 											sidecarReady &&
 											schema &&
-											schemaTabs?.map(schemaTab => (
-												<Fragment key={schemaTab.id}>
-													{general && (
-														<h2 className="mt-7 mb-3 text-omp-xl font-semibold">{tabTitle(schemaTab)}</h2>
-													)}
-													{schemaTab.id === "model" && <DefaultModelSetting />}
-													<SchemaTabContent
-														entries={schema.entries}
-														groups={schemaTab.groups ?? []}
-														onCommitted={handleCommitted}
-														scope="global"
-														tabId={schemaTab.id}
-														values={values}
-													/>
-												</Fragment>
-											))}
+											schemaTabs?.map(schemaTab => {
+												if (schemaTab.id === PROVIDERS_TAB_ID) {
+													const hasVisibleProtocolEntries = schema.entries.some(
+														entry =>
+															entry.tab === schemaTab.id &&
+															isSettingVisibleInGui(entry, values, "global"),
+													);
+													if (!hasVisibleProtocolEntries) return null;
+													return (
+														<details
+															key={schemaTab.id}
+															className="mt-6 rounded-xl border border-(--omp-border-muted) px-4 py-3"
+														>
+															<summary className="cursor-pointer select-none text-omp-md font-semibold text-(--omp-text)">
+																{t("settings.providers.advancedProtocol")}
+															</summary>
+															<div className="mt-4">
+																<SchemaTabContent
+																	entries={schema.entries}
+																	groups={schemaTab.groups ?? []}
+																	onCommitted={handleCommitted}
+																	scope="global"
+																	tabId={schemaTab.id}
+																	values={values}
+																/>
+															</div>
+														</details>
+													);
+												}
+												return (
+													<Fragment key={schemaTab.id}>
+														{general && (
+															<h2 className="mt-7 mb-3 text-omp-xl font-semibold">
+																{tabTitle(schemaTab)}
+															</h2>
+														)}
+														{schemaTab.id === "model" && <DefaultModelSetting />}
+														<SchemaTabContent
+															entries={schema.entries}
+															groups={schemaTab.groups ?? []}
+															onCommitted={handleCommitted}
+															scope="global"
+															tabId={schemaTab.id}
+															values={values}
+														/>
+													</Fragment>
+												);
+											})}
 										{loadState === "ready" && sidecarReady && schema && tab === ADVANCED_TAB_ID && (
 											<AdvancedTab
 												entries={schema.entries}

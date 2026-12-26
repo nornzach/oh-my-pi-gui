@@ -16,6 +16,31 @@ export interface ComposerImage {
 	preview: string;
 }
 
+/** Release a `blob:` preview URL cleanly when an attachment is removed, replaced, or cleared. */
+export function revokeBlobUrl(url: string): void {
+	if (!url.startsWith("blob:")) return;
+	if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+		try {
+			URL.revokeObjectURL(url);
+		} catch {
+			/* already revoked or unsupported */
+		}
+	}
+}
+
+function revokeRemovedImagePreviews(previous: readonly ComposerImage[], next: readonly ComposerImage[]): void {
+	if (previous.length === 0) return;
+	const retained = new Set<string>();
+	for (const image of next) {
+		if (image.preview.startsWith("blob:")) retained.add(image.preview);
+	}
+	for (const image of previous) {
+		if (image.preview.startsWith("blob:") && !retained.has(image.preview)) {
+			revokeBlobUrl(image.preview);
+		}
+	}
+}
+
 export interface ComposerAudio {
 	name: string;
 	content: AudioContent;
@@ -88,7 +113,12 @@ export const createComposerStore = () =>
 		setDraft: next =>
 			set(state => (state.readOnly ? state : { draft: typeof next === "function" ? next(state.draft) : next })),
 		setImages: next =>
-			set(state => (state.readOnly ? state : { images: typeof next === "function" ? next(state.images) : next })),
+			set(state => {
+				if (state.readOnly) return state;
+				const nextImages = typeof next === "function" ? next(state.images) : next;
+				if (nextImages !== state.images) revokeRemovedImagePreviews(state.images, nextImages);
+				return { images: nextImages };
+			}),
 		setAudios: next =>
 			set(state => (state.readOnly ? state : { audios: typeof next === "function" ? next(state.audios) : next })),
 		addFiles: files => set(state => (state.readOnly ? state : { files: mergeComposerFiles(state.files, files) })),
@@ -99,15 +129,18 @@ export const createComposerStore = () =>
 		setPredictions: choices => set({ predictions: choices, predictionShown: false }),
 		markPredictionShown: () => set({ predictionShown: true }),
 		reset: () =>
-			set({
-				draft: "",
-				images: [],
-				audios: [],
-				files: [],
-				sending: false,
-				submissionUncertain: false,
-				predictions: [],
-				predictionShown: false,
+			set(state => {
+				revokeRemovedImagePreviews(state.images, []);
+				return {
+					draft: "",
+					images: [],
+					audios: [],
+					files: [],
+					sending: false,
+					submissionUncertain: false,
+					predictions: [],
+					predictionShown: false,
+				};
 			}),
 	}));
 

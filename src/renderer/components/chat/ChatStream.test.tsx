@@ -7,6 +7,8 @@ import { I18nProvider } from "../../lib/i18n";
 import { useMessagesStore } from "../../stores/messages";
 import { useSessionStore } from "../../stores/session";
 import { useTabsStore } from "../../stores/tabs";
+import { useToastStore } from "../../stores/toast";
+import { useTranscriptFocusStore } from "../../stores/transcript-focus";
 import { useUiStore } from "../../stores/ui";
 import {
 	buildConversationAnchors,
@@ -922,5 +924,192 @@ describe("ChatStream mount pinned tail restoration (#137)", () => {
 			scrollerProps.onScroll?.({});
 		});
 		expect(jumpLatestBtn?.getAttribute("class")).toContain("opacity-0");
+	});
+
+	it("keeps TranscriptLoading visible between sidecar ready and transcript hydration so empty landing never flashes (#139)", async () => {
+		domFixture.configure(1200, 400);
+		useTabsStore.setState({
+			activeTabId: "tab-resumed",
+			tabs: [
+				{
+					id: "tab-resumed",
+					cwd: "/work",
+					status: "ready",
+					kind: "agent",
+					sessionPath: "/sessions/resumed.jsonl",
+					unreadDone: false,
+				},
+			],
+		});
+		useSessionStore.setState({ sessionId: "sess-resumed", status: "ready", transcriptView: null });
+		useMessagesStore.getState().reset();
+
+		await mountStream();
+		// Sidecar is ready, but transcript has not hydrated yet: must keep loading state and NOT flash empty landing.
+		expect(container?.querySelector(".omp-empty-canvas")).toBeNull();
+		expect(container?.querySelector('[role="status"]')).not.toBeNull();
+
+		// Committing hydrated messages transitions directly from loading to messages without showing empty landing.
+		await act(async () => {
+			useMessagesStore.getState().reconcileFetched(seedHistory(4));
+		});
+		expect(container?.querySelector(".omp-empty-canvas")).toBeNull();
+		expect(useMessagesStore.getState().transcriptHydrated).toBe(true);
+	});
+
+	it("reveals the empty landing page once an empty session finishes hydrating and immediately for brand-new tabs (#139)", async () => {
+		domFixture.configure(400, 400);
+		useTabsStore.setState({
+			activeTabId: "tab-empty-file",
+			tabs: [
+				{
+					id: "tab-empty-file",
+					cwd: "/work",
+					status: "ready",
+					kind: "agent",
+					sessionPath: "/sessions/empty.jsonl",
+					unreadDone: false,
+				},
+			],
+		});
+		useSessionStore.setState({ sessionId: "sess-empty", status: "ready", transcriptView: null });
+		useMessagesStore.getState().reset();
+
+		await mountStream();
+		expect(container?.querySelector(".omp-empty-canvas")).toBeNull();
+
+		// Even an empty transcript [] flips transcriptHydrated=true so empty landing reveals cleanly.
+		await act(async () => {
+			useMessagesStore.getState().reconcileFetched([]);
+		});
+		expect(useMessagesStore.getState().transcriptHydrated).toBe(true);
+		expect(container?.querySelector(".omp-empty-canvas")).not.toBeNull();
+
+		// A fresh tab without sessionPath/pendingSessionPath shows empty landing immediately even before hydration.
+		await act(async () => {
+			useMessagesStore.getState().reset();
+			useTabsStore.setState({
+				activeTabId: "tab-fresh",
+				tabs: [
+					{
+						id: "tab-fresh",
+						cwd: "/work",
+						status: "starting",
+						kind: "agent",
+						unreadDone: false,
+					},
+				],
+			});
+			useSessionStore.setState({ sessionId: "", status: "starting", transcriptView: null });
+		});
+		expect(container?.querySelector(".omp-empty-canvas")).not.toBeNull();
+	});
+
+	it("keeps TranscriptLoading visible for asleep and restarting persisted tabs until hydrated (#139)", async () => {
+		domFixture.configure(400, 400);
+		useTabsStore.setState({
+			activeTabId: "tab-sleep",
+			tabs: [
+				{
+					id: "tab-sleep",
+					cwd: "/work",
+					status: "asleep",
+					kind: "agent",
+					sessionPath: "/s/a.jsonl",
+					unreadDone: false,
+				},
+			],
+		});
+		useSessionStore.setState({ sessionId: "sess-sleep", status: "asleep", transcriptView: null });
+		useMessagesStore.getState().reset();
+
+		await mountStream();
+		expect(container?.querySelector(".omp-empty-canvas")).toBeNull();
+		expect(container?.querySelector('[role="status"]')).not.toBeNull();
+
+		await act(async () => {
+			useTabsStore.setState({
+				activeTabId: "tab-sleep",
+				tabs: [
+					{
+						id: "tab-sleep",
+						cwd: "/work",
+						status: "restarting",
+						kind: "agent",
+						sessionPath: "/s/a.jsonl",
+						unreadDone: false,
+					},
+				],
+			});
+			useSessionStore.setState({ sessionId: "sess-sleep", status: "restarting", transcriptView: null });
+		});
+		expect(container?.querySelector(".omp-empty-canvas")).toBeNull();
+		expect(container?.querySelector('[role="status"]')).not.toBeNull();
+	});
+
+	it("defers Conversation Search focusTarget while transcriptBackfilling is true and preserves unpinned scrollTop after backfill", async () => {
+		domFixture.configure(1200, 400);
+		useTabsStore.setState({
+			activeTabId: "tab-bf",
+			tabs: [
+				{
+					id: "tab-bf",
+					cwd: "/work",
+					status: "ready",
+					kind: "agent",
+					sessionPath: "/s/bf.jsonl",
+					unreadDone: false,
+				},
+			],
+		});
+		useSessionStore.setState({
+			sessionId: "sess-bf",
+			sessionFile: "/s/bf.jsonl",
+			status: "ready",
+			transcriptView: null,
+		});
+		const olderMsg: AgentMessage = { role: "user", entryId: "older-hit", content: "search hit", timestamp: at };
+		const tailMsg: AgentMessage = { role: "user", entryId: "tail-msg", content: "latest", timestamp: at };
+		useMessagesStore.getState().reset();
+		useMessagesStore.getState().reconcileFetched([tailMsg], { backfilling: true });
+		useToastStore.setState({ toasts: [] });
+		useTranscriptFocusStore.getState().focus("/s/bf.jsonl", "older-hit");
+
+		try {
+			await mountStream();
+			// Must NOT falsely toast "not on branch" or settle the search jump while backfilling.
+			expect(useTranscriptFocusStore.getState().target?.entryId).toBe("older-hit");
+			expect(useToastStore.getState().toasts).toHaveLength(0);
+
+			// Simulate user scrolling up (unpinned) while backfilling, then earlier pages prepend.
+			const scroller = container?.querySelector(".omp-transcript-scroll") as unknown as HTMLElement;
+			scroller.scrollTop = 250;
+			await act(async () => {
+				scroller.dispatchEvent(Object.assign(new Event("wheel", { bubbles: true }), { deltaY: -80 }));
+			});
+
+			// Clear focus target first to isolate unpinned scrollTop preservation on backfill completion.
+			useTranscriptFocusStore.setState({ target: null });
+			domFixture.configure(2800, 400);
+			await act(async () => {
+				useMessagesStore.getState().reconcileFetched([olderMsg, tailMsg]);
+			});
+			expect(scroller.scrollTop).toBe(250 + (2800 - 1200));
+
+			// Now verify a deferred search jump settles cleanly once full history is present.
+			useMessagesStore.getState().reconcileFetched([tailMsg], { backfilling: true });
+			useTranscriptFocusStore.getState().focus("/s/bf.jsonl", "older-hit");
+			await act(async () => {});
+			expect(useTranscriptFocusStore.getState().target?.entryId).toBe("older-hit");
+
+			await act(async () => {
+				useMessagesStore.getState().reconcileFetched([olderMsg, tailMsg]);
+			});
+			expect(useTranscriptFocusStore.getState().target).toBeNull();
+			expect(useToastStore.getState().toasts).toHaveLength(0);
+		} finally {
+			useTranscriptFocusStore.setState({ target: null });
+			useToastStore.setState({ toasts: [] });
+		}
 	});
 });

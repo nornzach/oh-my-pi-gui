@@ -1,5 +1,6 @@
 import * as os from "node:os";
 import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it } from "vitest";
 import { LocalBotStore } from "./store";
 
@@ -121,5 +122,84 @@ describe("LocalBotStore", () => {
 		// Deleting a group cleans session_file:*:group:<id>.
 		store.deleteGroup(group.id);
 		expect(store.getSetting(`session_file:${chief.id}:group:${group.id}`)).toBeNull();
+	});
+
+	it("batches queued logs with immediate flush on listLogs, caps per-bot logs at 500, and computes index-backed listTargetSummaries", async () => {
+		const store = createMemoryStore();
+		const bot = store.createBot({ name: "Worker", avatar: "WK" });
+		const group = store.createGroup({
+			name: "Ops Group",
+			memberIds: [bot.id],
+			adminBotId: bot.id,
+			mode: "admin",
+		});
+
+		// Queue 510 log lines rapidly without awaiting timers; listLogs must flush and prune to 500.
+		const flushedIds: string[] = [];
+		for (let i = 0; i < 510; i++) {
+			store.queueLog(bot.id, "error", `stderr line ${i}`, null, entry => flushedIds.push(entry.id), 1000 + i);
+		}
+		const logs = store.listLogs(bot.id, 500);
+		expect(flushedIds).toHaveLength(510);
+		expect(logs).toHaveLength(500);
+		expect(logs[0]?.message).toBe("stderr line 509");
+
+		// Insert >100 historical messages to exercise the 80-row recent index window in listTargetSummaries.
+		const run = store.createRun(bot.id, "message");
+		for (let i = 0; i < 109; i++) {
+			store.addMessage(bot.id, i % 2 === 0 ? "user" : "assistant", `dm-${i}`, run.id);
+			store.addGroupMessage(group.id, i % 2 === 0 ? "user" : "bot", i % 2 === 0 ? null : bot.id, `gm-${i}`);
+		}
+		const cursorBeforeReply = Date.now();
+		store.markTargetRead(`bot:${bot.id}`, cursorBeforeReply);
+		await delay(5);
+		store.addMessage(bot.id, "assistant", "dm-109", run.id);
+		store.addGroupMessage(group.id, "bot", bot.id, "gm-109");
+
+		const summaries = store.listTargetSummaries();
+		expect(summaries[`bot:${bot.id}`]?.lastPreview).toBe("dm-109");
+		expect(summaries[`bot:${bot.id}`]?.unreadCount).toBe(1);
+		expect(summaries[`group:${group.id}`]?.lastPreview).toBe("gm-109");
+	});
+
+	it("falls back past LIMIT 5 when >5 trailing hidden stub messages exist and trims NBSP/ideographic space stubs", async () => {
+		const store = createMemoryStore();
+		const bot = store.createBot({ name: "Worker", avatar: "WK" });
+		const group = store.createGroup({
+			name: "Stub Group",
+			memberIds: [bot.id],
+			adminBotId: bot.id,
+			mode: "admin",
+		});
+		const run = store.createRun(bot.id, "message");
+		const realDm = store.addMessage(bot.id, "assistant", "Real earlier DM reply", run.id);
+		const realGroup = store.addGroupMessage(
+			group.id,
+			"bot",
+			bot.id,
+			"Real earlier group reply",
+			[],
+			"visible",
+			run.id,
+		);
+		store.markTargetRead(`bot:${bot.id}`, realDm.createdAt);
+		store.markTargetRead(`group:${group.id}`, realGroup.createdAt);
+		await delay(5);
+
+		// Add 7 trailing hidden stubs including NBSP (\u00A0) and ideographic space (\u3000) variants.
+		const stubTexts = ["...", "  ", "\u00A0\u00A0", "\u3000", "——", "\u00A0…\u3000", "!"];
+		for (const stub of stubTexts) {
+			store.addMessage(bot.id, "assistant", stub, run.id);
+			store.addGroupMessage(group.id, "bot", bot.id, stub, [], "visible", run.id);
+		}
+
+		const summaries = store.listTargetSummaries();
+		expect(summaries[`bot:${bot.id}`]?.lastPreview).toBe("Real earlier DM reply");
+		expect(summaries[`bot:${bot.id}`]?.lastMessageAt).toBe(realDm.createdAt);
+		expect(summaries[`bot:${bot.id}`]?.unreadCount).toBe(0);
+
+		expect(summaries[`group:${group.id}`]?.lastPreview).toBe("Real earlier group reply");
+		expect(summaries[`group:${group.id}`]?.lastMessageAt).toBe(realGroup.createdAt);
+		expect(summaries[`group:${group.id}`]?.unreadCount).toBe(0);
 	});
 });

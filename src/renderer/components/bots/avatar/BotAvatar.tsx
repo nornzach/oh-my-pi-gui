@@ -2,7 +2,8 @@ import { type CSSProperties, memo, useEffect, useMemo, useRef, useState } from "
 import type { BotProfile } from "../../../../shared/bot-protocol";
 import { type MountedAvatar, mountAvatar } from "./engine/dom";
 import { canvasSupported } from "./engine/dom/paint";
-import type { AvatarMood, AvatarState } from "./engine/types";
+import { renderAvatarSvg } from "./engine/render";
+import type { AvatarDefinition, AvatarMood, AvatarState } from "./engine/types";
 import { defaultAvatarForId, resolveAvatarDefinition } from "./presets";
 
 export type BotAvatarState = "idle" | "thinking" | "working" | "waiting" | "blocked" | "done" | "error";
@@ -72,6 +73,205 @@ function isActiveAvatarState(state: BotAvatarState): boolean {
 	return state === "working" || state === "thinking" || state === "waiting" || state === "done";
 }
 
+const MAX_STILL_SVG_CACHE = 256;
+const stillSvgCache = new Map<string, string>();
+
+function stillSizeBucket(size: number): string {
+	if (size <= 24) return "sm";
+	if (size <= 48) return "md";
+	return "lg";
+}
+
+function getCachedStillAvatarSvg(
+	definition: AvatarDefinition,
+	color: string,
+	state: AvatarState,
+	mood: AvatarMood,
+	size: number,
+	aspect: string,
+): string {
+	const key = `${definition.id}|${color}|${state}|${mood}|${stillSizeBucket(size)}|${aspect}`;
+	const hit = stillSvgCache.get(key);
+	if (hit !== undefined) {
+		stillSvgCache.delete(key);
+		stillSvgCache.set(key, hit);
+		return hit;
+	}
+	const svg = renderAvatarSvg(definition, {
+		color,
+		eyeColor: "#1e2430",
+		depth: 4,
+		state,
+		mood,
+		reducedMotion: true,
+	});
+	if (stillSvgCache.size >= MAX_STILL_SVG_CACHE) {
+		const oldest = stillSvgCache.keys().next().value;
+		if (oldest !== undefined) stillSvgCache.delete(oldest);
+	}
+	stillSvgCache.set(key, svg);
+	return svg;
+}
+
+const StillBotAvatar = memo(function StillBotAvatar({
+	definition,
+	resolvedShape,
+	resolvedColor,
+	state,
+	mappedState,
+	mappedMood,
+	size,
+	interactive,
+	bounced,
+	className,
+	style,
+	label,
+	onMouseDown,
+	onMouseEnter,
+	onMouseLeave,
+}: {
+	definition: AvatarDefinition;
+	resolvedShape: string;
+	resolvedColor: string;
+	state: BotAvatarState;
+	mappedState: AvatarState;
+	mappedMood: AvatarMood;
+	size: number;
+	interactive: boolean;
+	bounced: boolean;
+	className: string;
+	style?: CSSProperties;
+	label?: string;
+	onMouseDown: () => void;
+	onMouseEnter: () => void;
+	onMouseLeave: () => void;
+}) {
+	const aspect = style?.aspectRatio !== undefined ? String(style.aspectRatio) : "1 / 1";
+	const svgMarkup = useMemo(
+		() => getCachedStillAvatarSvg(definition, resolvedColor, mappedState, mappedMood, size, aspect),
+		[definition, resolvedColor, mappedState, mappedMood, size, aspect],
+	);
+	const decorative = label === "";
+	return (
+		<div
+			aria-hidden={decorative ? true : undefined}
+			aria-label={decorative ? undefined : (label ?? definition.name ?? "Avatar")}
+			className={`inline-block shrink-0 transition-transform duration-150 ease-out [&>svg]:block [&>svg]:h-full [&>svg]:w-full ${
+				bounced ? "scale-90" : interactive ? "hover:scale-105" : ""
+			} ${className}`}
+			data-bot-avatar={resolvedShape}
+			data-bot-avatar-state={state}
+			// biome-ignore lint/security/noDangerouslySetInnerHtml: deterministic pure numeric SVG from renderAvatarSvg
+			dangerouslySetInnerHTML={{ __html: svgMarkup }}
+			onMouseDown={onMouseDown}
+			onMouseEnter={onMouseEnter}
+			onMouseLeave={onMouseLeave}
+			role={decorative ? undefined : "img"}
+			style={{ width: size, height: size, aspectRatio: "1 / 1", ...style }}
+		/>
+	);
+});
+
+const LiveBotAvatar = memo(function LiveBotAvatar({
+	definition,
+	resolvedShape,
+	resolvedColor,
+	state,
+	mappedState,
+	mappedMood,
+	size,
+	interactive,
+	followPointer,
+	bounced,
+	className,
+	style,
+	label,
+	onMouseDown,
+	onMouseEnter,
+	onMouseLeave,
+}: {
+	definition: AvatarDefinition;
+	resolvedShape: string;
+	resolvedColor: string;
+	state: BotAvatarState;
+	mappedState: AvatarState;
+	mappedMood: AvatarMood;
+	size: number;
+	interactive: boolean;
+	followPointer: boolean;
+	bounced: boolean;
+	className: string;
+	style?: CSSProperties;
+	label?: string;
+	onMouseDown: () => void;
+	onMouseEnter: () => void;
+	onMouseLeave: () => void;
+}) {
+	const hostRef = useRef<HTMLDivElement>(null);
+	const mountedRef = useRef<MountedAvatar | null>(null);
+	const mountOptionsRef = useRef({
+		definition,
+		color: resolvedColor,
+		eyeColor: "#1e2430",
+		depth: 4,
+		state: mappedState,
+		mood: mappedMood,
+		followPointer,
+		still: false,
+		label,
+	});
+	mountOptionsRef.current = {
+		definition,
+		color: resolvedColor,
+		eyeColor: "#1e2430",
+		depth: 4,
+		state: mappedState,
+		mood: mappedMood,
+		followPointer,
+		still: false,
+		label,
+	};
+
+	useEffect(() => {
+		if (!hostRef.current) return;
+		const mounted = mountAvatar(hostRef.current, mountOptionsRef.current);
+		mountedRef.current = mounted;
+		return () => {
+			mounted.destroy();
+			mountedRef.current = null;
+		};
+	}, []);
+
+	useEffect(() => {
+		mountedRef.current?.update({
+			definition,
+			color: resolvedColor,
+			eyeColor: "#1e2430",
+			depth: 4,
+			state: mappedState,
+			mood: mappedMood,
+			followPointer,
+			still: false,
+			label,
+		});
+	}, [definition, resolvedColor, mappedState, mappedMood, followPointer, label]);
+
+	return (
+		<div
+			className={`inline-block shrink-0 transition-transform duration-150 ease-out ${
+				bounced ? "scale-90" : interactive ? "hover:scale-105" : ""
+			} ${className}`}
+			data-bot-avatar={resolvedShape}
+			data-bot-avatar-state={state}
+			onMouseDown={onMouseDown}
+			onMouseEnter={onMouseEnter}
+			onMouseLeave={onMouseLeave}
+			ref={hostRef}
+			style={{ width: size, height: size, aspectRatio: "1 / 1", ...style }}
+		/>
+	);
+});
+
 export const BotAvatar = memo(function BotAvatar({
 	botId,
 	shape,
@@ -85,8 +285,6 @@ export const BotAvatar = memo(function BotAvatar({
 	style,
 	label,
 }: BotAvatarProps) {
-	const hostRef = useRef<HTMLDivElement>(null);
-	const mountedRef = useRef<MountedAvatar | null>(null);
 	const [bounced, setBounced] = useState(false);
 	const [hovered, setHovered] = useState(false);
 	const defaults = useMemo(() => defaultAvatarForId(botId), [botId]);
@@ -97,58 +295,42 @@ export const BotAvatar = memo(function BotAvatar({
 	const effectiveFollowPointer = followPointer || (interactive && hovered && size >= 32);
 	const effectiveStill = still ?? (!effectiveFollowPointer && !isActiveAvatarState(state));
 	const canvasReady = useMemo(() => canUseCanvasMount(), []);
-	const mountOptionsRef = useRef({
-		definition,
-		color: resolvedColor,
-		eyeColor: "#1e2430",
-		depth: 4,
-		state: mapped.state,
-		mood: mapped.mood,
-		followPointer: effectiveFollowPointer,
-		still: effectiveStill,
-		label,
-	});
-	mountOptionsRef.current = {
-		definition,
-		color: resolvedColor,
-		eyeColor: "#1e2430",
-		depth: 4,
-		state: mapped.state,
-		mood: mapped.mood,
-		followPointer: effectiveFollowPointer,
-		still: effectiveStill,
-		label,
-	};
-
-	useEffect(() => {
-		if (!canvasReady || !hostRef.current) return;
-		const mounted = mountAvatar(hostRef.current, mountOptionsRef.current);
-		mountedRef.current = mounted;
-		return () => {
-			mounted.destroy();
-			mountedRef.current = null;
-		};
-	}, [canvasReady]);
-
-	useEffect(() => {
-		mountedRef.current?.update({
-			definition,
-			color: resolvedColor,
-			eyeColor: "#1e2430",
-			depth: 4,
-			state: mapped.state,
-			mood: mapped.mood,
-			followPointer: effectiveFollowPointer,
-			still: effectiveStill,
-			label,
-		});
-	}, [definition, resolvedColor, mapped.state, mapped.mood, effectiveFollowPointer, effectiveStill, label]);
 
 	const triggerBounce = () => {
 		if (!interactive) return;
 		setBounced(true);
 		setTimeout(() => setBounced(false), 220);
 	};
+
+	const handleMouseEnter = () => {
+		if (interactive) setHovered(true);
+	};
+
+	const handleMouseLeave = () => {
+		setHovered(false);
+	};
+
+	if (effectiveStill) {
+		return (
+			<StillBotAvatar
+				bounced={bounced}
+				className={className}
+				definition={definition}
+				interactive={interactive}
+				label={label}
+				mappedMood={mapped.mood}
+				mappedState={mapped.state}
+				onMouseDown={triggerBounce}
+				onMouseEnter={handleMouseEnter}
+				onMouseLeave={handleMouseLeave}
+				resolvedColor={resolvedColor}
+				resolvedShape={resolvedShape}
+				size={size}
+				state={state}
+				style={style}
+			/>
+		);
+	}
 
 	if (!canvasReady) {
 		const eyeOffset = definition.eyes.spacing / 2;
@@ -184,19 +366,23 @@ export const BotAvatar = memo(function BotAvatar({
 	}
 
 	return (
-		<div
-			className={`inline-block shrink-0 transition-transform duration-150 ease-out ${
-				bounced ? "scale-90" : interactive ? "hover:scale-105" : ""
-			} ${className}`}
-			data-bot-avatar={resolvedShape}
-			data-bot-avatar-state={state}
+		<LiveBotAvatar
+			bounced={bounced}
+			className={className}
+			definition={definition}
+			followPointer={effectiveFollowPointer}
+			interactive={interactive}
+			label={label}
+			mappedMood={mapped.mood}
+			mappedState={mapped.state}
 			onMouseDown={triggerBounce}
-			onMouseEnter={() => {
-				if (interactive) setHovered(true);
-			}}
-			onMouseLeave={() => setHovered(false)}
-			ref={hostRef}
-			style={{ width: size, height: size, aspectRatio: "1 / 1", ...style }}
+			onMouseEnter={handleMouseEnter}
+			onMouseLeave={handleMouseLeave}
+			resolvedColor={resolvedColor}
+			resolvedShape={resolvedShape}
+			size={size}
+			state={state}
+			style={style}
 		/>
 	);
 });

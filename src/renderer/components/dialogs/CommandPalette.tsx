@@ -132,10 +132,15 @@ async function runAffordance(
 }
 
 export function CommandPalette() {
+	const open = useUiStore(state => state.commandPaletteOpen);
+	if (!open) return null;
+	return <CommandPaletteOpen open={open} />;
+}
+
+function CommandPaletteOpen({ open }: { open: boolean }) {
 	const tabRpc = useTabRpc();
 	const tabId = useRuntimeTabId();
 	const t = useT();
-	const open = useUiStore(state => state.commandPaletteOpen);
 	const close = useUiStore(state => state.closeCommandPalette);
 	const openModelPicker = useUiStore(state => state.openModelPicker);
 	const openSettings = useUiStore(state => state.openSettings);

@@ -137,6 +137,20 @@ describe("ContextStrategyBar", () => {
 
 		expect(container.textContent).toContain("Server compaction");
 		expect(container.querySelector("[role='img']")).toBeNull();
+		const detail = container.querySelector(".omp-context-bar-detail");
+		expect(detail?.getAttribute("data-quiet")).toBe("true");
+		expect(detail?.getAttribute("class") ?? "").toContain("hidden");
+		expect(detail?.getAttribute("class") ?? "").toContain("group-hover/ctx:flex");
+		expect(detail?.getAttribute("class") ?? "").toContain("group-focus-visible/ctx:flex");
+	});
+
+	it("always reveals the detail suffix when context usage reaches 50%", async () => {
+		useSessionStore.setState({ contextUsage: { tokens: 200_000, contextWindow: 400_000, percent: 50 } });
+		await mount(gpt);
+
+		const detail = container.querySelector(".omp-context-bar-detail");
+		expect(detail?.getAttribute("data-quiet")).toBeNull();
+		expect(detail?.getAttribute("class") ?? "").not.toContain("hidden");
 	});
 
 	it("reserves its row without content until the sidecar is ready", async () => {

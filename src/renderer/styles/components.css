@@ -550,18 +550,23 @@
 	z-index: 20;
 	top: 14px;
 	bottom: 18px;
-	left: 8px;
-	opacity: 0.6;
-	transition: opacity var(--omp-motion-fast) var(--omp-ease);
+	inset-inline-end: 10px;
 	display: flex;
 	flex-direction: column;
+	align-items: flex-end;
 	justify-content: center;
 	width: 34px;
 	pointer-events: none;
 }
 
-.omp-conversation-nav:hover,
-.omp-conversation-nav:focus-within {
+.omp-conversation-nav > [data-bookmark-filter] {
+	opacity: 0.55;
+	transition: opacity var(--omp-motion-fast) var(--omp-ease);
+}
+
+.omp-conversation-nav:hover > [data-bookmark-filter],
+.omp-conversation-nav:focus-within > [data-bookmark-filter],
+.omp-conversation-nav > [data-bookmark-filter][aria-pressed="true"] {
 	opacity: 1;
 }
 
@@ -599,15 +604,24 @@
 	height: 100%;
 	border: 0;
 	background: transparent;
+	opacity: 0.28;
+	transition: opacity var(--omp-motion-fast) var(--omp-ease);
 	pointer-events: auto;
 	cursor: pointer;
+}
+
+.omp-conversation-nav:hover .omp-conversation-nav-marker,
+.omp-conversation-nav:focus-within .omp-conversation-nav-marker,
+.omp-conversation-nav-marker.is-active,
+.omp-conversation-nav-marker[data-bookmarked="true"] {
+	opacity: 1;
 }
 
 .omp-conversation-nav-marker::after {
 	content: "";
 	position: absolute;
 	top: 50%;
-	left: 4px;
+	inset-inline-end: 4px;
 	width: 8px;
 	height: 2px;
 	border-radius: 999px;
@@ -616,10 +630,20 @@
 	transition: width var(--omp-motion-fast) var(--omp-ease), background-color var(--omp-motion-fast) var(--omp-ease);
 }
 
+.omp-conversation-nav-marker[data-bookmarked="true"]::after {
+	width: 14px;
+	background: var(--omp-warning);
+}
+
 .omp-conversation-nav-marker:hover::after,
 .omp-conversation-nav-marker:focus-visible::after {
 	width: 18px;
 	background: var(--omp-muted);
+}
+
+.omp-conversation-nav-marker[data-bookmarked="true"]:hover::after,
+.omp-conversation-nav-marker[data-bookmarked="true"]:focus-visible::after {
+	background: var(--omp-warning);
 }
 
 .omp-conversation-nav-marker.is-active {
@@ -630,6 +654,10 @@
 	width: 28px;
 	height: 3px;
 	background: var(--omp-text);
+}
+
+.omp-conversation-nav-marker.is-active[data-bookmarked="true"]::after {
+	background: var(--omp-warning);
 }
 
 .omp-conversation-nav-marker:focus-visible {
@@ -646,7 +674,7 @@
 
 .omp-conversation-nav-preview {
 	position: absolute;
-	left: 42px;
+	inset-inline-end: calc(100% + 10px);
 	top: 50%;
 	width: min(360px, calc(100vw - 110px));
 	max-height: 184px;
@@ -1271,13 +1299,6 @@
 	display: none;
 }
 
-.omp-transcript-editorial .omp-thinking-count {
-	display: inline;
-	margin-left: 4px;
-	font-size: calc(var(--gui-font-size, 15px) * 11 / 15);
-	color: var(--omp-dim);
-}
-
 .omp-transcript-editorial .omp-thinking-block--pulse {
 	padding-left: 12px;
 }
@@ -1454,9 +1475,8 @@
 }
 
 /* Find in conversation (⌘F): every match, and a stronger mark on the one the bar points at. */
-/* The find bar sits clear of the conversation navigator rail (14px + 34px). */
 .omp-find-bar {
-	inset-inline-end: 56px;
+	inset-inline-end: 16px;
 }
 
 ::highlight(omp-find) {
@@ -1848,16 +1868,6 @@
 	.omp-conversation-nav {
 		display: none;
 	}
-
-	.omp-find-bar {
-		inset-inline-end: 16px;
-	}
-}
-
-@container omp-workspace (width > 900px) {
-	.omp-transcript-editorial:has(> .omp-conversation-nav) {
-		--omp-editorial-inset: max(var(--omp-column-pad), 48px);
-	}
 }
 
 /* The composer toolbar degrades in steps instead of folding everything into
@@ -1945,9 +1955,6 @@
 		display: none;
 	}
 
-	.omp-transcript-editorial {
-		--omp-editorial-inset: calc(var(--omp-column-pad) + 24px);
-	}
 	.omp-transcript-editorial .omp-user-bubble-actions {
 		opacity: 1;
 		pointer-events: auto;
@@ -2279,7 +2286,7 @@
 
 /* Fade the assignment after three lines until expanded. */
 .omp-assignment-clamp {
-	max-height: calc(3 * 1.6 * var(--text-omp-xl));
+	max-height: calc(3 * 1.6 * var(--text-omp-lg));
 	overflow: hidden;
 }
 
@@ -2326,12 +2333,12 @@
 
 .omp-sidebar-agent-pill {
 	display: inline-flex;
-	height: 16px;
+	height: 15px;
 	align-items: center;
-	gap: 4px;
+	gap: 3px;
 	border: 1px solid var(--omp-border);
 	border-radius: 999px;
-	padding: 0 6px;
+	padding: 0 5px;
 	font-size: var(--text-omp-xxs);
 	font-variant-numeric: tabular-nums;
 	color: var(--omp-muted);
@@ -3193,6 +3200,12 @@
 	color: var(--omp-muted);
 	background: color-mix(in srgb, var(--omp-bg-tertiary) 75%, transparent);
 	vertical-align: middle;
+}
+
+.omp-session-sidebar .omp-session-model-badge {
+	padding: 0 5px;
+	font-size: calc(var(--gui-font-size, 15px) * 10 / 15);
+	line-height: 1.35;
 }
 
 .omp-slash-output-card {

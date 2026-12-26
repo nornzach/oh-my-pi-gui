@@ -19,7 +19,7 @@ import {
 	shell,
 	webContents,
 } from "electron";
-import Store from "electron-store";
+import type { BotEvent } from "../shared/bot-protocol";
 import { IPC_EVENTS, type SessionKind } from "../shared/ipc-types";
 import { ELECTRON_LOCAL_PROXY_BYPASS, proxyRulesFromSystemPac } from "../shared/proxy";
 import { approveSystemShutdown, installQuitGuard, isQuitting } from "./app-quit";
@@ -30,6 +30,7 @@ import { type ConversationIndex, openConversationIndex } from "./conversation-in
 import { CustomThemesWatcher } from "./custom-themes";
 import { relaunchArguments, setupDeepLinks, startupFolder } from "./deep-link";
 import { ensureDefaultWorkspace } from "./default-workspace";
+import { BotEventCoalescer } from "./event-batcher";
 import { VIDEO_SCHEME } from "./fs-video";
 import {
 	applyGpuFallbackIfNeeded,
@@ -46,12 +47,13 @@ import { LocalBotStore } from "./local-bot/store";
 import { LogWatcher } from "./log-watcher";
 import { MemoryWatcher } from "./memory-watcher";
 import { createMenu } from "./menu";
+import { flushAllPrefsCachesSync, getPrefsCache, type MainPrefsCache } from "./prefs-cache";
 import { dropUnsupportedProxies, type ProxyResolution, resolveProxyForSpawn } from "./proxy-env";
 import { destroyQuickLauncher, toggleQuickLauncher } from "./quick-launcher";
 import { writeRuntimeLog } from "./runtime-log";
-import { SchedulerHost } from "./scheduler/host";
+import { registerDeferredSchedulerIpc, SchedulerHost } from "./scheduler/host";
 import { SessionIndex } from "./session-index";
-import { shellSpawnEnv } from "./shell-env";
+import { resolveLoginShellEnv, shellSpawnEnv } from "./shell-env";
 import { bindQuickLauncher, bindWindowToggle } from "./shortcuts";
 import { SidecarManager, type SidecarOptions } from "./sidecar";
 import { SidecarPool } from "./sidecar-pool";
@@ -86,6 +88,10 @@ if (gotLock) {
 	// Software-rendering escape hatch (must precede whenReady): a crashed GPU
 	// process leaves every window black — the marker relaunches without it.
 	applyGpuFallbackIfNeeded();
+
+	// Kick off the login-shell environment probe immediately so it overlaps
+	// Chromium/window startup instead of stalling the first sidecar spawn.
+	void resolveLoginShellEnv();
 
 	// Avoid macOS Keychain password prompts ("omp Safe Storage") on ad-hoc signed builds.
 	// Bot Host credentials use a dedicated 0600 AES-256-GCM key file instead of Keychain.
@@ -176,11 +182,8 @@ interface MainPrefs {
 	[key: string]: unknown;
 }
 
-let mainPrefsStore: Store<MainPrefs> | null = null;
-
-function prefsStore(): Store<MainPrefs> {
-	mainPrefsStore ??= new Store<MainPrefs>({ name: "prefs" });
-	return mainPrefsStore;
+function prefsStore(): MainPrefsCache<MainPrefs> {
+	return getPrefsCache<MainPrefs>();
 }
 
 function resolveInitialCwd(): string {
@@ -191,15 +194,58 @@ function resolveInitialCwd(): string {
 
 /** Representative URL for system-proxy resolution (codex's OAuth backend). */
 const SYSTEM_PROXY_PROBE_URL = "https://chatgpt.com";
+/** Short TTL for resolved proxy config so multi-tab spawns share one PAC probe. */
+const PROXY_CACHE_TTL_MS = 30_000;
+
+let cachedProxyResolution: { value: ProxyResolution; expiresAt: number; prefSignature: string } | null = null;
+let inFlightProxyResolution: { promise: Promise<ProxyResolution>; prefSignature: string } | null = null;
+
+function currentProxyPrefSignature(): string {
+	const store = prefsStore();
+	return `${String(store.get("proxyUrl") ?? "")}\u0000${store.get("proxyDirect") === true ? "1" : "0"}`;
+}
+
+function invalidateProxyCache(): void {
+	cachedProxyResolution = null;
+	inFlightProxyResolution = null;
+}
 
 async function resolveProxy(): Promise<ProxyResolution> {
-	const shellEnv = await shellSpawnEnv().catch(() => ({}));
-	return resolveProxyForSpawn({
-		pref: prefsStore().get("proxyUrl"),
-		direct: prefsStore().get("proxyDirect") === true,
-		inherited: { ...process.env, ...shellEnv },
-		systemPac: () => session.defaultSession.resolveProxy(SYSTEM_PROXY_PROBE_URL),
+	const prefSignature = currentProxyPrefSignature();
+	const now = Date.now();
+	if (
+		cachedProxyResolution &&
+		cachedProxyResolution.prefSignature === prefSignature &&
+		now < cachedProxyResolution.expiresAt
+	) {
+		return cachedProxyResolution.value;
+	}
+	if (inFlightProxyResolution && inFlightProxyResolution.prefSignature === prefSignature) {
+		return inFlightProxyResolution.promise;
+	}
+	const promise = (async () => {
+		const shellEnv = await shellSpawnEnv().catch(() => ({}));
+		const resolved = await resolveProxyForSpawn({
+			pref: prefsStore().get("proxyUrl"),
+			direct: prefsStore().get("proxyDirect") === true,
+			inherited: { ...process.env, ...shellEnv },
+			systemPac: () => session.defaultSession.resolveProxy(SYSTEM_PROXY_PROBE_URL),
+		});
+		if (currentProxyPrefSignature() === prefSignature) {
+			cachedProxyResolution = {
+				value: resolved,
+				expiresAt: Date.now() + PROXY_CACHE_TTL_MS,
+				prefSignature,
+			};
+		}
+		return resolved;
+	})().finally(() => {
+		if (inFlightProxyResolution?.promise === promise) {
+			inFlightProxyResolution = null;
+		}
 	});
+	inFlightProxyResolution = { promise, prefSignature };
+	return promise;
 }
 
 async function resolveProxyEnvForSpawn(): Promise<Record<string, string>> {
@@ -244,6 +290,10 @@ let conversationIndex: ConversationIndex | null = null;
 let schedulerHost: SchedulerHost | null = null;
 let localBotRuntime: LocalBotRuntime | null = null;
 let localBotStore: LocalBotStore | null = null;
+let localDocker: LocalDockerManager | null = null;
+let remoteDeployer: SshBotDeployer | null = null;
+let botEventCoalescer: BotEventCoalescer | null = null;
+let unregisterSchedulerIpc: (() => void) | null = null;
 
 function errorMessage(value: unknown): { message: string; stack?: string } {
 	if (value instanceof Error) return { message: value.message, stack: value.stack };
@@ -296,17 +346,31 @@ function installMainRuntimeLogging(): void {
 }
 
 let persistTabLayoutsTimer: NodeJS.Timeout | null = null;
+let deferredIndexRefreshTimer: NodeJS.Timeout | null = null;
+let deferredInitImmediate: NodeJS.Immediate | null = null;
 let mainTeardownDone = false;
 
 function runMainTeardown(): void {
 	if (mainTeardownDone) return;
 	mainTeardownDone = true;
 	markGpuShutdownInProgress();
+	if (deferredInitImmediate !== null) {
+		clearImmediate(deferredInitImmediate);
+		deferredInitImmediate = null;
+	}
+	if (deferredIndexRefreshTimer !== null) {
+		clearTimeout(deferredIndexRefreshTimer);
+		deferredIndexRefreshTimer = null;
+	}
 	if (persistTabLayoutsTimer !== null) {
 		clearTimeout(persistTabLayoutsTimer);
 		persistTabLayoutsTimer = null;
 		if (windowManager && sidecarPool) persistTabLayoutsNow();
 	}
+	botEventCoalescer?.dispose();
+	botEventCoalescer = null;
+	unregisterSchedulerIpc?.();
+	unregisterSchedulerIpc = null;
 	localBotRuntime?.dispose();
 	localBotStore?.close();
 	schedulerHost?.dispose();
@@ -321,6 +385,8 @@ function runMainTeardown(): void {
 	destroyQuickLauncher();
 	globalShortcut.unregisterAll();
 	destroyTray();
+	// Persist any debounced prefs/window-state/keyboard-layout mutations before exit.
+	flushAllPrefsCachesSync();
 }
 
 /**
@@ -390,10 +456,15 @@ function spawnWindowWithLayout(layout: PersistedTabLayout): BrowserWindow | null
 /** Spawn a window with its own sidecar (the pool's 1:1 owner). Null on spawn failure.
  *  With no target, create a fresh global chat; explicit workspace/session
  *  requests retain their selected/fallback cwd and requested session kind. */
-function spawnWindow(cwd?: string, pendingSessionPath?: string, kind?: SessionKind): BrowserWindow | null {
+function spawnWindow(
+	cwd?: string,
+	pendingSessionPath?: string,
+	kind?: SessionKind,
+	preloadedLayouts?: readonly PersistedTabLayout[],
+): BrowserWindow | null {
 	const restoreSavedLayout = cwd === undefined && pendingSessionPath === undefined && kind === undefined;
 	if (restoreSavedLayout) {
-		const [saved] = readSavedTabLayouts();
+		const [saved] = preloadedLayouts ?? readSavedTabLayouts();
 		if (saved) {
 			const restored = spawnWindowWithLayout(saved);
 			if (restored) return restored;
@@ -489,52 +560,15 @@ if (gotLock) {
 		// serves a relay for it, and its pages outlive sidecar restarts.
 		const host = new BrowserHost();
 		browserHost = host;
-		sidecarPool.uiResponder = (sidecar, request) => schedulerHost?.answerToolPrompt(sidecar, request) ?? false;
-		sidecarPool.sidecarLifecycle = {
-			ready: tab => {
-				if (tab.kind === "agent") void host.link(tab);
-				schedulerHost?.tabReady(tab);
-			},
-			down: tabId => {
-				host.unlink(tabId);
-			},
-			released: tabId => host.release(tabId),
-		};
 		// A closed window's tabs have to leave the saved session with it, or the next
 		// launch resurrects a window the user deliberately shut.
 		windowManager.subscribeWindowClosed(() => persistTabLayouts(true));
 		sessionIndex = new SessionIndex(undefined, initialCwd);
-		// Scheduled tasks run in their own sidecars, outside the tab pool: no window,
-		// a fresh session, and argv the task's tool policy fixes (plan/23 §3).
-		try {
-			schedulerHost = new SchedulerHost({
-				dbPath: join(app.getPath("userData"), "scheduler.db"),
-				createRunSidecar: spec =>
-					new SidecarManager({
-						binaryPath: bundledOmp ?? "",
-						packaged: app.isPackaged,
-						sourceCli: sourceCli ?? undefined,
-						cwd: spec.cwd,
-						kind: "agent",
-						fresh: true,
-						runPolicy: { flags: spec.flags, deny: spec.deny },
-						proxyEnv: resolveProxyEnvForSpawn,
-						shellEnv: shellSpawnEnv,
-						reportFailure: reportSidecarFailure,
-					}),
-				deleteSession: sessionPath => sessionIndex.deleteSession(sessionPath),
-				windowManager,
-				spawnWindow,
-				log: (message, details) => writeRuntimeLog({ source: "scheduler", message, details }),
-			});
-		} catch (error) {
-			// A damaged or newer scheduler.db leaves tasks off; the rest of the app runs.
-			writeRuntimeLog({ source: "scheduler", ...errorMessage(error) });
-			schedulerHost = null;
-		}
 		statsClient = new StatsClient();
-		// Built-in stats dashboard: spawned from the SAME bundled binary. No
-		// external `omp stats` process is required (closed loop).
+		// Built-in stats dashboard: spawned on demand ONLY when STATS_FETCH /
+		// STATS_URL (or bot ecosystem fetchStats) requests it, and automatically
+		// shut down after 30 minutes idle so cold boot never spawns a second ~200 MB
+		// `omp` process.
 		if (bundledOmp) {
 			statsServer = new StatsServerManager(bundledOmp);
 			statsServer.on("ready", (port: number) => {
@@ -543,256 +577,370 @@ if (gotLock) {
 			statsServer.on("exit", () => {
 				statsClient.port = 0;
 			});
-			statsServer.start();
 		}
 		logWatcher = new LogWatcher();
 		memoryWatcher = new MemoryWatcher();
 		memoryWatcher.onError = error => writeRuntimeLog({ source: "memory-watcher", ...errorMessage(error) });
 		customThemesWatcher = new CustomThemesWatcher();
-		conversationIndex = openConversationIndex(
-			join(app.getPath("userData"), "conversation-index.db"),
-			sessionIndex.sessionsDir,
-			error => writeRuntimeLog({ source: "conversation-index", ...errorMessage(error) }),
-		);
 
-		let localDocker: LocalDockerManager | null = null;
-		let remoteDeployer: SshBotDeployer | null = null;
-		try {
-			const userData = app.getPath("userData");
-			localBotStore = new LocalBotStore(join(userData, "local-bots.db"));
-			localBotRuntime = new LocalBotRuntime({
-				store: localBotStore,
-				workRoot: join(userData, "bot-workspaces"),
-				sessionRoot: join(userData, "bot-sessions"),
-				memoryRoot: join(userData, "bot-memory"),
-				createSidecar: spec =>
-					new SidecarManager({
-						binaryPath: bundledOmp ?? "",
-						packaged: app.isPackaged,
-						sourceCli: sourceCli ?? undefined,
-						cwd: spec.cwd,
-						kind: "agent",
-						fresh: spec.fresh,
-						runPolicy: {
-							flags: spec.flags,
-							deny: {
-								names: {
-									"--config": true,
-									"--session-dir": true,
-									"--approval-mode": true,
-									"--append-system-prompt": true,
-									"--system-prompt": true,
-									"--continue": true,
-									"--yolo": true,
-									"--auto-approve": true,
-									...(spec.flags.includes("--model") ? { "--model": true } : {}),
-								},
-								withValue: {
-									"--config": true,
-									"--session-dir": true,
-									"--approval-mode": true,
-									"--append-system-prompt": true,
-									"--system-prompt": true,
-									...(spec.flags.includes("--model") ? { "--model": true } : {}),
-								},
-							},
-						},
-						proxyEnv: resolveProxyEnvForSpawn,
-						shellEnv: shellSpawnEnv,
-						reportFailure: reportSidecarFailure,
-					}),
-				emit: event => {
-					const windows = windowManager
-						.getAllWindows()
-						.filter(win => !win.isDestroyed() && !win.webContents.isDestroyed());
-					for (const win of windows) {
-						win.webContents.send(IPC_EVENTS.BOT_EVENT, event);
+		// Deferred lazy initializers for SQLite-backed subsystems so primary
+		// BrowserWindow creation and active-tab sidecar spawn run first. Any IPC
+		// call landing on ms 1 awaits the shared promise cleanly and never errors.
+		let schedulerReadyPromise: Promise<SchedulerHost | null> | null = null;
+		const ensureSchedulerReady = (): Promise<SchedulerHost | null> => {
+			if (schedulerReadyPromise) return schedulerReadyPromise;
+			if (mainTeardownDone) return Promise.resolve(null);
+			schedulerReadyPromise = Promise.resolve().then(() => {
+				if (mainTeardownDone) return null;
+				try {
+					const created = new SchedulerHost({
+						dbPath: join(app.getPath("userData"), "scheduler.db"),
+						createRunSidecar: spec =>
+							new SidecarManager({
+								binaryPath: bundledOmp ?? "",
+								packaged: app.isPackaged,
+								sourceCli: sourceCli ?? undefined,
+								cwd: spec.cwd,
+								kind: "agent",
+								fresh: true,
+								runPolicy: { flags: spec.flags, deny: spec.deny },
+								proxyEnv: resolveProxyEnvForSpawn,
+								shellEnv: shellSpawnEnv,
+								reportFailure: reportSidecarFailure,
+							}),
+						deleteSession: sessionPath => sessionIndex.deleteSession(sessionPath),
+						windowManager,
+						spawnWindow,
+						log: (message, details) => writeRuntimeLog({ source: "scheduler", message, details }),
+					});
+					schedulerHost = created;
+					created.start({ registerIpc: false });
+					return created;
+				} catch (error) {
+					// A damaged or newer scheduler.db leaves tasks off; the rest of the app runs.
+					writeRuntimeLog({ source: "scheduler", ...errorMessage(error) });
+					schedulerHost = null;
+					return null;
+				}
+			});
+			return schedulerReadyPromise;
+		};
+
+		let conversationIndexPromise: Promise<ConversationIndex | null> | null = null;
+		const ensureConversationIndex = (): Promise<ConversationIndex | null> => {
+			if (conversationIndexPromise) return conversationIndexPromise;
+			if (mainTeardownDone) return Promise.resolve(null);
+			conversationIndexPromise = Promise.resolve().then(() => {
+				if (mainTeardownDone) return null;
+				conversationIndex = openConversationIndex(
+					join(app.getPath("userData"), "conversation-index.db"),
+					sessionIndex.sessionsDir,
+					error => writeRuntimeLog({ source: "conversation-index", ...errorMessage(error) }),
+				);
+				return conversationIndex;
+			});
+			return conversationIndexPromise;
+		};
+
+		const deliverBotEvent = (event: BotEvent): void => {
+			const windows = windowManager
+				.getAllWindows()
+				.filter(win => !win.isDestroyed() && !win.webContents.isDestroyed());
+			for (const win of windows) {
+				win.webContents.send(IPC_EVENTS.BOT_EVENT, event);
+			}
+			// When running headless (macOS Dock or close-to-tray with no live windows),
+			// surface critical bot events through native OS notifications so approvals,
+			// failures, and replies are not silently dropped (#20).
+			if (windows.length === 0 && Notification.isSupported()) {
+				let title: string | null = null;
+				let body = "";
+				let route: { kind: "bot" | "group"; id: string } | null = null;
+				if (event.type === "approval.requested") {
+					const bot = localBotStore?.getBot(event.approval.botId);
+					title = bot ? `${bot.name} · Approval required` : "Bot approval required";
+					body = event.approval.title || event.approval.body;
+					route = { kind: "bot", id: event.approval.botId };
+				} else if (event.type === "run.updated" && event.run.state === "failed") {
+					const bot = localBotStore?.getBot(event.run.botId);
+					title = bot ? `${bot.name} · Run failed` : "Bot run failed";
+					body = event.run.error || "Run failed.";
+					route = event.run.groupId
+						? { kind: "group", id: event.run.groupId }
+						: { kind: "bot", id: event.run.botId };
+				} else if (event.type === "message.created" && event.message.role === "assistant") {
+					const bot = localBotStore?.getBot(event.message.botId);
+					const preview = (event.message.content || event.message.viewCard?.title || "").trim();
+					if (preview) {
+						title = bot?.name ?? "Bot";
+						body = preview.slice(0, 180);
+						route = { kind: "bot", id: event.message.botId };
 					}
-					// When running headless (macOS Dock or close-to-tray with no live windows),
-					// surface critical bot events through native OS notifications so approvals,
-					// failures, and replies are not silently dropped (#20).
-					if (windows.length === 0 && Notification.isSupported()) {
-						let title: string | null = null;
-						let body = "";
-						let route: { kind: "bot" | "group"; id: string } | null = null;
-						if (event.type === "approval.requested") {
-							const bot = localBotStore?.getBot(event.approval.botId);
-							title = bot ? `${bot.name} · Approval required` : "Bot approval required";
-							body = event.approval.title || event.approval.body;
-							route = { kind: "bot", id: event.approval.botId };
-						} else if (event.type === "run.updated" && event.run.state === "failed") {
-							const bot = localBotStore?.getBot(event.run.botId);
-							title = bot ? `${bot.name} · Run failed` : "Bot run failed";
-							body = event.run.error || "Run failed.";
-							route = event.run.groupId
-								? { kind: "group", id: event.run.groupId }
-								: { kind: "bot", id: event.run.botId };
-						} else if (event.type === "message.created" && event.message.role === "assistant") {
-							const bot = localBotStore?.getBot(event.message.botId);
-							const preview = (event.message.content || event.message.viewCard?.title || "").trim();
-							if (preview) {
-								title = bot?.name ?? "Bot";
-								body = preview.slice(0, 180);
-								route = { kind: "bot", id: event.message.botId };
-							}
-						} else if (event.type === "group.message.created" && event.message.senderKind === "bot") {
-							const group = localBotStore?.getGroup(event.message.groupId);
-							const senderBot = event.message.senderBotId
-								? localBotStore?.getBot(event.message.senderBotId)
-								: null;
-							const senderLabel = senderBot?.name ?? "Bot";
-							const preview = (event.message.content || event.message.viewCard?.title || "").trim();
-							if (preview) {
-								title = group ? `${group.name} · ${senderLabel}` : senderLabel;
-								body = preview.slice(0, 180);
-								route = { kind: "group", id: event.message.groupId };
-							}
+				} else if (event.type === "group.message.created" && event.message.senderKind === "bot") {
+					const group = localBotStore?.getGroup(event.message.groupId);
+					const senderBot = event.message.senderBotId ? localBotStore?.getBot(event.message.senderBotId) : null;
+					const senderLabel = senderBot?.name ?? "Bot";
+					const preview = (event.message.content || event.message.viewCard?.title || "").trim();
+					if (preview) {
+						title = group ? `${group.name} · ${senderLabel}` : senderLabel;
+						body = preview.slice(0, 180);
+						route = { kind: "group", id: event.message.groupId };
+					}
+				}
+				if (title) {
+					const notification = new Notification({ title, body });
+					notification.on("click", () => {
+						let win = windowManager.getTargetWindow();
+						let freshlySpawned = false;
+						if (!win || win.isDestroyed()) {
+							win = spawnWindow();
+							freshlySpawned = true;
 						}
-						if (title) {
-							const notification = new Notification({ title, body });
-							notification.on("click", () => {
-								let win = windowManager.getTargetWindow();
-								let freshlySpawned = false;
-								if (!win || win.isDestroyed()) {
-									win = spawnWindow();
-									freshlySpawned = true;
-								}
-								if (!win || win.isDestroyed()) return;
-								if (win.isMinimized()) win.restore();
-								win.show();
-								win.focus();
-								if (route && !win.webContents.isDestroyed()) {
-									const targetRoute = route;
-									if (freshlySpawned && win.webContents.isLoading()) {
-										win.webContents.once("did-finish-load", () => {
-											if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
-												win.webContents.send(IPC_EVENTS.BOT_OPEN_TARGET, targetRoute);
-											}
-										});
-									} else {
+						if (!win || win.isDestroyed()) return;
+						if (win.isMinimized()) win.restore();
+						win.show();
+						win.focus();
+						if (route && !win.webContents.isDestroyed()) {
+							const targetRoute = route;
+							if (freshlySpawned && win.webContents.isLoading()) {
+								win.webContents.once("did-finish-load", () => {
+									if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
 										win.webContents.send(IPC_EVENTS.BOT_OPEN_TARGET, targetRoute);
 									}
-								}
-							});
-							notification.show();
-						}
-					}
-				},
-				getProcessMetrics: pid => {
-					try {
-						const metric = app.getAppMetrics().find(entry => entry.pid === pid);
-						if (!metric) return null;
-						const cpuPercent =
-							typeof metric.cpu?.percentCPUUsage === "number" && Number.isFinite(metric.cpu.percentCPUUsage)
-								? Math.round(metric.cpu.percentCPUUsage * 10) / 10
-								: null;
-						const memoryUsageMb =
-							typeof metric.memory?.workingSetSize === "number" && Number.isFinite(metric.memory.workingSetSize)
-								? Math.round((metric.memory.workingSetSize / 1024) * 10) / 10
-								: null;
-						return { cpuPercent, memoryUsageMb };
-					} catch {
-						return null;
-					}
-				},
-				ompEcosystem: {
-					runGuiRpc: async (command, timeoutMs) => {
-						for (const win of windowManager.getAllWindows()) {
-							if (win.isDestroyed()) continue;
-							const sc = sidecarPool.sidecarForWindow(win);
-							if (sc && sc.status === "ready" && sc.rpcClient) {
-								return await sc.rpcClient.command(command, timeoutMs);
+								});
+							} else {
+								win.webContents.send(IPC_EVENTS.BOT_OPEN_TARGET, targetRoute);
 							}
 						}
-						return null;
-					},
-					reloadGuiSidecars: async () => {
-						const seen = new Set<SidecarManager>();
-						const tasks: Array<Promise<unknown>> = [];
-						for (const win of windowManager.getAllWindows()) {
-							if (win.isDestroyed()) continue;
-							const sc = sidecarPool.sidecarForWindow(win);
-							if (sc && !seen.has(sc) && sc.status === "ready" && sc.rpcClient) {
-								seen.add(sc);
-								tasks.push(sc.rpcClient.command({ type: "reload_plugins" }, 20_000).catch(() => null));
-							}
-						}
-						await Promise.all(tasks);
-					},
-					fetchStats: async (endpoint, params) => {
-						if (!statsClient.port && statsServer) {
-							statsServer.ensureRunning();
-						}
-						return await statsClient.fetch(endpoint, params);
-					},
-					listSessions: scope => sessionIndex.list(scope ?? "global"),
-					searchConversations: (query, cwd) => {
-						if (!conversationIndex) {
-							return Promise.resolve({ results: [], indexed: 0, indexing: null, unavailable: true });
-						}
-						return conversationIndex.searchFresh(query, { cwd: cwd ?? null });
-					},
-					searchSessionContent: (query, paths) => sessionIndex.searchContent(query, paths),
-					sessionsDir: sessionIndex.sessionsDir,
-					openExternalUrl: url => {
-						if (typeof url !== "string" || /[\x00-\x1f\x7f]/.test(url)) return;
-						try {
-							const parsed = new URL(url);
-							if (parsed.protocol === "https:" || parsed.protocol === "http:") {
-								void shell.openExternal(parsed.href).catch(() => {});
-							}
-						} catch {
-							// Ignore invalid external URLs from ecosystem tools.
-						}
-					},
-				},
-			});
-			localBotRuntime.init();
-			const composeCandidate = [
-				join(process.resourcesPath, "bot-host", "compose.yml"),
-				join(app.getAppPath(), "src", "main", "bot-host", "compose.yml"),
-				join(process.cwd(), "src", "main", "bot-host", "compose.yml"),
-				join(process.cwd(), "packages", "gui", "src", "main", "bot-host", "compose.yml"),
-			].find(candidate => existsSync(candidate));
-			localDocker = new LocalDockerManager(
-				userData,
-				composeCandidate ?? join(process.resourcesPath, "bot-host", "compose.yml"),
-				{ getProxyEnv: resolveProxyEnvForSpawn },
-			);
-			const installerCandidate = [
-				join(process.resourcesPath, "bot-host", "install-bot-host.sh"),
-				join(app.getAppPath(), "scripts", "install-bot-host.sh"),
-				join(process.cwd(), "scripts", "install-bot-host.sh"),
-				join(process.cwd(), "packages", "gui", "scripts", "install-bot-host.sh"),
-			].find(candidate => existsSync(candidate));
-			remoteDeployer = new SshBotDeployer({
-				installerScriptPath: installerCandidate ?? join(process.resourcesPath, "bot-host", "install-bot-host.sh"),
-				onProgress: progress => {
-					for (const win of windowManager.getAllWindows()) {
-						if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
-							win.webContents.send(IPC_EVENTS.BOT_DEPLOY_PROGRESS, progress);
-						}
-					}
-				},
-			});
-		} catch (error) {
-			writeRuntimeLog({ source: "local-bots", ...errorMessage(error) });
-			localBotRuntime = null;
-			localBotStore?.close();
-			localBotStore = null;
-		}
+					});
+					notification.show();
+				}
+			}
+		};
 
-		// Register all handlers and sidecar listeners before loading the renderer.
+		let botsReadyPromise: Promise<LocalBotRuntime | null> | null = null;
+		const ensureBotsReady = (): Promise<LocalBotRuntime | null> => {
+			if (botsReadyPromise) return botsReadyPromise;
+			if (mainTeardownDone) return Promise.resolve(null);
+			botsReadyPromise = Promise.resolve().then(() => {
+				if (mainTeardownDone) return null;
+				try {
+					const userData = app.getPath("userData");
+					localBotStore = new LocalBotStore(join(userData, "local-bots.db"));
+					const coalescer = new BotEventCoalescer(deliverBotEvent, {
+						isBackgrounded: () =>
+							!windowManager
+								.getAllWindows()
+								.some(win => !win.isDestroyed() && !win.webContents.isDestroyed() && isWindowShown(win)),
+					});
+					botEventCoalescer = coalescer;
+					const runtime = new LocalBotRuntime({
+						store: localBotStore,
+						workRoot: join(userData, "bot-workspaces"),
+						sessionRoot: join(userData, "bot-sessions"),
+						memoryRoot: join(userData, "bot-memory"),
+						createSidecar: spec =>
+							new SidecarManager({
+								binaryPath: bundledOmp ?? "",
+								packaged: app.isPackaged,
+								sourceCli: sourceCli ?? undefined,
+								cwd: spec.cwd,
+								kind: "agent",
+								fresh: spec.fresh,
+								runPolicy: {
+									flags: spec.flags,
+									deny: {
+										names: {
+											"--config": true,
+											"--session-dir": true,
+											"--approval-mode": true,
+											"--append-system-prompt": true,
+											"--system-prompt": true,
+											"--continue": true,
+											"--yolo": true,
+											"--auto-approve": true,
+											...(spec.flags.includes("--model") ? { "--model": true } : {}),
+										},
+										withValue: {
+											"--config": true,
+											"--session-dir": true,
+											"--approval-mode": true,
+											"--append-system-prompt": true,
+											"--system-prompt": true,
+											...(spec.flags.includes("--model") ? { "--model": true } : {}),
+										},
+									},
+								},
+								proxyEnv: resolveProxyEnvForSpawn,
+								shellEnv: shellSpawnEnv,
+								reportFailure: reportSidecarFailure,
+							}),
+						emit: event => coalescer.push(event),
+						getProcessMetrics: pid => {
+							try {
+								const metric = app.getAppMetrics().find(entry => entry.pid === pid);
+								if (!metric) return null;
+								const cpuPercent =
+									typeof metric.cpu?.percentCPUUsage === "number" &&
+									Number.isFinite(metric.cpu.percentCPUUsage)
+										? Math.round(metric.cpu.percentCPUUsage * 10) / 10
+										: null;
+								const memoryUsageMb =
+									typeof metric.memory?.workingSetSize === "number" &&
+									Number.isFinite(metric.memory.workingSetSize)
+										? Math.round((metric.memory.workingSetSize / 1024) * 10) / 10
+										: null;
+								return { cpuPercent, memoryUsageMb };
+							} catch {
+								return null;
+							}
+						},
+						ompEcosystem: {
+							runGuiRpc: async (command, timeoutMs) => {
+								for (const win of windowManager.getAllWindows()) {
+									if (win.isDestroyed()) continue;
+									const sc = sidecarPool.sidecarForWindow(win);
+									if (sc && sc.status === "ready" && sc.rpcClient) {
+										return await sc.rpcClient.command(command, timeoutMs);
+									}
+								}
+								return null;
+							},
+							reloadGuiSidecars: async () => {
+								const seen = new Set<SidecarManager>();
+								const tasks: Array<Promise<unknown>> = [];
+								for (const win of windowManager.getAllWindows()) {
+									if (win.isDestroyed()) continue;
+									const sc = sidecarPool.sidecarForWindow(win);
+									if (sc && !seen.has(sc) && sc.status === "ready" && sc.rpcClient) {
+										seen.add(sc);
+										tasks.push(sc.rpcClient.command({ type: "reload_plugins" }, 20_000).catch(() => null));
+									}
+								}
+								await Promise.all(tasks);
+							},
+							fetchStats: async (endpoint, params) => {
+								if (!statsClient.port && statsServer) {
+									const server = statsServer;
+									const verdict = server.ensureRunning();
+									if (verdict !== "exhausted" && !statsClient.port) {
+										const { promise, resolve } = Promise.withResolvers<void>();
+										const onSettled = () => resolve();
+										const timer = setTimeout(onSettled, 8_000);
+										timer.unref?.();
+										server.once("ready", onSettled);
+										server.once("exit", onSettled);
+										try {
+											if (!statsClient.port) await promise;
+										} finally {
+											clearTimeout(timer);
+											server.off("ready", onSettled);
+											server.off("exit", onSettled);
+										}
+									}
+								}
+								if (!statsClient.port) {
+									throw new Error("The bundled stats server is not ready.");
+								}
+								statsServer?.touchActivity();
+								return await statsClient.fetch(endpoint, params);
+							},
+							listSessions: scope => sessionIndex.list(scope ?? "global"),
+							searchConversations: async (query, cwd) => {
+								const index = await ensureConversationIndex();
+								if (!index) {
+									return { results: [], indexed: 0, indexing: null, unavailable: true };
+								}
+								return index.searchFresh(query, { cwd: cwd ?? null });
+							},
+							searchSessionContent: (query, paths) => sessionIndex.searchContent(query, paths),
+							sessionsDir: sessionIndex.sessionsDir,
+							openExternalUrl: url => {
+								if (typeof url !== "string" || /[\x00-\x1f\x7f]/.test(url)) return;
+								try {
+									const parsed = new URL(url);
+									if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+										void shell.openExternal(parsed.href).catch(() => {});
+									}
+								} catch {
+									// Ignore invalid external URLs from ecosystem tools.
+								}
+							},
+						},
+					});
+					runtime.init();
+					localBotRuntime = runtime;
+					const composeCandidate = [
+						join(process.resourcesPath, "bot-host", "compose.yml"),
+						join(app.getAppPath(), "src", "main", "bot-host", "compose.yml"),
+						join(process.cwd(), "src", "main", "bot-host", "compose.yml"),
+						join(process.cwd(), "packages", "gui", "src", "main", "bot-host", "compose.yml"),
+					].find(candidate => existsSync(candidate));
+					localDocker = new LocalDockerManager(
+						userData,
+						composeCandidate ?? join(process.resourcesPath, "bot-host", "compose.yml"),
+						{ getProxyEnv: resolveProxyEnvForSpawn },
+					);
+					const installerCandidate = [
+						join(process.resourcesPath, "bot-host", "install-bot-host.sh"),
+						join(app.getAppPath(), "scripts", "install-bot-host.sh"),
+						join(process.cwd(), "scripts", "install-bot-host.sh"),
+						join(process.cwd(), "packages", "gui", "scripts", "install-bot-host.sh"),
+					].find(candidate => existsSync(candidate));
+					remoteDeployer = new SshBotDeployer({
+						installerScriptPath:
+							installerCandidate ?? join(process.resourcesPath, "bot-host", "install-bot-host.sh"),
+						onProgress: progress => {
+							for (const win of windowManager.getAllWindows()) {
+								if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+									win.webContents.send(IPC_EVENTS.BOT_DEPLOY_PROGRESS, progress);
+								}
+							}
+						},
+					});
+					return runtime;
+				} catch (error) {
+					writeRuntimeLog({ source: "local-bots", ...errorMessage(error) });
+					botEventCoalescer?.dispose();
+					botEventCoalescer = null;
+					localBotRuntime = null;
+					localBotStore?.close();
+					localBotStore = null;
+					return null;
+				}
+			});
+			return botsReadyPromise;
+		};
+
+		sidecarPool.uiResponder = (sidecar, request) => schedulerHost?.answerToolPrompt(sidecar, request) ?? false;
+		sidecarPool.sidecarLifecycle = {
+			ready: tab => {
+				if (tab.kind === "agent") void host.link(tab);
+				if (schedulerHost) schedulerHost.tabReady(tab);
+				else void ensureSchedulerReady().then(sh => sh?.tabReady(tab));
+			},
+			down: tabId => {
+				host.unlink(tabId);
+			},
+			released: tabId => host.release(tabId),
+		};
+
+		// Register all IPC handlers (including deferred scheduler/bot/search proxies)
+		// BEFORE loading the renderer so millisecond-1 requests never fail.
+		unregisterSchedulerIpc = registerDeferredSchedulerIpc(ensureSchedulerReady);
 		registerIpcHandlers({
 			sidecarPool,
 			browserHost: host,
 			sessionIndex,
 			statsClient,
 			statsRestart: () => statsServer?.ensureRunning() ?? "exhausted",
+			statsTouch: () => statsServer?.touchActivity(),
 			logWatcher,
 			memoryWatcher,
 			customThemesWatcher,
-			conversationIndex,
+			conversationIndex: null,
+			ensureConversationIndex,
+			getConversationIndex: () => conversationIndex,
 			windowManager,
 			benchmarkBinaryPath: bundledOmp,
 			benchmarkEnv: async () =>
@@ -803,15 +951,84 @@ if (gotLock) {
 				}),
 			proxyEnv: resolveProxyEnvForSpawn,
 			proxyWarnings: async () => (await resolveProxy()).dropped,
+			invalidateProxyCache,
 			spawnWindow,
 			initialCwd: resolveInitialCwd,
-			schedulerHost,
-			localBots: localBotRuntime,
-			localDocker,
-			remoteDeployer,
+			schedulerHost: null,
+			ensureSchedulerReady,
+			getSchedulerHost: () => schedulerHost,
+			localBots: null,
+			ensureBotsReady,
+			localDocker: null,
+			getLocalDocker: () => localDocker,
+			remoteDeployer: null,
+			getRemoteDeployer: () => remoteDeployer,
 			ensurePrivateProxyBypass: ensureSessionBypassesPrivateNetworks,
 		});
-		schedulerHost?.start();
+
+		// /record: renderer getDisplayMedia resolves to the window that asked, so a
+		// recording always captures the window the user is looking at (no picker).
+		void ensureSessionBypassesPrivateNetworks();
+		session.defaultSession.setDisplayMediaRequestHandler((request, callback) => {
+			void desktopCapturer.getSources({ types: ["window"] }).then(
+				sources => {
+					const contents = request.frame ? webContents.fromFrame(request.frame) : null;
+					const owner = contents ? BrowserWindow.fromWebContents(contents) : null;
+					const ownerTitle = owner && !owner.isDestroyed() ? owner.getTitle() : null;
+					const source = (ownerTitle ? sources.find(entry => entry.name === ownerTitle) : undefined) ?? sources[0];
+					callback(source ? { video: source } : {});
+				},
+				() => callback({}),
+			);
+		});
+
+		// Flush buffered bot deltas immediately whenever any window is restored or shown.
+		app.on("browser-window-created", (_event, win) => {
+			const flushBotDeltas = () => {
+				if (!win.isDestroyed()) botEventCoalescer?.flushNow();
+			};
+			win.on("restore", flushBotDeltas);
+			win.on("show", flushBotDeltas);
+		});
+
+		// Create the primary BrowserWindow + active tab sidecar FIRST before
+		// initializing heavy SQLite stores and filesystem watchers.
+		const savedLayouts = explicitStartupCwd ? [] : readSavedTabLayouts();
+		const primaryWin = spawnWindow(explicitStartupCwd, undefined, undefined, savedLayouts);
+		if (!explicitStartupCwd) {
+			for (const layout of savedLayouts.slice(1)) spawnWindowWithLayout(layout);
+		}
+
+		// Yield one turn so window creation + active sidecar spawn are already in
+		// flight, then bring up watchers and SQLite-backed subsystems incrementally.
+		const deferredSteps: Array<() => void> = [
+			() => {
+				sessionIndex.start();
+				memoryWatcher?.start();
+				void customThemesWatcher
+					?.start()
+					.catch(error => writeRuntimeLog({ source: "main-process", ...errorMessage(error) }));
+			},
+			() => {
+				void ensureSchedulerReady();
+			},
+			() => {
+				void ensureConversationIndex();
+			},
+			() => {
+				void ensureBotsReady();
+			},
+		];
+		const runNextDeferredStep = (index: number): void => {
+			if (mainTeardownDone || index >= deferredSteps.length) return;
+			deferredInitImmediate = setImmediate(() => {
+				deferredInitImmediate = null;
+				if (mainTeardownDone) return;
+				deferredSteps[index]!();
+				runNextDeferredStep(index + 1);
+			});
+		};
+		runNextDeferredStep(0);
 
 		// System-wide show/hide (⇧⌘O unless the user changed or turned it off in
 		// Settings → Keyboard shortcuts): toggle the focused window, else show the
@@ -833,40 +1050,49 @@ if (gotLock) {
 				destroyQuickLauncher();
 			}
 		});
-		sessionIndex.start();
-		void logWatcher.start().catch(error => writeRuntimeLog({ source: "main-process", ...errorMessage(error) }));
-		memoryWatcher.start();
-		void customThemesWatcher
-			.start()
-			.catch(error => writeRuntimeLog({ source: "main-process", ...errorMessage(error) }));
-		// /record: renderer getDisplayMedia resolves to the window that asked, so a
-		// recording always captures the window the user is looking at (no picker).
-		void ensureSessionBypassesPrivateNetworks();
-		session.defaultSession.setDisplayMediaRequestHandler((request, callback) => {
-			void desktopCapturer.getSources({ types: ["window"] }).then(
-				sources => {
-					const contents = request.frame ? webContents.fromFrame(request.frame) : null;
-					const owner = contents ? BrowserWindow.fromWebContents(contents) : null;
-					const ownerTitle = owner && !owner.isDestroyed() ? owner.getTitle() : null;
-					const source = (ownerTitle ? sources.find(entry => entry.name === ownerTitle) : undefined) ?? sources[0];
-					callback(source ? { video: source } : {});
-				},
-				() => callback({}),
-			);
-		});
-		// Read sessions into the search index in the background; searches top it up.
-		conversationIndex
-			?.refresh()
-			.catch(error => writeRuntimeLog({ source: "conversation-index", ...errorMessage(error) }));
-		// Read before the first window restores: every tab change rewrites the store,
-		// so a later read would only see the just-restored primary window.
-		const savedLayouts = readSavedTabLayouts();
-		spawnWindow(explicitStartupCwd);
-		// A bare launch restores the saved session in full. The window above carries
-		// layout[0]; these are the secondary windows whose tabs used to be dropped at
-		// relaunch. An argv cwd is an explicit "open this", not a restore.
-		if (!explicitStartupCwd) {
-			for (const layout of savedLayouts.slice(1)) spawnWindowWithLayout(layout);
+
+		// Defer LogWatcher startup and background conversation indexing until AFTER
+		// the primary window finishes loading/showing so cold boot focuses 100% on
+		// first paint + active sidecar. Opening LogPanel early also starts LogWatcher
+		// on demand via `LOG_SNAPSHOT`.
+		const startDeferredLogWatcher = (): void => {
+			if (mainTeardownDone) return;
+			void logWatcher
+				.ensureStarted()
+				.catch(error => writeRuntimeLog({ source: "main-process", ...errorMessage(error) }));
+		};
+		const scheduleDeferredIndexRefresh = (delayMs: number): void => {
+			if (deferredIndexRefreshTimer !== null || mainTeardownDone) return;
+			deferredIndexRefreshTimer = setTimeout(() => {
+				deferredIndexRefreshTimer = null;
+				if (mainTeardownDone) return;
+				startDeferredLogWatcher();
+				void ensureConversationIndex().then(index =>
+					index
+						?.refresh()
+						.catch(error => writeRuntimeLog({ source: "conversation-index", ...errorMessage(error) })),
+				);
+			}, delayMs);
+			deferredIndexRefreshTimer.unref?.();
+		};
+		if (primaryWin && !primaryWin.isDestroyed()) {
+			let windowShownHandled = false;
+			const onPrimaryShown = (): void => {
+				if (windowShownHandled) return;
+				windowShownHandled = true;
+				startDeferredLogWatcher();
+				if (deferredIndexRefreshTimer !== null) {
+					clearTimeout(deferredIndexRefreshTimer);
+					deferredIndexRefreshTimer = null;
+				}
+				scheduleDeferredIndexRefresh(1_500);
+			};
+			primaryWin.once("show", onPrimaryShown);
+			primaryWin.webContents.once("did-finish-load", onPrimaryShown);
+			// Fallback if launched hidden/minimized.
+			scheduleDeferredIndexRefresh(5_000);
+		} else {
+			scheduleDeferredIndexRefresh(2_500);
 		}
 
 		// Tray, menu, deep links, updater
@@ -874,9 +1100,6 @@ if (gotLock) {
 		createMenu(windowManager, spawnWindow, host);
 		setupDeepLinks(windowManager, spawnWindow);
 		setupUpdater();
-
-		// Probe stats server (non-blocking)
-		statsClient.probe().catch(() => {});
 	});
 
 	// macOS: reveal hidden windows or re-create a window on dock click
@@ -900,9 +1123,10 @@ if (gotLock) {
 		}
 	});
 
-	// Release system-wide shortcuts cleanly on exit.
+	// Release system-wide shortcuts and flush any pending debounced prefs cleanly on exit.
 	app.on("will-quit", () => {
 		globalShortcut.unregisterAll();
+		flushAllPrefsCachesSync();
 	});
 
 	// Cleanup on quit, behind the "sessions are still working" confirmation: ⌘Q

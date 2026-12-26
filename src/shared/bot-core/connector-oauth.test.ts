@@ -277,4 +277,53 @@ describe("ConnectorOAuthTracker", () => {
 			"https://slack.com/oauth/v2_user/authorize?client_id=123",
 		);
 	});
+
+	it("reports hasActiveForBot across pending inputs, recent open_url, active reauth, and TTL expiry", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-12-25T10:00:00Z"));
+		const { tracker } = createHarness();
+		const transport: FakeTransport = { name: "sidecar-a" };
+
+		expect(tracker.hasActiveForBot("bot-a")).toBe(false);
+
+		tracker.handleExtensionUi("bot-a", transport, {
+			type: "extension_ui_request",
+			id: "open-1",
+			method: "open_url",
+			url: "https://auth.example.com/start",
+		});
+		expect(tracker.hasActiveForBot("bot-a")).toBe(true);
+		expect(tracker.hasActiveForBot("bot-b")).toBe(false);
+
+		tracker.handleExtensionUi("bot-a", transport, {
+			type: "extension_ui_request",
+			id: "input-1",
+			method: "input",
+			title: "OAuth code",
+			authCodeFor: "open-1",
+		});
+		expect(tracker.hasActiveForBot("bot-a")).toBe(true);
+
+		expect(tracker.submit("input-1", "code-123", "bot-a")).toEqual({ ok: true });
+		expect(tracker.hasActiveForBot("bot-a")).toBe(false);
+
+		// Active reauth marks the bot active until completion.
+		const gate = Promise.withResolvers<{ ok: boolean }>();
+		const run = tracker.withReauthTracking("bot-a", "github", () => gate.promise);
+		expect(tracker.hasActiveForBot("bot-a")).toBe(true);
+		gate.resolve({ ok: true });
+		await run;
+		expect(tracker.hasActiveForBot("bot-a")).toBe(false);
+
+		// Expired open_url / pending entries stop reporting active after TTL.
+		tracker.handleExtensionUi("bot-a", transport, {
+			type: "extension_ui_request",
+			id: "open-expire",
+			method: "open_url",
+			url: "https://auth.example.com/expire",
+		});
+		expect(tracker.hasActiveForBot("bot-a")).toBe(true);
+		vi.advanceTimersByTime(16 * 60_000);
+		expect(tracker.hasActiveForBot("bot-a")).toBe(false);
+	});
 });

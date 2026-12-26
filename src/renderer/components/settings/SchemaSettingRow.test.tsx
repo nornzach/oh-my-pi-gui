@@ -10,6 +10,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SettingEntry, SidecarStatusPayload } from "../../../shared/rpc-types";
 import { I18nProvider } from "../../lib/i18n";
+import { useModelStore } from "../../stores/model";
 import { setFocusedSessionRuntime } from "../../stores/session-runtime-context";
 import { useSettingsRestartStore } from "../../stores/settings-restart";
 import { SchemaSettingRow } from "./SchemaSettingRow";
@@ -89,7 +90,9 @@ beforeEach(() => {
 afterEach(async () => {
 	await act(async () => root.unmount());
 	container.remove();
+	while (document.body.firstChild) document.body.removeChild(document.body.firstChild);
 	setSetting.mockReset();
+	useModelStore.getState().reset();
 	setFocusedSessionRuntime(null);
 	useSettingsRestartStore.setState({ byTab: {} });
 });
@@ -240,5 +243,82 @@ describe("SchemaSettingRow save outcome", () => {
 		);
 
 		expect((container as unknown as Element).querySelector("textarea")).not.toBeNull();
+	});
+
+	it("renders ModelValueSelect for spotlight.model with both schema presets and live catalog models, and clears RecordKvEditor keys (#141)", async () => {
+		const liveModels = [
+			{ provider: "anthropic", id: "claude-opus-4-6", name: "Claude Opus 4.6" },
+			{ provider: "openai", id: "gpt-5.4", name: "GPT 5.4" },
+		];
+		(window as unknown as { omp: { rpc: Record<string, unknown> } }).omp.rpc.command = vi.fn(async () => ({
+			type: "response",
+			command: "get_available_models",
+			success: true,
+			data: {
+				models: liveModels,
+				discoveryStates: [],
+				refreshPending: false,
+				generation: 1,
+			},
+		}));
+		useModelStore.setState({ availableModels: liveModels, catalogGeneration: 1 });
+
+		// 1. spotlight.model has both static schema options (`default`) and a `.model` suffix:
+		// opening its ModelValueSelect must display BOTH `default` AND the live catalog models!
+		await mount(
+			entry({
+				path: "spotlight.model",
+				label: "Spotlight Model",
+				type: "string",
+				value: "",
+				default: "",
+				options: [{ value: "default", label: "Default" }],
+			}),
+			"",
+		);
+		const spotlightTrigger = (container as unknown as Element).querySelector(
+			'button[aria-haspopup="listbox"]',
+		) as HTMLButtonElement | null;
+		expect(spotlightTrigger).not.toBeNull();
+		expect((container as unknown as Element).querySelector("select")).toBeNull();
+
+		await act(async () => {
+			spotlightTrigger?.click();
+		});
+		const optionTexts = [...document.body.querySelectorAll('button[role="option"]')].map(el => el.textContent ?? "");
+		expect(optionTexts.some(text => text.includes("default"))).toBe(true);
+		expect(optionTexts.some(text => text.includes("anthropic/claude-opus-4-6"))).toBe(true);
+		expect(optionTexts.some(text => text.includes("openai/gpt-5.4"))).toBe(true);
+
+		// 2. compaction.modelThresholds is a model-keyed record: clicking Clear inside an existing key's
+		// ModelValueSelect must delete that key and commit the updated record `{}`!
+		setSetting.mockResolvedValue({ success: true, data: { value: {}, provenance: { layers: ["global"] } } });
+		await act(async () => root.unmount());
+		container.remove();
+		await mount(
+			entry({
+				path: "compaction.modelThresholds",
+				label: "Model Thresholds",
+				type: "record",
+				value: { "openai/gpt-5": 120000 },
+				default: {},
+			}),
+			{ "openai/gpt-5": 120000 },
+		);
+		const keyTrigger = (container as unknown as Element).querySelector(
+			'button[aria-haspopup="listbox"]',
+		) as HTMLButtonElement | null;
+		expect(keyTrigger).not.toBeNull();
+		await act(async () => {
+			keyTrigger?.click();
+		});
+		const clearBtn = [...document.body.querySelectorAll("[data-floating-portal] button")].find(el =>
+			(el.textContent ?? "").includes("Clear"),
+		) as HTMLButtonElement | undefined;
+		expect(clearBtn).toBeDefined();
+		await act(async () => {
+			clearBtn?.click();
+		});
+		expect(setSetting).toHaveBeenCalledWith("compaction.modelThresholds", {});
 	});
 });

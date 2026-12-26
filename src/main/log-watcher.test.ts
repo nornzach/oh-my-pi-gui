@@ -47,3 +47,29 @@ test("a day-old log holds no watch handle, and a new write still reaches the vie
 		await fs.rm(directory, { recursive: true, force: true });
 	}
 });
+
+test("ensureStarted() discovers many dated logs concurrently and is idempotent", async () => {
+	const directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-log-batch-"));
+	const twoDaysAgo = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+	await Promise.all(
+		Array.from({ length: 24 }, async (_, idx) => {
+			const file = path.join(directory, `omp.2026-01-${String(idx + 1).padStart(2, "0")}.log`);
+			await fs.writeFile(file, "old line\n");
+			await fs.utimes(file, twoDaysAgo, twoDaysAgo);
+		}),
+	);
+	const active = path.join(directory, "omp.active.log");
+	await fs.writeFile(active, "boot\n");
+	const watcher = new LogWatcher(directory);
+	try {
+		expect(watcher.isRunning).toBe(false);
+		await Promise.all([watcher.ensureStarted(), watcher.ensureStarted()]);
+		expect(watcher.isRunning).toBe(true);
+		await fs.appendFile(active, "[info] ready\n");
+		await expect.poll(() => watcher.getBuffer(), { timeout: 3000 }).toEqual(["[info] ready"]);
+	} finally {
+		watcher.stop();
+		expect(watcher.isRunning).toBe(false);
+		await fs.rm(directory, { recursive: true, force: true });
+	}
+});

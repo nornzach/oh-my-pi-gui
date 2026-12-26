@@ -1,7 +1,9 @@
+import { EventEmitter } from "node:events";
+import type { FSWatcher, Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { IpcMemoryChange } from "../shared/ipc-types";
 import { MemoryWatcher } from "./memory-watcher";
 
@@ -103,5 +105,83 @@ describe("MemoryWatcher", () => {
 		await new Promise(resolve => setTimeout(resolve, 150));
 
 		expect(changes).toEqual([]);
+	});
+
+	it("checks containment before lstatSync during darwin startup replay and emits fallback refresh on null filename", async () => {
+		const root = await makeTempDir();
+		const skillsDir = path.join(root, "managed-skills");
+		const memBeta = path.join(root, "memories", "project-beta");
+		await fs.mkdir(skillsDir, { recursive: true });
+		await fs.mkdir(memBeta, { recursive: true });
+
+		const captured: { listener: ((eventType: string, filename: string | null) => void) | null } = { listener: null };
+		const fakeWatcher = Object.assign(new EventEmitter(), {
+			close: vi.fn(),
+			ref: vi.fn(),
+			unref: vi.fn(),
+		}) as unknown as FSWatcher;
+		const watchFn = vi.fn(
+			(_dir: unknown, _opts: unknown, listener: (eventType: string, filename: string | null) => void) => {
+				captured.listener = listener;
+				return fakeWatcher;
+			},
+		);
+		const lstatPaths: string[] = [];
+		const lstatSyncFn = vi.fn((targetPath: string) => {
+			lstatPaths.push(String(targetPath));
+			return {
+				isSymbolicLink: () => false,
+				isDirectory: () => false,
+				mtimeMs: Date.now() + 1000,
+			} as unknown as Stats;
+		});
+
+		const watcher = new MemoryWatcher(root, 20, {
+			watchFn: watchFn as never,
+			lstatSyncFn: lstatSyncFn as never,
+			platform: "darwin",
+		});
+		watchers.push(watcher);
+		const changes: IpcMemoryChange[] = [];
+		watcher.onChange = change => changes.push(change);
+
+		watcher.start();
+		expect(watchFn).toHaveBeenCalledOnce();
+		// Only startup symlink checks for managed-skills & memories should have called lstatSync so far.
+		lstatPaths.length = 0;
+
+		// Emit an event for an unrelated ~/.omp/agent file during the 500ms replay window: must NEVER call lstatSync.
+		captured.listener?.("change", path.join("sessions", "proj", "big.jsonl"));
+		expect(lstatPaths).toEqual([]);
+
+		// Emit a null filename event: must schedule a conservative fallback refresh instead of returning early.
+		captured.listener?.("rename", null);
+		await expect.poll(() => changes.length, { timeout: 1000 }).toBe(1);
+		expect(changes[0]).toEqual({ skills: true, memoryRoots: ["project-beta"] });
+	});
+
+	it("falls back to chokidar when managed-skills or memories is a symlink and detects writes through the symlink", async () => {
+		const root = await makeTempDir();
+		const externalSkills = await makeTempDir();
+		const memoriesDir = path.join(root, "memories");
+		await fs.mkdir(memoriesDir, { recursive: true });
+		await fs.symlink(externalSkills, path.join(root, "managed-skills"));
+
+		const watchFn = vi.fn();
+		const watcher = new MemoryWatcher(root, 40, {
+			watchFn: watchFn as never,
+			platform: "darwin",
+		});
+		watchers.push(watcher);
+		const changes: IpcMemoryChange[] = [];
+		watcher.onChange = change => changes.push(change);
+
+		watcher.start();
+		// Native fs.watch must NOT be used when a watched root is a symlink.
+		expect(watchFn).not.toHaveBeenCalled();
+
+		await new Promise(resolve => setTimeout(resolve, 200));
+		await fs.writeFile(path.join(externalSkills, "linked-skill.md"), "hello symlink", "utf-8");
+		await expect.poll(() => changes.some(c => c.skills), { timeout: 4000 }).toBe(true);
 	});
 });

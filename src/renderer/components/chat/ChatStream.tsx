@@ -20,6 +20,7 @@ import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { useShallow } from "zustand/react/shallow";
 import type { RpcQueuedMessage } from "../../../shared/rpc-types";
 import { useDisplayPreference } from "../../lib/display-preferences";
+import { buildEditCandidates } from "../../lib/edit-candidates";
 import { describeError, describeProviderError } from "../../lib/errors";
 import { cx, formatClock, sanitizeToolText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -41,7 +42,6 @@ import { type ToolEntry, toolEntryKey, useToolsStore } from "../../stores/tools"
 import { TRANSCRIPT_FOCUS_TTL_MS, useTranscriptFocusStore } from "../../stores/transcript-focus";
 import { useUiStore } from "../../stores/ui";
 import { LongTaskStatus, PiLogo } from "../common";
-import { buildEditCandidates } from "../panels/DiffPanel";
 import { DiffStat } from "../panels/workspace-ui";
 import { ReadGroupCard } from "../tools/ReadGroupCard";
 import { ToolCard } from "../tools/ToolCard";
@@ -78,7 +78,7 @@ import { ThinkingBlock } from "./ThinkingBlock";
 import { TranscriptFindBar } from "./TranscriptFindBar";
 import { TranscriptLoading } from "./TranscriptLoading";
 import { TranscriptQuoteAction } from "./TranscriptQuoteAction";
-import { findRangesInRow, findTranscriptMatches, paintFindHighlights } from "./transcript-find";
+import { type FindMatch, findRangesInRow, findTranscriptMatches, paintFindHighlights } from "./transcript-find";
 import { useReadOnlyTranscript } from "./transcript-mode";
 import { foldWaitRuns, WaitRunContext } from "./wait-run";
 
@@ -138,12 +138,10 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 	const hasStreamingThinking = useMessagesStore(
 		s => isRenderableMessageText(s.streamingThinking) || s.streamingThinkingActive,
 	);
-	// Primitive-valued selector: the tools store replaces the whole Map on
-	// every tool event (including high-frequency partial results), so
-	// subscribing to the map itself re-rendered the whole transcript window
-	// per event. Only the boolean this row set cares about may re-render it.
+	// Primitive-valued selector with O(1) short-circuit on `liveToolCount === 0`:
+	// avoids scanning settled history tools on every event batch.
 	const hasLiveToolsForStream = useToolsStore(s => {
-		if (!streamingMessage) return false;
+		if (!streamingMessage || s.liveToolCount === 0) return false;
 		const streamStart = messageTimestampMs(streamingMessage);
 		for (const entry of s.activeTools.values()) {
 			if (!readOnly && isTodoTool(entry.toolName)) continue;
@@ -205,33 +203,42 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 		const visible = hiddenCount > 0 ? displayMessages.slice(hiddenCount) : displayMessages;
 		return foldWaitRuns(visible);
 	}, [displayMessages, hiddenCount]);
-	const historyRows = useMemo<HistoryRow[]>(() => {
-		const visible = foldedMessages;
-		const todos = readOnly ? undefined : new Set(failedTodos);
-		if (transcriptDetail === "compact") return buildHistoryRows(visible, "compact", processExpansion, todos);
-		if (!autoCollapseProcess) return groupReadRows(buildHistoryRows(visible, "full", processExpansion, todos));
-		if (!isStreaming || hasStreamingReply) return buildHistoryRows(visible, "compact", processExpansion, todos);
-		const boundary = visible.findLastIndex(message => {
+	const todosSet = useMemo(() => (readOnly ? undefined : new Set(failedTodos)), [readOnly, failedTodos]);
+	const settledSplitIndex = useMemo(() => {
+		if (transcriptDetail === "compact" || !autoCollapseProcess) return foldedMessages.length;
+		const boundary = foldedMessages.findLastIndex(message => {
 			if (message.role === "user") return true;
 			if (message.role !== "assistant") return false;
 			if (Array.isArray(message.content) && message.content.some(block => block.type === "toolCall")) return false;
 			return isRenderableMessageText(messageText(message));
 		});
-		const start = boundary < 0 ? 0 : boundary + (visible[boundary]?.role === "user" ? 0 : 1);
-		return [
-			...buildHistoryRows(visible.slice(0, start), "compact", processExpansion, todos),
-			...groupReadRows(buildHistoryRows(visible.slice(start), "full", processExpansion, todos)),
-		];
-	}, [
-		foldedMessages,
-		transcriptDetail,
-		processExpansion,
-		failedTodos,
-		readOnly,
-		autoCollapseProcess,
-		isStreaming,
-		hasStreamingReply,
-	]);
+		return boundary < 0 ? 0 : boundary + (foldedMessages[boundary]?.role === "user" ? 0 : 1);
+	}, [foldedMessages, transcriptDetail, autoCollapseProcess]);
+	// Memoize the settled prefix independently of `isStreaming` / `hasStreamingReply`
+	// so live-turn state toggles only recompute the trailing turn's rows.
+	const settledPrefixRows = useMemo<HistoryRow[]>(() => {
+		if (transcriptDetail === "compact")
+			return buildHistoryRows(foldedMessages, "compact", processExpansion, todosSet);
+		if (!autoCollapseProcess) {
+			return groupReadRows(buildHistoryRows(foldedMessages, "full", processExpansion, todosSet));
+		}
+		return buildHistoryRows(foldedMessages.slice(0, settledSplitIndex), "compact", processExpansion, todosSet);
+	}, [foldedMessages, settledSplitIndex, transcriptDetail, autoCollapseProcess, processExpansion, todosSet]);
+	const activeTailMessages = useMemo(
+		() =>
+			transcriptDetail !== "compact" && autoCollapseProcess && settledSplitIndex < foldedMessages.length
+				? foldedMessages.slice(settledSplitIndex)
+				: null,
+		[foldedMessages, settledSplitIndex, transcriptDetail, autoCollapseProcess],
+	);
+	const historyRows = useMemo<HistoryRow[]>(() => {
+		if (!activeTailMessages) return settledPrefixRows;
+		const tailRows =
+			!isStreaming || hasStreamingReply
+				? buildHistoryRows(activeTailMessages, "compact", processExpansion, todosSet)
+				: groupReadRows(buildHistoryRows(activeTailMessages, "full", processExpansion, todosSet));
+		return settledPrefixRows.length === 0 ? tailRows : [...settledPrefixRows, ...tailRows];
+	}, [settledPrefixRows, activeTailMessages, isStreaming, hasStreamingReply, processExpansion, todosSet]);
 
 	// What the latest run changed on disk, once it has settled: closes the turn
 	// with one line leading to the review drawer. Tool events stream in at a high
@@ -392,11 +399,22 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 	const starters = isChat ? CHAT_STARTERS : STARTERS;
 	// A fresh tab has no transcript to wait for: its start screen can show while
 	// the sidecar boots instead of a spinner on a blank page. A tab resuming a
-	// session keeps the spinner, so the start screen never flashes before history.
-	const tabHasHistory = useTabsStore(state =>
-		tabAwaitsTranscript(state.tabs.find(candidate => candidate.id === tabId)),
-	);
-	const awaitingTranscript = status === "starting" && (tabHasHistory || readOnly !== null);
+	// session keeps the spinner through both sidecar boot and the initial
+	// transcript hydrate so the empty landing page never flashes before history (#139).
+	const tabHasHistory = useTabsStore(state => {
+		const effectiveTabId = tabId ?? state.activeTabId;
+		return tabAwaitsTranscript(state.tabs.find(candidate => candidate.id === effectiveTabId));
+	});
+	const transcriptHydrated = useMessagesStore(state => state.transcriptHydrated);
+	const transcriptBackfilling = useMessagesStore(state => state.transcriptBackfilling);
+	const awaitingTranscript =
+		readOnly !== null
+			? status === "starting"
+			: (status === "starting" ||
+					status === "asleep" ||
+					status === "restarting" ||
+					(status === "ready" && !transcriptHydrated)) &&
+				tabHasHistory;
 
 	const virtualizer = useVirtualizer({
 		count: rows.length,
@@ -474,6 +492,33 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 		el.scrollTop = el.scrollHeight;
 	}, [pinned, rows.length, scrollToTail]);
 
+	// Preserve the reader's viewport offset when fast-tail backfill prepends
+	// earlier pages above the current reading position while unpinned.
+	const wasBackfillingRef = useRef(transcriptBackfilling);
+	const backfillScrollHeightRef = useRef<number | null>(null);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: totalSize and rows.length keep the pre-prepend scrollHeight snapshot fresh while backfilling.
+	useLayoutEffect(() => {
+		const el = parentRef.current;
+		if (transcriptBackfilling) {
+			if (el) backfillScrollHeightRef.current = el.scrollHeight;
+			wasBackfillingRef.current = true;
+			return;
+		}
+		if (wasBackfillingRef.current) {
+			wasBackfillingRef.current = false;
+			const prevScrollHeight = backfillScrollHeightRef.current;
+			backfillScrollHeightRef.current = null;
+			if (!viewRef.current.pinned && el && prevScrollHeight !== null) {
+				const delta = el.scrollHeight - prevScrollHeight;
+				if (delta > 0) {
+					gestureAnchorRef.current = null;
+					aimedEndRef.current = null;
+					el.scrollTop += delta;
+				}
+			}
+		}
+	}, [transcriptBackfilling, totalSize, rows.length]);
+
 	// Whether the tail belongs to the follower. An upward gesture is the only thing
 	// that revokes it: `pinned` carries the reader's intent, and the measured edge is
 	// the fallback for a stale unpinned flag from a restored view. Reading only the
@@ -513,6 +558,9 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 		const canvas = canvasRef.current;
 		if (!el || !canvas || typeof ResizeObserver === "undefined") return;
 		const observer = new ResizeObserver(() => {
+			if (wasBackfillingRef.current) {
+				backfillScrollHeightRef.current = el.scrollHeight;
+			}
 			if (userScrollIntentRef.current) return;
 			if (followsTail(el)) scrollToTail();
 		});
@@ -528,6 +576,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 	const lastAppended = useMessagesStore(s => s.lastAppended);
 	const liveAppendRef = useRef(lastAppended);
 	const entranceRef = useRef(createRowEntranceState(sessionId, rowKeys));
+	// biome-ignore lint/correctness/useExhaustiveDependencies: visibleRowIndex re-checks newly mounted virtualizer rows on scroll without scanning on every streaming token delta.
 	useLayoutEffect(() => {
 		const canvas = canvasRef.current;
 		if (!canvas) return;
@@ -550,7 +599,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 		});
 		liveAppendRef.current = lastAppended;
 		for (const key of claims) slots.get(key)?.classList.add("omp-row-arrive");
-	});
+	}, [sessionId, rowKeys, isStreaming, lastAppended, visibleRowIndex]);
 
 	// The row the reader is looking at, plus how far it sits from the top of the
 	// viewport. Row indices are stable while a transcript streams, so this survives
@@ -769,7 +818,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 			settleFocus(target.nonce);
 			return;
 		}
-		if (status !== "ready" || switchPending || messages.length === 0) return;
+		if (status !== "ready" || switchPending || transcriptBackfilling || messages.length === 0) return;
 		if (hiddenCount > 0 && displayMessages.slice(0, hiddenCount).some(m => m.entryId === target.entryId)) {
 			setPreCompactionOpen(true);
 			return;
@@ -792,6 +841,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 		sessionId,
 		status,
 		switchPending,
+		transcriptBackfilling,
 		messages.length,
 		hiddenCount,
 		foldedEntryIds,
@@ -837,9 +887,17 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 		findInputRef.current?.focus();
 		findInputRef.current?.select();
 	}, [findRequest, tabId, activeTabId]);
+	const findMatchesCacheRef = useRef<{ rows: Row[]; query: string; matches: FindMatch[] } | null>(null);
+	const resolveFindMatches = useCallback((targetRows: Row[], query: string): FindMatch[] => {
+		const cached = findMatchesCacheRef.current;
+		if (cached && cached.rows === targetRows && cached.query === query) return cached.matches;
+		const matches = findTranscriptMatches(targetRows, query);
+		findMatchesCacheRef.current = { rows: targetRows, query, matches };
+		return matches;
+	}, []);
 	const findMatches = useMemo(
-		() => (findOpen ? findTranscriptMatches(rows, findQuery) : []),
-		[findOpen, rows, findQuery],
+		() => (findOpen ? resolveFindMatches(rows, findQuery) : []),
+		[findOpen, rows, findQuery, resolveFindMatches],
 	);
 	const findCurrent = findMatches.length === 0 ? 0 : Math.min(findIndex, findMatches.length - 1);
 	const goToMatch = useCallback(
@@ -857,7 +915,8 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 	const changeFindQuery = (query: string) => {
 		setFindQuery(query);
 		// A new query starts from where the reader is, not from the top.
-		const matches = findTranscriptMatches(rows, query);
+		// Populates the cache ref so the ensuing render's `findMatches` memo reuses it without rescanning.
+		const matches = resolveFindMatches(rows, query);
 		const ahead = matches.findIndex(match => match.rowIndex >= visibleRowIndex);
 		const next = ahead === -1 ? 0 : ahead;
 		setFindIndex(next);
@@ -878,7 +937,11 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 		paintFindHighlights([], null, findPaneKey);
 		parentRef.current?.focus({ preventScroll: true });
 	};
-	// Repaint after every render while open: rows mount and unmount as the reader scrolls.
+	const virtualItems = virtualizer.getVirtualItems();
+	const visibleRangeKey =
+		virtualItems.length > 0 ? `${virtualItems[0]!.index}:${virtualItems[virtualItems.length - 1]!.index}` : "";
+	// Repaint only when find state, matches, mounted virtual range, or rows change.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: `visibleRangeKey` and `rows` track virtualized row mounts/updates.
 	useLayoutEffect(() => {
 		if (!findOpen) return;
 		const scroller = parentRef.current;
@@ -899,7 +962,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 				currentRange = ranges[Math.min(current.occurrence, ranges.length - 1)] ?? null;
 		}
 		paintFindHighlights(all, currentRange, findPaneKey);
-	});
+	}, [findOpen, findMatches, findCurrent, findQuery, findPaneKey, visibleRangeKey, rows]);
 	useEffect(() => () => paintFindHighlights([], null, findPaneKey), [findPaneKey]);
 
 	// Messages hydrate via hydrateSession (use-rpc-events) on sidecar ready —
@@ -986,7 +1049,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 						className="omp-transcript-canvas"
 						style={{ height: totalSize, position: "relative", width: "100%" }}
 					>
-						{virtualizer.getVirtualItems().map(item => {
+						{virtualItems.map(item => {
 							const row = rows[item.index];
 							if (!row) return null;
 							const rowKey = rowKeys[item.index] ?? String(item.key);

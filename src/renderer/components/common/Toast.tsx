@@ -13,6 +13,7 @@ import { useEffect, useLayoutEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useT } from "../../lib/i18n";
 import { type ToastVariant, useToastStore } from "../../stores/toast";
+import { activeWorkspacePage, useUiStore } from "../../stores/ui";
 
 const VARIANT_STYLES: Record<ToastVariant, { border: string; icon: string; Icon: typeof Info }> = {
 	info: { border: "border-l-(--omp-link)", icon: "text-(--omp-link)", Icon: Info },
@@ -29,19 +30,28 @@ const BANNERS = "[data-toast-clearance]";
 
 /** `right` offset that keeps the stack clear of the browser viewport, or null for the default column. */
 function stackRightOffset(): number | null {
-	const viewport = document.querySelector(".omp-browser-viewport")?.getBoundingClientRect();
-	if (!viewport || viewport.width === 0 || viewport.height === 0) return null;
-	const defaultLeft = window.innerWidth - STACK_GAP - STACK_WIDTH;
-	if (viewport.right <= defaultLeft || viewport.bottom <= STACK_TOP) return null;
-	if (viewport.left < STACK_WIDTH + STACK_GAP * 2) return null;
-	return window.innerWidth - viewport.left + STACK_GAP;
+	for (const viewportEl of document.querySelectorAll(".omp-browser-viewport")) {
+		if (viewportEl.closest("[inert]")) continue;
+		const viewport = viewportEl.getBoundingClientRect();
+		if (viewport.width === 0 || viewport.height === 0) continue;
+		const defaultLeft = window.innerWidth - STACK_GAP - STACK_WIDTH;
+		if (viewport.right <= defaultLeft || viewport.bottom <= STACK_TOP) continue;
+		if (viewport.left < STACK_WIDTH + STACK_GAP * 2) continue;
+		return window.innerWidth - viewport.left + STACK_GAP;
+	}
+	return null;
 }
 
 /** The default column's top, or just below the banners once they reach past it. */
 function stackTop(): number {
-	const banners = document.querySelector(BANNERS)?.getBoundingClientRect();
-	if (!banners || banners.height === 0) return STACK_TOP;
-	return Math.max(STACK_TOP, banners.bottom + STACK_GAP / 2);
+	let top = STACK_TOP;
+	for (const bannersEl of document.querySelectorAll(BANNERS)) {
+		if (bannersEl.closest("[inert]")) continue;
+		const banners = bannersEl.getBoundingClientRect();
+		if (banners.height === 0) continue;
+		top = Math.max(top, banners.bottom + STACK_GAP / 2);
+	}
+	return top;
 }
 
 export function ToastStack() {
@@ -49,6 +59,9 @@ export function ToastStack() {
 	const toasts = useToastStore(state => state.toasts);
 	const dismiss = useToastStore(state => state.dismiss);
 	const pruneExpired = useToastStore(state => state.pruneExpired);
+	const botsOpen = useUiStore(state => state.botsOpen);
+	const panelVisible = useUiStore(state => state.panelVisible);
+	const workspacePage = useUiStore(activeWorkspacePage);
 
 	const [right, setRight] = useState<number | null>(null);
 	const [top, setTop] = useState(STACK_TOP);
@@ -59,6 +72,7 @@ export function ToastStack() {
 		const timer = setInterval(pruneExpired, 500);
 		return () => clearInterval(timer);
 	}, [visible, pruneExpired]);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: botsOpen/panelVisible/workspacePage flip inert subtrees without firing ResizeObserver
 	useLayoutEffect(() => {
 		if (!visible) return;
 		const place = (): void => {
@@ -68,14 +82,14 @@ export function ToastStack() {
 		place();
 		window.addEventListener("resize", place);
 		// A banner can appear, or expand, while a toast is up.
-		const banners = document.querySelector(BANNERS);
-		const observer = banners && typeof ResizeObserver === "function" ? new ResizeObserver(place) : null;
-		if (banners) observer?.observe(banners);
+		const bannerEls = [...document.querySelectorAll(BANNERS)].filter(el => !el.closest("[inert]"));
+		const observer = bannerEls.length > 0 && typeof ResizeObserver === "function" ? new ResizeObserver(place) : null;
+		for (const el of bannerEls) observer?.observe(el);
 		return () => {
 			window.removeEventListener("resize", place);
 			observer?.disconnect();
 		};
-	}, [visible]);
+	}, [visible, botsOpen, panelVisible, workspacePage]);
 
 	if (!visible) return null;
 

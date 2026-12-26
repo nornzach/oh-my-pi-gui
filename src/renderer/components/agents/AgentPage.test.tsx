@@ -11,6 +11,7 @@ import {
 } from "../../stores/session-runtime-context";
 import type { SubagentsStore } from "../../stores/subagents";
 import { createTabRuntime } from "../../stores/tab-runtime";
+import { useTabsStore } from "../../stores/tabs";
 import { AgentBeside } from "./AgentBeside";
 import { AgentPage } from "./AgentPage";
 
@@ -32,9 +33,11 @@ let container: HTMLElement;
 let root: Root;
 
 afterEach(async () => {
+	vi.useRealTimers();
 	await act(async () => root?.unmount());
 	container?.remove();
 	deleteSessionRuntime("t-page");
+	useTabsStore.setState({ activeTabId: null, split: null, groups: [], tabs: [] });
 	Reflect.deleteProperty(window, "omp");
 });
 
@@ -196,5 +199,141 @@ describe("AgentPage & AgentBeside", () => {
 			keepOpen?.click();
 		});
 		expect(document.body.querySelector('[role="menu"]')).toBeNull();
+	});
+
+	it("polls get_subagents only when AgentPage belongs to an unfocused split pane, never when focused", async () => {
+		vi.useFakeTimers();
+		createTabRuntime("t-page");
+		sessionRuntimeStore<SubagentsStore>("t-page", "subagents")!
+			.getState()
+			.setSnapshots([
+				{ id: "agent-a", index: 0, agent: "scout", description: "Running", status: "running", lastUpdate: 1 },
+			]);
+		const commandForTab = vi.fn(async (_tabId: string, cmd: { type: string }) => {
+			if (cmd.type === "get_subagents") {
+				return {
+					type: "response",
+					command: "get_subagents",
+					success: true,
+					data: {
+						subagents: [
+							{
+								id: "agent-a",
+								index: 0,
+								agent: "scout",
+								description: "Running",
+								status: "parked",
+								lastUpdate: 2,
+							},
+						],
+					},
+				};
+			}
+			return {
+				type: "response",
+				command: cmd.type,
+				success: true,
+				data: { messages: [], nextByte: 0 },
+			};
+		});
+		Reflect.set(window, "omp", { rpc: { commandForTab } });
+
+		// Focused tab: AgentPage must NOT double-poll get_subagents.
+		useTabsStore.setState({ activeTabId: "t-page" });
+		container = document.createElement("div") as unknown as HTMLElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<SessionRuntimeProvider runtime={sessionRuntime("t-page")!}>
+						<AgentPage agentId="agent-a" tabId="t-page" />
+					</SessionRuntimeProvider>
+				</I18nProvider>,
+			);
+		});
+		await act(async () => {
+			vi.advanceTimersByTime(6_500);
+			await Promise.resolve();
+		});
+		const focusedPolls = commandForTab.mock.calls.filter(call => call[1]?.type === "get_subagents");
+		expect(focusedPolls).toHaveLength(0);
+
+		// Switch focus to another tab (unfocused split pane): fallback poll runs and updates status to parked.
+		await act(async () => {
+			useTabsStore.setState({ activeTabId: "t-other" });
+		});
+		await act(async () => {
+			vi.advanceTimersByTime(3_100);
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		const unfocusedPolls = commandForTab.mock.calls.filter(call => call[1]?.type === "get_subagents");
+		expect(unfocusedPolls.length).toBeGreaterThanOrEqual(1);
+		expect(
+			sessionRuntimeStore<SubagentsStore>("t-page", "subagents")!.getState().subagents.get("agent-a")?.status,
+		).toBe("parked");
+	});
+
+	it("commits drag ratio and finishes resize on onLostPointerCapture in AgentBeside", async () => {
+		container = document.createElement("div") as unknown as HTMLElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<AgentBeside conversation={<div>Chat</div>} page={<div>Page</div>} />
+				</I18nProvider>,
+			);
+		});
+
+		const rootEl = container.querySelector(".omp-agent-beside") as HTMLElement;
+		const separator = container.querySelector('[role="separator"]') as HTMLElement;
+		const propsKey = Object.getOwnPropertyNames(separator).find(name => name.startsWith("__reactProps$"));
+		const props = propsKey
+			? (
+					separator as unknown as Record<
+						string,
+						{
+							onPointerDown?: (event: Record<string, unknown>) => void;
+							onPointerMove?: (event: Record<string, unknown>) => void;
+							onLostPointerCapture?: (event: Record<string, unknown>) => void;
+						}
+					>
+				)[propsKey]
+			: undefined;
+
+		rootEl.getBoundingClientRect = () =>
+			({
+				left: 0,
+				right: 1000,
+				top: 0,
+				bottom: 500,
+				width: 1000,
+				height: 500,
+				x: 0,
+				y: 0,
+				toJSON: () => ({}),
+			}) as DOMRect;
+		const target = {
+			setPointerCapture: vi.fn(),
+			hasPointerCapture: vi.fn(() => false),
+			releasePointerCapture: vi.fn(),
+		};
+
+		await act(async () => {
+			props?.onPointerDown?.({ pointerId: 7, currentTarget: target });
+			props?.onPointerMove?.({ clientX: 700, pointerId: 7, currentTarget: target });
+			props?.onLostPointerCapture?.({ pointerId: 7, currentTarget: target });
+		});
+
+		expect(separator.getAttribute("aria-valuenow")).toBe("70");
+		// Further pointer moves after lost capture must be ignored.
+		await act(async () => {
+			props?.onPointerMove?.({ clientX: 300, pointerId: 7, currentTarget: target });
+		});
+		expect(separator.getAttribute("aria-valuenow")).toBe("70");
 	});
 });

@@ -624,7 +624,9 @@ export interface LiveTransform {
 	color: string;
 	ink: string;
 	hasOverlay: boolean;
+	bodyScale: number;
 	buildFrame: () => AvatarFrame;
+	buildOverlayFrame: () => AvatarFrame;
 }
 
 export function liveTransform(definition: AvatarDefinition, options: RenderOptions = {}): LiveTransform {
@@ -634,6 +636,7 @@ export function liveTransform(definition: AvatarDefinition, options: RenderOptio
 	const v = viewBasis(pose.yaw, pose.pitch);
 	const root = rootMatrix(pose, p.vol.bounds);
 	const hasOverlay = pose.ribbons > 0.01 || pose.marks.length > 0;
+	const scale = bodyScale(pose.marks);
 	const states = eyeStates(p, pose);
 	const eyes: SurfaceEye[] = states.map(e => ({
 		mark: eyeMark({ ...e, dx: 0, dy: 0 }),
@@ -647,7 +650,9 @@ export function liveTransform(definition: AvatarDefinition, options: RenderOptio
 		color,
 		ink,
 		hasOverlay,
-		buildFrame: () => flatFrameFrom(p, pose, v, root, states, eyes, color, ink, options, options.size),
+		bodyScale: scale,
+		buildFrame: () => flatFrameFrom(p, pose, v, root, states, eyes, color, ink, options, options.size, false),
+		buildOverlayFrame: () => flatFrameFrom(p, pose, v, root, states, eyes, color, ink, options, options.size, true),
 	};
 }
 
@@ -862,6 +867,7 @@ function flatFrameFrom(
 	ink: string,
 	options: RenderOptions,
 	size: number | undefined,
+	omitBody = false,
 ): AvatarFrame {
 	const { vol } = p;
 	const b = vol.bounds;
@@ -875,7 +881,7 @@ function flatFrameFrom(
 	// Only the cross-sections this view draws are listed; ids are stable across frames.
 	const paths = new Map<string, FramePath>();
 	const items: { depth: number; shape: FrameShape }[] = [];
-	if (fx.body > 0) {
+	if (fx.body > 0 && !omitBody) {
 		drawnSlices(p, v, size, (s, m, i, j) => {
 			let path = paths.get(s.d);
 			if (!path) {

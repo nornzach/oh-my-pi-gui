@@ -18,7 +18,14 @@ import {
 	type SubagentListRow,
 	useSubagentGraphStore,
 } from "../panels/subagent-graph";
-import { type AgentTreeRow, buildAgentTree, latestTurn, subagentActivity, subagentTurnMembers } from "./agent-activity";
+import {
+	type AgentTreeRow,
+	buildAgentTree,
+	type LatestTurn,
+	latestTurn,
+	subagentActivity,
+	subagentTurnMembers,
+} from "./agent-activity";
 
 export type AgentScope = "turn" | "all";
 
@@ -39,6 +46,10 @@ export interface AgentProjection {
 export interface AgentProjectionInput {
 	subagents: ReadonlyMap<string, SubagentSnapshot>;
 	messages: readonly AgentMessage[];
+	/** Precomputed `extractTaskToolCallIds(messages)` to avoid rescanning on subagent ticks. */
+	taskToolCallIds?: readonly string[];
+	/** Precomputed `latestTurn(messages)` to avoid rescanning on subagent ticks. */
+	baseTurnScope?: LatestTurn;
 	/** Tool calls of the message still streaming; they belong to the latest turn. */
 	streamingToolCallIds: readonly string[];
 	toolCallOwners: ReadonlyMap<string, string>;
@@ -46,10 +57,17 @@ export interface AgentProjectionInput {
 
 export function projectAgents(input: AgentProjectionInput): AgentProjection {
 	const agents = inSpawnOrder(input.subagents.values());
-	const rootToolCallIds = new Set([...extractTaskToolCallIds(input.messages), ...input.streamingToolCallIds]);
+	const baseTaskToolCallIds = input.taskToolCallIds ?? extractTaskToolCallIds(input.messages);
+	const rootToolCallIds = new Set([...baseTaskToolCallIds, ...input.streamingToolCallIds]);
 	const rows = buildSubagentList(agents, rootToolCallIds, input.toolCallOwners);
-	const turnScope = latestTurn(input.messages);
-	for (const id of input.streamingToolCallIds) turnScope.toolCallIds.add(id);
+	const baseTurn = input.baseTurnScope ?? latestTurn(input.messages);
+	const turnScope: LatestTurn =
+		input.streamingToolCallIds.length > 0
+			? {
+					startedAt: baseTurn.startedAt,
+					toolCallIds: new Set([...baseTurn.toolCallIds, ...input.streamingToolCallIds]),
+				}
+			: baseTurn;
 	const members = subagentTurnMembers(rows, turnScope);
 	const turn = buildAgentTree(rows, members);
 	const all = buildAgentTree(rows, null);
@@ -85,15 +103,19 @@ export function useAgentProjection(): AgentProjection {
 	// A string, so text deltas of the streaming message don't recompute the tree.
 	const streamingKey = useMessagesStore(state => streamingToolCallKey(state.streamingMessage));
 	const toolCallOwners = useSubagentGraphStore(state => state.toolCallOwners);
+	const taskToolCallIds = useMemo(() => extractTaskToolCallIds(messages), [messages]);
+	const baseTurnScope = useMemo(() => latestTurn(messages), [messages]);
 	return useMemo(
 		() =>
 			projectAgents({
 				subagents,
 				messages,
+				taskToolCallIds,
+				baseTurnScope,
 				streamingToolCallIds: streamingKey ? streamingKey.split("\n") : [],
 				toolCallOwners,
 			}),
-		[messages, streamingKey, subagents, toolCallOwners],
+		[baseTurnScope, messages, streamingKey, subagents, taskToolCallIds, toolCallOwners],
 	);
 }
 

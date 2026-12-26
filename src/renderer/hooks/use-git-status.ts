@@ -3,6 +3,7 @@ import type { RpcGitStatus } from "../../shared/rpc-types";
 import { acceptsActiveTabEvents, onActiveTabRouteSettled } from "../lib/tab-routing";
 import { useSessionStore } from "../stores/session";
 import { useTabsStore } from "../stores/tabs";
+import { useUiStore } from "../stores/ui";
 
 /**
  * Live git state for the status footer's git segment (plan/20): refreshes on
@@ -14,6 +15,7 @@ export function useGitStatus(): { status: RpcGitStatus | null; refresh: () => vo
 	const activeTabId = useTabsStore(s => s.activeTabId);
 	const cwd = useSessionStore(s => s.cwd);
 	const isStreaming = useSessionStore(s => s.isStreaming);
+	const botsOpen = useUiStore(s => s.botsOpen);
 	const [status, setStatus] = useState<RpcGitStatus | null>(null);
 	const refreshRef = useRef<() => void>(() => {});
 
@@ -23,6 +25,7 @@ export function useGitStatus(): { status: RpcGitStatus | null; refresh: () => vo
 		let cancelled = false;
 		const refresh = async () => {
 			if (typeof document !== "undefined" && document.hidden) return;
+			if (useUiStore.getState().botsOpen) return;
 			if (!acceptsActiveTabEvents()) return;
 			const requestTabId = useTabsStore.getState().activeTabId;
 			try {
@@ -53,16 +56,20 @@ export function useGitStatus(): { status: RpcGitStatus | null; refresh: () => vo
 	}, [activeTabId, cwd]);
 
 	const wasStreaming = useRef(false);
+	const wasBotsOpen = useRef(botsOpen);
 	useEffect(() => {
-		if (wasStreaming.current && !isStreaming) refreshRef.current();
+		if ((wasStreaming.current && !isStreaming) || (wasBotsOpen.current && !botsOpen)) {
+			refreshRef.current();
+		}
 		wasStreaming.current = isStreaming;
-		if (!isStreaming) return;
+		wasBotsOpen.current = botsOpen;
+		if (!isStreaming || botsOpen) return;
 		const timer = window.setInterval(() => {
 			if (typeof document !== "undefined" && document.hidden) return;
 			refreshRef.current();
 		}, 2500);
 		return () => window.clearInterval(timer);
-	}, [isStreaming]);
+	}, [botsOpen, isStreaming]);
 
 	return { status, refresh: () => refreshRef.current() };
 }

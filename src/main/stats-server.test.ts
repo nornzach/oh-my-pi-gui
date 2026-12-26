@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { StatsClient } from "./stats-client";
-import { StatsServerManager } from "./stats-server";
+import { DEFAULT_STATS_IDLE_TIMEOUT_MS, StatsServerManager } from "./stats-server";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -115,4 +115,45 @@ test("fetch sends POST for /api/sync, which 405s a plain GET", async () => {
 	} finally {
 		server.close();
 	}
+});
+
+test("idle timeout stops the stats server cleanly and allows on-demand restart via ensureRunning()", async () => {
+	const directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-stats-idle-"));
+	const binary = path.join(directory, "stats-idle.ts");
+	await fs.writeFile(
+		binary,
+		`#!/usr/bin/env bun
+process.stdout.write("Dashboard available at: http://127.0.0.1:55199\\n");
+await Bun.sleep(10000);
+`,
+	);
+	await fs.chmod(binary, 0o755);
+	const server = new StatsServerManager(binary, { idleTimeoutMs: 400 });
+	let exits = 0;
+	server.on("exit", () => exits++);
+	try {
+		expect(server.ensureRunning()).toBe("scheduled");
+		await expect.poll(() => server.port, { timeout: 5000 }).toBe(55199);
+
+		// Touching activity keeps the server alive past the initial window.
+		await new Promise(resolve => setTimeout(resolve, 200));
+		server.touchActivity();
+		await new Promise(resolve => setTimeout(resolve, 250));
+		expect(server.port).toBe(55199);
+
+		// Letting the idle window expire stops the child and resets port to 0.
+		await expect.poll(() => server.port, { timeout: 2000 }).toBe(0);
+		expect(exits).toBeGreaterThanOrEqual(1);
+
+		// Demand-driven ensureRunning() restarts cleanly without burning crash budget.
+		expect(server.ensureRunning()).toBe("scheduled");
+		await expect.poll(() => server.port, { timeout: 5000 }).toBe(55199);
+	} finally {
+		server.kill();
+		await fs.rm(directory, { recursive: true, force: true });
+	}
+}, 15_000);
+
+test("default idle timeout is 30 minutes", () => {
+	expect(DEFAULT_STATS_IDLE_TIMEOUT_MS).toBe(30 * 60 * 1000);
 });

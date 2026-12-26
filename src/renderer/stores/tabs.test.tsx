@@ -27,6 +27,7 @@ import type {
 	SubagentSnapshot,
 	TodoPhase,
 } from "../../shared/rpc-types";
+import { useRpcEvents } from "../hooks/use-rpc-events";
 import { acceptsActiveTabEvents } from "../lib/tab-routing";
 import { tabSignalPresentation } from "../lib/tab-signal";
 import { useComposerStore } from "./composer";
@@ -647,6 +648,39 @@ describe("tabs store switch", () => {
 		expect(useComposerStore.getState().images.map(image => image.content.data)).toEqual(["failed-image", "image-t0"]);
 	});
 
+	it("rehydrates revoked blob: image previews on restoreTabComposer (fresh blob URL or data: fallback)", () => {
+		seedTabs();
+		fillLiveStores("t0");
+		const pngBase64 = "iVBORw0KGgo=";
+		const origCreateObjectURL = URL.createObjectURL;
+
+		try {
+			URL.createObjectURL = vi.fn(() => "blob:omp-fresh-preview");
+			restoreTabComposer("t0", "s-t0", "retry-with-blob", [
+				{
+					content: { type: "image", data: pngBase64, mimeType: "image/png" },
+					preview: "blob:omp-revoked-preview",
+				},
+			]);
+			const restoredFresh = useComposerStore.getState().images[0];
+			expect(restoredFresh?.preview).toBe("blob:omp-fresh-preview");
+			expect(restoredFresh?.preview).not.toBe("blob:omp-revoked-preview");
+
+			// When URL.createObjectURL is unavailable, fall back to a data: URL.
+			(URL as unknown as { createObjectURL?: unknown }).createObjectURL = undefined;
+			restoreTabComposer("t0", "s-t0", "retry-with-fallback", [
+				{
+					content: { type: "image", data: pngBase64, mimeType: "image/webp" },
+					preview: "blob:omp-revoked-2",
+				},
+			]);
+			const restoredData = useComposerStore.getState().images[0];
+			expect(restoredData?.preview).toBe(`data:image/webp;base64,${pngBase64}`);
+		} finally {
+			URL.createObjectURL = origCreateObjectURL;
+		}
+	});
+
 	it("derives run state from the tab entry when restoring a background-running tab", async () => {
 		seedTabs();
 		// t1's run kept going in the background; the pool reported it.
@@ -1122,6 +1156,12 @@ function SessionTabsProbe(): null {
 	return null;
 }
 
+function CombinedRpcTabsProbe(): null {
+	useRpcEvents();
+	useSessionTabs();
+	return null;
+}
+
 describe("useSessionTabs hook", () => {
 	let container: { remove(): void };
 	let root: Root;
@@ -1535,6 +1575,193 @@ describe("tab runtime lifecycle guards", () => {
 		await useTabsStore.getState().reconcileTabs();
 
 		expect(useTabsStore.getState().tabs.map(tab => tab.id)).toEqual(["t0", "t2"]);
+	});
+
+	it("re-hydrates a visible ready tab when an in-place session switch replaces its runtime", async () => {
+		seedTabs("t0");
+		// Simulate initial session hydrated only in sessionStore before TAB_STATUS stamped tabs[].sessionId.
+		useSessionStore.setState({ sessionId: "s-initial", sessionFile: "/initial.jsonl", status: "ready" });
+		useMessagesStore.getState().reconcileFetched([msg("old message")]);
+		expect(useMessagesStore.getState().transcriptHydrated).toBe(true);
+
+		omp.rpc.getState.mockResolvedValue(
+			ok(serverState({ sessionId: "s-replaced", sessionFile: "/replaced.jsonl", cwd: "/alpha" })),
+		);
+		omp.rpc.getTranscript.mockResolvedValue(ok({ messages: [msg("replaced transcript")] }));
+
+		// Status stays "ready" across the in-place session replacement.
+		useTabsStore.getState().applyTabStatus({
+			kind: "agent",
+			tabId: "t0",
+			cwd: "/alpha",
+			status: "ready",
+			sessionId: "s-replaced",
+			sessionPath: "/replaced.jsonl",
+		});
+
+		await vi.waitFor(() => {
+			expect(useMessagesStore.getState().transcriptHydrated).toBe(true);
+		});
+		expect(useSessionStore.getState().sessionId).toBe("s-replaced");
+		expect(useMessagesStore.getState().messages).toEqual([msg("replaced transcript")]);
+	});
+
+	it("re-hydrates a visible ready tab when reconcileTabs replaces its runtime due to session change", async () => {
+		seedTabs("t0");
+		useTabsStore.getState().applyTabStatus({
+			kind: "agent",
+			tabId: "t0",
+			cwd: "/alpha",
+			status: "ready",
+			sessionId: "s-before",
+			sessionPath: "/before.jsonl",
+		});
+		omp.tabs.list.mockResolvedValue([
+			{
+				kind: "agent",
+				tabId: "t0",
+				cwd: "/alpha",
+				status: "ready",
+				sessionId: "s-after",
+				sessionPath: "/after.jsonl",
+				active: true,
+			},
+			tabInfo("t1", "/beta"),
+			tabInfo("t2", "/gamma"),
+		]);
+		omp.rpc.getState.mockResolvedValue(
+			ok(serverState({ sessionId: "s-after", sessionFile: "/after.jsonl", cwd: "/alpha" })),
+		);
+		omp.rpc.getTranscript.mockResolvedValue(ok({ messages: [msg("reconciled transcript")] }));
+
+		await useTabsStore.getState().reconcileTabs();
+		await vi.waitFor(() => {
+			expect(useMessagesStore.getState().transcriptHydrated).toBe(true);
+		});
+		expect(useMessagesStore.getState().messages).toEqual([msg("reconciled transcript")]);
+	});
+
+	it("keeps pendingSessionPath pending and skips premature blank-session hydration until switch_session binds", async () => {
+		let sidecarStatusHandler:
+			| ((payload: { status: "starting" | "ready"; cwd: string }, tabId: string) => void)
+			| null = null;
+		const rpcEventsSurface = {
+			onTabBatch: vi.fn(() => () => {}),
+			onTabSidecarStatus: vi.fn((cb: typeof sidecarStatusHandler) => {
+				sidecarStatusHandler = cb;
+				return () => {};
+			}),
+			onTabSubagentFrame: vi.fn(() => () => {}),
+			onTabModelCatalogUpdate: vi.fn(() => () => {}),
+			onTabConfigUpdate: vi.fn(() => () => {}),
+			onExtensionUi: vi.fn(() => () => {}),
+			onTabPromptResult: vi.fn(() => () => {}),
+			onTabCommandOutput: vi.fn(() => () => {}),
+			onTabSessionInfoUpdate: vi.fn(() => () => {}),
+			onTabExtensionError: vi.fn(() => () => {}),
+		};
+		const fullOmp = {
+			...omp,
+			events: { ...omp.events, ...rpcEventsSurface },
+			sidecar: { getStatus: vi.fn(async () => ({ status: "ready", cwd: "/alpha" })) },
+			sessions: { consumePendingOpen: vi.fn(async () => null) },
+			system: { notify: vi.fn() },
+			prefs: { get: vi.fn(async () => null), set: vi.fn(async () => {}) },
+		};
+		(window as unknown as { omp: typeof fullOmp }).omp = fullOmp;
+
+		omp.tabs.list.mockResolvedValue([tabInfo("t0", "/alpha")]);
+		const switchGate = Promise.withResolvers<RpcResponse>();
+		let switched = false;
+		omp.rpc.getState.mockImplementation(async () =>
+			ok(
+				serverState({
+					sessionId: switched ? "s-target" : "s-blank",
+					sessionFile: switched ? "/sessions/target.jsonl" : null,
+					cwd: "/alpha",
+				}),
+			),
+		);
+		omp.rpc.switchSession.mockImplementation(() => switchGate.promise);
+		omp.rpc.getTranscript.mockImplementation(async () => ok({ messages: switched ? [msg("target history")] : [] }));
+
+		const host = document.createElement("div");
+		document.body.appendChild(host);
+		const probeRoot = createRoot(host as unknown as Element);
+		try {
+			await act(async () => {
+				probeRoot.render(<CombinedRpcTabsProbe />);
+			});
+			await act(async () => {
+				const timer = Promise.withResolvers<void>();
+				setTimeout(timer.resolve, 0);
+				await timer.promise;
+			});
+
+			omp.tabs.spawn.mockResolvedValueOnce({ tabId: "t-resume", cwd: "/alpha" });
+			const openedId = await useTabsStore.getState().openTab({ sessionPath: "/sessions/target.jsonl" });
+			expect(openedId).toBe("t-resume");
+
+			// Sidecar boots on blank default session first (sessionPath: null).
+			await act(async () => {
+				sidecarStatusHandler?.({ status: "starting", cwd: "/alpha" }, "t-resume");
+			});
+			expect(useMessagesStore.getState().transcriptHydrated).toBe(false);
+
+			omp.rpc.getTranscript.mockClear();
+			await act(async () => {
+				emitTabStatus({
+					kind: "agent",
+					tabId: "t-resume",
+					cwd: "/alpha",
+					status: "ready",
+					sessionPath: null,
+					sessionId: "s-blank",
+				});
+				sidecarStatusHandler?.({ status: "ready", cwd: "/alpha" }, "t-resume");
+			});
+			await act(async () => {
+				const timer = Promise.withResolvers<void>();
+				setTimeout(timer.resolve, 0);
+				await timer.promise;
+			});
+
+			// While switch_session is still in flight, pendingSessionPath must STILL be set,
+			// sessionPath must NOT have been wiped by the blank pre-switch status, and
+			// premature blank-session hydration must NOT have set transcriptHydrated: true!
+			const midTab = useTabsStore.getState().tabs.find(tab => tab.id === "t-resume");
+			expect(midTab?.pendingSessionPath).toBe("/sessions/target.jsonl");
+			expect(midTab?.sessionPath).toBe("/sessions/target.jsonl");
+			expect(useMessagesStore.getState().transcriptHydrated).toBe(false);
+			expect(omp.rpc.getTranscript).not.toHaveBeenCalled();
+
+			// Complete switch_session -> pendingSessionPath clears and real transcript hydrates.
+			switched = true;
+			await act(async () => {
+				switchGate.resolve(ok({}));
+			});
+			await vi.waitFor(() => {
+				expect(useMessagesStore.getState().transcriptHydrated).toBe(true);
+			});
+			const doneTab = useTabsStore.getState().tabs.find(tab => tab.id === "t-resume");
+			expect(doneTab?.pendingSessionPath).toBeUndefined();
+			expect(doneTab?.sessionPath).toBe("/sessions/target.jsonl");
+			expect(useMessagesStore.getState().messages).toEqual([msg("target history")]);
+
+			// Also verify 1c: a brand-new empty tab (without sessionPath) preserves transcriptHydrated: true across "starting".
+			omp.tabs.spawn.mockResolvedValueOnce({ tabId: "t-fresh", cwd: "/alpha" });
+			await useTabsStore.getState().openTab();
+			expect(useMessagesStore.getState().transcriptHydrated).toBe(true);
+			await act(async () => {
+				sidecarStatusHandler?.({ status: "starting", cwd: "/alpha" }, "t-fresh");
+			});
+			expect(useMessagesStore.getState().transcriptHydrated).toBe(true);
+		} finally {
+			await act(async () => {
+				probeRoot.unmount();
+			});
+			host.remove();
+		}
 	});
 });
 

@@ -14,11 +14,121 @@ import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { useNowTick } from "../../lib/now-tick";
 import type { TabRpc } from "../../lib/tab-rpc";
+import { useBotHostStore } from "../../stores/bot-host";
 import { useSettingsStore } from "../../stores/settings";
 import type { ChatWidth } from "../../stores/ui";
 import { type ComposerDictation, useDictation } from "../layout/use-dictation";
+import { useBotWorkspaceActive } from "./bot-workspace-context";
 
 export type BotDrawerFocus = "logs" | "memory";
+
+export interface LocalDraftComposerHandle {
+	flushDraft: () => string;
+	setDraftImmediate: (text: string) => void;
+}
+
+const DRAFT_SYNC_DEBOUNCE_MS = 250;
+
+/**
+ * Keeps composer typing local to the composer leaf component, syncing to
+ * `useBotHostStore.setTargetDraft` via 250ms debounce while flushing
+ * synchronously on blur, submit, unmount, or target switch so zero draft text
+ * is ever lost and keystrokes never re-render the full chat transcript.
+ */
+export function useLocalDraftText(targetKey: string) {
+	const storedText = useBotHostStore(s => s.draftsByTarget[targetKey]?.text ?? "");
+	const setTargetDraft = useBotHostStore(s => s.setTargetDraft);
+	const [draft, setDraftState] = useState(storedText);
+	const draftRef = useRef(storedText);
+	const lastSyncedRef = useRef(storedText);
+	const targetKeyRef = useRef(targetKey);
+	const dirtyByKeyRef = useRef(new Map<string, string>());
+	const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+	const clearTimer = useCallback(() => {
+		if (timerRef.current !== null) {
+			clearTimeout(timerRef.current);
+			timerRef.current = null;
+		}
+	}, []);
+
+	const flushDraft = useCallback(
+		(key = targetKeyRef.current): string => {
+			clearTimer();
+			const pending = dirtyByKeyRef.current.get(key);
+			if (pending !== undefined) {
+				dirtyByKeyRef.current.delete(key);
+				if (key === targetKeyRef.current) lastSyncedRef.current = pending;
+				setTargetDraft(key, { text: pending });
+				return pending;
+			}
+			return key === targetKeyRef.current
+				? draftRef.current
+				: (useBotHostStore.getState().draftsByTarget[key]?.text ?? "");
+		},
+		[clearTimer, setTargetDraft],
+	);
+
+	if (targetKeyRef.current !== targetKey) {
+		targetKeyRef.current = targetKey;
+		const nextText = dirtyByKeyRef.current.get(targetKey) ?? storedText;
+		lastSyncedRef.current = storedText;
+		draftRef.current = nextText;
+		if (draft !== nextText) setDraftState(nextText);
+	} else if (storedText !== lastSyncedRef.current) {
+		clearTimer();
+		dirtyByKeyRef.current.delete(targetKey);
+		lastSyncedRef.current = storedText;
+		draftRef.current = storedText;
+		if (draft !== storedText) setDraftState(storedText);
+	}
+
+	useEffect(() => {
+		return () => {
+			flushDraft(targetKey);
+		};
+	}, [targetKey, flushDraft]);
+
+	const setDraftDebounced = useCallback(
+		(next: string) => {
+			const key = targetKeyRef.current;
+			draftRef.current = next;
+			dirtyByKeyRef.current.set(key, next);
+			setDraftState(next);
+			clearTimer();
+			timerRef.current = setTimeout(() => {
+				timerRef.current = null;
+				const pending = dirtyByKeyRef.current.get(key);
+				if (pending === undefined) return;
+				dirtyByKeyRef.current.delete(key);
+				if (key === targetKeyRef.current) lastSyncedRef.current = pending;
+				setTargetDraft(key, { text: pending });
+			}, DRAFT_SYNC_DEBOUNCE_MS);
+		},
+		[clearTimer, setTargetDraft],
+	);
+
+	const setDraftImmediate = useCallback(
+		(next: string) => {
+			const key = targetKeyRef.current;
+			clearTimer();
+			dirtyByKeyRef.current.delete(key);
+			draftRef.current = next;
+			lastSyncedRef.current = next;
+			setDraftState(next);
+			setTargetDraft(key, { text: next });
+		},
+		[clearTimer, setTargetDraft],
+	);
+
+	return {
+		draft,
+		draftRef,
+		setDraftDebounced,
+		setDraftImmediate,
+		flushDraft,
+	};
+}
 
 function formatApprovalCountdown(ms: number): string {
 	const totalSec = Math.max(0, Math.ceil(ms / 1000));
@@ -34,7 +144,8 @@ function formatApprovalCountdown(ms: number): string {
  */
 export const ApprovalCountdown = memo(function ApprovalCountdown({ expiresAt }: { expiresAt: number }) {
 	const t = useT();
-	const now = useNowTick(true);
+	const workspaceActive = useBotWorkspaceActive();
+	const now = useNowTick(workspaceActive);
 	return (
 		<span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-(--omp-warning-dim) px-2 py-0.5 font-mono tabular-nums text-omp-xxs font-medium text-(--omp-warning)">
 			<Clock3 size={10} />
@@ -177,6 +288,7 @@ export function useBotDictation(options: {
 	getDraft: () => string;
 	setDraft: (value: string) => void;
 }): { dictation: ComposerDictation; canDictate: boolean } {
+	const workspaceActive = useBotWorkspaceActive();
 	const storeSttEnabled = useSettingsStore(s => s.sttEnabled);
 	const [fallbackSttEnabled, setFallbackSttEnabled] = useState(false);
 	const [browserRecording, setBrowserRecording] = useState(false);
@@ -287,7 +399,14 @@ export function useBotDictation(options: {
 	}, [cancelBrowser, options.tabId]);
 
 	useEffect(() => {
-		if (options.tabId || !browserRecording) return;
+		if (!workspaceActive) {
+			cancelBrowser();
+			if (tabDictation.view) tabDictation.cancel();
+		}
+	}, [workspaceActive, cancelBrowser, tabDictation]);
+
+	useEffect(() => {
+		if (!workspaceActive || options.tabId || !browserRecording) return;
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (isImeKeyEvent(event) || event.defaultPrevented) return;
 			if (event.key === "Escape") {
@@ -299,7 +418,7 @@ export function useBotDictation(options: {
 		};
 		document.addEventListener("keydown", onKeyDown);
 		return () => document.removeEventListener("keydown", onKeyDown);
-	}, [browserRecording, cancelBrowser, options.tabId]);
+	}, [workspaceActive, browserRecording, cancelBrowser, options.tabId]);
 
 	useEffect(() => () => cancelBrowser(), [cancelBrowser]);
 

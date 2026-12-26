@@ -1053,6 +1053,9 @@ describe("InputArea run settings", () => {
 
 		expect(document.querySelector("[data-run-settings-inline]")).not.toBeNull();
 		expect(document.querySelector("[data-run-settings-overflow-trigger]")).toBeNull();
+		expect(
+			document.querySelector(`button[aria-label="${translate("workspaceDirs.currentWorkspace", { name: "tmp" })}"]`),
+		).toBeNull();
 		expect(buttonWithText(translate("input.thinking.name.high"))).toBeDefined();
 		expect(buttonWithText("Fast")).toBeDefined();
 		expect(buttonWithText("Full access")).toBeDefined();

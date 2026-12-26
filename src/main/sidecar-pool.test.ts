@@ -1388,4 +1388,254 @@ describe("SidecarPool warm spare", () => {
 		pool.releaseTab("tab-a");
 		pool.releaseTab("tab-b");
 	});
+
+	it("keeps up to 2 warm spares across recent workspaces (strict same-cwd) and replenishes fast after adoption", async () => {
+		const { pool, sidecars } = sparePool();
+		// Production-like 3s initial delay; post-adoption replenishment must fire on the ~400ms fast path!
+		pool.warmSpareDelayMs = 3_000;
+		const fw = fakeWindow(1);
+
+		// Temporarily use fast 10ms initial delay to boot spares in /repo-a and /repo-b, then switch to 3000ms.
+		pool.warmSpareDelayMs = 10;
+		pool.acquire("/repo-a", fw.win, "tab-a");
+		pool.acquire("/repo-b", fw.win, "tab-b");
+		sidecars[0]?.emitStatus("ready");
+		sidecars[1]?.emitStatus("ready");
+		await delay(30);
+
+		const spareA = sidecars.find(s => s.prewarmed && s.cwd === "/repo-a");
+		const spareB = sidecars.find(s => s.prewarmed && s.cwd === "/repo-b");
+		expect(spareA).toBeDefined();
+		expect(spareB).toBeDefined();
+		expect(spareA?.disposed).toBe(false);
+		expect(spareB?.disposed).toBe(false);
+		spareA?.emitStatus("ready");
+		spareB?.emitStatus("ready");
+
+		// A third workspace evicts the least-recently-active spare (/repo-a) while keeping /repo-b warm.
+		pool.acquire("/repo-c", fw.win, "tab-c");
+		const tabCSidecar = pool.sidecarForTab(fw.win, "tab-c") as unknown as FakeSidecar;
+		tabCSidecar.emitStatus("ready");
+		await delay(30);
+		const spareC = sidecars.find(s => s.prewarmed && s.cwd === "/repo-c" && !s.disposed);
+		expect(spareC).toBeDefined();
+		expect(spareA?.disposed).toBe(true);
+		expect(spareB?.disposed).toBe(false);
+
+		// Now switch warmSpareDelayMs to 3000ms and adopt spareB: replenishment must complete well under 1s (~400ms)!
+		pool.warmSpareDelayMs = 3_000;
+		const adopted = pool.acquire("/repo-b", fw.win, "tab-b2", "/repo-b/s2.jsonl");
+		expect(adopted).toBe(spareB as unknown as SidecarManager);
+		expect(spareB?.adoptedWith).toEqual(["/repo-b/s2.jsonl"]);
+		spareB?.emitStatus("ready");
+
+		await delay(460);
+		const replenishedB = sidecars.find(s => s !== spareB && s.prewarmed && s.cwd === "/repo-b" && !s.disposed);
+		expect(replenishedB).toBeDefined();
+		pool.disposeAll();
+	});
+
+	it("coalesces terminal, btw, subagent, and live delta frames at 16ms and flushes immediately before lifecycle frames", async () => {
+		const { pool, sidecars } = fakePool();
+		const fw = fakeWindow(1);
+		pool.acquire("/repo", fw.win, "tab-a");
+		const sc = sidecars[0]!;
+		sc.emitStatus("ready");
+		fw.sent.length = 0;
+
+		// 1) Terminal output coalescing + immediate flush before terminal_exit
+		sc.emit("terminalFrame", {
+			type: "terminal_opened",
+			terminal: { terminalId: "t1", kind: "shell", title: "zsh", cwd: "/repo", running: true, cols: 80, rows: 24 },
+		});
+		sc.emit("terminalFrame", { type: "terminal_output", terminalId: "t1", data: "hel", seq: 3 });
+		sc.emit("terminalFrame", { type: "terminal_output", terminalId: "t1", data: "lo ", seq: 6 });
+		sc.emit("terminalFrame", { type: "terminal_output", terminalId: "t1", data: "world", seq: 11 });
+		// Only terminal_opened was forwarded synchronously; output deltas wait for the 16ms batch.
+		expect(fw.sentTo(IPC_EVENTS.TERMINAL_FRAME)).toHaveLength(1);
+
+		await delay(30);
+		expect(fw.sentTo(IPC_EVENTS.TERMINAL_FRAME).map(e => e.data)).toEqual([
+			{
+				tabId: "tab-a",
+				frame: {
+					type: "terminal_opened",
+					terminal: {
+						terminalId: "t1",
+						kind: "shell",
+						title: "zsh",
+						cwd: "/repo",
+						running: true,
+						cols: 80,
+						rows: 24,
+					},
+				},
+			},
+			{
+				tabId: "tab-a",
+				frame: { type: "terminal_output", terminalId: "t1", data: "hello world", seq: 11 },
+			},
+		]);
+
+		// Output followed immediately by terminal_exit flushes synchronously BEFORE terminal_exit!
+		fw.sent.length = 0;
+		sc.emit("terminalFrame", { type: "terminal_output", terminalId: "t1", data: "!\n", seq: 13 });
+		sc.emit("terminalFrame", {
+			type: "terminal_exit",
+			terminalId: "t1",
+			exitCode: 0,
+			cancelled: false,
+			timedOut: false,
+		});
+		expect(fw.sentTo(IPC_EVENTS.TERMINAL_FRAME).map(e => e.data)).toEqual([
+			{ tabId: "tab-a", frame: { type: "terminal_output", terminalId: "t1", data: "!\n", seq: 13 } },
+			{
+				tabId: "tab-a",
+				frame: { type: "terminal_exit", terminalId: "t1", exitCode: 0, cancelled: false, timedOut: false },
+			},
+		]);
+
+		// 2) BTW delta coalescing + immediate flush before terminal btw_record
+		fw.sent.length = 0;
+		sc.emit("btwFrame", { type: "btw_delta", recordId: "r1", delta: "First " });
+		sc.emit("btwFrame", { type: "btw_delta", recordId: "r1", delta: "second." });
+		expect(fw.sentTo(IPC_EVENTS.BTW_FRAME)).toHaveLength(0);
+		sc.emit("btwFrame", {
+			type: "btw_record",
+			record: {
+				id: "r1",
+				leafId: null,
+				question: "q",
+				answer: "First second.",
+				status: "complete",
+				createdAt: 1,
+				updatedAt: 2,
+			},
+		});
+		expect(fw.sentTo(IPC_EVENTS.BTW_FRAME).map(e => e.data)).toEqual([
+			{ tabId: "tab-a", payload: { type: "btw_delta", recordId: "r1", delta: "First second." } },
+			{
+				tabId: "tab-a",
+				payload: {
+					type: "btw_record",
+					record: {
+						id: "r1",
+						leafId: null,
+						question: "q",
+						answer: "First second.",
+						status: "complete",
+						createdAt: 1,
+						updatedAt: 2,
+					},
+				},
+			},
+		]);
+
+		// 3) Subagent progress coalescing + immediate flush before subagent_lifecycle
+		fw.sent.length = 0;
+		sc.emit("subagentFrame", {
+			type: "subagent_progress",
+			payload: {
+				index: 0,
+				agent: "research",
+				agentSource: "builtin",
+				task: "scan",
+				assignment: "Keep assignment",
+				progress: { id: "sub-1", status: "running", description: "step 1" },
+			},
+		});
+		sc.emit("subagentFrame", {
+			type: "subagent_progress",
+			payload: {
+				index: 0,
+				agent: "research",
+				agentSource: "builtin",
+				task: "scan",
+				progress: { id: "sub-1", status: "running", description: "step 2" },
+			},
+		});
+		expect(fw.sentTo(IPC_EVENTS.SUBAGENT_FRAME)).toHaveLength(0);
+		await delay(30);
+		expect(fw.sentTo(IPC_EVENTS.SUBAGENT_FRAME)).toHaveLength(1);
+		expect(fw.sentTo(IPC_EVENTS.SUBAGENT_FRAME)[0]?.data).toMatchObject({
+			tabId: "tab-a",
+			payload: {
+				type: "subagent_progress",
+				payload: {
+					assignment: "Keep assignment",
+					progress: { id: "sub-1", description: "step 2" },
+				},
+			},
+		});
+
+		// 4) Live levels & transcript coalescing + immediate flush before live_end
+		fw.sent.length = 0;
+		sc.emit("liveFrame", { type: "live_levels", input: 0.1, output: 0.2 });
+		sc.emit("liveFrame", { type: "live_levels", input: 0.8, output: 0.4 });
+		sc.emit("liveFrame", { type: "live_transcript", role: "user", turn: 1, text: "hel", final: false });
+		sc.emit("liveFrame", { type: "live_transcript", role: "user", turn: 1, text: "hello", final: false });
+		expect(fw.sentTo(IPC_EVENTS.LIVE_FRAME)).toHaveLength(0);
+		sc.emit("liveFrame", { type: "live_end" });
+		expect(fw.sentTo(IPC_EVENTS.LIVE_FRAME).map(e => e.data)).toEqual([
+			{ tabId: "tab-a", payload: { type: "live_levels", input: 0.8, output: 0.4 } },
+			{ tabId: "tab-a", payload: { type: "live_transcript", role: "user", turn: 1, text: "hello", final: false } },
+			{ tabId: "tab-a", payload: { type: "live_end" } },
+		]);
+
+		pool.disposeAll();
+	});
+
+	it("throttles background tab and minimized window streaming frames and flushes immediately on tab activation or window restore", async () => {
+		const { pool, sidecars } = fakePool();
+		const emitter = new EventEmitter();
+		let minimized = false;
+		const sent: Array<{ channel: string; data: unknown }> = [];
+		const win = {
+			webContents: {
+				id: 99,
+				send: (channel: string, data: unknown) => sent.push({ channel, data }),
+			},
+			isDestroyed: () => false,
+			isMinimized: () => minimized,
+			isVisible: () => true,
+			on: (ev: string, fn: () => void) => emitter.on(ev, fn),
+			once: (ev: string, fn: () => void) => emitter.once(ev, fn),
+			off: (ev: string, fn: () => void) => emitter.off(ev, fn),
+		} as unknown as BrowserWindow;
+
+		pool.acquire("/repo", win, "tab-fg");
+		pool.acquire("/repo", win, "tab-bg");
+		const [fgSc, bgSc] = sidecars;
+		fgSc?.emitStatus("ready");
+		bgSc?.emitStatus("ready");
+		sent.length = 0;
+
+		// Background tab output does NOT flush after 30ms (throttled to 200ms),
+		// but flushes immediately when the user switches to tab-bg!
+		bgSc?.emit("terminalFrame", { type: "terminal_output", terminalId: "t-bg", data: "bg-1 ", seq: 5 });
+		bgSc?.emit("terminalFrame", { type: "terminal_output", terminalId: "t-bg", data: "bg-2", seq: 9 });
+		await delay(35);
+		expect(sent.filter(s => s.channel === IPC_EVENTS.TERMINAL_FRAME)).toHaveLength(0);
+
+		pool.setActiveTab(win, "tab-bg");
+		expect(sent.filter(s => s.channel === IPC_EVENTS.TERMINAL_FRAME).map(s => s.data)).toEqual([
+			{ tabId: "tab-bg", frame: { type: "terminal_output", terminalId: "t-bg", data: "bg-1 bg-2", seq: 9 } },
+		]);
+
+		// Minimized window throttles even the active tab, and flushes immediately on window "restore"!
+		sent.length = 0;
+		minimized = true;
+		bgSc?.emit("btwFrame", { type: "btw_delta", recordId: "r-min", delta: "while " });
+		bgSc?.emit("btwFrame", { type: "btw_delta", recordId: "r-min", delta: "minimized" });
+		await delay(35);
+		expect(sent.filter(s => s.channel === IPC_EVENTS.BTW_FRAME)).toHaveLength(0);
+
+		minimized = false;
+		emitter.emit("restore");
+		expect(sent.filter(s => s.channel === IPC_EVENTS.BTW_FRAME).map(s => s.data)).toEqual([
+			{ tabId: "tab-bg", payload: { type: "btw_delta", recordId: "r-min", delta: "while minimized" } },
+		]);
+
+		pool.disposeAll();
+	});
 });

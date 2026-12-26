@@ -53,15 +53,39 @@ const setSessionName = vi.fn(async (_name: string) => ({
 	command: "set_session_name",
 	success: true as const,
 }));
+const getGitChanges = vi.fn(async () => ({
+	type: "response" as const,
+	command: "get_git_changes",
+	success: true as const,
+	data: { isRepo: false, files: [] as { path: string }[] },
+}));
+const moveSession = vi.fn(async (cwd: string) => ({
+	type: "response" as const,
+	command: "move_session",
+	success: true as const,
+	data: { cwd },
+}));
+const showOpenDialog = vi.fn(async () => undefined as string[] | undefined);
 (
 	window as unknown as {
 		omp: {
 			sessions: typeof sessions;
 			events: typeof events;
-			rpc: { getSessionStats: typeof getSessionStats; setSessionName: typeof setSessionName };
+			system: { showOpenDialog: typeof showOpenDialog };
+			rpc: {
+				getSessionStats: typeof getSessionStats;
+				setSessionName: typeof setSessionName;
+				getGitChanges: typeof getGitChanges;
+				moveSession: typeof moveSession;
+			};
 		};
 	}
-).omp = { sessions, events, rpc: { getSessionStats, setSessionName } };
+).omp = {
+	sessions,
+	events,
+	system: { showOpenDialog },
+	rpc: { getSessionStats, setSessionName, getGitChanges, moveSession },
+};
 
 let container: TestElement;
 let root: Root;
@@ -90,12 +114,22 @@ afterEach(async () => {
 	useMessagesStore.getState().reset();
 	useToolsStore.getState().reset();
 	useUiStore.getState().closeSessionOverlays();
+	useUiStore.setState({ panelVisible: false, panelTab: "overview", diffScope: "repository", sidebarVisible: true });
 	getSessionStats.mockRestore();
+	getGitChanges.mockReset();
+	getGitChanges.mockImplementation(async () => ({
+		type: "response" as const,
+		command: "get_git_changes",
+		success: true as const,
+		data: { isRepo: false, files: [] },
+	}));
+	showOpenDialog.mockReset();
+	moveSession.mockReset();
 	vi.clearAllMocks();
 });
 
 describe("TitleBar", () => {
-	it("shows authoritative session usage and merged execution wall time", async () => {
+	it("shows a compact right-side status dot with authoritative session usage in its tooltip and overflow menu", async () => {
 		useSessionStore.setState({ status: "ready", sessionId: "session-1", cwd: "/tmp/project" });
 		useMessagesStore.setState({
 			messages: [{ role: "assistant", timestamp: 1_000, duration: 2_000 }],
@@ -121,15 +155,35 @@ describe("TitleBar", () => {
 		await mount();
 		await act(async () => Promise.resolve());
 
-		// One readout of the figures that carry information; the exact cost and
-		// the cache rate are in its tooltip.
-		const metrics = container.querySelectorAll(".omp-session-metrics")[0] as unknown as HTMLElement | undefined;
-		expect(metrics?.textContent).toBe("1.5k tokens·$0.123·5.0s");
-		expect(metrics?.getAttribute("title")).toContain("$0.1234");
-		expect(metrics?.getAttribute("title")).toContain("50%");
-		expect(container.querySelectorAll(".omp-signal-light")).toHaveLength(1);
+		// Minimal top bar: right-side status dot + NotificationBell + overflow ("...") + right panel toggle
+		// while the sidebar is visible (sidebar owns its own collapse button).
+		const visibleButtons = container.querySelectorAll("button");
+		expect(visibleButtons).toHaveLength(3);
+		expect(visibleButtons[0]?.title).toBe("Notifications");
+		expect(visibleButtons[1]?.title).toBe("Session actions");
+		expect(visibleButtons[2]?.title).toBe("Review changes and files");
+
+		const statusDot = container.querySelectorAll(".omp-signal-light")[0] as unknown as HTMLElement | undefined;
+		expect(statusDot).toBeDefined();
 		expect(container.querySelectorAll(".omp-signal-light--active")).toHaveLength(0);
+		expect(statusDot?.getAttribute("title")).toContain("$0.1234");
+		expect(statusDot?.getAttribute("title")).toContain("50%");
 		expect(getSessionStats).toHaveBeenCalledTimes(1);
+
+		// Opening "..." surfaces the streamlined session & reading-view actions without scrolling clutter.
+		await act(async () => visibleButtons[1]?.click());
+		const items = Array.from(document.querySelectorAll("[data-menu-item]"));
+		expect(items).toHaveLength(8);
+		expect(items.some(item => item.textContent?.includes("1.5k tokens · $0.123 · 5.0s"))).toBe(true);
+		expect(items.some(item => item.textContent?.includes("Change workspace folder…"))).toBe(true);
+		const viewItem = items.find(item => item.textContent?.includes("View & reading controls")) as unknown as
+			| TestButton
+			| undefined;
+		expect(viewItem).toBeDefined();
+
+		// Selecting "View & reading controls" opens ViewControlsPopover cleanly from "...".
+		await act(async () => viewItem?.click());
+		expect(document.querySelector('[role="dialog"][aria-label="View & reading"]')).not.toBeNull();
 	});
 
 	it("picks up spend that landed without a transcript entry", async () => {
@@ -160,13 +214,14 @@ describe("TitleBar", () => {
 		});
 		await mount();
 		await act(async () => Promise.resolve());
-		expect(container.textContent).toContain("$0.1");
+		const statusDot = container.querySelectorAll(".omp-signal-light")[0] as unknown as HTMLElement | undefined;
+		expect(statusDot?.getAttribute("title")).toContain("$0.1");
 
 		await act(async () => {
 			useSessionStore.setState(state => ({ statsPulse: state.statsPulse + 1 }));
 		});
 		await act(async () => Promise.resolve());
-		expect(container.textContent).toContain("$0.25");
+		expect(statusDot?.getAttribute("title")).toContain("$0.25");
 		expect(getSessionStats).toHaveBeenCalledTimes(2);
 	});
 
@@ -180,15 +235,18 @@ describe("TitleBar", () => {
 		await mount();
 		await act(async () => Promise.resolve());
 
-		const rename = (container.querySelectorAll("button") as unknown as TestButton[]).find(
-			b => b.title === "Rename session",
-		);
-		expect(rename).toBeDefined();
+		const actions = container.querySelectorAll("button").find(b => b.title === "Session actions");
+		expect(actions).toBeDefined();
 		// linkedom ships no HTMLInputElement.select(); the field autofocuses through it.
 		const proto = HTMLElement.prototype as unknown as { select: () => void };
 		proto.select = () => {};
 		try {
-			await act(async () => rename?.click());
+			await act(async () => actions?.click());
+			const renameItem = Array.from(document.querySelectorAll("[data-menu-item]")).find(item =>
+				item.textContent?.includes("Rename session"),
+			) as unknown as TestButton | undefined;
+			expect(renameItem).toBeDefined();
+			await act(async () => renameItem?.click());
 			const input = document.querySelector("input") as unknown as { dispatchEvent: (event: Event) => boolean };
 			expect(input).toBeTruthy();
 
@@ -200,7 +258,7 @@ describe("TitleBar", () => {
 				claimed = !input.dispatchEvent(escapeKey);
 			});
 			expect(claimed).toBe(true);
-			expect(container.textContent).toContain("demo-run");
+			expect(document.querySelector("input")).toBeNull();
 		} finally {
 			delete (HTMLElement.prototype as unknown as { select?: () => void }).select;
 		}
@@ -210,41 +268,37 @@ describe("TitleBar", () => {
 		useSessionStore.setState({ status: "ready", sessionId: "", cwd: "/tmp/project" });
 		await mount();
 
-		expect(container.querySelectorAll(".omp-session-metrics")).toHaveLength(0);
-		expect(container.textContent).not.toContain("$0.0000");
+		const statusDot = container.querySelectorAll(".omp-signal-light")[0] as unknown as HTMLElement | undefined;
+		expect(statusDot?.getAttribute("title")).not.toContain("$0.0000");
+		const actions = container.querySelectorAll("button").find(button => button.title === "Session actions");
+		await act(async () => actions?.click());
+		const items = Array.from(document.querySelectorAll("[data-menu-item]"));
+		expect(items.some(item => item.textContent?.includes("$0.0000"))).toBe(false);
 	});
 
-	it("titles an untitled session by its first prompt, like the tab strip", async () => {
-		sessions.list.mockImplementation(async () => [
-			{
-				path: "/tmp/sessions/session-1.jsonl",
-				id: "session-1",
-				title: null,
-				cwd: "/tmp/project",
-				created: "2026-10-01T00:00:00Z",
-				modified: "2026-10-01T00:00:00Z",
-				messageCount: 2,
-				size: 10,
-				status: "complete",
-				firstMessage: "Review the README",
-			} as never,
-		]);
+	it("keeps Rename session clean and single-line inside the overflow menu", async () => {
 		useSessionStore.setState({ status: "ready", sessionId: "session-1", cwd: "/tmp/project" });
 		await mount();
 		await act(async () => {});
 
-		expect(container.textContent).toContain("Review the README");
-		expect(container.textContent).not.toContain("New session");
+		const actions = container.querySelectorAll("button").find(button => button.title === "Session actions");
+		await act(async () => actions?.click());
+		const renameItem = Array.from(document.querySelectorAll("[data-menu-item]")).find(item =>
+			item.textContent?.includes("Rename session"),
+		);
+		expect(renameItem?.textContent?.trim()).toBe("Rename session");
 	});
 
-	it("opens the command center and session actions from visible toolbar buttons", async () => {
+	it("opens the sidebar toggle, command center, and session actions from visible toolbar buttons", async () => {
 		useSessionStore.setState({ status: "ready", sessionId: "session-1", cwd: "/tmp/project" });
 		await mount();
 
-		// The sidebar owns the labelled Command Center entry while it is shown.
+		// The sidebar owns its collapse toggle and Command Center entry while it is shown.
+		expect(container.querySelectorAll("button").find(button => button.title === "Toggle sidebar")).toBeUndefined();
 		expect(container.querySelectorAll("button").find(button => button.title === "Commands")).toBeUndefined();
 		await act(async () => useUiStore.setState({ sidebarVisible: false }));
 		const buttons = container.querySelectorAll("button");
+		expect(buttons.find(button => button.title === "Toggle sidebar")).toBeDefined();
 		const commands = buttons.find(button => button.title === "Commands");
 		expect(commands).toBeDefined();
 		await act(async () => commands?.click());
@@ -254,12 +308,12 @@ describe("TitleBar", () => {
 		const actions = buttons.find(button => button.title === "Session actions");
 		expect(actions).toBeDefined();
 		await act(async () => actions?.click());
-		const importItem = Array.from(document.querySelectorAll("[data-menu-item]")).find(item =>
-			item.textContent?.includes("Import External Session"),
+		const branchItem = Array.from(document.querySelectorAll("[data-menu-item]")).find(item =>
+			item.textContent?.includes("Branch"),
 		) as unknown as TestButton | undefined;
-		expect(importItem).toBeDefined();
-		await act(async () => importItem?.click());
-		expect(useUiStore.getState().importDialogOpen).toBe(true);
+		expect(branchItem).toBeDefined();
+		await act(async () => branchItem?.click());
+		expect(useUiStore.getState().branchPickerOpen).toBe(true);
 		useUiStore.setState({ sidebarVisible: true });
 	});
 
@@ -289,11 +343,15 @@ describe("TitleBar", () => {
 		});
 		await mount();
 
-		const rename = container.querySelectorAll("button").find(button => button.title === "Rename session");
+		const actions = container.querySelectorAll("button").find(button => button.title === "Session actions");
 		const proto = HTMLElement.prototype as unknown as { select: () => void };
 		proto.select = () => {};
 		try {
-			await act(async () => rename?.click());
+			await act(async () => actions?.click());
+			const renameItem = Array.from(document.querySelectorAll("[data-menu-item]")).find(item =>
+				item.textContent?.includes("Rename session"),
+			) as unknown as TestButton | undefined;
+			await act(async () => renameItem?.click());
 			const input = document.querySelector("input") as unknown as HTMLInputElement;
 			expect(input).toBeTruthy();
 			await act(async () => {
@@ -318,5 +376,37 @@ describe("TitleBar", () => {
 		} finally {
 			delete (HTMLElement.prototype as unknown as { select?: () => void }).select;
 		}
+	});
+
+	it("separates the panel toggle from the uncommitted-files review badge when dirty", async () => {
+		getGitChanges.mockResolvedValue({
+			type: "response",
+			command: "get_git_changes",
+			success: true,
+			data: { isRepo: true, files: [{ path: "a.ts" }, { path: "b.ts" }, { path: "c.ts" }] },
+		});
+		useSessionStore.setState({ status: "ready", sessionId: "session-1", cwd: "/tmp/project" });
+		useUiStore.setState({ panelVisible: false, panelTab: "terminal", diffScope: "current" });
+		await mount();
+		await act(async () => Promise.resolve());
+		await act(async () => Promise.resolve());
+
+		const buttons = container.querySelectorAll("button");
+		const panelToggle = buttons.find(button => button.title === "Review changes and files");
+		const changesBadge = buttons.find(button => button.title === "3 uncommitted files — review");
+		expect(panelToggle).toBeDefined();
+		expect(changesBadge).toBeDefined();
+
+		// Clicking the panel toggle preserves the user's last drawer tab (Terminal).
+		await act(async () => panelToggle?.click());
+		expect(useUiStore.getState()).toMatchObject({ panelVisible: true, panelTab: "terminal" });
+
+		// Clicking the numeric count badge always jumps straight to Changes → Working tree.
+		await act(async () => changesBadge?.click());
+		expect(useUiStore.getState()).toMatchObject({
+			panelVisible: true,
+			panelTab: "diff",
+			diffScope: "repository",
+		});
 	});
 });

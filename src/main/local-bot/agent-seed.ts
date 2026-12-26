@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { isSensitiveSecretKey, redactBotSecrets } from "../../shared/bot-core/secrets";
 import { agentDir as resolveAgentDir } from "../agent-paths";
-import { buildSafeTarGz, type SafeTarEntry } from "../bot-host/safe-tar";
+import { buildSafeTarGz, buildSafeTarGzAsync, type SafeTarEntry } from "../bot-host/safe-tar";
 
 export interface AgentSeedFile {
 	name: string;
@@ -699,18 +699,25 @@ export async function collectLocalAgentSeedFiles(
 	return (await collectLocalAgentSeedFilesDetailed(agentDir, options)).files;
 }
 
-/**
- * Pack seed files into a POSIX ustar/PAX `.tar.gz` buffer (supporting long paths > 100 bytes
- * and preserving owner execute bits on skill/plugin scripts).
- */
-export function packSeedTarGz(files: readonly AgentSeedFile[]): Buffer {
-	const entries: SafeTarEntry[] = files.map(file => ({
+function toSeedSafeTarEntries(files: readonly AgentSeedFile[]): SafeTarEntry[] {
+	return files.map(file => ({
 		path: file.name,
 		kind: "file",
 		mode: file.executable ? 0o700 : 0o600,
 		content: new Uint8Array(file.content.buffer, file.content.byteOffset, file.content.byteLength),
 	}));
-	return Buffer.from(buildSafeTarGz(entries));
+}
+
+/**
+ * Pack seed files into a POSIX ustar/PAX `.tar.gz` buffer (supporting long paths > 100 bytes
+ * and preserving owner execute bits on skill/plugin scripts).
+ */
+export function packSeedTarGz(files: readonly AgentSeedFile[]): Buffer {
+	return Buffer.from(buildSafeTarGz(toSeedSafeTarEntries(files)));
+}
+
+export async function packSeedTarGzAsync(files: readonly AgentSeedFile[]): Promise<Buffer> {
+	return Buffer.from(await buildSafeTarGzAsync(toSeedSafeTarEntries(files)));
 }
 
 export async function buildLocalAgentSeedDetailed(
@@ -719,7 +726,7 @@ export async function buildLocalAgentSeedDetailed(
 ): Promise<{ base64: string | null; warnings: string[]; skippedSealedProviders: string[] }> {
 	const { files, warnings, skippedSealedProviders } = await collectLocalAgentSeedFilesDetailed(agentDir, options);
 	if (files.length === 0) return { base64: null, warnings, skippedSealedProviders };
-	return { base64: packSeedTarGz(files).toString("base64"), warnings, skippedSealedProviders };
+	return { base64: (await packSeedTarGzAsync(files)).toString("base64"), warnings, skippedSealedProviders };
 }
 
 export async function buildLocalAgentSeedTarGzBase64(

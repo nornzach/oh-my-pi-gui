@@ -41,8 +41,7 @@ import { formatElapsed, subagentElapsedMs, subagentPrimaryLabel } from "../panel
 import { agentNowLine, type SubagentActivity, subagentActivity } from "./agent-activity";
 import { agentPageRuntime, useAgentTranscript } from "./agent-page-runtime";
 
-/** Same cadence as the dock card: parked and idle transitions emit no frame. */
-const ROSTER_POLL_MS = 3000;
+const UNFOCUSED_PANE_POLL_MS = 3000;
 
 export const ACTIVITY_TONE: Record<SubagentActivity, string> = {
 	working: "var(--omp-accent)",
@@ -145,24 +144,31 @@ export function AgentPage({ tabId, agentId, beside = false }: { tabId: string; a
 		[parentLabel, t],
 	);
 
-	const parentStreaming = useSessionStore(state => state.isStreaming);
-	const refresh = useSubagentsStore(state => state.refresh);
-	useEffect(() => {
-		if (!parentStreaming) return;
-		const timer = window.setInterval(() => {
-			if (typeof document !== "undefined" && document.hidden) return;
-			void refresh();
-		}, ROSTER_POLL_MS);
-		return () => window.clearInterval(timer);
-	}, [parentStreaming, refresh]);
-
 	// Opening a failed agent's page is seeing the failure.
 	const failed = agent?.status === "failed";
 	useEffect(() => {
 		if (failed) markFailuresSeen([agentId]);
 	}, [agentId, failed]);
 
-	if (!agent) {
+	// `useSubagentStreamPoll` polls only the focused tab; keep a lightweight
+	// fallback poll for unfocused split panes so parked/idle transitions still
+	// update without double-polling the focused tab.
+	const isUnfocusedPane = useTabsStore(state => state.activeTabId !== null && state.activeTabId !== tabId);
+	const botsOpen = useUiStore(state => state.botsOpen);
+	const refreshSubagents = useSubagentsStore(state => state.refresh);
+	const activity = agent ? subagentActivity(agent) : null;
+	const needsUnfocusedPoll =
+		isUnfocusedPane && !botsOpen && !gone && (activity === "working" || activity === "waiting");
+	useEffect(() => {
+		if (!needsUnfocusedPoll) return;
+		const timer = setInterval(() => {
+			if (typeof document !== "undefined" && document.hidden) return;
+			void refreshSubagents();
+		}, UNFOCUSED_PANE_POLL_MS);
+		return () => clearInterval(timer);
+	}, [needsUnfocusedPoll, refreshSubagents]);
+
+	if (!agent || !activity) {
 		return (
 			<div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 text-omp-md text-[var(--omp-muted)]">
 				{t("agents.page.gone")}
@@ -177,7 +183,6 @@ export function AgentPage({ tabId, agentId, beside = false }: { tabId: string; a
 		);
 	}
 
-	const activity = subagentActivity(agent);
 	return (
 		<div className="omp-agent-page relative flex min-h-0 flex-1 flex-col" data-activity={activity}>
 			{beside && <AgentPaneHeader agent={agent} tabId={tabId} />}
@@ -380,7 +385,7 @@ function AgentBar({
 			if (!response.success) throw new Error(response.error);
 			if (field === "model") setSelectedKind(value);
 			setSelection(response.data as { model: string; effort?: string });
-			await refresh();
+			await refresh({ force: true });
 		} catch (cause) {
 			toast({ variant: "error", message: String(cause) });
 		} finally {
@@ -409,7 +414,7 @@ function AgentBar({
 				toast({ variant: "error", title: t(failedKey), message: t(reasonKey(data?.reason)) });
 				return;
 			}
-			await refresh();
+			await refresh({ force: true });
 		} catch (cause) {
 			toast({ variant: "error", title: t(failedKey), message: String(cause) });
 		} finally {

@@ -100,6 +100,13 @@ interface MarkdownRendererProps {
 // markup between them. The autolink boundary follows remark-gfm: its mdast
 // transform trims the links GFM's own transform adds.
 // CJK-aware emphasis accepts labels like `**数量：**16` at the parser level.
+const REMARK_PLUGINS_NO_MATH: Options["remarkPlugins"] = [
+	remarkCjkFriendly,
+	remarkGfm,
+	remarkAutolinkBoundary,
+	remarkFilePaths,
+	remarkCodeMeta,
+];
 const REMARK_PLUGINS: Options["remarkPlugins"] = [
 	remarkCjkFriendly,
 	remarkGfm,
@@ -221,7 +228,22 @@ const SANITIZE_SCHEMA: SanitizeSchema = {
 // (same lazy hljs path as the tool cards), which also owns the language badge,
 // copy button, and line-number gutter — one code chrome across the whole GUI.
 // Code `language-*` classes survive sanitize for that detection.
-const REHYPE_PLUGINS: Options["rehypePlugins"] = [
+// Pre-allocated plugin pipelines selected per segment:
+// - When content has no `<[a-zA-Z!/]`, skip `rehypeRaw` (parse5) + `rehypeSanitize`
+//   (without `rehypeRaw`, react-markdown drops raw HTML nodes and enforces `URL_TRANSFORM`).
+// - When content has no `$` or `\`, skip `remarkMath` + `rehypeKatex` + `rehypeWireRefs`.
+const RAW_HTML_RE = /<[a-zA-Z!/]/;
+const MATH_HINT_RE = /[$\\]/;
+
+const REHYPE_PLUGINS_PLAIN: Options["rehypePlugins"] = [rehypeDrivePaths, rehypeInlineTags];
+const REHYPE_PLUGINS_MATH: Options["rehypePlugins"] = [rehypeDrivePaths, rehypeKatex, rehypeWireRefs, rehypeInlineTags];
+const REHYPE_PLUGINS_RAW: Options["rehypePlugins"] = [
+	rehypeRaw,
+	rehypeDrivePaths,
+	[rehypeSanitize, SANITIZE_SCHEMA],
+	rehypeInlineTags,
+];
+const REHYPE_PLUGINS_RAW_MATH: Options["rehypePlugins"] = [
 	rehypeRaw,
 	rehypeDrivePaths,
 	[rehypeSanitize, SANITIZE_SCHEMA],
@@ -1219,46 +1241,95 @@ const COMPONENTS: Components = {
 
 const MAX_DIRECTIVE_DEPTH = 6;
 
+const MARKDOWN_CACHE_MAX_ENTRIES = 500;
+const MARKDOWN_CACHE_MAX_CHARS = 2_000_000;
+const markdownSegmentCache = new Map<string, { element: ReactNode; chars: number }>();
+let markdownCacheChars = 0;
+
+function renderMarkdownSegment(content: string, singleDollarTextMath: boolean, cacheable: boolean): ReactNode {
+	const hasRawHtml = RAW_HTML_RE.test(content);
+	const hasMath = MATH_HINT_RE.test(content);
+	const remarkPlugins = hasMath
+		? singleDollarTextMath
+			? REMARK_PLUGINS
+			: REMARK_PLUGINS_LITERAL_SINGLE_DOLLAR
+		: REMARK_PLUGINS_NO_MATH;
+	const rehypePlugins = hasRawHtml
+		? hasMath
+			? REHYPE_PLUGINS_RAW_MATH
+			: REHYPE_PLUGINS_RAW
+		: hasMath
+			? REHYPE_PLUGINS_MATH
+			: REHYPE_PLUGINS_PLAIN;
+	if (!cacheable || content.length > MARKDOWN_CACHE_MAX_CHARS) {
+		return ReactMarkdown({
+			remarkPlugins,
+			rehypePlugins,
+			components: COMPONENTS,
+			urlTransform: URL_TRANSFORM,
+			children: content,
+		});
+	}
+	const key = `${singleDollarTextMath ? "1" : "0"}\u0000${content}`;
+	const hit = markdownSegmentCache.get(key);
+	if (hit) {
+		markdownSegmentCache.delete(key);
+		markdownSegmentCache.set(key, hit);
+		return hit.element;
+	}
+	const element = ReactMarkdown({
+		remarkPlugins,
+		rehypePlugins,
+		components: COMPONENTS,
+		urlTransform: URL_TRANSFORM,
+		children: content,
+	});
+	markdownSegmentCache.set(key, { element, chars: content.length });
+	markdownCacheChars += content.length;
+	while (
+		(markdownSegmentCache.size > MARKDOWN_CACHE_MAX_ENTRIES || markdownCacheChars > MARKDOWN_CACHE_MAX_CHARS) &&
+		markdownSegmentCache.size > 1
+	) {
+		const oldest = markdownSegmentCache.keys().next().value;
+		if (oldest === undefined) break;
+		const entry = markdownSegmentCache.get(oldest);
+		if (entry) markdownCacheChars -= entry.chars;
+		markdownSegmentCache.delete(oldest);
+	}
+	return element;
+}
+
 function MarkdownTree({
 	content,
 	singleDollarTextMath,
+	cacheable,
 	depth = 0,
 }: {
 	content: string;
 	singleDollarTextMath: boolean;
+	cacheable: boolean;
 	depth?: number;
 }) {
-	const remarkPlugins = singleDollarTextMath ? REMARK_PLUGINS : REMARK_PLUGINS_LITERAL_SINGLE_DOLLAR;
 	const segments =
 		depth < MAX_DIRECTIVE_DEPTH ? parseDirectiveSegments(content) : [{ type: "markdown" as const, content }];
 	if (segments.length === 1 && segments[0]!.type === "markdown") {
-		return (
-			<ReactMarkdown
-				remarkPlugins={remarkPlugins}
-				rehypePlugins={REHYPE_PLUGINS}
-				components={COMPONENTS}
-				urlTransform={URL_TRANSFORM}
-			>
-				{segments[0]!.content}
-			</ReactMarkdown>
-		);
+		return <>{renderMarkdownSegment(segments[0]!.content, singleDollarTextMath, cacheable)}</>;
 	}
 	const renderNested = (nestedContent: string, nextDepth: number) => (
-		<MarkdownTree content={nestedContent} singleDollarTextMath={singleDollarTextMath} depth={nextDepth} />
+		<MarkdownTree
+			content={nestedContent}
+			singleDollarTextMath={singleDollarTextMath}
+			cacheable={cacheable}
+			depth={nextDepth}
+		/>
 	);
 	return (
 		<>
 			{segments.map((segment, index) =>
 				segment.type === "markdown" ? (
-					<ReactMarkdown
-						key={`md-${index}`}
-						remarkPlugins={remarkPlugins}
-						rehypePlugins={REHYPE_PLUGINS}
-						components={COMPONENTS}
-						urlTransform={URL_TRANSFORM}
-					>
-						{segment.content}
-					</ReactMarkdown>
+					<span className="contents" key={`md-${index}`}>
+						{renderMarkdownSegment(segment.content, singleDollarTextMath, cacheable)}
+					</span>
 				) : (
 					<DirectiveBlock
 						key={`dir-${index}-${segment.name}-${segment.title}`}
@@ -1293,7 +1364,11 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
 				<StreamingContent.Provider value={streaming}>
 					<CodeLineNumbersOverride.Provider value={codeLineNumbers}>
 						<MarkdownSourcePath.Provider value={sourcePath}>
-							<MarkdownTree content={content} singleDollarTextMath={singleDollarTextMath} />
+							<MarkdownTree
+								content={content}
+								singleDollarTextMath={singleDollarTextMath}
+								cacheable={!streaming}
+							/>
 						</MarkdownSourcePath.Provider>
 					</CodeLineNumbersOverride.Provider>
 				</StreamingContent.Provider>

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import type { MenuAction, MenuActionPayload, RunProgressState } from "../shared/ipc-types";
 import { nextLanguage } from "../shared/languages";
 import { AgentHoverCardLayer } from "./components/agents/AgentHoverCard";
@@ -6,42 +6,15 @@ import { FloatingActivity } from "./components/chat/dock/WorkspaceDock";
 import { PanelErrorBoundary, Spinner, ToastStack } from "./components/common";
 import { LinkMenuHost } from "./components/common/LinkMenu";
 import { WorkspacePageContext } from "./components/common/Modal";
-import { ActiveToolsDialog } from "./components/dialogs/ActiveToolsDialog";
-import { BranchPickerDialog } from "./components/dialogs/BranchPickerDialog";
 import { BtwDialog } from "./components/dialogs/BtwDialog";
-import { ChangelogDialog } from "./components/dialogs/ChangelogDialog";
-import { CollabDialog } from "./components/dialogs/CollabDialog";
 import { CommandPalette } from "./components/dialogs/CommandPalette";
-import { ComposerEditorDialog } from "./components/dialogs/ComposerEditorDialog";
-import { ContextReportDialog } from "./components/dialogs/ContextReportDialog";
-import { CopySelectorDialog } from "./components/dialogs/CopySelectorDialog";
-import { DebugConsoleDialog } from "./components/dialogs/DebugConsoleDialog";
-import { ExportSessionDialog } from "./components/dialogs/ExportSessionDialog";
 import { ExtensionDialog } from "./components/dialogs/ExtensionDialog";
 import { FirstRunOnboardingDialog } from "./components/dialogs/FirstRunOnboardingDialog";
-import { ForceToolDialog } from "./components/dialogs/ForceToolDialog";
 import { HandoffDialog } from "./components/dialogs/HandoffDialog";
-import { HotkeysDialog } from "./components/dialogs/HotkeysDialog";
-import { ImportForeignDialog } from "./components/dialogs/ImportForeignDialog";
-import { JobsDialog } from "./components/dialogs/JobsDialog";
-import { LiveVoiceDialog } from "./components/dialogs/LiveVoiceDialog";
-import { LogsDialog } from "./components/dialogs/LogsDialog";
-import { ModelPicker } from "./components/dialogs/ModelPicker";
 import { ModelRestoreDialog } from "./components/dialogs/ModelRestoreDialog";
 import { PlanApprovalDialog } from "./components/dialogs/PlanApprovalDialog";
-import { SecretsDialog } from "./components/dialogs/SecretsDialog";
-import { SessionInfoDialog } from "./components/dialogs/SessionInfoDialog";
-import { SessionPickerDialog } from "./components/dialogs/SessionPickerDialog";
 import { SessionSwitchDialog } from "./components/dialogs/SessionSwitchDialog";
-import { SessionTreeDialog } from "./components/dialogs/SessionTreeDialog";
-import { ShareSessionDialog } from "./components/dialogs/ShareSessionDialog";
-import { ThemeEditorDialog } from "./components/dialogs/ThemeEditorDialog";
-import { ThemePickerDialog } from "./components/dialogs/ThemePickerDialog";
-import { WorkspaceDirsDialog } from "./components/dialogs/WorkspaceDirsDialog";
-import { WorktreeCloseDialog } from "./components/dialogs/WorktreeCloseDialog";
-import { WorktreeDialog } from "./components/dialogs/WorktreeDialog";
 import { ConfigWarningsBanner } from "./components/layout/ConfigWarningsBanner";
-import { PanelContainer } from "./components/layout/PanelContainer";
 import { EmptyFolderView } from "./components/layout/SessionFolders";
 import { Sidebar } from "./components/layout/Sidebar";
 import { SidecarBanner } from "./components/layout/SidecarBanner";
@@ -49,7 +22,6 @@ import { SplitWorkspace } from "./components/layout/SplitWorkspace";
 import { TabBar } from "./components/layout/TabBar";
 import { TitleBar } from "./components/layout/TitleBar";
 import { UpdateBanner } from "./components/layout/UpdateBanner";
-import { connectFileDraftGuard } from "./components/panels/WorkspaceFileEditor";
 import { useAwaitingConfirmation } from "./hooks/use-awaiting-confirmation";
 import { useExtensionUi } from "./hooks/use-extension-ui";
 import { useLearnedSkillsSync } from "./hooks/use-learned-skills";
@@ -69,6 +41,7 @@ import {
 	setDisplayPreference,
 	useDisplayPreference,
 } from "./lib/display-preferences";
+import { connectFileDraftGuard } from "./lib/file-drafts";
 import { useLang, useT } from "./lib/i18n";
 import { isImeKeyEvent } from "./lib/ime";
 import { chordFromEvent, compileKeymap, KEYMAP_ACTION_BY_ID, KEYMAP_ACTIONS, type KeymapActionId } from "./lib/keymap";
@@ -96,7 +69,7 @@ import {
 } from "./lib/themes";
 import { cycleChatWidthPreference, resetFontSizePreference, stepFontSizePreference } from "./lib/view-preferences";
 import { startVoiceAutoSpeak } from "./lib/voice";
-import { computeBotTotalAttention, useBotHostStore } from "./stores/bot-host";
+import { useBotAttentionStore } from "./stores/bot-attention";
 import type { ComposerStore } from "./stores/composer";
 import { initCustomThemes } from "./stores/custom-themes";
 import { openHandoffDialog } from "./stores/fork-handoff";
@@ -163,6 +136,100 @@ const ModelRolesWindow = lazy(() =>
 const ProvidersWindow = lazy(() =>
 	import("./components/settings/ProvidersWindow").then(m => ({ default: m.ProvidersWindow })),
 );
+const ActiveToolsDialog = lazy(() =>
+	import("./components/dialogs/ActiveToolsDialog").then(m => ({ default: m.ActiveToolsDialog })),
+);
+const ChangelogDialog = lazy(() =>
+	import("./components/dialogs/ChangelogDialog").then(m => ({ default: m.ChangelogDialog })),
+);
+const ComposerEditorDialog = lazy(() =>
+	import("./components/dialogs/ComposerEditorDialog").then(m => ({ default: m.ComposerEditorDialog })),
+);
+const ContextReportDialog = lazy(() =>
+	import("./components/dialogs/ContextReportDialog").then(m => ({ default: m.ContextReportDialog })),
+);
+const DebugConsoleDialog = lazy(() =>
+	import("./components/dialogs/DebugConsoleDialog").then(m => ({ default: m.DebugConsoleDialog })),
+);
+const ExportSessionDialog = lazy(() =>
+	import("./components/dialogs/ExportSessionDialog").then(m => ({ default: m.ExportSessionDialog })),
+);
+const HotkeysDialog = lazy(() =>
+	import("./components/dialogs/HotkeysDialog").then(m => ({ default: m.HotkeysDialog })),
+);
+const ImportForeignDialog = lazy(() =>
+	import("./components/dialogs/ImportForeignDialog").then(m => ({ default: m.ImportForeignDialog })),
+);
+const JobsDialog = lazy(() => import("./components/dialogs/JobsDialog").then(m => ({ default: m.JobsDialog })));
+const LiveVoiceDialog = lazy(() =>
+	import("./components/dialogs/LiveVoiceDialog").then(m => ({ default: m.LiveVoiceDialog })),
+);
+const LogsDialog = lazy(() => import("./components/dialogs/LogsDialog").then(m => ({ default: m.LogsDialog })));
+const SecretsDialog = lazy(() =>
+	import("./components/dialogs/SecretsDialog").then(m => ({ default: m.SecretsDialog })),
+);
+const SessionInfoDialog = lazy(() =>
+	import("./components/dialogs/SessionInfoDialog").then(m => ({ default: m.SessionInfoDialog })),
+);
+const SessionTreeDialog = lazy(() =>
+	import("./components/dialogs/SessionTreeDialog").then(m => ({ default: m.SessionTreeDialog })),
+);
+const ShareSessionDialog = lazy(() =>
+	import("./components/dialogs/ShareSessionDialog").then(m => ({ default: m.ShareSessionDialog })),
+);
+const ThemeEditorDialog = lazy(() =>
+	import("./components/dialogs/ThemeEditorDialog").then(m => ({ default: m.ThemeEditorDialog })),
+);
+const WorkspaceDirsDialog = lazy(() =>
+	import("./components/dialogs/WorkspaceDirsDialog").then(m => ({ default: m.WorkspaceDirsDialog })),
+);
+const PanelContainer = lazy(() =>
+	import("./components/layout/PanelContainer").then(m => ({ default: m.PanelContainer })),
+);
+const BranchPickerDialog = lazy(() =>
+	import("./components/dialogs/BranchPickerDialog").then(m => ({ default: m.BranchPickerDialog })),
+);
+const CollabDialog = lazy(() => import("./components/dialogs/CollabDialog").then(m => ({ default: m.CollabDialog })));
+const CopySelectorDialog = lazy(() =>
+	import("./components/dialogs/CopySelectorDialog").then(m => ({ default: m.CopySelectorDialog })),
+);
+const ForceToolDialog = lazy(() =>
+	import("./components/dialogs/ForceToolDialog").then(m => ({ default: m.ForceToolDialog })),
+);
+const ModelPicker = lazy(() => import("./components/dialogs/ModelPicker").then(m => ({ default: m.ModelPicker })));
+const SessionPickerDialog = lazy(() =>
+	import("./components/dialogs/SessionPickerDialog").then(m => ({ default: m.SessionPickerDialog })),
+);
+const ThemePickerDialog = lazy(() =>
+	import("./components/dialogs/ThemePickerDialog").then(m => ({ default: m.ThemePickerDialog })),
+);
+const WorktreeDialog = lazy(() =>
+	import("./components/dialogs/WorktreeDialog").then(m => ({ default: m.WorktreeDialog })),
+);
+const WorktreeCloseDialog = lazy(() =>
+	import("./components/dialogs/WorktreeCloseDialog").then(m => ({ default: m.WorktreeCloseDialog })),
+);
+
+interface LazyBotHostState {
+	restoreConnection: () => Promise<void>;
+	setActiveTarget: (target: { kind: "bot" | "group"; id: string } | null) => void;
+}
+
+interface LazyBotHostModule {
+	useBotHostStore: {
+		getState: () => LazyBotHostState;
+	};
+}
+
+let botHostModulePromise: Promise<LazyBotHostModule> | null = null;
+
+/** Lazy-load the 6.4k-line bot-host runtime off the startup bundle (`bot-host.ts` mirrors attention + title into `useBotAttentionStore`). */
+function loadBotHostModule(): Promise<LazyBotHostModule> {
+	if (!botHostModulePromise) {
+		botHostModulePromise = import("./stores/bot-host").then(mod => mod as unknown as LazyBotHostModule);
+	}
+	return botHostModulePromise;
+}
 
 function FocusedSessionEffects() {
 	const t = useT();
@@ -177,12 +244,8 @@ function FocusedSessionEffects() {
 	const titleAwaiting = useAwaitingConfirmation();
 	const botsOpen = useUiStore(s => s.botsOpen);
 	const notificationBadges = useUiStore(s => s.notificationBadges);
-	const activeBotTitle = useBotHostStore(s => {
-		if (!s.activeTarget) return null;
-		if (s.activeTarget.kind === "group") return s.groups.find(g => g.id === s.activeTarget?.id)?.name ?? null;
-		return s.bots.find(b => b.id === s.activeTarget?.id)?.name ?? null;
-	});
-	const botAttentionCount = useBotHostStore(computeBotTotalAttention);
+	const activeBotTitle = useBotAttentionStore(s => s.activeBotTitle);
+	const botAttentionCount = useBotAttentionStore(s => s.totalAttention);
 	const progressEnabled = useDisplayPreference("showProgress");
 	const progressStreaming = useSessionStore(s => s.isStreaming);
 	const progressAwaiting = useAwaitingConfirmation();
@@ -255,17 +318,44 @@ export function App() {
 	useWorkspaceSurfaces();
 	// Scheduled tasks: the main-process snapshot, live run progress, agent drafts.
 	useEffect(() => useSchedulerStore.getState().connect(), []);
-	// Bots: keep the event stream connected in Coding mode so unread badges and notifications work proactively.
+	// Bots: lazy-boot the bot host store after first paint (or immediately on
+	// open / notification click) so Coding startup skips parsing bot-host.ts while
+	// local bots still auto-connect for proactive unread badges and notifications.
 	useEffect(() => {
-		void useBotHostStore
-			.getState()
-			.restoreConnection()
-			.catch(() => undefined);
+		let cancelled = false;
+		const bootBots = () => {
+			if (cancelled) return;
+			void loadBotHostModule()
+				.then(mod => {
+					if (!cancelled) return mod.useBotHostStore.getState().restoreConnection();
+				})
+				.catch(() => undefined);
+		};
+		let idleId: number | undefined;
+		let timeoutId: number | undefined;
+		if (typeof window.requestIdleCallback === "function") {
+			idleId = window.requestIdleCallback(bootBots, { timeout: 2000 });
+		} else {
+			timeoutId = window.setTimeout(bootBots, 1200);
+		}
 		const unsubscribeOpen = window.omp?.bots?.onOpenTarget?.(target => {
-			useBotHostStore.getState().setActiveTarget(target);
 			useUiStore.getState().openBots();
+			void loadBotHostModule()
+				.then(mod => {
+					const store = mod.useBotHostStore.getState();
+					store.setActiveTarget(target);
+					return store.restoreConnection();
+				})
+				.catch(() => undefined);
 		});
-		return () => unsubscribeOpen?.();
+		return () => {
+			cancelled = true;
+			if (idleId !== undefined && typeof window.cancelIdleCallback === "function") {
+				window.cancelIdleCallback(idleId);
+			}
+			if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+			unsubscribeOpen?.();
+		};
 	}, []);
 	const sidebarVisible = useUiStore(s => s.sidebarVisible);
 	const panelVisible = useUiStore(s => s.panelVisible);
@@ -298,6 +388,20 @@ export function App() {
 	const hotkeysOpen = useUiStore(s => s.hotkeysOpen);
 	const importDialogOpen = useUiStore(s => s.importDialogOpen);
 	const composerEditorOpen = useUiStore(s => s.composerEditorOpen);
+	const liveOpen = useUiStore(s => s.liveOpen);
+	const shareSessionOpen = useUiStore(s => s.shareSessionOpen);
+	const exportSessionOpen = useUiStore(s => s.exportSessionOpen);
+	const secretsOpen = useUiStore(s => s.secretsOpen);
+	const themeEditorOpen = useUiStore(s => s.themeEditor !== null);
+	const modelPickerOpen = useUiStore(s => s.modelPickerOpen);
+	const worktreeDialogOpen = useUiStore(s => s.worktreeDialog !== null);
+	const worktreeCloseOpen = useUiStore(s => s.worktreeClosePrompt !== null);
+	const sessionPickerOpen = useUiStore(s => s.sessionPickerOpen);
+	const branchPickerOpen = useUiStore(s => s.branchPickerOpen);
+	const collabOpen = useUiStore(s => s.collabOpen);
+	const copySelectorOpen = useUiStore(s => s.copySelectorOpen);
+	const forceToolOpen = useUiStore(s => s.forceToolOpen);
+	const themePickerOpen = useUiStore(s => s.themePickerOpen);
 	const providerConfigOpen = useUiStore(s => s.providerConfigOpen);
 	const providerConfigEdit = useUiStore(s => s.providerConfigEdit);
 	const closeProviderConfig = useUiStore(s => s.closeProviderConfig);
@@ -581,15 +685,20 @@ export function App() {
 			// serializes, so it keeps working while a switch is still settling.
 			switch (actionId) {
 				case "tab.next":
+					if (activeWorkspacePage(useUiStore.getState()) !== null) useUiStore.getState().returnToConversation();
 					cycleTab(1);
 					return;
 				case "tab.previous":
+					if (activeWorkspacePage(useUiStore.getState()) !== null) useUiStore.getState().returnToConversation();
 					cycleTab(-1);
 					return;
 				case "tab.select": {
 					// The chord's digit is the position, whatever modifiers it was remapped to.
 					const position = Number(chord.at(-1));
-					if (position >= 1) selectTabAt(position);
+					if (position >= 1) {
+						if (activeWorkspacePage(useUiStore.getState()) !== null) useUiStore.getState().returnToConversation();
+						selectTabAt(position);
+					}
 					return;
 				}
 				case "tab.moveLeft":
@@ -604,6 +713,18 @@ export function App() {
 			switch (actionId) {
 				case "settings":
 					ui.openSettings();
+					return;
+				case "sidebar.toggle":
+					ui.toggleSidebar();
+					return;
+				case "tab.new":
+					// ⌘T (⌃T off macOS) — new agent tab (type chosen at creation, immutable).
+					if (activeWorkspacePage(ui) !== null) ui.returnToConversation();
+					void useTabsStore.getState().openTab();
+					return;
+				case "tab.newChat":
+					if (activeWorkspacePage(ui) !== null) ui.returnToConversation();
+					void useTabsStore.getState().openTab({ kind: "chat" });
 					return;
 				case "view.fontSizeIncrease": {
 					const next = stepFontSizePreference(1);
@@ -676,13 +797,6 @@ export function App() {
 					void setDisplayPreference("hideThinkingBlock", !readDisplayPreference("hideThinkingBlock"));
 					return;
 				}
-				case "tab.new":
-					// ⌘T (⌃T off macOS) — new agent tab (type chosen at creation, immutable).
-					void useTabsStore.getState().openTab();
-					return;
-				case "tab.newChat":
-					void useTabsStore.getState().openTab({ kind: "chat" });
-					return;
 				case "tab.newWorktree":
 					useUiStore.getState().openWorktreeDialog();
 					return;
@@ -714,9 +828,6 @@ export function App() {
 					if (ui.commandPaletteOpen) ui.closeCommandPalette();
 					else ui.openCommandPalette();
 					return;
-				case "sidebar.toggle":
-					ui.toggleSidebar();
-					return;
 				case "panel.toggle":
 					ui.togglePanel();
 					return;
@@ -735,15 +846,16 @@ export function App() {
 			// One physical shortcut dispatches once; IME composition owns Escape.
 			if (event.repeat || isImeKeyEvent(event)) return;
 			const ui = useUiStore.getState();
-			const overlayOpen =
+			const workspacePageOpen = activeWorkspacePage(ui) !== null;
+			const modalOverlayOpen =
 				ui.botsOpen ||
-				activeWorkspacePage(ui) !== null ||
 				ui.commandPaletteOpen ||
 				ui.modelPickerOpen ||
 				ui.settingsOpen ||
 				ui.benchmarkOpen ||
 				ui.sessionPickerOpen ||
 				ui.branchPickerOpen;
+			const overlayOpen = modalOverlayOpen || workspacePageOpen;
 			if (event.key === "Escape") {
 				// Don't abort when an overlay/dropdown already consumed this Escape to
 				// dismiss itself (its handler ran first + preventDefault).
@@ -807,7 +919,21 @@ export function App() {
 				dispatchKeymapAction(actionId, chord);
 				return;
 			}
-			if (!overlayOpen && !event.defaultPrevented && !document.querySelector('[role="dialog"]')) {
+			const workspacePageTabAction =
+				actionId === "tab.next" ||
+				actionId === "tab.previous" ||
+				actionId === "tab.select" ||
+				actionId === "tab.new" ||
+				actionId === "tab.newChat" ||
+				actionId === "tab.newWorktree" ||
+				actionId === "tab.close" ||
+				actionId === "tab.moveLeft" ||
+				actionId === "tab.moveRight";
+			if (
+				(!overlayOpen || (workspacePageOpen && !modalOverlayOpen && workspacePageTabAction)) &&
+				!event.defaultPrevented &&
+				!document.querySelector('[role="dialog"]')
+			) {
 				event.preventDefault();
 				dispatchKeymapAction(actionId, chord);
 			}
@@ -916,17 +1042,19 @@ export function App() {
 			// actions never silently mutate hidden Coding tabs behind the Bots workspace.
 			if (ui.botsOpen) {
 				if (action === "open-settings") ui.openSettings();
-				else if (action === "open-hotkeys") ui.openSettings("hotkeys");
+				else if (action === "open-hotkeys") ui.openSettings("shortcuts");
 				else if (action === "open-feedback") ui.openFeedback();
 				return;
 			}
 			// New tab actions never touch the live run — they must stay OUT of the
 			// streaming busy-guard below (unlike new-session/open-project).
 			if (action === "new-tab") {
+				if (activeWorkspacePage(ui) !== null) ui.returnToConversation();
 				void useTabsStore.getState().openTab();
 				return;
 			}
 			if (action === "new-chat-tab") {
+				if (activeWorkspacePage(ui) !== null) ui.returnToConversation();
 				void useTabsStore.getState().openTab({ kind: "chat" });
 				return;
 			}
@@ -1181,12 +1309,35 @@ export function App() {
 				workspaceDirsOpen: <WorkspaceDirsDialog />,
 			}[workspacePage]
 		: null;
-	const inspectorOpen = panelVisible && !workspace && !botsOpen;
-	const { mounted: inspectorMounted, closing: inspectorClosing } = useOverlayPresence(inspectorOpen);
+	const [botsMounted, setBotsMounted] = useState(botsOpen);
+	if (botsOpen && !botsMounted) setBotsMounted(true);
+	useEffect(() => {
+		if (!botsOpen) return;
+		void loadBotHostModule()
+			.then(mod => mod.useBotHostStore.getState().restoreConnection())
+			.catch(() => undefined);
+	}, [botsOpen]);
+
+	const settingsOpen = useUiStore(s => s.settingsOpen);
+	const conversationSearchOpen = useUiStore(s => s.conversationSearchOpen);
+	const taskEditorOpen = useSchedulerStore(s => s.editor !== null);
+	const [settingsMounted, setSettingsMounted] = useState(settingsOpen);
+	if (settingsOpen && !settingsMounted) setSettingsMounted(true);
+	const [benchmarkMounted, setBenchmarkMounted] = useState(benchmarkOpen);
+	if (benchmarkOpen && !benchmarkMounted) setBenchmarkMounted(true);
+	const [taskEditorMounted, setTaskEditorMounted] = useState(taskEditorOpen);
+	if (taskEditorOpen && !taskEditorMounted) setTaskEditorMounted(true);
+	const [conversationSearchMounted, setConversationSearchMounted] = useState(conversationSearchOpen);
+	if (conversationSearchOpen && !conversationSearchMounted) setConversationSearchMounted(true);
+	const [providerConfigMounted, setProviderConfigMounted] = useState(providerConfigOpen);
+	if (providerConfigOpen && !providerConfigMounted) setProviderConfigMounted(true);
+
+	const inspectorOpen = panelVisible && !workspace;
+	const { mounted: inspectorMounted, closing: inspectorClosing } = useOverlayPresence(panelVisible);
 	const surface = (
 		<div
 			className="relative flex h-screen w-screen overflow-hidden text-[var(--omp-text)]"
-			data-inspector={inspectorOpen ? "open" : "closed"}
+			data-inspector={inspectorOpen && !botsOpen ? "open" : "closed"}
 			data-sidebar={sidebarVisible && !botsOpen ? "open" : "closed"}
 		>
 			<SystemThemeWatcher />
@@ -1196,67 +1347,76 @@ export function App() {
 				inert={botsOpen || undefined}
 				className={
 					botsOpen
-						? "invisible pointer-events-none relative flex h-full min-h-0 min-w-0 flex-1 overflow-hidden"
-						: "relative flex h-full min-h-0 min-w-0 flex-1 overflow-hidden"
+						? "pointer-events-none relative isolate flex h-full min-h-0 min-w-0 flex-1 overflow-hidden"
+						: "relative isolate flex h-full min-h-0 min-w-0 flex-1 overflow-hidden"
 				}
 			>
 				{sidebarVisible && <Sidebar />}
 
 				<main className="omp-workspace-main relative flex min-w-0 flex-1 flex-col">
-					<div
-						aria-hidden={Boolean(workspace) || undefined}
-						inert={Boolean(workspace) || undefined}
-						className={
-							workspace
-								? "invisible pointer-events-none flex min-h-0 flex-1 flex-col"
-								: "flex min-h-0 flex-1 flex-col"
-						}
-					>
-						<TitleBar />
-						<TabBar />
-						<div className="shrink-0" data-toast-clearance>
-							<SidecarBanner />
-							<ConfigWarningsBanner />
-							<UpdateBanner />
-						</div>
-						<div className="omp-conversation-layout flex min-h-0 flex-1">
-							{emptyFolderView ? <EmptyFolderView /> : <SplitWorkspace />}
-							{focusedRuntime && <FloatingActivity />}
-						</div>
-					</div>
-					{workspace && (
+					<TitleBar tabs={<TabBar embedded />} />
+					<div className="relative flex min-h-0 flex-1 flex-col">
 						<div
-							key={workspacePage ?? "workspace"}
+							aria-hidden={Boolean(workspace) || undefined}
+							inert={Boolean(workspace) || undefined}
 							className={
-								"omp-workspace-page omp-surface-enter no-drag absolute inset-0 z-10 flex min-h-0 min-w-0 flex-col bg-(--omp-bg-primary)" /* surface-ok: workspace page overlay covers inert conversation */
+								workspace
+									? "pointer-events-none relative isolate flex min-h-0 flex-1 flex-col"
+									: "relative isolate flex min-h-0 flex-1 flex-col"
 							}
-							data-workspace-page=""
 						>
-							<WorkspacePageContext.Provider value>
-								<PanelErrorBoundary key={workspacePage}>
-									<Suspense
-										fallback={
-											<div className="flex h-full items-center justify-center">
-												<Spinner size="sm" />
-											</div>
-										}
-									>
-										{workspace}
-									</Suspense>
-								</PanelErrorBoundary>
-							</WorkspacePageContext.Provider>
+							<div className="shrink-0" data-toast-clearance>
+								<SidecarBanner />
+								<ConfigWarningsBanner />
+								<UpdateBanner />
+							</div>
+							<div className="omp-conversation-layout flex min-h-0 flex-1">
+								{emptyFolderView ? <EmptyFolderView /> : <SplitWorkspace />}
+								{focusedRuntime && <FloatingActivity />}
+							</div>
 						</div>
-					)}
+						{workspace && (
+							<div
+								key={workspacePage ?? "workspace"}
+								className={
+									"omp-workspace-page no-drag absolute inset-0 z-10 flex min-h-0 min-w-0 flex-col bg-(--omp-bg-primary)" /* surface-ok: opaque workspace page overlay covers inert conversation without visibility:hidden re-raster frames */
+								}
+								data-workspace-page=""
+							>
+								<WorkspacePageContext.Provider value>
+									<PanelErrorBoundary key={workspacePage}>
+										<Suspense
+											fallback={
+												<div className="flex h-full items-center justify-center">
+													<Spinner size="sm" />
+												</div>
+											}
+										>
+											{workspace}
+										</Suspense>
+									</PanelErrorBoundary>
+								</WorkspacePageContext.Provider>
+							</div>
+						)}
+					</div>
 				</main>
 
-				{inspectorMounted && <PanelContainer closing={inspectorClosing} />}
+				{inspectorMounted && (
+					<Suspense fallback={null}>
+						<PanelContainer closing={inspectorClosing} hidden={Boolean(workspace) || botsOpen} />
+					</Suspense>
+				)}
 			</div>
-			{botsOpen && (
+			{botsMounted && (
 				<div
+					aria-hidden={!botsOpen || undefined}
+					inert={!botsOpen || undefined}
 					className={
-						"omp-surface-enter no-drag absolute inset-0 z-40 flex h-full min-h-0 flex-col overflow-hidden bg-(--omp-bg-primary)" /* surface-ok: fullscreen bots workspace overlay covers inert coding shell */
+						botsOpen
+							? "no-drag absolute inset-0 z-40 flex h-full min-h-0 flex-col overflow-hidden bg-(--omp-bg-primary)" /* surface-ok: opaque fullscreen bots workspace overlay covers inert coding shell */
+							: "no-drag hidden" /* surface-ok: warm-mounted bots shell stays hidden when closed for instant revisit */
 					}
-					data-bots-overlay=""
+					data-bots-overlay={botsOpen ? "" : undefined}
 				>
 					<PanelErrorBoundary key="bots-workspace">
 						<Suspense
@@ -1266,7 +1426,7 @@ export function App() {
 								</div>
 							}
 						>
-							<BotWindow />
+							<BotWindow active={botsOpen} />
 						</Suspense>
 					</PanelErrorBoundary>
 				</div>
@@ -1276,38 +1436,42 @@ export function App() {
 			<ExtensionDialog />
 			<LinkMenuHost />
 			<FirstRunOnboardingDialog />
-			<ModelPicker />
-			<WorktreeDialog />
-			<WorktreeCloseDialog />
-			<SessionPickerDialog />
+			<Suspense fallback={null}>{modelPickerOpen && <ModelPicker />}</Suspense>
+			<Suspense fallback={null}>{worktreeDialogOpen && <WorktreeDialog />}</Suspense>
+			<Suspense fallback={null}>{worktreeCloseOpen && <WorktreeCloseDialog />}</Suspense>
+			<Suspense fallback={null}>{sessionPickerOpen && <SessionPickerDialog />}</Suspense>
 			<SessionSwitchDialog />
 			<ModelRestoreDialog />
-			<BranchPickerDialog />
+			<Suspense fallback={null}>{branchPickerOpen && <BranchPickerDialog />}</Suspense>
 			<BtwDialog />
-			<CollabDialog />
-			<LiveVoiceDialog />
-			<CopySelectorDialog />
-			<ShareSessionDialog />
-			<ExportSessionDialog />
-			<ForceToolDialog />
-			<SecretsDialog />
+			<Suspense fallback={null}>{collabOpen && <CollabDialog />}</Suspense>
+			<Suspense fallback={null}>{liveOpen && <LiveVoiceDialog />}</Suspense>
+			<Suspense fallback={null}>{copySelectorOpen && <CopySelectorDialog />}</Suspense>
+			<Suspense fallback={null}>{shareSessionOpen && <ShareSessionDialog />}</Suspense>
+			<Suspense fallback={null}>{exportSessionOpen && <ExportSessionDialog />}</Suspense>
+			<Suspense fallback={null}>{forceToolOpen && <ForceToolDialog />}</Suspense>
+			<Suspense fallback={null}>{secretsOpen && <SecretsDialog />}</Suspense>
 			<HandoffDialog />
+			<Suspense fallback={null}>{settingsMounted && <SettingsWindow />}</Suspense>
 			<Suspense fallback={null}>
-				<SettingsWindow />
-				<BenchmarkDialog open={benchmarkOpen} onClose={closeBenchmark} />
-				<TaskEditorDialog />
-				<ConversationSearchDialog />
-				<ProviderConfigDialog
-					open={providerConfigOpen}
-					editProvider={providerConfigEdit}
-					onClose={closeProviderConfig}
-				/>
+				{benchmarkMounted && <BenchmarkDialog open={benchmarkOpen} onClose={closeBenchmark} />}
 			</Suspense>
-			<ThemePickerDialog />
-			<ThemeEditorDialog />
+			<Suspense fallback={null}>{taskEditorMounted && <TaskEditorDialog />}</Suspense>
+			<Suspense fallback={null}>{conversationSearchMounted && <ConversationSearchDialog />}</Suspense>
+			<Suspense fallback={null}>
+				{providerConfigMounted && (
+					<ProviderConfigDialog
+						open={providerConfigOpen}
+						editProvider={providerConfigEdit}
+						onClose={closeProviderConfig}
+					/>
+				)}
+			</Suspense>
+			<Suspense fallback={null}>{themePickerOpen && <ThemePickerDialog />}</Suspense>
+			<Suspense fallback={null}>{themeEditorOpen && <ThemeEditorDialog />}</Suspense>
 			<PlanApprovalDialog />
-			{importDialogOpen && <ImportForeignDialog />}
-			{composerEditorOpen && <ComposerEditorDialog />}
+			<Suspense fallback={null}>{importDialogOpen && <ImportForeignDialog />}</Suspense>
+			<Suspense fallback={null}>{composerEditorOpen && <ComposerEditorDialog />}</Suspense>
 			<Suspense fallback={null}>{feedbackOpen && <FeedbackDialog />}</Suspense>
 			<ToastStack />
 			<AgentHoverCardLayer />

@@ -9,15 +9,18 @@ import { parseHTML } from "linkedom";
 import { act, useLayoutEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
 import type { SettingEntry } from "../../../shared/rpc-types";
-import { I18nProvider } from "../../lib/i18n";
+import { I18nProvider, translate } from "../../lib/i18n";
+import { useCustomProvidersStore, useModelStore } from "../../stores/model";
 import { useSessionStore } from "../../stores/session";
+import { setFocusedSessionRuntime } from "../../stores/session-runtime-context";
 import { useUiStore } from "../../stores/ui";
+import { DIALOG_OVERLAY_Z } from "../common/dialog-layer";
 import { Toggle } from "./editors/Toggle";
 import { CapabilitiesHome } from "./pages/CapabilitiesHome";
 import { SchemaTabContent } from "./pages/SchemaTabContent";
-import { SettingsConnectionNotice, SettingsWindow } from "./SettingsWindow";
+import { clearSettingsSwrCache, SettingsConnectionNotice, SettingsWindow } from "./SettingsWindow";
 import { groupSchemaEntries, isSettingVisibleInGui, resolveSettingsTarget } from "./settings-schema-utils";
 import { buildSettingsNavGroups, isAgentSchemaTab } from "./settings-window-model";
 
@@ -45,7 +48,21 @@ function SettingsCommitObserver({
 }
 
 afterEach(() => {
-	useUiStore.setState({ settingsOpen: false, settingsTab: "capabilities" });
+	clearSettingsSwrCache();
+	setFocusedSessionRuntime(null);
+	useModelStore.getState().reset();
+	useCustomProvidersStore.getState().reset();
+	useUiStore.setState({
+		settingsOpen: false,
+		settingsTab: "capabilities",
+		botsOpen: false,
+		modelRolesOpen: false,
+		workspacePage: null,
+		workspaceReturnSettingsTab: null,
+		workspaceReturnBots: false,
+		providerConfigOpen: false,
+		providerConfigEdit: null,
+	});
 });
 
 describe("Toggle", () => {
@@ -645,6 +662,250 @@ describe("SettingsWindow", () => {
 				dom.document.dispatchEvent(plainEsc);
 			});
 			expect(useUiStore.getState().settingsOpen).toBe(false);
+
+			// Reopening Settings paints the cached schema immediately (SWR) without reverting to a loading spinner.
+			const pendingRevalidate = Promise.withResolvers<{ success: true; data: typeof schemaData }>();
+			(mockOmp.rpc.getSettingsSchema as Mock).mockReturnValueOnce(pendingRevalidate.promise);
+			await act(async () => {
+				useUiStore.getState().openSettings("shell");
+			});
+			expect(dom.document.body.textContent).toContain("Shell Timeout");
+			expect(dom.document.body.textContent).not.toContain("Loading settings");
+			pendingRevalidate.resolve({ success: true, data: schemaData });
+			await flush();
+
+			// Cross-tab / cross-project isolation: switching to a different tab + cwd must NOT serve
+			// `/work/alpha`'s cached schema while `/work/beta` is still loading.
+			const betaSchema = Promise.withResolvers<{ success: true; data: typeof schemaData }>();
+			(mockOmp.rpc.getSettingsSchema as Mock).mockReturnValueOnce(betaSchema.promise);
+			await act(async () => {
+				setFocusedSessionRuntime("tab-beta");
+				useSessionStore.setState({ status: "ready", cwd: "/work/beta" });
+			});
+			expect(dom.document.body.textContent).toContain("Loading settings");
+			expect(dom.document.body.textContent).not.toContain("Shell Timeout");
+
+			// Simulate initial load error on `/work/beta`, click Retry, and verify SWR recovers after Retry succeeds!
+			await act(async () => {
+				betaSchema.resolve({
+					success: false,
+					error: "temporary failure",
+				} as unknown as { success: true; data: typeof schemaData });
+			});
+			await flush();
+			expect(dom.document.body.textContent).toContain("temporary failure");
+
+			const retryBtn = [...dom.document.body.querySelectorAll("button")].find(
+				el => (el.textContent ?? "").trim() === "Retry",
+			);
+			expect(retryBtn).toBeDefined();
+			const retryRecord = retryBtn as unknown as Record<string, unknown>;
+			const retryPropsKey = Object.getOwnPropertyNames(retryRecord).find(key => key.startsWith("__reactProps$"));
+			const retryOnClick = retryPropsKey
+				? (retryRecord[retryPropsKey] as { onClick?: () => void } | undefined)?.onClick
+				: undefined;
+			await act(async () => {
+				retryOnClick?.();
+			});
+			await flush();
+			expect(dom.document.body.textContent).toContain("Shell Timeout");
+
+			// Close and reopen on `/work/beta` with pending revalidation: SWR must NOT be permanently disabled by the earlier Retry!
+			await act(async () => {
+				useUiStore.getState().closeSettings();
+			});
+			const pendingBetaReopen = Promise.withResolvers<{ success: true; data: typeof schemaData }>();
+			(mockOmp.rpc.getSettingsSchema as Mock).mockReturnValueOnce(pendingBetaReopen.promise);
+			await act(async () => {
+				useUiStore.getState().openSettings("shell");
+			});
+			expect(dom.document.body.textContent).toContain("Shell Timeout");
+			expect(dom.document.body.textContent).not.toContain("Loading settings");
+			pendingBetaReopen.resolve({ success: true, data: schemaData });
+			await flush();
+		} finally {
+			if (root) {
+				await act(async () => {
+					root!.unmount();
+				});
+			}
+			dom.document.body.innerHTML = "";
+			useSessionStore.getState().reset();
+			for (const key of savedKeys) {
+				const descriptor = saved.get(key);
+				if (descriptor) Object.defineProperty(globals, key, descriptor);
+				else delete globals[key];
+			}
+		}
+	});
+
+	it("renders grouped sidebar sections, embeds live Providers setup with collapsible protocol settings, and shows Back to bots when opened over Bots", async () => {
+		const dom = parseHTML("<html><body></body></html>");
+		const globals = globalThis as Record<string, unknown>;
+		const savedKeys = ["document", "window", "Event", "HTMLElement", "Node", "IS_REACT_ACT_ENVIRONMENT"] as const;
+		const saved = new Map<string, PropertyDescriptor | undefined>(
+			savedKeys.map(key => [key, Object.getOwnPropertyDescriptor(globals, key)]),
+		);
+		globals.document = dom.document;
+		globals.window = dom.window;
+		globals.Event = dom.Event;
+		globals.HTMLElement = dom.HTMLElement;
+		globals.Node = dom.Node;
+		globals.IS_REACT_ACT_ENVIRONMENT = true;
+
+		const schemaData = {
+			tabs: [{ id: "providers", label: "Providers" }],
+			entries: [
+				entry({
+					path: "providers.anthropic.useWebSocket",
+					tab: "providers",
+					group: "Transport",
+					label: "Use WebSocket transport",
+				}),
+			],
+		};
+		const providersPayload = {
+			providers: [
+				{
+					id: "anthropic",
+					name: "Anthropic",
+					authenticated: false,
+					loginAvailable: true,
+					apiKeyLogin: true,
+					disabled: false,
+					modelCount: 4,
+				},
+			],
+			models: [],
+			discoveryStates: [],
+			refreshPending: false,
+			generation: 1,
+		};
+		const mockOmp = {
+			platform: "darwin",
+			rpc: new Proxy(
+				{
+					getSettingsSchema: vi.fn(async () => ({ success: true, data: schemaData })),
+					getSettings: vi.fn(async () => ({ success: true, data: { values: {} } })),
+					getProviders: vi.fn(async () => ({
+						type: "response",
+						command: "get_providers",
+						success: true,
+						data: providersPayload,
+					})),
+					command: vi.fn(async (req: { type?: string }) => ({
+						type: "response",
+						command: req?.type ?? "command",
+						success: true,
+						data: req?.type === "get_providers" ? providersPayload : {},
+					})),
+					reviewForeignConfig: vi.fn(async () => ({ success: true, data: { sources: [], kept: 0, skipped: [] } })),
+				} as Record<string, unknown>,
+				{
+					get: (target, prop) => {
+						if (!(prop in target)) {
+							target[prop as string] = vi.fn(async () => ({ success: true, data: {} }));
+						}
+						return target[prop as string];
+					},
+				},
+			),
+			models: {
+				listProviders: vi.fn(async () => []),
+				openConfig: vi.fn(async () => {}),
+			},
+			events: {
+				onConfigUpdate: vi.fn(() => () => {}),
+			},
+			prefs: {
+				get: vi.fn(async () => null),
+				set: vi.fn(async () => {}),
+				updateLaunchProfile: vi.fn(async () => ({})),
+			},
+			system: {
+				gpuStatus: vi.fn(async () => null),
+			},
+			sidecar: {
+				restart: vi.fn(async () => {}),
+			},
+		};
+		(dom.window as unknown as { omp: typeof mockOmp }).omp = mockOmp;
+
+		const container = dom.document.createElement("div");
+		dom.document.body.appendChild(container);
+		let root: Root | null = null;
+		const flush = async () => {
+			await act(async () => {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				setTimeout(resolve, 0);
+				await promise;
+			});
+		};
+		try {
+			useSessionStore.setState({ status: "ready", cwd: "/work/providers-tab" });
+			useUiStore.setState({ settingsOpen: true, settingsTab: "providers", botsOpen: true });
+
+			root = createRoot(container as unknown as Element);
+			await act(async () => {
+				root!.render(
+					<I18nProvider>
+						<SettingsWindow />
+					</I18nProvider>,
+				);
+			});
+			await flush();
+
+			// Grouped sidebar sections render translated group headers.
+			const groupLabels = [...dom.document.body.querySelectorAll(".settings-nav-group-label")].map(el =>
+				(el.textContent ?? "").trim(),
+			);
+			expect(groupLabels).toContain("Appearance & use");
+			expect(groupLabels).toContain("Models & accounts");
+			expect(groupLabels).toContain("Extensions & resources");
+
+			// Top-left back button reflects Bots underneath.
+			expect(dom.document.body.textContent).toContain("Back to bots");
+			expect(dom.document.body.textContent).not.toContain("Back to chat");
+
+			// Real provider controls appear directly in Settings → Providers.
+			expect(dom.document.body.textContent).toContain("Anthropic");
+			expect(dom.document.body.textContent).toContain(translate("providerCfg.list.add"));
+			expect(dom.document.body.textContent).toContain(translate("providers.editConfig"));
+
+			// Low-level protocol entries sit in a collapsed <details> disclosure.
+			const protocolDetails = dom.document.body.querySelector("details");
+			expect(protocolDetails).not.toBeNull();
+			expect(protocolDetails?.hasAttribute("open")).toBe(false);
+			expect(protocolDetails?.querySelector("summary")?.textContent?.trim()).toBe(
+				"Advanced protocol & transport settings",
+			);
+			expect(protocolDetails?.textContent).toContain("Use WebSocket transport");
+
+			// Clicking "Use API key" opens ApiKeyDialog on DIALOG_OVERLAY_Z above SettingsWindow (z-50).
+			const apiKeyBtn = [...dom.document.body.querySelectorAll("button")].find(
+				el => (el.textContent ?? "").trim() === "Use API key",
+			) as HTMLButtonElement | undefined;
+			expect(apiKeyBtn).toBeDefined();
+			await act(async () => {
+				apiKeyBtn?.click();
+			});
+			await flush();
+			const overlay = dom.document.body.querySelector(".omp-dialog-overlay");
+			expect(overlay?.className).toContain(DIALOG_OVERLAY_Z);
+			expect(overlay?.textContent).toContain(translate("providers.apiKey.title", { provider: "Anthropic" }));
+
+			// Clicking "+ Add provider" passes "new" to openProviderConfig so it skips the empty list.
+			const addProviderBtn = [...dom.document.body.querySelectorAll("button")].find(
+				el => (el.textContent ?? "").trim() === "Add provider",
+			) as HTMLButtonElement | undefined;
+			expect(addProviderBtn).toBeDefined();
+			await act(async () => {
+				addProviderBtn?.click();
+			});
+			expect(useUiStore.getState()).toMatchObject({
+				providerConfigOpen: true,
+				providerConfigEdit: "new",
+			});
 		} finally {
 			if (root) {
 				await act(async () => {

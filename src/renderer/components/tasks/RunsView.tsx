@@ -4,15 +4,15 @@
  * accept/reject controls that feed the next run.
  */
 
-import { CheckCircle2, History, Inbox, XCircle } from "lucide-react";
+import { CheckCircle2, History, Inbox, RotateCcw, XCircle } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import type { TaskRun } from "../../../shared/scheduler-types";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useSchedulerStore } from "../../stores/scheduler";
-import { Button, TextArea } from "../common";
+import { Button, Spinner, TextArea } from "../common";
 import { RunDetail, RunRow } from "./RunDetail";
-import { EmptyState } from "./TasksView";
+import { EmptyState, useEnsureSchedulerSnapshot } from "./TasksView";
 
 type RunFilter = "all" | "attention" | "running";
 
@@ -76,7 +76,8 @@ function SplitPane({
 
 export function RunsView() {
 	const t = useT();
-	const runs = useSchedulerStore(state => state.snapshot?.runs ?? []);
+	const { snapshot, loading, loadFailed, retry } = useEnsureSchedulerSnapshot();
+	const runs = snapshot?.runs ?? [];
 	const selectedRunId = useSchedulerStore(state => state.selectedRunId);
 	const selectRun = useSchedulerStore(state => state.selectRun);
 	const titles = useTitles();
@@ -120,9 +121,28 @@ export function RunsView() {
 		shown[0] ??
 		null;
 
+	if (snapshot === null && loading) {
+		return (
+			<div className="flex h-full items-center justify-center">
+				<Spinner size="sm" />
+			</div>
+		);
+	}
+
 	if (runs.length === 0) {
 		return (
-			<EmptyState body={t("tasks.runs.emptyBody")} icon={<History size={20} />} title={t("tasks.runs.emptyTitle")} />
+			<EmptyState
+				action={
+					loadFailed ? (
+						<Button icon={<RotateCcw size={13} />} onClick={retry} variant="secondary">
+							{t("common.retry")}
+						</Button>
+					) : undefined
+				}
+				body={t("tasks.runs.emptyBody")}
+				icon={<History size={20} />}
+				title={t(loadFailed ? "tasks.error.title" : "tasks.runs.emptyTitle")}
+			/>
 		);
 	}
 
@@ -245,19 +265,35 @@ function ReviewActions({ run }: { run: TaskRun }) {
 
 export function ReviewView() {
 	const t = useT();
-	const runs = useSchedulerStore(state => state.snapshot?.runs ?? []);
+	const { snapshot, loading, loadFailed, retry } = useEnsureSchedulerSnapshot();
+	const runs = snapshot?.runs ?? [];
 	const selectedRunId = useSchedulerStore(state => state.selectedRunId);
 	const selectRun = useSchedulerStore(state => state.selectRun);
 	const titles = useTitles();
 	const pending = runs.filter(run => run.review.state === "pending");
 	const selected = pending.find(run => run.id === selectedRunId) ?? pending[0] ?? null;
 
+	if (snapshot === null && loading) {
+		return (
+			<div className="flex h-full items-center justify-center">
+				<Spinner size="sm" />
+			</div>
+		);
+	}
+
 	if (pending.length === 0) {
 		return (
 			<EmptyState
+				action={
+					loadFailed ? (
+						<Button icon={<RotateCcw size={13} />} onClick={retry} variant="secondary">
+							{t("common.retry")}
+						</Button>
+					) : undefined
+				}
 				body={t("tasks.review.emptyBody")}
 				icon={<Inbox size={20} />}
-				title={t("tasks.review.emptyTitle")}
+				title={t(loadFailed ? "tasks.error.title" : "tasks.review.emptyTitle")}
 			/>
 		);
 	}

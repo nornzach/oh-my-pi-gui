@@ -5,9 +5,9 @@ import type { BotApprovalMode, BotContainerProfile } from "../../../shared/bot-p
 import { cx } from "../../lib/format";
 import { useLang, useT } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
-import { useModelStore } from "../../stores/model";
 import { Button, Input, Modal, TextArea } from "../common";
 import { SwitchTrack } from "../common/SwitchTrack";
+import { ModelValueSelect } from "../settings/ModelValueSelect";
 import { BotAvatar } from "./avatar/BotAvatar";
 import { AVATAR_COLORS, AVATAR_PRESETS } from "./avatar/presets";
 
@@ -37,7 +37,6 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 	const remoteModelsError = useBotHostStore(s => s.remoteModelsError);
 	const loadRemoteModels = useBotHostStore(s => s.loadRemoteModels);
 	const createBot = useBotHostStore(s => s.createBot);
-	const availableModels = useModelStore(s => s.availableModels);
 	const isRemoteHost = hostMode !== "local";
 	const isHostConnected = connectionState === "connected" || connected;
 	const hostDisconnected = isRemoteHost && !isHostConnected;
@@ -50,7 +49,6 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 	const [role, setRole] = useState("");
 	const [instructions, setInstructions] = useState("");
 	const [model, setModel] = useState("");
-	const [customModel, setCustomModel] = useState("");
 	const [avatarShape, setAvatarShape] = useState<string>(AVATAR_PRESETS[0]?.id ?? "squircle");
 	const [avatarColor, setAvatarColor] = useState<string>(AVATAR_COLORS[0] ?? "#4F7DF3");
 	const [previewHovered, setPreviewHovered] = useState(false);
@@ -79,7 +77,6 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 			setRole("");
 			setInstructions("");
 			setModel("");
-			setCustomModel("");
 			setAvatarShape(AVATAR_PRESETS[0]?.id ?? "squircle");
 			setAvatarColor(AVATAR_COLORS[0] ?? "#4F7DF3");
 			setPreviewHovered(false);
@@ -103,7 +100,6 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 		setSubmitting(false);
 		if (open) {
 			setModel("");
-			setCustomModel("");
 			setError(null);
 		}
 	}, [hostKey, open]);
@@ -115,33 +111,23 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 		}
 	}, [open, isRemoteHost, isHostConnected, connectionBaseUrl, loadRemoteModels]);
 
-	const modelOptions = useMemo(() => {
-		const source = isRemoteHost ? remoteModels : availableModels;
-		const seen = new Set<string>();
-		const list: Array<{ id: string; label: string }> = [];
-		for (const item of source) {
-			const full = item.provider ? `${item.provider}/${item.id}` : item.id;
-			if (!seen.has(full)) {
-				seen.add(full);
-				list.push({ id: full, label: item.name ? `${item.name} (${full})` : full });
-			}
-		}
-		return list;
-	}, [availableModels, isRemoteHost, remoteModels]);
+	const remoteCandidates = useMemo(
+		() => remoteModels.map(item => ({ provider: item.provider, id: item.id, name: item.name })),
+		[remoteModels],
+	);
 
-	const customModelInvalid = model === "__custom__" && !customModel.trim();
-	const canSubmit = Boolean(name.trim()) && !customModelInvalid && !hostDisconnected && !submitting;
+	const canSubmit = Boolean(name.trim()) && !hostDisconnected && !submitting;
 
 	const handleSubmit = async (event: FormEvent) => {
 		event.preventDefault();
 		const trimmedName = name.trim();
-		if (!trimmedName || customModelInvalid || hostDisconnected || submittingRef.current) return;
+		if (!trimmedName || hostDisconnected || submittingRef.current) return;
 		const session = sessionSeqRef.current;
 		submittingRef.current = true;
 		setSubmitting(true);
 		setError(null);
 		try {
-			const chosenModel = model === "__custom__" ? customModel.trim() : model.trim();
+			const chosenModel = model.trim();
 			const [quotaCpus, quotaMem] = containerQuota.split("-").map(Number);
 			await createBot({
 				name: trimmedName,
@@ -334,29 +320,19 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 					<label htmlFor={`${fieldId}-model`} className="font-medium text-(--omp-text-secondary)">
 						{t("bots.model")}
 					</label>
-					<select
+					<ModelValueSelect
 						id={`${fieldId}-model`}
+						kind="model"
 						value={model}
-						onChange={event => setModel(event.target.value)}
-						className="h-8 w-full min-w-0 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2.5 text-omp-xs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none"
-					>
-						<option value="">{t("bots.modelDefault")}</option>
-						{isRemoteHost && modelOptions.length === 0 && (
-							<option value="__models_status__" disabled>
-								{modelsLoading
-									? t("bots.modelsLoading")
-									: remoteModelsError
-										? remoteModelsError
-										: t("bots.modelsEmpty")}
-							</option>
-						)}
-						{modelOptions.map(opt => (
-							<option key={opt.id} value={opt.id}>
-								{opt.label}
-							</option>
-						))}
-						<option value="__custom__">{t("bots.modelCustom")}</option>
-					</select>
+						onCommit={setModel}
+						placeholder={t("bots.modelDefault")}
+						candidates={isRemoteHost ? remoteCandidates : undefined}
+						candidatesLoading={isRemoteHost ? modelsLoading : undefined}
+						candidatesError={isRemoteHost ? remoteModelsError : undefined}
+						onRetryCandidates={isRemoteHost && !hostDisconnected ? () => void loadRemoteModels() : undefined}
+						allowCustom
+						triggerClassName="h-8 py-1 text-omp-xs"
+					/>
 					{isRemoteHost && remoteModelsError && !modelsLoading && (
 						<div role="alert" className="flex items-center justify-between gap-2 text-omp-xxs text-(--omp-error)">
 							<span className="min-w-0 truncate" title={remoteModelsError}>
@@ -373,21 +349,6 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 						</div>
 					)}
 				</div>
-
-				{model === "__custom__" && (
-					<div className="flex flex-col gap-1 text-omp-xs">
-						<label htmlFor={`${fieldId}-custom-model`} className="font-medium text-(--omp-text-secondary)">
-							{t("bots.modelCustomLabel")}
-						</label>
-						<Input
-							id={`${fieldId}-custom-model`}
-							compact
-							value={customModel}
-							onChange={event => setCustomModel(event.target.value)}
-							placeholder="provider/model-id"
-						/>
-					</div>
-				)}
 
 				<div className="flex flex-col gap-1 text-omp-xs">
 					<label htmlFor={`${fieldId}-instructions`} className="font-medium text-(--omp-text-secondary)">

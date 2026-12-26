@@ -15,7 +15,17 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { partitionApprovalOptions } from "../../../shared/approval-prompt";
-import type { BotApproval, BotAuditEntry, BotDelegation, BotLogEntry, BotRun } from "../../../shared/bot-protocol";
+import type {
+	BotApproval,
+	BotAuditEntry,
+	BotDelegation,
+	BotGroupMessage,
+	BotLogEntry,
+	BotMessage,
+	BotProfile,
+	BotRun,
+	BotToolStep,
+} from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useNowTick } from "../../lib/now-tick";
@@ -26,6 +36,7 @@ import { BotTeamTopologyGraph } from "./BotDelegationTopology";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
 import { handleTablistArrowKey } from "./bot-chat-helpers";
 import { formatBotExactDateTime, formatBotMessageTimestamp } from "./bot-time";
+import { useBotWorkspaceActive } from "./bot-workspace-context";
 import { ToolRunGroup } from "./ToolRunGroup";
 
 export interface BotActivityPanelProps {
@@ -39,6 +50,16 @@ export interface BotActivityPanelProps {
 
 export type ActivityFilter = "all" | "runs" | "delegations" | "audit" | "logs";
 const ACTIVITY_FILTER_KEYS: readonly ActivityFilter[] = ["all", "runs", "delegations", "audit", "logs"];
+const EMPTY_RUNS: BotRun[] = [];
+const EMPTY_DELEGATIONS: BotDelegation[] = [];
+const EMPTY_AUDIT: BotAuditEntry[] = [];
+const EMPTY_APPROVALS: BotApproval[] = [];
+const EMPTY_LOGS_BY_BOT: Record<string, BotLogEntry[]> = {};
+const EMPTY_NUMBER_MAP: Record<string, number> = {};
+const EMPTY_TOOL_STEPS_MAP: Record<string, BotToolStep[]> = {};
+const EMPTY_BOTS: BotProfile[] = [];
+const EMPTY_MESSAGES_MAP: Record<string, BotMessage[]> = {};
+const EMPTY_GROUP_MESSAGES_MAP: Record<string, BotGroupMessage[]> = {};
 
 function formatCompactTokens(tokens: number): string {
 	if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
@@ -106,22 +127,29 @@ export function BotActivityPanel({
 	onClose,
 }: BotActivityPanelProps) {
 	const t = useT();
+	const workspaceActive = useBotWorkspaceActive();
+	const [filter, setFilter] = useState<ActivityFilter>(initialTab ?? "all");
+	const needsRuns = workspaceActive && (filter === "all" || filter === "runs");
+	const needsDelegations = workspaceActive && (filter === "all" || filter === "delegations");
+	const needsAudit = workspaceActive && (filter === "all" || filter === "audit");
+	const needsLogs = workspaceActive && filter === "logs";
+
 	const hostMode = useBotHostStore(s => s.hostMode);
-	const connected = useBotHostStore(s => s.connected);
-	const connectionState = useBotHostStore(s => s.connectionState);
+	const connected = useBotHostStore(s => (workspaceActive ? s.connected : false));
+	const connectionState = useBotHostStore(s => (workspaceActive ? s.connectionState : "disconnected"));
 	const isRemoteDisconnected = hostMode !== "local" && !connected && connectionState !== "connected";
-	const runs = useBotHostStore(s => s.runs);
-	const delegations = useBotHostStore(s => s.delegations);
-	const audit = useBotHostStore(s => s.audit);
-	const approvals = useBotHostStore(s => s.approvals);
-	const logsByBot = useBotHostStore(s => s.logsByBot);
-	const unreadLogErrorsByBot = useBotHostStore(s => s.unreadLogErrorsByBot);
+	const runs = useBotHostStore(s => (needsRuns ? s.runs : EMPTY_RUNS));
+	const delegations = useBotHostStore(s => (needsDelegations ? s.delegations : EMPTY_DELEGATIONS));
+	const audit = useBotHostStore(s => (needsAudit ? s.audit : EMPTY_AUDIT));
+	const approvals = useBotHostStore(s => (needsAudit ? s.approvals : EMPTY_APPROVALS));
+	const logsByBot = useBotHostStore(s => (needsLogs ? s.logsByBot : EMPTY_LOGS_BY_BOT));
+	const unreadLogErrorsByBot = useBotHostStore(s => (workspaceActive ? s.unreadLogErrorsByBot : EMPTY_NUMBER_MAP));
 	const loadLogs = useBotHostStore(s => s.loadLogs);
 	const clearLogErrorBadge = useBotHostStore(s => s.clearLogErrorBadge);
-	const toolSteps = useBotHostStore(s => s.toolSteps);
-	const bots = useBotHostStore(s => s.bots);
-	const messagesByBot = useBotHostStore(s => s.messages);
-	const groupMessagesById = useBotHostStore(s => s.groupMessages);
+	const toolSteps = useBotHostStore(s => (needsRuns ? s.toolSteps : EMPTY_TOOL_STEPS_MAP));
+	const bots = useBotHostStore(s => (workspaceActive ? s.bots : EMPTY_BOTS));
+	const messagesByBot = useBotHostStore(s => (needsRuns ? s.messages : EMPTY_MESSAGES_MAP));
+	const groupMessagesById = useBotHostStore(s => (needsRuns ? s.groupMessages : EMPTY_GROUP_MESSAGES_MAP));
 	const cancelRun = useBotHostStore(s => s.cancelRun);
 	const resolveApproval = useBotHostStore(s => s.resolveApproval);
 	const requestJumpToRun = useBotHostStore(s => s.requestJumpToRun);
@@ -138,7 +166,6 @@ export function BotActivityPanel({
 		[t],
 	);
 
-	const [filter, setFilter] = useState<ActivityFilter>(initialTab ?? "all");
 	const [logLevelFilter, setLogLevelFilter] = useState<"all" | "error" | "warn" | "info">("all");
 	const [expandedRuns, setExpandedRuns] = useState<Record<string, boolean>>({});
 	const [expandedDelegations, setExpandedDelegations] = useState<Record<string, boolean>>({});
@@ -242,17 +269,17 @@ export function BotActivityPanel({
 	}, [unreadLogErrorsByBot, botId, memberSet]);
 
 	useEffect(() => {
-		if (filter !== "logs" || isRemoteDisconnected) return;
+		if (!workspaceActive || filter !== "logs" || isRemoteDisconnected) return;
 		const reqId = ++logsReqIdRef.current;
 		void loadLogs(botId, 200).catch(err => {
 			if (mountedRef.current && reqId === logsReqIdRef.current) {
 				setActionError(botErrorMessage(err));
 			}
 		});
-	}, [filter, botId, isRemoteDisconnected, loadLogs]);
+	}, [workspaceActive, filter, botId, isRemoteDisconnected, loadLogs]);
 
 	useEffect(() => {
-		if (filter !== "logs" || logErrorCount <= 0) return;
+		if (!workspaceActive || filter !== "logs" || logErrorCount <= 0) return;
 		if (botId) {
 			clearLogErrorBadge(botId);
 		} else if (memberSet) {
@@ -260,7 +287,7 @@ export function BotActivityPanel({
 		} else {
 			for (const id of Object.keys(unreadLogErrorsByBot)) clearLogErrorBadge(id);
 		}
-	}, [filter, botId, memberSet, logErrorCount, unreadLogErrorsByBot, clearLogErrorBadge]);
+	}, [workspaceActive, filter, botId, memberSet, logErrorCount, unreadLogErrorsByBot, clearLogErrorBadge]);
 
 	const needsLiveClock = useMemo(
 		() =>
@@ -268,7 +295,7 @@ export function BotActivityPanel({
 			filteredApprovals.some(a => a.state === "pending" && typeof a.expiresAt === "number"),
 		[filteredRuns, filteredApprovals],
 	);
-	const liveNow = useNowTick(needsLiveClock);
+	const liveNow = useNowTick(workspaceActive && needsLiveClock);
 
 	const tabs: Array<{ id: ActivityFilter; label: string; badge?: number }> = [
 		{ id: "all", label: t("bots.filterAll") },

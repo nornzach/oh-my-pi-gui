@@ -15,15 +15,16 @@ import {
 	VolumeX,
 	X,
 } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { BotApprovalMode, BotProfile } from "../../../shared/bot-protocol";
 import { copyText, cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { speakText, stopSpeaking } from "../../lib/voice";
 import { useBotHostStore } from "../../stores/bot-host";
-import { useModelStore } from "../../stores/model";
 import { toast } from "../../stores/toast";
+import { ModelValueSelect } from "../settings/ModelValueSelect";
+import { useBotWorkspaceActive } from "./bot-workspace-context";
 
 export interface BotMessageActionBarProps {
 	content: string;
@@ -209,17 +210,19 @@ export function BotInlineFindBar({
 	onClose,
 }: BotInlineFindBarProps) {
 	const t = useT();
+	const workspaceActive = useBotWorkspaceActive();
+	const effectiveOpen = workspaceActive && open;
 	const inputRef = useRef<HTMLInputElement>(null);
 
 	useEffect(() => {
-		if (!open) return;
+		if (!effectiveOpen) return;
 		void focusNonce;
 		inputRef.current?.focus();
 		inputRef.current?.select?.();
-	}, [open, focusNonce]);
+	}, [effectiveOpen, focusNonce]);
 
 	useEffect(() => {
-		if (!open) return;
+		if (!effectiveOpen) return;
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (isImeKeyEvent(event) || event.defaultPrevented) return;
 			if (event.key === "Escape") {
@@ -231,9 +234,9 @@ export function BotInlineFindBar({
 		};
 		document.addEventListener("keydown", onKeyDown);
 		return () => document.removeEventListener("keydown", onKeyDown);
-	}, [open, onClose]);
+	}, [effectiveOpen, onClose]);
 
-	if (!open) return null;
+	if (!effectiveOpen) return null;
 
 	return (
 		<div
@@ -303,7 +306,7 @@ const APPROVAL_CYCLE: BotApprovalMode[] = ["inherit", "smart-auto", "ask", "full
 
 export function BotComposerQuickControls({ bot, onError }: { bot: BotProfile; onError: (message: string) => void }) {
 	const t = useT();
-	const availableModels = useModelStore(s => s.availableModels);
+	const workspaceActive = useBotWorkspaceActive();
 	const hostMode = useBotHostStore(s => s.hostMode);
 	const connectionState = useBotHostStore(s => s.connectionState);
 	const remoteModels = useBotHostStore(s => s.remoteModels);
@@ -316,97 +319,20 @@ export function BotComposerQuickControls({ bot, onError }: { bot: BotProfile; on
 	const setDisplayPrefs = useBotHostStore(s => s.setDisplayPrefs);
 	const updateBot = useBotHostStore(s => s.updateBot);
 	const [modelMenuOpen, setModelMenuOpen] = useState(false);
-	const [modelFilter, setModelFilter] = useState("");
-	const [highlightedIdx, setHighlightedIdx] = useState(0);
 	const [saving, setSaving] = useState(false);
 	const savingRef = useRef(false);
-	const menuRef = useRef<HTMLDivElement>(null);
-	const triggerRef = useRef<HTMLButtonElement>(null);
-	const searchRef = useRef<HTMLInputElement>(null);
-	const listRef = useRef<HTMLDivElement>(null);
-
-	const closeModelMenu = useCallback((options?: { restoreFocus?: boolean }) => {
-		setModelMenuOpen(false);
-		setModelFilter("");
-		setHighlightedIdx(0);
-		if (options?.restoreFocus) {
-			triggerRef.current?.focus();
-		}
-	}, []);
-
-	const prevBotIdRef = useRef(bot.id);
-	useEffect(() => {
-		if (prevBotIdRef.current !== bot.id) {
-			prevBotIdRef.current = bot.id;
-			closeModelMenu();
-		}
-	}, [bot.id, closeModelMenu]);
+	const openFetchDoneRef = useRef(false);
 
 	useEffect(() => {
-		if (modelMenuOpen && isRemoteHost && connectionState === "connected" && !remoteModelsLoaded) {
-			void loadRemoteModels(bot.id).catch(() => undefined);
+		if (!modelMenuOpen) {
+			openFetchDoneRef.current = false;
+			return;
 		}
+		if (!isRemoteHost || connectionState !== "connected") return;
+		if (openFetchDoneRef.current && remoteModelsLoaded) return;
+		openFetchDoneRef.current = true;
+		void loadRemoteModels(bot.id).catch(() => undefined);
 	}, [bot.id, connectionState, isRemoteHost, loadRemoteModels, modelMenuOpen, remoteModelsLoaded]);
-
-	useEffect(() => {
-		if (!modelMenuOpen) return;
-		searchRef.current?.focus();
-		const onPointerDown = (event: PointerEvent) => {
-			if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
-				closeModelMenu();
-			}
-		};
-		const onKeyDown = (event: KeyboardEvent) => {
-			if (isImeKeyEvent(event) || event.defaultPrevented) return;
-			if (event.key === "Escape") {
-				if (document.querySelector('[role="dialog"]')) return;
-				event.preventDefault();
-				event.stopPropagation();
-				closeModelMenu({ restoreFocus: true });
-			}
-		};
-		document.addEventListener("pointerdown", onPointerDown);
-		document.addEventListener("keydown", onKeyDown);
-		return () => {
-			document.removeEventListener("pointerdown", onPointerDown);
-			document.removeEventListener("keydown", onKeyDown);
-		};
-	}, [closeModelMenu, modelMenuOpen]);
-
-	const filteredModels = useMemo(() => {
-		const needle = modelFilter.trim().toLowerCase();
-		const source = isRemoteHost ? remoteModels : availableModels;
-		const seen = new Set<string>();
-		const list: string[] = [];
-		for (const m of source) {
-			const id = m.provider ? `${m.provider}/${m.id}` : m.id;
-			if (!seen.has(id)) {
-				seen.add(id);
-				list.push(id);
-			}
-		}
-		if (!needle) {
-			const top = list.slice(0, 40);
-			const current = bot.model?.trim();
-			if (current && seen.has(current) && !top.includes(current)) {
-				return [current, ...top.slice(0, 39)];
-			}
-			return top;
-		}
-		return list.filter(id => id.toLowerCase().includes(needle)).slice(0, 40);
-	}, [availableModels, bot.model, isRemoteHost, modelFilter, remoteModels]);
-
-	const selectableModels = useMemo(() => ["", ...filteredModels], [filteredModels]);
-
-	useEffect(() => {
-		setHighlightedIdx(prev => (selectableModels.length === 0 ? 0 : Math.min(prev, selectableModels.length - 1)));
-	}, [selectableModels.length]);
-
-	useEffect(() => {
-		if (!modelMenuOpen) return;
-		const activeEl = listRef.current?.querySelector<HTMLElement>(`[data-model-option-idx="${highlightedIdx}"]`);
-		activeEl?.scrollIntoView?.({ block: "nearest" });
-	}, [highlightedIdx, modelMenuOpen]);
 
 	const currentModelShort = useMemo(() => {
 		const raw = bot.model?.trim();
@@ -428,7 +354,6 @@ export function BotComposerQuickControls({ bot, onError }: { bot: BotProfile; on
 					: t("bots.approvalMode.inherit");
 
 	const handleSelectModel = async (model: string) => {
-		closeModelMenu({ restoreFocus: true });
 		if ((bot.model ?? "") === model) return;
 		if (savingRef.current) return;
 		savingRef.current = true;
@@ -461,149 +386,37 @@ export function BotComposerQuickControls({ bot, onError }: { bot: BotProfile; on
 
 	return (
 		<div className="flex flex-wrap items-center gap-1 border-t border-(--omp-border-muted)/55 px-2.5 py-1.5 text-omp-xxs">
-			<div ref={menuRef} className="relative">
-				<button
-					ref={triggerRef}
-					type="button"
-					disabled={saving}
-					onClick={() => {
-						if (modelMenuOpen) {
-							closeModelMenu();
-							return;
-						}
-						if (isRemoteHost) {
-							void loadRemoteModels(bot.id).catch(() => undefined);
-						}
-						setHighlightedIdx(0);
-						setModelMenuOpen(true);
-					}}
-					title={bot.model || t("bots.modelDefault")}
-					aria-haspopup="listbox"
-					aria-expanded={modelMenuOpen}
-					data-bot-quick-model=""
-					className="omp-bot-row inline-flex max-w-[200px] items-center gap-1 px-2 py-0.5 font-medium text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-50"
-				>
-					<Cpu size={11} className="shrink-0 text-(--omp-accent)" />
-					<span className="truncate">{currentModelShort}</span>
-					<ChevronDown size={11} className="shrink-0 opacity-70" />
-				</button>
-				{modelMenuOpen && (
-					<div className="omp-bot-card omp-msg-enter absolute bottom-full left-0 z-30 mb-1.5 flex w-72 max-w-[calc(100vw-48px)] flex-col overflow-hidden bg-(--omp-bg-elevated) shadow-(--omp-shadow-lg)">
-						<div className="border-b border-(--omp-border-muted) p-2">
-							<input
-								ref={searchRef}
-								type="text"
-								value={modelFilter}
-								onChange={e => {
-									setModelFilter(e.target.value);
-									setHighlightedIdx(0);
-								}}
-								onKeyDown={e => {
-									if (isImeKeyEvent(e.nativeEvent)) return;
-									if (e.key === "ArrowDown") {
-										e.preventDefault();
-										setHighlightedIdx(prev => (prev + 1) % selectableModels.length);
-									} else if (e.key === "ArrowUp") {
-										e.preventDefault();
-										setHighlightedIdx(prev => (prev - 1 + selectableModels.length) % selectableModels.length);
-									} else if (e.key === "Home") {
-										e.preventDefault();
-										setHighlightedIdx(0);
-									} else if (e.key === "End") {
-										e.preventDefault();
-										setHighlightedIdx(Math.max(0, selectableModels.length - 1));
-									} else if (e.key === "Enter") {
-										e.preventDefault();
-										const chosen = selectableModels[highlightedIdx];
-										if (chosen !== undefined) void handleSelectModel(chosen);
-									} else if (e.key === "Escape") {
-										e.preventDefault();
-										e.stopPropagation();
-										closeModelMenu({ restoreFocus: true });
-									}
-								}}
-								placeholder={t("bots.quickModelSearch")}
-								aria-label={t("bots.quickModelSearch")}
-								className="h-7 w-full rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) placeholder:text-(--omp-dim) focus:border-(--omp-input-focus-border) focus:outline-none"
-							/>
-						</div>
-						<div
-							ref={listRef}
-							role="listbox"
-							data-yields-to-dialog=""
-							aria-label={t("bots.quickModelSearch")}
-							className="max-h-56 overflow-y-auto p-1"
-						>
-							<button
-								type="button"
-								role="option"
-								data-model-option-idx={0}
-								aria-selected={!bot.model}
-								onMouseEnter={() => setHighlightedIdx(0)}
-								onClick={() => void handleSelectModel("")}
-								className={cx(
-									"omp-bot-row flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-omp-xs",
-									!bot.model || highlightedIdx === 0
-										? "omp-bot-row-active font-medium text-(--omp-text)"
-										: "text-(--omp-text-secondary)",
-								)}
-							>
-								<span className="truncate">{t("bots.modelDefault")}</span>
-								{!bot.model && <Check size={12} className="shrink-0 text-(--omp-accent)" />}
-							</button>
-							{isRemoteHost && remoteModelsError && !modelsLoading ? (
-								<div
-									role="alert"
-									className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-omp-xxs text-(--omp-error)"
-								>
-									<span className="min-w-0 break-words">{remoteModelsError}</span>
-									{connectionState === "connected" && (
-										<button
-											type="button"
-											onClick={() => void loadRemoteModels(bot.id).catch(() => undefined)}
-											className="shrink-0 font-medium text-(--omp-accent) hover:underline"
-										>
-											{t("bots.retry")}
-										</button>
-									)}
-								</div>
-							) : (
-								isRemoteHost &&
-								remoteModels.length === 0 && (
-									<div className="px-2.5 py-1.5 text-omp-xxs text-(--omp-muted)">
-										{modelsLoading ? t("bots.modelsLoading") : t("bots.modelsEmpty")}
-									</div>
-								)
-							)}
-							{filteredModels.map((modelId, idx) => {
-								const optionIdx = idx + 1;
-								const selected = bot.model === modelId;
-								const highlighted = highlightedIdx === optionIdx;
-								return (
-									<button
-										key={modelId}
-										type="button"
-										role="option"
-										data-model-option-idx={optionIdx}
-										aria-selected={selected}
-										onMouseEnter={() => setHighlightedIdx(optionIdx)}
-										onClick={() => void handleSelectModel(modelId)}
-										className={cx(
-											"omp-bot-row flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left font-mono text-omp-xxs",
-											selected || highlighted
-												? "omp-bot-row-active font-medium text-(--omp-text)"
-												: "text-(--omp-text-secondary)",
-										)}
-									>
-										<span className="truncate">{modelId}</span>
-										{selected && <Check size={12} className="shrink-0 text-(--omp-accent)" />}
-									</button>
-								);
-							})}
-						</div>
-					</div>
-				)}
-			</div>
+			<ModelValueSelect
+				key={bot.id}
+				allowCustom={false}
+				candidates={isRemoteHost ? remoteModels : undefined}
+				candidatesError={isRemoteHost && !modelsLoading ? remoteModelsError : null}
+				candidatesLoading={modelsLoading}
+				defaultOptionLabel={t("bots.modelDefault")}
+				disabled={saving || !workspaceActive}
+				emptyLabel={isRemoteHost ? t("bots.modelsEmpty") : undefined}
+				kind="model"
+				loadingLabel={isRemoteHost ? t("bots.modelsLoading") : undefined}
+				onCommit={next => void handleSelectModel(next)}
+				onOpenChange={setModelMenuOpen}
+				onRetryCandidates={
+					isRemoteHost && connectionState === "connected"
+						? () => void loadRemoteModels(bot.id).catch(() => undefined)
+						: undefined
+				}
+				searchPlaceholder={t("bots.quickModelSearch")}
+				size="inline"
+				title={bot.model || t("bots.modelDefault")}
+				triggerClassName="omp-bot-row max-w-[200px] px-2 py-0.5 font-medium text-(--omp-muted) hover:text-(--omp-text)"
+				triggerContent={
+					<>
+						<Cpu size={11} className="shrink-0 text-(--omp-accent)" />
+						<span className="truncate">{currentModelShort}</span>
+					</>
+				}
+				triggerProps={{ "data-bot-quick-model": "" }}
+				value={bot.model ?? ""}
+			/>
 
 			<button
 				type="button"

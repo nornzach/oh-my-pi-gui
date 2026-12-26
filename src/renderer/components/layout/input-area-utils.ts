@@ -109,22 +109,25 @@ export const SLASH_NAME_RE = /(^|\s)\/([^\s/]*)$/;
 /** `/cmd <args>` with the slash at buffer start; same token charset. */
 export const SLASH_ARG_RE = /^\/([^\s/]+)\s(.+)$/;
 
-/** Subsequence fuzzy score; null = no match. Earlier + denser wins. */
-export function fuzzyScore(query: string, target: string): number | null {
-	const q = query.toLowerCase();
-	const t = target.toLowerCase();
-	if (q.length === 0) return 0;
+/** Subsequence fuzzy score on pre-lowercased strings; null = no match. Earlier + denser wins. */
+export function fuzzyScoreLower(lowerQuery: string, lowerTarget: string): number | null {
+	if (lowerQuery.length === 0) return 0;
 	let qi = 0;
 	let score = 0;
 	let last = -2;
-	for (let ti = 0; ti < t.length && qi < q.length; ti++) {
-		if (t[ti] === q[qi]) {
+	for (let ti = 0; ti < lowerTarget.length && qi < lowerQuery.length; ti++) {
+		if (lowerTarget[ti] === lowerQuery[qi]) {
 			score += ti === last + 1 ? 2 : 1;
 			last = ti;
 			qi++;
 		}
 	}
-	return qi === q.length ? score : null;
+	return qi === lowerQuery.length ? score : null;
+}
+
+/** Subsequence fuzzy score; null = no match. Earlier + denser wins. */
+export function fuzzyScore(query: string, target: string): number | null {
+	return fuzzyScoreLower(query.toLowerCase(), target.toLowerCase());
 }
 
 /** Collect workspace-relative file paths from an fs:list tree (files only). */
@@ -137,7 +140,18 @@ function flattenFilePaths(entries: FsTreeEntry[], out: string[]): void {
 
 /** @mention file lists, cached per session cwd; inflight dedupes concurrent walks. */
 const mentionFileInflight = new Map<string, Promise<string[]>>();
+const lowerMentionFileCache = new WeakMap<readonly string[], readonly string[]>();
 export const mentionFileCache = new Map<string, string[]>();
+
+/** Return pre-lowercased parallel array for a cached mention file list (computed once per array). */
+export function lowercasedMentionFiles(paths: readonly string[]): readonly string[] {
+	const cached = lowerMentionFileCache.get(paths);
+	if (cached) return cached;
+	const lowered = paths.map(filePath => filePath.toLowerCase());
+	lowerMentionFileCache.set(paths, lowered);
+	return lowered;
+}
+
 export function listMentionFiles(cwd: string, tabId?: string | null): Promise<string[]> {
 	const cached = mentionFileCache.get(cwd);
 	if (cached) return Promise.resolve(cached);
@@ -149,6 +163,10 @@ export function listMentionFiles(cwd: string, tabId?: string | null): Promise<st
 			const paths: string[] = [];
 			if (result.ok) flattenFilePaths(result.entries, paths);
 			paths.sort();
+			lowerMentionFileCache.set(
+				paths,
+				paths.map(filePath => filePath.toLowerCase()),
+			);
 			mentionFileCache.set(cwd, paths);
 			return paths;
 		})
@@ -188,6 +206,16 @@ export function isAudioFilePath(nameOrPath: string): boolean {
 	return AUDIO_EXT_RE.test(nameOrPath.trim());
 }
 
+function createBlobPreview(blob: Blob): string | null {
+	if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return null;
+	try {
+		const url = URL.createObjectURL(blob);
+		return typeof url === "string" && url.startsWith("blob:") ? url : null;
+	} catch {
+		return null;
+	}
+}
+
 export function fileToImage(file: File): Promise<ComposerImage> {
 	const { promise, resolve, reject } = Promise.withResolvers<ComposerImage>();
 	const reader = new FileReader();
@@ -196,7 +224,7 @@ export function fileToImage(file: File): Promise<ComposerImage> {
 		const base64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
 		resolve({
 			content: { type: "image", data: base64, mimeType: file.type || "image/png" },
-			preview: dataUrl,
+			preview: createBlobPreview(file) ?? dataUrl,
 		});
 	};
 	reader.onerror = () => reject(reader.error);

@@ -10,6 +10,7 @@ import { Button, Spinner } from "../common";
 import { CopyButton } from "../common/CopyButton";
 import { McpServerWizard } from "../panels/mcp/McpServerWizard";
 import { BotConnectorOAuthBar, BotConnectorRow } from "./BotConnectorCard";
+import { useBotWorkspaceActive } from "./bot-workspace-context";
 
 const CONNECTOR_POPOVER_LIMIT = 500;
 
@@ -106,14 +107,17 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 		setActiveTab(hasMcp ? "mcp" : "plugins");
 	}, [open, snapshot, switchingBot]);
 
+	const workspaceActive = useBotWorkspaceActive();
+	const effectiveOpen = workspaceActive && open;
+
 	// Focus search input only when opening (not on parent re-renders or while wizard is open).
 	useEffect(() => {
-		if (!open) return;
+		if (!effectiveOpen) return;
 		searchInputRef.current?.focus();
-	}, [open]);
+	}, [effectiveOpen]);
 
 	useEffect(() => {
-		if (!open) return;
+		if (!effectiveOpen) return;
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (isImeKeyEvent(event) || event.defaultPrevented) return;
 			if (event.key === "Escape") {
@@ -139,7 +143,7 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 			document.removeEventListener("keydown", onKeyDown);
 			document.removeEventListener("pointerdown", onPointerDown);
 		};
-	}, [open, wizardOpen]);
+	}, [effectiveOpen, wizardOpen]);
 
 	const allItems = switchingBot ? [] : (snapshot?.items ?? []);
 
@@ -169,16 +173,12 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 
 	const handleOpenPluginsPage = () => {
 		onClose();
-		const ui = useUiStore.getState();
-		ui.closeBots();
-		ui.openPlugins();
+		useUiStore.getState().openPlugins();
 	};
 
 	const handleOpenMcpSettings = () => {
 		onClose();
-		const ui = useUiStore.getState();
-		ui.closeBots();
-		ui.openSettings("capabilities");
+		useUiStore.getState().openSettings("mcp");
 	};
 
 	const unavailableReason = switchingBot ? undefined : snapshot?.unavailableReason;
@@ -415,7 +415,7 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 
 			{/* Full MCP Server Wizard Modal (headers, stdio args/env, scope, platforms, pre-save test) */}
 			<McpServerWizard
-				open={wizardOpen}
+				open={workspaceActive && wizardOpen}
 				onClose={() => setWizardOpen(false)}
 				onAdded={() => {
 					setWizardOpen(false);

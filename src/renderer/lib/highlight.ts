@@ -7,10 +7,15 @@ let hljsPromise: Promise<HLJSApi> | null = null;
 // tool cards, markdown fences, diffs — highlights through this one lazy chunk.
 export function loadHljs(): Promise<HLJSApi> {
 	if (!hljsPromise) {
-		hljsPromise = import("highlight.js/lib/common").then(mod => {
-			hljsModule = mod.default;
-			return mod.default;
-		});
+		hljsPromise = import("highlight.js/lib/common")
+			.then(mod => {
+				hljsModule = mod.default;
+				return mod.default;
+			})
+			.catch(err => {
+				hljsPromise = null;
+				throw err;
+			});
 	}
 	return hljsPromise;
 }

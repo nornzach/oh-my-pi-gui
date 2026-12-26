@@ -5,6 +5,7 @@ import { _electron as electron, expect, type Page } from "@playwright/test";
 import { $ } from "bun";
 import { en } from "../src/renderer/locales/en";
 import { zh } from "../src/renderer/locales/zh";
+import { seedShowcaseBots } from "./showcase-bots";
 import { projectFiles, showcaseTimestamp } from "./showcase-data";
 import { seedScheduledTasks } from "./showcase-tasks";
 
@@ -64,6 +65,7 @@ async function captureLocale(language: "en" | "zh"): Promise<void> {
 		);
 	}
 	const taskTitles = seedScheduledTasks(path.join(desktop, "scheduler.db"), project, language, Date.now());
+	const botHandles = seedShowcaseBots(path.join(desktop, "local-bots.db"), project, language, Date.now());
 	const app = await electron.launch({
 		args: [path.join(root, "out", "main", "index.js"), project, `--user-data-dir=${desktop}`],
 		cwd: project,
@@ -124,14 +126,26 @@ async function captureLocale(language: "en" | "zh"): Promise<void> {
 		await page.clock.install({ time: showcaseTimestamp });
 		page.on("pageerror", error => errors.push(error.message));
 		page.setDefaultTimeout(15_000);
-		await page.setViewportSize({ width: 1440, height: 960 });
+		// Fill the display's full work area so screenshots capture the full maximized desktop window
+		// instead of shrinking the Electron window to a small box.
+		const workArea = await app.evaluate(({ BrowserWindow, screen }) => {
+			const win = BrowserWindow.getAllWindows()[0];
+			const area = screen.getPrimaryDisplay().workArea;
+			if (win) {
+				win.setBounds(area, false);
+				win.maximize();
+			}
+			return win ? win.getContentBounds() : area;
+		});
+		await page.setViewportSize({ width: workArea.width, height: workArea.height });
 		await expect(page.locator("textarea").first()).toBeVisible();
 		const modelButton = page.getByTitle(new RegExp(`^${escapeRegExp(t["input.model"])}: `));
 		await expect(modelButton).toBeEnabled();
 		await expect(page.getByText(titles[0], { exact: true }).first()).toBeVisible();
 
 		async function shot(name: string): Promise<void> {
-			await page.mouse.move(1430, 950);
+			const vp = page.viewportSize() ?? { width: 1600, height: 1000 };
+			await page.mouse.move(vp.width - 10, vp.height - 10);
 			await page.waitForFunction(() =>
 				document.getAnimations().every(animation => {
 					const timing = animation.effect?.getComputedTiming();
@@ -172,7 +186,7 @@ async function captureLocale(language: "en" | "zh"): Promise<void> {
 				const controls = document.createElement("div");
 				controls.id = "showcase-window-controls";
 				controls.style.cssText =
-					"position:fixed;left:16px;top:17px;display:flex;gap:8px;z-index:2147483647;pointer-events:none";
+					"position:fixed;left:12px;top:12px;display:flex;gap:8px;z-index:2147483647;pointer-events:none";
 				for (const color of ["#ff5f57", "#febc2e", "#28c840"]) {
 					const light = document.createElement("span");
 					light.style.cssText = `width:12px;height:12px;border-radius:50%;background:${color}`;
@@ -202,9 +216,15 @@ async function captureLocale(language: "en" | "zh"): Promise<void> {
 			await page.getByRole("menuitem", { name: t[key] }).click();
 		}
 		async function close(): Promise<void> {
-			const back = page.getByRole("button", { name: t["settings.backToChat"], exact: true });
-			if (!(await page.getByRole("dialog").count()) && (await back.isVisible())) await back.click();
-			else await page.keyboard.press("Escape");
+			for (const key of ["settings.backToChat", "settings.backToSettings", "settings.backToBots"] as const) {
+				const back = page.getByRole("button", { name: t[key], exact: true });
+				if (!(await page.getByRole("dialog").count()) && (await back.isVisible())) {
+					await back.click();
+					await expect(page.getByRole("dialog")).toHaveCount(0);
+					return;
+				}
+			}
+			await page.keyboard.press("Escape");
 			await expect(page.getByRole("dialog")).toHaveCount(0);
 		}
 		/** Closes dialogs stacked on each other; an edited form takes a second Escape to discard. */
@@ -227,9 +247,9 @@ async function captureLocale(language: "en" | "zh"): Promise<void> {
 		}
 
 		await shot("01-conversation");
-		// The drawer toggle is named for the change count once the tree is dirty.
-		const drawerLabel = [t["titlebar.togglePanel"], t["titlebar.review.changes"]].map(templatePattern).join("|");
-		await page.getByRole("button", { name: new RegExp(`^(?:${drawerLabel})$`) }).click();
+		// Open the right inspector drawer via the dedicated panel toggle (separate from the numeric diff badge).
+		const drawerToggle = page.getByRole("button", { name: t["titlebar.togglePanel"], exact: true });
+		await drawerToggle.click();
 		const overview = page.getByRole("button", { name: t["panel.tabs.overview"], exact: true });
 		await expect(overview).toHaveAttribute("aria-pressed", "true");
 		await expect(page.locator(".omp-inspector")).toContainText(t["overview.context.title"]);
@@ -242,12 +262,14 @@ async function captureLocale(language: "en" | "zh"): Promise<void> {
 		await expect(inspector).toContainText('aria-labelledby="preferences-title"');
 		const separator = await inspector.getByRole("separator").boundingBox();
 		if (!separator) throw new Error("Workspace resize handle is missing");
+		const diffTargetX = Math.round((page.viewportSize()?.width ?? 1600) * 0.56);
 		await page.mouse.move(separator.x + 2, separator.y + 100);
 		await page.mouse.down();
-		await page.mouse.move(840, separator.y + 100, { steps: 8 });
+		await page.mouse.move(diffTargetX, separator.y + 100, { steps: 8 });
 		await page.mouse.up();
 		await shot("02-workspace");
 		await page.getByRole("button", { name: t["panel.close"], exact: true }).click();
+		// Reset panelTab back to overview if needed, then capture model picker.
 
 		await modelButton.click();
 		await expect(page.getByPlaceholder(t["modelPicker.placeholder"])).toBeVisible();
@@ -289,9 +311,8 @@ async function captureLocale(language: "en" | "zh"): Promise<void> {
 		await close();
 
 		await nav("titlebar.settings");
-		const rows = t["settings.gui.composerRows"];
-		await page.getByPlaceholder(t["settings.searchPlaceholder"]).fill(rows);
-		await page.getByRole("button", { name: new RegExp(`^${escapeRegExp(rows)}`) }).click();
+		await expect(page.getByPlaceholder(t["settings.searchPlaceholder"])).toBeVisible();
+		await expect(page.getByText(t["settings.nav.models"], { exact: true }).first()).toBeVisible();
 		await shot("10-settings");
 		await close();
 
@@ -362,6 +383,26 @@ async function captureLocale(language: "en" | "zh"): Promise<void> {
 		await expect(tasks).toContainText(taskTitles[1]);
 		await shot("15-task-insights");
 		await close();
+
+		// Capture Autonomous Bots workspace (Chief Orchestrator + Delegations + Routines) and Multi-Bot Group Room.
+		await nav("bots.title");
+		const botsOverlay = page.locator(".omp-bot-shell");
+		await expect(botsOverlay).toBeVisible();
+		await expect(botsOverlay).toContainText(botHandles.chiefName);
+		await expect(botsOverlay).toContainText("Nova");
+		await botsOverlay.getByRole("button", { name: t["bots.routines"], exact: true }).click();
+		await expect(botsOverlay).toContainText(language === "zh" ? "晨间 PR 与 CI 巡检" : "Morning PR & CI triage");
+		const delegationToggle = botsOverlay.getByRole("button").filter({ hasText: /2\/2/ }).first();
+		if (await delegationToggle.isVisible()) await delegationToggle.click();
+		await shot("22-bots");
+
+		await botsOverlay.getByText(botHandles.groupName, { exact: true }).first().click();
+		await expect(botsOverlay).toContainText("Pulse");
+		await botsOverlay.getByRole("button", { name: t["bots.memory.tabLabel"], exact: true }).click();
+		await expect(botsOverlay).toContainText("WCAG AA");
+		await shot("23-bots-group");
+		await botsOverlay.getByRole("button", { name: t["bots.backToCode"] }).first().click();
+		await expect(botsOverlay).toBeHidden();
 	} catch (error) {
 		const failure = path.join(os.tmpdir(), `omp-showcase-failure-${language}.png`);
 		await (await app.firstWindow()).screenshot({ path: failure }).catch(() => {});
@@ -389,20 +430,23 @@ function middleEllipsis(value: string, max = 56): string {
 	return `${value.slice(0, keep)}…${value.slice(-keep)}`;
 }
 
-/** A locale template as a pattern: each `{param}` matches anything. */
-function templatePattern(template: string): string {
-	return escapeRegExp(template).replace(/\\\{\w+\\\}/g, ".*");
-}
-
 function escapeRegExp(value: string): string {
 	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /** The landing page's images, cut from the showcase so the two can't drift apart. Needs `cwebp` on PATH. */
 const siteAssets: Record<string, string> = {
+	"conversation-en": "en/01-conversation",
+	"conversation-zh": "zh/01-conversation",
+	"workspace-diff": "en/02-workspace",
+	"workspace-diff-zh": "zh/02-workspace",
+	"models-picker": "en/03-models",
+	providers: "en/04-providers",
+	settings: "en/10-settings",
 	overview: "en/13-overview",
 	"split-view": "en/11-split",
 	"dock-agents": "en/21-activity",
+	"dock-agents-zh": "zh/21-activity",
 	"agent-hub": "en/06-agent-hub",
 	"scheduled-tasks": "en/14-tasks",
 	"task-insights": "en/15-task-insights",
@@ -413,16 +457,17 @@ const siteAssets: Record<string, string> = {
 	"04-voice": "en/18-voice",
 	"05-collab": "en/19-collab",
 	"06-debug": "en/20-debug",
+	"bots-workspace": "en/22-bots",
+	"bots-workspace-zh": "zh/22-bots",
+	"bots-group": "en/23-bots-group",
+	"bots-group-zh": "zh/23-bots-group",
 };
 
 /**
  * These dialogs are unreadable at card width inside a full window, so the page shows the part that matters,
  * at the 16:10 its cards display. Fetch models frames the fetched rows, which sit at the dialog's bottom.
  */
-const siteAssetCrops: Record<string, string[]> = {
-	"theme-editor": ["-crop", "240", "54", "960", "600"],
-	"fetch-models": ["-crop", "240", "274", "960", "600"],
-};
+const siteAssetCrops: Record<string, string[]> = {};
 
 for (const language of ["en", "zh"] as const) await captureLocale(language);
 for (const [asset, source] of Object.entries(siteAssets)) {

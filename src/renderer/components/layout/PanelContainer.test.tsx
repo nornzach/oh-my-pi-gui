@@ -336,4 +336,23 @@ describe("PanelContainer chat tab filter", () => {
 		});
 		expect(aside.style.width).toBe("540px");
 	});
+
+	it("keeps inspector tabs fixed-width and updates the adjacent active label on selection", async () => {
+		seedActiveTab("agent");
+		useUiStore.setState({ panelTab: "files", panelVisible: true });
+		await mount(<PanelContainer />);
+
+		const tabButtons = [...document.querySelectorAll(".omp-inspector-header .omp-segmented button")];
+		expect(tabButtons.length).toBeGreaterThan(0);
+		for (const button of tabButtons) {
+			expect(button.classList.contains("w-7")).toBe(true);
+			expect(button.classList.contains("h-7")).toBe(true);
+		}
+		expect(document.querySelector("[data-inspector-active-label]")?.textContent).toBe("Files");
+
+		await act(async () => {
+			useUiStore.getState().setPanelTab("terminal");
+		});
+		expect(document.querySelector("[data-inspector-active-label]")?.textContent).toBe("Terminal");
+	});
 });

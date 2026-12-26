@@ -76,14 +76,26 @@ export function AgentCrumbs({ tabId, agentId }: { tabId: string; agentId: string
 	);
 }
 
-export function AgentTitleStatus({ agentId }: { agentId: string }) {
+export function AgentTitleStatus({ agentId, dotOnly = false }: { agentId: string; dotOnly?: boolean }) {
 	const activityLabel = useActivityLabel();
 	const agent = useSubagentsStore(state => state.subagents.get(agentId));
 	if (!agent) return null;
 	const activity = subagentActivity(agent);
 	const label = activityLabel(agent);
+	if (dotOnly) {
+		return (
+			<span
+				role="img"
+				aria-label={label}
+				title={label}
+				className="omp-titlebar-status no-drag mx-1 flex shrink-0 items-center justify-center"
+			>
+				<AgentSignal activity={activity} />
+			</span>
+		);
+	}
 	return (
-		<div className="omp-titlebar-status no-drag flex shrink-0 items-center gap-1.5 px-1 text-omp-sm font-medium text-[var(--omp-muted)]">
+		<div className="omp-titlebar-status no-drag flex shrink-0 items-center gap-1.5 px-1 text-omp-xs font-medium text-[var(--omp-muted)]">
 			<AgentSignal activity={activity} />
 			<span
 				className="omp-titlebar-status-label"

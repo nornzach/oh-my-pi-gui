@@ -21,6 +21,8 @@ export interface RecordKvEditorProps {
 	disabled?: boolean;
 	/** When set, the value cell renders a dropdown of these options. */
 	valueOptions?: { value: string; label: string }[];
+	/** When set, the key cell renders a searchable model/provider dropdown. */
+	keyKind?: "model" | "provider";
 	/** When "model", the value cell renders a searchable model dropdown. */
 	valueKind?: "model";
 	keyPlaceholder?: string;
@@ -50,6 +52,7 @@ export function RecordKvEditor({
 	onCommit,
 	disabled,
 	valueOptions,
+	keyKind,
 	valueKind,
 	keyPlaceholder,
 	valuePlaceholder,
@@ -110,32 +113,69 @@ export function RecordKvEditor({
 				// attached to the wrong record entry after a row deletion.
 				<Fragment key={k}>
 					<div className="flex items-center gap-1.5">
-						<input
-							className={`${INPUT_CLASS} w-[45%]`}
-							disabled={disabled}
-							onBlur={e => {
-								const nk = e.target.value.trim();
-								if (!nk || nk === k) return;
-								if (entries.some(([other], i) => i !== index && other === nk)) {
-									// Writing it would replace that entry's value with
-									// this row's — a silent loss, so refuse instead.
-									setCollision({ row: k, typed: nk });
-									return;
-								}
-								setCollision(null);
-								setEntry(index, nk, v as Primitive);
-							}}
-							onChange={() => {}}
-							defaultValue={k}
-							placeholder={keyPlaceholder ?? t("settings.editors.kvKey")}
-							spellCheck={false}
-						/>
+						{keyKind ? (
+							<div className="w-[45%] min-w-0">
+								<ModelValueSelect
+									allowCustom
+									disabled={disabled}
+									kind={keyKind}
+									onCommit={next => {
+										const nk = next.trim();
+										if (!nk) {
+											removeEntry(index);
+											return;
+										}
+										if (nk === k) return;
+										if (entries.some(([other], i) => i !== index && other === nk)) {
+											setCollision({ row: k, typed: nk });
+											return;
+										}
+										setCollision(null);
+										setEntry(index, nk, v as Primitive);
+									}}
+									placeholder={keyPlaceholder ?? t("settings.editors.kvKey")}
+									triggerClassName="py-1 text-omp-sm"
+									value={k}
+								/>
+							</div>
+						) : (
+							<input
+								className={`${INPUT_CLASS} w-[45%]`}
+								disabled={disabled}
+								onBlur={e => {
+									const nk = e.target.value.trim();
+									if (!nk) {
+										e.target.value = k;
+										return;
+									}
+									if (nk === k) return;
+									if (entries.some(([other], i) => i !== index && other === nk)) {
+										// Writing it would replace that entry's value with
+										// this row's — a silent loss, so refuse instead.
+										setCollision({ row: k, typed: nk });
+										return;
+									}
+									setCollision(null);
+									setEntry(index, nk, v as Primitive);
+								}}
+								onChange={() => {}}
+								defaultValue={k}
+								placeholder={keyPlaceholder ?? t("settings.editors.kvKey")}
+								spellCheck={false}
+							/>
+						)}
 						{valueKind === "model" ? (
 							<div className="flex-1">
 								<ModelValueSelect
 									disabled={disabled}
 									kind="model"
-									onCommit={next => setEntry(index, k, next)}
+									onCommit={next => {
+										if (!next.trim()) {
+											removeEntry(index);
+											return;
+										}
+										setEntry(index, k, next);
+									}}
 									value={typeof v === "string" ? v : ""}
 								/>
 							</div>
@@ -189,15 +229,28 @@ export function RecordKvEditor({
 			{draft && !disabled && (
 				<>
 					<div className="flex items-center gap-1.5">
-						<input
-							autoFocus
-							className={`${INPUT_CLASS} w-[45%]`}
-							onBlur={() => commitDraft(draft)}
-							onChange={e => setDraft({ ...draft, key: e.target.value })}
-							placeholder={keyPlaceholder ?? t("settings.editors.kvKey")}
-							spellCheck={false}
-							value={draft.key}
-						/>
+						{keyKind ? (
+							<div className="w-[45%] min-w-0">
+								<ModelValueSelect
+									allowCustom
+									kind={keyKind}
+									onCommit={next => commitDraft({ ...draft, key: next })}
+									placeholder={keyPlaceholder ?? t("settings.editors.kvKey")}
+									triggerClassName="py-1 text-omp-sm"
+									value={draft.key}
+								/>
+							</div>
+						) : (
+							<input
+								autoFocus
+								className={`${INPUT_CLASS} w-[45%]`}
+								onBlur={() => commitDraft(draft)}
+								onChange={e => setDraft({ ...draft, key: e.target.value })}
+								placeholder={keyPlaceholder ?? t("settings.editors.kvKey")}
+								spellCheck={false}
+								value={draft.key}
+							/>
+						)}
 						{valueKind === "model" ? (
 							<div className="flex-1">
 								<ModelValueSelect

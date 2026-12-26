@@ -22,6 +22,16 @@ describe("DiffView syntax highlighting", () => {
 		expect(document.querySelector(".hljs-keyword")?.textContent).toBe("const");
 		expect(document.body.textContent).toContain('const value = "<tag>&";');
 	});
+
+	it("skips hljs tokenization and intra-line word diff while isPartial is true", () => {
+		const diff = '@@ -1,2 +1,2 @@\n const value = "<tag>&";\n-const oldName = 1;\n+const newName = 1;';
+		const streamingDoc = render(<DiffView diff={diff} filePath="sample.ts" isPartial />);
+		expect(streamingDoc.querySelector(".hljs-keyword")).toBeNull();
+		expect(streamingDoc.body.textContent).toContain("const newName = 1;");
+
+		const settledDoc = render(<DiffView diff={diff} filePath="sample.ts" isPartial={false} />);
+		expect(settledDoc.querySelector(".hljs-keyword")?.textContent).toBe("const");
+	});
 });
 
 /** A plain unified diff of `count` context rows, each identifiable by number. */

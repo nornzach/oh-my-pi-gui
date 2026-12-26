@@ -2,7 +2,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
-import { browseWorkspace, searchWorkspace } from "./workspace-explorer";
+import { browseWorkspace, SEARCH_MAX_DEPTH, SEARCH_MAX_VISITED_ENTRIES, searchWorkspace } from "./workspace-explorer";
 
 const showAll = () => false;
 
@@ -41,6 +41,29 @@ it("uses the ignore filter consistently and never follows a directory symlink du
 		expect(await searchWorkspace(root, "match", showAll)).toEqual([
 			{ name: "match.txt", path: "cache/match.txt", kind: "file" },
 		]);
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+it("skips .git and node_modules even when showIgnored is enabled and enforces depthCaps", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-workspace-caps-"));
+	try {
+		await fs.mkdir(path.join(root, ".git", "objects", "ab"), { recursive: true });
+		await fs.writeFile(path.join(root, ".git", "objects", "ab", "target-loose-obj"), "blob");
+		await fs.mkdir(path.join(root, "node_modules", "pkg"), { recursive: true });
+		await fs.writeFile(path.join(root, "node_modules", "pkg", "target-dep.js"), "module.exports = {};");
+		await fs.mkdir(path.join(root, "src"), { recursive: true });
+		await fs.writeFile(path.join(root, "src", "target-app.ts"), "export {};");
+
+		// Exceed SEARCH_MAX_DEPTH with a 30-level deep tree.
+		const tooDeep = Array.from({ length: SEARCH_MAX_DEPTH + 4 }, (_, i) => `d${i}`).join("/");
+		await fs.mkdir(path.join(root, tooDeep), { recursive: true });
+		await fs.writeFile(path.join(root, tooDeep, "target-too-deep.ts"), "");
+
+		const matches = await searchWorkspace(root, "target-", showAll);
+		expect(matches).toEqual([{ name: "target-app.ts", path: "src/target-app.ts", kind: "file" }]);
+		expect(SEARCH_MAX_VISITED_ENTRIES).toBeGreaterThanOrEqual(20_000);
 	} finally {
 		await fs.rm(root, { recursive: true, force: true });
 	}

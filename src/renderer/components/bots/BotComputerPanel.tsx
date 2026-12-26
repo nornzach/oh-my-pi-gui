@@ -36,6 +36,7 @@ import { Button, ConfirmDialog, Input, Modal, Spinner, TextArea } from "../commo
 import { ZoomableImage } from "../common/ImageViewer";
 import { formatAttachmentSize } from "./BotAttachments";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
+import { useBotWorkspaceActive } from "./bot-workspace-context";
 
 export interface BotComputerPanelProps {
 	bot: BotProfile;
@@ -72,7 +73,8 @@ const TakeoverElapsedBadge = memo(function TakeoverElapsedBadge({
 	iconSize?: number;
 }) {
 	const t = useT();
-	const now = useNowTick(true);
+	const workspaceActive = useBotWorkspaceActive();
+	const now = useNowTick(workspaceActive);
 	return (
 		<span className="inline-flex items-center gap-1 rounded-full border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-2 py-0.5 font-mono tabular-nums text-omp-xxs font-medium text-(--omp-warning)">
 			<Hand size={iconSize} />
@@ -83,6 +85,7 @@ const TakeoverElapsedBadge = memo(function TakeoverElapsedBadge({
 
 export function BotComputerPanel({ bot, onOpenSettings, onDirtyChange }: BotComputerPanelProps) {
 	const t = useT();
+	const workspaceActive = useBotWorkspaceActive();
 	const hostMode = useBotHostStore(s => s.hostMode);
 	const hostBackend = useBotHostStore(s => s.hostBackend);
 	const hostCapabilities = useBotHostStore(s => s.hostCapabilities);
@@ -1010,7 +1013,7 @@ export function BotComputerPanel({ bot, onOpenSettings, onDirtyChange }: BotComp
 									{t("common.retry")}
 								</Button>
 							</div>
-						) : inlineVncUrl ? (
+						) : workspaceActive && inlineVncUrl ? (
 							<div className="relative overflow-hidden rounded-lg border border-(--omp-border-muted) bg-black">
 								<div className="flex items-center justify-between bg-(--omp-panel-bg) px-2.5 py-1 text-omp-xxs text-(--omp-muted)">
 									<span className="inline-flex items-center gap-1">
@@ -1560,7 +1563,7 @@ export function BotComputerPanel({ bot, onOpenSettings, onDirtyChange }: BotComp
 			)}
 
 			<ConfirmDialog
-				open={takeoverConfirmOpen}
+				open={workspaceActive && takeoverConfirmOpen}
 				onCancel={() => setTakeoverConfirmOpen(false)}
 				onConfirm={() => void handleConfirmTakeover()}
 				title={t("bots.takeoverConfirmTitle")}
@@ -1570,7 +1573,7 @@ export function BotComputerPanel({ bot, onOpenSettings, onDirtyChange }: BotComp
 			/>
 
 			<ConfirmDialog
-				open={recreateConfirm.open}
+				open={workspaceActive && recreateConfirm.open}
 				onCancel={() => setRecreateConfirm({ open: false, pull: false })}
 				onConfirm={() => {
 					const pull = recreateConfirm.pull;
@@ -1584,7 +1587,7 @@ export function BotComputerPanel({ bot, onOpenSettings, onDirtyChange }: BotComp
 			/>
 
 			<ConfirmDialog
-				open={pendingSwitchAction !== null}
+				open={workspaceActive && pendingSwitchAction !== null}
 				onCancel={() => setPendingSwitchAction(null)}
 				onConfirm={() => {
 					const action = pendingSwitchAction;
@@ -1599,7 +1602,7 @@ export function BotComputerPanel({ bot, onOpenSettings, onDirtyChange }: BotComp
 			/>
 
 			<Modal
-				open={vncExpanded}
+				open={workspaceActive && vncExpanded}
 				onClose={() => setVncExpanded(false)}
 				title={t("bots.desktopTitle", { name: bot.name })}
 				size="full"

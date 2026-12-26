@@ -170,6 +170,20 @@ describe("StreamingText presentation", () => {
 		expect(container.querySelector(".omp-streaming-tail")?.textContent).toBe("");
 	});
 
+	it("enforces CommonMark space-only fence indentation and trims trailing CRLF in open fences", async () => {
+		// Tab-indented fence is an indented code block in CommonMark, not a fenced language block.
+		await mount("\t```ts\nconst x = 1;\n");
+		expect(container.querySelector(".omp-streaming-tail code.language-typescript")).toBeNull();
+
+		// Up to 3 leading spaces with CRLF line endings still hits the fast open-fence path without trailing CR.
+		await act(async () => {
+			useMessagesStore.setState({ streamingText: "   ```ts\r\nconst crlf = 1;\r\n" });
+		});
+		await flushSmoothStream();
+		const code = container.querySelector(".omp-streaming-tail code.language-typescript");
+		expect(code?.textContent).toBe("const crlf = 1;");
+	});
+
 	it("keeps an unfinished bracket equation together and typesets it when it closes", async () => {
 		const unfinished = String.raw`\[
 TPS_{\text{decode}}

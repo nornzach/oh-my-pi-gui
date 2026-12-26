@@ -67,19 +67,47 @@ describe("openChanges", () => {
 });
 
 describe("togglePanel", () => {
-	// The bare toggle answers "what is going on here?", whatever tab was last open;
-	// closing must not disturb the tab a link set.
-	it("opens on Overview, in an agent or a chat tab, and closes without changing the tab", () => {
-		for (const kind of ["agent", "chat"] as const) {
-			seedActiveTab(kind);
-			useUiStore.setState({ panelTab: "files", panelVisible: false });
-			useUiStore.getState().togglePanel();
-			expect(useUiStore.getState()).toMatchObject({ panelVisible: true, panelTab: "overview" });
+	it("preserves the active drawer tab when reopening, clamping chat-incompatible tabs", () => {
+		seedActiveTab("agent");
+		useUiStore.setState({ panelTab: "terminal", panelVisible: false });
+		useUiStore.getState().togglePanel();
+		expect(useUiStore.getState()).toMatchObject({ panelVisible: true, panelTab: "terminal" });
 
-			useUiStore.setState({ panelTab: "files" });
-			useUiStore.getState().togglePanel();
-			expect(useUiStore.getState()).toMatchObject({ panelVisible: false, panelTab: "files" });
-		}
+		useUiStore.getState().togglePanel();
+		expect(useUiStore.getState()).toMatchObject({ panelVisible: false, panelTab: "terminal" });
+
+		seedActiveTab("chat");
+		useUiStore.setState({ panelTab: "terminal", panelVisible: false });
+		useUiStore.getState().togglePanel();
+		expect(useUiStore.getState()).toMatchObject({ panelVisible: true, panelTab: "files" });
+
+		useUiStore.setState({ panelTab: "btw", panelVisible: false });
+		useUiStore.getState().togglePanel();
+		expect(useUiStore.getState()).toMatchObject({ panelVisible: true, panelTab: "btw" });
+	});
+
+	it("tracks return-to-settings and clears botsOpen when opening a workspacePage from Settings or Bots", () => {
+		useUiStore.setState({ botsOpen: true, settingsOpen: true, settingsTab: "model", workspacePage: null });
+		useUiStore.getState().openModelRoles();
+		expect(useUiStore.getState()).toMatchObject({
+			workspacePage: "modelRolesOpen",
+			modelRolesOpen: true,
+			settingsOpen: false,
+			botsOpen: false,
+			workspaceReturnSettingsTab: "model",
+			workspaceReturnBots: true,
+		});
+
+		useUiStore.getState().returnFromWorkspacePage();
+		expect(useUiStore.getState()).toMatchObject({
+			workspacePage: null,
+			modelRolesOpen: false,
+			settingsOpen: true,
+			settingsTab: "model",
+			botsOpen: true,
+			workspaceReturnSettingsTab: null,
+			workspaceReturnBots: false,
+		});
 	});
 });
 

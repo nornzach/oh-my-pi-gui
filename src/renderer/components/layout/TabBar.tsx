@@ -24,8 +24,8 @@ import {
 	Link2,
 	MessageCircle,
 	MessageCirclePlus,
-	MoreHorizontal,
 	MoveHorizontal,
+	Pencil,
 	Plus,
 	Rows2,
 	SplitSquareHorizontal,
@@ -56,7 +56,12 @@ import { startFolderDrag } from "../../lib/session-folder-drag";
 import { copySessionId, copySessionLink, insertSessionReference } from "../../lib/session-reference";
 import { sessionHasContent } from "../../lib/session-title";
 import { scrollStripOnWheel } from "../../lib/strip-scroll";
-import { type LiveTabRuntime, performTabClose, tabNeedsCloseConfirm } from "../../lib/tab-close";
+import {
+	isTabShownInOtherFolder,
+	type LiveTabRuntime,
+	performTabClose,
+	tabNeedsCloseConfirm,
+} from "../../lib/tab-close";
 import { tabSignalPresentation } from "../../lib/tab-signal";
 import { useAgentPagesStore } from "../../stores/agent-pages";
 import type { ComposerStore } from "../../stores/composer";
@@ -160,6 +165,9 @@ function TabChip({
 	const pageShown = useAgentPagesStore(s => (s.shown[tab.id] ?? null) !== null);
 	const selected = active && !pageShown;
 	const select = () => {
+		if (useUiStore.getState().workspacePage !== null) {
+			useUiStore.getState().returnToConversation();
+		}
 		if (pageShown) useAgentPagesStore.getState().show(tab.id, null);
 		void switchTab(tab.id);
 	};
@@ -212,9 +220,9 @@ function TabChip({
 			}}
 			title={`${label} — ${workspaceLabel}${tab.worktree ? ` — ${tab.worktree.branch}` : ""}`}
 			className={cx(
-				"no-drag group relative flex shrink cursor-pointer items-center gap-2 overflow-hidden text-omp-md select-none",
+				"no-drag group relative flex shrink cursor-pointer items-center gap-1.5 overflow-hidden text-omp-xs select-none",
 				CHIP_WIDTH[width],
-				paired ? "h-7 rounded-md px-2" : "omp-tab-unit h-8 rounded-lg px-3",
+				paired ? "h-[22px] rounded-md px-1.5" : "omp-tab-unit h-6 rounded-md px-2",
 				selected
 					? "bg-[var(--omp-selected-bg)] font-medium text-[var(--omp-text)]"
 					: visible || active
@@ -328,7 +336,7 @@ function PairChip({
 			data-tab-pair=""
 			{...dropProps}
 			className={cx(
-				"omp-tab-unit no-drag relative flex h-8 shrink items-center gap-0.5 rounded-lg pr-0.5 pl-2",
+				"omp-tab-unit no-drag relative flex h-6 shrink items-center gap-0.5 rounded-md pr-0.5 pl-1.5",
 				onScreen
 					? "bg-[var(--omp-selected-bg)]/40 ring-1 ring-inset ring-[var(--omp-border)]"
 					: "ring-1 ring-inset ring-[var(--omp-border-muted)]",
@@ -344,7 +352,13 @@ function PairChip({
 	);
 }
 
-export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?: number }) {
+export function TabBar({
+	confirmCloseMs = CONFIRM_CLOSE_MS,
+	embedded = false,
+}: {
+	confirmCloseMs?: number;
+	embedded?: boolean;
+}) {
 	const t = useT();
 	const { sessions } = useSessionList("global");
 	const allTabs = useTabsStore(s => s.tabs);
@@ -572,9 +586,11 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 		const folder = useSessionFolders.getState().active;
 		for (const id of ids) {
 			if (useSessionFolders.getState().active !== folder) return;
+			const tab = useTabsStore.getState().tabs.find(entry => entry.id === id);
+			if (!tab) continue;
 			// Sequential close preserves the store's active-neighbor routing and
 			// single-tab floor while the list shrinks.
-			await closeFolderTab(id);
+			await closeFolderTab(id, { forceRelease: !isTabShownInOtherFolder(tab) });
 		}
 	};
 
@@ -593,8 +609,8 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 		compacting: liveCompacting,
 	};
 	const protectedFromBatchClose = (tab: SessionTab) =>
-		!folderMode && (tab.worktree != null || tabNeedsCloseConfirm(tab, liveRuntime));
-	const actionTabId = activeTabId ?? tabs[0]?.id;
+		(!folderMode || !isTabShownInOtherFolder(tab)) &&
+		(tab.worktree != null || tabNeedsCloseConfirm(tab, liveRuntime));
 
 	/** Reorder drop wiring for one chip (a pair's frame): drop before or after it. */
 	const unitDropProps = (unit: TabUnit): ChipDropProps => {
@@ -657,7 +673,7 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 			paired={paired}
 			dropProps={dropProps}
 			confirmingClose={armedCloseTab?.tabId === tab.id}
-			closeNeedsConfirm={!folderMode && tabNeedsCloseConfirm(tab, liveRuntime)}
+			closeNeedsConfirm={(!folderMode || !isTabShownInOtherFolder(tab)) && tabNeedsCloseConfirm(tab, liveRuntime)}
 			onArmClose={() => armCloseTab(tab.id)}
 			onConfirmClose={() => confirmClose(tab.id)}
 			onCancelClose={cancelCloseTab}
@@ -672,6 +688,9 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 							: (index + (key === "ArrowLeft" ? -1 : 1) + tabOrder.length) % tabOrder.length;
 				const target = tabOrder[targetIndex];
 				if (target) {
+					if (useUiStore.getState().workspacePage !== null) {
+						useUiStore.getState().returnToConversation();
+					}
 					void useTabsStore.getState().switchTab(target);
 					requestAnimationFrame(() => document.getElementById(`omp-tab-${target}`)?.focus());
 				}
@@ -716,10 +735,14 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 	return (
 		<>
 			<div
-				className={cx(
-					"drag-region flex shrink-0 gap-1 border-b border-[var(--omp-border-muted)] bg-[var(--omp-titlebar-bg)] px-2.5",
-					multiRow ? "min-h-11 items-start py-1.5" : "h-11 items-center",
-				)}
+				className={
+					embedded
+						? cx("flex min-w-0 flex-1 gap-1", multiRow ? "items-start" : "h-6 items-center")
+						: cx(
+								"drag-region flex shrink-0 gap-1 border-b border-[var(--omp-border-muted)] bg-[var(--omp-titlebar-bg)] px-2",
+								multiRow ? "min-h-8 items-start py-1" : "h-8 items-center",
+							)
+				}
 			>
 				{!multiRow && <SessionFolderSwitcher />}
 				{/* Only the chips scroll: the tab actions and "+" stay pinned at the end,
@@ -780,6 +803,7 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 						);
 					})}
 				</div>
+				<NewTabMenu buttonClass={cx(iconButtonClass, !embedded && multiRow && "mt-0.5")} />
 				{tabs.length > 1 && (
 					<button
 						type="button"
@@ -800,38 +824,18 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 								trigger: event.currentTarget,
 							});
 						}}
-						className={cx(iconButtonClass, overflow.hidden > 0 ? "px-1.5" : "w-6", multiRow && "mt-1")}
+						className={cx(
+							iconButtonClass,
+							overflow.hidden > 0 ? "px-1.5" : "w-6",
+							!embedded && multiRow && "mt-0.5",
+						)}
 					>
-						<ChevronDown aria-hidden="true" size={14} />
+						<ChevronDown aria-hidden="true" size={13} />
 						{overflow.hidden > 0 && (
-							<span className="text-omp-xs tabular-nums text-[var(--omp-text)]">{overflow.hidden}</span>
+							<span className="text-omp-xxs tabular-nums text-[var(--omp-text)]">{overflow.hidden}</span>
 						)}
 					</button>
 				)}
-				{actionTabId && (
-					<button
-						type="button"
-						aria-label={t("tabs.actions")}
-						aria-expanded={tabMenu !== null && tabMenu.trigger != null}
-						aria-haspopup="menu"
-						title={t("tabs.actions")}
-						onClick={event => {
-							if (tabMenu && tabMenu.trigger === event.currentTarget) {
-								setTabMenu(null);
-								return;
-							}
-							setTabMenu({
-								anchor: anchorBelow(event.currentTarget),
-								tabId: actionTabId,
-								trigger: event.currentTarget,
-							});
-						}}
-						className={cx(iconButtonClass, "w-6", multiRow && "mt-1")}
-					>
-						<MoreHorizontal aria-hidden="true" size={14} />
-					</button>
-				)}
-				<NewTabMenu buttonClass={cx(iconButtonClass, "w-6", multiRow && "mt-1")} />
 			</div>
 			{searchMenu && (
 				<TabSearchMenu
@@ -845,6 +849,9 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 					entries={searchEntries(searchMenu.pairWith)}
 					onClose={() => setSearchMenu(null)}
 					onPick={tabId => {
+						if (useUiStore.getState().workspacePage !== null) {
+							useUiStore.getState().returnToConversation();
+						}
 						if (searchMenu.pairWith) void splitTab(tabId, "right", searchMenu.pairWith);
 						else void useTabsStore.getState().switchTab(tabId);
 					}}
@@ -878,8 +885,9 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 						{ id: "split-top", label: t("tabs.menu.splitTop"), icon: Rows2, placement: "top" },
 						{ id: "split-bottom", label: t("tabs.menu.splitBottom"), icon: Rows2, placement: "bottom" },
 					] as const;
-					const items: ContextMenuItem[] = placements.map(entry => ({
+					const items: ContextMenuItem[] = placements.map((entry, idx) => ({
 						id: entry.id,
+						dividerBefore: idx === 0,
 						label: entry.label,
 						icon: entry.icon,
 						disabled: splitBlockedReason !== undefined,
@@ -930,6 +938,20 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 						: [];
 					items.unshift(
 						{
+							id: "tab-rename-session",
+							label: t("titlebar.rename"),
+							icon: Pencil,
+							onSelect: () => {
+								setTabMenu(null);
+								void (async () => {
+									if (target.id !== activeTabId) {
+										await useTabsStore.getState().switchTab(target.id);
+									}
+									useUiStore.getState().openRenameDialog();
+								})();
+							},
+						},
+						{
 							id: "tab-add-folder",
 							label: t("folders.add"),
 							icon: FolderPlus,
@@ -968,6 +990,7 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 					items.push(
 						{
 							id: "tab-bar-width",
+							dividerBefore: true,
 							label: t("tabs.menu.tabWidth", { current: t(`settings.gui.tabWidth.${tabWidth}`) }),
 							icon: MoveHorizontal,
 							onSelect: () => {
@@ -992,6 +1015,7 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 					items.push(
 						{
 							id: "close-left",
+							dividerBefore: true,
 							label: t("tabs.menu.closeLeft"),
 							disabled: left.length === 0 || left.some(protectedFromBatchClose),
 							disabledReason: left.some(protectedFromBatchClose) ? blockedReason : undefined,
@@ -1031,7 +1055,9 @@ export function TabBar({ confirmCloseMs = CONFIRM_CLOSE_MS }: { confirmCloseMs?:
 }
 
 /**
- * New-tab affordance: agent, tool-free chat, and worktree.
+ * Consolidated new-tab control: clicking `+` opens a default Agent tab immediately;
+ * clicking the subtle chevron (or right-clicking `+`) surfaces Chat and Worktree variants
+ * without cluttering the tab strip with three separate "+" icons.
  */
 function NewTabMenu({ buttonClass }: { buttonClass: string }) {
 	const t = useT();
@@ -1040,35 +1066,102 @@ function NewTabMenu({ buttonClass }: { buttonClass: string }) {
 	const keymapOverrides = useEffectiveKeymapOverrides();
 	const [agentChord = ""] = actionChords(KEYMAP_ACTION_BY_ID["tab.new"], keymapOverrides);
 	const [chatChord = ""] = actionChords(KEYMAP_ACTION_BY_ID["tab.newChat"], keymapOverrides);
+	const [menuAnchor, setMenuAnchor] = useState<ContextMenuAnchor | null>(null);
+	const triggerRef = useRef<HTMLButtonElement>(null);
+
+	const openVariantsMenu = (anchor: ContextMenuAnchor) => {
+		setMenuAnchor(current => (current ? null : anchor));
+	};
+
+	const openAgentTab = () => {
+		if (useUiStore.getState().workspacePage !== null) {
+			useUiStore.getState().returnToConversation();
+		}
+		void openTab();
+	};
+	const openChatTab = () => {
+		if (useUiStore.getState().workspacePage !== null) {
+			useUiStore.getState().returnToConversation();
+		}
+		void openTab({ kind: "chat" });
+	};
+
+	const variantItems: ContextMenuItem[] = [
+		{
+			id: "new-tab-agent",
+			label: t("tabs.new.agent"),
+			hint: agentChord || undefined,
+			icon: Plus,
+			onSelect: () => {
+				setMenuAnchor(null);
+				openAgentTab();
+			},
+		},
+		{
+			id: "new-tab-chat",
+			label: t("tabs.new.chat"),
+			hint: chatChord || undefined,
+			icon: MessageCirclePlus,
+			onSelect: () => {
+				setMenuAnchor(null);
+				openChatTab();
+			},
+		},
+		{
+			id: "new-tab-worktree",
+			label: t("tabs.new.worktree"),
+			hint: "⌥T",
+			icon: GitBranchPlus,
+			onSelect: () => {
+				setMenuAnchor(null);
+				openWorktreeDialog();
+			},
+		},
+	];
+
 	return (
-		<>
+		<div className="no-drag flex shrink-0 items-center">
 			<button
 				type="button"
 				aria-label={t("tabs.new.agent")}
 				title={t("tabs.new.agentHint", { chord: agentChord })}
-				onClick={() => void openTab()}
-				className={buttonClass}
+				onClick={openAgentTab}
+				onContextMenu={event => {
+					event.preventDefault();
+					event.stopPropagation();
+					openVariantsMenu({ x: event.clientX, y: event.clientY });
+				}}
+				className={cx(buttonClass, "w-6 rounded-r-none")}
 			>
-				<Plus size={14} />
+				<Plus size={13} />
 			</button>
 			<button
+				ref={triggerRef}
 				type="button"
-				aria-label={t("tabs.new.chat")}
-				title={t("tabs.new.chatHint", { chord: chatChord })}
-				onClick={() => void openTab({ kind: "chat" })}
-				className={buttonClass}
+				aria-label={t("tabs.actions")}
+				aria-haspopup="menu"
+				aria-expanded={menuAnchor !== null}
+				title={`${t("tabs.new.chat")} / ${t("tabs.new.worktree")}`}
+				onClick={event => {
+					const rect = (event?.currentTarget ?? triggerRef.current)?.getBoundingClientRect();
+					openVariantsMenu({
+						x: rect && Number.isFinite(rect.left) ? rect.left : 8,
+						y: (rect && Number.isFinite(rect.bottom) ? rect.bottom : 36) + 4,
+					});
+				}}
+				className={cx(buttonClass, "w-3.5 rounded-l-none px-0 opacity-70 hover:opacity-100")}
 			>
-				<MessageCirclePlus size={14} />
+				<ChevronDown size={10} />
 			</button>
-			<button
-				type="button"
-				aria-label={t("tabs.new.worktree")}
-				title={t("tabs.new.worktreeHint")}
-				onClick={() => openWorktreeDialog()}
-				className={buttonClass}
-			>
-				<GitBranchPlus size={14} />
-			</button>
-		</>
+			{menuAnchor && (
+				<ContextMenu
+					x={menuAnchor.x}
+					y={menuAnchor.y}
+					trigger={triggerRef.current}
+					onClose={() => setMenuAnchor(null)}
+					items={variantItems}
+				/>
+			)}
+		</div>
 	);
 }

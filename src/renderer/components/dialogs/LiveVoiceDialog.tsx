@@ -61,6 +61,12 @@ function liveReducer(state: LiveViewState, action: LiveAction): LiveViewState {
 }
 
 export function LiveVoiceDialog() {
+	const open = useUiStore(state => state.liveOpen);
+	if (!open) return null;
+	return <LiveVoiceDialogBody />;
+}
+
+function LiveVoiceDialogBody() {
 	const t = useT();
 	const { lang: language } = useLang();
 	const command = useTabCommand();
@@ -71,7 +77,7 @@ export function LiveVoiceDialog() {
 	const activeRef = useRef(false);
 	const stoppingRef = useRef(false);
 	const transcriptEnd = useRef<HTMLDivElement>(null);
-	const open = useUiStore(state => state.liveOpen);
+	const open = true;
 	const closeStore = useUiStore(state => state.closeLive);
 	const [state, dispatch] = useReducer(liveReducer, INITIAL_LIVE_STATE);
 	const [busy, setBusy] = useState(false);
@@ -149,7 +155,7 @@ export function LiveVoiceDialog() {
 			active = false;
 			audioGenRef.current += 1;
 		};
-	}, [open, command]);
+	}, [command]);
 
 	const updateAudioSetting = useCallback(
 		async (path: string, value: string | boolean | undefined, revert: () => void) => {
@@ -250,7 +256,7 @@ export function LiveVoiceDialog() {
 				void command({ type: "live_stop" }).catch(() => {});
 			}
 		};
-	}, [open, tabId, command]);
+	}, [tabId, command]);
 
 	const lastEntry = state.transcript.at(-1);
 	useEffect(() => {
@@ -294,7 +300,7 @@ export function LiveVoiceDialog() {
 	const stopFailedRef = useRef(false);
 	useEffect(() => {
 		if (!open) stopFailedRef.current = false;
-	}, [open]);
+	}, []);
 	useEffect(() => {
 		if (sidecarDown && activeRef.current) {
 			activeRef.current = false;

@@ -180,4 +180,103 @@ describe("workspace checkpoints", () => {
 		});
 		expect(linkCp).toBeNull();
 	});
+
+	it("captures and restores dirty, deleted, renamed, untracked, ignored, and missing-index states in linked git worktrees", async () => {
+		const mainRepo = await makeTempDir();
+		await git(mainRepo, "init");
+		await git(mainRepo, "config", "user.email", "test@example.com");
+		await git(mainRepo, "config", "user.name", "Test");
+
+		await fs.writeFile(path.join(mainRepo, ".gitignore"), "ignored.log\n", "utf-8");
+		await fs.writeFile(path.join(mainRepo, "keep.txt"), "clean-v1\n", "utf-8");
+		await fs.writeFile(path.join(mainRepo, "mod.txt"), "mod-v1\n", "utf-8");
+		await fs.writeFile(path.join(mainRepo, "del.txt"), "will-delete-before-cp\n", "utf-8");
+		await fs.writeFile(path.join(mainRepo, "orig.txt"), "renamed-base\n", "utf-8");
+		await git(mainRepo, "add", ".");
+		await git(mainRepo, "commit", "-m", "initial");
+
+		const wtParent = await makeTempDir();
+		const wtDir = path.join(wtParent, "feature-wt");
+		await git(mainRepo, "worktree", "add", "-b", "omp/test-wt", wtDir);
+
+		// Mutate inside linked worktree BEFORE checkpoint:
+		// 1) unstaged modification
+		await fs.writeFile(path.join(wtDir, "mod.txt"), "mod-dirty-at-cp\n", "utf-8");
+		// 2) unstaged deletion of tracked file
+		await fs.unlink(path.join(wtDir, "del.txt"));
+		// 3) staged rename + further unstaged modification (`RM` in porcelain -z)
+		await git(wtDir, "mv", "orig.txt", "renamed.txt");
+		await fs.writeFile(path.join(wtDir, "renamed.txt"), "renamed-and-edited-at-cp\n", "utf-8");
+		// 4) untracked non-ignored file
+		await fs.writeFile(path.join(wtDir, "untracked.txt"), "untracked-at-cp\n", "utf-8");
+		// 5) ignored file (must never be captured or deleted by restore)
+		await fs.writeFile(path.join(wtDir, "ignored.log"), "ignored-content\n", "utf-8");
+
+		const sessionKey = `wt-session-${Date.now()}`;
+		const cp = await captureWorkspaceCheckpoint(wtDir, sessionKey, { label: "Worktree turn 1" });
+		expect(cp).not.toBeNull();
+		expect(cp?.hasGitTree).toBe(true);
+		// .gitignore, keep.txt, mod.txt, renamed.txt, untracked.txt = 5 files (del.txt removed, ignored.log ignored)
+		expect(cp?.fileCount).toBe(5);
+
+		// Now mutate everything AFTER checkpoint (including resurrecting del.txt and creating post-cp files):
+		await fs.writeFile(path.join(wtDir, "keep.txt"), "mutated-clean\n", "utf-8");
+		await fs.writeFile(path.join(wtDir, "mod.txt"), "mod-after-cp\n", "utf-8");
+		await fs.writeFile(path.join(wtDir, "del.txt"), "resurrected-after-cp\n", "utf-8");
+		await fs.unlink(path.join(wtDir, "renamed.txt"));
+		await fs.writeFile(path.join(wtDir, "orig.txt"), "recreated-orig\n", "utf-8");
+		await fs.writeFile(path.join(wtDir, "untracked.txt"), "untracked-mutated\n", "utf-8");
+		await fs.writeFile(path.join(wtDir, "post-cp.txt"), "delete-me\n", "utf-8");
+		await fs.writeFile(path.join(wtDir, "ignored.log"), "ignored-updated\n", "utf-8");
+
+		// Ensure the worktree's real git index was NOT corrupted by capture.
+		const realStatusBeforeRestore = await git(wtDir, "status", "--porcelain=v1");
+		expect(realStatusBeforeRestore).toContain("R");
+
+		const restored = await restoreWorkspaceCheckpoint(sessionKey, cp!.id, wtDir);
+		expect(restored.ok).toBe(true);
+
+		expect(await fs.readFile(path.join(wtDir, "keep.txt"), "utf-8")).toBe("clean-v1\n");
+		expect(await fs.readFile(path.join(wtDir, "mod.txt"), "utf-8")).toBe("mod-dirty-at-cp\n");
+		expect(await fs.readFile(path.join(wtDir, "renamed.txt"), "utf-8")).toBe("renamed-and-edited-at-cp\n");
+		expect(await fs.readFile(path.join(wtDir, "untracked.txt"), "utf-8")).toBe("untracked-at-cp\n");
+		expect(await fs.readFile(path.join(wtDir, "ignored.log"), "utf-8")).toBe("ignored-updated\n");
+		await expect(fs.stat(path.join(wtDir, "del.txt"))).rejects.toThrow();
+		await expect(fs.stat(path.join(wtDir, "orig.txt"))).rejects.toThrow();
+		await expect(fs.stat(path.join(wtDir, "post-cp.txt"))).rejects.toThrow();
+	});
+
+	it("falls back cleanly when .git/index does not exist yet (unborn or removed index)", async () => {
+		const repo = await makeTempDir();
+		await git(repo, "init");
+		await git(repo, "config", "user.email", "test@example.com");
+		await git(repo, "config", "user.name", "Test");
+
+		// Unborn repo with no commits and no `.git/index` yet, only an untracked file.
+		await fs.writeFile(path.join(repo, "draft.txt"), "v1\n", "utf-8");
+		const unbornSession = `unborn-${Date.now()}`;
+		const cp1 = await captureWorkspaceCheckpoint(repo, unbornSession, { label: "Unborn" });
+		expect(cp1).not.toBeNull();
+		expect(cp1?.fileCount).toBe(1);
+
+		await fs.writeFile(path.join(repo, "draft.txt"), "v2\n", "utf-8");
+		await fs.writeFile(path.join(repo, "extra.txt"), "remove\n", "utf-8");
+		expect((await restoreWorkspaceCheckpoint(unbornSession, cp1!.id, repo)).ok).toBe(true);
+		expect(await fs.readFile(path.join(repo, "draft.txt"), "utf-8")).toBe("v1\n");
+		await expect(fs.stat(path.join(repo, "extra.txt"))).rejects.toThrow();
+
+		// Commit, then delete `.git/index` manually to verify `git read-tree HEAD` fallback.
+		await git(repo, "add", "draft.txt");
+		await git(repo, "commit", "-m", "commit draft");
+		const indexPath = (await git(repo, "rev-parse", "--git-path", "index")).trim();
+		await fs.rm(path.resolve(repo, indexPath), { force: true });
+		await fs.writeFile(path.join(repo, "draft.txt"), "dirty-without-index\n", "utf-8");
+
+		const cp2 = await captureWorkspaceCheckpoint(repo, unbornSession, { label: "Missing index" });
+		expect(cp2).not.toBeNull();
+		expect(cp2?.fileCount).toBe(1);
+		await fs.writeFile(path.join(repo, "draft.txt"), "clobbered\n", "utf-8");
+		expect((await restoreWorkspaceCheckpoint(unbornSession, cp2!.id, repo)).ok).toBe(true);
+		expect(await fs.readFile(path.join(repo, "draft.txt"), "utf-8")).toBe("dirty-without-index\n");
+	});
 });

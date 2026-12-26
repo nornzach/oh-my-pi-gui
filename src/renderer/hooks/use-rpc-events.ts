@@ -1,6 +1,5 @@
 import {
 	applyModelInfo,
-	applySessionState,
 	applyUsageSnapshot,
 	hydrateLegacySession,
 	hydrateSession,
@@ -13,9 +12,6 @@ import {
 	refreshModelState,
 	refreshSessionState,
 	repairStaleRunState,
-	syncGoal,
-	syncLoopMode,
-	syncVibeMode,
 } from "./session-hydration";
 
 export * from "./session-hydration";
@@ -26,6 +22,7 @@ import {
 	type AgentMessage,
 	type AgentSessionEvent,
 	type AudioContent,
+	type AvailableCommand,
 	BLOCKING_UI_METHODS,
 	type CommandOutputFrame,
 	type ConfigUpdateFrame,
@@ -39,6 +36,7 @@ import {
 	type SessionInfoUpdateFrame,
 	type SubagentFrame,
 } from "../../shared/rpc-types";
+import { tabAwaitsTranscript } from "../components/chat/chat-stream-utils";
 import {
 	receiveComposerPrediction,
 	requestComposerPrediction,
@@ -53,7 +51,7 @@ import { acceptsActiveTabEvents } from "../lib/tab-routing";
 import { type BtwStore, useBtwStore } from "../stores/btw";
 import { evaluateSessionCostAlert } from "../stores/cost-alerts";
 import { useExtensionUiStore } from "../stores/extension-ui";
-import { useMessagesStore } from "../stores/messages";
+import { type MessagesStore, useMessagesStore } from "../stores/messages";
 import { useModelStore } from "../stores/model";
 import { useNotificationsStore } from "../stores/notifications";
 import { usePlanApprovalStore } from "../stores/plan-approval";
@@ -943,10 +941,21 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 				retryPendingTabs.delete(statusTabId);
 				pendingTurnCheckpoints.delete(statusTabId);
 				preTurnAssistantCost.delete(statusTabId);
+				const startingTab = statusTabId
+					? useTabsStore.getState().tabs.find(entry => entry.id === statusTabId)
+					: undefined;
+				const preserveHydrated = !tabAwaitsTranscript(startingTab);
+				const startingCwd = payload.cwd || startingTab?.cwd || "";
 				withSessionRuntime(statusTabId, () => {
 					useBtwStore.getState().reset();
 					useMessagesStore.getState().reset();
+					if (preserveHydrated) {
+						useMessagesStore.getState().markTranscriptHydrated();
+					}
 					useModelStore.getState().reset();
+					if (startingCwd) {
+						useModelStore.getState().bindWorkspaceCwd(startingCwd);
+					}
 					useSessionStore.getState().reset();
 					useSettingsStore.getState().reset();
 					useSubagentsStore.getState().reset();
@@ -998,26 +1007,31 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 						if (disposed || closedTabFrame(statusTabId) || (runtime && sessionRuntime(statusTabId) !== runtime))
 							return;
 						if (!res.success) {
+							if (res.code === "rpc_delivery_unknown") return;
 							useUiStore.getState().setSidecarError(translate("events.sidecarNoResponse"), null, statusTabId);
+							const currentTab = statusTabId
+								? useTabsStore.getState().tabs.find(entry => entry.id === statusTabId)
+								: undefined;
+							if (!currentTab?.pendingSessionPath) {
+								(sessionRuntimeStore<MessagesStore>(statusTabId, "messages") ?? useMessagesStore)
+									.getState()
+									.markTranscriptHydrated();
+							}
 						} else {
 							useUiStore.getState().clearSidecarError(statusTabId);
-							if (runtime) {
-								void hydrateTabSession(statusTabId);
-							} else {
-								const wire = res.data as RpcSessionState;
-								applySessionState(wire);
-								if (wire.isStreaming && useSessionStore.getState().awaitingModelSince === null) {
-									useSessionStore.setState({ awaitingModelSince: Date.now() });
+							const readyTab = statusTabId
+								? useTabsStore.getState().tabs.find(entry => entry.id === statusTabId)
+								: undefined;
+							const wireState = res.data as RpcSessionState | undefined;
+							const awaitingPendingBind =
+								Boolean(readyTab?.pendingSessionPath) &&
+								wireState?.sessionFile !== readyTab?.pendingSessionPath;
+							if (!awaitingPendingBind) {
+								if (runtime) {
+									void hydrateTabSession(statusTabId, undefined, res, { coalesce: true });
+								} else {
+									void hydrateLegacySession(undefined, res);
 								}
-								if (!wire.isStreaming) useMessagesStore.getState().clearStreaming();
-								await Promise.allSettled([
-									syncGoal("", activeTabCommand, () => true),
-									syncLoopMode("", activeTabCommand, () => true),
-									syncVibeMode("", activeTabCommand, () => true),
-									useQueueStore.getState().refresh(),
-									useSettingsStore.getState().syncDisplaySettings(),
-									useSettingsStore.getState().syncApproval(),
-								]);
 							}
 							void command({ type: "set_subagent_subscription", level: SUBAGENT_SUBSCRIPTION_LEVEL });
 						}
@@ -1025,9 +1039,20 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 						if (disposed || closedTabFrame(statusTabId) || (runtime && sessionRuntime(statusTabId) !== runtime))
 							return;
 						useUiStore.getState().setSidecarError(translate("events.sidecarHealthFailed"), null, statusTabId);
+						const currentTab = statusTabId
+							? useTabsStore.getState().tabs.find(entry => entry.id === statusTabId)
+							: undefined;
+						if (!currentTab?.pendingSessionPath) {
+							(sessionRuntimeStore<MessagesStore>(statusTabId, "messages") ?? useMessagesStore)
+								.getState()
+								.markTranscriptHydrated();
+						}
 					}
 				})();
 			} else if (payload.status === "error" || payload.status === "exited" || payload.status === "restarting") {
+				withSessionRuntime(statusTabId, () => {
+					useToolsStore.getState().applyEvents([{ type: "agent_end", messages: [] }]);
+				});
 				if (payload.status === "restarting") {
 					crashedRestartReasons.set(statusTabId, payload.message?.trim() || translate("sidecar.exited"));
 				}
@@ -1103,6 +1128,19 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 			typeof window.omp.events.onTabModelCatalogUpdate === "function"
 				? window.omp.events.onTabModelCatalogUpdate(handleModelCatalog)
 				: window.omp.events.onModelCatalogUpdate(frame => handleModelCatalog(frame, focusedTabId()));
+
+		// Cache pushed slash commands in the per-tab SessionStore immediately so
+		// InputArea reuses them without issuing duplicate get_available_commands RPCs.
+		const handleCommandsUpdate = (commands: AvailableCommand[], tabId: string) => {
+			if (closedTabFrame(tabId)) return;
+			withSessionRuntime(tabId, () => useSessionStore.getState().setAvailableCommands(commands));
+		};
+		const unsubCommands =
+			typeof window.omp.events.onTabCommandsUpdate === "function"
+				? window.omp.events.onTabCommandsUpdate(handleCommandsUpdate)
+				: typeof window.omp.events.onCommandsUpdate === "function"
+					? window.omp.events.onCommandsUpdate(commands => handleCommandsUpdate(commands, focusedTabId()))
+					: () => {};
 
 		// Agent config edits (set_setting from any client, slash-command config
 		// changes) push config_update — re-read the thinking-display settings so
@@ -1237,6 +1275,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 			unsubStatus();
 			unsubSubagent();
 			unsubModelCatalog();
+			unsubCommands();
 			unsubConfig();
 			unsubPromptResult();
 			unsubExtensionUi();

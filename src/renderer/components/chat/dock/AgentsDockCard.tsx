@@ -55,9 +55,9 @@ const SubagentRow = memo(function SubagentRow({
 	agent: SubagentSnapshot;
 	depth: number;
 	expanded: boolean;
-	onToggle: () => void;
+	onToggle: (id: string) => void;
 	/** Open the agent's page; beside the conversation with ⌥ (plan/24 §3.6). */
-	onOpen: (beside: boolean) => void;
+	onOpen: (id: string, beside: boolean) => void;
 	now: number;
 }) {
 	const t = useT();
@@ -99,7 +99,7 @@ const SubagentRow = memo(function SubagentRow({
 						aria-expanded={expanded}
 						aria-label={t("agents.dock.toggleTranscript")}
 						className="omp-pressable mt-1.5 ml-1 flex h-5 w-5 shrink-0 items-center justify-center rounded text-(--omp-dim) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
-						onClick={onToggle}
+						onClick={() => onToggle(agent.id)}
 						title={t("agents.dock.toggleTranscript")}
 						type="button"
 					>
@@ -111,7 +111,7 @@ const SubagentRow = memo(function SubagentRow({
 					</button>
 					<button
 						className="flex min-w-0 flex-1 items-start gap-1.5 py-2 pr-2.5 pl-1 text-left"
-						onClick={event => onOpen(event.altKey)}
+						onClick={event => onOpen(agent.id, event.altKey)}
 						title={t("agents.openHint")}
 						type="button"
 					>
@@ -276,9 +276,9 @@ export function AgentsDockCard() {
 							depth={depth}
 							expanded={showFull && expanded.has(agent.id)}
 							key={agent.id}
-							now={now}
-							onOpen={beside => openPage(agent.id, beside)}
-							onToggle={() => openAgent(agent.id)}
+							now={isLiveSubagentStatus(agent.status) ? now : 0}
+							onOpen={openPage}
+							onToggle={openAgent}
 						/>
 					))}
 					{!showFull && summary.hiddenCount > 0 && (

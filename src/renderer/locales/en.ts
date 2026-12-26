@@ -3611,6 +3611,7 @@ export const en: Record<string, string> = {
 	"chat.exec.noOutput": "(no output)",
 	"chat.exec.truncated": "… output truncated …",
 	"ansi.outputClipped": "… {count} earlier characters omitted …",
+	"ansi.showFullOutput": "Show full output",
 	"chat.transcript.label": "Conversation transcript",
 	"chat.context.compacted": "Context compacted",
 	"chat.context.compactedBy": "{method}",
@@ -4159,6 +4160,7 @@ export const en: Record<string, string> = {
 	"subagent.loadingTranscript": "Loading transcript…",
 	"subagent.noEntries": "No transcript entries yet.",
 	"subagent.loadMore": "Load more",
+	"subagent.loadEarlier": "Load earlier ({count})",
 
 	// Subagent panel
 	"subagentPanel.viewAria": "Subagent view",
@@ -5526,7 +5528,7 @@ export const en: Record<string, string> = {
 	"chat.commandOutput": "Command output",
 	"context.compactions": "Compacted {count}×",
 	"context.compactionsBadge": "×{count}",
-	"schedule.button": "Schedule prompt",
+	"schedule.button": "Send later",
 	"schedule.title": "Send later",
 	"schedule.whenPlaceholder": "e.g. 15m, 2h30m, 14:30, or reset",
 	"schedule.preset5m": "In 5m",
@@ -6320,4 +6322,8 @@ export const en: Record<string, string> = {
 	"bots.hostSwitcher.reconnecting": "Reconnecting…",
 	"bots.hostUpgrade.timedOut":
 		"Upgrade triggered, but the host did not come back online before timeout. Check the server or re-deploy via SSH.",
+	"settings.backToSettings": "Back to settings",
+	"settings.backToBots": "Back to bots",
+	"settings.providers.advancedProtocol": "Advanced protocol & transport settings",
+	"titlebar.changeWorkspace": "Change workspace folder…",
 };

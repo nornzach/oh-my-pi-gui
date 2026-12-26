@@ -190,8 +190,23 @@ export function cancelDeferredCoat(surface: CanvasSurface) {
 export function releaseCanvas(surface: CanvasSurface) {
 	cancelDeferredCoat(surface);
 	surface.painted = null;
+	if (surface.bodyCache) {
+		surface.bodyCache.canvas.width = 0;
+		surface.bodyCache.canvas.height = 0;
+		surface.bodyCache = null;
+	}
 	surface.canvas.width = 0;
 	surface.canvas.height = 0;
+}
+
+interface CachedBody {
+	canvas: HTMLCanvasElement;
+	ctx: CanvasRenderingContext2D;
+	fit: Square;
+	left: number;
+	top: number;
+	bounds: Bounds;
+	state: PaintedState;
 }
 
 interface PaintedState {
@@ -270,6 +285,8 @@ export interface CanvasSurface {
 	promoted: boolean;
 	/** Last model-space bitmap painted on `canvas` when root motion is delegated to `wrap.style.transform`. */
 	painted: PaintedState | null;
+	/** Offscreen cached body + eyes bitmap reused across overlay frames (e.g. working ribbons / thinking morphs). */
+	bodyCache: CachedBody | null;
 }
 
 export function mountCanvas(
@@ -302,11 +319,363 @@ export function mountCanvas(
 		promoted: false,
 		volume: depth === 0 ? null : () => (volume ??= preparedVolume(definition, depth).vol),
 		painted: null,
+		bodyCache: null,
 	};
 }
 
 /** The marks of `thinking` and `blocked`, which a frame lists as slices in place of the body. */
 const isMark = (shape: FrameShape) => shape.key.startsWith("mark-");
+
+function ensureFrameSections(frame: AvatarFrame): void {
+	if (sections.size > MAX_SECTIONS) sections.clear();
+	for (const { id, d, evenOdd, box, round } of frame.paths) {
+		// A mark's part may come with another outline under its id (a host's mark is its own code): then it is made anew.
+		const known = sections.get(id);
+		if (!known || known.d !== d || known.round !== (round === true))
+			sections.set(id, {
+				d,
+				box,
+				path: new Path2D(d),
+				rule: evenOdd ? "evenodd" : "nonzero",
+				round: round === true,
+			});
+	}
+}
+
+function volumeRadii(surface: CanvasSurface): { rx: number; ry: number; rz: number } {
+	let rx = 35,
+		ry = 35,
+		rz = 12;
+	if (surface.volume) {
+		const vol = surface.volume();
+		rx = (vol.bounds.maxX - vol.bounds.minX) / 2;
+		ry = (vol.bounds.maxY - vol.bounds.minY) / 2;
+		rz = 0;
+		for (let i = 0; i < vol.parts.length; i++) if (vol.parts[i].depth / 2 > rz) rz = vol.parts[i].depth / 2;
+	}
+	return { rx, ry, rz };
+}
+
+function drawRibbonShape(
+	ctx: CanvasRenderingContext2D,
+	shape: Extract<FrameShape, { kind: "ribbon" }>,
+	fill: string,
+): void {
+	const g = shape.gradient;
+	const paint = ctx.createLinearGradient(g.x1, g.y1, g.x2, g.y2);
+	const stops = g.stops;
+	if (stops.length === 3) {
+		paint.addColorStop(0, stops[0]);
+		paint.addColorStop(0.5, stops[1]);
+		paint.addColorStop(1, stops[2]);
+	} else {
+		for (let idx = 0; idx < stops.length; idx++) paint.addColorStop(idx / (stops.length - 1), stops[idx]);
+	}
+	ctx.fillStyle = paint;
+	// Live frames supply numeric ribbon vertices via ribbonPointsOf; avatarFrame supplies SVG `d`.
+	const pts = ribbonPointsOf(shape);
+	if (pts && pts.length > 0) {
+		ctx.beginPath();
+		ctx.moveTo(pts[0][0], pts[0][1]);
+		for (let k = 1; k < pts.length; k++) ctx.lineTo(pts[k][0], pts[k][1]);
+		ctx.closePath();
+		ctx.fill();
+	} else {
+		ctx.fill(new Path2D(shape.d));
+	}
+	ctx.fillStyle = fill;
+}
+
+function paintBodyIntoCache(
+	surface: CanvasSurface,
+	frame: AvatarFrame,
+	scale: number,
+	layout: string,
+	fill: string,
+	ink: string,
+	finish: CanvasMaterial | null,
+	eyesKey: string,
+): CachedBody | null {
+	const boxes = new Map(frame.paths.map(p => [p.id, p.box]));
+	const bounds: Bounds = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+	const add = (m: Matrix, x: number, y: number) => {
+		const X = m[0] * x + m[2] * y + m[4],
+			Y = m[1] * x + m[3] * y + m[5];
+		if (X < bounds.x0) bounds.x0 = X;
+		if (X > bounds.x1) bounds.x1 = X;
+		if (Y < bounds.y0) bounds.y0 = Y;
+		if (Y > bounds.y1) bounds.y1 = Y;
+	};
+	for (let i = 0; i < frame.shapes.length; i++) {
+		const shape = frame.shapes[i];
+		if (shape.kind === "ribbon" || (shape.kind === "slice" && isMark(shape))) continue;
+		const box = shape.kind === "slice" ? boxes.get(shape.path) : eyeBox(shape.mark);
+		if (box) {
+			const m = shape.matrix;
+			add(m, box.x, box.y);
+			add(m, box.x + box.w, box.y);
+			add(m, box.x, box.y + box.h);
+			add(m, box.x + box.w, box.y + box.h);
+		}
+	}
+	if (!(bounds.x0 <= bounds.x1 && bounds.y0 <= bounds.y1)) return null;
+	if (finish) {
+		const margin = finish.margin ?? 0;
+		bounds.x0 -= margin;
+		bounds.y0 -= margin;
+		bounds.x1 += margin;
+		bounds.y1 += margin;
+	}
+	const prevCache = surface.bodyCache;
+	const fit = fitSquare(prevCache && prevCache.state.layout === layout ? prevCache.fit : null, bounds, surface.cap);
+	let canvas: HTMLCanvasElement;
+	let ctx: CanvasRenderingContext2D | null;
+	let left: number;
+	let top: number;
+	if (prevCache && prevCache.state.layout === layout && fit === prevCache.fit) {
+		canvas = prevCache.canvas;
+		ctx = prevCache.ctx;
+		left = prevCache.left;
+		top = prevCache.top;
+		ctx.setTransform(1, 0, 0, 1, 0, 0);
+		ctx.clearRect(0, 0, canvas.width, canvas.height);
+	} else {
+		canvas = prevCache?.canvas ?? document.createElement("canvas");
+		ctx = prevCache?.ctx ?? canvas.getContext("2d");
+		if (!ctx) return null;
+		left = Math.floor(fit.x * scale);
+		top = Math.floor(fit.y * scale);
+		const bitmap = Math.ceil(fit.size * scale) + 1;
+		canvas.width = canvas.height = bitmap;
+	}
+
+	const { view, scale: bodyScale, eyes } = frame.surface;
+	const volume = finish ? surface.volume : null;
+	const coat =
+		finish && volume && bodyScale > 0.001 ? finish.render(volume(), view, { color: fill, ink, eyes }, scale) : null;
+	let coatPainted = false;
+	ctx.lineCap = "round";
+	ctx.strokeStyle = ink;
+	ctx.fillStyle = fill;
+	for (let i = 0; i < frame.shapes.length; i++) {
+		const shape = frame.shapes[i];
+		if (shape.kind === "ribbon" || (shape.kind === "slice" && isMark(shape))) continue;
+		const m = shape.matrix;
+		ctx.setTransform(scale * m[0], scale * m[1], scale * m[2], scale * m[3], scale * m[4] - left, scale * m[5] - top);
+		if (shape.kind === "slice") {
+			const section = sections.get(shape.path) as Section;
+			if (!coat) {
+				ctx.fill(section.path, section.rule);
+			} else if (!coatPainted) {
+				coatPainted = true;
+				ctx.setTransform(scale, 0, 0, scale, -left, -top);
+				const radius = coat.radius * bodyScale;
+				ctx.drawImage(
+					coat.canvas,
+					coat.x,
+					coat.y,
+					coat.size,
+					coat.size,
+					coat.cx - radius,
+					coat.cy - radius,
+					2 * radius,
+					2 * radius,
+				);
+			}
+		} else {
+			if (coat) continue;
+			ctx.fillStyle = ink;
+			paintEye(ctx, shape.mark);
+			ctx.fillStyle = fill;
+		}
+	}
+
+	const { rx, ry, rz } = volumeRadii(surface);
+	const cached: CachedBody = {
+		canvas,
+		ctx,
+		fit,
+		left,
+		top,
+		bounds,
+		state: {
+			material: finish,
+			epoch: materialEpoch,
+			fill,
+			ink,
+			layout,
+			bodyScale,
+			eyesKey,
+			view,
+			rx,
+			ry,
+			rz,
+		},
+	};
+	surface.bodyCache = cached;
+	return cached;
+}
+
+function paintOverlayWithCachedBody(
+	surface: CanvasSurface,
+	bodyCache: CachedBody,
+	frame: AvatarFrame,
+	size: number,
+	fill: string,
+	ink: string,
+	finish: CanvasMaterial | null,
+): void {
+	const { canvas, ctx } = surface;
+	if (!ctx || size <= 0) return;
+	cancelDeferredCoat(surface);
+	surface.painted = null;
+	setCanvasTransform(surface, "");
+
+	const dpr = window.devicePixelRatio || 1;
+	const scale = (size / 100) * dpr;
+	const layout = `${size}|${dpr}`;
+
+	ensureFrameSections(frame);
+
+	const boxes = new Map(frame.paths.map(p => [p.id, p.box]));
+	const [ra, rb, rc, rd, re, rf] = frame.root;
+	const bounds: Bounds = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+	const add = (m: Matrix, x: number, y: number) => {
+		const X = m[0] * x + m[2] * y + m[4],
+			Y = m[1] * x + m[3] * y + m[5];
+		if (X < bounds.x0) bounds.x0 = X;
+		if (X > bounds.x1) bounds.x1 = X;
+		if (Y < bounds.y0) bounds.y0 = Y;
+		if (Y > bounds.y1) bounds.y1 = Y;
+	};
+
+	// Union root-transformed cached body bounds.
+	const bb = bodyCache.bounds;
+	add(frame.root, bb.x0, bb.y0);
+	add(frame.root, bb.x1, bb.y0);
+	add(frame.root, bb.x0, bb.y1);
+	add(frame.root, bb.x1, bb.y1);
+
+	const overlayMatrices = new Array<Matrix | null>(frame.shapes.length);
+	for (let i = 0; i < frame.shapes.length; i++) {
+		const shape = frame.shapes[i];
+		const isOverlayShape = shape.kind === "ribbon" || (shape.kind === "slice" && isMark(shape));
+		if (!isOverlayShape) {
+			overlayMatrices[i] = null;
+			continue;
+		}
+		const [a, b, c, d, e, f] = shape.matrix;
+		const m: Matrix = [
+			ra * a + rc * b,
+			rb * a + rd * b,
+			ra * c + rc * d,
+			rb * c + rd * d,
+			ra * e + rc * f + re,
+			rb * e + rd * f + rf,
+		];
+		overlayMatrices[i] = m;
+		const box = shape.kind === "ribbon" ? shape.box : boxes.get(shape.path);
+		if (box) {
+			add(m, box.x, box.y);
+			add(m, box.x + box.w, box.y);
+			add(m, box.x, box.y + box.h);
+			add(m, box.x + box.w, box.y + box.h);
+		}
+	}
+	if (finish) {
+		const margin = finish.margin ?? 0;
+		bounds.x0 -= margin;
+		bounds.y0 -= margin;
+		bounds.x1 += margin;
+		bounds.y1 += margin;
+	}
+
+	const fit = fitSquare(surface.layout === layout ? surface.fit : null, bounds, surface.cap);
+	if (surface.layout === layout && fit === surface.fit) {
+		ctx.setTransform(1, 0, 0, 1, 0, 0);
+		ctx.clearRect(0, 0, canvas.width, canvas.height);
+	} else {
+		surface.layout = layout;
+		surface.fit = fit;
+		surface.left = Math.floor(fit.x * scale);
+		surface.top = Math.floor(fit.y * scale);
+		const bitmap = Math.ceil(fit.size * scale) + 1;
+		canvas.width = canvas.height = bitmap;
+		const leftPx = surface.left / dpr;
+		const topPx = surface.top / dpr;
+		canvas.style.left = `${leftPx}px`;
+		canvas.style.top = `${topPx}px`;
+		canvas.style.width = canvas.style.height = `${bitmap / dpr}px`;
+		canvas.style.transformOrigin = `${-leftPx}px ${-topPx}px`;
+	}
+
+	ctx.lineCap = "round";
+	ctx.strokeStyle = ink;
+	ctx.fillStyle = fill;
+
+	// 1. Back ribbons behind the body.
+	for (let i = 0; i < frame.shapes.length; i++) {
+		const shape = frame.shapes[i];
+		if (shape.kind !== "ribbon" || shape.front) continue;
+		const m = overlayMatrices[i]!;
+		ctx.setTransform(
+			scale * m[0],
+			scale * m[1],
+			scale * m[2],
+			scale * m[3],
+			scale * m[4] - surface.left,
+			scale * m[5] - surface.top,
+		);
+		drawRibbonShape(ctx, shape, fill);
+	}
+
+	// 2. Cached model-space body + eyes bitmap composited with the live root transform.
+	ctx.setTransform(
+		scale * ra,
+		scale * rb,
+		scale * rc,
+		scale * rd,
+		scale * re - surface.left,
+		scale * rf - surface.top,
+	);
+	ctx.drawImage(
+		bodyCache.canvas,
+		bodyCache.left / scale,
+		bodyCache.top / scale,
+		bodyCache.canvas.width / scale,
+		bodyCache.canvas.height / scale,
+	);
+
+	// 3. Front ribbons and marks in front of the body.
+	for (let i = 0; i < frame.shapes.length; i++) {
+		const shape = frame.shapes[i];
+		if (shape.kind === "ribbon") {
+			if (!shape.front) continue;
+			const m = overlayMatrices[i]!;
+			ctx.setTransform(
+				scale * m[0],
+				scale * m[1],
+				scale * m[2],
+				scale * m[3],
+				scale * m[4] - surface.left,
+				scale * m[5] - surface.top,
+			);
+			drawRibbonShape(ctx, shape, fill);
+		} else if (shape.kind === "slice" && isMark(shape)) {
+			const m = overlayMatrices[i]!;
+			ctx.setTransform(
+				scale * m[0],
+				scale * m[1],
+				scale * m[2],
+				scale * m[3],
+				scale * m[4] - surface.left,
+				scale * m[5] - surface.top,
+			);
+			const section = sections.get(shape.path) as Section;
+			if (!finish || !paintMark(finish, ctx, section, scale, fill)) ctx.fill(section.path, section.rule);
+		}
+	}
+}
 
 function paintFrame(
 	surface: CanvasSurface,
@@ -332,19 +701,7 @@ function paintFrame(
 		setCanvasTransform(surface, "");
 	}
 
-	if (sections.size > MAX_SECTIONS) sections.clear();
-	for (const { id, d, evenOdd, box, round } of frame.paths) {
-		// A mark's part may come with another outline under its id (a host's mark is its own code): then it is made anew.
-		const known = sections.get(id);
-		if (!known || known.d !== d || known.round !== (round === true))
-			sections.set(id, {
-				d,
-				box,
-				path: new Path2D(d),
-				rule: evenOdd ? "evenodd" : "nonzero",
-				round: round === true,
-			});
-	}
+	ensureFrameSections(frame);
 	const paintRoot = delegateRoot ? IDENTITY : frame.root;
 	const { matrices, bounds } = placementWith(frame, paintRoot);
 	const volume = finish ? surface.volume : null;
@@ -433,43 +790,12 @@ function paintFrame(
 			paintEye(ctx, shape.mark);
 			ctx.fillStyle = fill;
 		} else {
-			const g = shape.gradient;
-			const paint = ctx.createLinearGradient(g.x1, g.y1, g.x2, g.y2);
-			const stops = g.stops;
-			if (stops.length === 3) {
-				paint.addColorStop(0, stops[0]);
-				paint.addColorStop(0.5, stops[1]);
-				paint.addColorStop(1, stops[2]);
-			} else {
-				for (let idx = 0; idx < stops.length; idx++) paint.addColorStop(idx / (stops.length - 1), stops[idx]);
-			}
-			ctx.fillStyle = paint;
-			// Live frames supply numeric ribbon vertices via ribbonPointsOf; avatarFrame supplies SVG `d`.
-			const pts = ribbonPointsOf(shape);
-			if (pts && pts.length > 0) {
-				ctx.beginPath();
-				ctx.moveTo(pts[0][0], pts[0][1]);
-				for (let k = 1; k < pts.length; k++) ctx.lineTo(pts[k][0], pts[k][1]);
-				ctx.closePath();
-				ctx.fill();
-			} else {
-				ctx.fill(new Path2D(shape.d));
-			}
-			ctx.fillStyle = fill;
+			drawRibbonShape(ctx, shape, fill);
 		}
 	}
 
 	if (delegateRoot && bodyScale > 0.001) {
-		let rx = 35,
-			ry = 35,
-			rz = 12;
-		if (surface.volume) {
-			const vol = surface.volume();
-			rx = (vol.bounds.maxX - vol.bounds.minX) / 2;
-			ry = (vol.bounds.maxY - vol.bounds.minY) / 2;
-			rz = 0;
-			for (let i = 0; i < vol.parts.length; i++) if (vol.parts[i].depth / 2 > rz) rz = vol.parts[i].depth / 2;
-		}
+		const { rx, ry, rz } = volumeRadii(surface);
 		// Store the requested `finish` and current `materialEpoch` so depth-0 fallbacks cache cleanly
 		// while a restored WebGL2 context invalidates any flat fallback painted during context loss.
 		surface.painted = {
@@ -528,53 +854,96 @@ export function paintLiveCanvas(
 	const dpr = window.devicePixelRatio || 1;
 	const layout = `${size}|${dpr}`;
 
-	if (!transform.hasOverlay) {
-		const prev = surface.painted;
-		if (
-			prev &&
-			prev.material === finish &&
-			(finish === null || prev.epoch === materialEpoch) &&
-			prev.fill === fill &&
-			prev.ink === ink &&
-			prev.layout === layout &&
-			Math.abs(prev.bodyScale - 1) < 1e-4 &&
-			prev.eyesKey === eyesKey
-		) {
-			const shiftPx = viewShift(transform.view, prev.view, prev.rx, prev.ry, prev.rz) * (size / 100);
-			if (shiftPx < VIEW_EPS_CSS_PX) {
-				deferredCoats.delete(surface);
-				coatPriority.delete(surface);
-				setCanvasTransform(surface, rootCss(transform.root, size));
+	if (transform.hasOverlay) {
+		if (transform.bodyScale > 0.001) {
+			const prevBody = surface.bodyCache;
+			const prevState = prevBody?.state;
+			const bodyMatches =
+				prevBody &&
+				prevState &&
+				prevState.material === finish &&
+				(finish === null || prevState.epoch === materialEpoch) &&
+				prevState.fill === fill &&
+				prevState.ink === ink &&
+				prevState.layout === layout &&
+				Math.abs(prevState.bodyScale - transform.bodyScale) < 1e-4 &&
+				prevState.eyesKey === eyesKey &&
+				viewShift(transform.view, prevState.view, prevState.rx, prevState.ry, prevState.rz) * (size / 100) <
+					VIEW_EPS_CSS_PX;
+
+			if (bodyMatches) {
+				const overlayFrame = transform.buildOverlayFrame();
+				paintOverlayWithCachedBody(surface, prevBody, overlayFrame, size, fill, ink, finish);
 				return { eyesKey, reused: true, deferred: false };
 			}
-			// Strictly cap minor idle WebGL coat refreshes to MAX_IDLE_COATS_PER_FRAME per frame,
-			// reserving the slots FIFO for the oldest deferred surfaces so none starve.
-			if (finish && frameTime >= 0 && shiftPx < COAT_STAGGER_PX) {
-				if (coatFrameTime !== frameTime) {
-					// Any surface still in coatPriority didn't claim its slot on the previous frame (e.g. went
-					// offscreen or became still); drop it so inactive surfaces can never block active ones.
-					for (const stale of coatPriority) deferredCoats.delete(stale);
-					coatFrameTime = frameTime;
-					coatFrameCount = 0;
-					coatPriority.clear();
-					for (const s of deferredCoats) {
-						if (coatPriority.size >= MAX_IDLE_COATS_PER_FRAME) break;
-						coatPriority.add(s);
-					}
-				}
-				const slotsLeft = MAX_IDLE_COATS_PER_FRAME - coatFrameCount;
-				if (slotsLeft <= 0 || (!coatPriority.has(surface) && slotsLeft <= coatPriority.size)) {
-					deferredCoats.add(surface);
-					setCanvasTransform(surface, rootCss(transform.root, size));
-					return { eyesKey, reused: true, deferred: true };
-				}
-				coatFrameCount++;
-				deferredCoats.delete(surface);
-				coatPriority.delete(surface);
+
+			const fullFrame = transform.buildFrame();
+			ensureFrameSections(fullFrame);
+			const scale = (size / 100) * dpr;
+			const nextBody = paintBodyIntoCache(surface, fullFrame, scale, layout, fill, ink, finish, eyesKey);
+			if (nextBody) {
+				paintOverlayWithCachedBody(surface, nextBody, fullFrame, size, fill, ink, finish);
+				return { eyesKey, reused: false, deferred: false };
 			}
+			paintFrame(surface, fullFrame, size, fill, ink, material, false, eyesKey);
+			return { eyesKey, reused: false, deferred: false };
+		}
+
+		paintFrame(surface, transform.buildFrame(), size, fill, ink, material, false, eyesKey);
+		return { eyesKey, reused: false, deferred: false };
+	}
+
+	if (surface.bodyCache) {
+		surface.bodyCache.canvas.width = 0;
+		surface.bodyCache.canvas.height = 0;
+		surface.bodyCache = null;
+	}
+
+	const prev = surface.painted;
+	if (
+		prev &&
+		prev.material === finish &&
+		(finish === null || prev.epoch === materialEpoch) &&
+		prev.fill === fill &&
+		prev.ink === ink &&
+		prev.layout === layout &&
+		Math.abs(prev.bodyScale - 1) < 1e-4 &&
+		prev.eyesKey === eyesKey
+	) {
+		const shiftPx = viewShift(transform.view, prev.view, prev.rx, prev.ry, prev.rz) * (size / 100);
+		if (shiftPx < VIEW_EPS_CSS_PX) {
+			deferredCoats.delete(surface);
+			coatPriority.delete(surface);
+			setCanvasTransform(surface, rootCss(transform.root, size));
+			return { eyesKey, reused: true, deferred: false };
+		}
+		// Strictly cap minor idle WebGL coat refreshes to MAX_IDLE_COATS_PER_FRAME per frame,
+		// reserving the slots FIFO for the oldest deferred surfaces so none starve.
+		if (finish && frameTime >= 0 && shiftPx < COAT_STAGGER_PX) {
+			if (coatFrameTime !== frameTime) {
+				// Any surface still in coatPriority didn't claim its slot on the previous frame (e.g. went
+				// offscreen or became still); drop it so inactive surfaces can never block active ones.
+				for (const stale of coatPriority) deferredCoats.delete(stale);
+				coatFrameTime = frameTime;
+				coatFrameCount = 0;
+				coatPriority.clear();
+				for (const s of deferredCoats) {
+					if (coatPriority.size >= MAX_IDLE_COATS_PER_FRAME) break;
+					coatPriority.add(s);
+				}
+			}
+			const slotsLeft = MAX_IDLE_COATS_PER_FRAME - coatFrameCount;
+			if (slotsLeft <= 0 || (!coatPriority.has(surface) && slotsLeft <= coatPriority.size)) {
+				deferredCoats.add(surface);
+				setCanvasTransform(surface, rootCss(transform.root, size));
+				return { eyesKey, reused: true, deferred: true };
+			}
+			coatFrameCount++;
+			deferredCoats.delete(surface);
+			coatPriority.delete(surface);
 		}
 	}
 
-	paintFrame(surface, transform.buildFrame(), size, fill, ink, material, !transform.hasOverlay, eyesKey);
+	paintFrame(surface, transform.buildFrame(), size, fill, ink, material, true, eyesKey);
 	return { eyesKey, reused: false, deferred: false };
 }

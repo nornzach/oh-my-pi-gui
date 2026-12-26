@@ -20,6 +20,7 @@ import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { useMinuteTick } from "../../lib/now-tick";
 import { formatBotExactDateTime, formatBotMessageTimestamp } from "./bot-time";
+import { useBotWorkspaceActive } from "./bot-workspace-context";
 import { formatDelegationSummary } from "./delegation-format";
 
 export interface DelegationCardProps {
@@ -46,7 +47,8 @@ export const DelegationCard = memo(function DelegationCard({
 	onSelectBot,
 }: DelegationCardProps) {
 	const t = useT();
-	const now = useMinuteTick(mode !== "hidden");
+	const workspaceActive = useBotWorkspaceActive();
+	const now = useMinuteTick(workspaceActive && mode !== "hidden");
 	const [resolvingId, setResolvingId] = useState<string | null>(null);
 	const resolvingIdRef = useRef<string | null>(null);
 	const [askReply, setAskReply] = useState("");

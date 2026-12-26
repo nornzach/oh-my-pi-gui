@@ -208,4 +208,13 @@ describe("ApprovalControl", () => {
 		});
 		expect(trigger()?.getAttribute("aria-expanded")).toBe("false");
 	});
+
+	it("keeps button text neutral in yolo mode while tinting only the shield icon", async () => {
+		await mountControl("yolo");
+		const button = trigger();
+		expect(button?.className).toContain("text-[var(--omp-muted)]");
+		expect(button?.className).not.toContain("text-[var(--omp-warning)]");
+		const shield = button?.querySelector("svg");
+		expect(shield?.getAttribute("class") ?? "").toContain("text-[var(--omp-warning)]");
+	});
 });

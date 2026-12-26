@@ -14,6 +14,7 @@ import {
 	MARK_CLOSE,
 	MARK_OPEN,
 	MAX_REGEX_LENGTH,
+	validateSafeRegex,
 } from "./conversation-index";
 
 let root: string;
@@ -361,5 +362,57 @@ describe("ConversationIndex", () => {
 			unavailable: true,
 		});
 		expect(index.snippetsForPaths("anything", ["/proj/a/x.jsonl"]).size).toBe(0);
+		expect((await index.snippetsForPathsAsync("anything", ["/proj/a/x.jsonl"])).size).toBe(0);
+	});
+
+	it("executes chunked FTS5 indexing, searchFresh, 1-2 char budgeted queries, and snippetsForPathsAsync in the worker thread", async () => {
+		// 320 messages (> 2 * FTS_BATCH_ROWS = 240) to exercise multi-batch chunked FTS5 commits.
+		const lines: string[] = [header("s-chunked", "/proj/worker", "Worker Chunked Indexing")];
+		for (let i = 1; i <= 320; i++) {
+			lines.push(message(`m${i}`, i % 2 === 1 ? "user" : "assistant", `chunked worker message #${i} Go`, i * 1000));
+		}
+		const file = await session("-proj-worker-", "chunked.jsonl", lines.join(""));
+
+		const fresh = await index.searchFresh("chunked worker");
+		expect(fresh.indexed).toBe(1);
+		expect(fresh.results).toHaveLength(1);
+		expect(fresh.results[0]?.hits.map(h => h.entryId)).toEqual(["m318", "m319", "m320"]);
+
+		// 1–2 character queries use the indexed `entry_meta` B-tree in both worker and sync paths.
+		const shortWorker = await index.searchAsync("Go", { cwd: "/proj/worker" });
+		expect(shortWorker.results).toHaveLength(1);
+		expect(shortWorker.results[0]?.hits.map(h => h.entryId)).toEqual(["m318", "m319", "m320"]);
+
+		const shortSnippets = await index.snippetsForPathsAsync("Go", [file]);
+		expect(shortSnippets.get(file)).toContain(`${MARK_OPEN}Go${MARK_CLOSE}`);
+	});
+
+	it("rejects catastrophic-backtracking ReDoS regex patterns instantly while allowing safe grouped regexes", async () => {
+		await session(
+			"-proj-redos-",
+			"redos.jsonl",
+			header("s-redos", "/proj/redos") +
+				message("u1", "user", `${"a".repeat(4_000)}!`, 1000) +
+				message("u2", "user", "async fetchUser and foofoobar", 2000),
+		);
+		await index.refresh();
+
+		for (const evil of ["(a+)+$", "([a-zA-Z]+)*$", "((a+))+$", "(a|aa)+$", "(.*a){12}$", "(a+)\\1+"]) {
+			expect(validateSafeRegex(evil)).toBeTruthy();
+			const started = performance.now();
+			const res = await index.searchAsync(evil, { regex: true });
+			expect(performance.now() - started).toBeLessThan(100);
+			expect(res.results).toEqual([]);
+			expect(res.regexError).toMatch(/catastrophic backtracking/);
+		}
+
+		// Safe grouped & quantified patterns continue to match accurately.
+		expect(validateSafeRegex("(?:async|await)\\s+\\w+")).toBeNull();
+		expect(validateSafeRegex("(foo|bar)+")).toBeNull();
+		expect(validateSafeRegex("(a+)?b")).toBeNull();
+
+		const safe = await index.searchAsync("(?:async|await)\\s+\\w+", { regex: true });
+		expect(safe.regexError).toBeUndefined();
+		expect(safe.results[0]?.hits.map(h => h.entryId)).toEqual(["u2"]);
 	});
 });

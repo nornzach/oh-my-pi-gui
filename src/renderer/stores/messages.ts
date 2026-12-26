@@ -31,6 +31,7 @@ export interface MessagesSnapshot {
 	nextCursor: string | undefined;
 	isLoadingPage: boolean;
 	needsTranscriptSync?: boolean;
+	transcriptHydrated?: boolean;
 }
 
 export interface MessagesStore {
@@ -70,6 +71,20 @@ export interface MessagesStore {
 	 * `messages` without entry ids; the next transcript fetch replaces them.
 	 */
 	needsTranscriptSync: boolean;
+	/**
+	 * True once the current session has completed at least one transcript
+	 * hydration (or received messages directly), so ChatStream does not flash
+	 * the empty landing page between sidecar `"ready"` and transcript arrival (#139).
+	 */
+	transcriptHydrated: boolean;
+	/**
+	 * True while a fast-tail partial page is painted on screen and earlier
+	 * history pages are still backfilling backward.
+	 */
+	transcriptBackfilling: boolean;
+	markTranscriptHydrated: () => void;
+	setTranscriptHydrated: (hydrated: boolean) => void;
+	setTranscriptBackfilling: (backfilling: boolean) => void;
 	applyEvents: (events: AgentSessionEvent[]) => void;
 	loadPage: (page: MessagesPage) => void;
 	appendMessage: (message: AgentMessage) => void;
@@ -84,7 +99,7 @@ export interface MessagesStore {
 	 * Apply a fetched committed transcript. In-flight stable rows are merged by
 	 * mergeFetchedTranscript before this replacement.
 	 */
-	reconcileFetched: (fetched: AgentMessage[]) => void;
+	reconcileFetched: (fetched: AgentMessage[], options?: { backfilling?: boolean }) => void;
 	/** Capture the full stream state (fields + buffers) for a session-tab switch. */
 	snapshot: () => MessagesSnapshot;
 	/** Restore a captured snapshot; null resets to the empty initial state. */
@@ -112,6 +127,8 @@ const initialState = {
 	nextCursor: undefined as string | undefined,
 	isLoadingPage: false,
 	needsTranscriptSync: false,
+	transcriptHydrated: false,
+	transcriptBackfilling: false,
 };
 
 function isOptimisticUser(message: AgentMessage): boolean {
@@ -708,10 +725,21 @@ export const createMessagesStore = () => {
 				streamingThinkingTitles,
 				streamingReasoningTokens,
 				needsTranscriptSync,
-				...(messages !== state.messages ? { totalMessages: messages.length } : {}),
+				...(messages !== state.messages ? { totalMessages: messages.length, transcriptHydrated: true } : {}),
+				...(liveMessages !== state.liveMessages && liveMessages.length > 0 ? { transcriptHydrated: true } : {}),
 				...(appended.length > 0 ? { lastAppended: appended } : {}),
 			});
 		},
+		markTranscriptHydrated: () =>
+			set(s =>
+				s.transcriptHydrated && !s.transcriptBackfilling
+					? s
+					: { transcriptHydrated: true, transcriptBackfilling: false },
+			),
+		setTranscriptHydrated: hydrated =>
+			set(s => (s.transcriptHydrated === hydrated ? s : { transcriptHydrated: hydrated })),
+		setTranscriptBackfilling: backfilling =>
+			set(s => (s.transcriptBackfilling === backfilling ? s : { transcriptBackfilling: backfilling })),
 		loadPage: page =>
 			set({
 				messages: page.messages,
@@ -721,12 +749,15 @@ export const createMessagesStore = () => {
 				nextCursor: page.nextCursor,
 				isLoadingPage: false,
 				needsTranscriptSync: false,
+				transcriptHydrated: true,
+				transcriptBackfilling: false,
 			}),
 		appendMessage: message =>
 			set(s => ({
 				messages: [...s.messages, message],
 				lastAppended: [message],
 				totalMessages: s.totalMessages + 1,
+				transcriptHydrated: true,
 			})),
 		/** Drop a locally appended placeholder (e.g. the composer's running-eval bubble) by identity. */
 		removeMessage: message =>
@@ -736,7 +767,8 @@ export const createMessagesStore = () => {
 				if (removed === 0) return s;
 				return { messages, totalMessages: Math.max(0, s.totalMessages - removed) };
 			}),
-		appendLiveMessage: message => set(s => ({ liveMessages: [...s.liveMessages, message] })),
+		appendLiveMessage: message =>
+			set(s => ({ liveMessages: [...s.liveMessages, message], transcriptHydrated: true })),
 		removeLiveMessage: message => set(s => ({ liveMessages: s.liveMessages.filter(entry => entry !== message) })),
 		clearStreaming: () => {
 			streamingThinkingContentStart = null;
@@ -760,8 +792,9 @@ export const createMessagesStore = () => {
 			set(s => ({
 				liveMessages: s.liveMessages.filter(message => isOptimisticUser(message) && !message.optimisticDelivered),
 			})),
-		reconcileFetched: transcript => {
+		reconcileFetched: (transcript, options) => {
 			const state = get();
+			const nextBackfilling = options?.backfilling === true;
 			const fetched = restoreStrippedReplies(transcript, state.liveMessages);
 			const committedByIdentity = new Map<string, AgentMessage[]>();
 			for (const message of fetched) {
@@ -784,11 +817,17 @@ export const createMessagesStore = () => {
 			const messagesUnchanged =
 				fetched.length === state.messages.length &&
 				fetched.every((message, index) => message === state.messages[index]);
-			if (messagesUnchanged && liveMessages.length === state.liveMessages.length && !state.needsTranscriptSync)
+			if (messagesUnchanged && liveMessages.length === state.liveMessages.length && !state.needsTranscriptSync) {
+				if (!state.transcriptHydrated || state.transcriptBackfilling !== nextBackfilling) {
+					set({ transcriptHydrated: true, transcriptBackfilling: nextBackfilling });
+				}
 				return;
+			}
 			set({
 				messages: fetched,
 				needsTranscriptSync: false,
+				transcriptHydrated: true,
+				transcriptBackfilling: nextBackfilling,
 				liveMessages: liveMessages.length === state.liveMessages.length ? state.liveMessages : liveMessages,
 				totalMessages: fetched.length,
 			});
@@ -815,6 +854,7 @@ export const createMessagesStore = () => {
 				nextCursor: state.nextCursor,
 				isLoadingPage: state.isLoadingPage,
 				needsTranscriptSync: state.needsTranscriptSync,
+				transcriptHydrated: state.transcriptHydrated,
 			};
 		},
 		restoreSnapshot: snapshot => {
@@ -844,6 +884,9 @@ export const createMessagesStore = () => {
 				nextCursor: snapshot.nextCursor,
 				isLoadingPage: snapshot.isLoadingPage,
 				needsTranscriptSync: snapshot.needsTranscriptSync ?? false,
+				transcriptHydrated:
+					snapshot.transcriptHydrated ?? (snapshot.messages.length > 0 || snapshot.liveMessages.length > 0),
+				transcriptBackfilling: false,
 			});
 		},
 		reset: () => {
