@@ -1430,7 +1430,7 @@ export function Sidebar() {
 							});
 						}}
 						onClick={event => event.stopPropagation()}
-						className="min-w-0 flex-1 rounded-md border border-[var(--omp-input-focus-border)] bg-[var(--omp-input-bg)] px-1.5 py-0.5 text-omp-xs text-[var(--omp-text)] outline-none"
+						className="min-w-0 flex-1 basis-0 rounded-md border border-[var(--omp-input-focus-border)] bg-[var(--omp-input-bg)] px-1.5 py-0.5 text-omp-xs text-[var(--omp-text)] outline-none"
 					/>
 				) : (
 					<SidebarRowTitle
@@ -1523,7 +1523,7 @@ export function Sidebar() {
 							<Pencil size={12} />
 						</button>
 					)}
-					{!signalActive && (
+					{!signalActive && !renaming && (
 						<button
 							className={cx(
 								rowActionButton,
