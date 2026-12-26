@@ -267,7 +267,7 @@ function TabChip({
 					<span className="block truncate" data-tab-title>
 						{label}
 					</span>
-					{showProjectName && projectLabel !== label && (
+					{showProjectName && tab.kind !== "chat" && projectLabel !== "" && projectLabel !== label && (
 						<span
 							className="block truncate text-omp-xxs leading-[1.1] text-[var(--omp-muted)]"
 							data-tab-project-name
@@ -358,7 +358,7 @@ function PairChip({
 			{...dropProps}
 			className={cx(
 				"omp-tab-unit no-drag relative flex shrink items-center gap-0.5 rounded-md pr-0.5 pl-1.5",
-				tall ? "h-[30px]" : "h-6",
+				tall ? "h-8" : "h-6",
 				onScreen
 					? "bg-[var(--omp-selected-bg)]/40 ring-1 ring-inset ring-[var(--omp-border)]"
 					: "ring-1 ring-inset ring-[var(--omp-border-muted)]",
@@ -769,7 +769,11 @@ export function TabBar({
 							)
 						: cx(
 								"drag-region flex shrink-0 gap-1 border-b border-[var(--omp-border-muted)] bg-[var(--omp-titlebar-bg)] px-2",
-								multiRow ? "min-h-8 items-start py-1" : tabProjectName ? "h-10 items-center" : "h-8 items-center",
+								multiRow
+									? "min-h-8 items-start py-1"
+									: tabProjectName
+										? "h-10 items-center"
+										: "h-8 items-center",
 							)
 				}
 			>

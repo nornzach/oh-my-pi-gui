@@ -477,7 +477,7 @@ describe("TabBar", () => {
 		expect(tabWorkspaces()).toEqual(["alpha"]);
 	});
 
-	it("skips the project label when it would duplicate the title", async () => {
+	it("skips the project label when it would duplicate the title or on tool-free chat tabs", async () => {
 		useUiStore.setState({ tabProjectName: true });
 		useTabsStore.setState({
 			tabs: [
@@ -490,12 +490,33 @@ describe("TabBar", () => {
 		});
 		await mount(<TabBar />);
 
-		// A titled tab whose title equals its workspace skips the duplicate line;
-		// a chat tab keeps the workspace available since its title is generic.
+		// Unnamed tabs, titled tabs whose title equals their workspace, and tool-free
+		// chat tabs skip the second project line so tabs never repeat or leak an unrelated cwd.
 		expect(tabTitles()).toEqual(["gui", "alpha", "Quick chat"]);
 		expect(chips()[0]?.querySelector("[data-tab-project-name]")).toBeNull();
 		expect(chips()[1]?.querySelector("[data-tab-project-name]")).toBeNull();
-		expect(chips()[2]?.querySelector("[data-tab-project-name]")?.textContent).toBe("beta");
+		expect(chips()[2]?.querySelector("[data-tab-project-name]")).toBeNull();
+	});
+
+	it("keeps a 2px outer frame margin on split PairChip when tabProjectName is enabled", async () => {
+		useUiStore.setState({ tabProjectName: true });
+		const pair = { axis: "columns" as const, ratio: 0.5, firstTabId: "t0", secondTabId: "t1" };
+		useTabsStore.setState({
+			tabs: [
+				{ kind: "agent", id: "t0", cwd: "/work/alpha", status: "ready", title: "Alpha task", unreadDone: false },
+				{ kind: "agent", id: "t1", cwd: "/work/beta", status: "ready", title: "Beta task", unreadDone: false },
+			],
+			activeTabId: "t0",
+			groups: [pair],
+			split: pair,
+			bundles: new Map(),
+		});
+		await mount(<TabBar />);
+
+		const pairChip = container.querySelector("[data-tab-pair]");
+		expect(pairChip?.getAttribute("class")).toContain("h-8");
+		expect(chips()[0]?.getAttribute("class")).toContain("h-[30px]");
+		expect(chips()[1]?.getAttribute("class")).toContain("h-[30px]");
 	});
 
 	it("hides the close button at the single-tab floor and shows it with two tabs", async () => {

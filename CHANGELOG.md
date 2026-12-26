@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Optional Project Name on Tab Chips ([#148](https://github.com/nornzach/oh-my-pi-gui/pull/148))**: Added an opt-in **Show project name on tabs** preference (in Settings, tab context menu, search, and portable settings transfer across all 5 locales) to show the workspace name below each agent tab's session title while keeping compact tabs by default. Thanks [@upcyoung](https://github.com/upcyoung)!
+
+### Fixed
+
+- **Sidebar Hover Title Width & Rename Ergonomics ([#149](https://github.com/nornzach/oh-my-pi-gui/pull/149))**: Removed the hovered session row's model badge from flex layout (`display: none`) so long titles expand across the freed width, constrained the inline rename input with `basis-0`, and hid the delete action while renaming. Thanks [@upcyoung](https://github.com/upcyoung)!
+
 ## [1.9.0] - 2026-12-26
 
 ### Added
