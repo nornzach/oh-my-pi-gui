@@ -30,7 +30,9 @@ export interface MessagesSnapshot {
 	totalMessages: number;
 	nextCursor: string | undefined;
 	isLoadingPage: boolean;
-	needsTranscriptSync?: boolean;
+	needsTranscriptSync: boolean;
+	/** A transcript hydrate has landed for `hydratedSessionId` (including an empty one). */
+	hydratedSessionId?: string | null;
 }
 
 export interface MessagesStore {
@@ -64,6 +66,10 @@ export interface MessagesStore {
 	totalMessages: number;
 	nextCursor: string | undefined;
 	isLoadingPage: boolean;
+	/** Session id for which a transcript hydrate has landed, or null until then. */
+	hydratedSessionId: string | null;
+	/** Mark the transcript for `sessionId` as hydrated (including an empty transcript). */
+	markHydrated: (sessionId: string | null) => void;
 	/**
 	 * A settled run left delivered rows its agent_end did not commit (a retried
 	 * or continued run reports only its own messages). They were kept in
@@ -112,6 +118,7 @@ const initialState = {
 	nextCursor: undefined as string | undefined,
 	isLoadingPage: false,
 	needsTranscriptSync: false,
+	hydratedSessionId: null as string | null,
 };
 
 function isOptimisticUser(message: AgentMessage): boolean {
@@ -793,6 +800,7 @@ export const createMessagesStore = () => {
 				totalMessages: fetched.length,
 			});
 		},
+		markHydrated: sessionId => set({ hydratedSessionId: sessionId }),
 		snapshot: () => {
 			const state = get();
 			return {
@@ -815,6 +823,7 @@ export const createMessagesStore = () => {
 				nextCursor: state.nextCursor,
 				isLoadingPage: state.isLoadingPage,
 				needsTranscriptSync: state.needsTranscriptSync,
+				hydratedSessionId: state.hydratedSessionId,
 			};
 		},
 		restoreSnapshot: snapshot => {
@@ -844,6 +853,7 @@ export const createMessagesStore = () => {
 				nextCursor: snapshot.nextCursor,
 				isLoadingPage: snapshot.isLoadingPage,
 				needsTranscriptSync: snapshot.needsTranscriptSync ?? false,
+				hydratedSessionId: snapshot.hydratedSessionId ?? null,
 			});
 		},
 		reset: () => {

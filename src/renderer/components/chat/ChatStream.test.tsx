@@ -2,10 +2,20 @@ import { parseHTML } from "linkedom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { StoreApi } from "zustand";
 import type { AgentMessage } from "../../../shared/rpc-types";
 import { I18nProvider } from "../../lib/i18n";
-import { useMessagesStore } from "../../stores/messages";
-import { useSessionStore } from "../../stores/session";
+import { createMessagesStore, type MessagesStore, useMessagesStore } from "../../stores/messages";
+import { createSessionStore, type SessionStore, useSessionStore } from "../../stores/session";
+import {
+	addRuntimeStore,
+	deleteSessionRuntime,
+	registerSessionRuntime,
+	type SessionRuntime,
+	SessionRuntimeProvider,
+	sessionRuntimeStore,
+	setFocusedSessionRuntime,
+} from "../../stores/session-runtime-context";
 import { useTabsStore } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
 import {
@@ -694,6 +704,7 @@ describe("tabAwaitsTranscript", () => {
 	it("keeps a resuming tab on the loading state so the start screen never flashes before history", () => {
 		expect(tabAwaitsTranscript({ sessionPath: "/sessions/a.jsonl" })).toBe(true);
 		expect(tabAwaitsTranscript({ pendingSessionPath: "/sessions/b.jsonl" })).toBe(true);
+		expect(tabAwaitsTranscript({ sessionId: "sess-1" })).toBe(true);
 		// An unknown tab is treated conservatively, as one with history.
 		expect(tabAwaitsTranscript(undefined)).toBe(true);
 	});
@@ -922,5 +933,153 @@ describe("ChatStream mount pinned tail restoration (#137)", () => {
 			scrollerProps.onScroll?.({});
 		});
 		expect(jumpLatestBtn?.getAttribute("class")).toContain("opacity-0");
+	});
+});
+
+describe("ChatStream transcript-arrival gating (#139)", () => {
+	let root: Root | null = null;
+	let container: HTMLElement | null = null;
+	let activeTab: string | null = null;
+	let activeRuntime: SessionRuntime | null = null;
+
+	function seedTab(tab: { sessionPath?: string }): string {
+		const tabId = "tab-139";
+		useTabsStore.setState(state => ({
+			tabs: [
+				...state.tabs,
+				{
+					id: tabId,
+					cwd: "/workspace",
+					status: "ready",
+					kind: "agent",
+					sessionPath: tab.sessionPath,
+					unreadDone: false,
+				},
+			],
+			activeTabId: tabId,
+		}));
+		const runtime = registerSessionRuntime({
+			tabId,
+			command: async () => ({ type: "response", command: "test", success: true, data: null }),
+			stores: new Map(),
+		});
+		addRuntimeStore(runtime, "messages", createMessagesStore());
+		addRuntimeStore(runtime, "session", createSessionStore());
+		setFocusedSessionRuntime(tabId);
+		activeRuntime = runtime;
+		return tabId;
+	}
+
+	function sessionStoreOf(tabId: string): StoreApi<SessionStore> {
+		const store = sessionRuntimeStore<SessionStore>(tabId, "session");
+		if (!store) throw new Error("session store missing");
+		return store;
+	}
+
+	function messagesStoreOf(tabId: string): StoreApi<MessagesStore> {
+		const store = sessionRuntimeStore<MessagesStore>(tabId, "messages");
+		if (!store) throw new Error("messages store missing");
+		return store;
+	}
+
+	async function mountStream(): Promise<HTMLElement> {
+		container = domFixture.document.createElement("div") as unknown as HTMLElement;
+		domFixture.document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<SessionRuntimeProvider runtime={activeRuntime}>
+						<ChatStream />
+					</SessionRuntimeProvider>
+				</I18nProvider>,
+			);
+		});
+		return container;
+	}
+
+	afterEach(async () => {
+		if (root) {
+			await act(async () => {
+				root?.unmount();
+			});
+			root = null;
+		}
+		container?.remove();
+		container = null;
+		if (activeTab) deleteSessionRuntime(activeTab);
+		activeTab = null;
+		activeRuntime = null;
+		useMessagesStore.getState().reset();
+		useSessionStore.getState().reset();
+		useTabsStore.getState().reset();
+		useUiStore.setState({ transcriptDetail: "full", autoCollapseProcess: false });
+	});
+
+	it("keeps the loading view, never the landing page, when the sidecar is ready before the transcript lands", async () => {
+		domFixture.configure(400, 400);
+		useUiStore.setState({ transcriptDetail: "full", autoCollapseProcess: false });
+		activeTab = seedTab({ sessionPath: "/sessions/139.jsonl" });
+		const tabId = activeTab;
+		sessionStoreOf(tabId).setState({
+			sessionId: "sess-139",
+			status: "ready",
+			sessionFile: null,
+			transcriptView: null,
+		});
+
+		await mountStream();
+		expect(container?.querySelector(".omp-empty-canvas")).toBeNull();
+		expect(container?.querySelector(".omp-transcript-loading")).not.toBeNull();
+
+		await act(async () => {
+			messagesStoreOf(tabId).setState({
+				messages: [
+					{ role: "user", content: [{ type: "text", text: "Message 1" }], timestamp: at, entryId: "entry-1" },
+					assistant([{ type: "text", text: "Message 2" }]),
+				],
+				totalMessages: 2,
+				hydratedSessionId: "sess-139",
+			});
+		});
+		expect(container?.querySelector(".omp-empty-canvas")).toBeNull();
+		expect(container?.querySelector(".omp-transcript-loading")).toBeNull();
+		expect(container?.querySelectorAll("[data-transcript-kind]").length).toBeGreaterThan(0);
+	});
+
+	it("shows the landing page once a genuinely empty session has hydrated", async () => {
+		domFixture.configure(400, 400);
+		useUiStore.setState({ transcriptDetail: "full", autoCollapseProcess: false });
+		activeTab = seedTab({ sessionPath: "/sessions/empty.jsonl" });
+		sessionStoreOf(activeTab).setState({ sessionId: "sess-empty", status: "ready", transcriptView: null });
+		messagesStoreOf(activeTab).setState({ messages: [], totalMessages: 0, hydratedSessionId: "sess-empty" });
+
+		await mountStream();
+		expect(container?.querySelector(".omp-empty-canvas")).not.toBeNull();
+		expect(container?.querySelector(".omp-transcript-loading")).toBeNull();
+	});
+
+	it("keeps the landing page for a freshly spawned tab while its sidecar starts", async () => {
+		domFixture.configure(400, 400);
+		useUiStore.setState({ transcriptDetail: "full", autoCollapseProcess: false });
+		activeTab = seedTab({});
+		sessionStoreOf(activeTab).setState({ sessionId: "", status: "starting", transcriptView: null });
+		messagesStoreOf(activeTab).setState({ messages: [], totalMessages: 0 });
+
+		await mountStream();
+		expect(container?.querySelector(".omp-empty-canvas")).not.toBeNull();
+		expect(container?.querySelector(".omp-transcript-loading")).toBeNull();
+	});
+
+	it("does not leave a dead sidecar stuck on the loading view", async () => {
+		domFixture.configure(400, 400);
+		useUiStore.setState({ transcriptDetail: "full", autoCollapseProcess: false });
+		activeTab = seedTab({ sessionPath: "/sessions/dead.jsonl" });
+		sessionStoreOf(activeTab).setState({ sessionId: "sess-dead", status: "error", transcriptView: null });
+		messagesStoreOf(activeTab).setState({ messages: [], totalMessages: 0 });
+
+		await mountStream();
+		expect(container?.querySelector(".omp-transcript-loading")).toBeNull();
+		expect(container?.querySelector(".omp-empty-canvas")).not.toBeNull();
 	});
 });

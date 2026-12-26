@@ -538,6 +538,7 @@ async function applyHydratedTranscript(params: {
 		alreadyHydratedTools;
 
 	if (skipHeavyHydration) {
+		messagesStore?.markHydrated(nextSessionId ?? null);
 		params.setWatermark({
 			sessionId: nextSessionId,
 			bodyRevision: nextBodyRevision,
@@ -565,6 +566,7 @@ async function applyHydratedTranscript(params: {
 	}
 	// Only a live tab archives plan changes: a reopened one replays them.
 	params.getTodoStore()?.seedHistory(todoHistoryFromMessages(latestMessages));
+	messagesStore?.markHydrated(nextSessionId ?? null);
 	params.setWatermark({
 		sessionId: nextSessionId,
 		bodyRevision: nextBodyRevision,

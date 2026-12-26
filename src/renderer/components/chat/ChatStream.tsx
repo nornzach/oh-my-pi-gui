@@ -48,6 +48,7 @@ import { ToolCard } from "../tools/ToolCard";
 import { ConversationNavigator } from "./ConversationNavigator";
 import {
 	aimedTranscriptEnd,
+	awaitsTranscriptView,
 	buildConversationAnchors,
 	buildHistoryRows,
 	buildTranscriptRowKeys,
@@ -166,6 +167,8 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 	const warmingCache = useSessionStore(s => s.cacheWarming !== null && s.cacheWarming.outcome === undefined);
 	const status = useSessionStore(s => s.status);
 	const sessionId = useSessionStore(s => s.sessionId);
+	const sessionFile = useSessionStore(s => s.sessionFile);
+	const hydratedSessionId = useMessagesStore(s => s.hydratedSessionId);
 	// Shared agent compaction preference and GUI-local transcript detail.
 	const collapseCompacted = useDisplayPreference("collapseCompacted");
 	const transcriptDetail = useUiStore(s => s.transcriptDetail);
@@ -396,7 +399,15 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 	const tabHasHistory = useTabsStore(state =>
 		tabAwaitsTranscript(state.tabs.find(candidate => candidate.id === tabId)),
 	);
-	const awaitingTranscript = status === "starting" && (tabHasHistory || readOnly !== null);
+	const sessionIdentity = sessionId || sessionFile || "";
+	const hydrated = hydratedSessionId !== null && hydratedSessionId === sessionIdentity;
+	const awaitingTranscript = awaitsTranscriptView({
+		status,
+		readOnly: readOnly !== null,
+		hydrated,
+		tabHasHistory,
+		sessionIdentity,
+	});
 
 	const virtualizer = useVirtualizer({
 		count: rows.length,
@@ -755,7 +766,6 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 	// session file with its history loaded, bring the message near the top of the
 	// view and mark it. Earlier-than-compaction history opens first; a folded
 	// process group opens to show it. A message on another branch says so.
-	const sessionFile = useSessionStore(s => s.sessionFile);
 	const focusTarget = useTranscriptFocusStore(s => s.target);
 	const settleFocus = useTranscriptFocusStore(s => s.settle);
 	const [foundKey, setFoundKey] = useState<string | null>(null);
@@ -1619,6 +1629,7 @@ function QueuedMessageBubble({ item, lane }: { item: RpcQueuedMessage; lane: Que
 export type { HistoryRow, Row, TimelineMarkerSeed } from "./chat-stream-utils";
 // Re-export transcript helpers for consumers/tests that import them from ChatStream.
 export {
+	awaitsTranscriptView,
 	buildConversationAnchors,
 	buildHistoryRowKeys,
 	buildHistoryRows,
