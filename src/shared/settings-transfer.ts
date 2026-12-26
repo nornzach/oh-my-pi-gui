@@ -52,6 +52,7 @@ export const PORTABLE_GUI_PREF_KEYS = [
 	"defaultPanelTab",
 	"tabWidth",
 	"tabRows",
+	"tabProjectName",
 	"singleTabMode",
 	"sidebarQuotas",
 	"sidebarSessionModel",

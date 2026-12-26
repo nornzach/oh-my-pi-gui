@@ -470,6 +470,7 @@ export function App() {
 				"chatWidth",
 				"tabWidth",
 				"tabRows",
+				"tabProjectName",
 				"singleTabMode",
 				"linkOpenMode",
 				"collapseLargePastes",
@@ -573,6 +574,9 @@ export function App() {
 				}
 				if ((prefs.tabRows === "single" || prefs.tabRows === "multi") && !changedPreferences.has("tabRows")) {
 					useUiStore.setState({ tabRows: prefs.tabRows });
+				}
+				if (typeof prefs.tabProjectName === "boolean" && !changedPreferences.has("tabProjectName")) {
+					useUiStore.setState({ tabProjectName: prefs.tabProjectName });
 				}
 				if (typeof prefs.singleTabMode === "boolean" && !changedPreferences.has("singleTabMode")) {
 					useUiStore.setState({ singleTabMode: prefs.singleTabMode });

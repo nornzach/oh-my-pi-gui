@@ -232,7 +232,8 @@ export const GUI_SETTING_SEARCH_ITEMS = [
 	{
 		id: "tabStrip",
 		labelKey: "settings.gui.tabStrip",
-		aliases: "tabWidth tabRows tab tabs width rows wrap 页签 标签页 宽度 多行 вкладки ширина",
+		aliases:
+			"tabWidth tabRows tabProjectName tab tabs width rows wrap project name workspace 页签 标签页 宽度 多行 项目 名称 вкладки ширина",
 	},
 	{
 		id: "singleTabMode",
