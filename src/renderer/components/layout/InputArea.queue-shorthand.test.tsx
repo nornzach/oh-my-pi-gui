@@ -311,7 +311,7 @@ describe("InputArea side-question shortcut", () => {
 		await pressEnter(findTextarea());
 		await flush();
 
-		expect(command).toHaveBeenCalledWith("t0", { type: "btw", question: "Why did this fail?" }, 120_000);
+		expect(command).toHaveBeenCalledWith("t0", { type: "btw", question: "Why did this fail?" }, undefined);
 		expect(useUiStore.getState().panelTab).toBe("btw");
 		expect(useComposerStore.getState().draft).toBe("");
 		expect(useBtwStore.getState().selectedId).toBe("topic-1");
@@ -340,7 +340,7 @@ describe("InputArea side-question shortcut", () => {
 		expect(command).toHaveBeenCalledWith(
 			"t0",
 			{ type: "btw", question: "Check this @source.ts", images: [image.content] },
-			120_000,
+			undefined,
 		);
 		expect(useComposerStore.getState().draft).toBe("? Check this");
 		expect(useComposerStore.getState().files).toEqual([file]);

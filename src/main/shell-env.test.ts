@@ -2,11 +2,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import { homedir } from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+	fallbackBinDirs,
 	resetLoginShellEnvCache,
 	resolveEditorCommand,
 	resolveLoginShellEnv,
+	SHELL_ENV_RETRY_COOLDOWN_MS,
 	shellSpawnEnv,
 	spawnPath,
 } from "./shell-env";
@@ -89,6 +91,75 @@ describe("resolveLoginShellEnv", () => {
 	it("degrades to empty fields when the shell probe fails", async () => {
 		setEnv("SHELL", path.join(os.tmpdir(), "omp-no-such-shell"));
 		await expect(resolveLoginShellEnv()).resolves.toEqual({ env: {}, path: null, editor: null });
+	});
+
+	it("does not permanently cache a timed-out probe and retries after cooldown", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-shell-env-timeout-"));
+		const flagPath = path.join(tempDir, "fast.flag");
+		try {
+			const fakeShell = await writeFakeShell(
+				tempDir,
+				`if [ ! -f "${flagPath}" ]; then sleep 10; fi\n${envDumpBody({ PATH: "/recovered/bin" }, false)}`,
+			);
+			setEnv("SHELL", fakeShell);
+
+			// First probe times out and returns fallback immediately.
+			await expect(resolveLoginShellEnv({ timeoutMs: 120 })).resolves.toEqual({
+				env: {},
+				path: null,
+				editor: null,
+			});
+
+			// Now allow the shell to succeed, but during the cooldown window the fallback is returned immediately.
+			await fs.writeFile(flagPath, "ready", "utf8");
+			await expect(resolveLoginShellEnv({ timeoutMs: 2_000 })).resolves.toEqual({
+				env: {},
+				path: null,
+				editor: null,
+			});
+
+			// Once cooldown elapses, a fresh probe runs and caches the recovered environment.
+			const nowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.now() + SHELL_ENV_RETRY_COOLDOWN_MS + 1);
+			try {
+				const recovered = await resolveLoginShellEnv({ timeoutMs: 2_000 });
+				expect(recovered.path).toBe("/recovered/bin");
+			} finally {
+				nowSpy.mockRestore();
+			}
+		} finally {
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("fallbackBinDirs (Windows)", () => {
+	it("discovers Git\\cmd, GitHub CLI, scoop\\shims, Volta\\bin, and chocolatey\\bin when present", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-shell-env-win-"));
+		try {
+			const programFiles = path.join(tempDir, "ProgramFiles");
+			const programData = path.join(tempDir, "ProgramData");
+			const scoop = path.join(tempDir, "scoop");
+			const volta = path.join(tempDir, "Volta");
+			const expected = [
+				path.join(programFiles, "Git", "cmd"),
+				path.join(programFiles, "GitHub CLI"),
+				path.join(scoop, "shims"),
+				path.join(volta, "bin"),
+				path.join(programData, "chocolatey", "bin"),
+			];
+			for (const dir of expected) await fs.mkdir(dir, { recursive: true });
+			setEnv("ProgramFiles", programFiles);
+			setEnv("ProgramData", programData);
+			setEnv("SCOOP", scoop);
+			setEnv("VOLTA_HOME", volta);
+
+			const dirs = fallbackBinDirs("win32");
+			for (const dir of expected) {
+				expect(dirs).toContain(dir);
+			}
+		} finally {
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
 	});
 });
 

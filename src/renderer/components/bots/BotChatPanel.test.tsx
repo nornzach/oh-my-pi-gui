@@ -983,4 +983,91 @@ describe("BotChatPanel hardening", () => {
 			vi.useRealTimers();
 		}
 	});
+
+	it("clears auto-restored draft and error banner on late WS confirmation only when the user has not edited the draft", async () => {
+		const targetKey = `bot:${BASE_BOT.id}`;
+		const sendMessage = vi.fn(async () => {
+			const err = new Error("The operation was aborted due to timeout");
+			err.name = "TimeoutError";
+			throw err;
+		});
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connectionState: "connected",
+			connection: { baseUrl: "https://remote.example.com", token: "tok" },
+			bots: [BASE_BOT],
+			messagesLoadedByBot: { [BASE_BOT.id]: true },
+			messages: { [BASE_BOT.id]: [] },
+			draftsByTarget: { [targetKey]: { text: "Deploy check", attachments: [] } },
+			sendMessage,
+		});
+
+		await mount(<BotChatPanel bot={BASE_BOT} />);
+		const textarea = document.querySelector("textarea") as HTMLTextAreaElement;
+		expect(textarea.value).toBe("Deploy check");
+
+		// 1. Send times out -> draft restored and error banner shown.
+		const sendBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Send message"]');
+		await act(async () => {
+			sendBtn?.click();
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(textarea.value).toBe("Deploy check");
+		expect(document.querySelector("[data-bot-action-error]")).not.toBeNull();
+
+		// Late confirmation arrives while draft is UNEDITED -> both draft and error banner clear.
+		await act(async () => {
+			useBotHostStore.setState({
+				lateConfirmedSendsByTarget: {
+					[targetKey]: {
+						clientMessageId: "cm-1",
+						text: "Deploy check",
+						attachmentIds: [],
+						confirmedAt: Date.now(),
+						nonce: 101,
+					},
+				},
+			});
+		});
+		expect(textarea.value).toBe("");
+		expect(useBotHostStore.getState().draftsByTarget[targetKey]).toBeUndefined();
+		expect(document.querySelector("[data-bot-action-error]")).toBeNull();
+		expect(useBotHostStore.getState().lateConfirmedSendsByTarget[targetKey]).toBeUndefined();
+
+		// 2. Second send times out -> user edits restored draft -> late confirmation preserves edit while clearing error banner.
+		await act(async () => {
+			const props = getReactProps(textarea) as { onChange?: (e: { target: { value: string } }) => void } | undefined;
+			props?.onChange?.({ target: { value: "Second attempt" } });
+		});
+		await act(async () => {
+			sendBtn?.click();
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(textarea.value).toBe("Second attempt");
+		expect(document.querySelector("[data-bot-action-error]")).not.toBeNull();
+
+		// User edits the restored draft within the debounce window.
+		await act(async () => {
+			const props = getReactProps(textarea) as { onChange?: (e: { target: { value: string } }) => void } | undefined;
+			props?.onChange?.({ target: { value: "Second attempt with extra details" } });
+		});
+
+		await act(async () => {
+			useBotHostStore.setState({
+				lateConfirmedSendsByTarget: {
+					[targetKey]: {
+						clientMessageId: "cm-2",
+						text: "Second attempt",
+						attachmentIds: [],
+						confirmedAt: Date.now(),
+						nonce: 102,
+					},
+				},
+			});
+		});
+		expect(textarea.value).toBe("Second attempt with extra details");
+		expect(document.querySelector("[data-bot-action-error]")).toBeNull();
+	});
 });

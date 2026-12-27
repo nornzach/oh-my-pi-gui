@@ -84,6 +84,7 @@ import {
 import { isLanguage } from "../shared/languages";
 import { parseLaunchProfile } from "../shared/launch-profile";
 import type { DroppedProxy } from "../shared/proxy";
+import { timeoutForCommand } from "../shared/rpc-client";
 import type { RpcCommand, RpcSessionState } from "../shared/rpc-types";
 import { isSessionOutputPath } from "../shared/session-output";
 import {
@@ -577,6 +578,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 
 	const benchmarkRunners = new Map<number, BenchmarkRunner>();
 	const fileSearches = new Map<number, AbortController>();
+	const sessionSearches = new Map<number, AbortController>();
 	const approvedSavePaths = new Map<number, Set<string>>();
 	const savePathOwners = new Set<number>();
 	const recordApprovedSavePath = (sender: Electron.WebContents, filePath: string) => {
@@ -1230,6 +1232,30 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 				if (cmd.type === "switch_session") {
 					const cancelled = (response.data as { cancelled?: boolean } | undefined)?.cancelled ?? false;
 					if (!cancelled) sidecarPool.noteSessionFile(issuerTabId, cmd.sessionPath);
+				} else if (cmd.type === "move_session") {
+					const data = response.data as { cwd?: unknown; sessionFile?: unknown; sessionId?: unknown } | undefined;
+					const fallbackCwd =
+						typeof cmd.path === "string" && cmd.path.length > 0
+							? path.isAbsolute(cmd.path)
+								? cmd.path
+								: path.resolve(sidecar.cwd, cmd.path)
+							: undefined;
+					const nextCwd = typeof data?.cwd === "string" && data.cwd.length > 0 ? data.cwd : fallbackCwd;
+					if (
+						nextCwd &&
+						sidecarPool.adoptSessionCwd(issuerTabId, nextCwd) &&
+						!win.isDestroyed() &&
+						issuerTabId === sidecarPool.activeTabForWindow(win)
+					) {
+						windowManager.setRecordCwd(win, nextCwd);
+					}
+					if (typeof data?.sessionFile === "string" && data.sessionFile.length > 0) {
+						sidecarPool.noteSessionFile(
+							issuerTabId,
+							data.sessionFile,
+							typeof data.sessionId === "string" ? data.sessionId : undefined,
+						);
+					}
 				} else if (cmd.type === "get_state") {
 					const state = response.data as RpcSessionState | undefined;
 					sidecarPool.noteSessionFile(issuerTabId, state?.sessionFile ?? null, state?.sessionId);
@@ -1292,7 +1318,11 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			const localBots = deps.ensureBotsReady ? await deps.ensureBotsReady() : (deps.localBots ?? null);
 			if (localBots) {
 				try {
-					return await localBots.runSidecarCommand(payload.command, undefined, payload.timeoutMs ?? 20_000);
+					return await localBots.runSidecarCommand(
+						payload.command,
+						undefined,
+						payload.timeoutMs ?? timeoutForCommand(payload.command) ?? 30_000,
+					);
 				} catch {
 					// Fall through to standard error response below.
 				}
@@ -1616,51 +1646,68 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	ipcMain.handle(
 		IPC_COMMANDS.SESSIONS_SEARCH,
 		async (event, payload: IpcSessionsSearchPayload): Promise<SessionContentMatch[]> => {
+			const senderId = event.sender.id;
+			sessionSearches.get(senderId)?.abort();
 			const scope = payload?.scope === "local" ? "local" : "global";
 			const query = typeof payload?.query === "string" ? payload.query : "";
-			const [allCandidates, schedulerHost] = await Promise.all([
-				sessionIndex.list(scope, cwdFor(deps, event) ?? undefined),
-				deps.ensureSchedulerReady ? deps.ensureSchedulerReady() : Promise.resolve(deps.schedulerHost),
-			]);
-			const runSessions = schedulerHost?.runSessionPaths();
-			const candidates = runSessions?.size
-				? allCandidates.filter(session => !runSessions.has(session.path))
-				: allCandidates;
-			const matchedPaths = await sessionIndex.searchContent(
-				query,
-				candidates.map(info => info.path),
-			);
-			if (matchedPaths.length === 0) return [];
-			let snippets = new Map<string, string>();
-			const convIndex = deps.getConversationIndex ? deps.getConversationIndex() : deps.conversationIndex;
-			if (convIndex) {
-				try {
-					snippets =
-						typeof convIndex.snippetsForPathsAsync === "function"
-							? await convIndex.snippetsForPathsAsync(query, matchedPaths)
-							: convIndex.snippetsForPaths(query, matchedPaths);
-				} catch {
-					// Best-effort enrichment: keep matched paths even if SQLite lookup fails.
-				}
-			}
-			// Bounded fallback extraction (4 concurrent files, max 15) to avoid memory spikes.
-			const missing = matchedPaths.filter(filePath => !snippets.has(filePath)).slice(0, 15);
-			const fallbackBatch = 4;
-			for (let i = 0; i < missing.length; i += fallbackBatch) {
-				const chunk = missing.slice(i, i + fallbackBatch);
-				const extracted = await Promise.all(
-					chunk.map(
-						async filePath => [filePath, await sessionIndex.extractContentSnippet(filePath, query)] as const,
-					),
+			if (!query.trim()) return [];
+			const search = new AbortController();
+			const cancel = () => search.abort();
+			sessionSearches.set(senderId, search);
+			event.sender.once("destroyed", cancel);
+			try {
+				const [allCandidates, schedulerHost] = await Promise.all([
+					sessionIndex.list(scope, cwdFor(deps, event) ?? undefined),
+					deps.ensureSchedulerReady ? deps.ensureSchedulerReady() : Promise.resolve(deps.schedulerHost),
+				]);
+				if (search.signal.aborted) return [];
+				const runSessions = schedulerHost?.runSessionPaths();
+				const candidates = runSessions?.size
+					? allCandidates.filter(session => !runSessions.has(session.path))
+					: allCandidates;
+				const matchedPaths = await sessionIndex.searchContent(
+					query,
+					candidates.map(info => info.path),
+					search.signal,
 				);
-				for (const [filePath, snippet] of extracted) {
-					if (snippet) snippets.set(filePath, snippet);
+				if (search.signal.aborted || matchedPaths.length === 0) return [];
+				let snippets = new Map<string, string>();
+				const convIndex = deps.getConversationIndex ? deps.getConversationIndex() : deps.conversationIndex;
+				if (convIndex) {
+					try {
+						snippets =
+							typeof convIndex.snippetsForPathsAsync === "function"
+								? await convIndex.snippetsForPathsAsync(query, matchedPaths)
+								: convIndex.snippetsForPaths(query, matchedPaths);
+					} catch {
+						// Best-effort enrichment: keep matched paths even if SQLite lookup fails.
+					}
 				}
+				if (search.signal.aborted) return [];
+				// Bounded fallback extraction (4 concurrent files, max 15) to avoid memory spikes.
+				const missing = matchedPaths.filter(filePath => !snippets.has(filePath)).slice(0, 15);
+				const fallbackBatch = 4;
+				for (let i = 0; i < missing.length; i += fallbackBatch) {
+					if (search.signal.aborted) return [];
+					const chunk = missing.slice(i, i + fallbackBatch);
+					const extracted = await Promise.all(
+						chunk.map(
+							async filePath => [filePath, await sessionIndex.extractContentSnippet(filePath, query)] as const,
+						),
+					);
+					for (const [filePath, snippet] of extracted) {
+						if (snippet) snippets.set(filePath, snippet);
+					}
+				}
+				if (search.signal.aborted) return [];
+				return matchedPaths.map(filePath => {
+					const snippet = snippets.get(filePath);
+					return snippet ? { path: filePath, snippet } : { path: filePath };
+				});
+			} finally {
+				if (!event.sender.isDestroyed()) event.sender.removeListener("destroyed", cancel);
+				if (sessionSearches.get(senderId) === search) sessionSearches.delete(senderId);
 			}
-			return matchedPaths.map(filePath => {
-				const snippet = snippets.get(filePath);
-				return snippet ? { path: filePath, snippet } : { path: filePath };
-			});
 		},
 	);
 

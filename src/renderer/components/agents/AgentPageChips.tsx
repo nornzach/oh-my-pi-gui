@@ -108,8 +108,10 @@ function AgentPageChip({
 			<button
 				aria-label={t("agents.page.closePage")}
 				className={cx(
-					"omp-pressable -mr-1 flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--omp-dim)] hover:bg-[var(--omp-bg-primary)] hover:text-[var(--omp-text)]",
-					selected || visible ? "flex" : "hidden group-hover:flex",
+					"omp-pressable -mr-1 flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--omp-dim)] transition-opacity hover:bg-[var(--omp-bg-primary)] hover:text-[var(--omp-text)]",
+					selected || visible
+						? "opacity-100"
+						: "pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100",
 				)}
 				onClick={event => {
 					event.stopPropagation();

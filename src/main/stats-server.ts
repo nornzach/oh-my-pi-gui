@@ -17,10 +17,18 @@ import { MAX_RESTART_ATTEMPTS, RestartBudget, type Revive } from "./stats-restar
 const DEFAULT_PORT = 0;
 /** Shut down an idle stats server after 30 minutes with no dashboard reads. */
 export const DEFAULT_STATS_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+/** Startup watchdog: recover a stats server child that never announces its port. */
+export const DEFAULT_STATS_STARTUP_TIMEOUT_MS = 60_000;
+/** Grace period before escalating `SIGTERM` to `SIGKILL` on stop/kill. */
+const DEFAULT_STOP_TIMEOUT_MS = 3_500;
 
 export interface StatsServerOptions {
 	/** Idle shutdown timeout in ms (0 disables auto-shutdown; default: 30 minutes). */
 	idleTimeoutMs?: number;
+	/** Startup watchdog timeout in ms (0 disables; default: 60 seconds). */
+	startupTimeoutMs?: number;
+	/** Grace period before escalating SIGTERM to SIGKILL on teardown (default: 3.5 seconds). */
+	stopTimeoutMs?: number;
 }
 
 export class StatsServerManager extends EventEmitter {
@@ -28,16 +36,21 @@ export class StatsServerManager extends EventEmitter {
 	#budget = new RestartBudget();
 	#restartTimer: NodeJS.Timeout | null = null;
 	#idleTimer: NodeJS.Timeout | null = null;
+	#startupTimer: NodeJS.Timeout | null = null;
 	#started = false;
 	#disposed = false;
 	#port = DEFAULT_PORT;
 	readonly #binaryPath: string;
 	readonly #idleTimeoutMs: number;
+	readonly #startupTimeoutMs: number;
+	readonly #stopTimeoutMs: number;
 
 	constructor(binaryPath: string, options?: StatsServerOptions) {
 		super();
 		this.#binaryPath = binaryPath;
 		this.#idleTimeoutMs = options?.idleTimeoutMs ?? DEFAULT_STATS_IDLE_TIMEOUT_MS;
+		this.#startupTimeoutMs = options?.startupTimeoutMs ?? DEFAULT_STATS_STARTUP_TIMEOUT_MS;
+		this.#stopTimeoutMs = options?.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
 	}
 
 	get port(): number {
@@ -102,6 +115,41 @@ export class StatsServerManager extends EventEmitter {
 		}
 	}
 
+	#clearStartupTimer(): void {
+		if (this.#startupTimer) {
+			clearTimeout(this.#startupTimer);
+			this.#startupTimer = null;
+		}
+	}
+
+	#terminateChild(child: ChildProcess | null): void {
+		if (!child) return;
+		if (child.exitCode !== null || child.signalCode !== null) return;
+		try {
+			child.kill("SIGTERM");
+		} catch {
+			return;
+		}
+		if (this.#stopTimeoutMs <= 0) return;
+		const clearEscalation = () => {
+			clearTimeout(escalationTimer);
+			child.off("exit", clearEscalation);
+			child.off("close", clearEscalation);
+		};
+		const escalationTimer = setTimeout(() => {
+			clearEscalation();
+			if (child.exitCode !== null || child.signalCode !== null) return;
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// Process already exited (ESRCH).
+			}
+		}, this.#stopTimeoutMs);
+		escalationTimer.unref?.();
+		child.once("exit", clearEscalation);
+		child.once("close", clearEscalation);
+	}
+
 	#spawn(): void {
 		// The bundled omp registers this flag as --no-open (kebab-case, per
 		// `omp stats --help`), not the camelCase --noOpen the oclif property
@@ -129,9 +177,20 @@ export class StatsServerManager extends EventEmitter {
 			return;
 		}
 		this.#child = child;
+		this.#clearStartupTimer();
 
 		let stdout = "";
 		let portCaptured = false;
+		if (this.#startupTimeoutMs > 0) {
+			this.#startupTimer = setTimeout(() => {
+				this.#startupTimer = null;
+				if (this.#child !== child || portCaptured || this.#disposed) return;
+				this.#child = null;
+				this.#terminateChild(child);
+				this.#attemptRestart(`startup timed out after ${this.#startupTimeoutMs}ms`);
+			}, this.#startupTimeoutMs);
+			this.#startupTimer.unref?.();
+		}
 		child.stdout?.on("data", (chunk: Buffer) => {
 			if (portCaptured) return;
 			stdout = (stdout + chunk.toString("utf-8")).slice(-4096);
@@ -139,6 +198,7 @@ export class StatsServerManager extends EventEmitter {
 			const match = /http:\/\/(?:localhost|127\.0\.0\.1):([0-9]+)(?=[\s/])/.exec(text);
 			if (match && Number(match[1]) > 0) {
 				portCaptured = true;
+				this.#clearStartupTimer();
 				this.#port = Number(match[1]);
 				this.#budget.noteReady();
 				this.#resetIdleTimer();
@@ -153,6 +213,7 @@ export class StatsServerManager extends EventEmitter {
 		});
 		child.on("exit", (code, signal) => {
 			if (this.#child !== child) return;
+			this.#clearStartupTimer();
 			this.#child = null;
 			if (this.#disposed) return;
 			if (code === 0) {
@@ -164,6 +225,7 @@ export class StatsServerManager extends EventEmitter {
 		});
 		child.on("error", err => {
 			if (this.#child !== child) return;
+			this.#clearStartupTimer();
 			this.#child = null;
 			if (this.#disposed) return;
 			this.#attemptRestart(err.message);
@@ -192,6 +254,7 @@ export class StatsServerManager extends EventEmitter {
 	 */
 	stop(): void {
 		this.#clearIdleTimer();
+		this.#clearStartupTimer();
 		if (this.#restartTimer) {
 			clearTimeout(this.#restartTimer);
 			this.#restartTimer = null;
@@ -202,7 +265,7 @@ export class StatsServerManager extends EventEmitter {
 		const hadPort = this.#port !== 0;
 		this.#port = 0;
 		if (child) {
-			child.kill("SIGTERM");
+			this.#terminateChild(child);
 			if (!this.#disposed && hadPort) this.emit("exit", 0);
 		}
 	}
@@ -210,6 +273,7 @@ export class StatsServerManager extends EventEmitter {
 	kill(): void {
 		this.#disposed = true;
 		this.#clearIdleTimer();
+		this.#clearStartupTimer();
 		if (this.#restartTimer) {
 			clearTimeout(this.#restartTimer);
 			this.#restartTimer = null;
@@ -217,6 +281,6 @@ export class StatsServerManager extends EventEmitter {
 		const child = this.#child;
 		this.#child = null;
 		this.#port = 0;
-		child?.kill("SIGTERM");
+		this.#terminateChild(child);
 	}
 }

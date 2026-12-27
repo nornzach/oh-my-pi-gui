@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.9.1] - 2026-12-27
 
 ### Added
 
@@ -8,6 +8,12 @@
 
 ### Fixed
 
+- **Multi-Row Tab Bar Hover Oscillation & Layout Reflow ([#146](https://github.com/nornzach/oh-my-pi-gui/issues/146))**: Kept inactive tab and subagent-page close buttons laid out via `opacity` + `pointer-events` instead of toggling `display: none` (`hidden group-hover:flex`) so hovering chips in multi-row mode never mutates width or bounces tabs between rows; also eliminated matching hover width shifts in `ContextStrategyBar`, `CommandPalette`, and `Sidebar` session disclosure icons.
+- **False `/wt` Timeout & Full-Stack Timeout/Latency Resilience ([#147](https://github.com/nornzach/oh-my-pi-gui/issues/147))**:
+  - Unified RPC timeouts onto `RPC_COMMAND_TIMEOUTS` / `timeoutForCommand()` across both renderer and main process (removing 21+ downgrading hardcoded overrides in `createSessionRpcClient`, `WorktreeCloseDialog`, `BtwStore`, and main callers), raising the global default to `20s`, plain prompts to `60s` (`120s` with audio), general slash commands to `300s`, and heavy git/worktree/compaction/plugin/auth commands (`/wt`, `/worktree`, `/reload`, `/compact`, `/handoff`, `/commit`, `/login`, `/mcp`) to `660s`.
+  - Added out-of-band late-settlement reconciliation for uncertain submissions across slash commands, prompts, `bash`, `eval`, `compact`, `aside`, `resume`, attachment-only prompts, and `cwd` relocations (auto-clearing the lock and untouched auto-restored draft while preserving user edits), plus background-tab `command_output` / `prompt_result` forwarding in `SidecarPool` and `SESSION_CHANGING_COMMANDS` coverage for `plan_approval` and session-switching slash commands.
+  - Hardened Core sidecar (`1cc8ef7f26e2f3f22860e47665d2573433dc11a3`) with bounded, abortable `post-checkout` hook execution (`stdin: "ignore"`, 120s timeout, `AbortSignal`, Windows `path.delimiter`), non-blocking async MCP reload on `move_session`, bounded `clear_context` compaction abort waits, immediate builtin cancellation on `abort`, and enriched `session_info_update` frames carrying `cwd`, `sessionFile`, and `worktree` metadata.
+  - Hardened sidecar boot/health/teardown and slow-disk/slow-network subsystems: bounded retries on main and renderer ready health checks, `SidecarManager` boot watchdog + resilient `negotiate_protocol` fallback + `SIGKILL` teardown escalation, consecutive-failure heartbeat gating that pauses during in-flight long RPCs, bounded proxy PAC & retryable `shell-env` probing, stall/connect watchdogs in `updater.ts`, wider timeouts across `StatsServer`/`StatsClient`, `ConversationIndex`, `Scheduler`, `Checkpoints` (with pre-delete `git read-tree` verification and `windowsHide: true`), `git-ops`/`pr-ops`, local/remote Bot runtimes, `OmpEcosystemBridge`, Docker/Supervisor/VNC, and `MemoryWindow` error recovery.
 - **Sidebar Hover Title Width & Rename Ergonomics ([#149](https://github.com/nornzach/oh-my-pi-gui/pull/149))**: Removed the hovered session row's model badge from flex layout (`display: none`) so long titles expand across the freed width, constrained the inline rename input with `basis-0`, and hid the delete action while renaming. Thanks [@upcyoung](https://github.com/upcyoung)!
 
 ## [1.9.0] - 2026-12-26

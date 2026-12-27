@@ -10,7 +10,8 @@ import type { IpcPrActionResult, IpcPrCommentsResult } from "../shared/ipc-types
 import { shellSpawnEnv } from "./shell-env";
 
 const execFileAsync = promisify(execFile);
-const GH_TIMEOUT_MS = 25_000;
+const GH_TIMEOUT_MS = 60_000;
+const GH_MUTATION_TIMEOUT_MS = 90_000;
 
 type ProxyEnvProvider = () => Promise<Record<string, string>>;
 
@@ -32,12 +33,14 @@ async function runGh(
 	cwd: string,
 	args: string[],
 	proxyEnv?: ProxyEnvProvider,
+	timeoutMs = GH_TIMEOUT_MS,
 ): Promise<{ stdout: string; stderr: string }> {
 	const result = await execFileAsync("gh", args, {
 		cwd,
-		timeout: GH_TIMEOUT_MS,
+		timeout: timeoutMs,
 		maxBuffer: 4 * 1024 * 1024,
 		env: await ghEnv(proxyEnv),
+		windowsHide: true,
 	});
 	return { stdout: result.stdout, stderr: result.stderr };
 }
@@ -47,6 +50,7 @@ async function runGhWithStdin(
 	args: string[],
 	stdinBody: string,
 	proxyEnv?: ProxyEnvProvider,
+	timeoutMs = GH_TIMEOUT_MS,
 ): Promise<{ stdout: string; stderr: string }> {
 	const env = await ghEnv(proxyEnv);
 	const { promise, resolve, reject } = Promise.withResolvers<{ stdout: string; stderr: string }>();
@@ -64,7 +68,7 @@ async function runGhWithStdin(
 	const timer = setTimeout(() => {
 		child.kill("SIGKILL");
 		finish(new Error("gh command timed out"));
-	}, GH_TIMEOUT_MS);
+	}, timeoutMs);
 	child.stdout.on("data", chunk => {
 		stdout += String(chunk);
 	});
@@ -210,8 +214,8 @@ export async function submitPrReview(
 	}
 	try {
 		const { stdout, stderr } = useStdin
-			? await runGhWithStdin(cwd, args, trimmed, proxyEnv)
-			: await runGh(cwd, args, proxyEnv);
+			? await runGhWithStdin(cwd, args, trimmed, proxyEnv, GH_MUTATION_TIMEOUT_MS)
+			: await runGh(cwd, args, proxyEnv, GH_MUTATION_TIMEOUT_MS);
 		return { ok: true, output: (stdout || stderr).trim() };
 	} catch (cause) {
 		return { ok: false, error: errorText(cause) };
@@ -247,6 +251,7 @@ export async function mergePr(
 			cwd,
 			["pr", "merge", String(prNumber), ...repoFlagArgs(repo), flag],
 			proxyEnv,
+			GH_MUTATION_TIMEOUT_MS,
 		);
 		return { ok: true, output: (stdout || stderr).trim() };
 	} catch (cause) {

@@ -253,14 +253,28 @@ describe("SidecarPool tabs", () => {
 		expect(fw.sentTo(IPC_EVENTS.SIDECAR_STATUS)).toHaveLength(1);
 		expect(fw.sentTo(IPC_EVENTS.TAB_STATUS)).toHaveLength(4);
 
-		// Background sidecar emits nothing on the remaining full channels.
+		// Background sidecar emits nothing on visible-only full channels (subagentFrame),
+		// while promptResult and commandOutput ride the light channel so background tabs
+		// never drop `/wt` output or late settlement frames.
 		b?.emit("subagentFrame", { type: "subagent_lifecycle" });
 		b?.emit("promptResult", { type: "prompt_result" });
+		b?.emit("commandOutput", { type: "command_output", text: "background output" });
 		expect(fw.sentTo(IPC_EVENTS.SUBAGENT_FRAME)).toHaveLength(0);
-		expect(fw.sentTo(IPC_EVENTS.PROMPT_RESULT)).toHaveLength(0);
-		a?.emit("promptResult", { type: "prompt_result" });
 		expect(fw.sentTo(IPC_EVENTS.PROMPT_RESULT).map(entry => entry.data)).toEqual([
+			{ tabId: "tab-b", payload: { type: "prompt_result" } },
+		]);
+		expect(fw.sentTo(IPC_EVENTS.COMMAND_OUTPUT).map(entry => entry.data)).toEqual([
+			{ tabId: "tab-b", payload: { type: "command_output", text: "background output" } },
+		]);
+		a?.emit("promptResult", { type: "prompt_result" });
+		a?.emit("commandOutput", { type: "command_output", text: "active output" });
+		expect(fw.sentTo(IPC_EVENTS.PROMPT_RESULT).map(entry => entry.data)).toEqual([
+			{ tabId: "tab-b", payload: { type: "prompt_result" } },
 			{ tabId: "tab-a", payload: { type: "prompt_result" } },
+		]);
+		expect(fw.sentTo(IPC_EVENTS.COMMAND_OUTPUT).map(entry => entry.data)).toEqual([
+			{ tabId: "tab-b", payload: { type: "command_output", text: "background output" } },
+			{ tabId: "tab-a", payload: { type: "command_output", text: "active output" } },
 		]);
 	});
 
@@ -1635,6 +1649,66 @@ describe("SidecarPool warm spare", () => {
 		expect(sent.filter(s => s.channel === IPC_EVENTS.BTW_FRAME).map(s => s.data)).toEqual([
 			{ tabId: "tab-bg", payload: { type: "btw_delta", recordId: "r-min", delta: "while minimized" } },
 		]);
+
+		pool.disposeAll();
+	});
+
+	it("adopts optional cwd, sessionFile, and worktree on sessionInfoUpdate and syncs active window cwd", () => {
+		const { pool, sidecars } = fakePool();
+		const fw = fakeWindow(1);
+		const activeCwdUpdates: Array<{ win: BrowserWindow; cwd: string }> = [];
+		pool.onActiveTabCwdChanged = (win, cwd) => activeCwdUpdates.push({ win, cwd });
+
+		pool.acquire("/repo", fw.win, "tab-a", "/sessions/orig.jsonl");
+		pool.acquire("/other", fw.win, "tab-b");
+		const [a, b] = sidecars;
+		a?.emitSessionInfo({ sessionId: "sess-1", title: "Initial" });
+		fw.sent.length = 0;
+
+		// Active tab enters a worktree via /wt (relocating session file, cwd, and worktree metadata).
+		a?.emitSessionInfo({
+			sessionId: "sess-1",
+			title: "In Worktree",
+			cwd: "/wt/feat-login",
+			sessionFile: "/sessions/relocated.jsonl",
+			worktree: { path: "/wt/feat-login", branch: "omp/gui/feat-login", baseCwd: "/repo" },
+		});
+
+		expect(a?.cwd).toBe("/wt/feat-login");
+		expect(pool.sessionOwner("/sessions/orig.jsonl")).toBeNull();
+		expect(pool.sessionOwner("/sessions/relocated.jsonl")).toEqual({ tabId: "tab-a", winId: 1 });
+		expect(activeCwdUpdates).toEqual([{ win: fw.win, cwd: "/wt/feat-login" }]);
+		expect(fw.sentTo(IPC_EVENTS.TAB_STATUS).map(entry => entry.data)).toEqual([
+			{
+				kind: "agent",
+				tabId: "tab-a",
+				cwd: "/wt/feat-login",
+				status: "starting",
+				placeholder: false,
+				sessionPath: "/sessions/relocated.jsonl",
+				sessionId: "sess-1",
+				title: "In Worktree",
+				worktree: { name: "feat-login", branch: "omp/gui/feat-login", baseCwd: "/repo" },
+				relocatedFrom: "/sessions/orig.jsonl",
+			},
+		]);
+
+		// Clearing worktree (null) removes worktree metadata cleanly, and background tab updates do not touch active window cwd.
+		fw.sent.length = 0;
+		activeCwdUpdates.length = 0;
+		b?.emitSessionInfo({
+			sessionId: "sess-bg",
+			cwd: "/moved-bg",
+			sessionFile: "/sessions/bg.jsonl",
+			worktree: { path: "/moved-bg", branch: "feat/bg", baseCwd: "/other" },
+		});
+		expect(b?.cwd).toBe("/moved-bg");
+		expect(activeCwdUpdates).toEqual([]);
+		expect(pool.sessionOwner("/sessions/bg.jsonl")).toEqual({ tabId: "tab-b", winId: 1 });
+
+		a?.emitSessionInfo({ sessionId: "sess-1", cwd: "/repo", worktree: null });
+		expect(pool.tabsForWindow(fw.win)[0]?.worktree).toBeUndefined();
+		expect(activeCwdUpdates).toEqual([{ win: fw.win, cwd: "/repo" }]);
 
 		pool.disposeAll();
 	});

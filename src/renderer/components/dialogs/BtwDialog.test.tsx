@@ -105,7 +105,7 @@ describe("BtwDialog", () => {
 		await act(async () => {
 			button(translate("btw.ask"))?.click();
 		});
-		expect(command).toHaveBeenCalledWith({ type: "btw", question: "why?" }, 120_000);
+		expect(command).toHaveBeenCalledWith({ type: "btw", question: "why?" }, undefined);
 
 		await frame({ type: "btw_delta", recordId: "topic-1", delta: "Because " });
 		await frame({ type: "btw_delta", recordId: "topic-1", delta: "reasons." });

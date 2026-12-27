@@ -139,9 +139,12 @@ describe("ContextStrategyBar", () => {
 		expect(container.querySelector("[role='img']")).toBeNull();
 		const detail = container.querySelector(".omp-context-bar-detail");
 		expect(detail?.getAttribute("data-quiet")).toBe("true");
-		expect(detail?.getAttribute("class") ?? "").toContain("hidden");
-		expect(detail?.getAttribute("class") ?? "").toContain("group-hover/ctx:flex");
-		expect(detail?.getAttribute("class") ?? "").toContain("group-focus-visible/ctx:flex");
+		const classes = detail?.getAttribute("class") ?? "";
+		expect(classes).toContain("flex");
+		expect(classes).not.toContain("hidden");
+		expect(classes).toContain("opacity-0");
+		expect(classes).toContain("group-hover/ctx:opacity-100");
+		expect(classes).toContain("group-focus-visible/ctx:opacity-100");
 	});
 
 	it("always reveals the detail suffix when context usage reaches 50%", async () => {
@@ -150,7 +153,11 @@ describe("ContextStrategyBar", () => {
 
 		const detail = container.querySelector(".omp-context-bar-detail");
 		expect(detail?.getAttribute("data-quiet")).toBeNull();
-		expect(detail?.getAttribute("class") ?? "").not.toContain("hidden");
+		const classes = detail?.getAttribute("class") ?? "";
+		expect(classes).toContain("flex");
+		expect(classes).toContain("opacity-100");
+		expect(classes).not.toContain("opacity-0");
+		expect(classes).not.toContain("hidden");
 	});
 
 	it("reserves its row without content until the sidecar is ready", async () => {

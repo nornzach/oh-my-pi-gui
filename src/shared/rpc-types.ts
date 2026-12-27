@@ -3172,6 +3172,9 @@ export interface SessionInfoUpdateFrame {
 	type: "session_info_update";
 	title?: string | null;
 	sessionId?: string;
+	cwd?: string;
+	sessionFile?: string | null;
+	worktree?: { path: string; branch: string; baseCwd: string } | null;
 }
 
 export interface ConfigUpdateFrame {

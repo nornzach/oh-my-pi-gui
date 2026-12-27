@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { extractSlashCommandName, timeoutForCommand } from "../../shared/rpc-client";
 import type { AudioContent, ImageContent, RpcCommand, RpcResponse, RpcResponseError } from "../../shared/rpc-types";
 import { dropUnreferencedPastes, expandPasteMarkers, hasStoredPastes } from "../lib/paste-blobs";
 import { createBtwStore } from "./btw";
@@ -40,7 +41,28 @@ const SESSION_CHANGING_COMMANDS = new Set<RpcCommand["type"]>([
 	"clear_context",
 	"collab_join",
 	"collab_leave",
+	"plan_approval",
 ]);
+
+const SESSION_CHANGING_SLASH_COMMANDS = new Set(["new", "fresh", "handoff", "fork", "branch", "tan", "clear"]);
+
+function isSessionChangingCommand(cmd: RpcCommand): boolean {
+	if (SESSION_CHANGING_COMMANDS.has(cmd.type)) return true;
+	if (cmd.type === "prompt" && typeof cmd.message === "string") {
+		const slashName = extractSlashCommandName(cmd.message);
+		return slashName !== null && SESSION_CHANGING_SLASH_COMMANDS.has(slashName);
+	}
+	return false;
+}
+
+const LONG_RPC_THRESHOLD_MS = 60_000;
+const inFlightLongRpcs = new WeakMap<SessionRuntime, number>();
+
+/** True while the tab's live runtime has an in-flight long RPC (>= 60s timeout or manual maintenance). */
+export function hasInFlightLongRpc(tabId: string | null): boolean {
+	const runtime = sessionRuntime(tabId);
+	return runtime ? (inFlightLongRpcs.get(runtime) ?? 0) > 0 : false;
+}
 
 /** Requests that run a long manual maintenance pass with no agent event of its own. */
 function manualMaintenanceKind(command: RpcCommand): ManualMaintenance["kind"] | null {
@@ -108,20 +130,30 @@ export function createTabRuntime(tabId: string, composer = createComposerStore()
 	const command = async (rpcCommand: RpcCommand, timeoutMs?: number): Promise<RpcResponse> => {
 		if (rpcCommand.type === "prompt") flushDraft();
 		const kind = manualMaintenanceKind(rpcCommand);
+		const isLong = kind !== null || (timeoutMs ?? timeoutForCommand(rpcCommand) ?? 0) >= LONG_RPC_THRESHOLD_MS;
+		if (isLong) {
+			inFlightLongRpcs.set(runtime, (inFlightLongRpcs.get(runtime) ?? 0) + 1);
+		}
 		const session = kind ? sessionRuntimeStore<SessionStore>(tabId, "session") : undefined;
-		if (!kind || !session) return send(rpcCommand, timeoutMs);
-		const marker: ManualMaintenance = { kind, startedAt: Date.now() };
-		session.setState({ manualMaintenance: marker });
+		const marker: ManualMaintenance | null = kind && session ? { kind, startedAt: Date.now() } : null;
+		if (marker && session) session.setState({ manualMaintenance: marker });
 		try {
 			return await send(rpcCommand, timeoutMs);
 		} finally {
-			if (session.getState().manualMaintenance === marker) session.setState({ manualMaintenance: null });
+			if (isLong) {
+				const remaining = (inFlightLongRpcs.get(runtime) ?? 0) - 1;
+				if (remaining > 0) inFlightLongRpcs.set(runtime, remaining);
+				else inFlightLongRpcs.delete(runtime);
+			}
+			if (marker && session && session.getState().manualMaintenance === marker) {
+				session.setState({ manualMaintenance: null });
+			}
 		}
 	};
 	const send = async (rpcCommand: RpcCommand, timeoutMs?: number): Promise<RpcResponse> => {
 		// An old dialog/continuation must not send a mutation to this tab's new owner.
 		if (sessionRuntime(tabId) !== runtime) return replacedSessionResponse(rpcCommand);
-		const changesSession = SESSION_CHANGING_COMMANDS.has(rpcCommand.type);
+		const changesSession = isSessionChangingCommand(rpcCommand);
 		if (changesSession) generation++;
 		const requestGeneration = generation;
 		const origin = sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().sessionId;
@@ -132,6 +164,16 @@ export function createTabRuntime(tabId: string, composer = createComposerStore()
 		// Session metadata can retire this runtime before its own lifecycle ACK.
 		// Preserve the execution outcome; callers guard any subsequent UI writes.
 		if (changesSession) return response;
+		if (
+			response.success &&
+			rpcCommand.type === "prompt" &&
+			typeof response.data === "object" &&
+			response.data !== null &&
+			(response.data as { agentInvoked?: boolean }).agentInvoked === false &&
+			sessionRuntime(tabId) === runtime
+		) {
+			return response;
+		}
 		if (
 			requestGeneration !== generation ||
 			sessionRuntime(tabId) !== runtime ||
@@ -167,6 +209,7 @@ export function createTabRuntime(tabId: string, composer = createComposerStore()
 	});
 	runtime.dispose = () => {
 		clearTimeout(timer);
+		inFlightLongRpcs.delete(runtime);
 		stopDraft();
 		stopSession();
 		if (!runtime.recovering) {

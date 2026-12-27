@@ -1864,7 +1864,7 @@ describe("Bot Host store", () => {
 		});
 
 		await useBotHostStore.getState().recreateComputer("b1", { pull: true });
-		expect(timeoutSpy).toHaveBeenCalledWith(300_000);
+		expect(timeoutSpy).toHaveBeenCalledWith(480_000);
 
 		timeoutSpy.mockClear();
 		await useBotHostStore.getState().runTerminal("b1", "sleep 5 && echo ok");
@@ -2766,5 +2766,285 @@ describe("Bot Host store", () => {
 		await vi.waitFor(() => {
 			expect(useBotHostStore.getState().groupMessagesLoaded["grp-fail"]).toBe(true);
 		});
+	});
+
+	it("applies hardened timeouts across host operations and requires 2 consecutive unreachable polls before setting sawDown during upgradeRemoteHost", async () => {
+		const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.endsWith("/api/bots")) {
+				return jsonResponse({
+					bot: bot("b-new"),
+					computer: { botId: "b-new", state: "running", takeover: false },
+				});
+			}
+			if (url.includes("/computer")) {
+				return jsonResponse({ computer: { botId: "b1", state: "running", takeover: false } });
+			}
+			if (url.endsWith("/messages")) return jsonResponse({ messages: [] });
+			if (url.endsWith("/api/sync-seed")) return jsonResponse({ synced: ["b1"], errors: [] });
+			if (url.includes("/api/models")) return jsonResponse({ models: [] });
+			if (url.includes("/skills")) return jsonResponse({ skills: [] });
+			if (url.endsWith("/connectors/action")) return jsonResponse({ ok: true, message: "ok" });
+			if (url.includes("/connectors")) {
+				return jsonResponse({
+					query: "",
+					items: [],
+					connectedCount: 0,
+					installedPluginCount: 0,
+					marketplaceCount: 0,
+				});
+			}
+			return jsonResponse({});
+		}) as unknown as typeof fetch;
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connected: true,
+			connectionState: "connected",
+			connection: { baseUrl: "https://remote.example.com", token: "tok" },
+			bots: [bot("b1")],
+			activeBotId: "b1",
+		});
+
+		const expectTimeout = async (fn: () => Promise<unknown>, expectedMs: number) => {
+			timeoutSpy.mockClear();
+			await fn();
+			expect(timeoutSpy).toHaveBeenCalledWith(expectedMs);
+		};
+
+		await expectTimeout(() => useBotHostStore.getState().createBot({ name: "New" }), 180_000);
+		await expectTimeout(() => useBotHostStore.getState().startComputer("b1"), 180_000);
+		await expectTimeout(() => useBotHostStore.getState().stopComputer("b1"), 180_000);
+		await expectTimeout(() => useBotHostStore.getState().restartComputer("b1"), 180_000);
+		await expectTimeout(() => useBotHostStore.getState().recreateComputer("b1", { pull: false }), 200_000);
+		await expectTimeout(() => useBotHostStore.getState().recreateComputer("b1", { pull: true }), 480_000);
+		await expectTimeout(() => useBotHostStore.getState().syncSeed("b1"), 180_000);
+		await expectTimeout(() => useBotHostStore.getState().loadRemoteModels("b1"), 90_000);
+		await expectTimeout(() => useBotHostStore.getState().listSkills("b1"), 90_000);
+		await expectTimeout(() => useBotHostStore.getState().searchConnectors("", { botId: "b1" }), 120_000);
+		await expectTimeout(
+			() =>
+				useBotHostStore.getState().runConnectorAction({ itemType: "plugin", action: "install", id: "p@m" }, "b1"),
+			330_000,
+		);
+		await expectTimeout(
+			() => useBotHostStore.getState().runConnectorAction({ itemType: "mcp", action: "reauth", id: "slack" }, "b1"),
+			690_000,
+		);
+		await expectTimeout(
+			() => useBotHostStore.getState().runConnectorAction({ itemType: "mcp", action: "connect", id: "slack" }, "b1"),
+			150_000,
+		);
+
+		// upgradeRemoteHost requires 2 consecutive unreachable polls before setting sawDown = true.
+		vi.useFakeTimers();
+		const origReconnectNow = useBotHostStore.getState().reconnectNow;
+		try {
+			const reconnectNow = vi.fn(async () => {});
+			useBotHostStore.setState({
+				hostCapabilities: ["host-upgrade"],
+				reconnectNow,
+				savedRemoteHosts: [
+					{ id: "h-lat", name: "Tunnel Host", baseUrl: "https://remote.example.com", lastConnectedAt: 1 },
+				],
+			});
+
+			let healthCalls = 0;
+			globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+				const url = String(input);
+				if (url.endsWith("/api/host/upgrade")) {
+					return jsonResponse({ ok: true, status: "restarting", message: "restarting" });
+				}
+				if (url.endsWith("/health")) {
+					healthCalls += 1;
+					// 1: preHealth -> boot-1
+					if (healthCalls === 1) return jsonResponse({ ok: true, bootId: "boot-1" });
+					// 2: single transient tunnel blip -> must NOT set sawDown
+					if (healthCalls === 2) throw new TypeError("Failed to fetch");
+					// 3: still old boot-1 -> must NOT declare done yet; resets consecutiveUnreachable
+					if (healthCalls === 3) return jsonResponse({ ok: true, bootId: "boot-1" });
+					// 4 & 5: two consecutive unreachable polls -> sets sawDown = true
+					if (healthCalls === 4 || healthCalls === 5) return new Response("down", { status: 502 });
+					// 6: host back up (even without bootId) -> declares upgraded
+					return jsonResponse({ ok: true });
+				}
+				return jsonResponse({});
+			}) as unknown as typeof fetch;
+
+			const upgradePromise = useBotHostStore.getState().upgradeRemoteHost("h-lat");
+			await vi.advanceTimersByTimeAsync(15_000);
+			const res = await upgradePromise;
+			expect(res.ok).toBe(true);
+			expect(res.status).toBe("upgraded");
+			expect(healthCalls).toBe(6);
+			expect(reconnectNow).toHaveBeenCalledTimes(1);
+		} finally {
+			useBotHostStore.setState({ reconnectNow: origReconnectNow });
+			vi.useRealTimers();
+		}
+	});
+
+	it("tracks uncertain DM and group sends on timeout/network failure and reconciles them when WS confirms delivery", async () => {
+		useBotHostStore.getState().disconnect();
+		const origWebSocket = globalThis.WebSocket;
+		const wsHandlers: Record<string, Array<(ev: unknown) => void>> = {};
+		class FakeWebSocket {
+			addEventListener(type: string, fn: (ev: unknown) => void) {
+				wsHandlers[type] = wsHandlers[type] ?? [];
+				wsHandlers[type]!.push(fn);
+			}
+			close() {}
+		}
+		(globalThis as Record<string, unknown>).WebSocket = FakeWebSocket;
+
+		try {
+			const sentClientIds: string[] = [];
+			let failMode: "timeout" | "bad-request" | "ws-raced" = "timeout";
+			globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				const url = String(input);
+				if (url.endsWith("/api/events")) return jsonResponse({ ticket: "t-uncertain" });
+				if (url.endsWith("/api/bootstrap")) return jsonResponse({ bots: [bot("b1")], groups: [], latestSeq: 1 });
+				if (url.endsWith("/api/bots/b1/messages") && init?.method === "POST") {
+					const body = JSON.parse(String(init.body)) as { content: string; clientMessageId: string };
+					sentClientIds.push(body.clientMessageId);
+					if (failMode === "bad-request") {
+						return new Response(JSON.stringify({ error: "Too long" }), { status: 400 });
+					}
+					if (failMode === "ws-raced") {
+						// WS delivers the persisted message BEFORE HTTP drops.
+						for (const h of wsHandlers.message ?? []) {
+							h({
+								data: JSON.stringify({
+									type: "message.created",
+									seq: 5,
+									message: {
+										id: "m-raced",
+										botId: "b1",
+										runId: "r-raced",
+										role: "user",
+										source: "chat",
+										content: body.content,
+										clientMessageId: body.clientMessageId,
+										createdAt: Date.now(),
+									},
+								}),
+							});
+						}
+						throw new TypeError("network reset");
+					}
+					const abortErr = new Error("The operation was aborted due to timeout");
+					abortErr.name = "TimeoutError";
+					throw abortErr;
+				}
+				if (url.endsWith("/api/groups/g1/messages") && init?.method === "POST") {
+					const body = JSON.parse(String(init.body)) as { content: string; clientMessageId: string };
+					sentClientIds.push(body.clientMessageId);
+					throw new TypeError("Failed to fetch");
+				}
+				return jsonResponse({ messages: [] });
+			}) as unknown as typeof fetch;
+
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: "https://remote.example.com", token: "tok" },
+				bots: [bot("b1")],
+				groups: [
+					{
+						id: "g1",
+						name: "Ops",
+						notice: "",
+						memberIds: ["b1"],
+						adminBotId: "b1",
+						mode: "everyone",
+						workDir: null,
+						createdAt: 1,
+						updatedAt: 1,
+					},
+				],
+			});
+			await useBotHostStore.getState().reconnectNow();
+			for (const h of wsHandlers.open ?? []) h({});
+
+			// 1. Definite HTTP 400 rejection does NOT record an uncertain send.
+			failMode = "bad-request";
+			await expect(useBotHostStore.getState().sendMessage("b1", "Rejected msg")).rejects.toThrow(/400/);
+			expect(useBotHostStore.getState().uncertainSendsByTarget["bot:b1"]).toBeUndefined();
+
+			// 2. Timeout records uncertain DM send; later WS message.created clears uncertain state & emits late confirmation.
+			failMode = "timeout";
+			await expect(useBotHostStore.getState().sendMessage("b1", "Slow DM")).rejects.toThrow(/timeout/i);
+			const dmClientId = sentClientIds.at(-1)!;
+			expect(useBotHostStore.getState().uncertainSendsByTarget["bot:b1"]).toHaveLength(1);
+			expect(useBotHostStore.getState().uncertainSendsByTarget["bot:b1"]?.[0]).toMatchObject({
+				clientMessageId: dmClientId,
+				text: "Slow DM",
+			});
+
+			for (const h of wsHandlers.message ?? []) {
+				h({
+					data: JSON.stringify({
+						type: "message.created",
+						seq: 2,
+						message: {
+							id: "m-late-1",
+							botId: "b1",
+							runId: "r-1",
+							role: "user",
+							source: "chat",
+							content: "Slow DM",
+							clientMessageId: dmClientId,
+							createdAt: Date.now(),
+						},
+					}),
+				});
+			}
+			expect(useBotHostStore.getState().uncertainSendsByTarget["bot:b1"]).toBeUndefined();
+			expect(useBotHostStore.getState().lateConfirmedSendsByTarget["bot:b1"]).toMatchObject({
+				clientMessageId: dmClientId,
+				text: "Slow DM",
+			});
+
+			// 3. Group network failure records uncertain send; later WS group.message.created reconciles it.
+			await expect(useBotHostStore.getState().sendGroupMessage("g1", "Slow Group")).rejects.toThrow(/fetch/i);
+			const groupClientId = sentClientIds.at(-1)!;
+			expect(useBotHostStore.getState().uncertainSendsByTarget["group:g1"]).toHaveLength(1);
+
+			for (const h of wsHandlers.message ?? []) {
+				h({
+					data: JSON.stringify({
+						type: "group.message.created",
+						seq: 3,
+						message: {
+							id: "gm-late-1",
+							groupId: "g1",
+							runId: null,
+							senderKind: "user",
+							senderBotId: null,
+							content: "Slow Group",
+							clientMessageId: groupClientId,
+							mentions: [],
+							intent: "visible",
+							createdAt: Date.now(),
+						},
+					}),
+				});
+			}
+			expect(useBotHostStore.getState().uncertainSendsByTarget["group:g1"]).toBeUndefined();
+			expect(useBotHostStore.getState().lateConfirmedSendsByTarget["group:g1"]).toMatchObject({
+				clientMessageId: groupClientId,
+				text: "Slow Group",
+			});
+
+			// 4. If WS already delivered the persisted message before HTTP failed, sendMessage resolves cleanly.
+			failMode = "ws-raced";
+			await expect(useBotHostStore.getState().sendMessage("b1", "Raced DM")).resolves.toBeUndefined();
+			expect(useBotHostStore.getState().uncertainSendsByTarget["bot:b1"]).toBeUndefined();
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).WebSocket = origWebSocket;
+		}
 	});
 });

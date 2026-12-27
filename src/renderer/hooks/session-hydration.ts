@@ -9,6 +9,7 @@ import type {
 	RpcSessionState,
 	RpcVibeModeState,
 } from "../../shared/rpc-types";
+import type { ComposerStore } from "../stores/composer";
 import { type MessagesStore, mergeFetchedTranscript, useMessagesStore } from "../stores/messages";
 import { type ModelStore, useModelStore } from "../stores/model";
 import { type QueueStore, useQueueStore } from "../stores/queue";
@@ -78,6 +79,8 @@ function applyNonEventSessionFields(state: RpcSessionState): void {
 	useSessionStore.setState({
 		planModeEnabled: state.planModeEnabled ?? false,
 		preciseModeEnabled: state.preciseModeEnabled ?? false,
+		...(state.cwd ? { cwd: state.cwd } : {}),
+		...(state.sessionFile !== undefined ? { sessionFile: state.sessionFile } : {}),
 		...(state.pendingColdCompaction !== undefined ? { pendingColdCompaction: state.pendingColdCompaction } : {}),
 		...(state.activeModelPreset !== undefined ? { activeModelPreset: state.activeModelPreset } : {}),
 		...(state.defaultModelPreset !== undefined ? { defaultModelPreset: state.defaultModelPreset } : {}),
@@ -757,6 +760,66 @@ export function repairStaleRunState(
 	void hydrateTabSession(tabId);
 }
 
+function extractHydratedUserText(message: AgentMessage): string {
+	if (typeof message.content === "string") return message.content;
+	return (message.content ?? []).flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+}
+
+/**
+ * Reconcile an unconfirmed composer submission against hydrated sidecar ground
+ * truth (cwd change, live streaming/compaction state, or newly committed
+ * trailing user / bash / python / compaction rows).
+ */
+function reconcileUncertainAgainstHydrated(
+	tabId: string,
+	wireState: RpcSessionState | null,
+	beforeMessages: readonly AgentMessage[],
+	latestMessages: readonly AgentMessage[],
+): void {
+	const composer = sessionRuntimeStore<ComposerStore>(tabId, "composer")?.getState();
+	const meta = composer?.uncertainSubmission;
+	if (!composer?.submissionUncertain || !meta) return;
+
+	if (wireState?.cwd && meta.originCwd && wireState.cwd !== meta.originCwd) {
+		if (composer.reconcileUncertainSubmission("cwd_changed", wireState.cwd)) return;
+	}
+	if (wireState?.isStreaming && composer.reconcileUncertainSubmission("agent_start")) return;
+	if (wireState?.isCompacting && composer.reconcileUncertainSubmission("compact")) return;
+
+	const beforePersistedIds = new Set(
+		beforeMessages.filter(msg => msg.localOnly !== true && msg.entryId).map(msg => msg.entryId!),
+	);
+	const persisted = latestMessages.filter(msg => msg.localOnly !== true);
+	if (persisted.length === 0) return;
+
+	const trailingUserTexts: string[] = [];
+	const trailingBashCommands: string[] = [];
+	const trailingEvalCodes: string[] = [];
+	for (let index = persisted.length - 1; index >= 0; index -= 1) {
+		const msg = persisted[index]!;
+		if (msg.entryId && beforePersistedIds.has(msg.entryId)) break;
+		if (msg.role === "user") {
+			const text = extractHydratedUserText(msg);
+			if (text) trailingUserTexts.push(text);
+			break;
+		}
+		if (msg.role === "bashExecution") {
+			if (typeof msg.command === "string" && msg.command) trailingBashCommands.push(msg.command);
+			break;
+		}
+		if (msg.role === "pythonExecution") {
+			if (typeof msg.code === "string" && msg.code) trailingEvalCodes.push(msg.code);
+			break;
+		}
+		if (msg.role === "compactionSummary") {
+			if (composer.reconcileUncertainSubmission("compact")) return;
+		}
+	}
+	if (trailingUserTexts.length > 0 && composer.reconcileUncertainSubmission("user_text", trailingUserTexts)) return;
+	if (trailingBashCommands.length > 0 && composer.reconcileUncertainSubmission("bash", trailingBashCommands)) return;
+	if (trailingEvalCodes.length > 0 && composer.reconcileUncertainSubmission("eval", trailingEvalCodes)) return;
+}
+
 /** Reload every renderer store belonging to one visible tab. */
 export function hydrateTabSession(
 	tabId: string,
@@ -991,6 +1054,10 @@ export function hydrateTabSession(
 					messagesStore?.markTranscriptHydrated();
 				}
 			}
+			if (isCurrent()) {
+				const latestMessages = sessionRuntimeStore<MessagesStore>(tabId, "messages")?.getState().messages ?? [];
+				reconcileUncertainAgainstHydrated(tabId, wireState, beforeMessages, latestMessages);
+			}
 			shouldAwaitSecondary = true;
 		} finally {
 			// Release the coalescer immediately once core hydration settles so slow
@@ -1003,6 +1070,17 @@ export function hydrateTabSession(
 		if (shouldAwaitSecondary) {
 			await subagentsResult;
 			await secondaryResult;
+			if (isCurrent()) {
+				const queueState = sessionRuntimeStore<QueueStore>(tabId, "queue")?.getState();
+				if (queueState) {
+					const queuedTexts = [...queueState.steering, ...queueState.followUp].map(item => item.text);
+					if (queuedTexts.length > 0) {
+						sessionRuntimeStore<ComposerStore>(tabId, "composer")
+							?.getState()
+							.reconcileUncertainSubmission("user_text", queuedTexts);
+					}
+				}
+			}
 		}
 	};
 

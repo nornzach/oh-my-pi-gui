@@ -217,6 +217,21 @@ export interface ComputerFilesState {
 	items: BotFileEntry[];
 }
 
+export interface UncertainSendRecord {
+	clientMessageId: string;
+	text: string;
+	attachmentIds: string[];
+	recordedAt: number;
+}
+
+export interface LateConfirmedSend {
+	clientMessageId: string;
+	text: string;
+	attachmentIds: string[];
+	confirmedAt: number;
+	nonce: number;
+}
+
 interface BotHostState {
 	hostMode: BotHostMode;
 	hostVersion: string | null;
@@ -260,6 +275,8 @@ interface BotHostState {
 	failedAttention: Record<string, string>;
 	dismissedFailedRunIds: Record<string, true>;
 	draftsByTarget: Record<string, { text: string; attachments: BotAttachment[] }>;
+	uncertainSendsByTarget: Record<string, UncertainSendRecord[]>;
+	lateConfirmedSendsByTarget: Record<string, LateConfirmedSend>;
 	unreadDividerMessageIdByTarget: Record<string, string>;
 	jumpToRunRequest: { target: BotTarget; runId: string | null; messageId?: string | null; nonce: number } | null;
 	targetSummaries: Record<string, BotTargetSummary>;
@@ -343,6 +360,7 @@ interface BotHostState {
 	clearActiveUnread: () => void;
 	setTargetDraft: (targetKey: string, patch: { text?: string; attachments?: BotAttachment[] }) => void;
 	clearTargetDraft: (targetKey: string, options?: { preserveBlobUrls?: boolean }) => void;
+	ackLateConfirmedSend: (targetKey: string, nonce: number) => void;
 	dismissFailedRun: (runId: string, targetKey?: string) => void;
 	clearUnreadDivider: (targetKey: string) => void;
 	requestJumpToRun: (target: BotTarget, runId: string | null, messageId?: string | null) => void;
@@ -626,6 +644,8 @@ function emptyTransientHostState() {
 		failedAttention: {} as Record<string, string>,
 		dismissedFailedRunIds: {} as Record<string, true>,
 		draftsByTarget: {} as Record<string, { text: string; attachments: BotAttachment[] }>,
+		uncertainSendsByTarget: {} as Record<string, UncertainSendRecord[]>,
+		lateConfirmedSendsByTarget: {} as Record<string, LateConfirmedSend>,
 		unreadDividerMessageIdByTarget: {} as Record<string, string>,
 		jumpToRunRequest: null as {
 			target: BotTarget;
@@ -903,8 +923,8 @@ async function probeEventTicket(
 	urls: string[],
 	token: string,
 	signal?: AbortSignal,
-	primaryTimeoutMs = 6_500,
-	fallbackTimeoutMs = 4_000,
+	primaryTimeoutMs = 15_000,
+	fallbackTimeoutMs = 10_000,
 ): Promise<{ baseUrl: string; ticket: string; usedFallback: boolean }> {
 	let lastError: unknown = null;
 	for (let i = 0; i < urls.length; i += 1) {
@@ -978,6 +998,78 @@ interface BotApiError extends Error {
 	status?: number;
 }
 
+const MAX_UNCERTAIN_SENDS_PER_TARGET = 10;
+const UNCERTAIN_SEND_TTL_MS = 10 * 60_000;
+let lateConfirmedSendNonce = 0;
+
+function isUncertainSendError(error: unknown): boolean {
+	if (!error) return false;
+	const apiErr = error as BotApiError;
+	if (typeof apiErr.status === "number") {
+		return apiErr.status === 408 || apiErr.status === 502 || apiErr.status === 504;
+	}
+	return true;
+}
+
+function appendUncertainSend(
+	map: Record<string, UncertainSendRecord[]>,
+	targetKey: string,
+	entry: UncertainSendRecord,
+): Record<string, UncertainSendRecord[]> {
+	const cutoff = entry.recordedAt - UNCERTAIN_SEND_TTL_MS;
+	const prev = (map[targetKey] ?? []).filter(
+		item => item.recordedAt >= cutoff && item.clientMessageId !== entry.clientMessageId,
+	);
+	const next = [...prev, entry].slice(-MAX_UNCERTAIN_SENDS_PER_TARGET);
+	return { ...map, [targetKey]: next };
+}
+
+function reconcileUncertainSendsByIds(
+	state: Pick<BotHostState, "uncertainSendsByTarget" | "lateConfirmedSendsByTarget">,
+	targetKey: string,
+	clientMessageIds: Iterable<string>,
+): {
+	uncertainSendsByTarget?: Record<string, UncertainSendRecord[]>;
+	lateConfirmedSendsByTarget?: Record<string, LateConfirmedSend>;
+	matched: boolean;
+} {
+	const entries = state.uncertainSendsByTarget[targetKey];
+	if (!entries || entries.length === 0) return { matched: false };
+	const incomingSet = new Set<string>();
+	for (const id of clientMessageIds) {
+		if (id) incomingSet.add(id);
+	}
+	if (incomingSet.size === 0) return { matched: false };
+	let latestMatched: UncertainSendRecord | null = null;
+	const remaining: UncertainSendRecord[] = [];
+	for (const entry of entries) {
+		if (incomingSet.has(entry.clientMessageId)) {
+			latestMatched = entry;
+		} else {
+			remaining.push(entry);
+		}
+	}
+	if (!latestMatched) return { matched: false };
+	const nextUncertain = { ...state.uncertainSendsByTarget };
+	if (remaining.length > 0) nextUncertain[targetKey] = remaining;
+	else delete nextUncertain[targetKey];
+	const confirmed: LateConfirmedSend = {
+		clientMessageId: latestMatched.clientMessageId,
+		text: latestMatched.text,
+		attachmentIds: latestMatched.attachmentIds,
+		confirmedAt: Date.now(),
+		nonce: ++lateConfirmedSendNonce,
+	};
+	return {
+		matched: true,
+		uncertainSendsByTarget: nextUncertain,
+		lateConfirmedSendsByTarget: {
+			...state.lateConfirmedSendsByTarget,
+			[targetKey]: confirmed,
+		},
+	};
+}
+
 async function apiRequest<T>(
 	connection: BotHostConnection,
 	path: string,
@@ -1025,35 +1117,30 @@ function notifyConnectorsUpdated(): void {
 	}
 }
 
-// Must exceed the bridge's worst-case internal chains: plugin uninstall 120s RPC + 15s
-// refresh, remove 45+45, update up to 180, reauth 300+15 — plus network slack.
+// Must exceed the bridge's worst-case internal chains: marketplace_action 300s + refresh,
+// mcp_reauth 660s + refresh, mcp_action/add/update/test & set_plugin_enabled 120s + network slack.
 function connectorActionTimeoutMs(action: BotConnectorActionKind): number {
 	switch (action) {
 		case "install":
 		case "upgrade":
-			return 180_000;
 		case "uninstall":
-			return 150_000;
-		case "add_mcp":
-			return 90_000;
-		case "update_mcp":
-			return 200_000;
-		case "reauth":
 			return 330_000;
+		case "reauth":
+			return 690_000;
+		case "add_mcp":
+		case "update_mcp":
 		case "remove_mcp":
-			return 120_000;
 		case "connect":
 		case "disconnect":
 		case "reconnect":
 		case "enable":
 		case "disable":
-			return 90_000;
 		case "test":
-			return 60_000;
+			return 150_000;
 		case "cancel_reauth":
-			return 30_000;
+			return 45_000;
 		default:
-			return 60_000;
+			return 90_000;
 	}
 }
 
@@ -1950,8 +2037,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					candidates.length > 0 ? candidates : [current.baseUrl],
 					current.token,
 					getConnectionAbortSignal(),
-					options?.connectTimeoutMs ?? 10_000,
-					4_000,
+					options?.connectTimeoutMs ?? 15_000,
+					10_000,
 				);
 				if (generation !== socketGeneration || get().connection !== current) return false;
 				ticket = probed.ticket;
@@ -2161,6 +2248,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const nextDrafts = { ...state.draftsByTarget };
 					revokeBlobUrls(nextDrafts[`bot:${event.botId}`]?.attachments);
 					delete nextDrafts[`bot:${event.botId}`];
+					const nextUncertainSends = { ...state.uncertainSendsByTarget };
+					delete nextUncertainSends[`bot:${event.botId}`];
+					const nextLateConfirmed = { ...state.lateConfirmedSendsByTarget };
+					delete nextLateConfirmed[`bot:${event.botId}`];
 					for (const msg of state.messages[event.botId] ?? []) {
 						revokeBlobUrls(msg.attachments);
 					}
@@ -2211,6 +2302,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						hasMoreMessagesByBot: nextHasMore,
 						skillsByBot: nextSkills,
 						draftsByTarget: nextDrafts,
+						uncertainSendsByTarget: nextUncertainSends,
+						lateConfirmedSendsByTarget: nextLateConfirmed,
 						unreadDividerMessageIdByTarget: nextDividers,
 						toolSteps: nextToolSteps,
 						runs: state.runs.filter(r => r.botId !== event.botId),
@@ -2332,6 +2425,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							shouldNotify = true;
 						}
 					}
+					const reconciled =
+						event.message.role === "user" && event.message.clientMessageId
+							? reconcileUncertainSendsByIds(state, key, [event.message.clientMessageId])
+							: { matched: false };
 					return {
 						messages: { ...state.messages, [event.message.botId]: nextList },
 						optimisticQueuedIds: nextOptimisticQueued,
@@ -2339,6 +2436,12 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						unreadCounts: nextUnread,
 						failedAttention: nextFailedAttention,
 						targetSummaries: nextSummaries,
+						...(reconciled.uncertainSendsByTarget
+							? { uncertainSendsByTarget: reconciled.uncertainSendsByTarget }
+							: {}),
+						...(reconciled.lateConfirmedSendsByTarget
+							? { lateConfirmedSendsByTarget: reconciled.lateConfirmedSendsByTarget }
+							: {}),
 					};
 				});
 				if (event.message.role === "assistant") {
@@ -2710,6 +2813,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const nextDrafts = { ...state.draftsByTarget };
 					revokeBlobUrls(nextDrafts[`group:${event.groupId}`]?.attachments);
 					delete nextDrafts[`group:${event.groupId}`];
+					const nextUncertainSends = { ...state.uncertainSendsByTarget };
+					delete nextUncertainSends[`group:${event.groupId}`];
+					const nextLateConfirmed = { ...state.lateConfirmedSendsByTarget };
+					delete nextLateConfirmed[`group:${event.groupId}`];
 					const nextDividers = { ...state.unreadDividerMessageIdByTarget };
 					delete nextDividers[`group:${event.groupId}`];
 					const resolvedFallback = resolveDefaultBotId(state.bots, state.activeBotId);
@@ -2738,6 +2845,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						groupMessagesLoaded: nextLoaded,
 						hasMoreGroupMessages: nextHasMore,
 						draftsByTarget: nextDrafts,
+						uncertainSendsByTarget: nextUncertainSends,
+						lateConfirmedSendsByTarget: nextLateConfirmed,
 						unreadDividerMessageIdByTarget: nextDividers,
 						activeBotId: resolvedFallback,
 						activeTarget: nextTarget,
@@ -2817,12 +2926,22 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							shouldNotify = true;
 						}
 					}
+					const reconciled =
+						event.message.senderKind === "user" && event.message.clientMessageId
+							? reconcileUncertainSendsByIds(state, key, [event.message.clientMessageId])
+							: { matched: false };
 					return {
 						groupMessages: { ...state.groupMessages, [event.message.groupId]: nextList },
 						groupStreaming: nextGroupStreaming,
 						unreadCounts: nextUnread,
 						failedAttention: nextFailedAttention,
 						targetSummaries: nextSummaries,
+						...(reconciled.uncertainSendsByTarget
+							? { uncertainSendsByTarget: reconciled.uncertainSendsByTarget }
+							: {}),
+						...(reconciled.lateConfirmedSendsByTarget
+							? { lateConfirmedSendsByTarget: reconciled.lateConfirmedSendsByTarget }
+							: {}),
 					};
 				});
 				if (shouldNotify && preview) {
@@ -3041,6 +3160,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		failedAttention: {},
 		dismissedFailedRunIds: {},
 		draftsByTarget: {},
+		uncertainSendsByTarget: {},
+		lateConfirmedSendsByTarget: {},
 		unreadDividerMessageIdByTarget: {},
 		jumpToRunRequest: null,
 		targetSummaries: {},
@@ -3237,8 +3358,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 								[stored.baseUrl],
 								stored.token,
 								getConnectionAbortSignal(),
-								5_000,
-								3_000,
+								15_000,
+								10_000,
 							);
 							if (switchGen !== modeSwitchGeneration) return;
 							set({
@@ -3318,7 +3439,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			let committed = false;
 			let commitGen = -1;
 			const normalizedUrl = normalizeBaseUrl(baseUrl);
-			const pairSignal = combineAbortSignals(12_000, switchController?.signal);
+			const pairSignal = combineAbortSignals(30_000, switchController?.signal);
 			if (!hadLiveSession) {
 				set({
 					hostMode: mode,
@@ -3382,7 +3503,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					error: null,
 				});
 				void get().loadSavedRemoteHosts();
-				const wsOk = await connectSocket({ skipOpenSync: true, connectTimeoutMs: 10_000 });
+				const wsOk = await connectSocket({ skipOpenSync: true, connectTimeoutMs: 15_000 });
 				if (gen !== modeSwitchGeneration) return;
 				if (!wsOk) {
 					throw new Error(get().error || translate("bots.error.notConnected"));
@@ -3468,8 +3589,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					candidateUrls.length > 0 ? candidateUrls : [normalizeBaseUrl(selected.baseUrl)],
 					selected.token,
 					switchController?.signal,
-					6_500,
-					4_000,
+					15_000,
+					10_000,
 				);
 				if (pGen !== pendingSwitchGeneration || startModeGen !== modeSwitchGeneration) return;
 
@@ -3514,7 +3635,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				void get().loadSavedRemoteHosts();
 				const wsOk = await connectSocket({
 					skipOpenSync: true,
-					connectTimeoutMs: 10_000,
+					connectTimeoutMs: 15_000,
 					prefetchedTicket: probed.ticket,
 				});
 				if (gen !== modeSwitchGeneration) return;
@@ -3673,7 +3794,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				if (!connection) return;
 				try {
 					const data = await apiRequest<BotBootstrapSnapshot>(connection, "/api/bootstrap", {
-						timeoutMs: 12_000,
+						timeoutMs: 30_000,
 					});
 					if (gen !== modeSwitchGeneration || get().connection !== connection) return;
 					if (typeof data.latestSeq === "number" && data.latestSeq > lastEventSeq) {
@@ -3902,6 +4023,15 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			});
 		},
 
+		ackLateConfirmedSend: (key, nonce) => {
+			set(state => {
+				if (state.lateConfirmedSendsByTarget[key]?.nonce !== nonce) return {};
+				const copy = { ...state.lateConfirmedSendsByTarget };
+				delete copy[key];
+				return { lateConfirmedSendsByTarget: copy };
+			});
+		},
+
 		dismissFailedRun: (runId, key) => {
 			set(state => {
 				const nextFailed = { ...state.failedAttention };
@@ -3985,6 +4115,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					: payload;
 			const res = await apiRequest<{ bot: BotProfile; computer?: BotComputer }>(connection, "/api/bots", {
 				method: "POST",
+				timeoutMs: 180_000,
 				body: JSON.stringify(wirePayload),
 			});
 			if (gen !== modeSwitchGeneration || get().connection !== connection) return res.bot;
@@ -4224,6 +4355,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					}
 				}
 				const prevHasMore = state.hasMoreMessagesByBot[botId];
+				const reconciled = reconcileUncertainSendsByIds(
+					state,
+					key,
+					incoming
+						.filter(m => m.role === "user" && typeof m.clientMessageId === "string")
+						.map(m => m.clientMessageId!),
+				);
 				return {
 					messages: {
 						...state.messages,
@@ -4241,6 +4379,12 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						[botId]: prevHasMore === false ? false : incoming.length >= MESSAGE_PAGE_SIZE,
 					},
 					unreadDividerMessageIdByTarget: nextDividers,
+					...(reconciled.uncertainSendsByTarget
+						? { uncertainSendsByTarget: reconciled.uncertainSendsByTarget }
+						: {}),
+					...(reconciled.lateConfirmedSendsByTarget
+						? { lateConfirmedSendsByTarget: reconciled.lateConfirmedSendsByTarget }
+						: {}),
 				};
 			});
 			if (applied) {
@@ -4334,6 +4478,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					: {}),
 			}));
 			const wireAttachments = stripWireAttachments(attachments);
+			let requestDispatched = false;
 			try {
 				const bridge = getLocalBotsBridge();
 				if (!isRemoteTransport(get()) && bridge) {
@@ -4342,6 +4487,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				}
 				const connection = get().connection;
 				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				requestDispatched = true;
 				await apiRequest(connection, `/api/bots/${botId}/messages`, {
 					method: "POST",
 					timeoutMs: hasAttachments ? 120_000 : 30_000,
@@ -4353,6 +4499,25 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				});
 			} catch (error) {
 				if (gen === modeSwitchGeneration) {
+					const alreadyConfirmed = (get().messages[botId] ?? []).some(
+						m => !m.id.startsWith("optimistic:") && m.clientMessageId === clientMessageId,
+					);
+					if (alreadyConfirmed) {
+						set(state => {
+							const nextQueued = { ...state.optimisticQueuedIds };
+							delete nextQueued[optimisticId];
+							return {
+								messages: {
+									...state.messages,
+									[botId]: (state.messages[botId] ?? []).filter(m => m.id !== optimisticId),
+								},
+								optimisticQueuedIds: nextQueued,
+							};
+						});
+						return;
+					}
+					const recordUncertain = requestDispatched && isUncertainSendError(error);
+					const targetKey = `bot:${botId}`;
 					set(state => {
 						const nextQueued = { ...state.optimisticQueuedIds };
 						delete nextQueued[optimisticId];
@@ -4362,6 +4527,16 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 								[botId]: (state.messages[botId] ?? []).filter(m => m.id !== optimisticId),
 							},
 							optimisticQueuedIds: nextQueued,
+							...(recordUncertain
+								? {
+										uncertainSendsByTarget: appendUncertainSend(state.uncertainSendsByTarget, targetKey, {
+											clientMessageId,
+											text: trimmed,
+											attachmentIds: (attachments ?? []).map(att => att.id),
+											recordedAt: Date.now(),
+										}),
+									}
+								: {}),
 						};
 					});
 				}
@@ -4520,6 +4695,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					}
 				}
 				const prevHasMore = state.hasMoreGroupMessages[groupId];
+				const reconciled = reconcileUncertainSendsByIds(
+					state,
+					key,
+					incoming
+						.filter(m => m.senderKind === "user" && typeof m.clientMessageId === "string")
+						.map(m => m.clientMessageId!),
+				);
 				return {
 					groupMessages: {
 						...state.groupMessages,
@@ -4534,6 +4716,12 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						[groupId]: prevHasMore === false ? false : incoming.length >= GROUP_MESSAGE_PAGE_SIZE,
 					},
 					unreadDividerMessageIdByTarget: nextDividers,
+					...(reconciled.uncertainSendsByTarget
+						? { uncertainSendsByTarget: reconciled.uncertainSendsByTarget }
+						: {}),
+					...(reconciled.lateConfirmedSendsByTarget
+						? { lateConfirmedSendsByTarget: reconciled.lateConfirmedSendsByTarget }
+						: {}),
 				};
 			});
 			if (applied) {
@@ -4629,6 +4817,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				},
 			}));
 			const wireAttachments = stripWireAttachments(attachments);
+			let requestDispatched = false;
 			try {
 				const bridge = getLocalBotsBridge();
 				if (!isRemoteTransport(get()) && bridge) {
@@ -4637,6 +4826,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				}
 				const connection = get().connection;
 				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				requestDispatched = true;
 				await apiRequest(connection, `/api/groups/${groupId}/messages`, {
 					method: "POST",
 					timeoutMs: hasAttachments ? 120_000 : 30_000,
@@ -4648,11 +4838,35 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				});
 			} catch (error) {
 				if (gen === modeSwitchGeneration) {
+					const alreadyConfirmed = (get().groupMessages[groupId] ?? []).some(
+						m => !m.id.startsWith("optimistic:") && m.clientMessageId === clientMessageId,
+					);
+					if (alreadyConfirmed) {
+						set(state => ({
+							groupMessages: {
+								...state.groupMessages,
+								[groupId]: (state.groupMessages[groupId] ?? []).filter(m => m.id !== optimisticId),
+							},
+						}));
+						return;
+					}
+					const recordUncertain = requestDispatched && isUncertainSendError(error);
+					const targetKey = `group:${groupId}`;
 					set(state => ({
 						groupMessages: {
 							...state.groupMessages,
 							[groupId]: (state.groupMessages[groupId] ?? []).filter(m => m.id !== optimisticId),
 						},
+						...(recordUncertain
+							? {
+									uncertainSendsByTarget: appendUncertainSend(state.uncertainSendsByTarget, targetKey, {
+										clientMessageId,
+										text: trimmed,
+										attachmentIds: (attachments ?? []).map(att => att.id),
+										recordedAt: Date.now(),
+									}),
+								}
+							: {}),
 					}));
 				}
 				throw error;
@@ -4679,6 +4893,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				const res = await apiRequest<{ skills: BotSkillItem[] }>(
 					connection,
 					`/api/bots/${encodeURIComponent(targetBotId)}/skills`,
+					{ timeoutMs: 90_000 },
 				);
 				const skills = Array.isArray(res.skills) ? res.skills : [];
 				if (gen !== modeSwitchGeneration || get().connection !== connection) return skills;
@@ -5277,6 +5492,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				const res = await apiRequest<{ models: Array<{ id: string; provider: string; name?: string }> }>(
 					connection,
 					`/api/models${qs}`,
+					{ timeoutMs: 90_000 },
 				);
 				if (gen !== modeSwitchGeneration || reqSeq !== remoteModelsReqSeq || get().connection !== connection) {
 					return get().remoteModels;
@@ -5325,7 +5541,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						snap = await apiRequest<BotConnectorSnapshot>(
 							connection,
 							`/api/bots/${encodeURIComponent(targetBotId)}/connectors${qs ? `?${qs}` : ""}`,
-							{ timeoutMs: options?.refresh ? 120_000 : 60_000 },
+							{ timeoutMs: options?.refresh ? 330_000 : 120_000 },
 						);
 					} catch (error) {
 						if ((error as BotApiError | undefined)?.status === 404) {
@@ -5575,7 +5791,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			return await apiRequest<{ synced: string[]; errors: Array<{ botId: string; error: string }> }>(
 				connection,
 				"/api/sync-seed",
-				{ method: "POST", body: JSON.stringify(botId ? { botId } : {}) },
+				{ method: "POST", timeoutMs: 180_000, body: JSON.stringify(botId ? { botId } : {}) },
 			);
 		},
 
@@ -5652,6 +5868,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			if (!connection) throw new Error(translate("bots.error.notConnectedDocker"));
 			const res = await apiRequest<{ computer: BotComputer }>(connection, `/api/bots/${botId}/computer/start`, {
 				method: "POST",
+				timeoutMs: 180_000,
 			});
 			if (gen !== modeSwitchGeneration || get().connection !== connection) return res.computer;
 			set(state => ({
@@ -5666,6 +5883,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			if (!connection) throw new Error(translate("bots.error.notConnectedDocker"));
 			const res = await apiRequest<{ computer: BotComputer }>(connection, `/api/bots/${botId}/computer/stop`, {
 				method: "POST",
+				timeoutMs: 180_000,
 			});
 			if (gen !== modeSwitchGeneration || get().connection !== connection) return res.computer;
 			set(state => ({
@@ -5680,6 +5898,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			if (!connection) throw new Error(translate("bots.error.notConnectedDocker"));
 			const res = await apiRequest<{ computer: BotComputer }>(connection, `/api/bots/${botId}/computer/restart`, {
 				method: "POST",
+				timeoutMs: 180_000,
 			});
 			if (gen !== modeSwitchGeneration || get().connection !== connection) return res.computer;
 			set(state => ({
@@ -5696,7 +5915,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			const res = await apiRequest<{ computer: BotComputer }>(connection, `/api/bots/${botId}/computer/recreate`, {
 				method: "POST",
 				body: JSON.stringify({ pull }),
-				timeoutMs: pull ? 300_000 : 120_000,
+				timeoutMs: pull ? 480_000 : 200_000,
 			});
 			if (gen !== modeSwitchGeneration || get().connection !== connection) return res.computer;
 			set(state => ({
@@ -6046,7 +6265,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const baseUrl = state.connection.baseUrl;
 					let previousBootId: string | null = null;
 					try {
-						const preSignal = combineAbortSignals(5_000, upgradeSignal, getConnectionAbortSignal());
+						const preSignal = combineAbortSignals(10_000, upgradeSignal, getConnectionAbortSignal());
 						const preHealth = await fetch(`${baseUrl}/health`, preSignal ? { signal: preSignal } : undefined);
 						if (preHealth.ok) {
 							const preData = (await preHealth.json()) as { bootId?: string };
@@ -6061,7 +6280,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 
 					let fallThroughToSsh = false;
 					try {
-						const postSignal = combineAbortSignals(15_000, upgradeSignal, getConnectionAbortSignal());
+						const postSignal = combineAbortSignals(30_000, upgradeSignal, getConnectionAbortSignal());
 						const res = await fetch(`${baseUrl}/api/host/upgrade`, {
 							method: "POST",
 							headers: { authorization: `Bearer ${state.connection.token}` },
@@ -6082,7 +6301,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 								return { ok: false, status: "failed", message: errMsg };
 							} else if (data.ok && data.status === "restarting") {
 								// Wait until the upgraded process actually restarts (new bootId or observed down -> up).
+								// Require 2 consecutive unreachable polls before setting sawDown so a single
+								// high-latency tunnel blip never falsely marks the host as restarted.
 								let sawDown = false;
+								let consecutiveUnreachable = 0;
 								const waited = await abortableSleep(2500, upgradeSignal);
 								if (!waited || gen !== modeSwitchGeneration || upgradeSignal?.aborted) {
 									return { ok: false, status: "cancelled", message: translate("common.cancel") };
@@ -6094,7 +6316,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 									}
 									try {
 										const healthSignal = combineAbortSignals(
-											4_000,
+											10_000,
 											upgradeSignal,
 											getConnectionAbortSignal(),
 										);
@@ -6103,6 +6325,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 											healthSignal ? { signal: healthSignal } : undefined,
 										);
 										if (health.ok) {
+											consecutiveUnreachable = 0;
 											const hData = (await health.json().catch(() => ({}))) as { bootId?: string };
 											const bootChanged =
 												Boolean(previousBootId) && Boolean(hData.bootId) && hData.bootId !== previousBootId;
@@ -6117,13 +6340,15 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 												};
 											}
 										} else {
-											sawDown = true;
+											consecutiveUnreachable += 1;
+											if (consecutiveUnreachable >= 2) sawDown = true;
 										}
 									} catch {
 										if (upgradeSignal?.aborted || gen !== modeSwitchGeneration) {
 											return { ok: false, status: "cancelled", message: translate("common.cancel") };
 										}
-										sawDown = true;
+										consecutiveUnreachable += 1;
+										if (consecutiveUnreachable >= 2) sawDown = true;
 									}
 									const slept = await abortableSleep(2000, upgradeSignal);
 									if (!slept) {

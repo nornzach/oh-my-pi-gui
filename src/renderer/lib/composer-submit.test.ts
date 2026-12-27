@@ -714,6 +714,32 @@ describe("planComposerSubmit GUI-only routing", () => {
 		expect(omp.rpc.prompt).not.toHaveBeenCalled();
 		useSettingsStore.setState({ steeringTarget: "steer" });
 	});
+
+	it("surfaces an error toast when /precise <prompt> returns an unsuccessful RPC response", async () => {
+		const omp = installMockOmp();
+		useSessionStore.setState({ preciseModeEnabled: true });
+		omp.rpc.prompt.mockResolvedValueOnce({
+			type: "response",
+			command: "prompt",
+			success: false,
+			error: "provider unavailable",
+		});
+
+		const submit = planComposerSubmit({
+			message: "/precise inspect the lockfile",
+			images: [],
+			isStreaming: false,
+			mode: "prompt",
+			commands: [],
+		});
+		expect(submit.kind).toBe("handled");
+		await vi.waitFor(() => {
+			expect(omp.rpc.prompt).toHaveBeenCalledWith("inspect the lockfile");
+			const errorToast = useToastStore.getState().toasts.find(t => t.variant === "error");
+			expect(errorToast?.message).toBe("provider unavailable");
+		});
+		useSessionStore.setState({ preciseModeEnabled: false });
+	});
 });
 
 describe("settleComposerResponse", () => {

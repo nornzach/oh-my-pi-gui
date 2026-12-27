@@ -113,6 +113,7 @@ import {
 } from "../../shared/bot-risk";
 import { prepareRoutineProposal } from "../../shared/bot-routine-proposals";
 import type { ConversationSearchResponse, SessionInfo } from "../../shared/ipc-types";
+import { timeoutForCommand } from "../../shared/rpc-client";
 import {
 	type AgentSessionEvent,
 	BLOCKING_UI_METHODS,
@@ -1340,7 +1341,7 @@ export class LocalBotRuntime {
 
 	async listSkills(botId?: string): Promise<BotSkillItem[]> {
 		try {
-			const res = await this.#runOmpRpc({ type: "get_skills" }, 15_000, undefined, botId);
+			const res = await this.#runOmpRpc({ type: "get_skills" }, 60_000, undefined, botId);
 			if (!res.success || !res.data || typeof res.data !== "object") return [];
 			const rawSkills = (res.data as { skills?: unknown }).skills;
 			if (!Array.isArray(rawSkills)) return [];
@@ -1368,8 +1369,8 @@ export class LocalBotRuntime {
 		}
 	}
 
-	async runSidecarCommand(command: RpcCommand, botId?: string, timeoutMs = 20_000): Promise<RpcResponse> {
-		return await this.#runOmpRpc(command, timeoutMs, undefined, botId);
+	async runSidecarCommand(command: RpcCommand, botId?: string, timeoutMs?: number): Promise<RpcResponse> {
+		return await this.#runOmpRpc(command, timeoutMs ?? timeoutForCommand(command) ?? 30_000, undefined, botId);
 	}
 
 	answerViewCard(
@@ -1758,7 +1759,10 @@ export class LocalBotRuntime {
 		for (const entry of this.#sidecars.values()) {
 			if (entry.disposed || entry.sidecar === exclude) continue;
 			if (entry.sidecar.status === "ready" && entry.sidecar.rpcClient) {
-				reloads.push(entry.sidecar.rpcClient.command({ type: "reload_plugins" }, 20_000).catch(() => null));
+				const reloadCmd: RpcCommand = { type: "reload_plugins" };
+				reloads.push(
+					entry.sidecar.rpcClient.command(reloadCmd, timeoutForCommand(reloadCmd) ?? 180_000).catch(() => null),
+				);
 			}
 		}
 		if (exclude !== "gui" && this.#ompEcosystem?.reloadGuiSidecars) {
@@ -3388,7 +3392,9 @@ export class LocalBotRuntime {
 		if (cached.currentScope === scope && !wantsFresh) return true;
 		try {
 			if (cached.currentScope !== "routine" && cached.currentScope !== "handoff") {
-				const stateRes = await client.command({ type: "get_state" }, 5_000).catch(() => null);
+				const stateRes = await client
+					.command({ type: "get_state" }, timeoutForCommand({ type: "get_state" }) ?? 30_000)
+					.catch(() => null);
 				const data =
 					stateRes && stateRes.success !== false && stateRes.data && typeof stateRes.data === "object"
 						? (stateRes.data as Record<string, unknown>)
@@ -3406,9 +3412,10 @@ export class LocalBotRuntime {
 				// No known session file for this scope yet: recycle into this scope's isolated session dir so --continue only reads this scope (#5).
 				return false;
 			}
-			const switchRes = validPersisted
-				? await client.command({ type: "switch_session", sessionPath: validPersisted }, 10_000)
-				: await client.command({ type: "new_session" }, 10_000);
+			const switchCmd: RpcCommand = validPersisted
+				? { type: "switch_session", sessionPath: validPersisted }
+				: { type: "new_session" };
+			const switchRes = await client.command(switchCmd, timeoutForCommand(switchCmd) ?? 60_000);
 			if (switchRes && switchRes.success === false) return false;
 			cached.currentScope = scope;
 			if (scope === "chat") this.#freshSessionBots.delete(bot.id);
@@ -3588,7 +3595,9 @@ export class LocalBotRuntime {
 
 				const scopeSessions = new Map<string, string>();
 				if (!isEphemeral) {
-					const stateRes = await client.command({ type: "get_state" }, 5_000).catch(() => null);
+					const stateRes = await client
+						.command({ type: "get_state" }, timeoutForCommand({ type: "get_state" }) ?? 30_000)
+						.catch(() => null);
 					const data =
 						stateRes && stateRes.success !== false && stateRes.data && typeof stateRes.data === "object"
 							? (stateRes.data as Record<string, unknown>)
@@ -4199,7 +4208,9 @@ export class LocalBotRuntime {
 				const parsedOverride = parseQualifiedModel(queued.modelOverride);
 				if (parsedOverride) {
 					if (!previousModel) {
-						const stateRes = await client.command({ type: "get_state" }, 5_000).catch(() => null);
+						const stateRes = await client
+							.command({ type: "get_state" }, timeoutForCommand({ type: "get_state" }) ?? 30_000)
+							.catch(() => null);
 						const data = stateRes && stateRes.success !== false && isRecord(stateRes.data) ? stateRes.data : null;
 						const modelObj = isRecord(data?.model) ? data.model : null;
 						if (
@@ -4211,16 +4222,16 @@ export class LocalBotRuntime {
 							previousModel = { provider: modelObj.provider, modelId: modelObj.id };
 						}
 					}
-					await client
-						.command(
-							{ type: "set_model", provider: parsedOverride.provider, modelId: parsedOverride.modelId },
-							5_000,
-						)
-						.catch(() => null);
+					const setModelCmd: RpcCommand = {
+						type: "set_model",
+						provider: parsedOverride.provider,
+						modelId: parsedOverride.modelId,
+					};
+					await client.command(setModelCmd, timeoutForCommand(setModelCmd) ?? 30_000).catch(() => null);
 					appliedModelOverride = true;
 				}
 			}
-			const beforeRes = await client.command({ type: "get_session_stats" }, 3_000).catch(() => null);
+			const beforeRes = await client.command({ type: "get_session_stats" }, 30_000).catch(() => null);
 			if (beforeRes && beforeRes.success !== false) {
 				beforeStats = extractSessionStatsSample(beforeRes.data);
 			}
@@ -4254,7 +4265,7 @@ export class LocalBotRuntime {
 			}
 			const result = await done.promise;
 			if (runUsage && (runUsage.totalTokens === 0 || runUsage.costUsd === 0)) {
-				const afterRes = await client.command({ type: "get_session_stats" }, 3_000).catch(() => null);
+				const afterRes = await client.command({ type: "get_session_stats" }, 30_000).catch(() => null);
 				if (afterRes && afterRes.success !== false) {
 					runUsage.applySessionStatsDelta(beforeStats, extractSessionStatsSample(afterRes.data));
 				}
@@ -4264,8 +4275,13 @@ export class LocalBotRuntime {
 			if (appliedModelOverride) {
 				const restored = previousModel ?? (bot.model ? parseQualifiedModel(bot.model) : null);
 				if (restored && !cached.disposed) {
+					const restoreModelCmd: RpcCommand = {
+						type: "set_model",
+						provider: restored.provider,
+						modelId: restored.modelId,
+					};
 					const restoreRes = await client
-						.command({ type: "set_model", provider: restored.provider, modelId: restored.modelId }, 5_000)
+						.command(restoreModelCmd, timeoutForCommand(restoreModelCmd) ?? 30_000)
 						.catch(() => null);
 					if (!restoreRes || restoreRes.success === false) {
 						this.#staleSidecarBots.add(bot.id);

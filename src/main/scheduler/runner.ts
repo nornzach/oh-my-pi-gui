@@ -8,6 +8,7 @@
 
 import { APPROVAL_APPROVE, APPROVAL_DENY, isApprovalRequest, parseApprovalTitle } from "../../shared/approval-prompt";
 import type { FlagDenylist } from "../../shared/launch-profile";
+import { timeoutForCommand } from "../../shared/rpc-client";
 import {
 	type AgentSessionEvent,
 	BLOCKING_UI_METHODS,
@@ -51,6 +52,10 @@ import { renderTemplate } from "./template";
 
 const READY_TIMEOUT_MS = 90_000;
 const COMMAND_TIMEOUT_MS = 30_000;
+/** Generous budget for git commit hooks and worktree removal on large/Windows repos. */
+const GIT_MAINTENANCE_TIMEOUT_MS = 180_000;
+/** Bounded budget for post-cancel/post-timeout cleanup so cancellation settles promptly. */
+const POST_CANCEL_TIMEOUT_MS = 10_000;
 const ABORT_GRACE_MS = 10_000;
 const PROGRESS_THROTTLE_MS = 500;
 
@@ -234,6 +239,7 @@ class RunStop extends Error {
 		readonly state: RunEndState,
 		message: string,
 		readonly kind: RunErrorKind = "other",
+		readonly abortGraceTimedOut = false,
 	) {
 		super(message);
 	}
@@ -246,6 +252,7 @@ function waitForReady(sidecar: RunSidecar, signal: AbortSignal): Promise<void> {
 		() => finish(new RunStop("failed", "The agent did not start in time", "transient")),
 		READY_TIMEOUT_MS,
 	);
+	timer.unref?.();
 	const onStatus = (payload: SidecarStatusPayload) => {
 		if (payload.status === "ready") return finish();
 		const message = payload.message ?? "The agent could not start";
@@ -269,7 +276,11 @@ function waitForReady(sidecar: RunSidecar, signal: AbortSignal): Promise<void> {
 	return promise;
 }
 
-async function command<T>(sidecar: RunSidecar, cmd: RpcCommand, timeoutMs = COMMAND_TIMEOUT_MS): Promise<T> {
+async function command<T>(
+	sidecar: RunSidecar,
+	cmd: RpcCommand,
+	timeoutMs = timeoutForCommand(cmd) ?? COMMAND_TIMEOUT_MS,
+): Promise<T> {
 	const client = sidecar.rpcClient;
 	if (!client) throw new Error("The agent is not connected");
 	const response = await client.command(cmd, timeoutMs);
@@ -456,6 +467,9 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 				});
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
+				if (classifyRunError({ message }) === "transient") {
+					throw new RunStop("failed", `Could not create a worktree: ${message}`, "transient");
+				}
 				throw new RunStop("blocked_config", `Could not create a worktree: ${message}`, "config");
 			}
 			worktree = { ...created, removed: false, committed: false };
@@ -587,8 +601,28 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 				stop.state === "failed" ||
 				(stop.state === "blocked_config" && worktree !== undefined))
 		) {
-			await collect().catch(() => {});
-			await settleWorktree().catch(() => {});
+			const postStopBudgetMs =
+				stop.state === "cancelled" || stop.state === "timed_out" ? POST_CANCEL_TIMEOUT_MS : undefined;
+			const runWithBudget = async (work: Promise<void>, budgetMs?: number): Promise<void> => {
+				if (budgetMs === undefined) {
+					await work;
+					return;
+				}
+				const { promise: timeout, resolve: resolveTimeout } = Promise.withResolvers<void>();
+				const timer = setTimeout(resolveTimeout, budgetMs);
+				timer.unref?.();
+				try {
+					await Promise.race([work.catch(() => {}), timeout]);
+				} finally {
+					clearTimeout(timer);
+				}
+			};
+			// If the sidecar already timed out its abort grace window, it is likely
+			// unresponsive — skip `collect()` and go straight to bounded worktree settlement.
+			if (!stop.abortGraceTimedOut) {
+				await runWithBudget(collect(postStopBudgetMs), postStopBudgetMs).catch(() => {});
+			}
+			await runWithBudget(settleWorktree(postStopBudgetMs), postStopBudgetMs).catch(() => {});
 		}
 		return finish(stop.state, { message: stop.message, kind: stop.kind });
 	} finally {
@@ -601,10 +635,10 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 		}
 	}
 
-	async function collect(): Promise<void> {
+	async function collect(budgetMs?: number): Promise<void> {
 		const target = sidecar;
 		if (target?.status !== "ready") return;
-		const stats = await command<SessionStats>(target, { type: "get_session_stats" }).catch(() => null);
+		const stats = await command<SessionStats>(target, { type: "get_session_stats" }, budgetMs).catch(() => null);
 		if (stats) {
 			usage = { inputTokens: stats.tokens.input, outputTokens: stats.tokens.output, costUsd: stats.cost, turns };
 			if (!sessionPath && stats.sessionFile) sessionPath = stats.sessionFile;
@@ -613,7 +647,7 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 			hasUncommittedChanges = false;
 			hasSelfCommits = false;
 			const collected = new Set<string>();
-			const changes = await command<RpcGitChanges>(target, { type: "get_git_changes" }).catch(() => null);
+			const changes = await command<RpcGitChanges>(target, { type: "get_git_changes" }, budgetMs).catch(() => null);
 			if (changes?.isRepo) {
 				for (const file of changes.files) collected.add(file.path);
 				hasUncommittedChanges = changes.files.length > 0;
@@ -623,10 +657,11 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 			// committed files and `settleWorktree()` never loses committed task output!
 			const base = shellQuote(worktree.baseCwd);
 			const branch = shellQuote(worktree.branch);
+			const gitQueryTimeoutMs = budgetMs ?? COMMAND_TIMEOUT_MS;
 			const countRes = await bash(
 				target,
 				`git -C ${base} rev-list --count HEAD..${branch}`,
-				COMMAND_TIMEOUT_MS,
+				gitQueryTimeoutMs,
 			).catch(() => null);
 			const commitCount = countRes?.exitCode === 0 ? Number.parseInt(countRes.output.trim(), 10) : 0;
 			if (Number.isFinite(commitCount) && commitCount > 0) {
@@ -634,7 +669,7 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 				const diffRes = await bash(
 					target,
 					`git -C ${base} diff --name-only HEAD..${branch}`,
-					COMMAND_TIMEOUT_MS,
+					gitQueryTimeoutMs,
 				).catch(() => null);
 				if (diffRes?.exitCode === 0) {
 					for (const line of diffRes.output.split(/\r?\n/)) {
@@ -648,15 +683,16 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 	}
 
 	/** Commit a worktree's changes for review, or remove a worktree that changed nothing. */
-	async function settleWorktree(): Promise<void> {
+	async function settleWorktree(budgetMs?: number): Promise<void> {
 		const target = sidecar;
 		if (!target || !worktree || target.status !== "ready") return;
+		const gitOpTimeoutMs = budgetMs ?? GIT_MAINTENANCE_TIMEOUT_MS;
 		if (hasUncommittedChanges || (changedFiles.length > 0 && !hasSelfCommits)) {
 			const message = shellQuote(`omp task: ${clip(config.title, 60)} (run ${input.runId})`);
 			const result = await bash(
 				target,
 				`git add -A && (git commit -q -m ${message} || git -c user.name='omp scheduled task' -c user.email='omp-task@localhost' commit -q -m ${message})`,
-				COMMAND_TIMEOUT_MS,
+				gitOpTimeoutMs,
 			);
 			worktree = { ...worktree, committed: result.exitCode === 0 || hasSelfCommits };
 			return;
@@ -674,11 +710,26 @@ export async function executeRun(input: RunInput, deps: RunnerDeps): Promise<Run
 			target.off("hostToolCall", onHostTool);
 			target.dispose();
 			sidecar = null;
-			const code = await runMaintenanceScript(deps, worktree.baseCwd, worktreeRemovalScript(worktree, true));
-			if (code === 0) worktree = { ...worktree, removed: true };
+			const maintenanceAbort = budgetMs !== undefined ? new AbortController() : undefined;
+			const maintenanceTimer =
+				maintenanceAbort && budgetMs !== undefined
+					? setTimeout(() => maintenanceAbort.abort(), budgetMs)
+					: undefined;
+			maintenanceTimer?.unref?.();
+			try {
+				const code = await runMaintenanceScript(
+					deps,
+					worktree.baseCwd,
+					worktreeRemovalScript(worktree, true),
+					maintenanceAbort?.signal,
+				);
+				if (code === 0) worktree = { ...worktree, removed: true };
+			} finally {
+				if (maintenanceTimer !== undefined) clearTimeout(maintenanceTimer);
+			}
 			return;
 		}
-		const result = await bash(target, removalScript, COMMAND_TIMEOUT_MS);
+		const result = await bash(target, removalScript, gitOpTimeoutMs);
 		if (result.exitCode === 0) worktree = { ...worktree, removed: true };
 	}
 }
@@ -724,8 +775,9 @@ function promptAndWait(
 		// Give the agent a moment to write its abort; then stop waiting regardless.
 		graceTimer = setTimeout(() => {
 			cleanup();
-			reject(reason);
+			reject(new RunStop(reason.state, reason.message, reason.kind, true));
 		}, ABORT_GRACE_MS);
+		graceTimer.unref?.();
 	}
 
 	function onFrame(frame: Record<string, unknown>) {
@@ -802,22 +854,32 @@ function promptAndWait(
  * cleanup after the run's own sidecar is gone (rejected worktrees, sweeps).
  * Resolves the exit code, or null when the sidecar could not start.
  */
-export async function runMaintenanceScript(deps: RunnerDeps, cwd: string, script: string): Promise<number | null> {
+export async function runMaintenanceScript(
+	deps: RunnerDeps,
+	cwd: string,
+	script: string,
+	signal?: AbortSignal,
+): Promise<number | null> {
+	if (signal?.aborted) return null;
 	if (!(await deps.cwdExists(cwd))) return null;
+	if (signal?.aborted) return null;
 	const sidecar = deps.createSidecar({
 		cwd,
 		flags: runPolicyFlags("read_only", null),
 		deny: { names: RUN_DENIED_FLAGS, withValue: RUN_DENIED_FLAGS_WITH_VALUE },
 	});
 	const controller = new AbortController();
+	const onAbort = () => controller.abort();
+	signal?.addEventListener("abort", onAbort, { once: true });
 	try {
 		sidecar.start();
 		await waitForReady(sidecar, controller.signal);
-		const result = await bash(sidecar, script, COMMAND_TIMEOUT_MS);
+		const result = await bash(sidecar, script, GIT_MAINTENANCE_TIMEOUT_MS, controller.signal);
 		return result.exitCode ?? null;
 	} catch {
 		return null;
 	} finally {
+		signal?.removeEventListener("abort", onAbort);
 		sidecar.dispose();
 	}
 }

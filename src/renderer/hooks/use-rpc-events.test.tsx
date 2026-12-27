@@ -20,9 +20,11 @@ import type {
 	ExtensionErrorFrame,
 	ModelCatalogUpdateFrame,
 	PromptResultFrame,
+	RpcBtwFrame,
 	RpcCommand,
 	RpcResponse,
 	SessionInfoUpdateFrame,
+	SubagentFrame,
 	TodoPhase,
 } from "../../shared/rpc-types";
 import { TurnStatusRow } from "../components/chat/ChatStream";
@@ -42,7 +44,13 @@ import { useTodoStore } from "../stores/todo";
 import { type ToolsStore, useToolsStore } from "../stores/tools";
 import { useTranscriptFocusStore } from "../stores/transcript-focus";
 import { useUiStore } from "../stores/ui";
-import { hydrateSession, hydrateTabSession, useRpcEvents } from "./use-rpc-events";
+import {
+	clearPendingSlashCommand,
+	hydrateSession,
+	hydrateTabSession,
+	recordPendingSlashCommand,
+	useRpcEvents,
+} from "./use-rpc-events";
 
 const { document, window, Event, CustomEvent, HTMLElement, Node } = parseHTML("<html><body></body></html>");
 
@@ -207,6 +215,11 @@ function installMockOmp(): {
 
 type TabBatchHandler = (events: AgentSessionEvent[], tabId: string) => void;
 type TabSidecarStatusHandler = (payload: IpcSidecarStatusPayload, tabId: string) => void;
+type TabCommandOutputHandler = (frame: CommandOutputFrame, tabId: string) => void;
+type TabSessionInfoHandler = (frame: SessionInfoUpdateFrame, tabId: string) => void;
+type TabBtwHandler = (frame: RpcBtwFrame, tabId: string) => void;
+type TabPromptResultHandler = (frame: PromptResultFrame, tabId: string) => void;
+type TabSubagentHandler = (frame: SubagentFrame, tabId: string) => void;
 
 /**
  * Tab-routed variant of the legacy harness above: the modern preload exposes
@@ -216,11 +229,21 @@ type TabSidecarStatusHandler = (payload: IpcSidecarStatusPayload, tabId: string)
 function installTabRoutedMockOmp(): {
 	emitTabBatch: TabBatchHandler;
 	emitTabStatus: TabSidecarStatusHandler;
+	emitTabCommandOutput: TabCommandOutputHandler;
+	emitTabSessionInfo: TabSessionInfoHandler;
+	emitTabBtwFrame: TabBtwHandler;
+	emitTabPromptResult: TabPromptResultHandler;
+	emitTabSubagentFrame: TabSubagentHandler;
 	notify: Mock<(title: string, body: string) => void>;
 	commandForTab: Mock<(tabId: string, command: RpcCommand) => Promise<RpcResponse>>;
 } {
 	let tabBatchHandler: TabBatchHandler = () => {};
 	let tabStatusHandler: TabSidecarStatusHandler = () => {};
+	let tabCommandOutputHandler: TabCommandOutputHandler = () => {};
+	let tabSessionInfoHandler: TabSessionInfoHandler = () => {};
+	let tabBtwHandler: TabBtwHandler = () => {};
+	let tabPromptResultHandler: TabPromptResultHandler = () => {};
+	let tabSubagentHandler: TabSubagentHandler = () => {};
 	const commandForTab = vi.fn(async (_tabId: string, command: RpcCommand): Promise<RpcResponse> => {
 		switch (command.type) {
 			case "get_state":
@@ -277,13 +300,29 @@ function installTabRoutedMockOmp(): {
 				tabStatusHandler = callback;
 				return () => {};
 			}),
-			onTabSubagentFrame: noopSub,
+			onTabSubagentFrame: vi.fn((callback: TabSubagentHandler) => {
+				tabSubagentHandler = callback;
+				return () => {};
+			}),
 			onTabModelCatalogUpdate: noopSub,
 			onTabConfigUpdate: noopSub,
 			onExtensionUi: noopSub,
-			onTabPromptResult: noopSub,
-			onTabCommandOutput: noopSub,
-			onTabSessionInfoUpdate: noopSub,
+			onTabPromptResult: vi.fn((callback: TabPromptResultHandler) => {
+				tabPromptResultHandler = callback;
+				return () => {};
+			}),
+			onTabCommandOutput: vi.fn((callback: TabCommandOutputHandler) => {
+				tabCommandOutputHandler = callback;
+				return () => {};
+			}),
+			onTabSessionInfoUpdate: vi.fn((callback: TabSessionInfoHandler) => {
+				tabSessionInfoHandler = callback;
+				return () => {};
+			}),
+			onTabBtwFrame: vi.fn((callback: TabBtwHandler) => {
+				tabBtwHandler = callback;
+				return () => {};
+			}),
 			onTabExtensionError: noopSub,
 		},
 		sidecar: { getStatus: vi.fn(async () => ({ status: "ready", cwd: "/tmp" })) },
@@ -295,6 +334,11 @@ function installTabRoutedMockOmp(): {
 	return {
 		emitTabBatch: (events, tabId) => tabBatchHandler(events, tabId),
 		emitTabStatus: (payload, tabId) => tabStatusHandler(payload, tabId),
+		emitTabCommandOutput: (frame, tabId) => tabCommandOutputHandler(frame, tabId),
+		emitTabSessionInfo: (frame, tabId) => tabSessionInfoHandler(frame, tabId),
+		emitTabBtwFrame: (frame, tabId) => tabBtwHandler(frame, tabId),
+		emitTabPromptResult: (frame, tabId) => tabPromptResultHandler(frame, tabId),
+		emitTabSubagentFrame: (frame, tabId) => tabSubagentHandler(frame, tabId),
 		notify,
 		commandForTab,
 	};
@@ -2754,5 +2798,312 @@ describe("sidecar crash recovery visibility (#108)", () => {
 					item.message?.includes("~/.omp/logs/"),
 			),
 		).toBe(true);
+	});
+});
+
+describe("late-settlement reconciliation and heartbeat redundancy (#147)", () => {
+	it("auto-reconciles an uncertain /wt submission when command_output arrives late and clears the untouched draft", async () => {
+		const { emitTabCommandOutput } = installTabRoutedMockOmp();
+		seedReadyTab("t-wt");
+		const composer = sessionRuntimeStore<ComposerStore>("t-wt", "composer")!;
+		await mount(<RpcEventsProbe />);
+		await flush();
+
+		recordPendingSlashCommand("t-wt", "/wt");
+		composer.getState().setDraft("/wt");
+		composer.getState().markSubmissionUncertain({ text: "/wt", wireText: "/wt", isSlash: true });
+
+		await act(async () => {
+			emitTabCommandOutput({ type: "command_output", text: "Moved to worktree /tmp/wt on branch wt/1." }, "t-wt");
+		});
+		await flush();
+
+		expect(composer.getState().submissionUncertain).toBe(false);
+		expect(composer.getState().draft).toBe("");
+		const messages = sessionRuntimeStore<MessagesStore>("t-wt", "messages")!.getState().messages;
+		const cmdMsg = messages.find(msg => msg.role === "custom" && msg.customType === "command");
+		expect(cmdMsg?.details).toEqual({ command: "/wt" });
+		clearPendingSlashCommand("t-wt");
+	});
+
+	it("preserves user edits when reconciling an uncertain slash submission", async () => {
+		const { emitTabCommandOutput } = installTabRoutedMockOmp();
+		seedReadyTab("t-wt-edited");
+		const composer = sessionRuntimeStore<ComposerStore>("t-wt-edited", "composer")!;
+		await mount(<RpcEventsProbe />);
+		await flush();
+
+		composer.getState().markSubmissionUncertain({ text: "/wt", wireText: "/wt", isSlash: true });
+		composer.getState().setDraft("follow-up prompt I typed while waiting");
+
+		await act(async () => {
+			emitTabCommandOutput({ type: "command_output", text: "Moved to worktree /tmp/wt." }, "t-wt-edited");
+		});
+		await flush();
+
+		expect(composer.getState().submissionUncertain).toBe(false);
+		expect(composer.getState().draft).toBe("follow-up prompt I typed while waiting");
+	});
+
+	it("auto-reconciles an uncertain normal prompt only when a matching user message arrives", async () => {
+		const { emitTabBatch } = installTabRoutedMockOmp();
+		seedReadyTab("t-prompt");
+		const composer = sessionRuntimeStore<ComposerStore>("t-prompt", "composer")!;
+		await mount(<RpcEventsProbe />);
+		await flush();
+
+		composer.getState().setDraft("ship the fix");
+		composer.getState().markSubmissionUncertain({ text: "ship the fix", wireText: "ship the fix", isSlash: false });
+
+		await act(async () => {
+			emitTabBatch(
+				[{ type: "message_start", message: { role: "user", content: "unrelated message", timestamp: 1 } }],
+				"t-prompt",
+			);
+		});
+		expect(composer.getState().submissionUncertain).toBe(true);
+		expect(composer.getState().draft).toBe("ship the fix");
+
+		await act(async () => {
+			emitTabBatch(
+				[{ type: "message_start", message: { role: "user", content: "ship the fix", timestamp: 2 } }],
+				"t-prompt",
+			);
+		});
+		expect(composer.getState().submissionUncertain).toBe(false);
+		expect(composer.getState().draft).toBe("");
+	});
+
+	it("tolerates a single transient heartbeat timeout and only surfaces sidecarNoResponse on consecutive failures", async () => {
+		const { emitTabStatus } = installTabRoutedMockOmp();
+		seedReadyTab("t-hb");
+		await mount(<RpcEventsProbe heartbeatMs={25} />);
+		emitTabStatus({ status: "ready", cwd: "/alpha" }, "t-hb");
+		await flush();
+
+		let calls = 0;
+		vi.spyOn(window.omp.rpc, "getState").mockImplementation(async () => {
+			calls += 1;
+			// 1st probe fails transiently; 2nd succeeds; 3rd & 4th fail consecutively.
+			if (calls === 2) return settledState({});
+			return { type: "response", command: "get_state", success: false, error: "RPC timeout (30000ms): get_state" };
+		});
+
+		await act(async () => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setTimeout(resolve, 35);
+			await promise;
+		});
+		expect(calls).toBeGreaterThanOrEqual(1);
+		if (calls === 1) {
+			expect(useUiStore.getState().sidecarError).toBeNull();
+		}
+
+		await act(async () => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setTimeout(resolve, 140);
+			await promise;
+		});
+		expect(calls).toBeGreaterThanOrEqual(4);
+		expect(useUiStore.getState().sidecarError).toBe(translate("events.sidecarNoResponse"));
+	});
+
+	it("suppresses heartbeat false alarms while an in-flight long RPC or composer send is active", async () => {
+		const { emitTabStatus, commandForTab } = installTabRoutedMockOmp();
+		seedReadyTab("t-hb-long");
+		await mount(<RpcEventsProbe heartbeatMs={20} />);
+		emitTabStatus({ status: "ready", cwd: "/alpha" }, "t-hb-long");
+		await flush();
+
+		const longGate = Promise.withResolvers<RpcResponse>();
+		const original = commandForTab.getMockImplementation()!;
+		commandForTab.mockImplementation((tabId, cmd) =>
+			cmd.type === "worktree_create" ? longGate.promise : original(tabId, cmd),
+		);
+		const longRpc = sessionRuntime("t-hb-long")!.command({ type: "worktree_create", name: "feat" });
+
+		let probeCalls = 0;
+		vi.spyOn(window.omp.rpc, "getState").mockImplementation(async () => {
+			probeCalls += 1;
+			return { type: "response", command: "get_state", success: false, error: "RPC timeout (30000ms): get_state" };
+		});
+
+		await act(async () => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setTimeout(resolve, 90);
+			await promise;
+		});
+		expect(probeCalls).toBeGreaterThanOrEqual(2);
+		expect(useUiStore.getState().sidecarError).toBeNull();
+
+		longGate.resolve(success({}));
+		await longRpc;
+	});
+
+	it("resets consecutive heartbeat failures when live non-batch frames arrive", async () => {
+		const { emitTabStatus, emitTabBtwFrame } = installTabRoutedMockOmp();
+		seedReadyTab("t-hb-live");
+		await mount(<RpcEventsProbe heartbeatMs={30} />);
+		emitTabStatus({ status: "ready", cwd: "/alpha" }, "t-hb-live");
+		await flush();
+
+		let probeCalls = 0;
+		vi.spyOn(window.omp.rpc, "getState").mockImplementation(async () => {
+			probeCalls += 1;
+			// Emit a live btw frame after failure #1 so the failure counter resets before failure #2.
+			if (probeCalls === 1) {
+				setTimeout(() => {
+					emitTabBtwFrame({ type: "btw_aside_delta", asideId: "a1", delta: "tick" }, "t-hb-live");
+				}, 5);
+			}
+			return { type: "response", command: "get_state", success: false, error: "timeout" };
+		});
+
+		await act(async () => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setTimeout(resolve, 75);
+			await promise;
+		});
+		expect(probeCalls).toBe(2);
+		expect(useUiStore.getState().sidecarError).toBeNull();
+	});
+
+	it("reconciles compact, aside, bash, eval, agent_start, session_info cwd updates, and hydrated ground truth", async () => {
+		const { emitTabBatch, emitTabBtwFrame, emitTabSessionInfo, emitTabCommandOutput, commandForTab } =
+			installTabRoutedMockOmp();
+		seedReadyTab("t-reconcile");
+		const composer = sessionRuntimeStore<ComposerStore>("t-reconcile", "composer")!;
+		const session = sessionRuntimeStore<SessionStore>("t-reconcile", "session")!;
+		session.setState({ cwd: "/repo" });
+		await mount(<RpcEventsProbe />);
+		await flush();
+
+		// 1. manual_compaction_start reconciles compact
+		composer.getState().setDraft("/compact");
+		composer.getState().markSubmissionUncertain({ text: "/compact", kind: "compact" });
+		await act(async () => {
+			emitTabBatch([{ type: "manual_compaction_start", mode: "compact" }], "t-reconcile");
+		});
+		expect(composer.getState().submissionUncertain).toBe(false);
+		expect(composer.getState().draft).toBe("");
+
+		// 2. btw_aside reconciles aside
+		composer.getState().setDraft("side check");
+		composer.getState().markSubmissionUncertain({ text: "side check", wireText: "side check", kind: "aside" });
+		await act(async () => {
+			emitTabBtwFrame(
+				{
+					type: "btw_aside",
+					aside: { id: "a1", question: "side check", answer: "", status: "running" },
+				},
+				"t-reconcile",
+			);
+		});
+		expect(composer.getState().submissionUncertain).toBe(false);
+		expect(composer.getState().draft).toBe("");
+
+		// 3. bashExecution & pythonExecution message_start reconcile bash / eval
+		composer.getState().setDraft("!ls");
+		composer.getState().markSubmissionUncertain({ text: "!ls", wireText: "ls", kind: "bash" });
+		await act(async () => {
+			emitTabBatch(
+				[{ type: "message_start", message: { role: "bashExecution", command: "ls", timestamp: 1 } }],
+				"t-reconcile",
+			);
+		});
+		expect(composer.getState().submissionUncertain).toBe(false);
+
+		composer.getState().setDraft("$ 1+1");
+		composer.getState().markSubmissionUncertain({ text: "$ 1+1", wireText: "1+1", kind: "eval" });
+		await act(async () => {
+			emitTabBatch(
+				[{ type: "message_end", message: { role: "pythonExecution", code: "1+1", timestamp: 2 } }],
+				"t-reconcile",
+			);
+		});
+		expect(composer.getState().submissionUncertain).toBe(false);
+
+		// 4. agent_start reconciles resume
+		composer.getState().setDraft(".");
+		composer.getState().markSubmissionUncertain({ text: ".", kind: "resume" });
+		await act(async () => {
+			emitTabBatch([{ type: "agent_start" }], "t-reconcile");
+		});
+		expect(composer.getState().submissionUncertain).toBe(false);
+
+		// 5. session_info_update applies cwd & sessionFile, reconciles cwd_changed, and triggers hydration
+		composer.getState().setDraft("/wt feat");
+		composer.getState().markSubmissionUncertain({ text: "/wt feat", kind: "slash", originCwd: "/repo" });
+		const baseImpl = commandForTab.getMockImplementation()!;
+		commandForTab.mockImplementation((tabId, cmd) =>
+			cmd.type === "get_state"
+				? Promise.resolve(
+						success({
+							sessionId: "s1",
+							sessionName: null,
+							sessionFile: "/sessions/moved.jsonl",
+							cwd: "/repo-wt",
+							isStreaming: false,
+							isCompacting: false,
+							contextUsage: null,
+							messageCount: 0,
+							queuedMessageCount: 0,
+							planModeEnabled: false,
+							todoPhases: [],
+						}),
+					)
+				: baseImpl(tabId, cmd),
+		);
+		commandForTab.mockClear();
+		await act(async () => {
+			emitTabSessionInfo(
+				{ type: "session_info_update", cwd: "/repo-wt", sessionFile: "/sessions/moved.jsonl" },
+				"t-reconcile",
+			);
+		});
+		await flush();
+		expect(session.getState().cwd).toBe("/repo-wt");
+		expect(session.getState().sessionFile).toBe("/sessions/moved.jsonl");
+		expect(composer.getState().submissionUncertain).toBe(false);
+		expect(commandForTab.mock.calls.some(([, c]) => c.type === "get_state")).toBe(true);
+
+		// 6. Relocation command_output hydrates even when submission was NOT uncertain
+		commandForTab.mockClear();
+		await act(async () => {
+			emitTabCommandOutput({ type: "command_output", text: "Moved session to /other/path" }, "t-reconcile");
+		});
+		await flush();
+		expect(commandForTab.mock.calls.some(([, c]) => c.type === "get_state")).toBe(true);
+
+		// 7. hydrateTabSession reconciles uncertain prompt against hydrated trailing transcript
+		const original = commandForTab.getMockImplementation()!;
+		commandForTab.mockImplementation((tabId, cmd) => {
+			if (cmd.type === "get_transcript_page") {
+				return Promise.resolve(
+					success({
+						messages: [
+							{ role: "user", entryId: "u-hydrated", content: "hydrated prompt", timestamp: 10 },
+							{
+								role: "assistant",
+								entryId: "a-hydrated",
+								content: [{ type: "text", text: "reply" }],
+								timestamp: 11,
+							},
+						],
+						totalMessages: 2,
+					}),
+				);
+			}
+			return original(tabId, cmd);
+		});
+		composer.getState().setDraft("hydrated prompt");
+		composer.getState().markSubmissionUncertain({
+			text: "hydrated prompt",
+			wireText: "hydrated prompt",
+			kind: "prompt",
+		});
+		await hydrateTabSession("t-reconcile");
+		expect(composer.getState().submissionUncertain).toBe(false);
+		expect(composer.getState().draft).toBe("");
 	});
 });

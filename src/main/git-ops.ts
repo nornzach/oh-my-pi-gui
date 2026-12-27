@@ -15,7 +15,9 @@ import { shellSpawnEnv } from "./shell-env";
 import { resolveWithin } from "./workspace-paths";
 
 const execFileAsync = promisify(execFile);
-const GIT_TIMEOUT_MS = 25_000;
+const GIT_TIMEOUT_MS = 60_000;
+const GIT_HOOK_TIMEOUT_MS = 120_000;
+const GIT_SYNC_TIMEOUT_MS = 180_000;
 const GIT_MAX_BUFFER = 8 * 1024 * 1024;
 const STASH_REF_RE = /^stash@\{\d+\}$/;
 
@@ -31,12 +33,14 @@ async function runGit(
 	cwd: string,
 	args: string[],
 	proxyEnv?: () => Promise<Record<string, string>>,
+	timeoutMs = GIT_TIMEOUT_MS,
 ): Promise<{ stdout: string; stderr: string }> {
 	const result = await execFileAsync("git", args, {
 		cwd,
-		timeout: GIT_TIMEOUT_MS,
+		timeout: timeoutMs,
 		maxBuffer: GIT_MAX_BUFFER,
 		env: await gitEnv(proxyEnv),
+		windowsHide: true,
 	});
 	return { stdout: result.stdout, stderr: result.stderr };
 }
@@ -281,7 +285,7 @@ export async function gitCommit(cwd: string | null, message: string, amend?: boo
 		if (amend) args.push("--amend");
 		if (trimmed) args.push("-m", trimmed);
 		else args.push("--no-edit");
-		const { stdout } = await runGit(repoRoot, args);
+		const { stdout } = await runGit(repoRoot, args, undefined, GIT_SYNC_TIMEOUT_MS);
 		return { ok: true, output: stdout.trim() };
 	} catch (cause) {
 		return { ok: false, error: errorMessage(cause) };
@@ -298,7 +302,7 @@ export async function gitCheckoutBranch(cwd: string | null, branch: string, crea
 		// Validate branch syntax before switching so ambiguous pathspecs cannot overwrite files.
 		await runGit(repoRoot, ["check-ref-format", "--branch", trimmed]);
 		const args = create ? ["switch", "-c", trimmed] : ["switch", trimmed];
-		const { stdout, stderr } = await runGit(repoRoot, args);
+		const { stdout, stderr } = await runGit(repoRoot, args, undefined, GIT_HOOK_TIMEOUT_MS);
 		return { ok: true, output: (stdout || stderr).trim() };
 	} catch (cause) {
 		return { ok: false, error: errorMessage(cause) };
@@ -334,7 +338,7 @@ export async function gitStash(
 			return { ok: false, error: "Invalid stash action" };
 	}
 	try {
-		const { stdout, stderr } = await runGit(repoRoot, args);
+		const { stdout, stderr } = await runGit(repoRoot, args, undefined, GIT_HOOK_TIMEOUT_MS);
 		return { ok: true, output: (stdout || stderr).trim() };
 	} catch (cause) {
 		return { ok: false, error: errorMessage(cause) };
@@ -364,7 +368,7 @@ export async function gitSync(
 			return { ok: false, error: "Invalid sync action" };
 	}
 	try {
-		const { stdout, stderr } = await runGit(repoRoot, args, proxyEnv);
+		const { stdout, stderr } = await runGit(repoRoot, args, proxyEnv, GIT_SYNC_TIMEOUT_MS);
 		return { ok: true, output: (stdout || stderr).trim() };
 	} catch (cause) {
 		return { ok: false, error: errorMessage(cause) };

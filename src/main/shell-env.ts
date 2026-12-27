@@ -23,7 +23,10 @@ import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 
-const PROBE_TIMEOUT_MS = 4_000;
+const PROBE_TIMEOUT_MS = 10_000;
+const PROBE_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
+/** Cooldown after a failed/timed-out probe: return fallback immediately, then retry later. */
+export const SHELL_ENV_RETRY_COOLDOWN_MS = 60_000;
 const BEGIN = "__OMP_ENV_BEGIN__";
 const END = "__OMP_ENV_END__";
 
@@ -63,53 +66,70 @@ export interface LoginShellEnv {
 const PROBE_FAILED: LoginShellEnv = { env: {}, path: null, editor: null };
 
 let cached: LoginShellEnv | undefined;
+let retryAfter = 0;
 let inFlight: Promise<LoginShellEnv> | undefined;
 
 /** Test seam: drop the cached probe so a stubbed SHELL/HOME takes effect. */
 export function resetLoginShellEnvCache(): void {
 	cached = undefined;
+	retryAfter = 0;
 	inFlight = undefined;
 }
 
 /** Probe `$SHELL -ilc 'env'` once and cache; on failure every field is empty. */
-export function resolveLoginShellEnv(): Promise<LoginShellEnv> {
+export function resolveLoginShellEnv(options?: { timeoutMs?: number }): Promise<LoginShellEnv> {
 	if (cached) return Promise.resolve(cached);
-	if (inFlight) return inFlight;
 	// Windows has no login-shell probe. Keep the inherited environment and add
 	// the well-known per-user tool directories through fallbackBinDirs().
 	if (process.platform === "win32") {
 		cached = PROBE_FAILED;
 		return Promise.resolve(PROBE_FAILED);
 	}
+	if (Date.now() < retryAfter) return Promise.resolve(PROBE_FAILED);
+	if (inFlight) return inFlight;
 	const { promise, resolve } = Promise.withResolvers<LoginShellEnv>();
 	inFlight = promise;
-	const finish = (env: LoginShellEnv) => {
+	const succeed = (env: LoginShellEnv) => {
 		cached = env;
+		retryAfter = 0;
 		inFlight = undefined;
 		resolve(env);
 	};
+	const fail = () => {
+		// Never permanently cache a probe timeout/failure: return fallback immediately
+		// while cooling down before allowing a fresh probe on later spawns.
+		retryAfter = Date.now() + SHELL_ENV_RETRY_COOLDOWN_MS;
+		inFlight = undefined;
+		resolve(PROBE_FAILED);
+	};
 	const shell = process.env.SHELL || "/bin/zsh";
+	const timeout = options?.timeoutMs ?? PROBE_TIMEOUT_MS;
 	// `command` bypasses rc aliases; markers isolate rc chatter.
 	const script = `command printf '%s\\n' '${BEGIN}'; command env; command printf '%s\\n' '${END}'`;
-	execFile(shell, ["-ilc", script], { timeout: PROBE_TIMEOUT_MS }, (error, stdout) => {
-		if (error) return finish(PROBE_FAILED);
-		const begin = stdout.indexOf(BEGIN);
-		const end = stdout.lastIndexOf(END);
-		if (begin === -1 || end < begin) return finish(PROBE_FAILED);
-		const env: Record<string, string> = {};
-		for (const line of stdout.slice(begin + BEGIN.length, end).split("\n")) {
-			const eq = line.indexOf("=");
-			if (eq <= 0) continue;
-			env[line.slice(0, eq)] = line.slice(eq + 1);
-		}
-		const path = env.PATH?.trim() ?? "";
-		const editor = env.VISUAL?.trim() || env.EDITOR?.trim() || "";
-		finish({
-			env,
-			path: path.length > 0 ? path : null,
-			editor: editor.length > 0 ? editor : null,
-		});
-	});
+	execFile(
+		shell,
+		["-ilc", script],
+		{ timeout, killSignal: "SIGKILL", maxBuffer: PROBE_MAX_BUFFER_BYTES },
+		(error, stdout) => {
+			if (error) return fail();
+			const begin = stdout.indexOf(BEGIN);
+			const end = stdout.lastIndexOf(END);
+			if (begin === -1 || end < begin) return fail();
+			const env: Record<string, string> = {};
+			for (const line of stdout.slice(begin + BEGIN.length, end).split("\n")) {
+				const eq = line.indexOf("=");
+				if (eq <= 0) continue;
+				env[line.slice(0, eq)] = line.slice(eq + 1);
+			}
+			const path = env.PATH?.trim() ?? "";
+			const editor = env.VISUAL?.trim() || env.EDITOR?.trim() || "";
+			succeed({
+				env,
+				path: path.length > 0 ? path : null,
+				editor: editor.length > 0 ? editor : null,
+			});
+		},
+	);
 	return promise;
 }
 
@@ -125,11 +145,16 @@ function compareVersionDirs(a: string, b: string): number {
 }
 
 /** Existing well-known user bin dirs, used when the shell probe fails. */
-function fallbackBinDirs(): string[] {
+export function fallbackBinDirs(platform: NodeJS.Platform = process.platform): string[] {
 	const home = homedir();
-	if (process.platform === "win32") {
+	if (platform === "win32") {
 		const local = process.env.LOCALAPPDATA || join(home, "AppData", "Local");
 		const roaming = process.env.APPDATA || join(home, "AppData", "Roaming");
+		const programFiles = process.env.ProgramFiles || "C:\\Program Files";
+		const programFilesX86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+		const programData = process.env.ProgramData || "C:\\ProgramData";
+		const scoopRoot = process.env.SCOOP || join(home, "scoop");
+		const voltaHome = process.env.VOLTA_HOME || join(local, "Volta");
 		return [
 			join(home, ".bun", "bin"),
 			join(home, ".cargo", "bin"),
@@ -137,6 +162,13 @@ function fallbackBinDirs(): string[] {
 			join(local, "Programs", "bun"),
 			join(roaming, "npm"),
 			join(local, "Microsoft", "WindowsApps"),
+			join(programFiles, "Git", "cmd"),
+			join(programFilesX86, "Git", "cmd"),
+			join(local, "Programs", "Git", "cmd"),
+			join(programFiles, "GitHub CLI"),
+			join(scoopRoot, "shims"),
+			join(voltaHome, "bin"),
+			join(programData, "chocolatey", "bin"),
 		].filter(dir => existsSync(dir));
 	}
 	const candidates = [

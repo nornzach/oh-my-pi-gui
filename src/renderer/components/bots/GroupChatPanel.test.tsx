@@ -794,4 +794,92 @@ describe("GroupChatPanel audit & regression fixes", () => {
 			vi.useRealTimers();
 		}
 	});
+
+	it("clears auto-restored group draft and error banner on late WS confirmation only when unedited", async () => {
+		const targetKey = `group:${baseGroup.id}`;
+		const sendGroupMessage = vi.fn(async () => {
+			throw new TypeError("Failed to fetch");
+		});
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connectionState: "connected",
+			connection: { baseUrl: "https://remote.example.com", token: "tok" },
+			bots: [chief, ops],
+			groups: [baseGroup],
+			groupMessagesLoaded: { [baseGroup.id]: true },
+			groupMessages: { [baseGroup.id]: [] },
+			draftsByTarget: { [targetKey]: { text: "Team sync now", attachments: [] } },
+			sendGroupMessage,
+		});
+
+		const el = mount(<GroupChatPanel group={baseGroup} />);
+		const textarea = el.querySelector("textarea") as HTMLTextAreaElement;
+		const setTextareaValue = async (val: string) => {
+			const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(textarea), "value");
+			desc?.set?.call(textarea, val);
+			textarea.selectionStart = val.length;
+			textarea.selectionEnd = val.length;
+			const rec = textarea as unknown as Record<string, unknown>;
+			const propsKey = Object.getOwnPropertyNames(rec).find(k => k.startsWith("__reactProps$"));
+			const props = propsKey ? (rec[propsKey] as { onChange?: (e: object) => void } | undefined) : undefined;
+			await act(async () => {
+				props?.onChange?.({ target: textarea, currentTarget: textarea });
+			});
+		};
+
+		// 1. Send fails with network error -> draft restored + error banner shown.
+		const sendBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Send message"]');
+		await act(async () => {
+			sendBtn?.click();
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(textarea.value).toBe("Team sync now");
+		expect(el.querySelector("[data-bot-action-error]")).not.toBeNull();
+
+		// Late WS confirmation arrives while unedited -> clears draft and error banner.
+		await act(async () => {
+			useBotHostStore.setState({
+				lateConfirmedSendsByTarget: {
+					[targetKey]: {
+						clientMessageId: "gcm-1",
+						text: "Team sync now",
+						attachmentIds: [],
+						confirmedAt: Date.now(),
+						nonce: 201,
+					},
+				},
+			});
+		});
+		expect(textarea.value).toBe("");
+		expect(useBotHostStore.getState().draftsByTarget[targetKey]).toBeUndefined();
+		expect(el.querySelector("[data-bot-action-error]")).toBeNull();
+
+		// 2. Second failure -> user edits draft -> late confirmation preserves edited draft while clearing error banner.
+		await setTextareaValue("Second group ping");
+		await act(async () => {
+			sendBtn?.click();
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(textarea.value).toBe("Second group ping");
+		expect(el.querySelector("[data-bot-action-error]")).not.toBeNull();
+
+		await setTextareaValue("Second group ping + follow-up");
+		await act(async () => {
+			useBotHostStore.setState({
+				lateConfirmedSendsByTarget: {
+					[targetKey]: {
+						clientMessageId: "gcm-2",
+						text: "Second group ping",
+						attachmentIds: [],
+						confirmedAt: Date.now(),
+						nonce: 202,
+					},
+				},
+			});
+		});
+		expect(textarea.value).toBe("Second group ping + follow-up");
+		expect(el.querySelector("[data-bot-action-error]")).toBeNull();
+	});
 });

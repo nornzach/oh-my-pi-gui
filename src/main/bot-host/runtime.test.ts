@@ -3049,4 +3049,49 @@ describe("BotRuntime", () => {
 		expect(replies.some(m => m.senderBotId === bot5.id)).toBe(false);
 		expect(replies).toHaveLength(4);
 	});
+
+	test("preserves persisted DM session continuity when switch_session fails with a session drop instead of calling new_session", async () => {
+		const { store, runtime, supervisor } = await fixture({ maxRunRetries: 1, retryBaseDelayMs: 5 });
+		const bot = store.createBot({ name: "ContinuityBot" });
+
+		// Establish DM session file, then run an ephemeral routine so currentScope moves away from "chat".
+		const dm1 = await runtime.sendMessage(bot.id, "dm-1");
+		await waitFor(() => store.getRun(dm1.id)?.state === "succeeded");
+		const routine = store.createRoutine(
+			{
+				botId: bot.id,
+				name: "Check",
+				prompt: "routine-1",
+				schedule: { kind: "interval", everyMs: 600_000, anchor: Date.now() },
+			},
+			Date.now() + 600_000,
+		);
+		const rRun = await runtime.runRoutine(routine);
+		await waitFor(() => store.getRun(rRun.id)?.state === "succeeded");
+		const persistedDmFile = store.getSetting(`session_file:${bot.id}:chat`);
+		expect(persistedDmFile).toBeTruthy();
+
+		// Force the first switch_session attempt back to DM to drop the session (transport rejection).
+		let droppedOnce = false;
+		const existingSess = supervisor.sessions.at(-1)!;
+		const origSend = existingSess.send.bind(existingSess);
+		existingSess.send = (frame: object) => {
+			const rec = frame as PromptFrame;
+			if (rec.type === "switch_session" && !droppedOnce) {
+				droppedOnce = true;
+				existingSess.close();
+				return;
+			}
+			origSend(frame);
+		};
+
+		const newSessionCountBefore = supervisor.sent.filter(s => s.frame.type === "new_session").length;
+		const dm2 = await runtime.sendMessage(bot.id, "dm-2");
+		await waitFor(() => store.getRun(dm2.id)?.state === "succeeded");
+
+		expect(droppedOnce).toBe(true);
+		// Must NOT have blindly called new_session or wiped the persisted DM session path.
+		expect(supervisor.sent.filter(s => s.frame.type === "new_session")).toHaveLength(newSessionCountBefore);
+		expect(store.getSetting(`session_file:${bot.id}:chat`)).toBe(persistedDmFile);
+	});
 });

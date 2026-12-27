@@ -92,6 +92,7 @@ import {
 	shouldAutoApplyRoutine,
 	shouldAutoApproveBotAction,
 } from "../../shared/bot-risk";
+import { timeoutForCommand } from "../../shared/rpc-client";
 import {
 	BLOCKING_UI_METHODS,
 	type ExtensionUIRequest,
@@ -2925,8 +2926,9 @@ export class BotRuntime {
 		botSession: BotSession,
 		botId: string,
 		command: RpcCommand,
-		timeoutMs = 20_000,
+		timeoutMs?: number,
 	): Promise<RpcResponse> {
+		const effectiveTimeoutMs = timeoutMs ?? timeoutForCommand(command) ?? 30_000;
 		botSession.lastUsedAt = Date.now();
 		const id = `bot-rpc-${++this.#nextId}`;
 		const waiter = Promise.withResolvers<RpcResponse>();
@@ -2934,17 +2936,22 @@ export class BotRuntime {
 			if (this.#rpcWaiters.delete(id)) {
 				waiter.reject(new Error(`RPC command ${command.type} timed out.`));
 			}
-		}, timeoutMs);
+		}, effectiveTimeoutMs);
 		timer.unref?.();
 		this.#rpcWaiters.set(id, { botId, resolve: waiter.resolve, reject: waiter.reject, timer });
 		botSession.session.send({ ...command, id });
 		return await waiter.promise;
 	}
 
-	async #sendRpcCommand(bot: BotProfile, command: RpcCommand, timeoutMs = 20_000): Promise<RpcResponse> {
+	async #sendRpcCommand(bot: BotProfile, command: RpcCommand, timeoutMs?: number): Promise<RpcResponse> {
 		const botSession = await this.#getSession(bot);
 		await botSession.ready;
-		return await this.#sendRpcOnSession(botSession, bot.id, command, timeoutMs);
+		return await this.#sendRpcOnSession(
+			botSession,
+			bot.id,
+			command,
+			timeoutMs ?? timeoutForCommand(command) ?? 30_000,
+		);
 	}
 
 	#queryRemoteUsageStats(endpoint: string, params?: Record<string, string>): unknown {
@@ -3172,7 +3179,7 @@ export class BotRuntime {
 		if (!bot || bot.status === "stopped") return [];
 		try {
 			await this.#ensureComputer(bot);
-			const res = await this.#sendRpcCommand(bot, { type: "get_skills" }, 15_000);
+			const res = await this.#sendRpcCommand(bot, { type: "get_skills" }, 60_000);
 			if (!res.success || !isRecord(res.data) || !Array.isArray(res.data.skills)) return [];
 			return res.data.skills
 				.filter(
@@ -3282,7 +3289,8 @@ export class BotRuntime {
 		if (!target) return [];
 		try {
 			await this.#ensureComputer(target);
-			const res = await this.#sendRpcCommand(target, { type: "get_available_models" }, 15_000);
+			const modelsCmd: RpcCommand = { type: "get_available_models" };
+			const res = await this.#sendRpcCommand(target, modelsCmd, timeoutForCommand(modelsCmd) ?? 60_000);
 			const rawModels = res.success && isRecord(res.data) && Array.isArray(res.data.models) ? res.data.models : [];
 			const models: Array<{ id: string; provider: string; name?: string }> = [];
 			for (const entry of rawModels) {
@@ -3419,7 +3427,10 @@ export class BotRuntime {
 				}
 				const sess = this.#sessions.get(target.id);
 				if (sess) {
-					await this.#sendRpcOnSession(sess, target.id, { type: "reload_plugins" }, 20_000).catch(() => null);
+					const reloadCmd: RpcCommand = { type: "reload_plugins" };
+					await this.#sendRpcOnSession(sess, target.id, reloadCmd, timeoutForCommand(reloadCmd) ?? 180_000).catch(
+						() => null,
+					);
 				}
 				synced.push(target.id);
 			} catch (err) {
@@ -3795,9 +3806,12 @@ export class BotRuntime {
 			const isEphemeralScope = scope === "routine" || scope === "handoff";
 			if (botSession.currentScope !== scope || isEphemeralScope) {
 				if (botSession.currentScope !== "routine" && botSession.currentScope !== "handoff") {
-					const prevState = await this.#sendRpcOnSession(botSession, bot.id, { type: "get_state" }, 5_000).catch(
-						() => null,
-					);
+					const prevState = await this.#sendRpcOnSession(
+						botSession,
+						bot.id,
+						{ type: "get_state" },
+						timeoutForCommand({ type: "get_state" }) ?? 30_000,
+					).catch(() => null);
 					const prevFile =
 						prevState && prevState.success !== false && isRecord(prevState.data)
 							? prevState.data.sessionFile
@@ -3814,22 +3828,39 @@ export class BotRuntime {
 					: undefined;
 				let switched = false;
 				if (targetFile) {
-					const swRes = await this.#sendRpcOnSession(
-						botSession,
-						bot.id,
-						{ type: "switch_session", sessionPath: targetFile },
-						10_000,
-					).catch(() => null);
-					switched = Boolean(swRes && swRes.success !== false);
+					const switchCmd: RpcCommand = { type: "switch_session", sessionPath: targetFile };
+					let swRes: RpcResponse;
+					try {
+						swRes = await this.#sendRpcOnSession(
+							botSession,
+							bot.id,
+							switchCmd,
+							timeoutForCommand(switchCmd) ?? 60_000,
+						);
+					} catch (err) {
+						// Preserve conversation continuity on timeout/transport errors instead of blindly calling new_session;
+						// let the run loop recycle the wedged session and retry cleanly.
+						const msg = err instanceof Error ? err.message : String(err);
+						throw new BotRunError(`Failed to restore bot session (${msg}).`, { retryable: true });
+					}
+					switched = swRes.success !== false;
 				}
 				if (!switched) {
-					await this.#sendRpcOnSession(botSession, bot.id, { type: "new_session" }, 10_000).catch(() => null);
+					await this.#sendRpcOnSession(
+						botSession,
+						bot.id,
+						{ type: "new_session" },
+						timeoutForCommand({ type: "new_session" }) ?? 60_000,
+					).catch(() => null);
 				}
 				botSession.currentScope = scope;
 				if (!isEphemeralScope) {
-					const curState = await this.#sendRpcOnSession(botSession, bot.id, { type: "get_state" }, 5_000).catch(
-						() => null,
-					);
+					const curState = await this.#sendRpcOnSession(
+						botSession,
+						bot.id,
+						{ type: "get_state" },
+						timeoutForCommand({ type: "get_state" }) ?? 30_000,
+					).catch(() => null);
 					const curFile =
 						curState && curState.success !== false && isRecord(curState.data)
 							? curState.data.sessionFile
@@ -3844,9 +3875,12 @@ export class BotRuntime {
 				const parsedOverride = parseQualifiedModel(meta.modelOverride);
 				if (parsedOverride) {
 					if (!previousModel) {
-						const stateRes = await this.#sendRpcOnSession(botSession, bot.id, { type: "get_state" }, 5_000).catch(
-							() => null,
-						);
+						const stateRes = await this.#sendRpcOnSession(
+							botSession,
+							bot.id,
+							{ type: "get_state" },
+							timeoutForCommand({ type: "get_state" }) ?? 30_000,
+						).catch(() => null);
 						const modelObj =
 							stateRes && stateRes.success !== false && isRecord(stateRes.data) && isRecord(stateRes.data.model)
 								? stateRes.data.model
@@ -3860,18 +3894,26 @@ export class BotRuntime {
 							previousModel = { provider: modelObj.provider, modelId: modelObj.id };
 						}
 					}
+					const setModelCmd: RpcCommand = {
+						type: "set_model",
+						provider: parsedOverride.provider,
+						modelId: parsedOverride.modelId,
+					};
 					await this.#sendRpcOnSession(
 						botSession,
 						bot.id,
-						{ type: "set_model", provider: parsedOverride.provider, modelId: parsedOverride.modelId },
-						5_000,
+						setModelCmd,
+						timeoutForCommand(setModelCmd) ?? 30_000,
 					).catch(() => null);
 					appliedModelOverride = true;
 				}
 			}
-			const beforeRes = await this.#sendRpcOnSession(botSession, bot.id, { type: "get_session_stats" }, 1_500).catch(
-				() => null,
-			);
+			const beforeRes = await this.#sendRpcOnSession(
+				botSession,
+				bot.id,
+				{ type: "get_session_stats" },
+				30_000,
+			).catch(() => null);
 			const beforeStats =
 				beforeRes && beforeRes.success !== false ? extractSessionStatsSample(beforeRes.data) : null;
 			const memScopes = this.#memoryScopes(bot.id, meta?.groupId ?? null);
@@ -3907,7 +3949,7 @@ export class BotRuntime {
 					botSession,
 					bot.id,
 					{ type: "get_session_stats" },
-					1_500,
+					30_000,
 				).catch(() => null);
 				if (afterRes && afterRes.success !== false) {
 					usage.applySessionStatsDelta(beforeStats, extractSessionStatsSample(afterRes.data));
@@ -3922,11 +3964,16 @@ export class BotRuntime {
 				if (appliedModelOverride) {
 					const restored = previousModel ?? (bot.model ? parseQualifiedModel(bot.model) : null);
 					if (restored) {
+						const restoreModelCmd: RpcCommand = {
+							type: "set_model",
+							provider: restored.provider,
+							modelId: restored.modelId,
+						};
 						const restoreRes = await this.#sendRpcOnSession(
 							sess,
 							bot.id,
-							{ type: "set_model", provider: restored.provider, modelId: restored.modelId },
-							5_000,
+							restoreModelCmd,
+							timeoutForCommand(restoreModelCmd) ?? 30_000,
 						).catch(() => null);
 						if (!restoreRes || restoreRes.success === false) {
 							this.#staleSessions.add(bot.id);

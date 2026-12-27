@@ -20,6 +20,7 @@ import { isSubagentSession } from "../../lib/session-tree";
 import { useSessionStore } from "../../stores/session";
 import { useSidebarPrefs } from "../../stores/sidebar-prefs";
 import { usePendingSkillReviews } from "../../stores/skill-review";
+import { useTabsStore } from "../../stores/tabs";
 import { toast } from "../../stores/toast";
 import { type MemoryTabId, useUiStore } from "../../stores/ui";
 import { Button, ConfirmDialog, Modal, Spinner, type TabItem, Tabs } from "../common";
@@ -251,12 +252,16 @@ export function MemoryWindow() {
 	const tab = useUiStore(state => state.memoryTab);
 	const close = useUiStore(state => state.closeMemory);
 	const sessionCwd = useSessionStore(state => state.cwd);
+	const sidecarStatus = useSessionStore(state => state.status);
+	const sidecarError = useUiStore(state => state.sidecarError);
 	const pendingSkills = usePendingSkillReviews();
 	const [cwd, setCwd] = useState<string | null>(null);
 	const [eraseOpen, setEraseOpen] = useState(false);
 	const [erasing, setErasing] = useState(false);
+	const [restarting, setRestarting] = useState(false);
 	const [updatingCwd, setUpdatingCwd] = useState<string | null>(null);
 	const erasingRef = useRef(false);
+	const restartingRef = useRef(false);
 	const updatingCwdRef = useRef<string | null>(null);
 	const mountedRef = useRef(true);
 
@@ -352,8 +357,46 @@ export function MemoryWindow() {
 		}
 	};
 
+	const handleRestartSidecar = async () => {
+		if (restartingRef.current) return;
+		const targetTabId = useTabsStore.getState().activeTabId;
+		restartingRef.current = true;
+		setRestarting(true);
+		useUiStore.getState().clearSidecarError(targetTabId);
+		try {
+			await (targetTabId ? window.omp.sidecar.restart({ tabId: targetTabId }) : window.omp.sidecar.restart());
+		} catch (error) {
+			useUiStore.getState().setSidecarError(describeError(error), null, targetTabId);
+		} finally {
+			restartingRef.current = false;
+			if (mountedRef.current) setRestarting(false);
+		}
+	};
+
+	const sidecarUnavailable = sidecarStatus === "error" || sidecarStatus === "exited";
+
+	const sidecarErrorBody = () => {
+		const reason = sidecarError ?? (sidecarStatus === "error" ? t("sidecar.failedStart") : t("sidecar.exited"));
+		return (
+			<div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
+				<AlertTriangle className="text-(--omp-error)" size={20} />
+				<p className="max-w-md text-omp-sm text-(--omp-muted)">{describeError(reason)}</p>
+				<Button
+					disabled={restarting}
+					icon={<RefreshCw size={13} />}
+					loading={restarting}
+					onClick={() => void handleRestartSidecar()}
+					size="sm"
+				>
+					{t("sidecar.restart")}
+				</Button>
+			</div>
+		);
+	};
+
 	const projectBody = () => {
 		if (!project.connected) {
+			if (sidecarUnavailable) return sidecarErrorBody();
 			return (
 				<div className="flex h-full items-center justify-center gap-2 text-omp-sm text-(--omp-dim)">
 					<Spinner size="sm" />
@@ -462,7 +505,7 @@ export function MemoryWindow() {
 						))}
 				</div>
 				<div className="min-h-0 flex-1 overflow-y-auto">
-					{tab === "skills" ? <SkillsView open={open} /> : projectBody()}
+					{sidecarUnavailable ? sidecarErrorBody() : tab === "skills" ? <SkillsView open={open} /> : projectBody()}
 				</div>
 			</div>
 			<ConfirmDialog

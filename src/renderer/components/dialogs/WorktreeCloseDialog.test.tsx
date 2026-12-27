@@ -114,7 +114,10 @@ describe("WorktreeCloseDialog", () => {
 			reactProps(deleteBtn ?? null).onClick?.();
 			reactProps(deleteBtn ?? null).onClick?.();
 		});
-		expect(commandForTab.mock.calls.filter(([, c]) => c.type === "worktree_remove")).toHaveLength(1);
+		const removeCalls = commandForTab.mock.calls.filter(([, c]) => c.type === "worktree_remove");
+		expect(removeCalls).toHaveLength(1);
+		// Uses single-source timeoutForCommand (180s) instead of a hardcoded 60s override.
+		expect(removeCalls[0]?.[2]).toBeUndefined();
 
 		await act(async () => {
 			deferredRemove.resolve({ type: "response", command: "worktree_remove", success: true, data: {} });

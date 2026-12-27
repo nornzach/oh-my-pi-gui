@@ -67,13 +67,50 @@ export function mergeComposerFiles(first: ComposerFile[], second: ComposerFile[]
 	return [...new Map([...first, ...second].map(file => [composerFileKey(file), file])).values()];
 }
 
+export type UncertainSubmissionKind = "prompt" | "slash" | "bash" | "eval" | "compact" | "aside" | "queue" | "resume";
+
+export type ReconcileUncertainKind =
+	"slash" | "user_text" | "compact" | "aside" | "bash" | "eval" | "agent_start" | "cwd_changed";
+
+export interface UncertainSubmissionMeta {
+	/** Original composer draft text that was restored when delivery became uncertain. */
+	text: string;
+	/** Wire text actually sent to the sidecar (after paste/file-mention expansion). */
+	wireText?: string;
+	/** Submission channel that became unconfirmed. */
+	kind: UncertainSubmissionKind;
+	/** Whether the unconfirmed submission was a `/` slash command. */
+	isSlash: boolean;
+	/** True when images, audios, or file mentions rode along with the submission. */
+	hasAttachments?: boolean;
+	/** Workspace cwd at submission time (detects relocation commands such as `/wt` or `/move`). */
+	originCwd?: string;
+	/** Remaining unconfirmed queue wire items; all must be confirmed before reconciling a multi-item queue. */
+	queueItems?: readonly string[];
+	at: number;
+}
+
+export type UncertainSubmissionInput = Omit<UncertainSubmissionMeta, "at" | "kind" | "isSlash"> & {
+	kind?: UncertainSubmissionKind;
+	isSlash?: boolean;
+};
+
 export interface ComposerStore {
 	draft: string;
 	sending: boolean;
 	submissionUncertain: boolean;
+	uncertainSubmission: UncertainSubmissionMeta | null;
 	readOnly: boolean;
 	setSending: (value: boolean) => void;
 	setSubmissionUncertain: (value: boolean) => void;
+	markSubmissionUncertain: (meta: UncertainSubmissionInput) => void;
+	/**
+	 * Reconcile a previously uncertain submission when the sidecar later confirms
+	 * delivery out-of-band (e.g. a slow `/wt` command or prompt whose RPC timed out
+	 * client-side before finishing). Clears the uncertain gate and—only if the
+	 * user has not edited the auto-restored draft—drops the duplicate draft.
+	 */
+	reconcileUncertainSubmission: (kind: ReconcileUncertainKind, detail?: readonly string[] | string) => boolean;
 	setReadOnly: (value: boolean) => void;
 	images: ComposerImage[];
 	audios: ComposerAudio[];
@@ -99,13 +136,102 @@ export interface ComposerStore {
 }
 
 export const createComposerStore = () =>
-	createStore<ComposerStore>()(set => ({
+	createStore<ComposerStore>()((set, get) => ({
 		draft: "",
 		sending: false,
 		submissionUncertain: false,
+		uncertainSubmission: null,
 		readOnly: false,
 		setSending: sending => set({ sending }),
-		setSubmissionUncertain: submissionUncertain => set({ submissionUncertain }),
+		setSubmissionUncertain: submissionUncertain =>
+			set(state => ({
+				submissionUncertain,
+				uncertainSubmission: submissionUncertain ? state.uncertainSubmission : null,
+			})),
+		markSubmissionUncertain: meta => {
+			const kind: UncertainSubmissionKind = meta.kind ?? (meta.isSlash ? "slash" : "prompt");
+			const isSlash = meta.isSlash ?? kind === "slash";
+			set({
+				submissionUncertain: true,
+				uncertainSubmission: { ...meta, kind, isSlash, at: Date.now() },
+			});
+		},
+		reconcileUncertainSubmission: (kind, detail) => {
+			const state = get();
+			const meta = state.uncertainSubmission;
+			if (!state.submissionUncertain || !meta) return false;
+			const candidates = typeof detail === "string" ? [detail] : (detail ?? []);
+			const matchesExpectedText = (): boolean => {
+				const expected = new Set([meta.text.trim(), (meta.wireText ?? "").trim()].filter(Boolean));
+				if (expected.size === 0) return false;
+				return candidates.some(candidate => expected.has(candidate.trim()));
+			};
+			switch (kind) {
+				case "slash":
+					if (meta.kind !== "slash") return false;
+					break;
+				case "user_text":
+					if (candidates.length === 0) return false;
+					if (meta.kind === "prompt") {
+						if (!matchesExpectedText()) return false;
+					} else if (meta.kind === "queue") {
+						if (meta.queueItems && meta.queueItems.length > 0) {
+							const required = meta.queueItems.map(item => item.trim()).filter(Boolean);
+							if (required.length === 0) return false;
+							const confirmed = new Set(candidates.map(candidate => candidate.trim()).filter(Boolean));
+							if (!required.every(item => confirmed.has(item))) return false;
+						} else if (!matchesExpectedText()) {
+							return false;
+						}
+					} else {
+						return false;
+					}
+					break;
+				case "compact":
+					if (meta.kind !== "compact") return false;
+					break;
+				case "aside":
+					if (meta.kind !== "aside") return false;
+					if (candidates.length > 0 && !matchesExpectedText()) return false;
+					break;
+				case "bash":
+					if (meta.kind !== "bash") return false;
+					if (candidates.length > 0 && !matchesExpectedText()) return false;
+					break;
+				case "eval":
+					if (meta.kind !== "eval") return false;
+					if (candidates.length > 0 && !matchesExpectedText()) return false;
+					break;
+				case "agent_start":
+					if (
+						!(
+							meta.kind === "resume" ||
+							(meta.kind === "prompt" && meta.hasAttachments === true && !meta.text.trim())
+						)
+					) {
+						return false;
+					}
+					break;
+				case "cwd_changed": {
+					if (meta.kind !== "slash" || !meta.originCwd) return false;
+					const newCwd = candidates.find(candidate => candidate.trim().length > 0)?.trim();
+					if (!newCwd || newCwd === meta.originCwd.trim()) return false;
+					break;
+				}
+			}
+			const draftUnchanged = state.draft.trim() === meta.text.trim();
+			set(current => {
+				if (draftUnchanged) {
+					revokeRemovedImagePreviews(current.images, []);
+				}
+				return {
+					submissionUncertain: false,
+					uncertainSubmission: null,
+					...(draftUnchanged ? { draft: "", images: [], audios: [], files: [] } : {}),
+				};
+			});
+			return true;
+		},
 		setReadOnly: readOnly => set({ readOnly }),
 		images: [],
 		audios: [],
@@ -138,6 +264,7 @@ export const createComposerStore = () =>
 					files: [],
 					sending: false,
 					submissionUncertain: false,
+					uncertainSubmission: null,
 					predictions: [],
 					predictionShown: false,
 				};

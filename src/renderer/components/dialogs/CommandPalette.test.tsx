@@ -332,4 +332,37 @@ describe("keyboard navigation edge cases", () => {
 		await dispatch(document.body as unknown as TestElement, esc2);
 		expect(useUiStore.getState().commandPaletteOpen).toBe(false);
 	});
+
+	it("keeps the trailing enter-hint icon mounted with opacity-0 on inactive rows so hover never reflows", async () => {
+		sidecarCommands = [DEPLOY, HELLO];
+		seedTab("agent");
+		await mount();
+
+		const deployRow = rowByLabel("/deploy");
+		const helloRow = rowByLabel("/hello");
+		const deploySvgs = deployRow.querySelectorAll("svg");
+		const helloSvgs = helloRow.querySelectorAll("svg");
+		// Both non-submenu, non-toggle rows keep their leading + trailing CornerDownLeft SVG mounted.
+		expect(deploySvgs.length).toBeGreaterThanOrEqual(2);
+		expect(helloSvgs.length).toBeGreaterThanOrEqual(2);
+		const lastDeployIcon = deploySvgs[deploySvgs.length - 1]!;
+		const lastHelloIcon = helloSvgs[helloSvgs.length - 1]!;
+		expect(lastDeployIcon.getAttribute("class") ?? "").toContain("opacity-0");
+		expect(lastHelloIcon.getAttribute("class") ?? "").toContain("opacity-0");
+
+		// Narrow the query to `/hello` so it becomes the active row; SVG count stays identical and flips to opacity-100.
+		const input = container.querySelector("input") as unknown as HTMLInputElement & TestElement;
+		const record = input as unknown as Record<string, unknown>;
+		const propsKey = Object.getOwnPropertyNames(record).find(key => key.startsWith("__reactProps$"));
+		const props = propsKey ? (record[propsKey] as { onChange?: (event: object) => void }) : undefined;
+		await act(async () => {
+			input.value = "hello";
+			props?.onChange?.({ target: input });
+		});
+		await flush();
+		const activeRow = rowByLabel("/hello");
+		const activeSvgs = activeRow.querySelectorAll("svg");
+		expect(activeSvgs.length).toBe(helloSvgs.length);
+		expect(activeSvgs[activeSvgs.length - 1]?.getAttribute("class") ?? "").toContain("opacity-100");
+	});
 });

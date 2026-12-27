@@ -94,11 +94,11 @@ export function WorktreeCloseDialog() {
 		busyRef.current = true;
 		setBusy(true);
 		try {
-			const response = await window.omp.rpc.commandForTab(
-				targetTabId,
-				{ type: "worktree_remove", path: targetCwd, force },
-				60_000,
-			);
+			const response = await window.omp.rpc.commandForTab(targetTabId, {
+				type: "worktree_remove",
+				path: targetCwd,
+				force,
+			});
 			if (!response.success) {
 				toast({ variant: "error", title: t("worktreeClose.removeFailed"), message: response.error });
 				return;

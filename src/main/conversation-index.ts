@@ -42,8 +42,12 @@ export const MARK_CLOSE = "\u0002";
 const FRESH_WAIT_MS = 400;
 /** Reuse the previous refresh pass when younger than this window. */
 const FRESH_MAX_AGE_MS = 2000;
-/** Hard watchdog timeout for worker-executed searches; terminates runaway worker threads. */
-const WORKER_SEARCH_TIMEOUT_MS = 1500;
+/** Hard watchdog timeout for worker-executed normal searches; terminates runaway worker threads. */
+const WORKER_SEARCH_TIMEOUT_MS = 10_000;
+/** Tighter watchdog timeout for regex searches so backtracking patterns cannot stall the worker. */
+const WORKER_REGEX_TIMEOUT_MS = 4_000;
+/** Extra queue headroom granted when a background `refresh` is ahead of a search on the same Worker. */
+const WORKER_REFRESH_HEADROOM_MS = 15_000;
 
 export interface ConversationSearchOptions extends ConversationSearchQueryOptions {
 	cwd?: string | null;
@@ -1260,6 +1264,7 @@ type WorkerRequestPayload =
 
 type WorkerMessage =
 	| { type: "progress"; progress: { done: number; total: number }; indexed: number }
+	| { id: number; type: "started" }
 	| { id: number; type: "result"; value: unknown }
 	| { id: number; type: "error"; error: string };
 
@@ -1290,9 +1295,11 @@ parentPort.on("message", async msg => {
 			});
 			parentPort.postMessage({ id: msg.id, type: "result", value: indexed });
 		} else if (msg.type === "search") {
+			parentPort.postMessage({ id: msg.id, type: "started" });
 			const res = store.search(msg.query, msg.options, msg.indexing);
 			parentPort.postMessage({ id: msg.id, type: "result", value: res });
 		} else if (msg.type === "snippets") {
+			parentPort.postMessage({ id: msg.id, type: "started" });
 			const pairs = store.snippetsForPaths(msg.query, msg.paths);
 			parentPort.postMessage({ id: msg.id, type: "result", value: pairs });
 		} else if (msg.type === "close") {
@@ -1313,6 +1320,8 @@ interface PendingWorkerCall {
 	resolve: (value: unknown) => void;
 	reject: (error: Error) => void;
 	timer?: NodeJS.Timeout;
+	/** Execution timeout armed once the worker acknowledges `"started"`. */
+	execTimeoutMs?: number;
 }
 
 export class ConversationIndex {
@@ -1370,6 +1379,22 @@ export class ConversationIndex {
 				}
 				const pending = this.#pendingRpc.get(msg.id);
 				if (!pending) return;
+				if (msg.type === "started") {
+					// Once the worker begins executing the query, switch from the generous
+					// queue timer (which allowed an in-flight refresh to yield) to the tight
+					// per-query execution watchdog.
+					if (pending.execTimeoutMs !== undefined && pending.execTimeoutMs > 0) {
+						if (pending.timer) clearTimeout(pending.timer);
+						const execMs = pending.execTimeoutMs;
+						pending.timer = setTimeout(() => {
+							this.#pendingRpc.delete(msg.id);
+							this.#teardownWorker(new Error("Worker operation timed out"));
+							pending.reject(new Error("Worker operation timed out"));
+						}, execMs);
+						pending.timer.unref?.();
+					}
+					return;
+				}
 				this.#pendingRpc.delete(msg.id);
 				if (pending.timer) clearTimeout(pending.timer);
 				if (msg.type === "result") pending.resolve(msg.value);
@@ -1421,13 +1446,20 @@ export class ConversationIndex {
 		const entry: PendingWorkerCall = {
 			resolve: value => resolve(value as T),
 			reject,
+			execTimeoutMs: timeoutMs,
 		};
 		if (timeoutMs !== undefined && timeoutMs > 0) {
+			// When a refresh pass is ahead on the same Worker, grant extra queue headroom
+			// before `"started"` arrives so indexing never gets killed mid-pass.
+			const initialTimeoutMs =
+				this.#refreshing !== null && (request.type === "search" || request.type === "snippets")
+					? timeoutMs + WORKER_REFRESH_HEADROOM_MS
+					: timeoutMs;
 			entry.timer = setTimeout(() => {
 				this.#pendingRpc.delete(id);
 				this.#teardownWorker(new Error("Worker operation timed out"));
 				reject(new Error("Worker operation timed out"));
-			}, timeoutMs);
+			}, initialTimeoutMs);
 			entry.timer.unref?.();
 		}
 		this.#pendingRpc.set(id, entry);
@@ -1495,9 +1527,10 @@ export class ConversationIndex {
 
 		if (this.#ensureWorker()) {
 			try {
+				const timeoutMs = options.regex ? WORKER_REGEX_TIMEOUT_MS : WORKER_SEARCH_TIMEOUT_MS;
 				const res = await this.#callWorker<ConversationSearchResponse>(
 					{ type: "search", query, options, indexing },
-					WORKER_SEARCH_TIMEOUT_MS,
+					timeoutMs,
 				);
 				if (this.#closed) return { results: [], indexed: 0, indexing: null, unavailable: true };
 				this.#cachedIndexedCount = res.indexed;

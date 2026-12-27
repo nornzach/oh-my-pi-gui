@@ -9,7 +9,7 @@ const DEFAULT_SIDECAR_RELEASE_BASE =
 	process.env.OMP_BOT_SIDECAR_RELEASE_URL?.trim().replace(/\/+$/, "") ||
 	"https://github.com/nornzach/oh-my-pi-gui/releases/download/sidecar-latest";
 const DEFAULT_HEADLESS_IMAGE = process.env.OMP_BOT_HEADLESS_IMAGE?.trim() || "ghcr.io/nornzach/omp-bot-headless:latest";
-const PROBE_TIMEOUT_MS = 10_000;
+const PROBE_TIMEOUT_MS = 25_000;
 const DOWNLOAD_TIMEOUT_MS = 120_000;
 const DOCKER_TIMEOUT_MS = 180_000;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
@@ -67,7 +67,7 @@ function isTransientHttpStatus(status: number): boolean {
 async function defaultFetchExpectedSha256(shaUrl: string): Promise<string | null> {
 	for (let attempt = 0; attempt < 2; attempt += 1) {
 		const controller = new AbortController();
-		const timer = setTimeout(() => controller.abort(), 15_000);
+		const timer = setTimeout(() => controller.abort(), 25_000);
 		try {
 			const res = await fetch(shaUrl, { redirect: "follow", signal: controller.signal });
 			if (res.ok) {

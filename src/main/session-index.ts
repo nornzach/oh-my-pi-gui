@@ -577,21 +577,24 @@ export class SessionIndex {
 	 * JSON escaping rarely breaks them. Lowercased file text is cached by
 	 * mtime:size so debounced keystrokes only re-read files that changed.
 	 */
-	async searchContent(query: string, candidatePaths: string[]): Promise<string[]> {
+	async searchContent(query: string, candidatePaths: string[], signal?: AbortSignal): Promise<string[]> {
 		const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
-		if (tokens.length === 0 || candidatePaths.length === 0) return [];
+		if (tokens.length === 0 || candidatePaths.length === 0 || signal?.aborted) return [];
 		const matches: string[] = [];
 		for (let i = 0; i < candidatePaths.length; i += SEARCH_BATCH) {
+			if (signal?.aborted) return [];
 			const batch = await Promise.all(
 				candidatePaths.slice(i, i + SEARCH_BATCH).map(async path => {
+					if (signal?.aborted) return null;
 					const text = await this.#searchText(path);
-					if (text === null) return null;
+					if (text === null || signal?.aborted) return null;
 					for (const token of tokens) {
 						if (!text.includes(token)) return null;
 					}
 					return path;
 				}),
 			);
+			if (signal?.aborted) return [];
 			for (const hit of batch) {
 				if (hit !== null) matches.push(hit);
 			}

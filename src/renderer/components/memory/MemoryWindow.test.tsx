@@ -318,4 +318,44 @@ describe("MemoryWindow context menu trigger toggles", () => {
 		expect(document.querySelector('[role="menu"]')).toBeNull();
 		expect(actionsBtn?.getAttribute("aria-expanded")).toBe("false");
 	});
+
+	it("shows an error state with a Restart button instead of an infinite spinner when the sidecar errors or exits", async () => {
+		const restart = vi.fn(async () => {});
+		(window as unknown as { omp: unknown }).omp = {
+			events: {
+				onMemoryChanged: () => () => {},
+				onSessionsChanged: () => () => {},
+			},
+			sessions: { list: vi.fn(async () => []) },
+			sidecar: {
+				defaultWorkspace: vi.fn(async () => "/work"),
+				restart,
+			},
+			rpc: {
+				getMemoryOverview: vi.fn(),
+			},
+		};
+		useSessionStore.setState({ status: "error", cwd: "/proj/a" });
+		useUiStore.setState({ memoryOpen: true, memoryTab: "knowledge", sidecarError: "Agent failed to start" });
+
+		await mount(<MemoryWindow />);
+		await flush();
+
+		expect(document.body.textContent).toContain("Agent failed to start");
+		expect(document.body.textContent).not.toContain("Waiting for omp to start");
+		const restartBtn = [...document.querySelectorAll("button")].find(b => b.textContent?.includes("Restart"));
+		expect(restartBtn).toBeDefined();
+		await act(async () => {
+			reactProps(restartBtn ?? null).onClick?.({});
+		});
+		await flush();
+		expect(restart).toHaveBeenCalledTimes(1);
+
+		// Also covers exited status on the skills tab.
+		useSessionStore.setState({ status: "exited" });
+		useUiStore.setState({ memoryTab: "skills", sidecarError: null });
+		await flush();
+		expect(document.body.textContent).not.toContain("Waiting for omp to start");
+		expect([...document.querySelectorAll("button")].some(b => b.textContent?.includes("Restart"))).toBe(true);
+	});
 });

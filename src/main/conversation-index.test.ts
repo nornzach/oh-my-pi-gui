@@ -415,4 +415,31 @@ describe("ConversationIndex", () => {
 		expect(safe.regexError).toBeUndefined();
 		expect(safe.results[0]?.hits.map(h => h.entryId)).toEqual(["u2"]);
 	});
+
+	it("completes concurrent refresh() and searchAsync() in the worker without terminating mid-refresh", async () => {
+		for (let f = 0; f < 12; f++) {
+			const lines: string[] = [header(`s-conc-${f}`, "/proj/conc", `Session ${f}`)];
+			for (let m = 0; m < 40; m++) {
+				lines.push(message(`m-${f}-${m}`, "user", `concurrent refresh token_${f}_${m}`, 1000 + f * 100 + m));
+			}
+			await session("-proj-conc-", `conc-${f}.jsonl`, lines.join(""));
+		}
+
+		// Kick off full refresh and issue searches concurrently while refresh is active in the worker.
+		const refreshPromise = index.refresh();
+		const [midSearch, midSnippets] = await Promise.all([
+			index.searchAsync("concurrent refresh"),
+			index.snippetsForPathsAsync("concurrent", [join(sessionsDir, "-proj-conc-", "conc-0.jsonl")]),
+		]);
+		await refreshPromise;
+
+		expect(midSearch.unavailable).toBeUndefined();
+		expect(midSearch.truncated).toBeUndefined();
+		expect(midSnippets).toBeInstanceOf(Map);
+
+		const after = await index.searchAsync("token_11_39");
+		expect(after.indexed).toBe(12);
+		expect(after.results).toHaveLength(1);
+		expect(after.results[0]?.sessionId).toBe("s-conc-11");
+	});
 });

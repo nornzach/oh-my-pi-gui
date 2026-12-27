@@ -24,6 +24,7 @@ import type { SpawnWindow, WindowManager } from "../window";
 import { asTaskConfig, asTaskDraft } from "./guards";
 import { MANAGE_TASKS_TOOL, MANAGE_TASKS_TOOL_DEFINITION, runManageTasksTool } from "./manage-tasks-tool";
 import { addNotice, markNoticesRead, parseNotices } from "./notices";
+import { classifyRunError } from "./policy";
 import {
 	executeRun,
 	type RunnerDeps,
@@ -118,6 +119,7 @@ export class SchedulerHost {
 	readonly #deps: SchedulerHostDeps;
 	readonly #store: SchedulerStore;
 	readonly #runSidecars = new Set<RunSidecar>();
+	readonly #disposeController = new AbortController();
 	#snapshotTimer: NodeJS.Timeout | null = null;
 	#badge = -1;
 	#disposed = false;
@@ -150,6 +152,7 @@ export class SchedulerHost {
 						runnerDeps,
 						worktree.baseCwd,
 						worktreeRemovalScript(worktree, deleteBranch),
+						this.#disposeController.signal,
 					)) === 0,
 				deleteSession: sessionPath => deps.deleteSession(sessionPath),
 			},
@@ -175,6 +178,7 @@ export class SchedulerHost {
 	dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
+		this.#disposeController.abort();
 		for (const channel of this.#registeredChannels) ipcMain.removeHandler(channel);
 		this.#registeredChannels = [];
 		powerMonitor.off("resume", this.#onPowerWake);
@@ -213,12 +217,31 @@ export class SchedulerHost {
 	/** A tab's sidecar came up: give agent tabs the tools. */
 	tabReady(tab: { tabId: string; kind: "agent" | "chat"; sidecar: TabSidecar }): void {
 		if (tab.kind !== "agent") return;
-		tab.sidecar.rpcClient
-			?.command({
-				type: "set_host_tools",
-				tools: [SCHEDULE_TASK_TOOL_DEFINITION, MANAGE_TASKS_TOOL_DEFINITION].map(stripEmptyEnumValues),
-			})
-			.catch(error => this.#deps.log("set_host_tools failed", { tabId: tab.tabId, error: String(error) }));
+		const client = tab.sidecar.rpcClient;
+		if (!client) return;
+		const command: RpcCommand = {
+			type: "set_host_tools",
+			tools: [SCHEDULE_TASK_TOOL_DEFINITION, MANAGE_TASKS_TOOL_DEFINITION].map(stripEmptyEnumValues),
+		};
+		const send = async (): Promise<void> => {
+			for (let attempt = 0; attempt < 2; attempt++) {
+				if (this.#disposed || tab.sidecar.rpcClient !== client) return;
+				try {
+					const response = await client.command(command);
+					if (response.success) return;
+					const msg = response.error ?? "set_host_tools failed";
+					if (attempt === 0 && classifyRunError({ message: msg }) === "transient") continue;
+					this.#deps.log("set_host_tools failed", { tabId: tab.tabId, error: msg });
+					return;
+				} catch (error) {
+					const msg = error instanceof Error ? error.message : String(error);
+					if (attempt === 0 && classifyRunError({ message: msg }) === "transient") continue;
+					this.#deps.log("set_host_tools failed", { tabId: tab.tabId, error: String(error) });
+					return;
+				}
+			}
+		};
+		void send();
 	}
 
 	/**

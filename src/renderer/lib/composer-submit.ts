@@ -88,7 +88,7 @@ export type ComposerSubmit =
 	 * outcome to report, not a lost message to restore. */
 	| { kind: "compact"; request: () => Promise<RpcResponse> }
 	/** Dispatch this lazy request; on success call {@link settleComposerResponse}. */
-	| { kind: "send"; request: () => Promise<RpcResponse> };
+	| { kind: "send"; isResume?: boolean; request: () => Promise<RpcResponse> };
 
 function runGuiAffordance(affordance: CommandAffordance, args?: string): boolean {
 	const reportFailure = (cause: unknown): void => {
@@ -225,6 +225,15 @@ function runGuiOnlyBuiltin(message: string, commands: AvailableCommand[]): boole
 			item.affordance.kind === "toggle" && !item.affordance.get() ? item.affordance.set(true) : undefined,
 		)
 			.then(() => originRpc.prompt(args))
+			.then(res => {
+				if (!res.success) {
+					toast({
+						variant: "error",
+						title: translate("input.sendFailed"),
+						message: res.error || translate("rpc.failed"),
+					});
+				}
+			})
 			.catch(cause => {
 				toast({ variant: "error", title: translate("palette.failed"), message: String(cause) });
 			});
@@ -319,7 +328,7 @@ export function planComposerSubmit(input: {
 		resume &&
 		continueShortcuts?.includes(trimmed)
 	) {
-		return { kind: "send", request: () => resume() };
+		return { kind: "send", isResume: true, request: () => resume() };
 	}
 	if (!isSlashCommand && isStreaming) {
 		if (

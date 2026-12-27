@@ -155,15 +155,12 @@ export function createBtwStore(command: TabCommand = activeTabCommand) {
 			const sessionVersion = resetVersion;
 			set({ pending: true });
 			try {
-				const response = await command(
-					{
-						type: "btw",
-						question,
-						...(recordId ? { recordId } : {}),
-						...(images && images.length > 0 ? { images } : {}),
-					},
-					120_000,
-				);
+				const response = await command({
+					type: "btw",
+					question,
+					...(recordId ? { recordId } : {}),
+					...(images && images.length > 0 ? { images } : {}),
+				});
 				if (!response.success) throw new Error(response.error);
 				const record = (response.data as { record?: BtwHistoryRecord } | undefined)?.record;
 				if (!record) throw new Error("Malformed /btw response");

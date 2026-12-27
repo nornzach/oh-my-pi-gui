@@ -56,6 +56,7 @@ import { SessionIndex } from "./session-index";
 import { resolveLoginShellEnv, shellSpawnEnv } from "./shell-env";
 import { bindQuickLauncher, bindWindowToggle } from "./shortcuts";
 import { SidecarManager, type SidecarOptions } from "./sidecar";
+import { attachSidecarHealthCheck } from "./sidecar-health";
 import { SidecarPool } from "./sidecar-pool";
 import { StatsClient } from "./stats-client";
 import { StatsServerManager } from "./stats-server";
@@ -196,6 +197,10 @@ function resolveInitialCwd(): string {
 const SYSTEM_PROXY_PROBE_URL = "https://chatgpt.com";
 /** Short TTL for resolved proxy config so multi-tab spawns share one PAC probe. */
 const PROXY_CACHE_TTL_MS = 30_000;
+/** Bound Chromium's system PAC lookup so a hung proxy helper cannot stall sidecar boot. */
+const SYSTEM_PAC_TIMEOUT_MS = 4_000;
+/** Cold-boot wait for the on-demand bundled stats server when bot tools query stats. */
+const STATS_COLD_BOOT_WAIT_MS = 30_000;
 
 let cachedProxyResolution: { value: ProxyResolution; expiresAt: number; prefSignature: string } | null = null;
 let inFlightProxyResolution: { promise: Promise<ProxyResolution>; prefSignature: string } | null = null;
@@ -208,6 +213,25 @@ function currentProxyPrefSignature(): string {
 function invalidateProxyCache(): void {
 	cachedProxyResolution = null;
 	inFlightProxyResolution = null;
+}
+
+function resolveSystemPacBounded(
+	url: string,
+	timeoutMs = SYSTEM_PAC_TIMEOUT_MS,
+): Promise<{ pac: string; timedOut: boolean }> {
+	const { promise: timeoutPromise, resolve: resolveTimeout } = Promise.withResolvers<{
+		pac: string;
+		timedOut: boolean;
+	}>();
+	const timer = setTimeout(() => resolveTimeout({ pac: "DIRECT", timedOut: true }), timeoutMs);
+	timer.unref?.();
+	const pacPromise = session.defaultSession
+		.resolveProxy(url)
+		.then(pac => ({ pac, timedOut: false }))
+		.catch(() => ({ pac: "DIRECT", timedOut: false }));
+	return Promise.race([pacPromise, timeoutPromise]).finally(() => {
+		clearTimeout(timer);
+	});
 }
 
 async function resolveProxy(): Promise<ProxyResolution> {
@@ -224,14 +248,30 @@ async function resolveProxy(): Promise<ProxyResolution> {
 		return inFlightProxyResolution.promise;
 	}
 	const promise = (async () => {
-		const shellEnv = await shellSpawnEnv().catch(() => ({}));
+		const pref = prefsStore().get("proxyUrl");
+		const direct = prefsStore().get("proxyDirect") === true;
+		const hasExplicitPref = typeof pref === "string" && pref.trim().length > 0;
+		// Overlap login-shell env probing with the bounded system PAC lookup when no
+		// explicit GUI proxy or direct opt-out suppresses PAC resolution.
+		const shellEnvPromise = shellSpawnEnv().catch(() => ({}));
+		let pacPromise: Promise<{ pac: string; timedOut: boolean }> | null =
+			!direct && !hasExplicitPref ? resolveSystemPacBounded(SYSTEM_PROXY_PROBE_URL) : null;
+		let pacTimedOut = false;
+		const shellEnv = await shellEnvPromise;
 		const resolved = await resolveProxyForSpawn({
-			pref: prefsStore().get("proxyUrl"),
-			direct: prefsStore().get("proxyDirect") === true,
+			pref,
+			direct,
 			inherited: { ...process.env, ...shellEnv },
-			systemPac: () => session.defaultSession.resolveProxy(SYSTEM_PROXY_PROBE_URL),
+			systemPac: async () => {
+				pacPromise ??= resolveSystemPacBounded(SYSTEM_PROXY_PROBE_URL);
+				const result = await pacPromise;
+				pacTimedOut = result.timedOut;
+				return result.pac;
+			},
 		});
-		if (currentProxyPrefSignature() === prefSignature) {
+		// Do not cache a timed-out PAC fallback for the full 30s TTL so a transient
+		// proxy lookup stall does not pin subsequent spawns to DIRECT.
+		if (!pacTimedOut && currentProxyPrefSignature() === prefSignature) {
 			cachedProxyResolution = {
 				value: resolved,
 				expiresAt: Date.now() + PROXY_CACHE_TTL_MS,
@@ -274,7 +314,7 @@ async function ensureSessionBypassesPrivateNetworks(): Promise<void> {
 }
 
 /** A tab's own startup and transcript load go first; the warm spare boots after. */
-const WARM_SPARE_DELAY_MS = 3_000;
+const WARM_SPARE_DELAY_MS = process.platform === "win32" ? 8_000 : 3_000;
 
 // Module-level instances (alive for app lifetime)
 let windowManager: WindowManager;
@@ -535,24 +575,20 @@ if (gotLock) {
 				reportFailure: reportSidecarFailure,
 			});
 			// Ready-health-check applies to every pooled sidecar, not just the first.
-			sc.on("status", ({ status }) => {
-				if (status !== "ready") return;
-				const client = sc.rpcClient;
-				if (!client) return;
-				client
-					.command({ type: "get_state" })
-					.then(res => {
-						if (sc.rpcClient !== client || sc.status !== "ready") return;
-						if (!res.success) sc.markUnhealthy(`Health check failed: ${res.error ?? "unknown"}`);
-					})
-					.catch(err => {
-						if (sc.rpcClient !== client || sc.status !== "ready") return;
-						sc.markUnhealthy(`Health check timed out: ${err instanceof Error ? err.message : String(err)}`);
-					});
+			attachSidecarHealthCheck(sc, {
+				onFailure: ({ reason, attempts, cwd: sidecarCwd }) => {
+					writeRuntimeLog(
+						{ source: "sidecar-health", message: reason, details: { attempts } },
+						{ cwd: sidecarCwd },
+					);
+				},
 			});
 			return sc;
 		});
 		sidecarPool.onWindowTabsChanged = () => persistTabLayouts();
+		sidecarPool.onActiveTabCwdChanged = (win, nextCwd) => {
+			if (!win.isDestroyed()) windowManager.setRecordCwd(win, nextCwd);
+		};
 		// Keep one idle agent warm in the workspace being used, so the next tab
 		// opened there switches onto its session instead of cold-starting (gui#29).
 		sidecarPool.warmSpareDelayMs = WARM_SPARE_DELAY_MS;
@@ -814,7 +850,7 @@ if (gotLock) {
 									const sc = sidecarPool.sidecarForWindow(win);
 									if (sc && !seen.has(sc) && sc.status === "ready" && sc.rpcClient) {
 										seen.add(sc);
-										tasks.push(sc.rpcClient.command({ type: "reload_plugins" }, 20_000).catch(() => null));
+										tasks.push(sc.rpcClient.command({ type: "reload_plugins" }).catch(() => null));
 									}
 								}
 								await Promise.all(tasks);
@@ -826,7 +862,7 @@ if (gotLock) {
 									if (verdict !== "exhausted" && !statsClient.port) {
 										const { promise, resolve } = Promise.withResolvers<void>();
 										const onSettled = () => resolve();
-										const timer = setTimeout(onSettled, 8_000);
+										const timer = setTimeout(onSettled, STATS_COLD_BOOT_WAIT_MS);
 										timer.unref?.();
 										server.once("ready", onSettled);
 										server.once("exit", onSettled);

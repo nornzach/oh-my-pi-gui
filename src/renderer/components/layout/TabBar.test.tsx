@@ -1233,4 +1233,30 @@ describe("TabBar chip labels (F-HYDRATE)", () => {
 		expect(omp.tabs.close).toHaveBeenCalledWith("t0");
 		expect(useTabsStore.getState().tabs).toEqual([]);
 	});
+
+	it("keeps inactive close buttons laid out via opacity instead of display:none to prevent multi-row hover reflow (#146)", async () => {
+		useUiStore.setState({ tabRows: "multi" });
+		useTabsStore.setState({
+			tabs: [
+				{ kind: "agent", id: "t0", cwd: "/alpha", title: "Active Tab", status: "ready", unreadDone: false },
+				{ kind: "agent", id: "t1", cwd: "/beta", title: "Inactive Tab", status: "ready", unreadDone: false },
+			],
+			activeTabId: "t0",
+			bundles: new Map(),
+		});
+		await mount(<TabBar />);
+
+		const activeClose = chips()[0]!.querySelector('[aria-label="Close tab"]')!;
+		const inactiveClose = chips()[1]!.querySelector('[aria-label="Close tab"]')!;
+		const activeClasses = activeClose.getAttribute("class") ?? "";
+		const inactiveClasses = inactiveClose.getAttribute("class") ?? "";
+
+		expect(activeClasses).toContain("flex");
+		expect(activeClasses).toContain("opacity-100");
+		expect(inactiveClasses).toContain("flex");
+		expect(inactiveClasses).toContain("opacity-0");
+		expect(inactiveClasses).toContain("group-hover:opacity-100");
+		expect(inactiveClasses).not.toContain("hidden");
+		expect(inactiveClasses).not.toContain("group-hover:flex");
+	});
 });

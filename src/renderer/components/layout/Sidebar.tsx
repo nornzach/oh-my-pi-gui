@@ -1354,10 +1354,10 @@ export function Sidebar() {
 					</>
 				)}
 				{/* The status slot lines titles up under the group icon; idle rows leave it empty. */}
-				<span data-sidebar-session-icon className="mr-2 flex w-4 shrink-0 items-center justify-center">
+				<span data-sidebar-session-icon className="relative mr-2 flex size-4 shrink-0 items-center justify-center">
 					{disclosure && !selecting && (
 						// The sidebar has no free column for a chevron: the signal slot
-						// shows it while the row is hovered or focused (plan/24 §3.1),
+						// crossfades to it while the row is hovered or focused (plan/24 §3.1),
 						// so titles stay aligned whether or not a row has a family.
 						<button
 							type="button"
@@ -1367,7 +1367,7 @@ export function Sidebar() {
 								event.stopPropagation();
 								disclosure.toggle();
 							}}
-							className="hidden h-4 w-4 items-center justify-center rounded text-[var(--omp-dim)] group-hover:flex group-focus-visible:flex hover:text-[var(--omp-text)]"
+							className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded text-[var(--omp-dim)] opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-visible:pointer-events-auto group-focus-visible:opacity-100 hover:text-[var(--omp-text)]"
 						>
 							{disclosure.expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
 						</button>
@@ -1386,7 +1386,7 @@ export function Sidebar() {
 							className={cx(
 								"omp-signal-light",
 								signalActive && "omp-signal-light--active",
-								disclosure && "group-hover:hidden group-focus-visible:hidden",
+								disclosure && "transition-opacity group-hover:opacity-0 group-focus-visible:opacity-0",
 							)}
 							data-idle={
 								// Past sessions that simply finished carry no signal; unread

@@ -1321,6 +1321,8 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const cancelRun = useBotHostStore(s => s.cancelRun);
 	const setTargetDraft = useBotHostStore(s => s.setTargetDraft);
 	const clearTargetDraft = useBotHostStore(s => s.clearTargetDraft);
+	const lateConfirmedSend = useBotHostStore(s => s.lateConfirmedSendsByTarget[targetKey]);
+	const ackLateConfirmedSend = useBotHostStore(s => s.ackLateConfirmedSend);
 	const dismissFailedRun = useBotHostStore(s => s.dismissFailedRun);
 	const clearUnreadDivider = useBotHostStore(s => s.clearUnreadDivider);
 	const clearJumpToRun = useBotHostStore(s => s.clearJumpToRun);
@@ -1356,6 +1358,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const mountedRef = useRef(true);
 	const dragDepthRef = useRef(0);
 	const [actionError, setActionError] = useState<string | null>(null);
+	const lastSendErrorRef = useRef<string | null>(null);
 	const botById = useMemo(() => {
 		const map = new Map<string, BotProfile>();
 		for (const bot of bots) map.set(bot.id, bot);
@@ -1392,6 +1395,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: clear transient UI state when group or host mode changes without remount
 	useEffect(() => {
+		lastSendErrorRef.current = null;
 		setActionError(null);
 		setFindOpen(false);
 		setFindQuery("");
@@ -1405,6 +1409,31 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		dragDepthRef.current = 0;
 		setDragActive(false);
 	}, [group.id, hostMode]);
+
+	// Reconcile false-timeout sends: if WS group.message.created later confirms an uncertain send,
+	// clear the stale send error banner and clear the auto-restored draft ONLY if the user hasn't edited it.
+	useEffect(() => {
+		if (!lateConfirmedSend) return;
+		const liveText = (
+			composerHandleRef.current?.flushDraft() ??
+			useBotHostStore.getState().draftsByTarget[targetKey]?.text ??
+			""
+		).trim();
+		const liveAttachments = useBotHostStore.getState().draftsByTarget[targetKey]?.attachments ?? EMPTY_ATTACHMENTS;
+		const attachmentsUnchanged =
+			liveAttachments.length === lateConfirmedSend.attachmentIds.length &&
+			liveAttachments.every((att, idx) => att.id === lateConfirmedSend.attachmentIds[idx]);
+		if (liveText === lateConfirmedSend.text && attachmentsUnchanged) {
+			composerHandleRef.current?.setDraftImmediate("");
+			clearTargetDraft(targetKey);
+		}
+		if (lastSendErrorRef.current !== null) {
+			const sendErr = lastSendErrorRef.current;
+			lastSendErrorRef.current = null;
+			setActionError(prev => (prev === sendErr ? null : prev));
+		}
+		ackLateConfirmedSend(targetKey, lateConfirmedSend.nonce);
+	}, [ackLateConfirmedSend, clearTargetDraft, lateConfirmedSend, targetKey]);
 
 	useEffect(() => {
 		if (!dragActive) return;
@@ -2233,6 +2262,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 			if (fromComposer) composerSendingRef.current = true;
 			sendingCountRef.current += 1;
 			setSending(true);
+			lastSendErrorRef.current = null;
 			setActionError(null);
 			clearUnreadDivider(targetKey);
 			if (fromComposer) {
@@ -2262,7 +2292,11 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 							setTargetDraft(targetKey, { attachments: nextAttachments });
 						}
 					}
-					if (mountedRef.current) setActionError(botErrorMessage(err));
+					if (mountedRef.current) {
+						const errMsg = botErrorMessage(err);
+						lastSendErrorRef.current = errMsg;
+						setActionError(errMsg);
+					}
 				}
 				throw err;
 			} finally {

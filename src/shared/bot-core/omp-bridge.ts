@@ -20,6 +20,7 @@ import {
 } from "../connector-utils";
 import type { ConversationSearchResponse, SessionInfo } from "../ipc-types";
 import { pluginLogoOwner } from "../plugin-source";
+import { timeoutForCommand } from "../rpc-client";
 import type {
 	RpcCommand,
 	RpcMarketplaceInfo,
@@ -660,9 +661,17 @@ export class OmpEcosystemBridge {
 		this.#deps = deps;
 	}
 
-	async #safeRpc(command: RpcCommand, timeoutMs: number): Promise<{ res: RpcResponse | null; error?: string }> {
+	#resolveRpcTimeout(command: RpcCommand, timeoutMs?: number): number {
+		return timeoutMs ?? timeoutForCommand(command) ?? 30_000;
+	}
+
+	async #runRpc(command: RpcCommand, timeoutMs?: number): Promise<RpcResponse> {
+		return await this.#deps.runRpc(command, this.#resolveRpcTimeout(command, timeoutMs));
+	}
+
+	async #safeRpc(command: RpcCommand, timeoutMs?: number): Promise<{ res: RpcResponse | null; error?: string }> {
 		try {
-			const res = await this.#deps.runRpc(command, timeoutMs);
+			const res = await this.#runRpc(command, timeoutMs);
 			if (!res.success) {
 				return { res, error: res.error || `${command.type} failed` };
 			}
@@ -696,7 +705,7 @@ export class OmpEcosystemBridge {
 	async #findRawMcpServer(name: string): Promise<RpcMcpServerInfo | undefined> {
 		const lower = name.trim().toLowerCase();
 		if (!lower) return undefined;
-		const { res } = await this.#safeRpc({ type: "get_mcp_servers" }, 15_000);
+		const { res } = await this.#safeRpc({ type: "get_mcp_servers" }, 90_000);
 		const servers = ((res?.success ? (res.data as RpcMcpServersResult | undefined)?.servers : undefined) ??
 			[]) as RpcMcpServerInfo[];
 		return servers.find(server => server.name.toLowerCase() === lower);
@@ -710,7 +719,7 @@ export class OmpEcosystemBridge {
 	async refreshPluginItem(idOrName: string): Promise<BotConnectorItem | undefined> {
 		const lower = idOrName.trim().toLowerCase();
 		if (!lower) return undefined;
-		const { res } = await this.#safeRpc({ type: "get_plugins" }, 15_000);
+		const { res } = await this.#safeRpc({ type: "get_plugins" }, 60_000);
 		const plugins = ((res?.success ? (res.data as RpcPluginsResult | undefined)?.plugins : undefined) ??
 			[]) as RpcPluginInfo[];
 		const exact = plugins.find(plugin => canonicalPluginId(plugin).toLowerCase() === lower);
@@ -724,10 +733,7 @@ export class OmpEcosystemBridge {
 		preferredScope?: "user" | "project",
 	): Promise<{ ok: true; scope: "user" | "project" } | { ok: false; error: string; code?: string }> {
 		const primaryScope: "user" | "project" = explicitScope ?? preferredScope ?? "user";
-		const res = await this.#deps.runRpc(
-			{ type: "mcp_action", name: id, action: "remove", scope: primaryScope },
-			45_000,
-		);
+		const res = await this.#runRpc({ type: "mcp_action", name: id, action: "remove", scope: primaryScope }, 120_000);
 		const data = asRecord(res.data);
 		if (res.success && data?.ok !== false) {
 			return { ok: true, scope: primaryScope };
@@ -738,9 +744,9 @@ export class OmpEcosystemBridge {
 
 		if (!explicitScope && MCP_NOT_FOUND_IN_CONFIG_RE.test(err)) {
 			const fallbackScope: "user" | "project" = primaryScope === "user" ? "project" : "user";
-			const retry = await this.#deps.runRpc(
+			const retry = await this.#runRpc(
 				{ type: "mcp_action", name: id, action: "remove", scope: fallbackScope },
-				45_000,
+				120_000,
 			);
 			const retryData = asRecord(retry.data);
 			if (retry.success && retryData?.ok !== false) {
@@ -792,9 +798,9 @@ export class OmpEcosystemBridge {
 	): Promise<BotConnectorSnapshot> {
 		const trimmedQuery = query.trim();
 		const [mcpCall, pluginsCall, marketsCall] = await Promise.all([
-			this.#safeRpc({ type: "get_mcp_servers" }, 20_000),
-			this.#safeRpc({ type: "get_plugins" }, 20_000),
-			this.#safeRpc({ type: "get_marketplaces" }, 20_000),
+			this.#safeRpc({ type: "get_mcp_servers" }, 90_000),
+			this.#safeRpc({ type: "get_plugins" }, 60_000),
+			this.#safeRpc({ type: "get_marketplaces" }, 60_000),
 		]);
 
 		const coreErrors = [mcpCall.error, pluginsCall.error, marketsCall.error].filter((err): err is string =>
@@ -819,14 +825,14 @@ export class OmpEcosystemBridge {
 		if (marketplaces.length === 0 && !alreadySeeded && shouldSeed && !marketsCall.error) {
 			const seedResults = await Promise.allSettled(
 				AUTO_SEED_CATALOGS.map(catalog =>
-					this.#deps.runRpc({ type: "marketplace_action", action: "add", source: catalog.source }, 30_000),
+					this.#runRpc({ type: "marketplace_action", action: "add", source: catalog.source }, 300_000),
 				),
 			);
 			const anySucceeded = seedResults.some(
 				result =>
 					result.status === "fulfilled" && result.value.success && asRecord(result.value.data)?.ok !== false,
 			);
-			const reloaded = await this.#safeRpc({ type: "get_marketplaces" }, 20_000);
+			const reloaded = await this.#safeRpc({ type: "get_marketplaces" }, 60_000);
 			marketplaces = ((reloaded.res?.success
 				? (reloaded.res.data as RpcMarketplacesResult | undefined)?.marketplaces
 				: undefined) ?? []) as RpcMarketplaceInfo[];
@@ -854,7 +860,7 @@ export class OmpEcosystemBridge {
 
 		if (options?.refresh && marketplaces.length > 0) {
 			await mapWithConcurrency(marketplaces, 6, m =>
-				this.#safeRpc({ type: "marketplace_action", action: "update", marketplace: m.name }, 30_000),
+				this.#safeRpc({ type: "marketplace_action", action: "update", marketplace: m.name }, 300_000),
 			);
 		}
 
@@ -866,7 +872,7 @@ export class OmpEcosystemBridge {
 			const listings = await mapWithConcurrency(marketplaces, 6, async marketplace => {
 				const { res } = await this.#safeRpc(
 					{ type: "marketplace_action", action: "list_available", marketplace: marketplace.name },
-					25_000,
+					60_000,
 				);
 				const data = res?.success ? (res.data as MarketplaceActionData | undefined) : undefined;
 				return { marketplace, plugins: Array.isArray(data?.plugins) ? data.plugins : [] };
@@ -1000,7 +1006,7 @@ export class OmpEcosystemBridge {
 						input.action === "upgrade")
 				) {
 					const lower = id.toLowerCase();
-					const pluginsCall = await this.#safeRpc({ type: "get_plugins" }, 15_000);
+					const pluginsCall = await this.#safeRpc({ type: "get_plugins" }, 60_000);
 					const installedPlugins = ((pluginsCall.res?.success
 						? (pluginsCall.res.data as RpcPluginsResult | undefined)?.plugins
 						: undefined) ?? []) as RpcPluginInfo[];
@@ -1061,7 +1067,7 @@ export class OmpEcosystemBridge {
 							error: msg,
 						};
 					}
-					const res = await this.#deps.runRpc(
+					const res = await this.#runRpc(
 						{
 							type: "marketplace_action",
 							action: input.action,
@@ -1069,7 +1075,7 @@ export class OmpEcosystemBridge {
 							...(marketplace ? { marketplace } : {}),
 							...(resolvedScope ? { scope: resolvedScope } : {}),
 						},
-						120_000,
+						300_000,
 					);
 					const data = asRecord(res.data);
 					if (!res.success || data?.ok === false) {
@@ -1095,14 +1101,14 @@ export class OmpEcosystemBridge {
 				if (input.action === "enable" || input.action === "disable") {
 					const enabled = input.action === "enable";
 					const pluginIdForRpc = isNpmPlugin ? pluginName : resolvedId;
-					const res = await this.#deps.runRpc(
+					const res = await this.#runRpc(
 						{
 							type: "set_plugin_enabled",
 							pluginId: pluginIdForRpc,
 							enabled,
 							scope: resolvedScope ?? "user",
 						},
-						30_000,
+						120_000,
 					);
 					if (!res.success) {
 						return this.#rpcFailure(res, null, "Action failed.", "plugin");
@@ -1160,9 +1166,9 @@ export class OmpEcosystemBridge {
 						...(built.code ? { code: built.code } : {}),
 					};
 				}
-				const res = await this.#deps.runRpc(
+				const res = await this.#runRpc(
 					{ type: "mcp_add", name: id, config: built.config, scope: input.scope ?? "user" },
-					60_000,
+					120_000,
 				);
 				const data = asRecord(res.data);
 				if (!res.success || data?.ok === false) {
@@ -1202,7 +1208,7 @@ export class OmpEcosystemBridge {
 
 				// Prefer Core's atomic `mcp_update` RPC (locked in-place replace or add-first rename, preserving OAuth state).
 				// Fall back to the legacy remove+add path only when talking to an older sidecar that lacks `mcp_update`.
-				const atomicRes = await this.#deps.runRpc(
+				const atomicRes = await this.#runRpc(
 					{
 						type: "mcp_update",
 						name: id,
@@ -1210,7 +1216,7 @@ export class OmpEcosystemBridge {
 						...(input.scope ? { scope: input.scope } : {}),
 						...(isRename ? { targetName } : {}),
 					},
-					60_000,
+					120_000,
 				);
 				const atomicData = asRecord(atomicRes.data);
 				if (atomicRes.success && atomicData?.updated === true) {
@@ -1226,9 +1232,9 @@ export class OmpEcosystemBridge {
 				if (isRename) {
 					// Rename safely: add the new server FIRST so a failed mcp_add never deletes the original config.
 					const addScope: "user" | "project" = input.scope ?? existingRaw?.scope ?? "user";
-					const addRes = await this.#deps.runRpc(
+					const addRes = await this.#runRpc(
 						{ type: "mcp_add", name: targetName, config: built.config, scope: addScope },
-						60_000,
+						120_000,
 					);
 					const addData = asRecord(addRes.data);
 					if (!addRes.success || addData?.ok === false) {
@@ -1275,9 +1281,9 @@ export class OmpEcosystemBridge {
 				let addCode: string | undefined;
 				let addData: Record<string, unknown> | null = null;
 				try {
-					const res = await this.#deps.runRpc(
+					const res = await this.#runRpc(
 						{ type: "mcp_add", name: targetName, config: built.config, scope: removed.scope },
-						60_000,
+						120_000,
 					);
 					addData = asRecord(res.data);
 					if (!res.success || addData?.ok === false) {
@@ -1295,7 +1301,7 @@ export class OmpEcosystemBridge {
 					if (backupConfig) {
 						const restoreRes = await this.#safeRpc(
 							{ type: "mcp_add", name: id, config: backupConfig, scope: removed.scope },
-							60_000,
+							120_000,
 						);
 						restored = Boolean(restoreRes.res?.success && asRecord(restoreRes.res.data)?.ok !== false);
 					}
@@ -1320,7 +1326,7 @@ export class OmpEcosystemBridge {
 			}
 
 			if (input.action === "cancel_reauth") {
-				const res = await this.#deps.runRpc({ type: "mcp_reauth_cancel", name: id }, 15_000);
+				const res = await this.#runRpc({ type: "mcp_reauth_cancel", name: id });
 				if (!res.success) {
 					return this.#rpcFailure(res, null, "Failed to cancel authorization.", "mcp");
 				}
@@ -1336,7 +1342,7 @@ export class OmpEcosystemBridge {
 			}
 
 			if (input.action === "reauth") {
-				const res = await this.#deps.runRpc({ type: "mcp_reauth", name: id }, 300_000);
+				const res = await this.#runRpc({ type: "mcp_reauth", name: id }, 660_000);
 				const data = asRecord(res.data);
 				if (!res.success || data?.ok === false) {
 					const failure = this.#rpcFailure(res, data, "Authorization failed.", "mcp");
@@ -1383,7 +1389,7 @@ export class OmpEcosystemBridge {
 				} else {
 					testCommand = { type: "mcp_test", name: id };
 				}
-				const res = await this.#deps.runRpc(testCommand, 45_000);
+				const res = await this.#runRpc(testCommand, 120_000);
 				const durationMs = Math.max(0, Date.now() - startedAt);
 				const data = asRecord(res.data);
 				if (!res.success || data?.ok === false) {
@@ -1447,10 +1453,7 @@ export class OmpEcosystemBridge {
 					error: `Unsupported MCP action: ${input.action}`,
 				};
 			}
-			const res = await this.#deps.runRpc(
-				{ type: "mcp_action", name: id, action: mapped, scope: input.scope },
-				45_000,
-			);
+			const res = await this.#runRpc({ type: "mcp_action", name: id, action: mapped, scope: input.scope }, 120_000);
 			const data = asRecord(res.data);
 			if (!res.success || data?.ok === false) {
 				if (mapped === "reconnect" || mapped === "enable") {
@@ -1526,22 +1529,22 @@ export class OmpEcosystemBridge {
 	async queryModels(action: "list" | "providers" | "roles" | "usage"): Promise<unknown> {
 		switch (action) {
 			case "providers": {
-				const res = await this.#deps.runRpc({ type: "get_providers" }, 20_000);
+				const res = await this.#runRpc({ type: "get_providers" }, 60_000);
 				if (!res.success) throw new Error(res.error);
 				return res.data;
 			}
 			case "roles": {
-				const res = await this.#deps.runRpc({ type: "get_model_roles" }, 20_000);
+				const res = await this.#runRpc({ type: "get_model_roles" }, 60_000);
 				if (!res.success) throw new Error(res.error);
 				return res.data;
 			}
 			case "usage": {
-				const res = await this.#deps.runRpc({ type: "get_usage" }, 25_000);
+				const res = await this.#runRpc({ type: "get_usage" }, 60_000);
 				if (!res.success) throw new Error(res.error);
 				return res.data;
 			}
 			default: {
-				const res = await this.#deps.runRpc({ type: "get_available_models" }, 20_000);
+				const res = await this.#runRpc({ type: "get_available_models" }, 60_000);
 				if (!res.success) throw new Error(res.error);
 				return res.data;
 			}
@@ -1566,23 +1569,23 @@ export class OmpEcosystemBridge {
 	): Promise<unknown> {
 		switch (action) {
 			case "report": {
-				const res = await this.#deps.runRpc({ type: "get_memory_report" }, 20_000);
+				const res = await this.#runRpc({ type: "get_memory_report" }, 120_000);
 				if (!res.success) throw new Error(res.error);
 				return res.data;
 			}
 			case "skills": {
-				const res = await this.#deps.runRpc({ type: "get_skills" }, 20_000);
+				const res = await this.#runRpc({ type: "get_skills" }, 60_000);
 				if (!res.success) throw new Error(res.error);
 				return res.data;
 			}
 			case "edit": {
 				if (!params?.edit) throw new Error("edit payload is required for memory edit.");
-				const res = await this.#deps.runRpc({ type: "edit_memory", cwd: params.cwd, edit: params.edit }, 20_000);
+				const res = await this.#runRpc({ type: "edit_memory", cwd: params.cwd, edit: params.edit }, 120_000);
 				if (!res.success) throw new Error(res.error);
 				return res.data;
 			}
 			default: {
-				const res = await this.#deps.runRpc({ type: "get_memory_overview", cwd: params?.cwd }, 20_000);
+				const res = await this.#runRpc({ type: "get_memory_overview", cwd: params?.cwd }, 120_000);
 				if (!res.success) throw new Error(res.error);
 				return res.data;
 			}

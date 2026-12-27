@@ -1375,4 +1375,77 @@ describe("OmpEcosystemBridge", () => {
 		expect(listed.total).toBe(1);
 		expect(listed.sessions.map(s => s.id)).toEqual(["s1"]);
 	});
+
+	it("aligns RPC timeouts with RPC_COMMAND_TIMEOUTS across search, connector actions, models, and memory queries", async () => {
+		const recorded: Array<{ type: RpcCommand["type"]; action?: string; timeoutMs: number | undefined }> = [];
+		const bridge = new OmpEcosystemBridge({
+			runRpc: async (cmd, timeoutMs) => {
+				const action = "action" in cmd && typeof cmd.action === "string" ? cmd.action : undefined;
+				recorded.push({ type: cmd.type, ...(action ? { action } : {}), timeoutMs });
+				if (cmd.type === "get_mcp_servers") return ok(cmd.type, { servers: [] });
+				if (cmd.type === "get_plugins") return ok(cmd.type, { plugins: [] });
+				if (cmd.type === "get_marketplaces") {
+					return ok(cmd.type, { marketplaces: [{ name: "official", source: "org/official" }] });
+				}
+				if (cmd.type === "marketplace_action" && cmd.action === "list_available") {
+					return ok(cmd.type, { ok: true, plugins: [] });
+				}
+				if (cmd.type === "mcp_update") {
+					return ok(cmd.type, { updated: true });
+				}
+				return ok(cmd.type, { ok: true });
+			},
+		});
+
+		await bridge.searchConnectors("", { refresh: true });
+		await bridge.runConnectorAction({ itemType: "plugin", action: "install", id: "linear@official" });
+		await bridge.runConnectorAction({ itemType: "plugin", action: "enable", id: "linear@official" });
+		await bridge.runConnectorAction({
+			itemType: "mcp",
+			action: "add_mcp",
+			id: "notion",
+			mcpConfig: { type: "http", url: "https://mcp.notion.com/mcp" },
+		});
+		await bridge.runConnectorAction({
+			itemType: "mcp",
+			action: "update_mcp",
+			id: "notion",
+			mcpConfig: { type: "http", url: "https://mcp.notion.com/mcp" },
+		});
+		await bridge.runConnectorAction({ itemType: "mcp", action: "test", id: "notion" });
+		await bridge.runConnectorAction({ itemType: "mcp", action: "reconnect", id: "notion" });
+		await bridge.runConnectorAction({ itemType: "mcp", action: "reauth", id: "notion" });
+		await bridge.queryModels("list");
+		await bridge.queryModels("providers");
+		await bridge.queryModels("roles");
+		await bridge.queryModels("usage");
+		await bridge.queryMemory("overview");
+		await bridge.queryMemory("report");
+		await bridge.queryMemory("skills");
+		await bridge.queryMemory("edit", { edit: { op: "delete", scope: "global", id: "m1" } as never });
+
+		const timeoutFor = (type: RpcCommand["type"], action?: string) =>
+			recorded.find(entry => entry.type === type && (action === undefined || entry.action === action))?.timeoutMs;
+
+		expect(timeoutFor("get_mcp_servers")).toBe(90_000);
+		expect(timeoutFor("get_plugins")).toBe(60_000);
+		expect(timeoutFor("get_marketplaces")).toBe(60_000);
+		expect(timeoutFor("marketplace_action", "update")).toBe(300_000);
+		expect(timeoutFor("marketplace_action", "list_available")).toBe(60_000);
+		expect(timeoutFor("marketplace_action", "install")).toBe(300_000);
+		expect(timeoutFor("set_plugin_enabled")).toBe(120_000);
+		expect(timeoutFor("mcp_add")).toBe(120_000);
+		expect(timeoutFor("mcp_update")).toBe(120_000);
+		expect(timeoutFor("mcp_test")).toBe(120_000);
+		expect(timeoutFor("mcp_action", "reconnect")).toBe(120_000);
+		expect(timeoutFor("mcp_reauth")).toBe(660_000);
+		expect(timeoutFor("get_available_models")).toBe(60_000);
+		expect(timeoutFor("get_providers")).toBe(60_000);
+		expect(timeoutFor("get_model_roles")).toBe(60_000);
+		expect(timeoutFor("get_usage")).toBe(60_000);
+		expect(timeoutFor("get_memory_overview")).toBe(120_000);
+		expect(timeoutFor("get_memory_report")).toBe(120_000);
+		expect(timeoutFor("edit_memory")).toBe(120_000);
+		expect(timeoutFor("get_skills")).toBe(60_000);
+	});
 });

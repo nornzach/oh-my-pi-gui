@@ -49,6 +49,7 @@ import { translate } from "../lib/i18n";
 import { normalizeLoopUpdate } from "../lib/loop-mode";
 import { acceptsActiveTabEvents } from "../lib/tab-routing";
 import { type BtwStore, useBtwStore } from "../stores/btw";
+import { type ComposerStore, useComposerStore } from "../stores/composer";
 import { evaluateSessionCostAlert } from "../stores/cost-alerts";
 import { useExtensionUiStore } from "../stores/extension-ui";
 import { type MessagesStore, useMessagesStore } from "../stores/messages";
@@ -66,6 +67,7 @@ import {
 } from "../stores/session-runtime-context";
 import { useSettingsStore } from "../stores/settings";
 import { SUBAGENT_SUBSCRIPTION_LEVEL, useSubagentsStore } from "../stores/subagents";
+import { hasInFlightLongRpc } from "../stores/tab-runtime";
 import { isTabClosed, useTabsStore, visibleTabIds } from "../stores/tabs";
 import { useToastStore } from "../stores/toast";
 import { isTodoTool, todoPhasesFromToolResult, useTodoStore } from "../stores/todo";
@@ -97,10 +99,14 @@ const retryPendingTabs = new Set<string>();
 /**
  * Most recently submitted slash command per tab, used to label incoming
  * `command_output` frames (which only carry plain `text`) in CommandOutputCard.
- * Expires quickly so unrelated later output is never mislabelled.
+ * Stays valid for the full in-flight window of long slash commands (e.g. `/wt`
+ * with post-checkout hooks on Windows), then expires shortly after settlement
+ * so unrelated later output is never mislabelled.
  */
-const PENDING_SLASH_TTL_MS = 20_000;
-const pendingSlashCommands = new Map<string, { command: string; at: number }>();
+const PENDING_SLASH_INFLIGHT_TTL_MS = 660_000;
+const PENDING_SLASH_SETTLED_TTL_MS = 10_000;
+const RELOCATION_OUTPUT_RE = /\bMoved (?:to worktree|session)\b/i;
+const pendingSlashCommands = new Map<string, { command: string; at: number; settledAt?: number }>();
 
 export function recordPendingSlashCommand(tabId: string, command: string): void {
 	const trimmed = command.split("\n")[0]?.trim() ?? "";
@@ -108,14 +114,34 @@ export function recordPendingSlashCommand(tabId: string, command: string): void 
 	pendingSlashCommands.set(tabId, { command: trimmed, at: Date.now() });
 }
 
+export function markPendingSlashCommandSettled(tabId: string): void {
+	const entry = pendingSlashCommands.get(tabId);
+	if (!entry || entry.settledAt !== undefined) return;
+	entry.settledAt = Date.now();
+}
+
+export function clearPendingSlashCommand(tabId: string): void {
+	pendingSlashCommands.delete(tabId);
+}
+
 function recentPendingSlashCommand(tabId: string): string | undefined {
 	const entry = pendingSlashCommands.get(tabId);
 	if (!entry) return undefined;
-	if (Date.now() - entry.at > PENDING_SLASH_TTL_MS) {
+	const now = Date.now();
+	const expired =
+		entry.settledAt !== undefined
+			? now - entry.settledAt > PENDING_SLASH_SETTLED_TTL_MS
+			: now - entry.at > PENDING_SLASH_INFLIGHT_TTL_MS;
+	if (expired) {
 		pendingSlashCommands.delete(tabId);
 		return undefined;
 	}
 	return entry.command;
+}
+
+function extractUserMessageText(message: AgentMessage): string {
+	if (typeof message.content === "string") return message.content;
+	return (message.content ?? []).flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 }
 
 /**
@@ -420,6 +446,25 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 		const focusedTabId = () => useTabsStore.getState().activeTabId ?? "";
 		let disposed = false;
 		let statusVersion = 0;
+		let consecutiveHeartbeatFailures = 0;
+		const recordTabActivity = (tabId: string) => {
+			if (!tabId || tabId === useTabsStore.getState().activeTabId) {
+				consecutiveHeartbeatFailures = 0;
+			}
+		};
+		const composerStoreForTab = (tabId: string) =>
+			(tabId ? sessionRuntimeStore<ComposerStore>(tabId, "composer") : null) ?? useComposerStore;
+		const isTabBusyWithLongWork = (tabId: string | null): boolean => {
+			if (hasInFlightLongRpc(tabId)) return true;
+			const session =
+				(tabId ? sessionRuntimeStore<SessionStore>(tabId, "session") : null)?.getState() ??
+				useSessionStore.getState();
+			if (session.manualMaintenance !== null || session.isCompacting) return true;
+			const composer =
+				(tabId ? sessionRuntimeStore<ComposerStore>(tabId, "composer") : null)?.getState() ??
+				useComposerStore.getState();
+			return composer.sending;
+		};
 		const unsubscribe =
 			typeof window.omp.events.onTabBatch === "function"
 				? window.omp.events.onTabBatch(reduceEvents)
@@ -433,14 +478,27 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 				if (open.has(tab.id)) continue;
 				pendingTurnCheckpoints.delete(tab.id);
 				preTurnAssistantCost.delete(tab.id);
+				pendingSlashCommands.delete(tab.id);
 				useUiStore.getState().forgetSidecarBannerForTab(tab.id);
 			}
 		});
+		const bootHealthTimers = new Set<ReturnType<typeof setTimeout>>();
+		const waitBootRetry = (ms: number): Promise<boolean> => {
+			if (disposed) return Promise.resolve(false);
+			const { promise, resolve } = Promise.withResolvers<boolean>();
+			const timer = setTimeout(() => {
+				bootHealthTimers.delete(timer);
+				resolve(!disposed);
+			}, ms);
+			bootHealthTimers.add(timer);
+			return promise;
+		};
 		function reduceEvents(events: AgentSessionEvent[], tabId: string): void {
 			// Incoming session events belong to the target sidecar. Drop them
 			// during an in-place session switch, but never suppress the other pane.
 			if (sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().switchPending) return;
 			if (closedTabFrame(tabId)) return;
+			if (events.length > 0) recordTabActivity(tabId);
 			withSessionRuntime(tabId, () => {
 				// Capture pre-turn spend BEFORE applyEvents mutates liveMessages/messages,
 				// so an agent_start + assistant message_end arriving in the same batch
@@ -474,6 +532,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 							// A new run makes the last guess at the next message moot, and retires settled aside cards.
 							retireComposerPrediction(tabId);
 							useBtwStore.getState().clearSettledAsides();
+							composerStoreForTab(tabId).getState().reconcileUncertainSubmission("agent_start");
 							// A turn makes it a tab the user is working in: sidebar opens
 							// stop switching it in place (gui#29). Main's running status can
 							// miss a turn whose start and end arrive in one batch.
@@ -519,6 +578,27 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 							useSessionStore.setState({ awaitingModelSince: Date.now() });
 							break;
 						}
+						case "message_start": {
+							if (event.message.role === "user") {
+								const userText = extractUserMessageText(event.message);
+								if (userText) {
+									composerStoreForTab(tabId).getState().reconcileUncertainSubmission("user_text", [userText]);
+								}
+							} else if (event.message.role === "bashExecution") {
+								const cmd =
+									typeof event.message.command === "string" && event.message.command
+										? [event.message.command]
+										: undefined;
+								composerStoreForTab(tabId).getState().reconcileUncertainSubmission("bash", cmd);
+							} else if (event.message.role === "pythonExecution") {
+								const code =
+									typeof event.message.code === "string" && event.message.code
+										? [event.message.code]
+										: undefined;
+								composerStoreForTab(tabId).getState().reconcileUncertainSubmission("eval", code);
+							}
+							break;
+						}
 						case "message_end": {
 							// The finalized assistant message replaces the pending
 							// indicator — tools run next and their cards carry the
@@ -527,6 +607,23 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 							// and clearing there would reopen the dead-air window.
 							if (event.message.role === "assistant") {
 								useSessionStore.setState({ awaitingModelSince: null });
+							} else if (event.message.role === "user") {
+								const userText = extractUserMessageText(event.message);
+								if (userText) {
+									composerStoreForTab(tabId).getState().reconcileUncertainSubmission("user_text", [userText]);
+								}
+							} else if (event.message.role === "bashExecution") {
+								const cmd =
+									typeof event.message.command === "string" && event.message.command
+										? [event.message.command]
+										: undefined;
+								composerStoreForTab(tabId).getState().reconcileUncertainSubmission("bash", cmd);
+							} else if (event.message.role === "pythonExecution") {
+								const code =
+									typeof event.message.code === "string" && event.message.code
+										? [event.message.code]
+										: undefined;
+								composerStoreForTab(tabId).getState().reconcileUncertainSubmission("eval", code);
 							}
 							break;
 						}
@@ -610,6 +707,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 						}
 						case "manual_compaction_start": {
 							const kind = event.mode === "handoff" ? "handoff" : "compact";
+							composerStoreForTab(tabId).getState().reconcileUncertainSubmission("compact");
 							useSessionStore.setState(state => ({
 								isCompacting: kind === "compact" || state.isCompacting,
 								isBackgroundCompacting: kind === "handoff",
@@ -622,6 +720,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 						}
 						case "manual_compaction_end": {
 							const { isStreaming } = useSessionStore.getState();
+							composerStoreForTab(tabId).getState().reconcileUncertainSubmission("compact");
 							useSessionStore.setState(state => ({
 								isCompacting: state.compactionInfo !== null,
 								isBackgroundCompacting: false,
@@ -840,6 +939,12 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 							// (enqueue, drain/consume, remove, move, clear, dequeue restore), so the strip,
 							// panel, and pending bubbles never poll mid-run.
 							useQueueStore.getState().setFromFrame({ steering: event.steering, followUp: event.followUp });
+							const queuedTexts = [...event.steering, ...event.followUp].map(item => item.text);
+							if (queuedTexts.length > 0) {
+								(sessionRuntimeStore<ComposerStore>(tabId, "composer") ?? useComposerStore)
+									.getState()
+									.reconcileUncertainSubmission("user_text", queuedTexts);
+							}
 							break;
 						}
 						case "scheduled_prompts_update": {
@@ -884,10 +989,14 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 		// command, including a lightweight get_state. A periodic probe detects
 		// that post-boot brick and surfaces the SidecarBanner (with Restart),
 		// which the one-shot boot health check cannot catch.
+		// Require consecutive failures before raising the banner so a single
+		// transient CPU/disk/network stall never triggers a false alarm.
+		const HEARTBEAT_FAILURE_THRESHOLD = 2;
 		let heartbeat: ReturnType<typeof setInterval> | null = null;
 		let probing = false;
 		const startHeartbeat = () => {
 			if (heartbeat) return;
+			consecutiveHeartbeatFailures = 0;
 			heartbeat = setInterval(() => {
 				if (probing || (typeof document !== "undefined" && document.hidden)) return;
 				if (!acceptsActiveTabEvents()) return;
@@ -903,9 +1012,14 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 						probing = false;
 						if (!acceptsActiveTabEvents() || useTabsStore.getState().activeTabId !== probeTabId) return;
 						if (!res.success) {
-							useUiStore.getState().setSidecarError(translate("events.sidecarNoResponse"), null, probeTabId);
+							if (isTabBusyWithLongWork(probeTabId)) return;
+							consecutiveHeartbeatFailures += 1;
+							if (consecutiveHeartbeatFailures >= HEARTBEAT_FAILURE_THRESHOLD) {
+								useUiStore.getState().setSidecarError(translate("events.sidecarNoResponse"), null, probeTabId);
+							}
 							return;
 						}
+						consecutiveHeartbeatFailures = 0;
 						useUiStore.getState().clearSidecarError(probeTabId);
 						// The probe already paid for the tokenised context reading, so let it
 						// keep the usage ring honest: a session that idles between turns never
@@ -920,11 +1034,16 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 					.catch(() => {
 						probing = false;
 						if (!acceptsActiveTabEvents() || useTabsStore.getState().activeTabId !== probeTabId) return;
-						useUiStore.getState().setSidecarError(translate("events.sidecarNoResponse"), null, probeTabId);
+						if (isTabBusyWithLongWork(probeTabId)) return;
+						consecutiveHeartbeatFailures += 1;
+						if (consecutiveHeartbeatFailures >= HEARTBEAT_FAILURE_THRESHOLD) {
+							useUiStore.getState().setSidecarError(translate("events.sidecarNoResponse"), null, probeTabId);
+						}
 					});
 			}, heartbeatMs);
 		};
 		const stopHeartbeat = () => {
+			consecutiveHeartbeatFailures = 0;
 			if (heartbeat) {
 				clearInterval(heartbeat);
 				heartbeat = null;
@@ -998,26 +1117,48 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 						message: translate("modelRestore.bootFallback", { model: payload.modelFallback }),
 					});
 				}
-				// One-shot boot health check: verify the command loop is live.
+				// Boot health check with bounded retries on transient timeout/transport errors
+				// so cold disks or slow extension/hook startup don't strand transcript hydration.
 				void (async () => {
 					const runtime = sessionRuntime(statusTabId);
-					try {
-						const command = runtime?.command ?? activeTabCommand;
-						const res = await command({ type: "get_state" });
-						if (disposed || closedTabFrame(statusTabId) || (runtime && sessionRuntime(statusTabId) !== runtime))
-							return;
-						if (!res.success) {
-							if (res.code === "rpc_delivery_unknown") return;
-							useUiStore.getState().setSidecarError(translate("events.sidecarNoResponse"), null, statusTabId);
-							const currentTab = statusTabId
-								? useTabsStore.getState().tabs.find(entry => entry.id === statusTabId)
-								: undefined;
-							if (!currentTab?.pendingSessionPath) {
-								(sessionRuntimeStore<MessagesStore>(statusTabId, "messages") ?? useMessagesStore)
-									.getState()
-									.markTranscriptHydrated();
+					const command = runtime?.command ?? activeTabCommand;
+					const retryDelaysMs = [1_500, 3_000];
+					const finishHydrationIfUnbound = () => {
+						const currentTab = statusTabId
+							? useTabsStore.getState().tabs.find(entry => entry.id === statusTabId)
+							: undefined;
+						if (!currentTab?.pendingSessionPath) {
+							(sessionRuntimeStore<MessagesStore>(statusTabId, "messages") ?? useMessagesStore)
+								.getState()
+								.markTranscriptHydrated();
+						}
+					};
+					for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+						try {
+							const res = await command({ type: "get_state" });
+							if (
+								disposed ||
+								closedTabFrame(statusTabId) ||
+								(runtime && sessionRuntime(statusTabId) !== runtime)
+							)
+								return;
+							if (!res.success) {
+								const isTransient =
+									res.code === "rpc_delivery_unknown" || /timeout|timed out/i.test(res.error ?? "");
+								if (isTransient && attempt < retryDelaysMs.length) {
+									if (!(await waitBootRetry(retryDelaysMs[attempt]!))) return;
+									if (closedTabFrame(statusTabId) || (runtime && sessionRuntime(statusTabId) !== runtime))
+										return;
+									continue;
+								}
+								if (res.code !== "rpc_delivery_unknown") {
+									useUiStore
+										.getState()
+										.setSidecarError(translate("events.sidecarNoResponse"), null, statusTabId);
+								}
+								finishHydrationIfUnbound();
+								return;
 							}
-						} else {
 							useUiStore.getState().clearSidecarError(statusTabId);
 							const readyTab = statusTabId
 								? useTabsStore.getState().tabs.find(entry => entry.id === statusTabId)
@@ -1034,18 +1175,22 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 								}
 							}
 							void command({ type: "set_subagent_subscription", level: SUBAGENT_SUBSCRIPTION_LEVEL });
-						}
-					} catch {
-						if (disposed || closedTabFrame(statusTabId) || (runtime && sessionRuntime(statusTabId) !== runtime))
 							return;
-						useUiStore.getState().setSidecarError(translate("events.sidecarHealthFailed"), null, statusTabId);
-						const currentTab = statusTabId
-							? useTabsStore.getState().tabs.find(entry => entry.id === statusTabId)
-							: undefined;
-						if (!currentTab?.pendingSessionPath) {
-							(sessionRuntimeStore<MessagesStore>(statusTabId, "messages") ?? useMessagesStore)
-								.getState()
-								.markTranscriptHydrated();
+						} catch {
+							if (
+								disposed ||
+								closedTabFrame(statusTabId) ||
+								(runtime && sessionRuntime(statusTabId) !== runtime)
+							)
+								return;
+							if (attempt < retryDelaysMs.length) {
+								if (!(await waitBootRetry(retryDelaysMs[attempt]!))) return;
+								if (closedTabFrame(statusTabId) || (runtime && sessionRuntime(statusTabId) !== runtime)) return;
+								continue;
+							}
+							useUiStore.getState().setSidecarError(translate("events.sidecarHealthFailed"), null, statusTabId);
+							finishHydrationIfUnbound();
+							return;
 						}
 					}
 				})();
@@ -1077,6 +1222,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 			const nextTabId = state.activeTabId;
 			if (nextTabId === lastFocusedTabId) return;
 			lastFocusedTabId = nextTabId;
+			consecutiveHeartbeatFailures = 0;
 			useUiStore.getState().syncSidecarBannerForTab(nextTabId);
 			const nextStatus = nextTabId
 				? (sessionRuntimeStore<SessionStore>(nextTabId, "session")?.getState().status ??
@@ -1113,6 +1259,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 
 		const handleSubagent = (frame: SubagentFrame, tabId: string) => {
 			if (closedTabFrame(tabId)) return;
+			recordTabActivity(tabId);
 			withSessionRuntime(tabId, () => useSubagentsStore.getState().applyFrame(frame));
 		};
 		const unsubSubagent =
@@ -1164,7 +1311,12 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 		// has already resolved; prompt_result carries the deferred rehydrate signal.
 		const handlePromptResult = (frame: PromptResultFrame, tabId: string) => {
 			if (closedTabFrame(tabId)) return;
+			recordTabActivity(tabId);
 			if (!frame.agentInvoked && frame.status === "error") returnUnsentPrompt(tabId, frame);
+			if (!frame.agentInvoked && frame.status !== "error") {
+				markPendingSlashCommandSettled(tabId);
+				composerStoreForTab(tabId).getState().reconcileUncertainSubmission("slash");
+			}
 			if (!frame.agentInvoked) void (sessionRuntime(tabId) ? hydrateTabSession(tabId) : hydrateLegacySession());
 		};
 		const unsubPromptResult =
@@ -1175,7 +1327,9 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 		// output as local custom messages instead of silently dropping the frame.
 		const handleCommandOutput = (frame: CommandOutputFrame, tabId: string) => {
 			if (!frame.text || closedTabFrame(tabId)) return;
+			recordTabActivity(tabId);
 			const command = recentPendingSlashCommand(tabId);
+			const reconciled = composerStoreForTab(tabId).getState().reconcileUncertainSubmission("slash");
 			withSessionRuntime(tabId, () => {
 				const store = useMessagesStore.getState();
 				store.appendMessage({
@@ -1188,6 +1342,9 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 					localAfterEntryId: store.messages.findLast(message => message.entryId)?.entryId ?? null,
 				});
 			});
+			if (reconciled || RELOCATION_OUTPUT_RE.test(frame.text)) {
+				void (sessionRuntime(tabId) ? hydrateTabSession(tabId) : hydrateLegacySession());
+			}
 		};
 		const unsubCommandOutput =
 			typeof window.omp.events.onTabCommandOutput === "function"
@@ -1198,12 +1355,26 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 
 		const handleSessionInfo = (frame: SessionInfoUpdateFrame, tabId: string) => {
 			if (closedTabFrame(tabId)) return;
+			const nextCwd = typeof frame.cwd === "string" && frame.cwd.length > 0 ? frame.cwd : undefined;
+			let cwdChanged = false;
 			withSessionRuntime(tabId, () => {
+				const prevCwd = useSessionStore.getState().cwd;
+				cwdChanged = Boolean(nextCwd && prevCwd && nextCwd !== prevCwd);
 				useSessionStore.setState(state => ({
 					sessionName: frame.title === undefined ? state.sessionName : frame.title,
 					sessionId: frame.sessionId ?? state.sessionId,
+					...(nextCwd !== undefined ? { cwd: nextCwd } : {}),
+					...(frame.sessionFile !== undefined ? { sessionFile: frame.sessionFile } : {}),
 				}));
 			});
+			if (nextCwd) {
+				const reconciledCwd = composerStoreForTab(tabId)
+					.getState()
+					.reconcileUncertainSubmission("cwd_changed", nextCwd);
+				if (cwdChanged || reconciledCwd) {
+					void (sessionRuntime(tabId) ? hydrateTabSession(tabId) : hydrateLegacySession());
+				}
+			}
 		};
 		const unsubSessionInfo =
 			typeof window.omp.events.onTabSessionInfoUpdate === "function"
@@ -1253,6 +1424,21 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 		// tab's runtime if a background tab hasn't mounted its runtime yet).
 		const handleBtw = (frame: RpcBtwFrame, tabId: string) => {
 			if (closedTabFrame(tabId)) return;
+			recordTabActivity(tabId);
+			if (frame.type === "btw_aside") {
+				composerStoreForTab(tabId)
+					.getState()
+					.reconcileUncertainSubmission("aside", frame.aside.question ? [frame.aside.question] : undefined);
+			} else if (frame.type === "btw_aside_restore") {
+				const texts = frame.messages.map(item => item.text).filter(Boolean);
+				composerStoreForTab(tabId)
+					.getState()
+					.reconcileUncertainSubmission("aside", texts.length > 0 ? texts : undefined);
+			} else if (frame.type === "btw_record") {
+				composerStoreForTab(tabId)
+					.getState()
+					.reconcileUncertainSubmission("aside", frame.record.question ? [frame.record.question] : undefined);
+			}
 			if (tabId) {
 				sessionRuntimeStore<BtwStore>(tabId, "btw")?.getState().applyFrame(frame);
 				return;
@@ -1268,6 +1454,8 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 
 		return () => {
 			disposed = true;
+			for (const timer of bootHealthTimers) clearTimeout(timer);
+			bootHealthTimers.clear();
 			stopHeartbeat();
 			unsubActiveTabSync();
 			unsubscribeClosedTabs();

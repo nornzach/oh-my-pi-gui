@@ -698,6 +698,27 @@ async function isReadableLocalDir(dirPath: string): Promise<boolean> {
 	}
 }
 
+export async function ensureContainerImage(
+	image: string,
+	forcePull: boolean,
+	runDocker: DockerRunner = docker,
+): Promise<void> {
+	if (forcePull) {
+		const pulled = await runDocker(["pull", image], undefined, 300_000);
+		if (pulled.exitCode !== 0) {
+			throw new Error(pulled.stderr.trim() || `Could not pull image ${image}.`);
+		}
+		return;
+	}
+	const inspected = await runDocker(["image", "inspect", image], undefined, 15_000);
+	if (inspected.exitCode !== 0) {
+		const pulled = await runDocker(["pull", image], undefined, 300_000);
+		if (pulled.exitCode !== 0) {
+			throw new Error(pulled.stderr.trim() || `Could not pull image ${image}.`);
+		}
+	}
+}
+
 async function createContainer(
 	id: string,
 	options?: { profile?: unknown; image?: unknown; cpus?: unknown; memoryMb?: unknown; pull?: unknown },
@@ -713,12 +734,7 @@ async function createContainer(
 			? (options.profile as BotContainerProfile)
 			: "desktop";
 	const image = resolveTrustedImage(profile, options?.image);
-	if (options?.pull === true) {
-		const pulled = await docker(["pull", image], undefined, 300_000);
-		if (pulled.exitCode !== 0) {
-			throw new Error(pulled.stderr.trim() || `Could not pull image ${image}.`);
-		}
-	}
+	await ensureContainerImage(image, options?.pull === true);
 	const defaultCpus = profile === "headless" ? 1 : Number(process.env.OMP_BOT_CPUS ?? 2);
 	const rawCpus = Number(options?.cpus ?? defaultCpus);
 	const cpus = String(Number.isFinite(rawCpus) && rawCpus >= 0.5 && rawCpus <= 16 ? rawCpus : defaultCpus);

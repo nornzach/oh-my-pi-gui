@@ -668,13 +668,14 @@ function CommandPaletteOpen({ open }: { open: boolean }) {
 				)}
 				{isSubmenu ? (
 					<ChevronRight className="shrink-0 text-(--omp-dim)" size={12} />
+				) : toggleOn !== null ? (
+					<Check className={`shrink-0 ${toggleOn ? "text-(--omp-success)" : "text-transparent"}`} size={12} />
 				) : (
-					toggleOn !== null && (
-						<Check className={`shrink-0 ${toggleOn ? "text-(--omp-success)" : "text-transparent"}`} size={12} />
-					)
-				)}
-				{isActive && !isSubmenu && toggleOn === null && (
-					<CornerDownLeft className="shrink-0 text-(--omp-dim)" size={11} />
+					<CornerDownLeft
+						aria-hidden="true"
+						className={`shrink-0 text-(--omp-dim) transition-opacity ${isActive ? "opacity-100" : "opacity-0"}`}
+						size={11}
+					/>
 				)}
 			</button>
 		);

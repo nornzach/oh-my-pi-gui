@@ -2,9 +2,10 @@
  * Typed RPC client with id correlation and timeout.
  * Commands are serialized (queued) except bash which is fire-and-forget.
  */
+import { timeoutForCommand } from "../shared/rpc-client";
 import type { RpcCommand, RpcResponse } from "../shared/rpc-types";
 
-const DEFAULT_TIMEOUT_MS = 8_000;
+const DEFAULT_TIMEOUT_MS = 20_000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /** Raised when a command fails validation/framing before reaching sidecar stdin. */
@@ -39,7 +40,7 @@ export class RpcClient {
 	async command(cmd: RpcCommand, timeoutMs?: number): Promise<RpcResponse> {
 		const id = `gui-${++this.#nextId}`;
 		const { promise, resolve, reject } = Promise.withResolvers<RpcResponse>();
-		const rawTimeout = timeoutMs ?? this.#timeout;
+		const rawTimeout = timeoutMs ?? timeoutForCommand(cmd) ?? this.#timeout;
 		const timeout =
 			typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0
 				? Math.min(Math.floor(rawTimeout), MAX_TIMEOUT_MS)

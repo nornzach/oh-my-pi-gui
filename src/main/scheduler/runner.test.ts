@@ -10,7 +10,14 @@ import { stripDenylistedFlags } from "../../shared/launch-profile";
 import type { RpcCommand, RpcResponse } from "../../shared/rpc-types";
 import type { TaskConfig } from "../../shared/scheduler-types";
 import { RUN_DENIED_FLAGS, RUN_DENIED_FLAGS_WITH_VALUE } from "./policy";
-import { executeRun, type RunInput, type RunResult, type RunSidecarSpec, renderRunPrompt } from "./runner";
+import {
+	executeRun,
+	type RunInput,
+	type RunResult,
+	type RunSidecarSpec,
+	renderRunPrompt,
+	runMaintenanceScript,
+} from "./runner";
 
 type Handler = (cmd: RpcCommand) => unknown;
 
@@ -19,6 +26,7 @@ class FakeSidecar extends EventEmitter {
 	status: "asleep" | "ready" | "error" = "asleep";
 	sent: object[] = [];
 	commands: RpcCommand[] = [];
+	commandTimeouts: Array<{ type: string; timeoutMs: number | undefined }> = [];
 	fired: RpcCommand[] = [];
 	restartedTo: string | null = null;
 	disposed = false;
@@ -33,8 +41,9 @@ class FakeSidecar extends EventEmitter {
 		super();
 	}
 	rpcClient = {
-		command: async (cmd: RpcCommand): Promise<RpcResponse> => {
+		command: async (cmd: RpcCommand, timeoutMs?: number): Promise<RpcResponse> => {
 			this.commands.push(cmd);
+			this.commandTimeouts.push({ type: cmd.type, timeoutMs });
 			const handler = this.handlers[cmd.type];
 			if (!handler) return { type: "response", command: cmd.type, success: true, data: {} };
 			try {
@@ -648,5 +657,95 @@ describe("run prompt", () => {
 		expect(first).toContain("This run is read-only");
 		expect(first).not.toContain("Last run");
 		expect(first).not.toMatch(/\{\{/);
+	});
+});
+
+describe("runner timeout & lifecycle hardening", () => {
+	it("inherits timeoutForCommand defaults and gives commit/removal bash calls 180s", async () => {
+		const { sidecar } = await run(
+			config({ tools: "workspace" }),
+			fake => {
+				fake.callTool("task_report", { ...goodReport, changes: [{ path: "src/a.ts", note: "fix" }] });
+				fake.finishPrompt();
+			},
+			{
+				worktree_create: () => ({ path: "/wt/run", branch: "omp/gui/task-x", baseCwd: "/work/repo" }),
+				get_git_changes: () => ({ isRepo: true, files: [{ path: "src/a.ts", status: " M" }] }),
+				bash: () => ({ output: "", exitCode: 0 }),
+			},
+		);
+
+		expect(sidecar.commandTimeouts.find(entry => entry.type === "worktree_create")?.timeoutMs).toBe(300_000);
+		expect(sidecar.commandTimeouts.find(entry => entry.type === "get_git_changes")?.timeoutMs).toBe(60_000);
+		expect(sidecar.commandTimeouts.find(entry => entry.type === "get_session_stats")?.timeoutMs).toBe(60_000);
+		expect(sidecar.commandTimeouts.find(entry => entry.type === "set_host_tools")?.timeoutMs).toBe(30_000);
+		const commitTimeout = sidecar.commandTimeouts.findLast(entry => entry.type === "bash")?.timeoutMs;
+		expect(commitTimeout).toBe(180_000);
+	});
+
+	it("classifies worktree_create RPC timeout as transient instead of blocked_config", async () => {
+		const { result } = await run(config({ tools: "workspace" }), () => {}, {
+			worktree_create: () => {
+				throw new Error("RPC timeout (300000ms): worktree_create");
+			},
+		});
+		expect(result.state).toBe("failed");
+		expect(result.error?.kind).toBe("transient");
+
+		const nonGit = await run(config({ tools: "workspace" }), () => {}, {
+			worktree_create: () => {
+				throw new Error("Not a git repository: /work/repo");
+			},
+		});
+		expect(nonGit.result.state).toBe("blocked_config");
+		expect(nonGit.result.error?.kind).toBe("config");
+	});
+
+	it("skips collect() and bounds settleWorktree() to 10s when abort grace times out", async () => {
+		vi.useFakeTimers();
+		const hang = new Promise<never>(() => {});
+		const pending = run(config({ tools: "workspace", timeoutMs: 60_000 }), () => {}, {
+			worktree_create: () => ({ path: "/wt/run", branch: "omp/gui/task-x", baseCwd: "/work/repo" }),
+			get_session_stats: () => hang,
+			get_git_changes: () => hang,
+			bash: () => hang,
+		});
+
+		// Hit run timeout (60s) + abort grace (10s) -> abortGraceTimedOut skips collect().
+		await vi.advanceTimersByTimeAsync(70_000);
+		// Bound settleWorktree() to 10s even when bash hangs forever.
+		await vi.advanceTimersByTimeAsync(10_000);
+
+		const { result, sidecar } = await pending;
+		expect(result.state).toBe("timed_out");
+		expect(sidecar.commands.some(c => c.type === "get_session_stats")).toBe(false);
+		expect(sidecar.commands.some(c => c.type === "get_git_changes")).toBe(false);
+		expect(sidecar.disposed).toBe(true);
+	});
+
+	it("aborts runMaintenanceScript immediately when its host AbortSignal fires", async () => {
+		const controller = new AbortController();
+		let createdSidecar: FakeSidecar | null = null;
+		const promise = runMaintenanceScript(
+			{
+				createSidecar: spec => {
+					const sc = new FakeSidecar(spec, {}, () => {});
+					// Never emit ready; wait to verify AbortSignal aborts waitForReady cleanly.
+					sc.start = () => {};
+					createdSidecar = sc;
+					return sc;
+				},
+				now: Date.now,
+				cwdExists: async () => true,
+			},
+			"/work/repo",
+			"git worktree prune",
+			controller.signal,
+		);
+
+		await expect.poll(() => createdSidecar).not.toBeNull();
+		controller.abort();
+		await expect(promise).resolves.toBeNull();
+		expect((createdSidecar as FakeSidecar | null)?.disposed).toBe(true);
 	});
 });

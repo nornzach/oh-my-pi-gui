@@ -5,7 +5,7 @@ import * as https from "node:https";
 import { BlockList, isIP } from "node:net";
 import { FS_IMAGE_MAX_BYTES, sniffImageMime } from "./fs-image";
 
-const FETCH_TIMEOUT_MS = 15_000;
+const FETCH_TIMEOUT_MS = 30_000;
 const MAX_REDIRECTS = 5;
 
 const IPV4_NON_PUBLIC_RANGES = [

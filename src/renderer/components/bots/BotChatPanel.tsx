@@ -1081,6 +1081,8 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const setActiveBotId = useBotHostStore(s => s.setActiveBotId);
 	const setTargetDraft = useBotHostStore(s => s.setTargetDraft);
 	const clearTargetDraft = useBotHostStore(s => s.clearTargetDraft);
+	const lateConfirmedSend = useBotHostStore(s => s.lateConfirmedSendsByTarget[targetKey]);
+	const ackLateConfirmedSend = useBotHostStore(s => s.ackLateConfirmedSend);
 	const dismissFailedRun = useBotHostStore(s => s.dismissFailedRun);
 	const clearUnreadDivider = useBotHostStore(s => s.clearUnreadDivider);
 	const clearJumpToRun = useBotHostStore(s => s.clearJumpToRun);
@@ -1114,6 +1116,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const mountedRef = useRef(true);
 	const dragDepthRef = useRef(0);
 	const [actionError, setActionError] = useState<string | null>(null);
+	const lastSendErrorRef = useRef<string | null>(null);
 	const [showJumpToLatest, setShowJumpToLatest] = useState(false);
 	const [unseenBelowCount, setUnseenBelowCount] = useState(0);
 	const [renderedWindowCount, setRenderedWindowCount] = useState(INITIAL_TIMELINE_WINDOW);
@@ -1746,6 +1749,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		prevBotIdRef.current = bot.id;
 		dragDepthRef.current = 0;
 		setDragActive(false);
+		lastSendErrorRef.current = null;
 		setActionError(null);
 		setShowJumpToLatest(false);
 		setUnseenBelowCount(0);
@@ -1769,6 +1773,31 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		lastTailVisibleIdRef.current = null;
 		lastTailVisibleAtRef.current = 0;
 	}, [bot.id]);
+
+	// Reconcile false-timeout sends: if WS message.created later confirms an uncertain send,
+	// clear the stale send error banner and clear the auto-restored draft ONLY if the user hasn't edited it.
+	useEffect(() => {
+		if (!lateConfirmedSend) return;
+		const liveText = (
+			composerHandleRef.current?.flushDraft() ??
+			useBotHostStore.getState().draftsByTarget[targetKey]?.text ??
+			""
+		).trim();
+		const liveAttachments = useBotHostStore.getState().draftsByTarget[targetKey]?.attachments ?? EMPTY_ATTACHMENTS;
+		const attachmentsUnchanged =
+			liveAttachments.length === lateConfirmedSend.attachmentIds.length &&
+			liveAttachments.every((att, idx) => att.id === lateConfirmedSend.attachmentIds[idx]);
+		if (liveText === lateConfirmedSend.text && attachmentsUnchanged) {
+			composerHandleRef.current?.setDraftImmediate("");
+			clearTargetDraft(targetKey);
+		}
+		if (lastSendErrorRef.current !== null) {
+			const sendErr = lastSendErrorRef.current;
+			lastSendErrorRef.current = null;
+			setActionError(prev => (prev === sendErr ? null : prev));
+		}
+		ackLateConfirmedSend(targetKey, lateConfirmedSend.nonce);
+	}, [ackLateConfirmedSend, clearTargetDraft, lateConfirmedSend, targetKey]);
 
 	useEffect(() => {
 		if (!dragActive) return;
@@ -2084,6 +2113,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 			if (!trimmed && list.length === 0) return;
 			sendingRef.current = true;
 			setSending(true);
+			lastSendErrorRef.current = null;
 			setActionError(null);
 			clearUnreadDivider(targetKey);
 			if (fromComposer) {
@@ -2119,7 +2149,11 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 							setTargetDraft(targetKey, { attachments: mergedAttachments });
 						}
 					}
-					if (mountedRef.current) setActionError(botErrorMessage(err));
+					if (mountedRef.current) {
+						const errMsg = botErrorMessage(err);
+						lastSendErrorRef.current = errMsg;
+						setActionError(errMsg);
+					}
 				}
 				throw err;
 			} finally {
@@ -2259,6 +2293,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		if (runToRetry.routineId) {
 			sendingRef.current = true;
 			setSending(true);
+			lastSendErrorRef.current = null;
 			setActionError(null);
 			try {
 				await runRoutine(runToRetry.routineId);

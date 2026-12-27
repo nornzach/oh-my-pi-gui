@@ -213,13 +213,13 @@ describe("BtwPanel", () => {
 		await typeInto(textarea(), "more context");
 		await click(buttonWithText(translate("btw.followUp")));
 
-		expect(command).toHaveBeenCalledWith({ type: "btw", question: "more context", recordId: "topic-1" }, 120_000);
+		expect(command).toHaveBeenCalledWith({ type: "btw", question: "more context", recordId: "topic-1" }, undefined);
 
 		await click(buttonWithText(translate("btw.newQuestion")));
 		await typeInto(textarea(), "fresh question");
 		await click(buttonWithText(translate("btw.ask")));
 
-		expect(command).toHaveBeenCalledWith({ type: "btw", question: "fresh question" }, 120_000);
+		expect(command).toHaveBeenCalledWith({ type: "btw", question: "fresh question" }, undefined);
 	});
 
 	it("offers Stop while the selected answer runs and cancels that topic", async () => {

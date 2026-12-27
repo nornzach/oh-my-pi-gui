@@ -6,7 +6,12 @@
 
 import { useCallback, useEffect, useRef } from "react";
 import type { AgentMessage, AvailableCommand, ScheduledPrompt } from "../../../shared/rpc-types";
-import { hydrateTabSession, recordPendingSlashCommand } from "../../hooks/use-rpc-events";
+import {
+	clearPendingSlashCommand,
+	hydrateTabSession,
+	markPendingSlashCommandSettled,
+	recordPendingSlashCommand,
+} from "../../hooks/use-rpc-events";
 import {
 	type ComposerSendMode,
 	isGuiOnlyBuiltinCommand,
@@ -28,6 +33,8 @@ import {
 	type ComposerFile,
 	type ComposerImage,
 	type ComposerStore,
+	type UncertainSubmissionInput,
+	type UncertainSubmissionKind,
 	useComposerStore,
 } from "../../stores/composer";
 import { useInputHistoryStore } from "../../stores/input-history";
@@ -247,10 +254,11 @@ export function useComposerSubmit({
 			let uncertain = false;
 			const showSendError = (title: string, message: string) =>
 				toast({ variant: "error", title: uncertain ? t("input.deliveryUnknownTitle") : title, message });
-			const markUncertain = () => {
+			const markUncertain = (meta?: UncertainSubmissionInput) => {
 				uncertain = true;
 				if (!originStillActive()) return;
-				originComposer.getState().setSubmissionUncertain(true);
+				if (meta) originComposer.getState().markSubmissionUncertain(meta);
+				else originComposer.getState().setSubmissionUncertain(true);
 				if (originSession) void hydrateTabSession(originTabId);
 			};
 
@@ -288,12 +296,20 @@ export function useComposerSubmit({
 					running: true,
 				};
 				originMessages?.getState().appendMessage(pending);
+				const bashUncertainMeta: UncertainSubmissionInput = {
+					text: message,
+					wireText: parsed.body,
+					kind: "bash",
+					isSlash: false,
+					hasAttachments: previousImages.length > 0 || previousAudios.length > 0 || files.length > 0,
+					originCwd,
+				};
 				void rpc
 					.bash(parsed.body, parsed.excluded)
 					.then(async response => {
 						if (originStillActive()) originMessages?.getState().removeMessage(pending);
 						if (!response.success) {
-							if (response.code === "rpc_delivery_unknown") markUncertain();
+							if (response.code === "rpc_delivery_unknown") markUncertain(bashUncertainMeta);
 							restoreDraft(message, previousImages, files, previousAudios);
 							showSendError(t("input.bashFailed"), response.error);
 							return;
@@ -309,13 +325,13 @@ export function useComposerSubmit({
 							toast({ variant: "error", message: String(error) });
 							return;
 						}
-						markUncertain();
+						markUncertain(bashUncertainMeta);
 						if (originStillActive()) originMessages?.getState().removeMessage(pending);
 						restoreDraft(message, previousImages, files, previousAudios);
 						showSendError(t("input.bashFailed"), describeError(error));
 					})
 					.finally(() => {
-						if (originStillActive()) setSending(false);
+						originComposer.getState().setSending(false);
 					});
 				return true;
 			}
@@ -340,12 +356,20 @@ export function useComposerSubmit({
 					running: true,
 				};
 				originMessages?.getState().appendMessage(pending);
+				const evalUncertainMeta: UncertainSubmissionInput = {
+					text: message,
+					wireText: parsed.body,
+					kind: "eval",
+					isSlash: false,
+					hasAttachments: previousImages.length > 0 || previousAudios.length > 0 || files.length > 0,
+					originCwd,
+				};
 				void rpc
 					.eval(parsed.body, undefined, parsed.excluded)
 					.then(async response => {
 						if (originStillActive()) originMessages?.getState().removeMessage(pending);
 						if (!response.success) {
-							if (response.code === "rpc_delivery_unknown") markUncertain();
+							if (response.code === "rpc_delivery_unknown") markUncertain(evalUncertainMeta);
 							restoreDraft(message, previousImages, files, previousAudios);
 							showSendError(t("input.evalFailed"), response.error);
 							return;
@@ -361,13 +385,13 @@ export function useComposerSubmit({
 							toast({ variant: "error", message: String(error) });
 							return;
 						}
-						markUncertain();
+						markUncertain(evalUncertainMeta);
 						if (originStillActive()) originMessages?.getState().removeMessage(pending);
 						restoreDraft(message, previousImages, files, previousAudios);
 						showSendError(t("input.evalFailed"), describeError(error));
 					})
 					.finally(() => {
-						if (originStillActive()) setSending(false);
+						originComposer.getState().setSending(false);
 					});
 				return true;
 			}
@@ -404,16 +428,17 @@ export function useComposerSubmit({
 					commands.filter(command => command.source === "extension").map(command => command.name),
 				);
 				setSending(true);
+				const wireQueueItems = dispatchItems.map((draftItem, idx) =>
+					idx === dispatchItems.length - 1 ? withFileMentions(draftItem, files, originCwd) : draftItem,
+				);
 				void (async () => {
 					let sent = 0;
 					let deliveryPending = false;
+					let responseUncertain = false;
 					try {
 						for (let index = 0; index < dispatchItems.length; index++) {
 							if (!originStillActive()) throw new Error("Tab changed during queue dispatch");
-							const draftItem = dispatchItems[index] ?? "";
-							// File references used to be at the end of the shorthand draft.
-							const item =
-								index === dispatchItems.length - 1 ? withFileMentions(draftItem, files, originCwd) : draftItem;
+							const item = wireQueueItems[index] ?? "";
 							const itemImages = index === 0 ? payload : undefined;
 							const itemAudios = index === 0 && audioPayload.length > 0 ? audioPayload : undefined;
 							const isExtensionCommand =
@@ -433,7 +458,7 @@ export function useComposerSubmit({
 											: await rpc.followUp(item, itemImages);
 							deliveryPending = false;
 							if (!response.success) {
-								if (response.code === "rpc_delivery_unknown") markUncertain();
+								if (response.code === "rpc_delivery_unknown") responseUncertain = true;
 								throw new Error(response.error ?? t("rpc.failed"));
 							}
 							sent += 1;
@@ -444,21 +469,37 @@ export function useComposerSubmit({
 						useInputHistoryStore.getState().record(historyMessage, originCwd);
 						dropReferencedPastes(message);
 					} catch (error) {
-						if (deliveryPending) markUncertain();
+						const remaining = dispatchItems.slice(sent);
+						const remainingWire = wireQueueItems.slice(sent);
+						const restoredDraft =
+							sent === 0
+								? message
+								: remaining.length === 1
+									? `=> ${remaining[0]}`
+									: `=>\n${remaining
+											.map((item, index) => `${index + 1}. ${item.replaceAll("\n", "\n   ")}`)
+											.join("\n")}`;
+						if (deliveryPending || responseUncertain) {
+							markUncertain({
+								text: restoredDraft,
+								wireText: remainingWire.length === 1 ? remainingWire[0] : undefined,
+								kind: "queue",
+								isSlash: false,
+								hasAttachments:
+									sent === 0
+										? previousImages.length > 0 || previousAudios.length > 0 || files.length > 0
+										: files.length > 0,
+								originCwd,
+								queueItems: remainingWire,
+							});
+						}
 						if (sent === 0) {
 							restoreDraft(message, previousImages, files, previousAudios);
 						} else {
 							// Partial failure: restore the remainder in the exact shorthand
 							// shape the parser can consume again. Continuation indentation
 							// prevents marker-looking lines inside one item from splitting.
-							const remaining = dispatchItems.slice(sent);
-							const remainingDraft =
-								remaining.length === 1
-									? `=> ${remaining[0]}`
-									: `=>\n${remaining
-											.map((item, index) => `${index + 1}. ${item.replaceAll("\n", "\n   ")}`)
-											.join("\n")}`;
-							restoreDraft(remainingDraft, [], files);
+							restoreDraft(restoredDraft, [], files);
 							dropReferencedPastes(message);
 						}
 						toast({
@@ -470,7 +511,7 @@ export function useComposerSubmit({
 									: describeError(error),
 						});
 					} finally {
-						if (originStillActive()) setSending(false);
+						originComposer.getState().setSending(false);
 					}
 				})();
 				return true;
@@ -579,7 +620,7 @@ export function useComposerSubmit({
 						restoreDraft(message, [], [], []);
 						toast({ variant: "error", title: t("schedule.title"), message: describeError(error) });
 					} finally {
-						if (originStillActive()) setSending(false);
+						originComposer.getState().setSending(false);
 					}
 				})();
 				return true;
@@ -630,7 +671,7 @@ export function useComposerSubmit({
 						toast({ variant: "error", title: t("btw.title"), message: describeError(error) });
 					})
 					.finally(() => {
-						if (originStillActive()) setSending(false);
+						originComposer.getState().setSending(false);
 					});
 				return true;
 			}
@@ -674,6 +715,24 @@ export function useComposerSubmit({
 				};
 				pendingStagedAsideRef.current = entry;
 
+				const asideHasAttachments = previousImages.length > 0 || previousAudios.length > 0 || files.length > 0;
+				const fallbackUncertainMeta: UncertainSubmissionInput = {
+					text: message,
+					wireText: wireMessage,
+					kind: "prompt",
+					isSlash: false,
+					hasAttachments: asideHasAttachments,
+					originCwd,
+				};
+				const asideUncertainMeta: UncertainSubmissionInput = {
+					text: message,
+					wireText: wireMessage,
+					kind: "aside",
+					isSlash: false,
+					hasAttachments: asideHasAttachments,
+					originCwd,
+				};
+
 				const dispatchFallback = async (asPrompt: boolean) => {
 					if (!originStillActive()) {
 						restoreDraft(message, previousImages, files, previousAudios);
@@ -681,7 +740,7 @@ export function useComposerSubmit({
 					}
 					const res = asPrompt ? await submit.fallbackPrompt() : await submit.fallbackSteer();
 					if (!res.success) {
-						if (res.code === "rpc_delivery_unknown") markUncertain();
+						if (res.code === "rpc_delivery_unknown") markUncertain(fallbackUncertainMeta);
 						restoreDraft(message, previousImages, files, previousAudios);
 						showSendError(t("input.sendFailed"), res.error);
 						return;
@@ -719,7 +778,7 @@ export function useComposerSubmit({
 						try {
 							await dispatchFallback(true);
 						} catch (error) {
-							markUncertain();
+							markUncertain(fallbackUncertainMeta);
 							restoreDraft(message, previousImages, files, previousAudios);
 							showSendError(t("input.sendFailed"), describeError(error));
 						}
@@ -730,12 +789,13 @@ export function useComposerSubmit({
 						try {
 							await dispatchFallback(false);
 						} catch (error) {
-							markUncertain();
+							markUncertain(fallbackUncertainMeta);
 							restoreDraft(message, previousImages, files, previousAudios);
 							showSendError(t("input.sendFailed"), describeError(error));
 						}
 						return;
 					}
+					let fellBackToMain = false;
 					try {
 						const response = await submit.request();
 						originBtw.getState().unstageAside(stagedId);
@@ -756,15 +816,16 @@ export function useComposerSubmit({
 								toast({ variant: "info", message: t("btw.aside.restoredToEditor") });
 								return;
 							}
+							fellBackToMain = true;
 							await dispatchFallback(!latestSession.isStreaming);
 							return;
 						}
-						if (response.code === "rpc_delivery_unknown") markUncertain();
+						if (response.code === "rpc_delivery_unknown") markUncertain(asideUncertainMeta);
 						restoreDraft(message, previousImages, files, previousAudios);
 						showSendError(t("input.sendFailed"), response.error);
 					} catch (error) {
 						originBtw.getState().unstageAside(stagedId);
-						markUncertain();
+						markUncertain(fellBackToMain ? fallbackUncertainMeta : asideUncertainMeta);
 						restoreDraft(message, previousImages, files, previousAudios);
 						showSendError(t("input.sendFailed"), describeError(error));
 					}
@@ -803,7 +864,7 @@ export function useComposerSubmit({
 						toast({ variant: "error", title: t("input.sendFailed"), message: describeError(error) });
 					})
 					.finally(() => {
-						if (originStillActive()) setSending(false);
+						originComposer.getState().setSending(false);
 					});
 				return true;
 			}
@@ -815,6 +876,14 @@ export function useComposerSubmit({
 				}
 				clearComposerOnSend();
 				setSending(true);
+				const compactUncertainMeta: UncertainSubmissionInput = {
+					text: message,
+					wireText: wireMessage,
+					kind: "compact",
+					isSlash: false,
+					hasAttachments: previousImages.length > 0 || previousAudios.length > 0 || files.length > 0,
+					originCwd,
+				};
 				void submit
 					.request()
 					.then(async response => {
@@ -826,7 +895,7 @@ export function useComposerSubmit({
 							return;
 						}
 						if (response.code === "rpc_delivery_unknown") {
-							markUncertain();
+							markUncertain(compactUncertainMeta);
 							restoreDraft(message, previousImages, files, previousAudios);
 							showSendError(t("input.compactNotRun"), response.error);
 							return;
@@ -836,12 +905,12 @@ export function useComposerSubmit({
 						toast({ variant: "warning", title: t("input.compactNotRun"), message: response.error });
 					})
 					.catch(error => {
-						markUncertain();
+						markUncertain(compactUncertainMeta);
 						restoreDraft(message, previousImages, files, previousAudios);
 						showSendError(t("input.compactNotRun"), describeError(error));
 					})
 					.finally(() => {
-						if (originStillActive()) setSending(false);
+						originComposer.getState().setSending(false);
 					});
 				return true;
 			}
@@ -882,20 +951,34 @@ export function useComposerSubmit({
 					restoreDraft(message, previousImages, files, previousAudios);
 					return;
 				}
-				if (expandedMessage.startsWith("/")) {
+				const isSlash = expandedMessage.startsWith("/");
+				if (isSlash) {
 					recordPendingSlashCommand(originTabId, expandedMessage);
+				} else {
+					clearPendingSlashCommand(originTabId);
 				}
+				const hasAttachments = previousImages.length > 0 || previousAudios.length > 0 || files.length > 0;
+				const uncertainKind: UncertainSubmissionKind = submit.isResume ? "resume" : isSlash ? "slash" : "prompt";
+				const uncertainMeta: UncertainSubmissionInput = {
+					text: message,
+					wireText: wireMessage,
+					kind: uncertainKind,
+					isSlash,
+					hasAttachments,
+					originCwd,
+				};
 				void submit
 					.request()
 					.then(async response => {
 						if (!response.success) {
-							if (response.code === "rpc_delivery_unknown") markUncertain();
+							if (response.code === "rpc_delivery_unknown") markUncertain(uncertainMeta);
 							if (optimisticMessage) originMessages.getState().removeLiveMessage(optimisticMessage);
 							restoreDraft(message, previousImages, files, previousAudios);
 							showSendError(t("input.sendFailed"), response.error);
 							return;
 						}
 						accepted = true;
+						if (isSlash) markPendingSlashCommandSettled(originTabId);
 						useInputHistoryStore.getState().record(historyMessage, originCwd);
 						dropReferencedPastes(message);
 						if (!originStillActive()) return;
@@ -906,13 +989,13 @@ export function useComposerSubmit({
 							toast({ variant: "error", message: String(error) });
 							return;
 						}
-						markUncertain();
+						markUncertain(uncertainMeta);
 						if (optimisticMessage) originMessages.getState().removeLiveMessage(optimisticMessage);
 						restoreDraft(message, previousImages, files, previousAudios);
 						showSendError(t("input.sendFailed"), describeError(error));
 					})
 					.finally(() => {
-						if (originStillActive()) setSending(false);
+						originComposer.getState().setSending(false);
 					});
 			}, 0);
 			return true;

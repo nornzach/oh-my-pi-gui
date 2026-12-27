@@ -61,7 +61,9 @@ const MAX_UNTRACKED_STAGE_FILES = 2_000;
 const MAX_FILE_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 const MAX_CHECKPOINT_TOTAL_BYTES = 32 * 1024 * 1024;
 const LSTAT_CONCURRENCY = 24;
-const GIT_TIMEOUT_MS = 20_000;
+const GIT_TIMEOUT_MS = 60_000;
+const GIT_REV_PARSE_TIMEOUT_MS = 15_000;
+const GIT_INDEX_OP_TIMEOUT_MS = 30_000;
 const GIT_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
 
 const checkpointsBySession = new Map<string, StoredCheckpoint[]>();
@@ -72,9 +74,14 @@ const repoLocks = new Map<string, Promise<unknown>>();
 function withRepoLock<T>(key: string, work: () => Promise<T>): Promise<T> {
 	const previous = repoLocks.get(key) ?? Promise.resolve();
 	const run = previous.then(work, work);
-	const settled = run.finally(() => {
-		if (repoLocks.get(key) === settled) repoLocks.delete(key);
-	});
+	const settled = run.then(
+		() => {
+			if (repoLocks.get(key) === settled) repoLocks.delete(key);
+		},
+		() => {
+			if (repoLocks.get(key) === settled) repoLocks.delete(key);
+		},
+	);
 	repoLocks.set(key, settled);
 	return run;
 }
@@ -203,6 +210,7 @@ async function listScopedRepoFiles(repoRoot: string, relSubdir: string, env: Nod
 		timeout: GIT_TIMEOUT_MS,
 		maxBuffer: GIT_MAX_BUFFER_BYTES,
 		env,
+		windowsHide: true,
 	});
 	const unique = new Set<string>();
 	for (const entry of stdout.split("\0")) {
@@ -288,10 +296,11 @@ async function countScopedIndexedFiles(
 	if (relSubdir) args.push("--", relSubdir);
 	const { stdout } = await execFileAsync("git", args, {
 		cwd: repoRoot,
-		timeout: 10_000,
+		timeout: GIT_INDEX_OP_TIMEOUT_MS,
 		maxBuffer: GIT_MAX_BUFFER_BYTES,
 		encoding: "buffer",
 		env,
+		windowsHide: true,
 	});
 	let count = 0;
 	for (let i = 0; i < stdout.length; i++) {
@@ -318,6 +327,7 @@ async function listCapturedTreeBlobs(
 		timeout: GIT_TIMEOUT_MS,
 		maxBuffer: GIT_MAX_BUFFER_BYTES,
 		env,
+		windowsHide: true,
 	});
 	const paths = new Set<string>();
 	for (const record of stdout.split("\0")) {
@@ -356,8 +366,9 @@ async function gitSnapshotTree(realCwd: string): Promise<
 	try {
 		const { stdout } = await execFileAsync("git", ["rev-parse", "--show-toplevel", "--git-path", "index"], {
 			cwd: realCwd,
-			timeout: 5_000,
+			timeout: GIT_REV_PARSE_TIMEOUT_MS,
 			env: envBase,
+			windowsHide: true,
 		});
 		const lines = stdout.split(/\r?\n/).filter(Boolean);
 		const rawTop = lines[0]?.trim();
@@ -387,8 +398,9 @@ async function gitSnapshotTree(realCwd: string): Promise<
 				// Fresh repo or missing `.git/index` — seed from `HEAD` when a commit exists.
 				await execFileAsync("git", ["read-tree", "HEAD"], {
 					cwd: repoRoot,
-					timeout: 10_000,
+					timeout: GIT_INDEX_OP_TIMEOUT_MS,
 					env,
+					windowsHide: true,
 				}).catch(() => {});
 			}
 
@@ -401,6 +413,7 @@ async function gitSnapshotTree(realCwd: string): Promise<
 					timeout: GIT_TIMEOUT_MS,
 					maxBuffer: GIT_MAX_BUFFER_BYTES,
 					env,
+					windowsHide: true,
 				});
 
 				const dirty = parseDirtyPorcelainZ(statusOut, relSubdir);
@@ -485,8 +498,9 @@ async function gitSnapshotTree(realCwd: string): Promise<
 			try {
 				const { stdout: treeOut } = await execFileAsync("git", ["write-tree"], {
 					cwd: repoRoot,
-					timeout: 10_000,
+					timeout: GIT_INDEX_OP_TIMEOUT_MS,
 					env,
+					windowsHide: true,
 				});
 				treeOid = treeOut.trim();
 			} catch (writeErr) {
@@ -497,14 +511,16 @@ async function gitSnapshotTree(realCwd: string): Promise<
 				await fs.rm(tmpIndex, { force: true }).catch(() => {});
 				await execFileAsync("git", ["read-tree", "HEAD"], {
 					cwd: repoRoot,
-					timeout: 10_000,
+					timeout: GIT_INDEX_OP_TIMEOUT_MS,
 					env,
+					windowsHide: true,
 				}).catch(() => {});
 				skippedRelPaths = await stageScopedDelta();
 				const { stdout: retryTreeOut } = await execFileAsync("git", ["write-tree"], {
 					cwd: repoRoot,
-					timeout: 10_000,
+					timeout: GIT_INDEX_OP_TIMEOUT_MS,
 					env,
+					windowsHide: true,
 				});
 				treeOid = retryTreeOut.trim();
 			}
@@ -557,69 +573,77 @@ async function gitRestoreTree(cp: StoredCheckpoint): Promise<void> {
 	await withRepoLock(repoRoot, async () => {
 		const envBase = await gitEnv();
 		const relSubdir = cp.relSubdir ?? "";
-		const [capturedRelPaths, currentFiles] = await Promise.all([
-			listCapturedTreeBlobs(repoRoot, treeOid, relSubdir, envBase),
-			listScopedRepoFiles(repoRoot, relSubdir, envBase),
-		]);
-
-		// 1. Remove files added after the checkpoint was captured (never pre-existing skipped files).
-		const skipped = cp.skippedRelPaths ? new Set(cp.skippedRelPaths) : null;
-		for (const rel of currentFiles) {
-			if (capturedRelPaths.has(rel) || skipped?.has(rel) || touchesGitMetadata(rel)) continue;
-			const abs = path.resolve(repoRoot, rel);
-			if (!resolveWithin(cp.cwd, abs) || abs === cp.cwd) continue;
-			const realParent = await fs.realpath(path.dirname(abs)).catch(() => null);
-			if (!realParent || !resolveWithin(cp.cwd, realParent)) continue;
-			const safeAbs = path.join(realParent, path.basename(abs));
-			if (!resolveWithin(cp.cwd, safeAbs) || safeAbs === cp.cwd) continue;
-			const stat = await fs.lstat(safeAbs).catch(() => null);
-			if (stat && (stat.isFile() || stat.isSymbolicLink())) {
-				await fs.unlink(safeAbs).catch(() => {});
-				await pruneEmptyParents(realParent, cp.cwd);
-			}
-		}
-
-		// 2. Remove blocking ancestor symlinks/files and leaf directories (file <-> dir/symlink typechanges).
-		for (const rel of capturedRelPaths) {
-			if (touchesGitMetadata(rel)) continue;
-			const abs = path.resolve(repoRoot, rel);
-			if (!resolveWithin(cp.cwd, abs) || abs === cp.cwd) continue;
-			const relFromCwd = path.relative(cp.cwd, abs);
-			const parts = relFromCwd.split(path.sep).filter(Boolean);
-			let cursor = cp.cwd;
-			let ancestorBlocked = false;
-			for (let i = 0; i < parts.length - 1; i++) {
-				const next = path.join(cursor, parts[i]!);
-				const ancStat = await fs.lstat(next).catch(() => null);
-				if (ancStat && !ancStat.isDirectory()) {
-					await fs.unlink(next).catch(() => {});
-					ancestorBlocked = true;
-					break;
-				}
-				cursor = next;
-			}
-			if (ancestorBlocked) continue;
-			const stat = await fs.lstat(abs).catch(() => null);
-			if (stat?.isDirectory()) {
-				const realParent = await fs.realpath(path.dirname(abs)).catch(() => null);
-				if (realParent && resolveWithin(cp.cwd, realParent)) {
-					await fs.rm(path.join(realParent, path.basename(abs)), { recursive: true, force: true });
-				}
-			}
-		}
-
-		if (capturedRelPaths.size === 0) return;
-
-		// 3. Checkout ONLY captured files using a throwaway GIT_INDEX_FILE.
 		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cp-restore-"));
 		const tmpIndex = path.join(tmpDir, "index");
 		try {
-			const env = { ...envBase, GIT_INDEX_FILE: tmpIndex };
-			await execFileAsync("git", ["read-tree", treeOid], { cwd: repoRoot, timeout: 10_000, env });
+			const indexEnv = { ...envBase, GIT_INDEX_FILE: tmpIndex };
+			// Stage and verify the target tree into the throwaway index BEFORE mutating
+			// the working tree, so an unreadable/pruned tree never half-wipes files on disk.
+			await execFileAsync("git", ["read-tree", treeOid], {
+				cwd: repoRoot,
+				timeout: GIT_INDEX_OP_TIMEOUT_MS,
+				env: indexEnv,
+				windowsHide: true,
+			});
+
+			const [capturedRelPaths, currentFiles] = await Promise.all([
+				listCapturedTreeBlobs(repoRoot, treeOid, relSubdir, envBase),
+				listScopedRepoFiles(repoRoot, relSubdir, envBase),
+			]);
+
+			// 1. Remove files added after the checkpoint was captured (never pre-existing skipped files).
+			const skipped = cp.skippedRelPaths ? new Set(cp.skippedRelPaths) : null;
+			for (const rel of currentFiles) {
+				if (capturedRelPaths.has(rel) || skipped?.has(rel) || touchesGitMetadata(rel)) continue;
+				const abs = path.resolve(repoRoot, rel);
+				if (!resolveWithin(cp.cwd, abs) || abs === cp.cwd) continue;
+				const realParent = await fs.realpath(path.dirname(abs)).catch(() => null);
+				if (!realParent || !resolveWithin(cp.cwd, realParent)) continue;
+				const safeAbs = path.join(realParent, path.basename(abs));
+				if (!resolveWithin(cp.cwd, safeAbs) || safeAbs === cp.cwd) continue;
+				const stat = await fs.lstat(safeAbs).catch(() => null);
+				if (stat && (stat.isFile() || stat.isSymbolicLink())) {
+					await fs.unlink(safeAbs).catch(() => {});
+					await pruneEmptyParents(realParent, cp.cwd);
+				}
+			}
+
+			// 2. Remove blocking ancestor symlinks/files and leaf directories (file <-> dir/symlink typechanges).
+			for (const rel of capturedRelPaths) {
+				if (touchesGitMetadata(rel)) continue;
+				const abs = path.resolve(repoRoot, rel);
+				if (!resolveWithin(cp.cwd, abs) || abs === cp.cwd) continue;
+				const relFromCwd = path.relative(cp.cwd, abs);
+				const parts = relFromCwd.split(path.sep).filter(Boolean);
+				let cursor = cp.cwd;
+				let ancestorBlocked = false;
+				for (let i = 0; i < parts.length - 1; i++) {
+					const next = path.join(cursor, parts[i]!);
+					const ancStat = await fs.lstat(next).catch(() => null);
+					if (ancStat && !ancStat.isDirectory()) {
+						await fs.unlink(next).catch(() => {});
+						ancestorBlocked = true;
+						break;
+					}
+					cursor = next;
+				}
+				if (ancestorBlocked) continue;
+				const stat = await fs.lstat(abs).catch(() => null);
+				if (stat?.isDirectory()) {
+					const realParent = await fs.realpath(path.dirname(abs)).catch(() => null);
+					if (realParent && resolveWithin(cp.cwd, realParent)) {
+						await fs.rm(path.join(realParent, path.basename(abs)), { recursive: true, force: true });
+					}
+				}
+			}
+
+			if (capturedRelPaths.size === 0) return;
+
+			// 3. Checkout ONLY captured files using the verified throwaway GIT_INDEX_FILE.
 			await spawnGitWithStdin(
 				repoRoot,
 				["checkout-index", "-f", "--stdin", "-z"],
-				env,
+				indexEnv,
 				encodeNullSeparated(capturedRelPaths),
 			);
 		} finally {

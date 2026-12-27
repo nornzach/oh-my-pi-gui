@@ -460,4 +460,171 @@ describe("registerIpcHandlers security & lifecycle fixes", () => {
 		expect(statsRestart).toHaveBeenCalledTimes(1);
 		expect(realErr).toEqual({ error: "HTTP 500", unavailable: false });
 	});
+
+	it("syncs adoptSessionCwd, noteSessionFile, and windowManager cwd on successful move_session", async () => {
+		const adoptSessionCwd = vi.fn(() => true);
+		const noteSessionFile = vi.fn();
+		const setRecordCwd = vi.fn();
+		const sidecarCommand = vi.fn(async () => ({
+			type: "response",
+			command: "move_session",
+			success: true,
+			data: { cwd: "/moved/project", sessionFile: "/sessions/moved.jsonl", sessionId: "sess-1" },
+		}));
+		const fakeSidecar = { status: "ready", cwd: workspaceDir, rpcClient: { command: sidecarCommand } };
+
+		handleMap.clear();
+		onMap.clear();
+		registerIpcHandlers({
+			sidecarPool: {
+				sidecarForWindow: () => fakeSidecar,
+				sidecarForTab: () => fakeSidecar,
+				tabForSidecar: () => ({ tabId: "tab-1", kind: "agent", sessionFile: null }),
+				activeTabForWindow: () => "tab-1",
+				adoptSessionCwd,
+				noteSessionFile,
+				refreshSpare: vi.fn(),
+				hostToolExecutor: null,
+			},
+			browserHost: {},
+			sessionIndex: { sessionsDir, onChange: null },
+			statsClient: { port: 0 },
+			statsRestart: () => "exhausted",
+			logWatcher: { onLines: null, getSnapshot: () => ({ lines: [], nextSequence: 0 }) },
+			memoryWatcher: { onChange: null, onError: null },
+			customThemesWatcher: { onChange: null, dir: workspaceDir },
+			conversationIndex: null,
+			windowManager: {
+				recordFor: () => ({ cwd: workspaceDir }),
+				subscribeWindowClosed: vi.fn(),
+				getAllWindows: () => [win],
+				getTargetWindow: () => win,
+				setRunProgress: vi.fn(),
+				setRecordCwd,
+			},
+			benchmarkBinaryPath: process.execPath,
+			benchmarkEnv: async () => process.env,
+			proxyWarnings: async () => [],
+			spawnWindow: vi.fn(() => null),
+			initialCwd: () => workspaceDir,
+			schedulerHost: null,
+		} as never);
+
+		const rpcCmd = handleMap.get(IPC_COMMANDS.RPC_COMMAND)!;
+		const res = await rpcCmd({ sender }, { command: { type: "move_session", path: "/moved/project" } });
+		expect(res).toMatchObject({ success: true });
+		expect(adoptSessionCwd).toHaveBeenCalledWith("tab-1", "/moved/project");
+		expect(noteSessionFile).toHaveBeenCalledWith("tab-1", "/sessions/moved.jsonl", "sess-1");
+		expect(setRecordCwd).toHaveBeenCalledWith(win, "/moved/project");
+	});
+
+	it("passes timeoutForCommand into localBots.runSidecarCommand for stateless RPC fallback", async () => {
+		const runSidecarCommand = vi.fn(async () => ({
+			type: "response",
+			command: "synthesize_speech",
+			success: true,
+			data: {},
+		}));
+
+		handleMap.clear();
+		onMap.clear();
+		registerIpcHandlers({
+			sidecarPool: {
+				sidecarForWindow: () => null,
+				sidecarForTab: () => null,
+				tabForSidecar: () => null,
+				activeTabForWindow: () => null,
+				refreshSpare: vi.fn(),
+				hostToolExecutor: null,
+			},
+			browserHost: {},
+			sessionIndex: { sessionsDir, onChange: null },
+			statsClient: { port: 0 },
+			statsRestart: () => "exhausted",
+			logWatcher: { onLines: null, getSnapshot: () => ({ lines: [], nextSequence: 0 }) },
+			memoryWatcher: { onChange: null, onError: null },
+			customThemesWatcher: { onChange: null, dir: workspaceDir },
+			conversationIndex: null,
+			windowManager: {
+				recordFor: () => ({ cwd: workspaceDir }),
+				subscribeWindowClosed: vi.fn(),
+				getAllWindows: () => [win],
+				getTargetWindow: () => win,
+				setRunProgress: vi.fn(),
+			},
+			benchmarkBinaryPath: process.execPath,
+			benchmarkEnv: async () => process.env,
+			proxyWarnings: async () => [],
+			spawnWindow: vi.fn(() => null),
+			initialCwd: () => workspaceDir,
+			schedulerHost: null,
+			localBots: { runSidecarCommand },
+		} as never);
+
+		const rpcCmd = handleMap.get(IPC_COMMANDS.RPC_COMMAND)!;
+		await rpcCmd({ sender }, { command: { type: "synthesize_speech", text: "hello" } });
+		expect(runSidecarCommand).toHaveBeenCalledWith({ type: "synthesize_speech", text: "hello" }, undefined, 90_000);
+	});
+
+	it("aborts superseded SESSIONS_SEARCH calls from the same sender via AbortSignal", async () => {
+		const signals: AbortSignal[] = [];
+		const firstGate = Promise.withResolvers<string[]>();
+		const searchContent = vi.fn(async (_query: string, paths: string[], signal?: AbortSignal) => {
+			if (signal) signals.push(signal);
+			if (signals.length === 1) return firstGate.promise;
+			return paths;
+		});
+
+		handleMap.clear();
+		onMap.clear();
+		registerIpcHandlers({
+			sidecarPool: {
+				sidecarForWindow: () => null,
+				sidecarForTab: () => null,
+				tabForSidecar: () => null,
+				activeTabForWindow: () => null,
+				refreshSpare: vi.fn(),
+				hostToolExecutor: null,
+			},
+			browserHost: {},
+			sessionIndex: {
+				sessionsDir,
+				onChange: null,
+				list: vi.fn(async () => [{ path: "/sessions/a.jsonl" }]),
+				searchContent,
+				extractContentSnippet: vi.fn(async () => undefined),
+			},
+			statsClient: { port: 0 },
+			statsRestart: () => "exhausted",
+			logWatcher: { onLines: null, getSnapshot: () => ({ lines: [], nextSequence: 0 }) },
+			memoryWatcher: { onChange: null, onError: null },
+			customThemesWatcher: { onChange: null, dir: workspaceDir },
+			conversationIndex: null,
+			windowManager: {
+				recordFor: () => ({ cwd: workspaceDir }),
+				subscribeWindowClosed: vi.fn(),
+				getAllWindows: () => [win],
+				getTargetWindow: () => win,
+				setRunProgress: vi.fn(),
+			},
+			benchmarkBinaryPath: process.execPath,
+			benchmarkEnv: async () => process.env,
+			proxyWarnings: async () => [],
+			spawnWindow: vi.fn(() => null),
+			initialCwd: () => workspaceDir,
+			schedulerHost: null,
+		} as never);
+
+		const sessionsSearch = handleMap.get(IPC_COMMANDS.SESSIONS_SEARCH)!;
+		const p1 = sessionsSearch({ sender }, { scope: "global", query: "first" });
+		await expect.poll(() => signals.length).toBe(1);
+		expect(signals[0]?.aborted).toBe(false);
+
+		const p2 = sessionsSearch({ sender }, { scope: "global", query: "second" });
+		expect(signals[0]?.aborted).toBe(true);
+		firstGate.resolve(["/sessions/a.jsonl"]);
+
+		expect(await p1).toEqual([]);
+		expect(await p2).toEqual([{ path: "/sessions/a.jsonl" }]);
+	});
 });

@@ -966,4 +966,216 @@ describe("SidecarManager warm spare", () => {
 			await fs.rm(tempDir, { recursive: true, force: true });
 		}
 	});
+
+	it("restarts a hung sidecar when the boot/ready watchdog expires", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-sidecar-watchdog-"));
+		const attemptPath = path.join(tempDir, "attempt.txt");
+		const binaryPath = path.join(tempDir, "fake-sidecar.ts");
+		await fs.writeFile(
+			binaryPath,
+			[
+				"#!/usr/bin/env bun",
+				'import * as fs from "node:fs";',
+				`const n = fs.existsSync(${JSON.stringify(attemptPath)}) ? Number(fs.readFileSync(${JSON.stringify(attemptPath)}, "utf8")) + 1 : 1;`,
+				`fs.writeFileSync(${JSON.stringify(attemptPath)}, String(n));`,
+				"if (n === 1) {",
+				'\tprocess.stderr.write("loading slow plugin\\n");',
+				"\tawait Bun.sleep(60_000);",
+				"} else {",
+				'\tprocess.stdout.write(JSON.stringify({ type: "ready", protocolVersion: 1, supportedProtocolVersions: [1] }) + "\\n");',
+				"\tprocess.stdin.resume();",
+				"}",
+			].join("\n"),
+		);
+		await fs.chmod(binaryPath, 0o755);
+
+		const statuses: SidecarStatusPayload[] = [];
+		const reportFailure = vi.fn();
+		const sidecar = new SidecarManager({
+			binaryPath,
+			cwd: tempDir,
+			readyTimeoutMs: 400,
+			stopTimeoutMs: 200,
+			reportFailure,
+		});
+		sidecar.on("status", payload => statuses.push(payload));
+		try {
+			const ready = waitForReady(sidecar);
+			sidecar.start();
+			await ready;
+
+			const restarting = statuses.find(payload => payload.status === "restarting");
+			expect(restarting?.message).toContain("Sidecar startup timed out");
+			expect(restarting?.message).toContain("loading slow plugin");
+			expect(reportFailure).toHaveBeenCalledTimes(1);
+		} finally {
+			sidecar.dispose();
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	}, 15_000);
+
+	it("clears the boot watchdog when a blocking startup extension_ui_request arrives", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-sidecar-ui-boot-"));
+		const binaryPath = path.join(tempDir, "fake-sidecar.ts");
+		await fs.writeFile(
+			binaryPath,
+			[
+				"#!/usr/bin/env bun",
+				'const out = (frame: object) => process.stdout.write(JSON.stringify(frame) + "\\n");',
+				'out({ type: "extension_ui_request", id: "trust-1", method: "confirm", title: "Trust workspace?", message: "Allow?" });',
+				"await Bun.sleep(1_800);",
+				'out({ type: "ready", protocolVersion: 1, supportedProtocolVersions: [1] });',
+				"process.stdin.resume();",
+			].join("\n"),
+		);
+		await fs.chmod(binaryPath, 0o755);
+
+		const statuses: SidecarStatusPayload[] = [];
+		const uiRequests: string[] = [];
+		const sidecar = new SidecarManager({
+			binaryPath,
+			cwd: tempDir,
+			readyTimeoutMs: 1_200,
+		});
+		sidecar.on("status", payload => statuses.push(payload));
+		sidecar.on("extensionUi", (req: { id: string }) => uiRequests.push(req.id));
+		try {
+			const ready = waitForReady(sidecar);
+			sidecar.start();
+			await ready;
+
+			expect(uiRequests).toEqual(["trust-1"]);
+			expect(statuses.some(payload => payload.status === "restarting")).toBe(false);
+		} finally {
+			sidecar.dispose();
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	}, 15_000);
+
+	it("retries negotiate_protocol once on timeout, always configures delta events & terminals, and retries failed set_ask_dialog", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-sidecar-handshake-"));
+		const commandLog = path.join(tempDir, "commands.json");
+		const binaryPath = path.join(tempDir, "fake-sidecar.ts");
+		await fs.writeFile(
+			binaryPath,
+			[
+				"#!/usr/bin/env bun",
+				'import * as fs from "node:fs";',
+				'import { createInterface } from "node:readline";',
+				"const seen: Array<{ type: string; messageUpdates?: string }> = [];",
+				"let askAttempts = 0;",
+				"let negAttempts = 0;",
+				'const out = (frame: object) => process.stdout.write(JSON.stringify(frame) + "\\n");',
+				'createInterface({ input: process.stdin }).on("line", line => {',
+				"\tconst cmd = JSON.parse(line) as { id?: string; type: string; messageUpdates?: string };",
+				"\tseen.push({ type: cmd.type, messageUpdates: cmd.messageUpdates });",
+				`\tfs.writeFileSync(${JSON.stringify(commandLog)}, JSON.stringify(seen));`,
+				'\tif (cmd.type === "set_ask_dialog") {',
+				"\t\taskAttempts++;",
+				"\t\tif (askAttempts === 1) {",
+				'\t\t\tout({ type: "response", id: cmd.id, command: cmd.type, success: false, error: "not ready yet" });',
+				'\t\t\tout({ type: "ready", protocolVersion: 2, supportedProtocolVersions: [1, 2], maxFrameBytes: 1048576, maxReassembledFrameBytes: 67108864 });',
+				"\t\t\treturn;",
+				"\t\t}",
+				"\t}",
+				'\tif (cmd.type === "negotiate_protocol") {',
+				"\t\tnegAttempts++;",
+				"\t\t// Drop the first negotiate_protocol to simulate a transient timeout; reject the second too.",
+				"\t\tif (negAttempts === 1) return;",
+				'\t\tout({ type: "response", id: cmd.id, command: cmd.type, success: false, error: "transient" });',
+				"\t\treturn;",
+				"\t}",
+				'\tout({ type: "response", id: cmd.id, command: cmd.type, success: true, data: {} });',
+				"});",
+			].join("\n"),
+		);
+		await fs.chmod(binaryPath, 0o755);
+
+		const sidecar = new SidecarManager({
+			binaryPath,
+			cwd: tempDir,
+			handshakeTimeoutMs: 250,
+		});
+		try {
+			const ready = waitForReady(sidecar);
+			sidecar.start();
+			await ready;
+
+			await expect
+				.poll(
+					async () => {
+						try {
+							return (JSON.parse(await fs.readFile(commandLog, "utf8")) as Array<{ type: string }>).map(
+								c => c.type,
+							);
+						} catch {
+							return [];
+						}
+					},
+					{ timeout: 5_000, interval: 25 },
+				)
+				.toEqual([
+					"set_ask_dialog",
+					"set_ask_dialog",
+					"negotiate_protocol",
+					"negotiate_protocol",
+					"set_event_filter",
+					"terminal_configure",
+				]);
+
+			const seen = JSON.parse(await fs.readFile(commandLog, "utf8")) as Array<{
+				type: string;
+				messageUpdates?: string;
+			}>;
+			expect(seen.find(c => c.type === "set_event_filter")?.messageUpdates).toBe("delta");
+		} finally {
+			sidecar.dispose();
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	}, 15_000);
+
+	it("escalates kill() from SIGTERM to SIGKILL when a child ignores SIGTERM", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-sidecar-sigkill-"));
+		const binaryPath = path.join(tempDir, "stubborn-sidecar.ts");
+		await fs.writeFile(
+			binaryPath,
+			[
+				"#!/usr/bin/env bun",
+				'process.on("SIGTERM", () => {});',
+				'process.stdout.write(JSON.stringify({ type: "ready", protocolVersion: 1, supportedProtocolVersions: [1] }) + "\\n");',
+				"setInterval(() => {}, 1_000);",
+			].join("\n"),
+		);
+		await fs.chmod(binaryPath, 0o755);
+
+		const sidecar = new SidecarManager({ binaryPath, cwd: tempDir, stopTimeoutMs: 250 });
+		let pid: number | null = null;
+		const isAlive = (targetPid: number): boolean => {
+			try {
+				process.kill(targetPid, 0);
+				return true;
+			} catch {
+				return false;
+			}
+		};
+		try {
+			const ready = waitForReady(sidecar);
+			sidecar.start();
+			await ready;
+			pid = sidecar.pid;
+			expect(pid).not.toBeNull();
+			expect(isAlive(pid!)).toBe(true);
+
+			sidecar.kill();
+			await expect.poll(() => isAlive(pid!), { timeout: 3_000, interval: 30 }).toBe(false);
+		} finally {
+			sidecar.dispose();
+			if (pid && isAlive(pid)) {
+				try {
+					process.kill(pid, "SIGKILL");
+				} catch {}
+			}
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	}, 10_000);
 });

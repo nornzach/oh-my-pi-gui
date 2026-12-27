@@ -22,51 +22,217 @@ export type SessionRpcClient = Omit<OmpApi["rpc"], "commandForTab">;
 export type RpcTransport = (command: RpcCommand, timeoutMs?: number) => Promise<RpcResponse>;
 
 /**
- * Commands below resolve only after long-running model, OAuth, transcript, or
- * human-interaction work finishes. The 8s default would report a false
- * timeout while the sidecar keeps mutating state, so these get windows at
- * least as large as their server-side budgets. Fast commands keep the default.
+ * Commands below resolve only after long-running model, OAuth, git/worktree,
+ * network, transcript, plugin/MCP, or human-interaction work finishes. A short
+ * default would report a false timeout while the sidecar keeps mutating state,
+ * so these carry generous windows with headroom for slow disks (especially
+ * Windows), proxies/network retries, and model fallbacks.
  */
 const RPC_COMMAND_TIMEOUTS: Record<string, number> = {
+	// Shell / eval / summarization / model-backed long operations
 	bash: 660_000,
 	eval: 660_000,
 	compact: 660_000,
+	handoff: 660_000,
+	plan_approval: 660_000,
+	switch_leaf: 660_000,
+	navigate_tree: 660_000,
+	login: 660_000,
+	mcp_reauth: 660_000,
+	mcp_reauth_cancel: 30_000,
+	predict_word: 155_000,
+	debug: 120_000,
+
+	// Git / worktree / PR / session relocation (heavy Windows filesystem + hooks + gh network)
+	worktree_create: 300_000,
+	worktree_remove: 180_000,
+	move_session: 180_000,
+	add_directory: 60_000,
+	remove_directory: 60_000,
+	get_git_status: 60_000,
+	get_git_changes: 60_000,
+	get_git_diff: 60_000,
+	pr_checkout: 300_000,
+	pr_draft: 180_000,
+	pr_repo: 60_000,
+	pr_list: 60_000,
+	pr_get: 60_000,
+	pr_diff: 60_000,
+	pr_create: 120_000,
+
+	// Model switching, discovery, catalog refresh, provider/OAuth/keychain operations
 	set_model: 30_000,
 	cycle_model: 30_000,
 	apply_model_preset: 30_000,
 	clear_model_preset: 30_000,
-	search_select_query: 30_000,
-	export_html: 120_000,
-	branch: 120_000,
-	handoff: 660_000,
-	predict_word: 155_000,
-	reload_plugins: 120_000,
-	reload: 120_000,
-	btw_aside: 60_000,
-	btw_inject: 60_000,
-	btw_steer: 60_000,
-	plan_approval: 660_000,
-	switch_leaf: 660_000,
-	login: 660_000,
-	get_transcript: 30_000,
-	get_messages: 30_000,
-	get_transcript_page: 30_000,
-	// Both reach the provider's reset-credit API.
+	discover_provider_models: 90_000,
+	get_available_models: 60_000,
+	get_providers: 60_000,
+	get_model_picker: 60_000,
+	get_model_roles: 60_000,
+	set_model_role: 60_000,
+	set_api_key: 60_000,
+	logout: 60_000,
+	get_login_providers: 60_000,
+	get_logout_accounts: 60_000,
+	get_session_oauth_accounts: 60_000,
+	set_session_oauth_account: 60_000,
 	list_reset_credits: 60_000,
 	redeem_reset_credit: 60_000,
-	// Forced usage refresh hits provider endpoints; secrets may trigger OS keychain unlock prompts.
-	get_usage: 30_000,
+	get_usage: 60_000,
 	get_secrets: 30_000,
 	save_secret: 60_000,
 	delete_secret: 30_000,
+	get_omp_update: 60_000,
+
+	// Plugins, marketplaces, MCP servers, skills, hooks, reloads
+	reload_plugins: 180_000,
+	reload: 180_000,
+	marketplace_action: 300_000,
+	get_mcp_servers: 90_000,
+	mcp_action: 120_000,
+	mcp_add: 120_000,
+	mcp_update: 120_000,
+	mcp_test: 120_000,
+	get_plugins: 60_000,
+	get_plugin_detail: 60_000,
+	get_marketplaces: 60_000,
+	set_plugin_enabled: 120_000,
+	set_plugin_features: 120_000,
+	set_plugin_setting: 120_000,
+	delete_plugin_setting: 120_000,
+	get_skills: 60_000,
+	get_skill_detail: 60_000,
+	manage_skill: 60_000,
+	set_skill_enabled: 60_000,
+	get_hooks: 60_000,
+	set_hook_enabled: 60_000,
+	get_active_tools: 60_000,
+	get_agent_definitions: 60_000,
+	review_foreign_config: 60_000,
+
+	// Session lifecycle, transcripts, memory, security, foreign imports, network helpers
+	get_state: 30_000,
+	search_select_query: 30_000,
+	set_session_name: 30_000,
+	export_html: 120_000,
+	branch: 120_000,
+	switch_session: 60_000,
+	open_session: 60_000,
+	new_session: 60_000,
+	fresh: 60_000,
+	fork: 60_000,
+	fork_from: 60_000,
+	btw_branch: 60_000,
+	drop_session: 60_000,
+	clear_context: 60_000,
+	abort_and_restore_queue: 60_000,
+	abort_and_deliver_queue: 60_000,
+	get_transcript: 60_000,
+	get_messages: 60_000,
+	get_transcript_page: 60_000,
+	get_messages_page: 60_000,
+	get_session_tree: 60_000,
+	get_entries: 60_000,
+	get_tree: 60_000,
+	get_branch_messages: 60_000,
+	get_subagent_messages: 60_000,
+	revive_subagent: 60_000,
+	steer_subagent: 60_000,
+	get_context_report: 60_000,
+	get_session_stats: 60_000,
+	schedule_prompt: 60_000,
+	btw: 180_000,
+	btw_aside: 120_000,
+	btw_inject: 120_000,
+	btw_steer: 120_000,
+	shake_context: 180_000,
+	tan: 180_000,
+	omfg: 180_000,
+	guided_goal: 180_000,
+	set_goal: 120_000,
+	set_loop_mode: 120_000,
+	resume: 120_000,
+	retry: 120_000,
+	resume_after_ask_reanswer: 120_000,
+	update_memory: 120_000,
+	edit_memory: 120_000,
+	get_memory_report: 120_000,
+	get_memory_overview: 120_000,
+	get_memory_activity: 120_000,
+	get_security_dashboard: 60_000,
+	get_security_scan: 60_000,
+	security_start: 300_000,
+	security_validate: 300_000,
+	list_foreign_sessions: 120_000,
+	import_foreign_session: 120_000,
+	collab_start: 90_000,
+	collab_join: 120_000,
+	collab_leave: 90_000,
+	preview_share_session: 90_000,
+	share_session: 120_000,
+	get_ssh_hosts: 30_000,
+	ssh_test: 90_000,
+	ssh_manage: 90_000,
+	get_gitlab_diff_slice: 60_000,
+	host_dictation_start: 30 * 60_000,
+	host_dictation_stop: 120_000,
+	dictation_start: 90_000,
+	dictation_stop: 120_000,
+	transcribe_audio: 120_000,
+	live_start: 90_000,
+	live_connect: 90_000,
+	live_stop: 30_000,
+	synthesize_speech: 90_000,
 };
 
+/**
+ * Builtin slash commands that execute heavy work synchronously inside the
+ * `prompt` RPC before sending the ACK (git worktree checkout + uncommitted
+ * file migration + post-checkout hooks, LLM summarization/commit, OAuth login,
+ * plugin/marketplace installs, MCP reconnects).
+ */
+const LONG_SLASH_COMMANDS = new Set([
+	"wt",
+	"worktree",
+	"compact",
+	"handoff",
+	"commit",
+	"login",
+	"setup",
+	"marketplace",
+	"plugins",
+	"reload",
+	"refresh",
+	"reload-plugins",
+	"mcp",
+]);
+
+const LONG_SLASH_TIMEOUT_MS = 660_000;
+const GENERAL_SLASH_TIMEOUT_MS = 300_000;
+const PROMPT_ADMISSION_TIMEOUT_MS = 60_000;
+const PROMPT_AUDIO_ADMISSION_TIMEOUT_MS = 120_000;
+
+export function extractSlashCommandName(message: string): string | null {
+	const match = /^\/([a-z0-9:._-]+)(?=\s|$)/i.exec(message.trimStart());
+	return match?.[1]?.toLowerCase() ?? null;
+}
+
 export function timeoutForCommand(cmd: RpcCommand): number | undefined {
+	if (cmd.type === "prompt" || cmd.type === "steer" || cmd.type === "follow_up" || cmd.type === "abort_and_prompt") {
+		const slashName = typeof cmd.message === "string" ? extractSlashCommandName(cmd.message) : null;
+		if (slashName) {
+			return LONG_SLASH_COMMANDS.has(slashName) ? LONG_SLASH_TIMEOUT_MS : GENERAL_SLASH_TIMEOUT_MS;
+		}
+		return cmd.audios?.length ? PROMPT_AUDIO_ADMISSION_TIMEOUT_MS : PROMPT_ADMISSION_TIMEOUT_MS;
+	}
 	if (
-		(cmd.type === "prompt" || cmd.type === "steer" || cmd.type === "follow_up" || cmd.type === "abort_and_prompt") &&
-		cmd.audios?.length
+		cmd.type === "discover_provider_models" &&
+		typeof cmd.timeoutMs === "number" &&
+		Number.isFinite(cmd.timeoutMs) &&
+		cmd.timeoutMs > 0
 	) {
-		return 30_000;
+		return Math.max(90_000, Math.floor(cmd.timeoutMs) + 15_000);
 	}
 	return RPC_COMMAND_TIMEOUTS[cmd.type];
 }
@@ -415,10 +581,9 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 			rpcCommand({ type: "btw_aside", question, ...(images?.length ? { images } : {}) }),
 		setForceTool: (payload: { tool: string } | { clear: true }) => rpcCommand({ type: "set_force_tool", ...payload }),
 		getForceTool: () => rpcCommand({ type: "get_force_tool" }),
-		listForeignSessions: (source: "claude" | "codex") =>
-			rpcCommand({ type: "list_foreign_sessions", source }, 60_000),
+		listForeignSessions: (source: "claude" | "codex") => rpcCommand({ type: "list_foreign_sessions", source }),
 		importForeignSession: (source: "claude" | "codex", foreignId: string) =>
-			rpcCommand({ type: "import_foreign_session", source, foreignId }, 120_000),
+			rpcCommand({ type: "import_foreign_session", source, foreignId }),
 		forkFrom: (entryId: string) => rpcCommand({ type: "fork_from", entryId }),
 		switchLeaf: (entryId: string, options?: { summarize?: boolean; customInstructions?: string }) =>
 			rpcCommand({ type: "switch_leaf", entryId, ...options }),
@@ -426,35 +591,31 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		getCommandArgCompletions: (command: string, prefix: string) =>
 			rpcCommand({ type: "get_command_arg_completions", command, prefix }),
 		mcpAdd: (name: string, config: RpcMcpServerInput, scope?: "user" | "project") =>
-			rpcCommand({ type: "mcp_add", name, config, scope }, 60_000),
+			rpcCommand({ type: "mcp_add", name, config, scope }),
 		mcpUpdate: (
 			name: string,
 			config: RpcMcpServerInput,
 			options?: { scope?: "user" | "project"; targetName?: string },
 		) =>
-			rpcCommand(
-				{
-					type: "mcp_update",
-					name,
-					config,
-					...(options?.scope ? { scope: options.scope } : {}),
-					...(options?.targetName ? { targetName: options.targetName } : {}),
-				},
-				60_000,
-			),
-		mcpTest: (probe: { name?: string; config?: RpcMcpServerInput }) =>
-			rpcCommand({ type: "mcp_test", ...probe }, 60_000),
-		mcpReauth: (name: string) => rpcCommand({ type: "mcp_reauth", name }, 360_000),
-		mcpReauthCancel: (name: string) => rpcCommand({ type: "mcp_reauth_cancel", name }, 10_000),
+			rpcCommand({
+				type: "mcp_update",
+				name,
+				config,
+				...(options?.scope ? { scope: options.scope } : {}),
+				...(options?.targetName ? { targetName: options.targetName } : {}),
+			}),
+		mcpTest: (probe: { name?: string; config?: RpcMcpServerInput }) => rpcCommand({ type: "mcp_test", ...probe }),
+		mcpReauth: (name: string) => rpcCommand({ type: "mcp_reauth", name }),
+		mcpReauthCancel: (name: string) => rpcCommand({ type: "mcp_reauth_cancel", name }),
 		marketplaceAction: (payload: {
 			action: "add" | "remove" | "update" | "install" | "uninstall" | "upgrade" | "list_available";
 			marketplace?: string;
 			plugin?: string;
 			source?: string;
 			scope?: "user" | "project";
-		}) => rpcCommand({ type: "marketplace_action", ...payload }, 180_000),
+		}) => rpcCommand({ type: "marketplace_action", ...payload }),
 		getPluginDetail: (pluginId: string, scope?: "user" | "project") =>
-			rpcCommand({ type: "get_plugin_detail", pluginId, ...(scope ? { scope } : {}) }, 30_000),
+			rpcCommand({ type: "get_plugin_detail", pluginId, ...(scope ? { scope } : {}) }),
 		setPluginFeatures: (pluginId: string, features: string[], scope?: "user" | "project") =>
 			rpcCommand({ type: "set_plugin_features", pluginId, features, ...(scope ? { scope } : {}) }),
 		setPluginSetting: (pluginId: string, key: string, value: unknown, scope?: "user" | "project") =>
@@ -464,44 +625,44 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		getDirectories: () => rpcCommand({ type: "get_directories" }),
 		addDirectory: (path: string) => rpcCommand({ type: "add_directory", path }),
 		removeDirectory: (path: string) => rpcCommand({ type: "remove_directory", path }),
-		moveSession: (path: string) => rpcCommand({ type: "move_session", path }, 30_000),
+		moveSession: (path: string) => rpcCommand({ type: "move_session", path }),
 		getGitStatus: () => rpcCommand({ type: "get_git_status" }),
 		getGitChanges: () => rpcCommand({ type: "get_git_changes" }),
 		getGitDiff: path => rpcCommand({ type: "get_git_diff", path }),
-		getGitlabDiffSlice: url => rpcCommand({ type: "get_gitlab_diff_slice", url }, 30_000),
-		// Worktree mutations are background RPC commands — generous timeouts for
-		// large repos (git worktree add copies the index, remove walks the tree).
+		getGitlabDiffSlice: url => rpcCommand({ type: "get_gitlab_diff_slice", url }),
+		// Worktree mutations are background RPC commands — generous timeouts live
+		// in RPC_COMMAND_TIMEOUTS for large repos.
 		worktreeCreate: (name: string, options?: { baseCwd?: string; baseRef?: "HEAD" | "default" }) =>
-			rpcCommand({ type: "worktree_create", name, baseCwd: options?.baseCwd, baseRef: options?.baseRef }, 120_000),
-		worktreeRemove: (path: string, force?: boolean) => rpcCommand({ type: "worktree_remove", path, force }, 60_000),
+			rpcCommand({ type: "worktree_create", name, baseCwd: options?.baseCwd, baseRef: options?.baseRef }),
+		worktreeRemove: (path: string, force?: boolean) => rpcCommand({ type: "worktree_remove", path, force }),
 		// PR Center (plan/21): all network ops, background dispatched sidecar-side.
 		prRepo: () => rpcCommand({ type: "pr_repo" }),
 		prList: (state?: "open" | "closed" | "merged" | "all", limit?: number) =>
-			rpcCommand({ type: "pr_list", state, limit }, 60_000),
-		prGet: (number: number) => rpcCommand({ type: "pr_get", number }, 60_000),
-		prDiff: (number: number, path: string) => rpcCommand({ type: "pr_diff", number, path }, 60_000),
+			rpcCommand({ type: "pr_list", state, limit }),
+		prGet: (number: number) => rpcCommand({ type: "pr_get", number }),
+		prDiff: (number: number, path: string) => rpcCommand({ type: "pr_diff", number, path }),
 		prDraft: (options?: { base?: string; head?: string }) =>
-			rpcCommand({ type: "pr_draft", base: options?.base, head: options?.head }, 180_000),
+			rpcCommand({ type: "pr_draft", base: options?.base, head: options?.head }),
 		prCreate: (input: { title: string; body: string; base?: string; head?: string; draft?: boolean }) =>
-			rpcCommand({ type: "pr_create", ...input }, 120_000),
-		prCheckout: (number: number) => rpcCommand({ type: "pr_checkout", number }, 180_000),
+			rpcCommand({ type: "pr_create", ...input }),
+		prCheckout: (number: number) => rpcCommand({ type: "pr_checkout", number }),
 		liveStart: (options?: { voice?: string; instructions?: string }) =>
-			rpcCommand({ type: "live_start", ...options }, 60_000),
+			rpcCommand({ type: "live_start", ...options }),
 		liveMute: (muted?: boolean) => rpcCommand({ type: "live_mute", muted }),
-		liveStop: () => rpcCommand({ type: "live_stop" }, 30_000),
+		liveStop: () => rpcCommand({ type: "live_stop" }),
 		// Start waits on the model (a first use may download it); stop waits on the final words.
-		dictationStart: () => rpcCommand({ type: "host_dictation_start" }, 30 * 60_000),
+		dictationStart: () => rpcCommand({ type: "host_dictation_start" }),
 		dictationAudio: (pcm16Base64: string) => rpcCommand({ type: "host_dictation_audio", pcm16Base64 }),
-		dictationStop: () => rpcCommand({ type: "host_dictation_stop" }, 120_000),
+		dictationStop: () => rpcCommand({ type: "host_dictation_stop" }),
 		dictationCancel: () => rpcCommand({ type: "host_dictation_cancel" }),
-		debug: (params: RpcDebugParams) => rpcCommand({ type: "debug", params }, 120_000),
-		collabStart: (relayUrl?: string, view?: boolean) => rpcCommand({ type: "collab_start", relayUrl, view }, 60_000),
-		collabJoin: (link: string) => rpcCommand({ type: "collab_join", link }, 120_000),
-		collabLeave: () => rpcCommand({ type: "collab_leave" }, 60_000),
+		debug: (params: RpcDebugParams) => rpcCommand({ type: "debug", params }),
+		collabStart: (relayUrl?: string, view?: boolean) => rpcCommand({ type: "collab_start", relayUrl, view }),
+		collabJoin: (link: string) => rpcCommand({ type: "collab_join", link }),
+		collabLeave: () => rpcCommand({ type: "collab_leave" }),
 		getCollabState: () => rpcCommand({ type: "get_collab_state" }),
 		getAvailableModels: (forceRefresh?: boolean) => rpcCommand({ type: "get_available_models", forceRefresh }),
 		discoverProviderModels: (params: DiscoverProviderModelsParams) =>
-			rpcCommand({ type: "discover_provider_models", ...params }, 30_000),
+			rpcCommand({ type: "discover_provider_models", ...params }),
 		setThinkingLevel: (level: ThinkingLevel | "auto") => rpcCommand({ type: "set_thinking_level", level }),
 		cycleThinkingLevel: () => rpcCommand({ type: "cycle_thinking_level" }),
 		setFastMode: (enabled: boolean, ultrafast?: boolean) => rpcCommand({ type: "set_fast_mode", enabled, ultrafast }),
@@ -612,22 +773,22 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		getMemoryReport: () => rpcCommand({ type: "get_memory_report" }),
 		getMemoryOverview: (cwd?: string) => rpcCommand({ type: "get_memory_overview", cwd }),
 		getMemoryActivity: (cwd?: string) => rpcCommand({ type: "get_memory_activity", cwd }),
-		editMemory: (edit: RpcMemoryEdit, cwd?: string) => rpcCommand({ type: "edit_memory", edit, cwd }, 30_000),
+		editMemory: (edit: RpcMemoryEdit, cwd?: string) => rpcCommand({ type: "edit_memory", edit, cwd }),
 		updateMemory: (cwd?: string, minIdleMinutes?: number) =>
 			rpcCommand({ type: "update_memory", cwd, minIdleMinutes }),
-		getSecurityDashboard: () => rpcCommand({ type: "get_security_dashboard" }, 60_000),
-		getSecurityScan: (scanId: string) => rpcCommand({ type: "get_security_scan", scanId }, 30_000),
-		securityStart: (target: RpcSecurityTargetInput) => rpcCommand({ type: "security_start", target }, 120_000),
+		getSecurityDashboard: () => rpcCommand({ type: "get_security_dashboard" }),
+		getSecurityScan: (scanId: string) => rpcCommand({ type: "get_security_scan", scanId }),
+		securityStart: (target: RpcSecurityTargetInput) => rpcCommand({ type: "security_start", target }),
 		securityCancel: (operationId: string) => rpcCommand({ type: "security_cancel", operationId }),
 		securityValidate: (scanId: string, findingId: string) =>
-			rpcCommand({ type: "security_validate", scanId, findingId }, 30_000),
+			rpcCommand({ type: "security_validate", scanId, findingId }),
 		securitySetDisposition: (
 			scanId: string,
 			findingId: string,
 			status: RpcSecurityDispositionStatus,
 			rationale?: string,
 		) => rpcCommand({ type: "security_set_disposition", scanId, findingId, status, rationale }),
-		getSshHosts: () => rpcCommand({ type: "get_ssh_hosts" }, 30_000),
+		getSshHosts: () => rpcCommand({ type: "get_ssh_hosts" }),
 		sshManage: (payload: {
 			action: "create" | "update" | "delete";
 			scope: "user" | "project";
@@ -635,13 +796,13 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 			previousName?: string;
 			previousScope?: "user" | "project";
 			host?: RpcSshHostInput;
-		}) => rpcCommand({ type: "ssh_manage", ...payload }, 30_000),
-		sshTest: (host: RpcSshHostInput & { name: string }) => rpcCommand({ type: "ssh_test", host }, 60_000),
-		getOmpUpdate: () => rpcCommand({ type: "get_omp_update" }, 60_000),
+		}) => rpcCommand({ type: "ssh_manage", ...payload }),
+		sshTest: (host: RpcSshHostInput & { name: string }) => rpcCommand({ type: "ssh_test", host }),
+		getOmpUpdate: () => rpcCommand({ type: "get_omp_update" }),
 		getContextReport: () => rpcCommand({ type: "get_context_report" }),
 		// Uploads + seals the session snapshot to the share server — network-bound.
 		previewShareSession: () => rpcCommand({ type: "preview_share_session" }),
-		shareSession: snapshotId => rpcCommand({ type: "share_session", snapshotId }, 120_000),
+		shareSession: snapshotId => rpcCommand({ type: "share_session", snapshotId }),
 		getJobs: () => rpcCommand({ type: "get_jobs" }),
 		getSessionTree: () => rpcCommand({ type: "get_session_tree" }),
 		getThemes: () => rpcCommand({ type: "get_themes" }),
@@ -712,8 +873,7 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		setHostUriSchemes: (schemes: unknown[]) =>
 			rpcCommand({ type: "set_host_uri_schemes", schemes: schemes as never }),
 		// Voice (speech in/out) — AgentVoice region; keep at the end of the rpc object.
-		// Generous timeouts: the first call on a fresh sidecar loads the STT/TTS
-		// model into the worker, far beyond the default 8s RPC timeout.
-		synthesizeSpeech: (text: string) => rpcCommand({ type: "synthesize_speech", text }, 60_000),
+		// Generous timeout lives in RPC_COMMAND_TIMEOUTS (first call loads STT/TTS model).
+		synthesizeSpeech: (text: string) => rpcCommand({ type: "synthesize_speech", text }),
 	};
 }

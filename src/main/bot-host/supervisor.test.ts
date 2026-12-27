@@ -7,6 +7,7 @@ import { gzipSync } from "node:zlib";
 import type { BotProfile } from "./protocol";
 import { buildSafeTarGz, parseSafeTarGz } from "./safe-tar";
 import {
+	ensureContainerImage,
 	resolveBotDnsArgs,
 	type SupervisorDependencies,
 	sanitizeSeedMcpJson,
@@ -876,5 +877,37 @@ describe("Supervisor HTTP/WS integration", () => {
 					f.type === "log" && f.level === "info" && typeof f.message === "string" && f.message === malformedLarge,
 			),
 		).toBe(true);
+	});
+
+	test("ensureContainerImage inspects local image and explicitly pulls with 300s timeout when missing", async () => {
+		const image = "ghcr.io/nornzach/omp-bot-desktop:latest";
+		const calls: Array<{ args: string[]; timeoutMs?: number }> = [];
+
+		// 1. Image already cached locally -> inspect succeeds, no pull invoked.
+		await ensureContainerImage(image, false, async (args, _stdin, timeoutMs) => {
+			calls.push({ args, timeoutMs });
+			return { stdout: "[]", stderr: "", exitCode: 0 };
+		});
+		expect(calls).toEqual([{ args: ["image", "inspect", image], timeoutMs: 15_000 }]);
+
+		// 2. Image missing locally -> inspect fails, explicit pull invoked with 300_000ms timeout.
+		calls.length = 0;
+		await ensureContainerImage(image, false, async (args, _stdin, timeoutMs) => {
+			calls.push({ args, timeoutMs });
+			if (args[0] === "image") return { stdout: "", stderr: "No such image", exitCode: 1 };
+			return { stdout: "Pulled", stderr: "", exitCode: 0 };
+		});
+		expect(calls).toEqual([
+			{ args: ["image", "inspect", image], timeoutMs: 15_000 },
+			{ args: ["pull", image], timeoutMs: 300_000 },
+		]);
+
+		// 3. forcePull=true -> pulls directly with 300_000ms timeout without inspect.
+		calls.length = 0;
+		await ensureContainerImage(image, true, async (args, _stdin, timeoutMs) => {
+			calls.push({ args, timeoutMs });
+			return { stdout: "Pulled", stderr: "", exitCode: 0 };
+		});
+		expect(calls).toEqual([{ args: ["pull", image], timeoutMs: 300_000 }]);
 	});
 });

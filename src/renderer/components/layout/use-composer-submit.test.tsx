@@ -251,7 +251,7 @@ describe("double-Enter aside staging", () => {
 		expect(commandForTab).toHaveBeenCalledWith(
 			"tab-1",
 			expect.objectContaining({ type: "steer", message: "Switch to sqlite" }),
-			undefined,
+			60_000,
 		);
 	});
 

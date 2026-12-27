@@ -57,6 +57,9 @@ function failureStatus(error: unknown, showInBanner: boolean): UpdateStatus {
 
 const CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4 hours
 const CODESIGN_PROBE_TIMEOUT_MS = 4_000;
+export const UPDATE_CHECK_TIMEOUT_MS = 60_000;
+export const DOWNLOAD_CONNECT_TIMEOUT_MS = 30_000;
+export const DOWNLOAD_STALL_TIMEOUT_MS = 45_000;
 const RELEASE_DOWNLOAD_BASE = "https://github.com/nornzach/oh-my-pi-gui/releases/download/";
 const PROGRESS_INTERVAL_MS = 100;
 
@@ -86,6 +89,26 @@ let installModePromise: Promise<UpdateInstallMode> | null = null;
 let activeUpdate: UpdateInfo | undefined;
 let manualInstaller: MacInstallerAsset | undefined;
 let downloadedInstallerPath: string | undefined;
+let initialPassiveCheckTimer: NodeJS.Timeout | null = null;
+let periodicPassiveCheckTimer: NodeJS.Timeout | null = null;
+
+/** Test seam: reset module-level updater state and clear scheduled check timers. */
+export function resetUpdaterStateForTest(): void {
+	if (initialPassiveCheckTimer !== null) {
+		clearTimeout(initialPassiveCheckTimer);
+		initialPassiveCheckTimer = null;
+	}
+	if (periodicPassiveCheckTimer !== null) {
+		clearInterval(periodicPassiveCheckTimer);
+		periodicPassiveCheckTimer = null;
+	}
+	current = { state: "idle" };
+	installMode = "automatic";
+	installModePromise = null;
+	activeUpdate = undefined;
+	manualInstaller = undefined;
+	downloadedInstallerPath = undefined;
+}
 
 function resolveInstallMode(): Promise<UpdateInstallMode> {
 	if (installModePromise) return installModePromise;
@@ -149,6 +172,80 @@ async function openManualInstaller(filePath: string): Promise<void> {
 	if (openError) throw new UpdateFailure("open-installer-failed", mainT("updates.openInstallerFailed"));
 }
 
+async function fetchWithConnectTimeout(
+	url: string,
+	init: RequestInit,
+	controller: AbortController,
+	timeoutMs: number,
+): Promise<Response> {
+	const { promise: timeoutPromise, reject: rejectTimeout } = Promise.withResolvers<never>();
+	let timedOut = false;
+	const timeoutError = new UpdateFailure("download-failed", `${mainT("updates.downloadFailed")} (timeout)`);
+	const timer = setTimeout(() => {
+		timedOut = true;
+		rejectTimeout(timeoutError);
+		controller.abort();
+	}, timeoutMs);
+	timer.unref?.();
+	const fetchPromise = net.fetch(url, { ...init, signal: controller.signal });
+	fetchPromise.catch(() => {});
+	try {
+		const response = await Promise.race([fetchPromise, timeoutPromise]);
+		if (timedOut) throw timeoutError;
+		return response;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+async function readChunkWithStallTimeout(
+	reader: ReadableStreamDefaultReader<Uint8Array>,
+	controller: AbortController,
+	timeoutMs: number,
+): Promise<{ done: true; value?: undefined } | { done: false; value: Uint8Array }> {
+	const { promise: timeoutPromise, reject: rejectTimeout } = Promise.withResolvers<never>();
+	let timedOut = false;
+	const timeoutError = new UpdateFailure("download-failed", `${mainT("updates.downloadFailed")} (timeout)`);
+	const timer = setTimeout(() => {
+		timedOut = true;
+		// Reject BEFORE aborting/cancelling the reader: WHATWG ReadableStream
+		// resolves pending `reader.read()` with `{ done: true }` synchronously
+		// on `cancel()`, which would otherwise exit the loop and trigger a false
+		// SHA-512 hash-mismatch that deletes the resumable `.partial` file.
+		rejectTimeout(timeoutError);
+		controller.abort();
+		void reader.cancel().catch(() => {});
+	}, timeoutMs);
+	timer.unref?.();
+	const readPromise = reader.read();
+	readPromise.catch(() => {});
+	try {
+		const chunk = (await Promise.race([readPromise, timeoutPromise])) as
+			| { done: true; value?: undefined }
+			| { done: false; value: Uint8Array };
+		if (timedOut) throw timeoutError;
+		return chunk;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+async function checkForUpdatesBounded(timeoutMs = UPDATE_CHECK_TIMEOUT_MS): Promise<void> {
+	const { promise: timeoutPromise, reject: rejectTimeout } = Promise.withResolvers<never>();
+	const timer = setTimeout(() => {
+		rejectTimeout(new UpdateFailure("no-result", mainT("updates.noResult")));
+	}, timeoutMs);
+	timer.unref?.();
+	const checkPromise = Promise.resolve().then(() => autoUpdater.checkForUpdates());
+	// Swallow any late rejection if autoUpdater settles after our watchdog fired.
+	checkPromise.catch(() => {});
+	try {
+		await Promise.race([checkPromise, timeoutPromise]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 async function downloadManualInstaller(version: string, asset: MacInstallerAsset): Promise<void> {
 	const destinationPath = availableDownloadPath(asset.name);
 	const partialPath = installerPartialPath(destinationPath);
@@ -165,9 +262,12 @@ async function downloadManualInstaller(version: string, asset: MacInstallerAsset
 	// before renaming, verify SHA-512 directly instead of issuing a 416 Range request.
 	const alreadyComplete = asset.size !== undefined && asset.size > 0 && existing === asset.size;
 	if (!alreadyComplete) {
-		const response = await net.fetch(
+		const controller = new AbortController();
+		const response = await fetchWithConnectTimeout(
 			assetUrl,
-			existing > 0 ? { headers: { range: `bytes=${existing}-` } } : undefined,
+			existing > 0 ? { headers: { range: `bytes=${existing}-` } } : {},
+			controller,
+			DOWNLOAD_CONNECT_TIMEOUT_MS,
 		);
 		const plan = planInstallerTransfer(existing, {
 			status: response.status,
@@ -190,7 +290,7 @@ async function downloadManualInstaller(version: string, asset: MacInstallerAsset
 		try {
 			const reader = response.body.getReader();
 			for (;;) {
-				const { done, value } = await reader.read();
+				const { done, value } = await readChunkWithStallTimeout(reader, controller, DOWNLOAD_STALL_TIMEOUT_MS);
 				if (done) break;
 				let offset = 0;
 				while (offset < value.byteLength) {
@@ -215,7 +315,7 @@ async function downloadManualInstaller(version: string, asset: MacInstallerAsset
 			}
 			await file.sync();
 		} finally {
-			// Bytes already written stay: an interrupted transfer resumes from here.
+			// Bytes already written stay: an interrupted or stalled transfer resumes via Range.
 			await file.close();
 		}
 	}
@@ -332,7 +432,7 @@ export function setupUpdater(): void {
 		broadcast({ state: "checking" });
 		try {
 			await modeReady;
-			await autoUpdater.checkForUpdates();
+			await checkForUpdatesBounded();
 			const settled = settleIncompleteUpdateCheck(current, true, mainT("updates.noResult"));
 			if (settled !== current) broadcast(settled);
 		} catch (error) {
@@ -406,7 +506,7 @@ export function setupUpdater(): void {
 		modeReady
 			.then(() => {
 				if (isTransferActiveOrReady() || current.state === "checking") return;
-				return autoUpdater.checkForUpdates();
+				return checkForUpdatesBounded();
 			})
 			.then(() => {
 				if (isTransferActiveOrReady()) return;
@@ -417,6 +517,11 @@ export function setupUpdater(): void {
 				if (resetToIdleOnError && !isTransferActiveOrReady()) broadcast({ state: "idle" });
 			});
 	};
-	setTimeout(() => runPassiveCheck(true), 3000);
-	setInterval(() => runPassiveCheck(false), CHECK_INTERVAL_MS);
+	initialPassiveCheckTimer = setTimeout(() => {
+		initialPassiveCheckTimer = null;
+		runPassiveCheck(true);
+	}, 3000);
+	initialPassiveCheckTimer.unref?.();
+	periodicPassiveCheckTimer = setInterval(() => runPassiveCheck(false), CHECK_INTERVAL_MS);
+	periodicPassiveCheckTimer.unref?.();
 }

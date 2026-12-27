@@ -43,7 +43,7 @@ describe("createBtwStore", () => {
 
 		const started = await store.getState().ask("why?");
 
-		expect(command).toHaveBeenCalledWith({ type: "btw", question: "why?" }, 120_000);
+		expect(command).toHaveBeenCalledWith({ type: "btw", question: "why?" });
 		expect(started.id).toBe("topic-1");
 		expect(store.getState().records.map(entry => entry.id)).toEqual(["topic-1"]);
 		expect(store.getState().selectedId).toBe("topic-1");
@@ -56,7 +56,7 @@ describe("createBtwStore", () => {
 
 		await store.getState().ask("more", "topic-1");
 
-		expect(command).toHaveBeenCalledWith({ type: "btw", question: "more", recordId: "topic-1" }, 120_000);
+		expect(command).toHaveBeenCalledWith({ type: "btw", question: "more", recordId: "topic-1" });
 	});
 
 	it("appends streamed deltas to the running answer", async () => {

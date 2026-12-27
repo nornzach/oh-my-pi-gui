@@ -279,4 +279,34 @@ describe("workspace checkpoints", () => {
 		expect((await restoreWorkspaceCheckpoint(unbornSession, cp2!.id, repo)).ok).toBe(true);
 		expect(await fs.readFile(path.join(repo, "draft.txt"), "utf-8")).toBe("dirty-without-index\n");
 	});
+
+	it("verifies git read-tree BEFORE removing post-checkpoint files so an unreadable tree never wipes the workspace", async () => {
+		const repo = await makeTempDir();
+		await git(repo, "init");
+		await git(repo, "config", "user.email", "test@example.com");
+		await git(repo, "config", "user.name", "Test");
+
+		await fs.writeFile(path.join(repo, "base.txt"), "v1\n", "utf-8");
+		await git(repo, "add", "base.txt");
+		await git(repo, "commit", "-m", "init");
+
+		// Mutate working tree so the checkpoint captures an unreachable orphan tree object.
+		await fs.writeFile(path.join(repo, "base.txt"), "v2-dirty\n", "utf-8");
+		const sessionKey = `pruned-tree-${Date.now()}`;
+		const cp = await captureWorkspaceCheckpoint(repo, sessionKey, { label: "Orphan tree" });
+		expect(cp?.hasGitTree).toBe(true);
+
+		// Create a post-checkpoint file that restore would normally delete.
+		const postFile = path.join(repo, "keep-me-if-restore-fails.txt");
+		await fs.writeFile(postFile, "must survive failed restore\n", "utf-8");
+
+		// Prune all unreachable loose objects (including the orphan checkpoint tree).
+		await git(repo, "gc", "--prune=now");
+
+		const restored = await restoreWorkspaceCheckpoint(sessionKey, cp!.id, repo);
+		expect(restored.ok).toBe(false);
+		// Because `git read-tree <treeOid>` ran BEFORE unlinking, post-checkpoint files are untouched!
+		expect(await fs.readFile(postFile, "utf-8")).toBe("must survive failed restore\n");
+		expect(await fs.readFile(path.join(repo, "base.txt"), "utf-8")).toBe("v2-dirty\n");
+	});
 });

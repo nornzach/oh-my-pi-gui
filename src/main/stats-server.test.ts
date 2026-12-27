@@ -4,8 +4,8 @@ import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
-import { StatsClient } from "./stats-client";
-import { DEFAULT_STATS_IDLE_TIMEOUT_MS, StatsServerManager } from "./stats-server";
+import { STATS_PROBE_TIMEOUT_MS, STATS_REQUEST_TIMEOUT_MS, STATS_SYNC_TIMEOUT_MS, StatsClient } from "./stats-client";
+import { DEFAULT_STATS_IDLE_TIMEOUT_MS, DEFAULT_STATS_STARTUP_TIMEOUT_MS, StatsServerManager } from "./stats-server";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -154,6 +154,42 @@ await Bun.sleep(10000);
 	}
 }, 15_000);
 
-test("default idle timeout is 30 minutes", () => {
+test("default idle timeout is 30 minutes and startup watchdog defaults to 60 seconds", () => {
 	expect(DEFAULT_STATS_IDLE_TIMEOUT_MS).toBe(30 * 60 * 1000);
+	expect(DEFAULT_STATS_STARTUP_TIMEOUT_MS).toBe(60_000);
+	expect(STATS_PROBE_TIMEOUT_MS).toBe(8_000);
+	expect(STATS_REQUEST_TIMEOUT_MS).toBe(30_000);
+	expect(STATS_SYNC_TIMEOUT_MS).toBe(60_000);
 });
+
+test("startup watchdog kills a hung stats server that never prints its URL and restarts it", async () => {
+	const directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-stats-watchdog-"));
+	const attemptPath = path.join(directory, "attempt.txt");
+	const binary = path.join(directory, "stats-hang.ts");
+	await fs.writeFile(
+		binary,
+		`#!/usr/bin/env bun
+import * as fs from "node:fs";
+const n = fs.existsSync(${JSON.stringify(attemptPath)}) ? Number(fs.readFileSync(${JSON.stringify(attemptPath)}, "utf8")) + 1 : 1;
+fs.writeFileSync(${JSON.stringify(attemptPath)}, String(n));
+if (n === 1) {
+	// First spawn ignores SIGTERM and never prints its URL -> exercises watchdog + SIGKILL escalation.
+	process.on("SIGTERM", () => {});
+	await Bun.sleep(60_000);
+} else {
+	process.stdout.write("Dashboard available at: http://127.0.0.1:55211\\n");
+	await Bun.sleep(10_000);
+}
+`,
+	);
+	await fs.chmod(binary, 0o755);
+	const server = new StatsServerManager(binary, { startupTimeoutMs: 350, stopTimeoutMs: 200 });
+	try {
+		server.start();
+		await expect.poll(() => server.port, { timeout: 6_000 }).toBe(55211);
+		expect(Number(await fs.readFile(attemptPath, "utf8"))).toBe(2);
+	} finally {
+		server.kill();
+		await fs.rm(directory, { recursive: true, force: true });
+	}
+}, 15_000);

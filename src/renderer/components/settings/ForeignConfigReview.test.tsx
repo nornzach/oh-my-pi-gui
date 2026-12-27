@@ -130,10 +130,7 @@ describe("ForeignConfigReview", () => {
 		await act(async () => reactProps(applyBtnB ?? null).onClick?.({}));
 		await flush();
 
-		expect(commandB).toHaveBeenCalledWith(
-			{ type: "review_foreign_config", choices: { codex: "symlink" } },
-			undefined,
-		);
+		expect(commandB).toHaveBeenCalledWith({ type: "review_foreign_config", choices: { codex: "symlink" } }, 60_000);
 
 		// Resolving stale runtimeA apply must not break anything.
 		pendingApply.resolve({

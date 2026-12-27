@@ -297,8 +297,10 @@ export function ContextStrategyBar() {
 					<span
 						data-quiet={quietDetail ? "true" : undefined}
 						className={cx(
-							"omp-context-bar-detail min-w-0 items-center gap-1.5",
-							quietDetail && !open ? "hidden group-hover/ctx:flex group-focus-visible/ctx:flex" : "flex",
+							"omp-context-bar-detail flex min-w-0 items-center gap-1.5",
+							quietDetail && !open
+								? "opacity-0 transition-opacity group-hover/ctx:opacity-100 group-focus-visible/ctx:opacity-100"
+								: "opacity-100",
 						)}
 					>
 						<span aria-hidden>·</span>

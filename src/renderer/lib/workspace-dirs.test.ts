@@ -48,12 +48,12 @@ describe("workspace-dirs tab-scoped RPC", () => {
 		// Explicitly targeting tab-a while tab-b is active must send commands to tab-a, never global RPC.
 		const added = await addWorkspaceDirectory("/extra", "tab-a");
 		expect(added).toHaveLength(1);
-		expect(commandForTab).toHaveBeenCalledWith("tab-a", { type: "add_directory", path: "/extra" }, undefined);
+		expect(commandForTab).toHaveBeenCalledWith("tab-a", { type: "add_directory", path: "/extra" }, 60_000);
 		expect(globalAdd).not.toHaveBeenCalled();
 
 		const removed = await removeWorkspaceDirectory("/extra", "tab-a");
 		expect(removed).toEqual([]);
-		expect(commandForTab).toHaveBeenCalledWith("tab-a", { type: "remove_directory", path: "/extra" }, undefined);
+		expect(commandForTab).toHaveBeenCalledWith("tab-a", { type: "remove_directory", path: "/extra" }, 60_000);
 		expect(globalRemove).not.toHaveBeenCalled();
 	});
 

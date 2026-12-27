@@ -35,7 +35,13 @@ import type {
 	SidecarStatusPayload,
 	SubagentFrame,
 } from "../shared/rpc-types";
-import { BTW_FRAME_TYPES, DICTATION_FRAME_TYPES, LIVE_FRAME_TYPES, TERMINAL_FRAME_TYPES } from "../shared/rpc-types";
+import {
+	BLOCKING_UI_METHODS,
+	BTW_FRAME_TYPES,
+	DICTATION_FRAME_TYPES,
+	LIVE_FRAME_TYPES,
+	TERMINAL_FRAME_TYPES,
+} from "../shared/rpc-types";
 import { bundledOmpFilename, isUsableBundledOmp } from "./bundled-omp-path";
 import { EventBatcher } from "./event-batcher";
 import { getPrefsCache } from "./prefs-cache";
@@ -44,7 +50,13 @@ import { attachNdjsonParser, supportsRpcProtocolV2 } from "./rpc-bridge";
 import { RpcClient, RpcPreSendError } from "./rpc-client";
 
 const MAX_RESTART_ATTEMPTS = 3;
-const RESTART_DELAYS = [1000, 2000, 4000];
+const RESTART_DELAYS = [1_000, 2_500, 5_000];
+/** Boot/ready watchdog: recovers hung sidecars before users wait forever (extra headroom on Windows). */
+export const DEFAULT_READY_TIMEOUT_MS = process.platform === "win32" ? 120_000 : 90_000;
+/** Timeout for startup protocol handshake RPCs (`negotiate_protocol`, `set_event_filter`, `terminal_configure`, `set_ask_dialog`). */
+const HANDSHAKE_TIMEOUT_MS = 45_000;
+/** Grace period before escalating `SIGTERM` to `SIGKILL` on teardown. */
+const DEFAULT_STOP_TIMEOUT_MS = 3_500;
 /** Matches Core `MAX_RPC_REASSEMBLED_BYTES` (64 MiB) so oversized frames fail fast before hitting stdin. */
 const MAX_RPC_STDIN_BYTES = 64 * 1024 * 1024;
 
@@ -178,6 +190,12 @@ export interface SidecarOptions {
 	 * Electron's `app`, so the manager must keep working without it.
 	 */
 	reportFailure?: (report: SidecarFailureReport) => void;
+	/** Boot/ready watchdog timeout in ms (0 disables; defaults to 90s POSIX / 120s Windows). */
+	readyTimeoutMs?: number;
+	/** Grace period in ms before escalating SIGTERM to SIGKILL in kill() (defaults to 3.5s). */
+	stopTimeoutMs?: number;
+	/** Timeout in ms for startup handshake RPCs (defaults to 45s). */
+	handshakeTimeoutMs?: number;
 }
 
 /** One crash-loop step, as handed to `reportFailure`. */
@@ -271,6 +289,9 @@ export class SidecarManager extends EventEmitter {
 	#detachParser: (() => void) | null = null;
 	#restartCount = 0;
 	#restartTimer: NodeJS.Timeout | null = null;
+	#readyTimer: NodeJS.Timeout | null = null;
+	#askDialogState: "pending" | "ok" | "failed" = "pending";
+	#askDialogRetried = false;
 	/**
 	 * Spawn-cycle counter, bumped whenever a cycle is torn down or started.
 	 * Every continuation that outlives the synchronous spawn (protocol
@@ -382,11 +403,13 @@ export class SidecarManager extends EventEmitter {
 		const superseded = this.#child;
 		if (superseded) {
 			this.#cleanup();
-			superseded.kill("SIGTERM");
+			this.#terminateChild(superseded);
 		}
 		this.#generation++;
 		this.#lastStderr = [];
 		this.#bootedThisSpawn = false;
+		this.#askDialogState = "pending";
+		this.#askDialogRetried = false;
 		// If an adopted warm spare crashed before emitting `ready`, this respawn opens the
 		// adopted session directly via `--session` and will never enter `#bindAdopted()`.
 		// Drop `#parkedFrames` so UI/error frames from the respawned child are never swallowed.
@@ -472,10 +495,45 @@ export class SidecarManager extends EventEmitter {
 			child.stdin.write(line);
 		};
 		this.#rpcClient = new RpcClient(send);
+		const handshakeTimeoutMs = this.#options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS;
+		const spawnGen = this.#generation;
 		// Startup extensions can open a form or searchSelect before ready. Request the representations the GUI renders first.
 		void this.#rpcClient
-			.command({ type: "set_ask_dialog", enabled: true, form: true, searchSelect: true })
-			.catch(() => {});
+			.command({ type: "set_ask_dialog", enabled: true, form: true, searchSelect: true }, handshakeTimeoutMs)
+			.then(
+				res => {
+					if (!this.#isLive(spawnGen)) return;
+					if (res.success) {
+						this.#askDialogState = "ok";
+						return;
+					}
+					if (/unknown command/i.test(res.error)) {
+						this.#askDialogState = "ok";
+						return;
+					}
+					this.#askDialogState = "failed";
+					if (this.#bootedThisSpawn) this.#retryAskDialogIfNeeded(spawnGen);
+				},
+				() => {
+					if (!this.#isLive(spawnGen)) return;
+					this.#askDialogState = "failed";
+					if (this.#bootedThisSpawn) this.#retryAskDialogIfNeeded(spawnGen);
+				},
+			);
+
+		// Arm boot/ready watchdog so a hung sidecar process is recovered cleanly.
+		const readyTimeoutMs = this.#options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
+		if (readyTimeoutMs > 0) {
+			this.#readyTimer = setTimeout(() => {
+				this.#readyTimer = null;
+				if (!this.#isLive(spawnGen) || this.#child !== child || this.#bootedThisSpawn) return;
+				const hungChild = this.#child;
+				this.#cleanup();
+				this.#terminateChild(hungChild);
+				this.#attemptRestart("Sidecar startup timed out");
+			}, readyTimeoutMs);
+			this.#readyTimer.unref?.();
+		}
 
 		// Set up event batcher
 		this.#batcher = new EventBatcher(events => {
@@ -544,12 +602,18 @@ export class SidecarManager extends EventEmitter {
 
 		// Extension UI request
 		if (obj.type === "extension_ui_request") {
+			const req = obj as unknown as ExtensionUIRequest;
+			// Interactive startup dialogs block `session_start` waiting for human input;
+			// clear the boot watchdog so answering a prompt never triggers a false timeout.
+			if (!this.#bootedThisSpawn && BLOCKING_UI_METHODS[req.method]) {
+				this.#clearReadyTimer();
+			}
 			if (this.#parkedFrames) {
-				this.#parkedFrames.push({ event: "extensionUi", frame: obj as ExtensionUIRequest });
+				this.#parkedFrames.push({ event: "extensionUi", frame: req });
 				return;
 			}
 			this.#batcher?.flushNow();
-			this.emit("extensionUi", obj as ExtensionUIRequest);
+			this.emit("extensionUi", req);
 			if (hasFrameListeners) this.emit("frame", obj);
 			return;
 		}
@@ -655,6 +719,7 @@ export class SidecarManager extends EventEmitter {
 	}
 
 	#handleReady(ready: RpcReadyFrame): void {
+		this.#clearReadyTimer();
 		// An adopted spare still has its session to open: a crash before the
 		// switch must respawn into it.
 		if (!this.#bindOnReady) this.#resumeSessionPath = null;
@@ -673,6 +738,10 @@ export class SidecarManager extends EventEmitter {
 		// Stay on v1 when an older/malformed sidecar omits the negotiation fields
 		// or advertises limits this decoder cannot safely honor.
 		const generation = this.#generation;
+		const handshakeTimeoutMs = this.#options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS;
+		if (this.#askDialogState === "failed") {
+			this.#retryAskDialogIfNeeded(generation);
+		}
 		const announceReady = (): void => {
 			if (!this.#isLive(generation)) return;
 			const bind = this.#bindOnReady;
@@ -691,24 +760,102 @@ export class SidecarManager extends EventEmitter {
 				// on every token — quadratic bytes that saturate this process's event loop
 				// under long streams and starve command responses (gui#19).
 				void this.#rpcClient
-					.command({ type: "set_event_filter", events: Object.keys(AGENT_EVENT_TYPES), messageUpdates: "delta" })
+					.command(
+						{ type: "set_event_filter", events: Object.keys(AGENT_EVENT_TYPES), messageUpdates: "delta" },
+						handshakeTimeoutMs,
+					)
 					.catch(() => {});
 				// `pty: true` bash runs in the terminal panel, where the user can answer it,
 				// and the agent's `terminal` tool reads the panel's terminals and starts
 				// long-lived commands (dev servers) there.
 				void this.#rpcClient
-					.command({ type: "terminal_configure", interactiveCommands: true, agentTools: true, nativeCustom: true })
+					.command(
+						{ type: "terminal_configure", interactiveCommands: true, agentTools: true, nativeCustom: true },
+						handshakeTimeoutMs,
+					)
 					.catch(() => {});
 			}
 			announceReady();
 		};
 		if (supportsRpcProtocolV2(ready)) {
-			this.#rpcClient
-				?.command({ type: "negotiate_protocol", protocolVersion: 2 })
-				.then(announceReadyWithEventFilter, announceReady);
+			const negotiate = async (): Promise<void> => {
+				for (let attempt = 0; attempt < 2; attempt++) {
+					if (!this.#isLive(generation) || !this.#rpcClient) return;
+					try {
+						const res = await this.#rpcClient.command(
+							{ type: "negotiate_protocol", protocolVersion: 2 },
+							handshakeTimeoutMs,
+						);
+						if (res.success) break;
+					} catch {
+						// Retry once on transient timeout/error before falling back.
+					}
+				}
+				if (!this.#isLive(generation)) return;
+				// Always configure delta streaming & terminal tools on a v2-capable sidecar
+				// even if negotiate_protocol timed out so gui#19 / terminal tools never drop silently.
+				announceReadyWithEventFilter();
+			};
+			void negotiate();
 		} else {
 			announceReady();
 		}
+	}
+
+	#retryAskDialogIfNeeded(generation: number): void {
+		if (this.#askDialogRetried || !this.#isLive(generation) || !this.#rpcClient) return;
+		this.#askDialogRetried = true;
+		const handshakeTimeoutMs = this.#options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS;
+		void this.#rpcClient
+			.command({ type: "set_ask_dialog", enabled: true, form: true, searchSelect: true }, handshakeTimeoutMs)
+			.then(
+				res => {
+					if (this.#isLive(generation) && res.success) this.#askDialogState = "ok";
+				},
+				() => {},
+			);
+	}
+
+	#clearReadyTimer(): void {
+		if (this.#readyTimer) {
+			clearTimeout(this.#readyTimer);
+			this.#readyTimer = null;
+		}
+	}
+
+	#terminateChild(child: ChildProcess | null): void {
+		if (!child) return;
+		try {
+			child.stdin?.end();
+		} catch {
+			// Stdin pipe may already be closed or broken.
+		}
+		if (child.exitCode !== null || child.signalCode !== null) return;
+		try {
+			child.kill("SIGTERM");
+		} catch {
+			// Process already exited (ESRCH).
+			return;
+		}
+		const stopTimeoutMs = this.#options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
+		if (stopTimeoutMs <= 0) return;
+		const clearEscalation = () => {
+			clearTimeout(escalationTimer);
+			child.off("exit", clearEscalation);
+			child.off("close", clearEscalation);
+		};
+		const escalationTimer = setTimeout(() => {
+			clearEscalation();
+			if (child.exitCode !== null || child.signalCode !== null) return;
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// Process already exited (ESRCH).
+			}
+		}, stopTimeoutMs);
+		escalationTimer.unref?.();
+		child.once("exit", clearEscalation);
+		child.once("close", clearEscalation);
 	}
 
 	/** Continuation guard: false once the spawn cycle that captured `generation`
@@ -735,7 +882,7 @@ export class SidecarManager extends EventEmitter {
 			return;
 		}
 
-		const delay = RESTART_DELAYS[attempt - 1] ?? 4000;
+		const delay = RESTART_DELAYS[attempt - 1] ?? 5_000;
 		this.#restartCount = attempt;
 		this.#setStatus("restarting", detail, { attempt, maxAttempts: MAX_RESTART_ATTEMPTS });
 
@@ -767,6 +914,7 @@ export class SidecarManager extends EventEmitter {
 	}
 
 	#cleanup(): void {
+		this.#clearReadyTimer();
 		// Any async continuation of the current cycle (pending negotiation) is
 		// stale from here on, even before the replacement spawns.
 		this.#generation++;
@@ -911,13 +1059,14 @@ export class SidecarManager extends EventEmitter {
 	}
 
 	kill(): void {
+		this.#clearReadyTimer();
 		if (this.#restartTimer) {
 			clearTimeout(this.#restartTimer);
 			this.#restartTimer = null;
 		}
 		const child = this.#child;
 		this.#cleanup();
-		child?.kill("SIGTERM");
+		this.#terminateChild(child);
 	}
 
 	dispose(): void {

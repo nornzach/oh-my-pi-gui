@@ -10,7 +10,7 @@ import {
 	setFocusedSessionRuntime,
 	withSessionRuntime,
 } from "./session-runtime-context";
-import { createTabRuntime, releaseTabPastes, replaceTabRuntime } from "./tab-runtime";
+import { createTabRuntime, hasInFlightLongRpc, releaseTabPastes, replaceTabRuntime } from "./tab-runtime";
 import { pushTabExtensionUiRequest } from "./tabs";
 import type { ToolsStore } from "./tools";
 
@@ -305,4 +305,100 @@ it("shows a compacting request as manual maintenance until its response arrives"
 	response.resolve({ type: "response", command: "plan_approval", success: true, data: {} });
 	await approval;
 	expect(session?.getState().manualMaintenance).toBeNull();
+});
+
+it("treats plan_approval and session-changing slash prompts as session-changing and preserves local slash ACKs", async () => {
+	const runtime = createTabRuntime("tab-a");
+	const session = sessionRuntimeStore<SessionStore>("tab-a", "session")!;
+	session.setState({ sessionId: "session-1" });
+
+	vi.spyOn(window.omp.rpc, "commandForTab").mockImplementation(async (_tabId, command) => {
+		if (command.type === "plan_approval") {
+			replaceTabRuntime("tab-a");
+			sessionRuntimeStore<SessionStore>("tab-a", "session")?.setState({ sessionId: "session-2" });
+			return { type: "response", command: "plan_approval", success: true, data: { approved: true } };
+		}
+		if (command.type === "prompt" && command.message === "/handoff") {
+			replaceTabRuntime("tab-a");
+			sessionRuntimeStore<SessionStore>("tab-a", "session")?.setState({ sessionId: "session-3" });
+			return { type: "response", command: "prompt", success: true, data: { agentInvoked: false } };
+		}
+		if (command.type === "prompt" && command.message === "/wt feat") {
+			// Live runtime stayed intact, only sessionId rotated during local slash execution.
+			sessionRuntimeStore<SessionStore>("tab-a", "session")?.setState({ sessionId: "session-4" });
+			return { type: "response", command: "prompt", success: true, data: { agentInvoked: false } };
+		}
+		return { type: "response", command: command.type, success: true, data: {} };
+	});
+
+	expect(await runtime.command({ type: "plan_approval", approved: true, option: "compact" })).toMatchObject({
+		success: true,
+		data: { approved: true },
+	});
+
+	const runtime2 = createTabRuntime("tab-a");
+	expect(await runtime2.command({ type: "prompt", message: "/handoff" })).toMatchObject({
+		success: true,
+		data: { agentInvoked: false },
+	});
+
+	const runtime3 = createTabRuntime("tab-a");
+	sessionRuntimeStore<SessionStore>("tab-a", "session")!.setState({ sessionId: "session-3" });
+	expect(await runtime3.command({ type: "prompt", message: "/wt feat" })).toMatchObject({
+		success: true,
+		data: { agentInvoked: false },
+	});
+});
+
+it("tracks per-tab in-flight long RPCs and clears cleanly on settle or runtime replacement", async () => {
+	const runtime = createTabRuntime("tab-a");
+	expect(hasInFlightLongRpc("tab-a")).toBe(false);
+	expect(hasInFlightLongRpc(null)).toBe(false);
+
+	const longGate = Promise.withResolvers<RpcResponse>();
+	const shortGate = Promise.withResolvers<RpcResponse>();
+	const spy = vi
+		.spyOn(window.omp.rpc, "commandForTab")
+		.mockReturnValueOnce(shortGate.promise)
+		.mockReturnValueOnce(longGate.promise);
+
+	try {
+		// Short RPC (< 60s timeout) does not trip long-RPC tracking.
+		const shortReq = runtime.command({ type: "get_state" });
+		expect(hasInFlightLongRpc("tab-a")).toBe(false);
+		shortGate.resolve({ type: "response", command: "get_state", success: true, data: {} });
+		await shortReq;
+
+		// Heavy RPC (worktree_create -> 300s) marks tab busy until it settles.
+		const longReq = runtime.command({ type: "worktree_create", name: "feat" });
+		expect(hasInFlightLongRpc("tab-a")).toBe(true);
+		longGate.resolve({ type: "response", command: "worktree_create", success: true, data: {} });
+		await longReq;
+		expect(hasInFlightLongRpc("tab-a")).toBe(false);
+
+		// Replacing the runtime immediately clears the old runtime's long RPC count and
+		// prevents a late settle from decrementing the replacement runtime's counter.
+		const staleGate = Promise.withResolvers<RpcResponse>();
+		const freshGate = Promise.withResolvers<RpcResponse>();
+		spy.mockReturnValueOnce(staleGate.promise).mockReturnValueOnce(freshGate.promise);
+
+		const staleReq = runtime.command({ type: "compact" });
+		expect(hasInFlightLongRpc("tab-a")).toBe(true);
+
+		const replacement = replaceTabRuntime("tab-a");
+		expect(hasInFlightLongRpc("tab-a")).toBe(false);
+
+		const freshReq = replacement.command({ type: "worktree_remove", path: "/tmp/wt" });
+		expect(hasInFlightLongRpc("tab-a")).toBe(true);
+
+		staleGate.resolve({ type: "response", command: "compact", success: true, data: {} });
+		await staleReq;
+		expect(hasInFlightLongRpc("tab-a")).toBe(true);
+
+		freshGate.resolve({ type: "response", command: "worktree_remove", success: true, data: {} });
+		await freshReq;
+		expect(hasInFlightLongRpc("tab-a")).toBe(false);
+	} finally {
+		spy.mockRestore();
+	}
 });

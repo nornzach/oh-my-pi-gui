@@ -234,15 +234,19 @@ export class SupervisorClient implements BotHostSupervisor {
 		const profile: BotContainerProfile = bot.containerProfile === "headless" ? "headless" : "desktop";
 		const defaultCpus = profile === "headless" ? 1 : Number(process.env.OMP_BOT_CPUS ?? 2);
 		const defaultMem = profile === "headless" ? 1024 : Number(process.env.OMP_BOT_MEMORY_MB ?? 4096);
-		const response = await this.#request("/containers", {
-			method: "POST",
-			body: JSON.stringify({
-				id: bot.id,
-				profile,
-				cpus: bot.containerCpus ?? defaultCpus,
-				memoryMb: bot.containerMemoryMb ?? defaultMem,
-			}),
-		});
+		const response = await this.#request(
+			"/containers",
+			{
+				method: "POST",
+				body: JSON.stringify({
+					id: bot.id,
+					profile,
+					cpus: bot.containerCpus ?? defaultCpus,
+					memoryMb: bot.containerMemoryMb ?? defaultMem,
+				}),
+			},
+			450_000,
+		);
 		return (await response.json()) as SupervisorContainer;
 	}
 

@@ -79,7 +79,7 @@ async function probeHostHealth(item: SavedRemoteHost, signal: AbortSignal): Prom
 		if (signal.aborted) return { state: "offline" };
 		const startedAt = Date.now();
 		const timeoutController = typeof AbortController !== "undefined" ? new AbortController() : null;
-		const timer = timeoutController ? window.setTimeout(() => timeoutController.abort(), 3_500) : null;
+		const timer = timeoutController ? window.setTimeout(() => timeoutController.abort(), 8_000) : null;
 		const onParentAbort = () => timeoutController?.abort();
 		signal.addEventListener("abort", onParentAbort, { once: true });
 		try {

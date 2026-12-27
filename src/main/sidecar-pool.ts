@@ -93,6 +93,33 @@ const MAX_WARM_SPARES = 2;
 /** Faster warm-spare replenishment delay once an existing spare is adopted. */
 const WARM_SPARE_REPLENISH_DELAY_MS = 400;
 
+function parseIncomingWorktree(value: unknown): IpcTabWorktree | null | undefined {
+	if (value === null) return null;
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const rec = value as Record<string, unknown>;
+	if (typeof rec.branch !== "string" || !rec.branch || typeof rec.baseCwd !== "string" || !rec.baseCwd) {
+		return undefined;
+	}
+	const explicitName = typeof rec.name === "string" && rec.name.length > 0 ? rec.name : null;
+	const branchName = rec.branch.replace(/^omp\/gui\//, "");
+	const pathName =
+		typeof rec.path === "string" && rec.path.length > 0
+			? rec.path
+					.replace(/[\\/]+$/, "")
+					.split(/[\\/]/)
+					.at(-1) || ""
+			: "";
+	const name = explicitName || branchName || pathName;
+	if (!name) return undefined;
+	return { name, branch: rec.branch, baseCwd: rec.baseCwd };
+}
+
+function worktreesEqual(a: IpcTabWorktree | undefined, b: IpcTabWorktree | undefined): boolean {
+	if (a === b) return true;
+	if (!a || !b) return false;
+	return a.name === b.name && a.branch === b.branch && a.baseCwd === b.baseCwd;
+}
+
 interface PoolEntry {
 	sidecar: SidecarManager;
 	tabId: string;
@@ -228,6 +255,8 @@ export class SidecarPool {
 	uiResponder: ((sidecar: SidecarManager, request: ExtensionUIRequest) => boolean) | null = null;
 	/** Main-process persistence hook. The primary window installs this at startup. */
 	onWindowTabsChanged: ((win: BrowserWindow, layout: PersistedTabLayout | null) => void) | null = null;
+	/** Called when a window's active tab adopts a new cwd (keeps WindowManager record in sync). */
+	onActiveTabCwdChanged: ((win: BrowserWindow, cwd: string) => void) | null = null;
 	/**
 	 * Main-process services bound to a tab's sidecar process (the browser panel
 	 * host): `ready` on every boot or restart, `down` whenever it stops serving,
@@ -591,20 +620,71 @@ export class SidecarPool {
 			this.refreshSpare();
 		});
 		sidecar.on("sessionInfoUpdate", (frame: SessionInfoUpdateFrame) => {
+			const previousFile = entry.sessionFile;
+			const previousId = entry.sessionId;
+			let cwdChanged = false;
+			let layoutChanged = false;
+
 			if (frame.title !== undefined) entry.title = frame.title;
-			if (typeof frame.sessionId === "string") {
-				const previousId = entry.sessionId;
-				entry.sessionId = frame.sessionId;
+
+			if (typeof frame.cwd === "string" && frame.cwd.length > 0) {
+				if (entry.sidecar.adoptCwd(frame.cwd)) {
+					cwdChanged = true;
+					layoutChanged = true;
+				}
+			}
+
+			if (frame.worktree !== undefined) {
+				const parsedWorktree = parseIncomingWorktree(frame.worktree);
+				if (parsedWorktree !== undefined && !worktreesEqual(entry.worktree, parsedWorktree ?? undefined)) {
+					entry.worktree = parsedWorktree ?? undefined;
+					layoutChanged = true;
+				}
+			}
+
+			const incomingSessionId = typeof frame.sessionId === "string" ? frame.sessionId : undefined;
+			const incomingSessionFile =
+				typeof frame.sessionFile === "string" && frame.sessionFile.length > 0
+					? frame.sessionFile
+					: frame.sessionFile === null
+						? null
+						: undefined;
+
+			if (incomingSessionFile !== undefined) {
+				if (incomingSessionId) entry.sessionId = incomingSessionId;
+				if (incomingSessionFile) this.#registerSessionFile(entry, incomingSessionFile);
+				else this.#unregisterSessionFile(entry);
+				if (entry.sessionFile !== previousFile || entry.sessionId !== previousId) {
+					layoutChanged = true;
+				}
+			} else if (incomingSessionId !== undefined) {
+				entry.sessionId = incomingSessionId;
 				// F-OWN: the session under this tab changed (switch / new session
 				// / crash-restart) — the cached file→owner mapping is stale. The
 				// first attach (previousId undefined) keeps the acquire-time
 				// registration; the renderer's hydrate (get_state) re-registers
 				// the current file after a real change.
-				if (previousId !== undefined && previousId !== frame.sessionId) this.#unregisterSessionFile(entry);
+				if (previousId !== undefined && previousId !== incomingSessionId) this.#unregisterSessionFile(entry);
+			}
+
+			if (cwdChanged && !win.isDestroyed() && this.activeTabForWindow(win) === entry.tabId) {
+				this.onActiveTabCwdChanged?.(win, entry.sidecar.cwd);
+			}
+
+			const status = tabStatusPayload(entry);
+			if (
+				previousFile &&
+				entry.sessionFile &&
+				previousFile !== entry.sessionFile &&
+				incomingSessionId &&
+				incomingSessionId === previousId
+			) {
+				status.relocatedFrom = previousFile;
 			}
 			// Session meta changes ride the light channel too, so a background
-			// tab's title/id updates without waiting for a status flip.
-			forwardToWindow(win, IPC_EVENTS.TAB_STATUS, tabStatusPayload(entry));
+			// tab's title/id/cwd/worktree updates without waiting for a status flip.
+			forwardToWindow(win, IPC_EVENTS.TAB_STATUS, status);
+			if (layoutChanged) this.#notifyWindowTabsChanged(win);
 		});
 		const setRunning = (running: boolean): void => {
 			const wasBusy = entryHasWork(entry);
@@ -612,11 +692,17 @@ export class SidecarPool {
 			const busy = entryHasWork(entry);
 			if (busy !== wasBusy) forwardToWindow(win, IPC_EVENTS.TAB_STATUS, tabStatusPayload(entry));
 		};
+		// Forward promptResult and commandOutput on the light wiring so background
+		// tabs never drop `/wt` command output or late prompt settlement frames.
 		sidecar.on("promptResult", (frame: PromptResultFrame) => {
 			entry.coalescer.flushNow();
+			forwardToWindow(win, IPC_EVENTS.PROMPT_RESULT, { tabId: entry.tabId, payload: frame });
 			if (typeof frame.sessionSettled !== "boolean") return;
 			entry.awaitingSessionSettled = !frame.sessionSettled;
 			setRunning(!frame.sessionSettled);
+		});
+		sidecar.on("commandOutput", (frame: CommandOutputFrame) => {
+			forwardToWindow(win, IPC_EVENTS.COMMAND_OUTPUT, { tabId: entry.tabId, payload: frame });
 		});
 		sidecar.on("sessionSettled", (_frame: SessionSettledFrame) => {
 			entry.coalescer.flushNow();
@@ -766,12 +852,6 @@ export class SidecarPool {
 		});
 		wire("configUpdate", (payload: ConfigUpdateFrame) => {
 			forwardActive(IPC_EVENTS.CONFIG_UPDATE, payload);
-		});
-		wire("promptResult", (frame: PromptResultFrame) => {
-			forwardActive(IPC_EVENTS.PROMPT_RESULT, frame);
-		});
-		wire("commandOutput", (frame: CommandOutputFrame) => {
-			forwardActive(IPC_EVENTS.COMMAND_OUTPUT, frame);
 		});
 		wire("sessionInfoUpdate", (frame: SessionInfoUpdateFrame) => {
 			forwardActive(IPC_EVENTS.SESSION_INFO_UPDATE, frame);
@@ -1088,6 +1168,9 @@ export class SidecarPool {
 		const entry = this.#byTabId.get(tabId);
 		if (!entry || !cwd) return false;
 		if (!entry.sidecar.adoptCwd(cwd)) return false;
+		if (!entry.win.isDestroyed() && this.activeTabForWindow(entry.win) === tabId) {
+			this.onActiveTabCwdChanged?.(entry.win, cwd);
+		}
 		forwardToWindow(entry.win, IPC_EVENTS.TAB_STATUS, tabStatusPayload(entry));
 		this.#notifyWindowTabsChanged(entry.win);
 		return true;

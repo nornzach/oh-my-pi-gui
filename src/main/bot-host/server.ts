@@ -964,7 +964,9 @@ export class BotHostServer {
 							return respond(new Response(asset.body, { status: asset.status, headers: asset.headers }));
 						}
 						if (!computer.ip) return respond(error("Bot computer is not ready.", 503));
-						const upstream = await fetch(`http://${computer.ip}:6080/${decodedPath}`);
+						const upstream = await fetch(`http://${computer.ip}:6080/${decodedPath}`, {
+							signal: AbortSignal.timeout(15_000),
+						});
 						return respond(new Response(upstream.body, { status: upstream.status, headers: upstream.headers }));
 					} catch {
 						return respond(error("Bot desktop is temporarily unavailable.", 503));

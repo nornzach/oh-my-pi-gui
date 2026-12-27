@@ -74,4 +74,41 @@ describe("RpcClient", () => {
 		await expect(client.command({ type: "get_state" })).rejects.toThrow("broken pipe");
 		expect(client.pendingCount).toBe(0);
 	});
+
+	it("inherits per-command timeouts from shared timeoutForCommand when timeoutMs is omitted", async () => {
+		const client = new RpcClient(() => {});
+
+		const reload = client.command({ type: "reload_plugins" });
+		const wtPrompt = client.command({ type: "prompt", message: "/wt create feat" });
+		const unmapped = client.command({ type: "abort" });
+
+		// Attach rejection assertions before advancing fake timers to avoid unhandled rejection warnings.
+		const unmappedCheck = expect(unmapped).rejects.toThrow("RPC timeout (20000ms): abort");
+		const reloadCheck = expect(reload).rejects.toThrow("RPC timeout (180000ms): reload_plugins");
+		const wtPromptCheck = expect(wtPrompt).rejects.toThrow("RPC timeout (660000ms): prompt");
+
+		// Unmapped commands fall back to DEFAULT_TIMEOUT_MS (20s).
+		await vi.advanceTimersByTimeAsync(20_000);
+		await unmappedCheck;
+		// Long commands stay pending well past 20s.
+		expect(client.pendingCount).toBe(2);
+
+		// reload_plugins uses 180s from RPC_COMMAND_TIMEOUTS.
+		await vi.advanceTimersByTimeAsync(160_000);
+		await reloadCheck;
+		expect(client.pendingCount).toBe(1);
+
+		// /wt prompt uses 660s from LONG_SLASH_COMMANDS.
+		await vi.advanceTimersByTimeAsync(480_000);
+		await wtPromptCheck;
+		expect(client.pendingCount).toBe(0);
+	});
+
+	it("allows an explicit timeoutMs to override timeoutForCommand", async () => {
+		const client = new RpcClient(() => {});
+		const pending = client.command({ type: "reload_plugins" }, 2_500);
+		const check = expect(pending).rejects.toThrow("RPC timeout (2500ms): reload_plugins");
+		await vi.advanceTimersByTimeAsync(2_500);
+		await check;
+	});
 });

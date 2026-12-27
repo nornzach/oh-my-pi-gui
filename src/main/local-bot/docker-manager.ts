@@ -242,7 +242,7 @@ export class LocalDockerManager {
 	async #detectRuntime(): Promise<"docker" | "podman" | null> {
 		for (const cmd of ["docker", "podman"] as const) {
 			try {
-				await this.#execCommand(cmd, ["info"], { timeout: 5_000, windowsHide: true });
+				await this.#execCommand(cmd, ["info"], { timeout: 15_000, windowsHide: true });
 				return cmd;
 			} catch {
 				// Try next runtime.
@@ -297,7 +297,7 @@ export class LocalDockerManager {
 				const { stdout } = await this.#execCommand(
 					"docker",
 					["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
-					{ timeout: 5_000, windowsHide: true },
+					{ timeout: 15_000, windowsHide: true },
 				);
 				const endpoint = stdout.trim();
 				if (endpoint.startsWith("unix://")) {
@@ -306,7 +306,7 @@ export class LocalDockerManager {
 				}
 			} else {
 				const { stdout } = await this.#execCommand("podman", ["info", "--format", "{{.Host.RemoteSocket.Path}}"], {
-					timeout: 5_000,
+					timeout: 15_000,
 					windowsHide: true,
 				});
 				const sock = stdout.trim();
@@ -334,7 +334,7 @@ export class LocalDockerManager {
 
 	async #hasImage(runtime: "docker" | "podman", image: string): Promise<boolean> {
 		try {
-			await this.#execCommand(runtime, ["image", "inspect", image], { timeout: 5_000, windowsHide: true });
+			await this.#execCommand(runtime, ["image", "inspect", image], { timeout: 15_000, windowsHide: true });
 			return true;
 		} catch {
 			return false;
@@ -346,7 +346,7 @@ export class LocalDockerManager {
 			const { stdout } = await this.#execCommand(
 				runtime,
 				["ps", "--filter", "label=com.docker.compose.service=host", "--format", "{{.State}}"],
-				{ timeout: 5_000, windowsHide: true },
+				{ timeout: 15_000, windowsHide: true },
 			);
 			return stdout.toLowerCase().includes("running");
 		} catch {
@@ -359,7 +359,7 @@ export class LocalDockerManager {
 			const { stdout } = await this.#execCommand(
 				runtime,
 				["ps", "--filter", "label=com.docker.compose.service=host", "--format", "{{.ID}}\t{{.State}}"],
-				{ timeout: 5_000, windowsHide: true },
+				{ timeout: 15_000, windowsHide: true },
 			);
 			const line = stdout
 				.split("\n")
@@ -369,7 +369,7 @@ export class LocalDockerManager {
 			const [id, state] = line.split("\t");
 			if (!id || !state?.toLowerCase().includes("running")) return null;
 			const inspected = await this.#execCommand(runtime, ["inspect", "-f", "{{.Id}}|{{.State.StartedAt}}", id], {
-				timeout: 5_000,
+				timeout: 15_000,
 				windowsHide: true,
 			});
 			const stamp = inspected.stdout.trim();
@@ -427,7 +427,7 @@ export class LocalDockerManager {
 			const { stdout } = await this.#execCommand(runtime, args, {
 				cwd: path.dirname(this.#composePath),
 				env: { ...process.env, SUPERVISOR_TOKEN: "read" },
-				timeout: 5_000,
+				timeout: 15_000,
 				windowsHide: true,
 			});
 			let latest: string | null = null;

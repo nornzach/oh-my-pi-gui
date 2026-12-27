@@ -4,7 +4,9 @@
  */
 
 const DEFAULT_PORT = 0;
-const REQUEST_TIMEOUT_MS = 5000;
+export const STATS_PROBE_TIMEOUT_MS = 8_000;
+export const STATS_REQUEST_TIMEOUT_MS = 30_000;
+export const STATS_SYNC_TIMEOUT_MS = 60_000;
 
 export const VALID_PATHS: Record<string, true> = {
 	"/api/stats/overview": true,
@@ -59,7 +61,8 @@ export class StatsClient {
 	async probe(): Promise<boolean> {
 		if (this.#port === 0) return false;
 		const controller = new AbortController();
-		const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+		const timer = setTimeout(() => controller.abort(), STATS_PROBE_TIMEOUT_MS);
+		timer.unref?.();
 		try {
 			const resp = await fetch(`http://127.0.0.1:${this.#port}/api/stats/models`, {
 				signal: controller.signal,
@@ -94,7 +97,9 @@ export class StatsClient {
 		}
 
 		const controller = new AbortController();
-		const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+		const timeoutMs = POST_PATHS[path] ? STATS_SYNC_TIMEOUT_MS : STATS_REQUEST_TIMEOUT_MS;
+		const timer = setTimeout(() => controller.abort(), timeoutMs);
+		timer.unref?.();
 
 		try {
 			const resp = await fetch(url.toString(), {
