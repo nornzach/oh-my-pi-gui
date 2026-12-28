@@ -6,6 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as posixPath from "node:path/posix";
 import type { Server, ServerWebSocket, Subprocess } from "bun";
+import { isValidVaultKeyName } from "../../shared/bot-core/secret-vault";
 import { isSensitiveSecretKey } from "../../shared/bot-core/secrets";
 import { BOT_SIDECAR_RETRY_YAML } from "../../shared/bot-retry";
 import {
@@ -60,6 +61,22 @@ const DEFAULT_DOCKER_TIMEOUT_MS = 60_000;
 const MAX_DOCKER_OUTPUT_BYTES = 12 * 1024 * 1024;
 const BOT_UUID_RE = /^[0-9a-f-]{36}$/;
 const EXEC_INIT_TIMEOUT_MS = 15_000;
+const MAX_EXEC_EXTRA_ENV_ENTRIES = 64;
+const RESERVED_EXEC_ENV_KEYS = new Set([
+	"PATH",
+	"HOME",
+	"OMP_BOT_ID",
+	"PI_CODING_AGENT_DIR",
+	"OMP_CODING_AGENT_DIR",
+	"DBUS_SESSION_BUS_ADDRESS",
+	"ACCESSIBILITY_ENABLED",
+	"SUPERVISOR_TOKEN",
+	"LD_PRELOAD",
+	"LD_LIBRARY_PATH",
+	"DYLD_INSERT_LIBRARIES",
+	"DYLD_LIBRARY_PATH",
+	"NODE_OPTIONS",
+]);
 const ALLOWED_ACT_MODES = new Set<BotActMode>(["auto", "on", "off"]);
 const ALLOWED_TAKEOVER_POLICIES = new Set<BotComputerTakeover>(["fallback", "foreground", "always", "refuse"]);
 const ALLOWED_PROFILES = new Set<BotContainerProfile>(["desktop", "headless"]);
@@ -262,6 +279,29 @@ export function validateExecInitMessage(
 	if (rec.crossInstance !== undefined && typeof rec.crossInstance !== "boolean") {
 		return { ok: false, error: "Invalid crossInstance." };
 	}
+	let validatedExtraEnv: Record<string, string> | undefined;
+	if (rec.extraEnv !== undefined) {
+		if (!rec.extraEnv || typeof rec.extraEnv !== "object" || Array.isArray(rec.extraEnv)) {
+			return { ok: false, error: "Invalid extraEnv." };
+		}
+		const entries = Object.entries(rec.extraEnv as Record<string, unknown>);
+		if (entries.length > MAX_EXEC_EXTRA_ENV_ENTRIES) {
+			return { ok: false, error: `extraEnv exceeds maximum of ${MAX_EXEC_EXTRA_ENV_ENTRIES} entries.` };
+		}
+		const clean: Record<string, string> = {};
+		for (const [key, val] of entries) {
+			if (!isValidVaultKeyName(key) || RESERVED_EXEC_ENV_KEYS.has(key)) {
+				return { ok: false, error: `Invalid extraEnv key "${key}".` };
+			}
+			if (typeof val !== "string" || val.includes("\0")) {
+				return { ok: false, error: `Invalid extraEnv value for "${key}".` };
+			}
+			clean[key] = val;
+		}
+		if (entries.length > 0) {
+			validatedExtraEnv = clean;
+		}
+	}
 	return {
 		ok: true,
 		value: {
@@ -275,6 +315,7 @@ export function validateExecInitMessage(
 				? { computerTakeover: rec.computerTakeover as BotComputerTakeover }
 				: {}),
 			...(typeof rec.crossInstance === "boolean" ? { crossInstance: rec.crossInstance } : {}),
+			...(validatedExtraEnv ? { extraEnv: validatedExtraEnv } : {}),
 		},
 	};
 }
@@ -2370,9 +2411,27 @@ async function startExec(
 		}
 	}
 
+	const extraEnvArgs: string[] = [];
+	if (init.extraEnv) {
+		let count = 0;
+		for (const [key, val] of Object.entries(init.extraEnv)) {
+			if (count >= MAX_EXEC_EXTRA_ENV_ENTRIES) break;
+			if (
+				isValidVaultKeyName(key) &&
+				!RESERVED_EXEC_ENV_KEYS.has(key) &&
+				typeof val === "string" &&
+				!val.includes("\0")
+			) {
+				extraEnvArgs.push("-e", `${key}=${val}`);
+				count += 1;
+			}
+		}
+	}
+
 	const args = [
 		"exec",
 		"-i",
+		...extraEnvArgs,
 		"-e",
 		`OMP_BOT_ID=${botId}`,
 		"-e",

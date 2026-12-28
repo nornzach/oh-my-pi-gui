@@ -1,26 +1,84 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { BotMemoryEngine, type BotMemoryScopeRef, createBunSqliteMemoryAdapter } from "../../shared/bot-core/memory-db";
+import {
+	type ApplySyncDeltaResult,
+	type BotActivityWatermark,
+	BotMemoryEngine,
+	type BotMemoryScopeRef,
+	type BotMemorySearchWithLinksResult,
+	type BotTopicWeightsResult,
+	type CreateBotBriefingInput,
+	type CreateBotHumanRequestInput,
+	type CreateBotOpenLoopInput,
+	createBunSqliteMemoryAdapter,
+	type EnqueueBotDeferredApprovalInput,
+	type ListBotBriefingsFilter,
+	type ListBotDeferredApprovalsFilter,
+	type ListBotEvolutionFilter,
+	type ListBotFeedbackFilter,
+	type ListBotHumanRequestsFilter,
+	type ListBotInnerThoughtsFilter,
+	type ListBotOpenLoopsFilter,
+	type RecordBotEvolutionInput,
+	type RecordBotFeedbackInput,
+	type RecordBotInnerThoughtInput,
+	type ResolveDeferredApprovalOutcome,
+	type ResolveHumanRequestOutcome,
+	type SupersedeBotMemoryInput,
+	type SupersedeBotMemoryResult,
+	type SyncDeltaOptions,
+	type UpdateBotOpenLoopInput,
+} from "../../shared/bot-core/memory-db";
 import { redactBotSecrets } from "../../shared/bot-core/secrets";
 import { isHiddenBotStubMessage, summarizeBotMessagePreview } from "../../shared/bot-message-preview";
-import { defaultChiefInstructions } from "../../shared/bot-presets";
-import type {
-	BotAttachment,
-	BotLogEntry,
-	BotMemoryItem,
-	BotMemoryScope,
-	BotRoutineMisfirePolicy,
-	BotRoutineMode,
-	BotTargetSummary,
-	BotWebhook,
-	CreateBotMemoryInput,
-	CreateBotWebhookInput,
-	UpdateBotMemoryInput,
-	UpdateBotWebhookInput,
+import { defaultChiefInstructions, isLegacyDefaultChiefInstructions } from "../../shared/bot-presets";
+import {
+	type ActivitySourceId,
+	type BotAttachment,
+	type BotAutonomyTrack,
+	type BotBriefing,
+	type BotBriefingRating,
+	type BotBriefingTier,
+	type BotDeferredApproval,
+	type BotDeferredApprovalStatus,
+	type BotEvolutionEntry,
+	type BotEvolutionStatus,
+	type BotExecutiveSettings,
+	type BotFeedbackEvent,
+	type BotHumanRequest,
+	type BotHumanRequestStatus,
+	type BotInnerThought,
+	type BotInnerThoughtStatus,
+	type BotLogEntry,
+	type BotMemoryItem,
+	type BotMemoryScope,
+	type BotMemorySyncDelta,
+	type BotOpenLoop,
+	type BotQuietHours,
+	type BotRoutineMisfirePolicy,
+	type BotRoutineMode,
+	type BotRoutineTrack,
+	type BotSkillStat,
+	type BotTargetSummary,
+	type BotTrustZone,
+	type BotUsageRunRecord,
+	type BotWebhook,
+	type CreateBotMemoryInput,
+	type CreateBotWebhookInput,
+	defaultExecutiveSettings,
+	type MessagingChannelConfig,
+	type UpdateBotMemoryInput,
+	type UpdateBotWebhookInput,
 } from "../../shared/bot-protocol";
 import { DEFAULT_GLOBAL_APPROVAL_POLICY } from "../../shared/bot-risk";
+import {
+	type CompanionCachedSnapshot,
+	type CompanionNodeCapability,
+	isCompanionNodeCapability,
+} from "../../shared/companion-bridge-protocol";
 import { nextFireAfter } from "../../shared/schedule";
 import type { TaskSchedule } from "../../shared/scheduler-types";
+import type { ChannelConfig, ChannelManagerPersistedState } from "./channels/types";
 import type {
 	BotActMode,
 	BotApproval,
@@ -74,6 +132,9 @@ interface BotRow {
 	container_memory_mb: number | null;
 	daily_budget_usd: number | null;
 	max_run_cost_usd: number | null;
+	trust_zone?: BotTrustZone | null;
+	quiet_hours_json?: string | null;
+	autonomy_track?: BotAutonomyTrack | null;
 	created_at: number;
 	updated_at: number;
 }
@@ -167,6 +228,8 @@ interface RoutineRow {
 	gate_model: string | null;
 	suppress_noop: number | null;
 	misfire_policy: BotRoutineMisfirePolicy | null;
+	track?: BotRoutineTrack | null;
+	owner_bot_id?: string | null;
 	created_at: number;
 	updated_at: number;
 }
@@ -185,6 +248,14 @@ interface RoutineProposalRow {
 	state: BotRoutineProposal["state"];
 	auto_applied: number | null;
 	previous_routine_json: string | null;
+	mode?: BotRoutineMode | null;
+	suppress_noop?: number | null;
+	precheck_command?: string | null;
+	model?: string | null;
+	gate_model?: string | null;
+	misfire_policy?: BotRoutineMisfirePolicy | null;
+	track?: BotRoutineTrack | null;
+	target_bot_id?: string | null;
 	created_at: number;
 	resolved_at: number | null;
 	result_routine_id: string | null;
@@ -272,6 +343,7 @@ export interface BotCheckBack {
 	note: string;
 	fireAt: number;
 	status: "pending" | "fired" | "cancelled";
+	suppressNoop?: boolean;
 	createdAt: number;
 	firedAt: number | null;
 }
@@ -282,9 +354,93 @@ interface CheckBackRow {
 	note: string;
 	fire_at: number;
 	status: BotCheckBack["status"];
+	suppress_noop?: number | null;
 	created_at: number;
 	fired_at: number | null;
 }
+
+export interface StoredCompanionSnapshot {
+	nodeId: string;
+	hostname: string;
+	platform: string;
+	capabilities: CompanionNodeCapability[];
+	snapshot: CompanionCachedSnapshot | null;
+	lastSeenAt: string;
+}
+
+interface CompanionSnapshotRow {
+	node_id: string;
+	hostname: string;
+	platform: string;
+	capabilities_json: string;
+	snapshot_json: string;
+	last_seen_at: string;
+}
+
+export interface StoredSpeculativeWorktreeMeta {
+	branch: string;
+	worktreePath: string;
+	repoCwd: string;
+	baseHeadSha?: string | null;
+	createdAt?: number;
+}
+
+export interface RoutineExecutionStatSummary {
+	routineId: string;
+	botId: string;
+	name: string;
+	track: BotRoutineTrack | null;
+	enabled: boolean;
+	totalRuns: number;
+	succeeded: number;
+	failed: number;
+	capped: number;
+	skipped: number;
+	missed: number;
+	consecutiveFailures: number;
+}
+
+const VALID_BRIEFING_TIERS = new Set<BotBriefingTier>(["silent_log", "digest", "proactive", "urgent"]);
+
+function sanitizeDeliverTiers(raw: unknown): BotBriefingTier[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const filtered = raw.filter(
+		(tier): tier is BotBriefingTier => typeof tier === "string" && VALID_BRIEFING_TIERS.has(tier as BotBriefingTier),
+	);
+	return [...new Set(filtered)];
+}
+
+function sanitizeChannelHeaders(raw: unknown): Record<string, string> | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const out: Record<string, string> = {};
+	for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+		const cleanKey = key.trim();
+		if (!cleanKey || typeof value !== "string") continue;
+		out[cleanKey] = value;
+	}
+	return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function createDefaultExecutiveSettings(): BotExecutiveSettings {
+	return defaultExecutiveSettings();
+}
+
+export interface ExecutiveChannelSecretUpdate extends MessagingChannelConfig {
+	botToken?: string;
+	allowedChatIds?: string[];
+	signingSecret?: string;
+	headers?: Record<string, string>;
+}
+
+export type UpdateExecutiveSettingsInput = Partial<
+	Omit<BotExecutiveSettings, "activitySources" | "quietHours" | "messagingChannels">
+> & {
+	quietHours?: Partial<BotQuietHours>;
+	activitySources?: Partial<Omit<BotExecutiveSettings["activitySources"], "enabledSources">> & {
+		enabledSources?: Partial<Record<ActivitySourceId, boolean>>;
+	};
+	messagingChannels?: ExecutiveChannelSecretUpdate[];
+};
 
 interface WebhookRow {
 	id: string;
@@ -324,9 +480,77 @@ const checkBackFromRow = (row: CheckBackRow): BotCheckBack => ({
 	note: row.note,
 	fireAt: row.fire_at,
 	status: row.status,
+	suppressNoop: row.suppress_noop !== 0,
 	createdAt: row.created_at,
 	firedAt: row.fired_at,
 });
+
+function parseQuietHoursJson(raw: string | null | undefined): BotQuietHours | undefined {
+	if (!raw) return undefined;
+	try {
+		const parsed = JSON.parse(raw) as Partial<BotQuietHours>;
+		if (
+			typeof parsed.enabled === "boolean" &&
+			typeof parsed.startHour === "number" &&
+			Number.isFinite(parsed.startHour) &&
+			typeof parsed.endHour === "number" &&
+			Number.isFinite(parsed.endHour)
+		) {
+			return {
+				enabled: parsed.enabled,
+				startHour: Math.max(0, Math.min(23, Math.floor(parsed.startHour))),
+				endHour: Math.max(0, Math.min(23, Math.floor(parsed.endHour))),
+				...(typeof parsed.timezone === "string" && parsed.timezone.trim()
+					? { timezone: parsed.timezone.trim() }
+					: {}),
+			};
+		}
+	} catch {
+		// ignore malformed quiet hours JSON
+	}
+	return undefined;
+}
+
+function companionSnapshotFromRow(row: CompanionSnapshotRow): StoredCompanionSnapshot {
+	let capabilities: CompanionNodeCapability[] = [];
+	try {
+		const parsedCaps: unknown = JSON.parse(row.capabilities_json);
+		if (Array.isArray(parsedCaps)) {
+			capabilities = parsedCaps.filter(isCompanionNodeCapability);
+		}
+	} catch {
+		capabilities = [];
+	}
+	let snapshot: CompanionCachedSnapshot | null = null;
+	try {
+		const parsedSnap = JSON.parse(row.snapshot_json) as Partial<CompanionCachedSnapshot> | null;
+		if (
+			parsedSnap &&
+			typeof parsedSnap === "object" &&
+			typeof parsedSnap.capturedAt === "string" &&
+			typeof parsedSnap.digestSummary === "string" &&
+			Array.isArray(parsedSnap.recentProjects) &&
+			typeof parsedSnap.activeLoopsCount === "number"
+		) {
+			snapshot = {
+				capturedAt: parsedSnap.capturedAt,
+				digestSummary: parsedSnap.digestSummary,
+				recentProjects: parsedSnap.recentProjects.filter((p): p is string => typeof p === "string"),
+				activeLoopsCount: parsedSnap.activeLoopsCount,
+			};
+		}
+	} catch {
+		snapshot = null;
+	}
+	return {
+		nodeId: row.node_id,
+		hostname: row.hostname,
+		platform: row.platform,
+		capabilities,
+		snapshot,
+		lastSeenAt: row.last_seen_at,
+	};
+}
 
 interface AuditRow {
 	id: string;
@@ -482,35 +706,45 @@ function normalizeContainerMemoryMb(raw: unknown): number | undefined {
 	return Math.round(raw);
 }
 
-const botFromRow = (row: BotRow): BotProfile => ({
-	id: row.id,
-	name: row.name,
-	avatar: row.avatar,
-	role: row.role ?? undefined,
-	isMain: row.is_main === 1,
-	avatarShape: row.avatar_shape ?? undefined,
-	avatarColor: row.avatar_color ?? undefined,
-	instructions: row.instructions,
-	model: row.model,
-	engine: row.engine,
-	status: row.status,
-	section: row.section ?? null,
-	pinned: row.pinned === 1,
-	approvalMode: row.approval_mode ?? "inherit",
-	workDir: row.work_dir ?? null,
-	actMode: row.act_mode ?? "auto",
-	computerEnabled: row.computer_enabled === 1,
-	computerTakeover: row.computer_takeover ?? "fallback",
-	crossInstance: row.cross_instance === 1,
-	approvalTimeoutSec: row.approval_timeout_sec ?? 600,
-	containerProfile: normalizeContainerProfile(row.container_profile),
-	...(row.container_cpus != null ? { containerCpus: row.container_cpus } : {}),
-	...(row.container_memory_mb != null ? { containerMemoryMb: row.container_memory_mb } : {}),
-	...(row.daily_budget_usd != null ? { dailyBudgetUsd: row.daily_budget_usd } : {}),
-	...(row.max_run_cost_usd != null ? { maxRunCostUsd: row.max_run_cost_usd } : {}),
-	createdAt: row.created_at,
-	updatedAt: row.updated_at,
-});
+const botFromRow = (row: BotRow): BotProfile => {
+	const quietHours = parseQuietHoursJson(row.quiet_hours_json);
+	const trustZone: BotTrustZone | undefined =
+		row.trust_zone === "quarantined" || row.trust_zone === "privileged" ? row.trust_zone : undefined;
+	const autonomyTrack: BotAutonomyTrack | undefined =
+		row.autonomy_track === "executive" || row.autonomy_track === "standard" ? row.autonomy_track : undefined;
+	return {
+		id: row.id,
+		name: row.name,
+		avatar: row.avatar,
+		role: row.role ?? undefined,
+		isMain: row.is_main === 1,
+		avatarShape: row.avatar_shape ?? undefined,
+		avatarColor: row.avatar_color ?? undefined,
+		instructions: row.instructions,
+		model: row.model,
+		engine: row.engine,
+		status: row.status,
+		section: row.section ?? null,
+		pinned: row.pinned === 1,
+		approvalMode: row.approval_mode ?? "inherit",
+		workDir: row.work_dir ?? null,
+		actMode: row.act_mode ?? "auto",
+		computerEnabled: row.computer_enabled === 1,
+		computerTakeover: row.computer_takeover ?? "fallback",
+		crossInstance: row.cross_instance === 1,
+		approvalTimeoutSec: row.approval_timeout_sec ?? 600,
+		containerProfile: normalizeContainerProfile(row.container_profile),
+		...(row.container_cpus != null ? { containerCpus: row.container_cpus } : {}),
+		...(row.container_memory_mb != null ? { containerMemoryMb: row.container_memory_mb } : {}),
+		...(row.daily_budget_usd != null ? { dailyBudgetUsd: row.daily_budget_usd } : {}),
+		...(row.max_run_cost_usd != null ? { maxRunCostUsd: row.max_run_cost_usd } : {}),
+		...(trustZone ? { trustZone } : {}),
+		...(quietHours ? { quietHours } : {}),
+		...(autonomyTrack ? { autonomyTrack } : {}),
+		createdAt: row.created_at,
+		updatedAt: row.updated_at,
+	};
+};
 
 function parseAttachmentsJson(raw: string | null | undefined): BotAttachment[] | undefined {
 	if (!raw) return undefined;
@@ -620,6 +854,8 @@ const routineFromRow = (row: RoutineRow): BotRoutine => ({
 	...(row.gate_model != null ? { gateModel: row.gate_model } : {}),
 	...(row.suppress_noop === 1 ? { suppressNoop: true } : {}),
 	...(row.misfire_policy ? { misfirePolicy: row.misfire_policy } : {}),
+	...(row.track ? { track: row.track } : {}),
+	...(row.owner_bot_id != null ? { ownerBotId: row.owner_bot_id } : {}),
 	createdAt: row.created_at,
 	updatedAt: row.updated_at,
 });
@@ -649,6 +885,18 @@ const routineProposalFromRow = (row: RoutineProposalRow): BotRoutineProposal => 
 		state: row.state,
 		...(row.auto_applied === 1 ? { autoApplied: true } : {}),
 		...(previousRoutine ? { previousRoutine } : {}),
+		...(row.mode != null ? { mode: row.mode } : {}),
+		...(row.suppress_noop !== null && row.suppress_noop !== undefined
+			? { suppressNoop: row.suppress_noop === 1 }
+			: {}),
+		...(row.precheck_command !== undefined && row.precheck_command !== null
+			? { precheckCommand: row.precheck_command }
+			: {}),
+		...(row.model !== undefined && row.model !== null ? { model: row.model } : {}),
+		...(row.gate_model !== undefined && row.gate_model !== null ? { gateModel: row.gate_model } : {}),
+		...(row.misfire_policy != null ? { misfirePolicy: row.misfire_policy } : {}),
+		...(row.track != null ? { track: row.track } : {}),
+		...(row.target_bot_id != null ? { targetBotId: row.target_bot_id } : {}),
 		createdAt: row.created_at,
 		resolvedAt: row.resolved_at,
 		resultRoutineId: row.result_routine_id,
@@ -715,6 +963,7 @@ interface QueuedLogInput {
 }
 
 export class BotStore {
+	readonly #dbPath: string;
 	readonly #db: Database;
 	readonly #memory: BotMemoryEngine;
 	#queuedLogs: QueuedLogInput[] = [];
@@ -722,6 +971,7 @@ export class BotStore {
 	#closed = false;
 
 	constructor(path: string) {
+		this.#dbPath = path;
 		this.#db = new Database(path);
 		this.#db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
 		this.#db.exec(`
@@ -949,6 +1199,14 @@ export class BotStore {
 				created_at INTEGER NOT NULL
 			);
 			CREATE INDEX IF NOT EXISTS queued_runs_bot_idx ON queued_runs(bot_id, created_at ASC);
+			CREATE TABLE IF NOT EXISTS companion_snapshots (
+				node_id TEXT PRIMARY KEY,
+				hostname TEXT NOT NULL,
+				platform TEXT NOT NULL,
+				capabilities_json TEXT NOT NULL DEFAULT '[]',
+				snapshot_json TEXT NOT NULL DEFAULT '{}',
+				last_seen_at TEXT NOT NULL
+			);
 		`);
 		this.#ensureColumn("bots", "role", "TEXT");
 		this.#ensureColumn("bots", "is_main", "INTEGER DEFAULT 0");
@@ -968,6 +1226,9 @@ export class BotStore {
 		this.#ensureColumn("bots", "container_memory_mb", "INTEGER");
 		this.#ensureColumn("bots", "daily_budget_usd", "REAL");
 		this.#ensureColumn("bots", "max_run_cost_usd", "REAL");
+		this.#ensureColumn("bots", "trust_zone", "TEXT DEFAULT 'privileged'");
+		this.#ensureColumn("bots", "quiet_hours_json", "TEXT");
+		this.#ensureColumn("bots", "autonomy_track", "TEXT DEFAULT 'standard'");
 		this.#ensureColumn("runs", "group_id", "TEXT");
 		this.#ensureColumn("runs", "model", "TEXT");
 		this.#ensureColumn("runs", "provider", "TEXT");
@@ -984,11 +1245,22 @@ export class BotStore {
 		this.#ensureColumn("routines", "suppress_noop", "INTEGER DEFAULT 0");
 		this.#ensureColumn("routines", "misfire_policy", "TEXT DEFAULT 'skip'");
 		this.#ensureColumn("routines", "consecutive_failures", "INTEGER NOT NULL DEFAULT 0");
+		this.#ensureColumn("routines", "track", "TEXT");
+		this.#ensureColumn("routines", "owner_bot_id", "TEXT");
 		this.#ensureColumn("approvals", "expires_at", "INTEGER");
 		this.#ensureColumn("approvals", "group_id", "TEXT");
 		this.#ensureColumn("approvals", "risk_reason", "TEXT");
 		this.#ensureColumn("routine_proposals", "auto_applied", "INTEGER DEFAULT 0");
 		this.#ensureColumn("routine_proposals", "previous_routine_json", "TEXT");
+		this.#ensureColumn("routine_proposals", "mode", "TEXT");
+		this.#ensureColumn("routine_proposals", "suppress_noop", "INTEGER");
+		this.#ensureColumn("routine_proposals", "precheck_command", "TEXT");
+		this.#ensureColumn("routine_proposals", "model", "TEXT");
+		this.#ensureColumn("routine_proposals", "gate_model", "TEXT");
+		this.#ensureColumn("routine_proposals", "misfire_policy", "TEXT");
+		this.#ensureColumn("routine_proposals", "track", "TEXT");
+		this.#ensureColumn("routine_proposals", "target_bot_id", "TEXT");
+		this.#ensureColumn("check_backs", "suppress_noop", "INTEGER DEFAULT 1");
 		this.#ensureColumn("delegations", "summary", "TEXT");
 		this.#ensureColumn("delegations", "group_id", "TEXT");
 		this.#ensureColumn("delegations", "from_run_id", "TEXT");
@@ -1027,6 +1299,57 @@ export class BotStore {
 			this.#db.query("UPDATE bots SET approval_mode = 'inherit' WHERE approval_mode = 'workspace-auto'").run();
 			this.setSetting("migration.inherit_default_v1", "1");
 		}
+		if (!this.getSetting("migration.chief_prompt_v2")) {
+			const chiefRows = this.#db
+				.query("SELECT id, instructions, autonomy_track FROM bots WHERE is_main = 1")
+				.all() as Array<{ id: string; instructions: string; autonomy_track: string | null }>;
+			const now = Date.now();
+			for (const row of chiefRows) {
+				const shouldUpgradePrompt = isLegacyDefaultChiefInstructions(row.instructions);
+				const looksChinese = /[\u4e00-\u9fff]/.test(row.instructions);
+				const nextInstructions = shouldUpgradePrompt
+					? defaultChiefInstructions(looksChinese ? "zh" : "en")
+					: row.instructions;
+				if (shouldUpgradePrompt || row.autonomy_track !== "executive") {
+					this.#db
+						.query("UPDATE bots SET instructions = ?, autonomy_track = 'executive', updated_at = ? WHERE id = ?")
+						.run(nextInstructions, now, row.id);
+				}
+			}
+			this.setSetting("migration.chief_prompt_v2", "1");
+		}
+		if (!this.getSetting("migration.chief_prompt_v3")) {
+			const chiefRows = this.#db
+				.query("SELECT id, instructions, approval_mode, autonomy_track FROM bots WHERE is_main = 1")
+				.all() as Array<{
+				id: string;
+				instructions: string;
+				approval_mode: string | null;
+				autonomy_track: string | null;
+			}>;
+			const now = Date.now();
+			const wsDefault = this.getWorkspaceSettings().defaultApprovalMode;
+			for (const row of chiefRows) {
+				const shouldUpgradePrompt = isLegacyDefaultChiefInstructions(row.instructions);
+				const looksChinese = /[\u4e00-\u9fff]/.test(row.instructions);
+				const nextInstructions = shouldUpgradePrompt
+					? defaultChiefInstructions(looksChinese ? "zh" : "en")
+					: row.instructions;
+				const currentApproval = row.approval_mode ?? "inherit";
+				const shouldUpgradeApproval =
+					currentApproval === "smart-auto" || (currentApproval === "inherit" && wsDefault === "smart-auto");
+				const nextApproval = shouldUpgradeApproval ? "executive-auto" : currentApproval;
+				const shouldUpgradeTrack = row.autonomy_track !== "executive";
+				if (shouldUpgradePrompt || shouldUpgradeApproval || shouldUpgradeTrack) {
+					this.#db
+						.query(
+							"UPDATE bots SET instructions = ?, approval_mode = ?, autonomy_track = 'executive', updated_at = ? WHERE id = ?",
+						)
+						.run(nextInstructions, nextApproval, now, row.id);
+				}
+			}
+			this.setSetting("migration.chief_prompt_v3", "1");
+		}
 		this.#memory = new BotMemoryEngine(createBunSqliteMemoryAdapter(this.#db));
 		if (!this.getSetting("migration.memories_fts_v1")) {
 			const legacyRows = this.#db
@@ -1049,6 +1372,10 @@ export class BotStore {
 		const cols = this.#db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
 		if (cols.some(col => col.name === column)) return;
 		this.#db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
+	}
+
+	get dbPath(): string {
+		return this.#dbPath;
 	}
 
 	close(): void {
@@ -1084,6 +1411,7 @@ export class BotStore {
 				const parsed = JSON.parse(raw) as Partial<BotWorkspaceSettings>;
 				if (
 					parsed.defaultApprovalMode === "smart-auto" ||
+					parsed.defaultApprovalMode === "executive-auto" ||
 					parsed.defaultApprovalMode === "full-auto" ||
 					parsed.defaultApprovalMode === "ask"
 				) {
@@ -1100,6 +1428,7 @@ export class BotStore {
 		const current = this.getWorkspaceSettings();
 		const nextMode =
 			patch.defaultApprovalMode === "smart-auto" ||
+			patch.defaultApprovalMode === "executive-auto" ||
 			patch.defaultApprovalMode === "full-auto" ||
 			patch.defaultApprovalMode === "ask"
 				? patch.defaultApprovalMode
@@ -1107,6 +1436,587 @@ export class BotStore {
 		const next: BotWorkspaceSettings = { defaultApprovalMode: nextMode };
 		this.setSetting("workspace_settings", JSON.stringify(next));
 		return next;
+	}
+
+	getExecutiveSettings(): BotExecutiveSettings {
+		const defaults = createDefaultExecutiveSettings();
+		const raw = this.getSetting("executive_settings");
+		if (!raw) return defaults;
+		try {
+			const parsed = JSON.parse(raw) as Partial<BotExecutiveSettings>;
+			const quietHours: BotQuietHours = {
+				enabled:
+					typeof parsed.quietHours?.enabled === "boolean"
+						? parsed.quietHours.enabled
+						: defaults.quietHours.enabled,
+				startHour:
+					typeof parsed.quietHours?.startHour === "number" && Number.isFinite(parsed.quietHours.startHour)
+						? Math.max(0, Math.min(23, Math.floor(parsed.quietHours.startHour)))
+						: defaults.quietHours.startHour,
+				endHour:
+					typeof parsed.quietHours?.endHour === "number" && Number.isFinite(parsed.quietHours.endHour)
+						? Math.max(0, Math.min(23, Math.floor(parsed.quietHours.endHour)))
+						: defaults.quietHours.endHour,
+				...(typeof parsed.quietHours?.timezone === "string" && parsed.quietHours.timezone.trim()
+					? { timezone: parsed.quietHours.timezone.trim() }
+					: defaults.quietHours.timezone
+						? { timezone: defaults.quietHours.timezone }
+						: {}),
+			};
+			const enabledSources: Record<ActivitySourceId, boolean> = {
+				...defaults.activitySources.enabledSources,
+				...(parsed.activitySources?.enabledSources ?? {}),
+			};
+			const excludedPaths = Array.isArray(parsed.activitySources?.excludedPaths)
+				? parsed.activitySources.excludedPaths.filter(
+						(p): p is string => typeof p === "string" && p.trim().length > 0,
+					)
+				: [];
+			const channels = Array.isArray(parsed.messagingChannels)
+				? parsed.messagingChannels.filter(
+						(c): c is MessagingChannelConfig =>
+							Boolean(c) && typeof c === "object" && typeof c.id === "string" && typeof c.kind === "string",
+					)
+				: [];
+			return {
+				enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : defaults.enabled,
+				autonomyTrack:
+					parsed.autonomyTrack === "standard" || parsed.autonomyTrack === "executive"
+						? parsed.autonomyTrack
+						: defaults.autonomyTrack,
+				quietHours,
+				heartbeatIntervalMin:
+					typeof parsed.heartbeatIntervalMin === "number" && Number.isFinite(parsed.heartbeatIntervalMin)
+						? Math.max(5, Math.min(1440, Math.round(parsed.heartbeatIntervalMin)))
+						: defaults.heartbeatIntervalMin,
+				sleepDreamIntervalHours:
+					typeof parsed.sleepDreamIntervalHours === "number" && Number.isFinite(parsed.sleepDreamIntervalHours)
+						? Math.max(1, Math.min(168, Math.round(parsed.sleepDreamIntervalHours)))
+						: defaults.sleepDreamIntervalHours,
+				proactiveDailyQuota:
+					typeof parsed.proactiveDailyQuota === "number" && Number.isFinite(parsed.proactiveDailyQuota)
+						? Math.max(0, Math.min(50, Math.round(parsed.proactiveDailyQuota)))
+						: defaults.proactiveDailyQuota,
+				allowSpeculativeWorktrees:
+					typeof parsed.allowSpeculativeWorktrees === "boolean"
+						? parsed.allowSpeculativeWorktrees
+						: defaults.allowSpeculativeWorktrees,
+				deferExternalWritesToInbox:
+					typeof parsed.deferExternalWritesToInbox === "boolean"
+						? parsed.deferExternalWritesToInbox
+						: defaults.deferExternalWritesToInbox,
+				enableVoiceBriefing:
+					typeof parsed.enableVoiceBriefing === "boolean"
+						? parsed.enableVoiceBriefing
+						: defaults.enableVoiceBriefing,
+				activitySources: {
+					enabledSources,
+					excludedPaths,
+					maxScanDays:
+						typeof parsed.activitySources?.maxScanDays === "number" &&
+						Number.isFinite(parsed.activitySources.maxScanDays)
+							? Math.max(1, Math.min(90, Math.round(parsed.activitySources.maxScanDays)))
+							: defaults.activitySources.maxScanDays,
+					screenpipeMcpServer:
+						typeof parsed.activitySources?.screenpipeMcpServer === "string"
+							? parsed.activitySources.screenpipeMcpServer
+							: null,
+					activityWatchMcpServer:
+						typeof parsed.activitySources?.activityWatchMcpServer === "string"
+							? parsed.activitySources.activityWatchMcpServer
+							: null,
+				},
+				messagingChannels: channels,
+				salienceThreshold:
+					typeof parsed.salienceThreshold === "number" && Number.isFinite(parsed.salienceThreshold)
+						? Math.max(0.1, Math.min(0.95, parsed.salienceThreshold))
+						: defaults.salienceThreshold,
+			};
+		} catch {
+			return defaults;
+		}
+	}
+
+	getChannelConfigs(): ChannelConfig[] {
+		const raw = this.getSetting("executive_channel_configs");
+		if (!raw) return [];
+		try {
+			const parsed: unknown = JSON.parse(raw);
+			return Array.isArray(parsed) ? (parsed as ChannelConfig[]) : [];
+		} catch {
+			return [];
+		}
+	}
+
+	setChannelConfigs(configs: readonly ChannelConfig[]): void {
+		this.setSetting("executive_channel_configs", JSON.stringify(configs));
+	}
+
+	getChannelManagerState(): Partial<ChannelManagerPersistedState> | null {
+		const raw = this.getSetting("executive_channel_state");
+		if (!raw) return null;
+		try {
+			const parsed: unknown = JSON.parse(raw);
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+			return parsed as Partial<ChannelManagerPersistedState>;
+		} catch {
+			return null;
+		}
+	}
+
+	setChannelManagerState(state: ChannelManagerPersistedState): void {
+		this.setSetting("executive_channel_state", JSON.stringify(state));
+	}
+
+	setSpeculativeWorktreeMeta(branch: string, meta: StoredSpeculativeWorktreeMeta): void {
+		const cleanBranch = branch.trim();
+		if (!cleanBranch) return;
+		this.setSetting(`speculative_worktree:${cleanBranch}`, JSON.stringify({ ...meta, branch: cleanBranch }));
+	}
+
+	getSpeculativeWorktreeMeta(branch: string): StoredSpeculativeWorktreeMeta | null {
+		const cleanBranch = branch.trim();
+		if (!cleanBranch) return null;
+		const raw = this.getSetting(`speculative_worktree:${cleanBranch}`);
+		if (!raw) return null;
+		try {
+			const parsed = JSON.parse(raw) as Partial<StoredSpeculativeWorktreeMeta> | null;
+			if (
+				parsed &&
+				typeof parsed === "object" &&
+				typeof parsed.worktreePath === "string" &&
+				parsed.worktreePath.trim() &&
+				typeof parsed.repoCwd === "string" &&
+				parsed.repoCwd.trim()
+			) {
+				return {
+					branch: typeof parsed.branch === "string" && parsed.branch.trim() ? parsed.branch.trim() : cleanBranch,
+					worktreePath: parsed.worktreePath.trim(),
+					repoCwd: parsed.repoCwd.trim(),
+					...(typeof parsed.baseHeadSha === "string" || parsed.baseHeadSha === null
+						? { baseHeadSha: parsed.baseHeadSha }
+						: {}),
+					...(typeof parsed.createdAt === "number" && Number.isFinite(parsed.createdAt)
+						? { createdAt: parsed.createdAt }
+						: {}),
+				};
+			}
+		} catch {
+			// ignore malformed speculative worktree meta
+		}
+		return null;
+	}
+
+	deleteSpeculativeWorktreeMeta(branch: string): void {
+		const cleanBranch = branch.trim();
+		if (!cleanBranch) return;
+		this.#db.query("DELETE FROM settings WHERE key = ?").run(`speculative_worktree:${cleanBranch}`);
+	}
+
+	listSpeculativeWorktreeMetas(): StoredSpeculativeWorktreeMeta[] {
+		const rows = this.#db
+			.query("SELECT key, value FROM settings WHERE key LIKE 'speculative_worktree:%'")
+			.all() as Array<{ key: string; value: string }>;
+		const items: StoredSpeculativeWorktreeMeta[] = [];
+		for (const row of rows) {
+			const fallbackBranch = row.key.slice("speculative_worktree:".length).trim();
+			try {
+				const parsed = JSON.parse(row.value) as Partial<StoredSpeculativeWorktreeMeta> | null;
+				if (
+					parsed &&
+					typeof parsed === "object" &&
+					typeof parsed.worktreePath === "string" &&
+					parsed.worktreePath.trim() &&
+					typeof parsed.repoCwd === "string" &&
+					parsed.repoCwd.trim()
+				) {
+					const branch =
+						typeof parsed.branch === "string" && parsed.branch.trim() ? parsed.branch.trim() : fallbackBranch;
+					if (!branch) continue;
+					items.push({
+						branch,
+						worktreePath: parsed.worktreePath.trim(),
+						repoCwd: parsed.repoCwd.trim(),
+						...(typeof parsed.baseHeadSha === "string" || parsed.baseHeadSha === null
+							? { baseHeadSha: parsed.baseHeadSha }
+							: {}),
+						...(typeof parsed.createdAt === "number" && Number.isFinite(parsed.createdAt)
+							? { createdAt: parsed.createdAt }
+							: {}),
+					});
+				}
+			} catch {
+				// ignore malformed speculative worktree meta
+			}
+		}
+		items.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+		return items;
+	}
+
+	setExecutiveSettings(patch: UpdateExecutiveSettingsInput): BotExecutiveSettings {
+		return this.updateExecutiveSettings(patch);
+	}
+
+	updateExecutiveSettings(patch: UpdateExecutiveSettingsInput): BotExecutiveSettings {
+		const current = this.getExecutiveSettings();
+		const nextQuietHours: BotQuietHours = {
+			enabled: patch.quietHours?.enabled ?? current.quietHours.enabled,
+			startHour:
+				typeof patch.quietHours?.startHour === "number" && Number.isFinite(patch.quietHours.startHour)
+					? Math.max(0, Math.min(23, Math.floor(patch.quietHours.startHour)))
+					: current.quietHours.startHour,
+			endHour:
+				typeof patch.quietHours?.endHour === "number" && Number.isFinite(patch.quietHours.endHour)
+					? Math.max(0, Math.min(23, Math.floor(patch.quietHours.endHour)))
+					: current.quietHours.endHour,
+			...(patch.quietHours?.timezone !== undefined
+				? patch.quietHours.timezone.trim()
+					? { timezone: patch.quietHours.timezone.trim() }
+					: {}
+				: current.quietHours.timezone
+					? { timezone: current.quietHours.timezone }
+					: {}),
+		};
+		const quietHoursChannel = nextQuietHours.enabled
+			? {
+					enabled: true,
+					start: `${String(nextQuietHours.startHour).padStart(2, "0")}:00`,
+					end: `${String(nextQuietHours.endHour).padStart(2, "0")}:00`,
+					...(nextQuietHours.timezone ? { timeZone: nextQuietHours.timezone } : {}),
+				}
+			: undefined;
+
+		let nextPublicChannels: MessagingChannelConfig[] = current.messagingChannels;
+		if (Array.isArray(patch.messagingChannels)) {
+			const existingLive = new Map(this.getChannelConfigs().map(c => [c.id, c]));
+			const existingPublic = new Map(current.messagingChannels.map(c => [c.id, c]));
+			const nextLive: ChannelConfig[] = [];
+			const sanitizedPublic: MessagingChannelConfig[] = [];
+			const now = Date.now();
+			for (const ch of patch.messagingChannels) {
+				if (!ch || typeof ch.id !== "string" || !ch.id.trim()) continue;
+				const id = ch.id.trim();
+				const prev = existingLive.get(id);
+				const prevPub = existingPublic.get(id);
+				const name = typeof ch.name === "string" && ch.name.trim() ? ch.name.trim() : id;
+				const enabled = Boolean(ch.enabled);
+				const deliverTiers =
+					ch.deliverTiers !== undefined
+						? sanitizeDeliverTiers(ch.deliverTiers)
+						: (prev?.deliverTiers ?? prevPub?.deliverTiers);
+				const allowApprovals =
+					typeof ch.allowApprovals === "boolean"
+						? ch.allowApprovals
+						: (prev?.allowApprovals ?? prevPub?.allowApprovals);
+				const allowInboundCommands =
+					typeof ch.allowInboundCommands === "boolean"
+						? ch.allowInboundCommands
+						: (prev?.allowInboundCommands ?? prevPub?.allowInboundCommands);
+				const sharedPolicy = {
+					...(deliverTiers !== undefined ? { deliverTiers } : {}),
+					...(allowApprovals !== undefined ? { allowApprovals } : {}),
+					...(allowInboundCommands !== undefined ? { allowInboundCommands } : {}),
+				};
+
+				if (ch.kind === "telegram") {
+					const prevTg = prev && prev.kind === "telegram" ? prev : undefined;
+					const botToken =
+						typeof ch.botToken === "string" && ch.botToken.trim() ? ch.botToken.trim() : (prevTg?.botToken ?? "");
+					let allowedChatIds: string[];
+					if (Array.isArray(ch.allowedChatIds)) {
+						allowedChatIds = [
+							...new Set(
+								ch.allowedChatIds
+									.flatMap(s => String(s).split(/[,\n]+/))
+									.map(s => s.trim())
+									.filter(Boolean),
+							),
+						];
+					} else if (typeof ch.chatId === "string") {
+						const split = [
+							...new Set(
+								ch.chatId
+									.split(/[,\n]+/)
+									.map(s => s.trim())
+									.filter(Boolean),
+							),
+						];
+						allowedChatIds = split.length > 0 ? split : ch.chatId === "" ? [] : (prevTg?.allowedChatIds ?? []);
+					} else if (ch.chatId === null) {
+						allowedChatIds = [];
+					} else {
+						allowedChatIds = prevTg?.allowedChatIds ?? [];
+					}
+					if (botToken) {
+						nextLive.push({
+							id,
+							name,
+							kind: "telegram",
+							enabled,
+							botToken,
+							allowedChatIds,
+							...sharedPolicy,
+							...(quietHoursChannel ? { quietHours: quietHoursChannel } : {}),
+						});
+					}
+					sanitizedPublic.push({
+						id,
+						kind: "telegram",
+						name,
+						enabled,
+						botTokenConfigured: Boolean(botToken),
+						chatId: allowedChatIds.join(",") || null,
+						...sharedPolicy,
+						updatedAt: now,
+					});
+				} else if (ch.kind === "feishu" || ch.kind === "discord" || ch.kind === "slack" || ch.kind === "webhook") {
+					const prevWh = prev && prev.kind !== "telegram" ? prev : undefined;
+					const prevHeaders = prevWh && prevWh.kind !== "feishu" ? prevWh.headers : undefined;
+					const webhookUrl =
+						typeof ch.webhookUrl === "string" && ch.webhookUrl.trim()
+							? ch.webhookUrl.trim()
+							: (prevWh?.webhookUrl ?? "");
+					const signingSecret =
+						typeof ch.signingSecret === "string" && ch.signingSecret.trim()
+							? ch.signingSecret.trim()
+							: prevWh?.signingSecret;
+					const headers = ch.headers !== undefined ? sanitizeChannelHeaders(ch.headers) : prevHeaders;
+					if (webhookUrl) {
+						if (ch.kind === "feishu") {
+							nextLive.push({
+								id,
+								name,
+								kind: "feishu",
+								enabled,
+								webhookUrl,
+								...(signingSecret ? { signingSecret } : {}),
+								...sharedPolicy,
+								...(quietHoursChannel ? { quietHours: quietHoursChannel } : {}),
+							});
+						} else {
+							nextLive.push({
+								id,
+								name,
+								kind: ch.kind,
+								enabled,
+								webhookUrl,
+								...(signingSecret ? { signingSecret } : {}),
+								...(headers ? { headers } : {}),
+								...sharedPolicy,
+								...(quietHoursChannel ? { quietHours: quietHoursChannel } : {}),
+							});
+						}
+					}
+					sanitizedPublic.push({
+						id,
+						kind: ch.kind,
+						name,
+						enabled,
+						botTokenConfigured: Boolean(signingSecret),
+						webhookUrl: webhookUrl || null,
+						...sharedPolicy,
+						updatedAt: now,
+					});
+				}
+			}
+			this.setChannelConfigs(nextLive);
+			nextPublicChannels = sanitizedPublic;
+		} else if (patch.quietHours !== undefined) {
+			const updatedLive = this.getChannelConfigs().map(cfg => ({
+				...cfg,
+				...(quietHoursChannel ? { quietHours: quietHoursChannel } : { quietHours: undefined }),
+			}));
+			this.setChannelConfigs(updatedLive);
+		}
+
+		const next: BotExecutiveSettings = {
+			enabled: typeof patch.enabled === "boolean" ? patch.enabled : current.enabled,
+			autonomyTrack:
+				patch.autonomyTrack === "standard" || patch.autonomyTrack === "executive"
+					? patch.autonomyTrack
+					: current.autonomyTrack,
+			quietHours: nextQuietHours,
+			heartbeatIntervalMin:
+				typeof patch.heartbeatIntervalMin === "number" && Number.isFinite(patch.heartbeatIntervalMin)
+					? Math.max(5, Math.min(1440, Math.round(patch.heartbeatIntervalMin)))
+					: current.heartbeatIntervalMin,
+			sleepDreamIntervalHours:
+				typeof patch.sleepDreamIntervalHours === "number" && Number.isFinite(patch.sleepDreamIntervalHours)
+					? Math.max(1, Math.min(168, Math.round(patch.sleepDreamIntervalHours)))
+					: current.sleepDreamIntervalHours,
+			proactiveDailyQuota:
+				typeof patch.proactiveDailyQuota === "number" && Number.isFinite(patch.proactiveDailyQuota)
+					? Math.max(0, Math.min(50, Math.round(patch.proactiveDailyQuota)))
+					: current.proactiveDailyQuota,
+			allowSpeculativeWorktrees:
+				typeof patch.allowSpeculativeWorktrees === "boolean"
+					? patch.allowSpeculativeWorktrees
+					: current.allowSpeculativeWorktrees,
+			deferExternalWritesToInbox:
+				typeof patch.deferExternalWritesToInbox === "boolean"
+					? patch.deferExternalWritesToInbox
+					: current.deferExternalWritesToInbox,
+			enableVoiceBriefing:
+				typeof patch.enableVoiceBriefing === "boolean" ? patch.enableVoiceBriefing : current.enableVoiceBriefing,
+			activitySources: {
+				enabledSources: {
+					...current.activitySources.enabledSources,
+					...(patch.activitySources?.enabledSources ?? {}),
+				},
+				excludedPaths: Array.isArray(patch.activitySources?.excludedPaths)
+					? patch.activitySources.excludedPaths.filter(
+							(p): p is string => typeof p === "string" && p.trim().length > 0,
+						)
+					: current.activitySources.excludedPaths,
+				maxScanDays:
+					typeof patch.activitySources?.maxScanDays === "number" &&
+					Number.isFinite(patch.activitySources.maxScanDays)
+						? Math.max(1, Math.min(90, Math.round(patch.activitySources.maxScanDays)))
+						: current.activitySources.maxScanDays,
+				screenpipeMcpServer:
+					patch.activitySources?.screenpipeMcpServer !== undefined
+						? patch.activitySources.screenpipeMcpServer
+						: current.activitySources.screenpipeMcpServer,
+				activityWatchMcpServer:
+					patch.activitySources?.activityWatchMcpServer !== undefined
+						? patch.activitySources.activityWatchMcpServer
+						: current.activitySources.activityWatchMcpServer,
+			},
+			messagingChannels: nextPublicChannels,
+			salienceThreshold:
+				typeof patch.salienceThreshold === "number" && Number.isFinite(patch.salienceThreshold)
+					? Math.max(0.1, Math.min(0.95, patch.salienceThreshold))
+					: current.salienceThreshold,
+		};
+		this.setSetting("executive_settings", JSON.stringify(next));
+		return next;
+	}
+
+	/**
+	 * Idempotently create, enable/pause, and update intervals/timezones for Chief's 4 executive
+	 * background tracks (T1 Heartbeat, T2 Sleep-Dream, T3 Proactive Execution, T4 Weekly Evolution).
+	 */
+	syncChiefExecutiveRoutines(
+		botId: string,
+		settings: BotExecutiveSettings = this.getExecutiveSettings(),
+		now = Date.now(),
+	): BotRoutine[] {
+		const bot = this.getBot(botId);
+		if (!bot) throw new Error(`Bot "${botId}" not found.`);
+		const tz = settings.quietHours.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+		const shouldEnable = settings.enabled && settings.autonomyTrack !== "standard";
+		const existing = this.listRoutines(botId);
+		const byTrack = new Map<BotRoutineTrack, BotRoutine>();
+		for (const r of existing) {
+			if (r.track && !byTrack.has(r.track)) byTrack.set(r.track, r);
+		}
+		const specs: Array<{
+			track: Exclude<BotRoutineTrack, "custom">;
+			name: string;
+			prompt: string;
+			schedule: TaskSchedule;
+		}> = [
+			{
+				track: "heartbeat",
+				name: "T1 Subconscious Heartbeat Patrol",
+				prompt:
+					"Check incremental cross-tool activity (`user_activity_digest` / `local_activity_query`), review due `open_loop` items, and check finished async work. Record meaningful insights in `inner_thought`. If nothing genuinely new needs action, reply [HEARTBEAT_OK].",
+				schedule: { kind: "interval", everyMs: settings.heartbeatIntervalMin * 60_000, anchor: now },
+			},
+			{
+				track: "sleep_dream",
+				name: "T2 Sleep-Time Compute & Auto-Dream",
+				prompt:
+					"Run a deep consolidation cycle: digest cross-tool deltas, supersede contradicted memories, create A-MEM links, distill MEMORY.md (<=200 lines) & USER.md, pre-reason active technical themes into SLEEP_PRECOMPUTE.md, and sync durable insights.",
+				schedule: { kind: "interval", everyMs: settings.sleepDreamIntervalHours * 60 * 60_000, anchor: now },
+			},
+			{
+				track: "proactive_exec",
+				name: "T3 Proactive Execution & Daily Pulse",
+				prompt:
+					"Triage pending `inner_thought` candidates and due `open_loop` items using learned topic weights. Dispatch quarantined researcher or speculative worktree prototyper sub-bots on 1-2 highest-ROI opportunities, and deliver verified results via `deliver_briefing`.",
+				schedule: { kind: "cron", expr: "0 9 * * *", tz },
+			},
+			{
+				track: "weekly_evolution",
+				name: "T4 Weekly Self-Evolution & Living Mirror",
+				prompt:
+					"Review weekly feedback signals, skill effectiveness stats, and routine noise. Save reusable skills, tune noisy routines, archive stale open loops, write a weekly reflection in `reflections/`, and deliver a Living Mirror briefing comparing USER.md goals against observed activity.",
+				schedule: { kind: "cron", expr: "0 18 * * 0", tz },
+			},
+		];
+		const result: BotRoutine[] = [];
+		for (const spec of specs) {
+			const found = byTrack.get(spec.track);
+			if (!found) {
+				const nextRunAt = shouldEnable ? nextFireAfter(spec.schedule, now) : null;
+				const created = this.createRoutine(
+					{
+						botId,
+						name: spec.name,
+						prompt: spec.prompt,
+						schedule: spec.schedule,
+						enabled: shouldEnable,
+						mode: "heartbeat",
+						suppressNoop: true,
+						misfirePolicy: "skip",
+						track: spec.track,
+						ownerBotId: botId,
+					},
+					nextRunAt,
+				);
+				result.push(created);
+				continue;
+			}
+			let nextSchedule = found.schedule;
+			let scheduleChanged = false;
+			if (spec.schedule.kind === "interval") {
+				if (found.schedule.kind !== "interval" || found.schedule.everyMs !== spec.schedule.everyMs) {
+					nextSchedule = {
+						kind: "interval",
+						everyMs: spec.schedule.everyMs,
+						anchor: found.schedule.kind === "interval" ? found.schedule.anchor : now,
+					};
+					scheduleChanged = true;
+				}
+			} else if (spec.schedule.kind === "cron") {
+				if (found.schedule.kind !== "cron") {
+					nextSchedule = spec.schedule;
+					scheduleChanged = true;
+				} else if ((found.schedule.tz ?? "") !== (spec.schedule.tz ?? "")) {
+					nextSchedule = { ...found.schedule, tz: spec.schedule.tz };
+					scheduleChanged = true;
+				}
+			}
+			const enabledChanged = found.enabled !== shouldEnable;
+			const needsNextRun = shouldEnable && found.nextRunAt === null;
+			if (scheduleChanged || enabledChanged || needsNextRun) {
+				const nextRunAt = shouldEnable ? nextFireAfter(nextSchedule, now) : null;
+				let updated =
+					this.updateRoutine(found.id, {
+						...(scheduleChanged ? { schedule: nextSchedule } : {}),
+						enabled: shouldEnable,
+						nextRunAt,
+					}) ?? found;
+				if (shouldEnable && !found.enabled) {
+					this.resetRoutineFailures(updated.id, now);
+					updated = this.getRoutine(updated.id) ?? updated;
+				}
+				result.push(updated);
+			} else {
+				result.push(found);
+			}
+		}
+		return result;
+	}
+
+	/**
+	 * Explicit idempotent helper to bootstrap the 4 Chief executive background track routines
+	 * (T1 Heartbeat, T2 Sleep-Dream, T3 Proactive Execution, T4 Weekly Evolution).
+	 * Kept separate from `ensureChiefBot()` so existing tests expecting 0 initial routines stay green.
+	 */
+	ensureChiefExecutiveRoutines(botId: string, now = Date.now()): BotRoutine[] {
+		return this.syncChiefExecutiveRoutines(botId, this.getExecutiveSettings(), now);
 	}
 
 	ensureChiefBot(): BotProfile {
@@ -1121,7 +2031,8 @@ export class BotStore {
 			avatarColor: "#4F7DF3",
 			instructions: defaultChiefInstructions("zh"),
 			model: "",
-			approvalMode: "inherit",
+			approvalMode: "executive-auto",
+			autonomyTrack: "executive",
 			actMode: "auto",
 			computerEnabled: false,
 			computerTakeover: "fallback",
@@ -1196,6 +2107,9 @@ export class BotStore {
 			...(typeof input.maxRunCostUsd === "number" && Number.isFinite(input.maxRunCostUsd) && input.maxRunCostUsd > 0
 				? { maxRunCostUsd: input.maxRunCostUsd }
 				: {}),
+			trustZone: input.trustZone === "quarantined" ? "quarantined" : "privileged",
+			...(input.quietHours ? { quietHours: input.quietHours } : {}),
+			autonomyTrack: input.autonomyTrack === "executive" ? "executive" : input.isMain ? "executive" : "standard",
 			createdAt: now,
 			updatedAt: now,
 		};
@@ -1206,8 +2120,9 @@ export class BotStore {
 				instructions, model, engine, status, section, pinned, approval_mode, work_dir,
 				act_mode, computer_enabled, computer_takeover, cross_instance, approval_timeout_sec,
 				container_profile, container_cpus, container_memory_mb, daily_budget_usd, max_run_cost_usd,
+				trust_zone, quiet_hours_json, autonomy_track,
 				created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`)
 			.run(
 				bot.id,
@@ -1235,6 +2150,9 @@ export class BotStore {
 				bot.containerMemoryMb ?? null,
 				bot.dailyBudgetUsd ?? null,
 				bot.maxRunCostUsd ?? null,
+				bot.trustZone ?? "privileged",
+				bot.quietHours ? JSON.stringify(bot.quietHours) : null,
+				bot.autonomyTrack ?? "standard",
 				bot.createdAt,
 				bot.updatedAt,
 			);
@@ -1302,6 +2220,15 @@ export class BotStore {
 						? patch.maxRunCostUsd
 						: null
 					: (current.maxRunCostUsd ?? null),
+			trustZone:
+				patch.trustZone === "quarantined" || patch.trustZone === "privileged"
+					? patch.trustZone
+					: (current.trustZone ?? "privileged"),
+			quietHours: patch.quietHours !== undefined ? patch.quietHours : current.quietHours,
+			autonomyTrack:
+				patch.autonomyTrack === "executive" || patch.autonomyTrack === "standard"
+					? patch.autonomyTrack
+					: (current.autonomyTrack ?? "standard"),
 			updatedAt: Date.now(),
 		};
 		this.#db
@@ -1311,6 +2238,7 @@ export class BotStore {
 				instructions = ?, model = ?, engine = ?, status = ?, section = ?, pinned = ?, approval_mode = ?, work_dir = ?,
 				act_mode = ?, computer_enabled = ?, computer_takeover = ?, cross_instance = ?, approval_timeout_sec = ?,
 				container_profile = ?, container_cpus = ?, container_memory_mb = ?, daily_budget_usd = ?, max_run_cost_usd = ?,
+				trust_zone = ?, quiet_hours_json = ?, autonomy_track = ?,
 				updated_at = ?
 			WHERE id = ?
 		`)
@@ -1338,6 +2266,9 @@ export class BotStore {
 				next.containerMemoryMb ?? null,
 				next.dailyBudgetUsd ?? null,
 				next.maxRunCostUsd ?? null,
+				next.trustZone ?? "privileged",
+				next.quietHours ? JSON.stringify(next.quietHours) : null,
+				next.autonomyTrack ?? "standard",
 				next.updatedAt,
 				next.id,
 			);
@@ -1365,6 +2296,12 @@ export class BotStore {
 			this.#db.query("DELETE FROM delegations WHERE from_bot_id = ? OR to_bot_id = ?").run(id, id);
 			this.#db.query("DELETE FROM bot_memory WHERE scope = 'bot' AND scope_id = ?").run(id);
 			this.#memory.deleteScope("bot", id);
+			this.#db.query("DELETE FROM bot_open_loops WHERE bot_id = ?").run(id);
+			this.#db.query("DELETE FROM bot_inner_thoughts WHERE bot_id = ?").run(id);
+			this.#db.query("DELETE FROM bot_briefings WHERE bot_id = ?").run(id);
+			this.#db.query("DELETE FROM bot_deferred_approvals WHERE bot_id = ?").run(id);
+			this.#db.query("DELETE FROM bot_human_requests WHERE bot_id = ?").run(id);
+			this.#db.query("DELETE FROM bot_evolution_ledger WHERE bot_id = ?").run(id);
 			this.#db.query("DELETE FROM settings WHERE key = ?").run(`computer:${id}`);
 			this.clearBotSessionSettings(id);
 			this.#db.query("DELETE FROM read_cursors WHERE target_key = ?").run(`bot:${id}`);
@@ -1670,6 +2607,8 @@ export class BotStore {
 			...(input.gateModel?.trim() ? { gateModel: input.gateModel.trim() } : {}),
 			...(input.suppressNoop || mode === "heartbeat" ? { suppressNoop: true } : {}),
 			misfirePolicy,
+			...(input.track ? { track: input.track } : {}),
+			...(input.ownerBotId?.trim() ? { ownerBotId: input.ownerBotId.trim() } : {}),
 			createdAt: now,
 			updatedAt: now,
 		};
@@ -1678,9 +2617,10 @@ export class BotStore {
 			INSERT INTO routines(
 				id, bot_id, name, prompt, schedule, enabled, next_run_at,
 				mode, model, precheck_command, gate_model, suppress_noop, misfire_policy,
+				track, owner_bot_id,
 				created_at, updated_at
 			)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`)
 			.run(
 				routine.id,
@@ -1696,6 +2636,8 @@ export class BotStore {
 				routine.gateModel ?? null,
 				routine.suppressNoop ? 1 : 0,
 				routine.misfirePolicy ?? "skip",
+				routine.track ?? null,
+				routine.ownerBotId ?? null,
 				routine.createdAt,
 				routine.updatedAt,
 			);
@@ -1732,6 +2674,8 @@ export class BotStore {
 				| "gateModel"
 				| "suppressNoop"
 				| "misfirePolicy"
+				| "track"
+				| "ownerBotId"
 			>
 		>,
 	): BotRoutine | null {
@@ -1743,6 +2687,7 @@ export class BotStore {
 			UPDATE routines SET
 				name = ?, prompt = ?, schedule = ?, enabled = ?, next_run_at = ?,
 				mode = ?, model = ?, precheck_command = ?, gate_model = ?, suppress_noop = ?, misfire_policy = ?,
+				track = ?, owner_bot_id = ?,
 				updated_at = ?
 			WHERE id = ?
 		`)
@@ -1758,6 +2703,8 @@ export class BotStore {
 				next.gateModel ?? null,
 				next.suppressNoop ? 1 : 0,
 				next.misfirePolicy ?? "skip",
+				next.track ?? null,
+				next.ownerBotId ?? null,
 				next.updatedAt,
 				next.id,
 			);
@@ -1794,8 +2741,10 @@ export class BotStore {
 			.query(`
 			INSERT INTO routine_proposals(
 				id, bot_id, run_id, action, routine_id, name, prompt, schedule, enabled,
-				expected_updated_at, state, auto_applied, previous_routine_json, created_at, resolved_at, result_routine_id, error
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				expected_updated_at, state, auto_applied, previous_routine_json,
+				mode, suppress_noop, precheck_command, model, gate_model, misfire_policy, track, target_bot_id,
+				created_at, resolved_at, result_routine_id, error
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`)
 			.run(
 				proposal.id,
@@ -1811,6 +2760,18 @@ export class BotStore {
 				proposal.state,
 				proposal.autoApplied ? 1 : 0,
 				proposal.previousRoutine ? JSON.stringify(proposal.previousRoutine) : null,
+				proposal.mode ?? null,
+				proposal.suppressNoop === undefined || proposal.suppressNoop === null
+					? null
+					: proposal.suppressNoop
+						? 1
+						: 0,
+				proposal.precheckCommand ?? null,
+				proposal.model ?? null,
+				proposal.gateModel ?? null,
+				proposal.misfirePolicy ?? null,
+				proposal.track ?? null,
+				proposal.targetBotId ?? null,
 				proposal.createdAt,
 				proposal.resolvedAt,
 				proposal.resultRoutineId,
@@ -1827,9 +2788,10 @@ export class BotStore {
 			INSERT OR REPLACE INTO routines(
 				id, bot_id, name, prompt, schedule, enabled, next_run_at,
 				mode, model, precheck_command, gate_model, suppress_noop, misfire_policy,
+				track, owner_bot_id,
 				created_at, updated_at
 			)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`)
 			.run(
 				restored.id,
@@ -1845,6 +2807,8 @@ export class BotStore {
 				restored.gateModel ?? null,
 				restored.suppressNoop ? 1 : 0,
 				restored.misfirePolicy ?? "skip",
+				restored.track ?? null,
+				restored.ownerBotId ?? null,
 				restored.createdAt,
 				restored.updatedAt,
 			);
@@ -2264,6 +3228,67 @@ export class BotStore {
 					.all(botId, limit) as RunRow[])
 			: (this.#db.query("SELECT * FROM runs ORDER BY created_at DESC LIMIT ?").all(limit) as RunRow[]);
 		return rows.map(runFromRow);
+	}
+
+	listUsageRuns(sinceMs?: number, limit = 10_000): BotUsageRunRecord[] {
+		const safeLimit = Math.max(1, Math.min(25_000, Math.floor(limit)));
+		const hasSince = typeof sinceMs === "number" && Number.isFinite(sinceMs) && sinceMs > 0;
+		const sql = hasSince
+			? `SELECT r.*, b.name AS bot_name, b.is_main AS bot_is_main, rt.name AS routine_name, rt.track AS routine_track
+			   FROM runs r
+			   LEFT JOIN bots b ON b.id = r.bot_id
+			   LEFT JOIN routines rt ON rt.id = r.routine_id
+			   WHERE COALESCE(r.ended_at, r.started_at, r.created_at) >= ?
+			     AND (
+			       r.state = 'failed'
+			       OR COALESCE(r.input_tokens, 0) + COALESCE(r.output_tokens, 0) + COALESCE(r.cache_read_tokens, 0) + COALESCE(r.cache_write_tokens, 0) > 0
+			       OR COALESCE(r.cost_usd, 0) > 0
+			     )
+			   ORDER BY COALESCE(r.ended_at, r.started_at, r.created_at) DESC
+			   LIMIT ?`
+			: `SELECT r.*, b.name AS bot_name, b.is_main AS bot_is_main, rt.name AS routine_name, rt.track AS routine_track
+			   FROM runs r
+			   LEFT JOIN bots b ON b.id = r.bot_id
+			   LEFT JOIN routines rt ON rt.id = r.routine_id
+			   WHERE (
+			       r.state = 'failed'
+			       OR COALESCE(r.input_tokens, 0) + COALESCE(r.output_tokens, 0) + COALESCE(r.cache_read_tokens, 0) + COALESCE(r.cache_write_tokens, 0) > 0
+			       OR COALESCE(r.cost_usd, 0) > 0
+			     )
+			   ORDER BY COALESCE(r.ended_at, r.started_at, r.created_at) DESC
+			   LIMIT ?`;
+		type UsageRunJoinRow = RunRow & {
+			bot_name: string | null;
+			bot_is_main: number | null;
+			routine_name: string | null;
+			routine_track: BotRoutineTrack | null;
+		};
+		const rows = hasSince
+			? (this.#db.query(sql).all(Math.floor(sinceMs), safeLimit) as UsageRunJoinRow[])
+			: (this.#db.query(sql).all(safeLimit) as UsageRunJoinRow[]);
+		return rows.map(row => ({
+			id: row.id,
+			botId: row.bot_id,
+			botName: row.bot_name?.trim() || "Bot",
+			...(row.bot_is_main === 1 ? { botIsMain: true } : {}),
+			source: "remote" as const,
+			trigger: row.trigger,
+			state: row.state,
+			routineName: row.routine_name ?? null,
+			routineTrack: row.routine_track ?? null,
+			createdAt: row.created_at,
+			startedAt: row.started_at ?? null,
+			endedAt: row.ended_at ?? null,
+			error: row.error ?? null,
+			model: row.model ?? null,
+			provider: row.provider ?? null,
+			inputTokens: Number(row.input_tokens ?? 0),
+			outputTokens: Number(row.output_tokens ?? 0),
+			cacheReadTokens: Number(row.cache_read_tokens ?? 0),
+			cacheWriteTokens: Number(row.cache_write_tokens ?? 0),
+			costUsd: Number(row.cost_usd ?? 0),
+			turns: Number(row.turns ?? 0),
+		}));
 	}
 
 	listActiveRuns(): BotRun[] {
@@ -2937,12 +3962,306 @@ export class BotStore {
 		scopeId?: string;
 		query?: string;
 		limit?: number;
+		includeInvalidated?: boolean;
 	}): BotMemoryItem[] {
 		return this.#memory.list(filter);
 	}
 
-	searchMemories(scopes: readonly BotMemoryScopeRef[], query: string, limit = 12): BotMemoryItem[] {
-		return this.#memory.search(scopes, query, limit);
+	searchMemories(
+		scopes: readonly BotMemoryScopeRef[],
+		query: string,
+		limit = 12,
+		options?: { includeInvalidated?: boolean },
+	): BotMemoryItem[] {
+		return this.#memory.search(scopes, query, limit, Date.now(), options);
+	}
+
+	supersedeMemoryItem(oldId: string, newInput: SupersedeBotMemoryInput, now?: number): SupersedeBotMemoryResult {
+		return this.#memory.supersede(oldId, newInput, now);
+	}
+
+	linkMemories(idA: string, idB: string, now?: number): boolean {
+		return this.#memory.linkMemories(idA, idB, now);
+	}
+
+	searchMemoriesWithLinks(
+		query: string,
+		scopes: readonly BotMemoryScopeRef[],
+		limit = 12,
+		now?: number,
+		options?: { includeInvalidated?: boolean; maxLinked?: number },
+	): BotMemorySearchWithLinksResult {
+		return this.#memory.searchWithLinks(query, scopes, limit, now, options);
+	}
+
+	// ---- Executive Engine Delegates ----
+
+	addOpenLoop(input: CreateBotOpenLoopInput, now?: number): BotOpenLoop {
+		return this.#memory.addOpenLoop(input, now);
+	}
+
+	getOpenLoop(id: string): BotOpenLoop | null {
+		return this.#memory.getOpenLoop(id);
+	}
+
+	updateOpenLoop(id: string, patch: UpdateBotOpenLoopInput, now?: number): BotOpenLoop | null {
+		return this.#memory.updateOpenLoop(id, patch, now);
+	}
+
+	listOpenLoops(filter?: ListBotOpenLoopsFilter): BotOpenLoop[] {
+		return this.#memory.listOpenLoops(filter);
+	}
+
+	dueOpenLoops(now?: number, botId?: string, limit?: number): BotOpenLoop[] {
+		return this.#memory.dueOpenLoops(now, botId, limit);
+	}
+
+	resolveOpenLoop(id: string, lastSnapshot?: string | null, now?: number): BotOpenLoop | null {
+		return this.#memory.resolveOpenLoop(id, lastSnapshot, now);
+	}
+
+	snoozeOpenLoop(
+		id: string,
+		untilMsOrMinutes: number | { untilMs?: number; minutes?: number },
+		now?: number,
+	): BotOpenLoop | null {
+		return this.#memory.snoozeOpenLoop(id, untilMsOrMinutes, now);
+	}
+
+	recordThought(input: RecordBotInnerThoughtInput, now?: number): BotInnerThought {
+		return this.#memory.recordThought(input, now);
+	}
+
+	getThought(id: string): BotInnerThought | null {
+		return this.#memory.getThought(id);
+	}
+
+	listThoughts(filter?: ListBotInnerThoughtsFilter): BotInnerThought[] {
+		return this.#memory.listThoughts(filter);
+	}
+
+	updateThoughtStatus(id: string, status: BotInnerThoughtStatus): BotInnerThought | null {
+		return this.#memory.updateThoughtStatus(id, status);
+	}
+
+	decayExpiredThoughts(now?: number): number {
+		return this.#memory.decayExpiredThoughts(now);
+	}
+
+	createBriefing(input: CreateBotBriefingInput, now?: number): BotBriefing {
+		return this.#memory.createBriefing(input, now);
+	}
+
+	getBriefing(id: string): BotBriefing | null {
+		return this.#memory.getBriefing(id);
+	}
+
+	listBriefings(filter?: ListBotBriefingsFilter): BotBriefing[] {
+		return this.#memory.listBriefings(filter);
+	}
+
+	markBriefingRead(id: string, now?: number): BotBriefing | null {
+		return this.#memory.markBriefingRead(id, now);
+	}
+
+	rateBriefing(
+		id: string,
+		rating: BotBriefingRating,
+		now?: number,
+		options?: { recordFeedback?: boolean },
+	): BotBriefing | null {
+		return this.#memory.rateBriefing(id, rating, now, options);
+	}
+
+	setBriefingAudio(id: string, audioBase64: string, audioMimeType: string): BotBriefing | null {
+		return this.#memory.setBriefingAudio(id, audioBase64, audioMimeType);
+	}
+
+	setBriefingCuratedFollowup(id: string, followup: string | null): BotBriefing | null {
+		return this.#memory.setBriefingCuratedFollowup(id, followup);
+	}
+
+	clearBriefingSpeculativeBranch(id: string, resolution: "merged" | "discarded"): BotBriefing | null {
+		return this.#memory.clearBriefingSpeculativeBranch(id, resolution);
+	}
+
+	recordIgnoredBriefingsOlderThan(cutoffMs: number, now?: number): number {
+		return this.#memory.recordIgnoredBriefingsOlderThan(cutoffMs, now);
+	}
+
+	recordFeedback(input: RecordBotFeedbackInput, now?: number): BotFeedbackEvent {
+		return this.#memory.recordFeedback(input, now);
+	}
+
+	listFeedback(filter?: ListBotFeedbackFilter): BotFeedbackEvent[] {
+		return this.#memory.listFeedback(filter);
+	}
+
+	computeTopicWeights(options?: {
+		sinceMs?: number;
+		halfLifeDays?: number;
+		now?: number;
+		baseline?: number;
+	}): BotTopicWeightsResult {
+		return this.#memory.computeTopicWeights(options);
+	}
+
+	enqueueDeferredApproval(input: EnqueueBotDeferredApprovalInput, now?: number): BotDeferredApproval {
+		return this.#memory.enqueueDeferredApproval(input, now);
+	}
+
+	getDeferredApproval(id: string): BotDeferredApproval | null {
+		return this.#memory.getDeferredApproval(id);
+	}
+
+	listDeferredApprovals(filter?: ListBotDeferredApprovalsFilter): BotDeferredApproval[] {
+		return this.#memory.listDeferredApprovals(filter);
+	}
+
+	resolveDeferredApprovalIfPending(
+		id: string,
+		status: Exclude<BotDeferredApprovalStatus, "pending">,
+		resolutionNote?: string | null,
+		now?: number,
+	): ResolveDeferredApprovalOutcome {
+		return this.#memory.resolveDeferredApprovalIfPending(id, status, resolutionNote, now);
+	}
+
+	resolveDeferredApproval(
+		id: string,
+		status: Exclude<BotDeferredApprovalStatus, "pending">,
+		resolutionNote?: string | null,
+		now?: number,
+	): BotDeferredApproval | null {
+		return this.#memory.resolveDeferredApproval(id, status, resolutionNote, now);
+	}
+
+	expireStaleDeferredApprovals(maxAgeMs: number, now?: number): number {
+		return this.#memory.expireStaleDeferredApprovals(maxAgeMs, now);
+	}
+
+	recordSkillUsage(skillName: string, outcome: "success" | "failure", now?: number): BotSkillStat {
+		return this.#memory.recordSkillUsage(skillName, outcome, now);
+	}
+
+	setSkillDeprecated(skillName: string, deprecated: boolean, now?: number): BotSkillStat | null {
+		return this.#memory.setSkillDeprecated(skillName, deprecated, now);
+	}
+
+	listSkillStats(filter?: { includeDeprecated?: boolean }): BotSkillStat[] {
+		return this.#memory.listSkillStats(filter);
+	}
+
+	getWatermark(source: string): BotActivityWatermark | null {
+		return this.#memory.getWatermark(source);
+	}
+
+	setWatermark(source: string, cursor: string, now?: number): BotActivityWatermark {
+		return this.#memory.setWatermark(source, cursor, now);
+	}
+
+	createHumanRequest(input: CreateBotHumanRequestInput, now?: number): BotHumanRequest {
+		return this.#memory.createHumanRequest(input, now);
+	}
+
+	getHumanRequest(id: string): BotHumanRequest | null {
+		return this.#memory.getHumanRequest(id);
+	}
+
+	listHumanRequests(filter?: ListBotHumanRequestsFilter): BotHumanRequest[] {
+		return this.#memory.listHumanRequests(filter);
+	}
+
+	resolveHumanRequestIfPending(
+		id: string,
+		status: Exclude<BotHumanRequestStatus, "pending">,
+		responseNote?: string | null,
+		now?: number,
+	): ResolveHumanRequestOutcome {
+		return this.#memory.resolveHumanRequestIfPending(id, status, responseNote, now);
+	}
+
+	expireStaleHumanRequests(maxAgeMs: number, now?: number): number {
+		return this.#memory.expireStaleHumanRequests(maxAgeMs, now);
+	}
+
+	recordEvolutionEntry(input: RecordBotEvolutionInput, now?: number): BotEvolutionEntry {
+		return this.#memory.recordEvolutionEntry(input, now);
+	}
+
+	getEvolutionEntry(id: string): BotEvolutionEntry | null {
+		return this.#memory.getEvolutionEntry(id);
+	}
+
+	listEvolutionEntries(filter?: ListBotEvolutionFilter): BotEvolutionEntry[] {
+		return this.#memory.listEvolutionEntries(filter);
+	}
+
+	updateEvolutionStatus(
+		id: string,
+		status: BotEvolutionStatus,
+		outcomeNote?: string | null,
+		now?: number,
+	): BotEvolutionEntry | null {
+		return this.#memory.updateEvolutionStatus(id, status, outcomeNote, now);
+	}
+
+	exportSyncDelta(
+		sinceIso?: string | number | null,
+		nowOrOpts?: number | SyncDeltaOptions,
+		extraOpts?: SyncDeltaOptions,
+	): BotMemorySyncDelta {
+		return this.#memory.exportSyncDelta(sinceIso, nowOrOpts, extraOpts);
+	}
+
+	applySyncDelta(delta: BotMemorySyncDelta, opts?: { chiefBotId?: string | null }): ApplySyncDeltaResult {
+		return this.#memory.applySyncDelta(delta, opts);
+	}
+
+	// ---- Companion Mesh Snapshots ----
+
+	upsertCompanionSnapshot(record: StoredCompanionSnapshot): void {
+		this.#db
+			.query(
+				`INSERT INTO companion_snapshots(node_id, hostname, platform, capabilities_json, snapshot_json, last_seen_at)
+				VALUES (?, ?, ?, ?, ?, ?)
+				ON CONFLICT(node_id) DO UPDATE SET
+					hostname = excluded.hostname,
+					platform = excluded.platform,
+					capabilities_json = excluded.capabilities_json,
+					snapshot_json = CASE
+						WHEN excluded.snapshot_json != '{}' THEN excluded.snapshot_json
+						ELSE companion_snapshots.snapshot_json
+					END,
+					last_seen_at = excluded.last_seen_at`,
+			)
+			.run(
+				record.nodeId,
+				record.hostname,
+				record.platform,
+				JSON.stringify(record.capabilities),
+				record.snapshot ? JSON.stringify(record.snapshot) : "{}",
+				record.lastSeenAt,
+			);
+	}
+
+	getCompanionSnapshot(nodeId: string): StoredCompanionSnapshot | null {
+		const row = this.#db
+			.query("SELECT * FROM companion_snapshots WHERE node_id = ?")
+			.get(nodeId) as CompanionSnapshotRow | null;
+		return row ? companionSnapshotFromRow(row) : null;
+	}
+
+	listCompanionSnapshots(): StoredCompanionSnapshot[] {
+		const rows = this.#db
+			.query("SELECT * FROM companion_snapshots ORDER BY last_seen_at DESC")
+			.all() as CompanionSnapshotRow[];
+		return rows.map(companionSnapshotFromRow);
+	}
+
+	deleteCompanionSnapshot(nodeId: string): boolean {
+		const res = this.#db.query("DELETE FROM companion_snapshots WHERE node_id = ?").run(nodeId);
+		return Number(res.changes) > 0;
 	}
 
 	pinnedMemorySummary(scopes: readonly BotMemoryScopeRef[], maxChars = 3_000): string {
@@ -3101,13 +4420,97 @@ export class BotStore {
 			.run(status, `${routineId}:${scheduledFor}`);
 	}
 
-	countBotRoutineRunsSince(botId: string, sinceMs: number): number {
+	countBotRoutineRunsSince(
+		botId: string,
+		sinceMs: number,
+		options?: { excludeTracks?: readonly BotRoutineTrack[]; onlyTracks?: readonly BotRoutineTrack[] },
+	): number {
+		if (options?.onlyTracks && options.onlyTracks.length > 0) {
+			const placeholders = options.onlyTracks.map(() => "?").join(", ");
+			const row = this.#db
+				.query(
+					`SELECT COUNT(*) as cnt FROM routine_executions re
+					INNER JOIN routines r ON r.id = re.routine_id
+					WHERE re.bot_id = ? AND re.created_at >= ? AND re.status NOT IN ('capped', 'skipped', 'missed')
+					AND r.track IN (${placeholders})`,
+				)
+				.get(botId, sinceMs, ...options.onlyTracks) as { cnt: number };
+			return row.cnt;
+		}
+		if (options?.excludeTracks && options.excludeTracks.length > 0) {
+			const placeholders = options.excludeTracks.map(() => "?").join(", ");
+			const row = this.#db
+				.query(
+					`SELECT COUNT(*) as cnt FROM routine_executions re
+					LEFT JOIN routines r ON r.id = re.routine_id
+					WHERE re.bot_id = ? AND re.created_at >= ? AND re.status NOT IN ('capped', 'skipped', 'missed')
+					AND (r.track IS NULL OR r.track NOT IN (${placeholders}))`,
+				)
+				.get(botId, sinceMs, ...options.excludeTracks) as { cnt: number };
+			return row.cnt;
+		}
 		const row = this.#db
 			.query(
 				"SELECT COUNT(*) as cnt FROM routine_executions WHERE bot_id = ? AND created_at >= ? AND status NOT IN ('capped', 'skipped', 'missed')",
 			)
 			.get(botId, sinceMs) as { cnt: number };
 		return row.cnt;
+	}
+
+	getRoutineExecutionStats(sinceMs: number, botId?: string): RoutineExecutionStatSummary[] {
+		const routines = this.listRoutines(botId);
+		const rows = (
+			botId
+				? this.#db
+						.query(
+							"SELECT routine_id, status, COUNT(*) as cnt FROM routine_executions WHERE bot_id = ? AND created_at >= ? GROUP BY routine_id, status",
+						)
+						.all(botId, sinceMs)
+				: this.#db
+						.query(
+							"SELECT routine_id, status, COUNT(*) as cnt FROM routine_executions WHERE created_at >= ? GROUP BY routine_id, status",
+						)
+						.all(sinceMs)
+		) as Array<{ routine_id: string; status: string; cnt: number }>;
+		const statsByRoutine = new Map<
+			string,
+			{ total: number; succeeded: number; failed: number; capped: number; skipped: number; missed: number }
+		>();
+		for (const row of rows) {
+			const bucket = statsByRoutine.get(row.routine_id) ?? {
+				total: 0,
+				succeeded: 0,
+				failed: 0,
+				capped: 0,
+				skipped: 0,
+				missed: 0,
+			};
+			const count = Number(row.cnt ?? 0);
+			bucket.total += count;
+			if (row.status === "succeeded") bucket.succeeded += count;
+			else if (row.status === "failed") bucket.failed += count;
+			else if (row.status === "capped") bucket.capped += count;
+			else if (row.status === "skipped") bucket.skipped += count;
+			else if (row.status === "missed") bucket.missed += count;
+			statsByRoutine.set(row.routine_id, bucket);
+		}
+		return routines.map(r => {
+			const b = statsByRoutine.get(r.id);
+			return {
+				routineId: r.id,
+				botId: r.botId,
+				name: r.name,
+				track: r.track ?? null,
+				enabled: r.enabled,
+				totalRuns: b?.total ?? 0,
+				succeeded: b?.succeeded ?? 0,
+				failed: b?.failed ?? 0,
+				capped: b?.capped ?? 0,
+				skipped: b?.skipped ?? 0,
+				missed: b?.missed ?? 0,
+				consecutiveFailures: r.consecutiveFailures ?? 0,
+			};
+		});
 	}
 
 	recordUnattendedExecution(
@@ -3174,7 +4577,7 @@ export class BotStore {
 			.run(now);
 	}
 
-	createCheckBack(botId: string, note: string, fireAt: number): BotCheckBack {
+	createCheckBack(botId: string, note: string, fireAt: number, suppressNoop = true): BotCheckBack {
 		return this.#db.transaction(() => {
 			const pending = this.#db
 				.query("SELECT COUNT(*) as cnt FROM check_backs WHERE bot_id = ? AND status = 'pending'")
@@ -3188,14 +4591,15 @@ export class BotStore {
 				note: note.trim(),
 				fireAt,
 				status: "pending",
+				suppressNoop,
 				createdAt: Date.now(),
 				firedAt: null,
 			};
 			this.#db
 				.query(
-					"INSERT INTO check_backs(id, bot_id, note, fire_at, status, created_at, fired_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+					"INSERT INTO check_backs(id, bot_id, note, fire_at, status, suppress_noop, created_at, fired_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
 				)
-				.run(cb.id, cb.botId, cb.note, cb.fireAt, cb.status, cb.createdAt, cb.firedAt);
+				.run(cb.id, cb.botId, cb.note, cb.fireAt, cb.status, cb.suppressNoop ? 1 : 0, cb.createdAt, cb.firedAt);
 			return cb;
 		})();
 	}

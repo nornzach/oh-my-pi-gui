@@ -4,19 +4,27 @@
  */
 
 import type {
+	ActivitySourceId,
 	BotApproval,
 	BotAttachment,
 	BotBootstrapSnapshot,
+	BotBrainCommit,
+	BotBrainFileEntry,
+	BotBriefing,
 	BotComputer,
 	BotConnectorActionInput,
 	BotConnectorActionResult,
 	BotConnectorSnapshot,
 	BotContainerStats,
+	BotDeferredApproval,
 	BotEvent,
+	BotExecutiveSettings,
 	BotFileEntry,
 	BotFileWatch,
 	BotGroup,
 	BotGroupMessage,
+	BotHumanRequest,
+	BotHumanRequestStatus,
 	BotLogEntry,
 	BotMemoryItem,
 	BotMemoryScope,
@@ -24,18 +32,23 @@ import type {
 	BotMessageSearchHit,
 	BotMigrationBundle,
 	BotMigrationExportOptions,
+	BotOpenLoop,
 	BotProfile,
 	BotRoutine,
 	BotRoutineProposal,
 	BotRun,
 	BotSkillItem,
+	BotUsageRunRecord,
+	BotVaultSecretMeta,
 	BotWorkspaceSettings,
+	CompanionNodeInfo,
 	CreateBotFileWatchInput,
 	CreateBotInput,
 	CreateBotMemoryInput,
 	CreateGroupInput,
 	CreateRoutineInput,
 	LocalDockerStatus,
+	MessagingChannelConfig,
 	RemoteDeployProgress,
 	RemoteDeployRequest,
 	RemoteDeployResult,
@@ -450,6 +463,8 @@ export const IPC_COMMANDS = {
 	BOT_HOST_SAVED_UPDATE: "bot-host:saved-update",
 	/** Remove a saved remote Bot Host server from encrypted storage. */
 	BOT_HOST_SAVED_REMOVE: "bot-host:saved-remove",
+	/** Link local companion bridge to a saved remote host inside Electron main (no token exposure to renderer). */
+	BOT_HOST_LINK_COMPANION: "bot-host:link-companion",
 	/** Local bot runtime IPC endpoints. */
 	BOTS_LOCAL_BOOTSTRAP: "bots:local-bootstrap",
 	BOTS_LOCAL_CREATE_BOT: "bots:local-create-bot",
@@ -501,6 +516,43 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_ANSWER_DELEGATION: "bots:local-answer-delegation",
 	BOTS_LOCAL_SEARCH_MESSAGES: "bots:local-search-messages",
 	BOTS_LOCAL_EXPORT_MIGRATION: "bots:local-export-migration",
+	BOTS_LOCAL_LIST_BRIEFINGS: "bots:local-list-briefings",
+	BOTS_LOCAL_MARK_BRIEFING_READ: "bots:local-mark-briefing-read",
+	BOTS_LOCAL_RATE_BRIEFING: "bots:local-rate-briefing",
+	BOTS_LOCAL_RECORD_BRIEFING_SIGNAL: "bots-local:record-briefing-signal",
+	BOTS_LOCAL_CURATE_BRIEFING: "bots:local-curate-briefing",
+	BOTS_LOCAL_GENERATE_BRIEFING_AUDIO: "bots:local-generate-briefing-audio",
+	BOTS_LOCAL_MERGE_SPECULATIVE_BRANCH: "bots:local-merge-speculative-branch",
+	BOTS_LOCAL_DISCARD_SPECULATIVE_BRANCH: "bots:local-discard-speculative-branch",
+	BOTS_LOCAL_LIST_OPEN_LOOPS: "bots:local-list-open-loops",
+	BOTS_LOCAL_CREATE_OPEN_LOOP: "bots:local-create-open-loop",
+	BOTS_LOCAL_UPDATE_OPEN_LOOP: "bots:local-update-open-loop",
+	BOTS_LOCAL_LIST_DEFERRED_APPROVALS: "bots:local-list-deferred-approvals",
+	BOTS_LOCAL_RESOLVE_DEFERRED_APPROVAL: "bots:local-resolve-deferred-approval",
+	BOTS_LOCAL_LIST_USAGE_RUNS: "bots-local:list-usage-runs",
+	BOTS_LOCAL_LIST_HUMAN_REQUESTS: "bots-local:list-human-requests",
+	BOTS_LOCAL_FULFILL_HUMAN_REQUEST: "bots-local:fulfill-human-request",
+	BOTS_LOCAL_DECLINE_HUMAN_REQUEST: "bots-local:decline-human-request",
+	BOTS_LOCAL_LIST_VAULT_SECRETS: "bots-local:list-vault-secrets",
+	BOTS_LOCAL_SET_VAULT_SECRET: "bots-local:set-vault-secret",
+	BOTS_LOCAL_DELETE_VAULT_SECRET: "bots-local:delete-vault-secret",
+	BOTS_LOCAL_LIST_BRAIN_FILES: "bots:local-list-brain-files",
+	BOTS_LOCAL_READ_BRAIN_FILE: "bots:local-read-brain-file",
+	BOTS_LOCAL_WRITE_BRAIN_FILE: "bots:local-write-brain-file",
+	BOTS_LOCAL_LIST_BRAIN_COMMITS: "bots:local-list-brain-commits",
+	BOTS_LOCAL_DIFF_BRAIN_COMMIT: "bots:local-diff-brain-commit",
+	BOTS_LOCAL_REVERT_BRAIN_COMMIT: "bots:local-revert-brain-commit",
+	BOTS_LOCAL_GET_EXECUTIVE_SETTINGS: "bots:local-get-executive-settings",
+	BOTS_LOCAL_UPDATE_EXECUTIVE_SETTINGS: "bots:local-update-executive-settings",
+	BOTS_LOCAL_GET_ACTIVITY_HEALTH: "bots:local-get-activity-health",
+	BOTS_LOCAL_QUERY_ACTIVITY_DIGEST: "bots:local-query-activity-digest",
+	BOTS_LOCAL_TEST_MESSAGING_CHANNEL: "bots:local-test-messaging-channel",
+	BOTS_LOCAL_GET_CHANNEL_STATUSES: "bots:local-get-channel-statuses",
+	BOTS_LOCAL_LIST_COMPANION_NODES: "bots-local:list-companion-nodes",
+	BOTS_LOCAL_GET_COMPANION_STATUS: "bots:local-get-companion-status",
+	BOTS_LOCAL_CONNECT_COMPANION_BRIDGE: "bots:local-connect-companion-bridge",
+	BOTS_LOCAL_SYNC_COMPANION_NOW: "bots:local-sync-companion-now",
+	BOTS_LOCAL_TRIGGER_BACKGROUND_TRACK: "bots:local-trigger-background-track",
 	BOTS_DOCKER_STATUS: "bots:docker-status",
 	BOTS_DOCKER_START: "bots:docker-start",
 	BOTS_DOCKER_STOP: "bots:docker-stop",
@@ -952,9 +1004,12 @@ export interface IpcStatsUrlResult {
 	unavailable?: boolean;
 }
 
+export type BotOpenDrawer = "inbox" | "briefings" | "brain";
+
 export interface BotOpenTarget {
 	kind: "bot" | "group";
 	id: string;
+	drawer?: BotOpenDrawer;
 }
 
 export interface IpcNotifyPayload {
@@ -1690,6 +1745,55 @@ export interface IpcCheckpointSummary {
 	hasGitTree: boolean;
 }
 
+export interface ActivitySourceHealth {
+	source: ActivitySourceId;
+	enabled: boolean;
+	available: boolean;
+	itemCount?: number;
+	error?: string;
+	permissionHint?: string;
+}
+
+export interface ActivityItem {
+	source: ActivitySourceId;
+	id: string;
+	title: string;
+	summary: string;
+	cwd?: string;
+	project?: string;
+	timestamp: string;
+	updatedAt: string;
+	metadata?: Record<string, unknown>;
+}
+
+export interface ActivityStatsSummary {
+	totalSessions?: number;
+	totalMessages?: number;
+	topModels?: Array<{ model: string; count: number }>;
+	errorCount?: number;
+}
+
+export interface ActivityDigest {
+	generatedAt: string;
+	since?: string;
+	items: ActivityItem[];
+	bySource: Partial<Record<ActivitySourceId, number>>;
+	statsSummary?: ActivityStatsSummary;
+	warnings: string[];
+}
+
+export interface ChannelStatusSnapshot {
+	id: string;
+	name: string;
+	kind: MessagingChannelConfig["kind"];
+	enabled: boolean;
+	running: boolean;
+	inQuietHours: boolean;
+	queuedBriefings: number;
+	lastError?: string;
+	lastSentAt?: string;
+}
+
 export interface OmpApi {
 	/** `process.platform`: which window controls sit over the header. */
 	platform: string;
@@ -1705,6 +1809,19 @@ export interface OmpApi {
 		): Promise<(BotHostCredential & { host: SavedRemoteHost }) | null>;
 		updateSavedHost?(id: string, patch: UpdateSavedRemoteHostPatch): Promise<SavedRemoteHost[]>;
 		removeSavedHost(id: string): Promise<SavedRemoteHost[]>;
+		/** Look up a saved remote host's URL + decrypted token in main and link the local companion bridge. */
+		linkCompanion(savedHostId: string): Promise<{
+			ok: boolean;
+			remoteUrl?: string;
+			status?: {
+				connected: boolean;
+				remoteUrl: string | null;
+				nodeId: string;
+				lastSyncAt: string | null;
+				error: string | null;
+			};
+			error?: string;
+		}>;
 	};
 	bots?: {
 		bootstrap(): Promise<BotBootstrapSnapshot>;
@@ -1791,6 +1908,148 @@ export interface OmpApi {
 		answerDelegation?(workRef: string, answer: string): Promise<{ ok: boolean; error?: string }>;
 		searchMessages?(query: string, limit?: number): Promise<BotMessageSearchHit[]>;
 		exportMigrationBundle?(options?: BotMigrationExportOptions): Promise<BotMigrationBundle>;
+		listBriefings(options?: { botId?: string; limit?: number }): Promise<BotBriefing[]>;
+		markBriefingRead(id: string): Promise<BotBriefing | null>;
+		rateBriefing(id: string, rating: -1 | 0 | 1): Promise<BotBriefing | null>;
+		recordBriefingSignal(id: string, signal: "replied" | "dismissed"): Promise<BotBriefing | null>;
+		curateBriefing(id: string, followup: string): Promise<BotBriefing | null>;
+		generateBriefingAudio(id: string): Promise<{
+			ok: boolean;
+			briefing?: BotBriefing | null;
+			audioBase64?: string;
+			mimeType?: string;
+			error?: string;
+		}>;
+		mergeSpeculativeBranch(id: string): Promise<{
+			ok: boolean;
+			branch?: string | null;
+			briefing?: BotBriefing | null;
+			message?: string;
+			output?: string;
+			error?: string;
+		}>;
+		discardSpeculativeBranch(id: string): Promise<{
+			ok: boolean;
+			branch?: string | null;
+			briefing?: BotBriefing | null;
+			message?: string;
+			output?: string;
+			error?: string;
+		}>;
+		listOpenLoops(options?: { botId?: string; status?: string | readonly string[] }): Promise<BotOpenLoop[]>;
+		createOpenLoop(input: {
+			botId: string;
+			topic: string;
+			kind: BotOpenLoop["kind"];
+			summary: string;
+			whyItMatters?: string;
+			checkIntervalMin?: number;
+		}): Promise<BotOpenLoop>;
+		updateOpenLoop(
+			id: string,
+			patch: Partial<
+				Pick<BotOpenLoop, "topic" | "summary" | "whyItMatters" | "status" | "checkIntervalMin" | "nextCheckAt">
+			>,
+		): Promise<BotOpenLoop | null>;
+		listDeferredApprovals(options?: {
+			botId?: string;
+			status?: string | readonly string[];
+		}): Promise<BotDeferredApproval[]>;
+		resolveDeferredApproval(
+			id: string,
+			approved: boolean,
+			note?: string,
+			resolution?: "approved" | "rejected" | "expired",
+		): Promise<{
+			ok: boolean;
+			approval?: BotDeferredApproval;
+			deferred?: BotDeferredApproval | null;
+			output?: string;
+			error?: string;
+		}>;
+		listUsageRuns(options?: { sinceMs?: number; limit?: number }): Promise<BotUsageRunRecord[]>;
+		listHumanRequests(options?: {
+			botId?: string;
+			status?: BotHumanRequestStatus | readonly BotHumanRequestStatus[];
+			limit?: number;
+		}): Promise<BotHumanRequest[]>;
+		fulfillHumanRequest(
+			id: string,
+			input: { secretValue?: string; note?: string },
+		): Promise<{ ok: boolean; request?: BotHumanRequest | null; resumedRunId?: string | null; error?: string }>;
+		declineHumanRequest(
+			id: string,
+			note?: string,
+		): Promise<{ ok: boolean; request?: BotHumanRequest | null; error?: string }>;
+		listVaultSecrets(): Promise<BotVaultSecretMeta[]>;
+		setVaultSecret(
+			keyName: string,
+			value: string,
+			meta?: { description?: string; scope?: string },
+		): Promise<{ ok: boolean; secret?: BotVaultSecretMeta; error?: string }>;
+		deleteVaultSecret(keyName: string): Promise<{ ok: boolean; deleted?: boolean; error?: string }>;
+		listBrainFiles(): Promise<BotBrainFileEntry[]>;
+		readBrainFile(relPath: string): Promise<{ path: string; content: string; protected?: boolean } | null>;
+		writeBrainFile(
+			relPath: string,
+			content: string,
+			options?: { commitMessage?: string; allowProtectedSoul?: boolean; allowSoulEdit?: boolean; actor?: string },
+		): Promise<{
+			ok: boolean;
+			path: string;
+			bytes?: number;
+			sha?: string | null;
+			commitSha?: string | null;
+			warnings?: string[];
+			error?: string;
+		}>;
+		listBrainCommits(limit?: number): Promise<BotBrainCommit[]>;
+		diffBrainCommit(sha: string): Promise<{ sha: string; diff: string }>;
+		revertBrainCommit(sha: string): Promise<{
+			ok: boolean;
+			sha?: string | null;
+			commitSha?: string | null;
+			commit?: BotBrainCommit | null;
+			error?: string;
+		}>;
+		getExecutiveSettings(): Promise<BotExecutiveSettings>;
+		updateExecutiveSettings(patch: Partial<BotExecutiveSettings>): Promise<BotExecutiveSettings>;
+		getActivityHealth(): Promise<ActivitySourceHealth[]>;
+		queryActivityDigest(options?: {
+			since?: string;
+			sources?: ActivitySourceId[];
+			limitPerSource?: number;
+		}): Promise<ActivityDigest>;
+		testMessagingChannel(
+			config: MessagingChannelConfig,
+		): Promise<{ ok: boolean; error?: string; latencyMs?: number }>;
+		getChannelStatuses(): Promise<ChannelStatusSnapshot[]>;
+		listCompanionNodes(): Promise<CompanionNodeInfo[]>;
+		getCompanionStatus(): Promise<{
+			connected: boolean;
+			remoteUrl: string | null;
+			nodeId: string;
+			lastSyncAt: string | null;
+			error: string | null;
+		}>;
+		connectCompanionBridge(
+			config: { remoteUrl?: string | null; token?: string | null; disconnect?: boolean; enabled?: boolean } | null,
+		): Promise<{
+			ok: boolean;
+			error?: string;
+		}>;
+		syncCompanionNow(): Promise<{
+			ok: boolean;
+			applied?: number;
+			syncedAt?: string | null;
+			memoriesSynced?: number;
+			openLoopsSynced?: number;
+			error?: string;
+		}>;
+		triggerBackgroundTrack(
+			botId: string,
+			track: "heartbeat" | "sleep_dream" | "proactive_exec" | "weekly_evolution",
+		): Promise<{ ok: boolean; runId?: string; error?: string }>;
 		dockerStatus(): Promise<LocalDockerStatus>;
 		dockerStart(): Promise<LocalDockerStatus>;
 		dockerStop(): Promise<LocalDockerStatus>;

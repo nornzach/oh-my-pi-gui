@@ -3,6 +3,8 @@
  */
 
 import { useEffect, useMemo } from "react";
+import type { BotUsageRunRecord } from "../../../shared/bot-protocol";
+import { mergeFoldersData, type StatsSourceScope } from "../../../shared/bot-stats-merge";
 import type { FolderRow } from "../../../shared/stats-types";
 import { useStatsList } from "../../hooks/use-stats";
 import { formatUsd } from "../../lib/chart";
@@ -27,7 +29,27 @@ function ShareBar({ fraction }: { fraction: number }) {
 	);
 }
 
-export function ProjectsRoute({ range, refreshKey }: { range: StatsRange; refreshKey: number }) {
+const EMPTY_BOT_RUNS: readonly BotUsageRunRecord[] = [];
+
+export function ProjectsRoute({
+	range,
+	refreshKey,
+	scope = "all",
+	botRuns = EMPTY_BOT_RUNS,
+	botLoading = false,
+	remoteReachable = true,
+	hasRemoteConfigured = false,
+	onRefetchBots,
+}: {
+	range: StatsRange;
+	refreshKey: number;
+	scope?: StatsSourceScope;
+	botRuns?: readonly BotUsageRunRecord[];
+	botLoading?: boolean;
+	remoteReachable?: boolean;
+	hasRemoteConfigured?: boolean;
+	onRefetchBots?: () => void;
+}) {
 	const t = useT();
 	const params = useMemo(() => ({ range }), [range]);
 	const { data, isLoading, error, refetch } = useStatsList<FolderRow>("/api/stats/folders", params);
@@ -36,10 +58,13 @@ export function ProjectsRoute({ range, refreshKey }: { range: StatsRange; refres
 		if (refreshKey > 0) refetch();
 	}, [refreshKey, refetch]);
 
+	const botOnly = scope === "local-bots" || scope === "remote-bots";
+	const merged = useMemo(() => mergeFoldersData(data, botRuns, range, scope), [botRuns, data, range, scope]);
+
 	const rows = useMemo(() => {
-		const list = data ?? [];
+		const list = merged ?? [];
 		return [...list].sort((a, b) => safeFinite(b.totalCost) - safeFinite(a.totalCost));
-	}, [data]);
+	}, [merged]);
 
 	const totalCost = rows.reduce((sum, row) => {
 		const cost = safeFinite(row.totalCost);
@@ -89,8 +114,33 @@ export function ProjectsRoute({ range, refreshKey }: { range: StatsRange; refres
 		[totalCost, t],
 	);
 
+	const hasMatchingRows = rows.length > 0;
+	const routeError = botOnly
+		? scope === "remote-bots" && !botLoading && hasRemoteConfigured && !remoteReachable && !hasMatchingRows
+			? t("stats.remoteUnreachable")
+			: null
+		: error;
+	const routeLoading = botOnly
+		? botLoading && botRuns.length === 0
+		: isLoading && data === null && (botLoading || botRuns.length === 0);
+	const handleRetry = () => {
+		if (botOnly) {
+			if (onRefetchBots) onRefetchBots();
+			else refetch();
+			return;
+		}
+		refetch();
+		if (scope === "all") onRefetchBots?.();
+	};
+
 	return (
-		<RouteFrame hasData={data !== null} empty={rows.length === 0} error={error} loading={isLoading} onRetry={refetch}>
+		<RouteFrame
+			hasData={botOnly ? hasMatchingRows : merged !== null}
+			empty={!hasMatchingRows}
+			error={routeError}
+			loading={routeLoading}
+			onRetry={handleRetry}
+		>
 			<SectionTitle>{t("stats.projects.sectionTitle", { count: rows.length })}</SectionTitle>
 			<StatTable columns={columns} keyFor={row => row.folder} rows={rows} />
 		</RouteFrame>

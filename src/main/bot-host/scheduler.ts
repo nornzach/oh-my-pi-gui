@@ -11,21 +11,25 @@ export class RoutineScheduler {
 	readonly #onDue: (routine: BotRoutine, scheduledFor: number) => void;
 	readonly #events?: BotEventBus;
 	readonly #onCheckBackDue?: (checkBack: BotCheckBack) => void;
+	readonly #onTickMaintenance?: () => Promise<void> | void;
 	readonly #auditedCappedCheckBacks = new Set<string>();
 	readonly #auditedCappedOnceRoutines = new Set<string>();
 	#timer: NodeJS.Timeout | null = null;
 	#lastPruneAt = 0;
+	#maintenanceInFlight = false;
 
 	constructor(
 		store: BotStore,
 		onDue: (routine: BotRoutine, scheduledFor: number) => void,
 		events?: BotEventBus,
 		onCheckBackDue?: (checkBack: BotCheckBack) => void,
+		onTickMaintenance?: () => Promise<void> | void,
 	) {
 		this.#store = store;
 		this.#onDue = onDue;
 		this.#events = events;
 		this.#onCheckBackDue = onCheckBackDue;
+		this.#onTickMaintenance = onTickMaintenance;
 	}
 
 	start(): void {
@@ -40,7 +44,32 @@ export class RoutineScheduler {
 		this.#timer = null;
 	}
 
+	#dailyBudgetForRoutine(routine: BotRoutine, now: number): { count: number; limit: number } {
+		const windowStart = now - 24 * 60 * 60_000;
+		if (routine.track === "heartbeat") {
+			const heartbeatIntervalMin = Math.max(5, this.#store.getExecutiveSettings().heartbeatIntervalMin || 60);
+			const limit = Math.max(48, Math.ceil(1440 / heartbeatIntervalMin) + 16);
+			const count = this.#store.countBotRoutineRunsSince(routine.botId, windowStart, {
+				onlyTracks: ["heartbeat"],
+			});
+			return { count, limit };
+		}
+		const count = this.#store.countBotRoutineRunsSince(routine.botId, windowStart, {
+			excludeTracks: ["heartbeat"],
+		});
+		return { count, limit: MAX_DAILY_ROUTINE_RUNS };
+	}
+
 	tick(now = Date.now()): void {
+		if (this.#onTickMaintenance && !this.#maintenanceInFlight) {
+			this.#maintenanceInFlight = true;
+			Promise.resolve()
+				.then(() => this.#onTickMaintenance?.())
+				.catch(() => undefined)
+				.finally(() => {
+					this.#maintenanceInFlight = false;
+				});
+		}
 		if (now - this.#lastPruneAt >= PRUNE_INTERVAL_MS) {
 			this.#lastPruneAt = now;
 			try {
@@ -57,21 +86,21 @@ export class RoutineScheduler {
 				if (this.#store.getComputer(routine.botId).takeover) continue;
 
 				// Defer one-shot routines BEFORE claiming if daily cap is reached so they are not permanently disabled.
-				if (
-					routine.schedule.kind === "once" &&
-					this.#store.countBotRoutineRunsSince(routine.botId, now - 24 * 60 * 60_000) >= MAX_DAILY_ROUTINE_RUNS
-				) {
-					if (!this.#auditedCappedOnceRoutines.has(routine.id)) {
-						this.#auditedCappedOnceRoutines.add(routine.id);
-						const entry = this.#store.addAudit(
-							routine.botId,
-							"routine.guardrail_cap",
-							"deny",
-							`Daily unattended cap (${MAX_DAILY_ROUTINE_RUNS}) reached; one-shot "${routine.name}" deferred`,
-						);
-						this.#events?.emit({ type: "audit.created", entry });
+				if (routine.schedule.kind === "once") {
+					const budget = this.#dailyBudgetForRoutine(routine, now);
+					if (budget.count >= budget.limit) {
+						if (!this.#auditedCappedOnceRoutines.has(routine.id)) {
+							this.#auditedCappedOnceRoutines.add(routine.id);
+							const entry = this.#store.addAudit(
+								routine.botId,
+								"routine.guardrail_cap",
+								"deny",
+								`Daily unattended cap (${budget.limit}) reached; one-shot "${routine.name}" deferred`,
+							);
+							this.#events?.emit({ type: "audit.created", entry });
+						}
+						continue;
 					}
-					continue;
 				}
 				this.#auditedCappedOnceRoutines.delete(routine.id);
 
@@ -89,13 +118,14 @@ export class RoutineScheduler {
 					continue;
 				}
 				const scheduledFor = claim.scheduledFor;
-				if (this.#store.countBotRoutineRunsSince(routine.botId, now - 24 * 60 * 60_000) > MAX_DAILY_ROUTINE_RUNS) {
+				const budgetAfterClaim = this.#dailyBudgetForRoutine(claim.routine, now);
+				if (budgetAfterClaim.count > budgetAfterClaim.limit) {
 					this.#store.markRoutineOccurrenceStatus(routine.id, scheduledFor, "capped");
 					const entry = this.#store.addAudit(
 						routine.botId,
 						"routine.guardrail_cap",
 						"deny",
-						`Daily unattended cap (${MAX_DAILY_ROUTINE_RUNS}) reached for ${routine.name}`,
+						`Daily unattended cap (${budgetAfterClaim.limit}) reached for ${routine.name}`,
 					);
 					this.#events?.emit({ type: "audit.created", entry });
 					continue;
@@ -116,7 +146,10 @@ export class RoutineScheduler {
 					// Defer check-backs while bot is stopped, under human takeover, or temporarily at daily cap (#10).
 					if (bot.status === "stopped") continue;
 					if (this.#store.getComputer(cb.botId).takeover) continue;
-					if (this.#store.countBotRoutineRunsSince(cb.botId, now - 24 * 60 * 60_000) >= MAX_DAILY_ROUTINE_RUNS) {
+					const nonHeartbeatCount = this.#store.countBotRoutineRunsSince(cb.botId, now - 24 * 60 * 60_000, {
+						excludeTracks: ["heartbeat"],
+					});
+					if (nonHeartbeatCount >= MAX_DAILY_ROUTINE_RUNS) {
 						if (!this.#auditedCappedCheckBacks.has(cb.id)) {
 							this.#auditedCappedCheckBacks.add(cb.id);
 							const entry = this.#store.addAudit(

@@ -7,6 +7,8 @@ import { useEffect, useMemo } from "react";
 import { Line } from "react-chartjs-2";
 import { baseChartOptions, bucketLabels, chartTheme, formatMs, formatUsd, useThemeRevision } from "../../lib/chart";
 import "../../lib/chart";
+import type { BotUsageRunRecord } from "../../../shared/bot-protocol";
+import { mergeOverviewData, type StatsSourceScope } from "../../../shared/bot-stats-merge";
 import type { AgentTypeRow, OverviewData } from "../../../shared/stats-types";
 import { useStats } from "../../hooks/use-stats";
 import { formatPercent } from "../../lib/format";
@@ -24,7 +26,27 @@ import {
 	safeTps,
 } from "./shared";
 
-export function OverviewRoute({ range, refreshKey }: { range: StatsRange; refreshKey: number }) {
+const EMPTY_BOT_RUNS: readonly BotUsageRunRecord[] = [];
+
+export function OverviewRoute({
+	range,
+	refreshKey,
+	scope = "all",
+	botRuns = EMPTY_BOT_RUNS,
+	botLoading = false,
+	remoteReachable = true,
+	hasRemoteConfigured = false,
+	onRefetchBots,
+}: {
+	range: StatsRange;
+	refreshKey: number;
+	scope?: StatsSourceScope;
+	botRuns?: readonly BotUsageRunRecord[];
+	botLoading?: boolean;
+	remoteReachable?: boolean;
+	hasRemoteConfigured?: boolean;
+	onRefetchBots?: () => void;
+}) {
 	const t = useT();
 	const themeRevision = useThemeRevision();
 	const params = useMemo(() => ({ range }), [range]);
@@ -34,7 +56,8 @@ export function OverviewRoute({ range, refreshKey }: { range: StatsRange; refres
 		if (refreshKey > 0) refetch();
 	}, [refreshKey, refetch]);
 
-	const stats = data;
+	const botOnly = scope === "local-bots" || scope === "remote-bots";
+	const stats = useMemo(() => mergeOverviewData(data, botRuns, range, scope), [botRuns, data, range, scope]);
 	const overall = stats?.overall;
 	const series = stats?.timeSeries ?? [];
 	// biome-ignore lint/correctness/useExhaustiveDependencies: themeRevision triggers re-reading root CSS vars on theme change
@@ -72,13 +95,32 @@ export function OverviewRoute({ range, refreshKey }: { range: StatsRange; refres
 		[t],
 	);
 
+	const hasMatchingRows = Boolean(overall && overall.totalRequests > 0);
+	const routeError = botOnly
+		? scope === "remote-bots" && !botLoading && hasRemoteConfigured && !remoteReachable && !hasMatchingRows
+			? t("stats.remoteUnreachable")
+			: null
+		: error;
+	const routeLoading = botOnly
+		? botLoading && botRuns.length === 0
+		: isLoading && data === null && (botLoading || botRuns.length === 0);
+	const handleRetry = () => {
+		if (botOnly) {
+			if (onRefetchBots) onRefetchBots();
+			else refetch();
+			return;
+		}
+		refetch();
+		if (scope === "all") onRefetchBots?.();
+	};
+
 	return (
 		<RouteFrame
-			hasData={data !== null}
-			empty={!overall || overall.totalRequests === 0}
-			error={error}
-			loading={isLoading}
-			onRetry={refetch}
+			hasData={botOnly ? hasMatchingRows : stats !== null}
+			empty={!hasMatchingRows}
+			error={routeError}
+			loading={routeLoading}
+			onRetry={handleRetry}
 		>
 			{overall && (
 				<>

@@ -20,7 +20,7 @@ import type { ChatWidth } from "../../stores/ui";
 import { type ComposerDictation, useDictation } from "../layout/use-dictation";
 import { useBotWorkspaceActive } from "./bot-workspace-context";
 
-export type BotDrawerFocus = "logs" | "memory";
+export type BotDrawerFocus = "logs";
 
 export interface LocalDraftComposerHandle {
 	flushDraft: () => string;

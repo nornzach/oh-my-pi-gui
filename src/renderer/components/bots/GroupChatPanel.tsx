@@ -861,7 +861,7 @@ const GroupComposerInput = memo(function GroupComposerInput({
 		}
 		setDraftImmediate("");
 		if (item.id === "memory") {
-			onOpenDrawer?.("settings", "memory");
+			void onSendGroupContent(t("bots.slash.memoryPrompt"), [], { fromComposer: false }).catch(() => undefined);
 		} else if (item.id === "logs") {
 			onOpenDrawer?.("activity", "logs");
 		} else if (item.id === "compact") {

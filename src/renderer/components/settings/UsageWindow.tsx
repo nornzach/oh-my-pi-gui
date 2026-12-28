@@ -14,7 +14,9 @@ import { useTabRpc } from "../../lib/tab-rpc";
 import {
 	ArrowDownToLine,
 	ArrowUpFromLine,
+	BarChart3,
 	BellRing,
+	Bot,
 	Coins,
 	Database,
 	History,
@@ -24,6 +26,7 @@ import {
 	Workflow,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { filterBotUsageRuns, statsRangeSinceMs, summarizeBotUsage } from "../../../shared/bot-stats-merge";
 import { quotaPercentText } from "../../../shared/quotas";
 import type {
 	RpcResetCreditAccount,
@@ -33,6 +36,7 @@ import type {
 	UsageReport,
 	UsageSessionStats,
 } from "../../../shared/rpc-types";
+import { useBotUsageRuns } from "../../hooks/use-bot-usage-runs";
 import { describeError } from "../../lib/errors";
 import { cx, formatClock, formatCost, formatDuration, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -591,6 +595,15 @@ export function UsageWindow() {
 		};
 	}, [open, sidecarReady, isCompacting, statsTrigger, tabRpc.getSessionStats]);
 
+	const botUsage24h = useBotUsageRuns("24h", open);
+	const botSummaryMinute = Math.floor(now / 60_000);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: open and minute bucket re-anchor the 24h cutoff when reopening a warm-mounted dialog
+	const botSummary = useMemo(
+		() => summarizeBotUsage(filterBotUsageRuns(botUsage24h.runs, "all", statsRangeSinceMs("24h"))),
+		[botUsage24h.runs, open, botSummaryMinute],
+	);
+	const openStatsDashboard = useUiStore(s => s.openStatsDashboard);
+
 	const sessionRows = session
 		? [
 				{ icon: ArrowDownToLine, label: t("usage.inputTokens"), value: formatTokens(session.input) },
@@ -648,7 +661,10 @@ export function UsageWindow() {
 								size="sm"
 								variant="ghost"
 								icon={<RefreshCw size={12} />}
-								onClick={() => void loadQuotas(true)}
+								onClick={() => {
+									void loadQuotas(true);
+									botUsage24h.refetch();
+								}}
 								disabled={!sidecarReady}
 								loading={loading}
 								title={!sidecarReady ? t("usage.notConnected") : t("usage.refresh")}
@@ -764,6 +780,80 @@ export function UsageWindow() {
 								))}
 							</div>
 						</>
+					)}
+
+					{botSummary.totalRuns > 0 && (
+						<div className="flex flex-col gap-2">
+							<div className="flex items-center justify-between gap-2">
+								<span className="flex items-center gap-1.5 text-omp-sm font-semibold text-[var(--omp-muted)]">
+									<Bot size={13} className="text-[var(--omp-dim)]" />
+									{t("usage.botUsage.title")}
+								</span>
+								<Button
+									size="sm"
+									variant="ghost"
+									icon={<BarChart3 size={12} />}
+									onClick={() => openStatsDashboard()}
+								>
+									{t("usage.botUsage.openStats")}
+								</Button>
+							</div>
+							<div className="grid grid-cols-2 gap-2">
+								<div className="flex items-center gap-2 rounded-md border border-[var(--omp-border-muted)] px-3 py-2">
+									<Sigma size={13} className="text-[var(--omp-dim)]" />
+									<span className="flex-1 text-omp-md text-[var(--omp-muted)]">{t("usage.totalTokens")}</span>
+									<span className="font-mono text-omp-md font-medium tabular-nums text-[var(--omp-text)]">
+										{formatTokens(botSummary.totalTokens)}
+									</span>
+								</div>
+								<div className="flex items-center gap-2 rounded-md border border-[var(--omp-border-muted)] px-3 py-2">
+									<Coins size={13} className="text-[var(--omp-dim)]" />
+									<span className="flex-1 text-omp-md text-[var(--omp-muted)]">{t("usage.cost")}</span>
+									<span className="font-mono text-omp-md font-medium tabular-nums text-[var(--omp-text)]">
+										{formatCost(
+											botSummary.costUsd,
+											botSummary.costUsd === 0 || botSummary.costUsd >= 1 ? 2 : 4,
+										)}
+									</span>
+								</div>
+								{botSummary.localRuns > 0 && (
+									<div className="flex items-center gap-2 rounded-md border border-[var(--omp-border-muted)] px-3 py-2">
+										<Bot size={13} className="text-[var(--omp-dim)]" />
+										<span className="flex-1 text-omp-md text-[var(--omp-muted)]">
+											{t("usage.botUsage.localShare")}
+										</span>
+										<span className="font-mono text-omp-sm font-medium tabular-nums text-[var(--omp-text)]">
+											{formatTokens(botSummary.localTokens)} ·{" "}
+											{formatCost(
+												botSummary.localCostUsd,
+												botSummary.localCostUsd === 0 || botSummary.localCostUsd >= 1 ? 2 : 4,
+											)}
+										</span>
+									</div>
+								)}
+								{botSummary.remoteRuns > 0 && (
+									<div className="flex items-center gap-2 rounded-md border border-[var(--omp-border-muted)] px-3 py-2">
+										<Bot size={13} className="text-[var(--omp-dim)]" />
+										<span className="flex-1 text-omp-md text-[var(--omp-muted)]">
+											{t("usage.botUsage.remoteShare")}
+										</span>
+										<span className="font-mono text-omp-sm font-medium tabular-nums text-[var(--omp-text)]">
+											{formatTokens(botSummary.remoteTokens)} ·{" "}
+											{formatCost(
+												botSummary.remoteCostUsd,
+												botSummary.remoteCostUsd === 0 || botSummary.remoteCostUsd >= 1 ? 2 : 4,
+											)}
+										</span>
+									</div>
+								)}
+							</div>
+							<span className="text-omp-xs text-[var(--omp-dim)]">
+								{t("usage.botUsage.runs", {
+									runs: botSummary.totalRuns,
+									bots: botSummary.byBot.length,
+								})}
+							</span>
+						</div>
 					)}
 
 					<CostAlertsSection />
@@ -892,7 +982,7 @@ function CostAlertsSection() {
 				</button>
 			</div>
 			<p className="mb-2.5 text-omp-xs text-[var(--omp-dim)]">
-				{t("usage.alerts.todaySpend", { spent: formatCost(dailySpendUsd) })}
+				{t("usage.alerts.todaySpend", { spent: formatCost(dailySpendUsd) })} · {t("usage.alerts.sessionsOnlyNote")}
 			</p>
 			<div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
 				<label className="flex flex-col gap-1 text-omp-xs text-[var(--omp-muted)]">

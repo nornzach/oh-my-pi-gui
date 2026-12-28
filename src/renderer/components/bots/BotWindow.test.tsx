@@ -130,6 +130,10 @@ function seedBot(bot = makeBot()): void {
 		streaming: {},
 		restoreConnection: vi.fn(async () => {}),
 		refresh: vi.fn(async () => {}),
+		loadBriefings: vi.fn(async () => []),
+		loadOpenLoops: vi.fn(async () => []),
+		loadDeferredApprovals: vi.fn(async () => []),
+		loadHumanRequests: vi.fn(async () => []),
 	});
 }
 
@@ -1550,5 +1554,174 @@ describe("BotWindow", () => {
 		expect(useBotHostStore.getState().jumpToRunRequest).toBeNull();
 		expect(document.querySelector('[data-bot-message-id="msg-5"]')).not.toBeNull();
 		expect(scrollIntoViewSpy).toHaveBeenCalled();
+	});
+
+	it("lazily loads briefings, deferred approvals, and human requests only when active, renders a clean 4-tab header, and displays proactive updates and human requests inline in chat", async () => {
+		const chief = makeBot({ id: "chief-1", name: "Chief", isMain: true, avatarShape: "shield" });
+		const loadBriefings = vi.fn(async () => []);
+		const loadDeferredApprovals = vi.fn(async () => []);
+		const loadHumanRequests = vi.fn(async () => []);
+
+		seedBot(chief);
+		useBotHostStore.setState({
+			bots: [chief],
+			activeBotId: chief.id,
+			activeTarget: { kind: "bot", id: chief.id },
+			loadBriefings,
+			loadDeferredApprovals,
+			loadHumanRequests,
+			briefings: [
+				{
+					id: "bf-1",
+					botId: chief.id,
+					tier: "proactive",
+					title: "Morning Pulse",
+					summary: "Key upstream findings ready.",
+					bodyMd: "Key upstream findings ready.",
+					topicTags: ["omp"],
+					deliveredAt: Date.now(),
+					readAt: null,
+					rating: 0,
+					createdAt: Date.now(),
+				},
+			],
+			deferredApprovals: [
+				{
+					id: "def-1",
+					botId: chief.id,
+					title: "Post GitHub Comment",
+					actionSummary: "Comment on PR #42",
+					toolName: "gh_comment",
+					argsJson: '{"pr":42}',
+					riskCategory: "external_write",
+					tainted: false,
+					status: "pending",
+					createdAt: Date.now(),
+				},
+			],
+			humanRequests: [
+				{
+					id: "hr-win-1",
+					botId: chief.id,
+					kind: "decision",
+					title: "Pick staging region",
+					reason: "us-east-1 or eu-west-1 for preview deploy?",
+					status: "pending",
+					createdAt: Date.now(),
+				},
+			],
+		});
+
+		// Hidden BotWindow must NOT trigger executive data loading.
+		await mount(<BotWindow active={false} />);
+		expect(loadBriefings).not.toHaveBeenCalled();
+		expect(loadDeferredApprovals).not.toHaveBeenCalled();
+		expect(loadHumanRequests).not.toHaveBeenCalled();
+
+		// Activating BotWindow triggers lazy loading once.
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<BotWindow active />
+				</I18nProvider>,
+			);
+		});
+		expect(loadBriefings).toHaveBeenCalledTimes(1);
+		expect(loadDeferredApprovals).toHaveBeenCalledTimes(1);
+		expect(loadHumanRequests).toHaveBeenCalledTimes(1);
+
+		// Header shows ONLY the 4 clean tabs — Pulse Briefings, Needs You, Brain, and Memory drawers are completely gone!
+		const drawerTabButtons = [...document.querySelectorAll<HTMLButtonElement>("header .omp-segmented button")];
+		expect(drawerTabButtons).toHaveLength(4);
+		expect(button("Workspace") ?? button("Computer")).not.toBeNull();
+		expect(button("Routines")).not.toBeNull();
+		expect(button("Activity")).not.toBeNull();
+		expect(button("Settings")).not.toBeNull();
+		expect(button("Pulse Briefings")).toBeNull();
+		expect(button("Needs You")).toBeNull();
+		expect(button("Brain")).toBeNull();
+		expect(button("Memory")).toBeNull();
+
+		// Proactive briefing, pending deferred approval, and pending human request render natively inline inside the chat stream.
+		const mainChat = document.querySelector("main");
+		expect(mainChat?.querySelector('[data-bot-briefing-id="bf-1"]')?.textContent).toContain("Morning Pulse");
+		expect(mainChat?.querySelector('[data-inline-deferred-approval="def-1"]')?.textContent).toContain(
+			"Post GitHub Comment",
+		);
+		expect(mainChat?.querySelector('[data-inline-human-request="hr-win-1"]')?.textContent).toContain(
+			"Pick staging region",
+		);
+
+		// Sidebar displays unread count (from unread briefing) and subtle attention dot (from pending deferred/humanRequest).
+		expect(document.querySelector('[data-bot-attention-dot="chief-1"]')).not.toBeNull();
+		expect(document.querySelector('[data-bot-unread-badge="chief-1"]')?.textContent).toBe("1");
+	});
+
+	it("opens target chat stream directly and closes any open drawer on onOpenTarget notification deep-link", async () => {
+		const chief = makeBot({ id: "chief-dl", name: "Chief", isMain: true });
+		const worker = makeBot({ id: "worker-dl", name: "Worker", isMain: false });
+		let openTargetListener:
+			| ((target: { kind: "bot" | "group"; id: string; drawer?: "inbox" | "briefings" | "brain" }) => void)
+			| null = null;
+		const prevOmp = (window as unknown as { omp?: unknown }).omp;
+		Object.defineProperty(window, "omp", {
+			configurable: true,
+			value: {
+				...(typeof prevOmp === "object" && prevOmp ? prevOmp : {}),
+				bots: {
+					onOpenTarget: (
+						cb: (target: { kind: "bot" | "group"; id: string; drawer?: "inbox" | "briefings" | "brain" }) => void,
+					) => {
+						openTargetListener = cb;
+						return () => {
+							openTargetListener = null;
+						};
+					},
+				},
+			},
+		});
+
+		try {
+			seedBot(chief);
+			useBotHostStore.setState({
+				bots: [chief, worker],
+				activeBotId: worker.id,
+				activeTarget: { kind: "bot", id: worker.id },
+				messages: { [chief.id]: [], [worker.id]: [] },
+				messagesLoadedByBot: { [chief.id]: true, [worker.id]: true },
+				deferredApprovals: [
+					{
+						id: "def-dl",
+						botId: chief.id,
+						title: "Deep-linked approval",
+						actionSummary: "Approve inline in chat",
+						toolName: "gh_comment",
+						argsJson: "{}",
+						riskCategory: "external",
+						tainted: false,
+						status: "pending",
+						createdAt: Date.now(),
+					},
+				],
+			});
+
+			await mount(<BotWindow active />);
+
+			// Open Settings drawer first, then receive onOpenTarget notification for chief.
+			await click(button("Settings"));
+			expect(document.querySelector("aside[data-bot-inspector-drawer]")?.getAttribute("data-open")).toBe("true");
+
+			expect(openTargetListener).not.toBeNull();
+			await act(async () => {
+				openTargetListener?.({ kind: "bot", id: chief.id, drawer: "inbox" });
+			});
+
+			// Switches directly to chief's chat stream and closes the drawer (zero stale drawer reopened!).
+			expect(useBotHostStore.getState().activeTarget).toEqual({ kind: "bot", id: chief.id });
+			expect(document.querySelector("aside[data-bot-inspector-drawer]")?.getAttribute("data-open")).toBe("false");
+			expect(document.querySelector("main")?.textContent).toContain("Deep-linked approval");
+		} finally {
+			Object.defineProperty(window, "omp", { configurable: true, value: prevOmp });
+		}
 	});
 });

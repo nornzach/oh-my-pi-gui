@@ -25,6 +25,7 @@ import type { BotAttachment } from "../shared/bot-protocol";
 import { CONFIG_EDITOR_PREF, readConfigEditor } from "../shared/config-editor";
 import { KEYMAP_DISABLED_PREF, KEYMAP_OVERRIDES_PREF } from "../shared/hotkeys";
 import type {
+	BotOpenTarget,
 	ConversationSearchResponse,
 	CustomProviderInput,
 	FsTreeEntry,
@@ -712,6 +713,27 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		if (typeof id !== "string" || !id.trim()) throw new Error("Saved host id is required.");
 		return botHostCredentials.removeSavedHost(id.trim());
 	});
+	ipcMain.handle(IPC_COMMANDS.BOT_HOST_LINK_COMPANION, async (_event, savedHostId: unknown) => {
+		if (typeof savedHostId !== "string" || !savedHostId.trim()) {
+			return { ok: false, error: "Saved remote host id is required." };
+		}
+		const selected = botHostCredentials.selectSavedHost(savedHostId.trim(), { commit: false });
+		if (!selected) {
+			return { ok: false, error: "Saved remote host not found or credentials need repair." };
+		}
+		await deps.ensurePrivateProxyBypass?.();
+		const runtime = await requireLocalBots();
+		const result = await runtime.connectCompanionBridge({
+			remoteUrl: selected.baseUrl,
+			token: selected.token,
+		});
+		return {
+			ok: result.ok,
+			remoteUrl: selected.baseUrl,
+			status: runtime.getCompanionStatus(),
+			...(result.error ? { error: result.error } : {}),
+		};
+	});
 
 	const requireLocalBots = async (): Promise<LocalBotRuntime> => {
 		const runtime = deps.ensureBotsReady ? await deps.ensureBotsReady() : (deps.localBots ?? null);
@@ -898,6 +920,204 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_EXPORT_MIGRATION, async (_event, options) =>
 		(await requireLocalBots()).exportMigrationBundle(options),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_BRIEFINGS, async (_event, options) =>
+		(await requireLocalBots()).listBriefings(options),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MARK_BRIEFING_READ, async (_event, id: string) =>
+		(await requireLocalBots()).markBriefingRead(id),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RATE_BRIEFING, async (_event, id: string, rating: -1 | 0 | 1) =>
+		(await requireLocalBots()).rateBriefing(id, rating),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_RECORD_BRIEFING_SIGNAL,
+		async (_event, id: string, signal: "replied" | "dismissed") => {
+			if (typeof id !== "string" || !id.trim()) return null;
+			if (signal !== "replied" && signal !== "dismissed") {
+				throw new Error(`Invalid briefing signal: "${String(signal)}"`);
+			}
+			return (await requireLocalBots()).recordBriefingSignal(id, signal);
+		},
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CURATE_BRIEFING, async (_event, id: string, followup: string) =>
+		(await requireLocalBots()).curateBriefing(id, followup),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_GENERATE_BRIEFING_AUDIO, async (_event, id: string) =>
+		(await requireLocalBots()).generateBriefingAudio(id),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MERGE_SPECULATIVE_BRANCH, async (_event, id: string) =>
+		(await requireLocalBots()).mergeSpeculativeBranch(id),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DISCARD_SPECULATIVE_BRANCH, async (_event, id: string) =>
+		(await requireLocalBots()).discardSpeculativeBranch(id),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_OPEN_LOOPS, async (_event, options) =>
+		(await requireLocalBots()).listOpenLoops(options),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CREATE_OPEN_LOOP, async (_event, input) =>
+		(await requireLocalBots()).createOpenLoop(input),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_OPEN_LOOP, async (_event, id: string, patch) =>
+		(await requireLocalBots()).updateOpenLoop(id, patch),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_DEFERRED_APPROVALS, async (_event, options) =>
+		(await requireLocalBots()).listDeferredApprovals(options),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_RESOLVE_DEFERRED_APPROVAL,
+		async (
+			_event,
+			id: string,
+			approved: boolean,
+			noteOrResolution?: string,
+			resolution?: "approved" | "rejected" | "expired",
+		) => {
+			const isResolutionOnly =
+				resolution === undefined &&
+				(noteOrResolution === "approved" || noteOrResolution === "rejected" || noteOrResolution === "expired");
+			const effectiveResolution: "approved" | "rejected" | "expired" =
+				resolution === "approved" || resolution === "rejected" || resolution === "expired"
+					? resolution
+					: isResolutionOnly
+						? noteOrResolution
+						: approved
+							? "approved"
+							: "rejected";
+			const effectiveNote = isResolutionOnly ? undefined : noteOrResolution;
+			return (await requireLocalBots()).resolveDeferredApproval(id, approved, effectiveNote, effectiveResolution);
+		},
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LIST_USAGE_RUNS,
+		async (_event, options?: { sinceMs?: number; limit?: number }) => {
+			let runtime: LocalBotRuntime | null = null;
+			try {
+				runtime = deps.ensureBotsReady ? await deps.ensureBotsReady() : (deps.localBots ?? null);
+			} catch {
+				return [];
+			}
+			if (!runtime) return [];
+			const safe = options && typeof options === "object" && !Array.isArray(options) ? options : {};
+			return runtime.listUsageRuns({
+				...(typeof safe.sinceMs === "number" && Number.isFinite(safe.sinceMs) ? { sinceMs: safe.sinceMs } : {}),
+				...(typeof safe.limit === "number" && Number.isFinite(safe.limit) ? { limit: safe.limit } : {}),
+			});
+		},
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LIST_HUMAN_REQUESTS,
+		async (
+			_event,
+			options?: {
+				botId?: string;
+				status?:
+					| "pending"
+					| "fulfilled"
+					| "declined"
+					| "expired"
+					| readonly ("pending" | "fulfilled" | "declined" | "expired")[];
+				limit?: number;
+			},
+		) => (await requireLocalBots()).listHumanRequests(options),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_FULFILL_HUMAN_REQUEST,
+		async (_event, id: string, input: { secretValue?: string; note?: string }) => {
+			if (typeof id !== "string" || !id.trim()) {
+				return { ok: false, error: "Human request id is required." };
+			}
+			const safeInput = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+			return (await requireLocalBots()).fulfillHumanRequest(id.trim(), {
+				...(typeof safeInput.secretValue === "string" ? { secretValue: safeInput.secretValue } : {}),
+				...(typeof safeInput.note === "string" ? { note: safeInput.note } : {}),
+			});
+		},
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DECLINE_HUMAN_REQUEST, async (_event, id: string, note?: string) => {
+		if (typeof id !== "string" || !id.trim()) {
+			return { ok: false, error: "Human request id is required." };
+		}
+		return (await requireLocalBots()).declineHumanRequest(id.trim(), typeof note === "string" ? note : undefined);
+	});
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_VAULT_SECRETS, async () =>
+		(await requireLocalBots()).listVaultSecrets(),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_SET_VAULT_SECRET,
+		async (_event, keyName: string, value: string, meta?: { description?: string; scope?: string }) => {
+			if (typeof keyName !== "string" || !keyName.trim()) {
+				return { ok: false, error: "Secret key name is required." };
+			}
+			if (typeof value !== "string") {
+				return { ok: false, error: "Secret value must be a string." };
+			}
+			const safeMeta =
+				meta && typeof meta === "object" && !Array.isArray(meta)
+					? {
+							...(typeof meta.description === "string" ? { description: meta.description } : {}),
+							...(typeof meta.scope === "string" ? { scope: meta.scope } : {}),
+						}
+					: undefined;
+			return (await requireLocalBots()).setVaultSecret(keyName.trim(), value, safeMeta);
+		},
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DELETE_VAULT_SECRET, async (_event, keyName: string) => {
+		if (typeof keyName !== "string" || !keyName.trim()) {
+			return { ok: false, error: "Secret key name is required." };
+		}
+		return (await requireLocalBots()).deleteVaultSecret(keyName.trim());
+	});
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_BRAIN_FILES, async () => (await requireLocalBots()).listBrainFiles());
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_READ_BRAIN_FILE, async (_event, relPath: string) =>
+		(await requireLocalBots()).readBrainFile(relPath),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WRITE_BRAIN_FILE, async (_event, relPath: string, content: string, options) =>
+		(await requireLocalBots()).writeBrainFile(relPath, content, options),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_BRAIN_COMMITS, async (_event, limit?: number) =>
+		(await requireLocalBots()).listBrainCommits(limit),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DIFF_BRAIN_COMMIT, async (_event, sha: string) =>
+		(await requireLocalBots()).diffBrainCommit(sha),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_REVERT_BRAIN_COMMIT, async (_event, sha: string) =>
+		(await requireLocalBots()).revertBrainCommit(sha),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_GET_EXECUTIVE_SETTINGS, async () =>
+		(await requireLocalBots()).getExecutiveSettings(),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_EXECUTIVE_SETTINGS, async (_event, patch) =>
+		(await requireLocalBots()).updateExecutiveSettings(patch),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_GET_ACTIVITY_HEALTH, async () =>
+		(await requireLocalBots()).getActivityHealth(),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_QUERY_ACTIVITY_DIGEST, async (_event, options) =>
+		(await requireLocalBots()).queryActivityDigest(options),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_TEST_MESSAGING_CHANNEL, async (_event, config) =>
+		(await requireLocalBots()).testMessagingChannel(config),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_GET_CHANNEL_STATUSES, async () =>
+		(await requireLocalBots()).getChannelStatuses(),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_COMPANION_NODES, async () =>
+		(await requireLocalBots()).listCompanionNodes(),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_GET_COMPANION_STATUS, async () =>
+		(await requireLocalBots()).getCompanionStatus(),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CONNECT_COMPANION_BRIDGE, async (_event, config) =>
+		(await requireLocalBots()).connectCompanionBridge(config),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_SYNC_COMPANION_NOW, async () =>
+		(await requireLocalBots()).syncCompanionNow(),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_TRIGGER_BACKGROUND_TRACK,
+		async (_event, botId: string, track: "heartbeat" | "sleep_dream" | "proactive_exec" | "weekly_evolution") =>
+			(await requireLocalBots()).triggerBackgroundTrack(botId, track),
 	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_DOCKER_STATUS, async () => {
 		const docker = await resolveLocalDocker();
@@ -2142,7 +2362,18 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 					typeof payload.route.id === "string" &&
 					payload.route.id
 				) {
-					targetWin.webContents.send(IPC_EVENTS.BOT_OPEN_TARGET, payload.route);
+					const drawer =
+						payload.route.drawer === "inbox" ||
+						payload.route.drawer === "briefings" ||
+						payload.route.drawer === "brain"
+							? payload.route.drawer
+							: undefined;
+					const targetRoute: BotOpenTarget = {
+						kind: payload.route.kind,
+						id: payload.route.id,
+						...(drawer ? { drawer } : {}),
+					};
+					targetWin.webContents.send(IPC_EVENTS.BOT_OPEN_TARGET, targetRoute);
 				}
 			});
 			notification.show();

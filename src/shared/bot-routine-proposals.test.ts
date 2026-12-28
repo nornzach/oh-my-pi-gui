@@ -108,4 +108,99 @@ describe("bot-routine-proposals validation", () => {
 		);
 		expect(proposal).toMatchObject({ action: "resume", routineId: paused.id, enabled: true });
 	});
+
+	it("validates executive routine metadata (mode, suppressNoop, precheckCommand, model, gateModel, misfirePolicy, track) and Chief targetBotId", () => {
+		const subRoutine = makeRoutine("sub-r1", { botId: "sub-bot-1", name: "Watcher Patrol" });
+		const store = makeStore([subRoutine]);
+
+		const created = prepareRoutineProposal(
+			{
+				action: "create",
+				target_bot_id: "sub-bot-1",
+				name: "Nightly Dream",
+				instructions: "Consolidate memory.",
+				schedule_type: "daily",
+				time: "03:00",
+				timezone: "UTC",
+				mode: "heartbeat",
+				suppress_noop: true,
+				precheck_command: "git status --porcelain",
+				model: "anthropic/claude-sonnet-4",
+				gate_model: "anthropic/claude-haiku-4",
+				misfire_policy: "fire_once",
+				track: "sleep_dream",
+			},
+			store,
+			"chief",
+			"run-9",
+			NOW,
+		);
+		expect(created).toMatchObject({
+			botId: "sub-bot-1",
+			targetBotId: "sub-bot-1",
+			mode: "heartbeat",
+			suppressNoop: true,
+			precheckCommand: "git status --porcelain",
+			model: "anthropic/claude-sonnet-4",
+			gateModel: "anthropic/claude-haiku-4",
+			misfirePolicy: "fire_once",
+			track: "sleep_dream",
+		});
+
+		// Non-Chief cannot target another bot when allowTargetBot is false.
+		expect(() =>
+			prepareRoutineProposal(
+				{
+					action: "pause",
+					target_bot_id: "sub-bot-1",
+					routine_id: "sub-r1",
+				},
+				store,
+				"other-sub",
+				"run-10",
+				NOW,
+				{ allowTargetBot: false },
+			),
+		).toThrow(/Chief/i);
+
+		// Metadata-only update succeeds without requiring prompt/schedule changes.
+		const updated = prepareRoutineProposal(
+			{
+				action: "update",
+				target_bot_id: "sub-bot-1",
+				routine_id: "sub-r1",
+				mode: "heartbeat",
+				suppressNoop: true,
+				track: "heartbeat",
+			},
+			store,
+			"chief",
+			"run-11",
+			NOW,
+		);
+		expect(updated).toMatchObject({
+			botId: "sub-bot-1",
+			routineId: "sub-r1",
+			mode: "heartbeat",
+			suppressNoop: true,
+			track: "heartbeat",
+		});
+
+		// Invalid track or mode is rejected.
+		expect(() =>
+			prepareRoutineProposal(
+				{
+					action: "create",
+					instructions: "Run",
+					schedule_type: "interval",
+					every_minutes: 30,
+					track: "unknown_track",
+				},
+				store,
+				"chief",
+				"run-12",
+				NOW,
+			),
+		).toThrow(/track/i);
+	});
 });

@@ -175,9 +175,10 @@ describe("BotSettingsPanel", () => {
 		expect(onDirtyChange).not.toHaveBeenCalledWith(true);
 	});
 
-	it("ignores stale save completion when switching bots mid-save and closes prompt editor modal on bot switch", async () => {
+	it("ignores stale save completion when switching bots mid-save, closes prompt editor modal on bot switch, and hides raw instructions/presets/trust-zone on Chief", async () => {
 		const saveDeferred = Promise.withResolvers<BotProfile>();
 		const updateBot = vi.fn(() => saveDeferred.promise);
+		const onDirtyChange = vi.fn();
 		useBotHostStore.setState({
 			hostMode: "local",
 			connected: true,
@@ -186,12 +187,13 @@ describe("BotSettingsPanel", () => {
 			updateBot,
 		});
 
-		await mount(<BotSettingsPanel activeBot={BOT_A} activeGroup={null} />);
+		await mount(<BotSettingsPanel activeBot={BOT_B} activeGroup={null} onDirtyChange={onDirtyChange} />);
 
-		// Open expanded prompt editor modal on Bot A
+		// Open expanded prompt editor modal on custom worker Bot B
 		const expandBtn = Array.from(document.querySelectorAll("button")).find(btn =>
 			btn.textContent?.includes("Expand"),
 		);
+		expect(expandBtn).toBeDefined();
 		await act(async () => {
 			expandBtn?.click();
 		});
@@ -207,17 +209,40 @@ describe("BotSettingsPanel", () => {
 		});
 		expect(updateBot).toHaveBeenCalledTimes(1);
 
-		// Switch activeBot to Bot B while Bot A's save is still in flight
-		await rerender(<BotSettingsPanel activeBot={BOT_B} activeGroup={null} />);
+		// Switch activeBot to Chief (BOT_A, isMain: true) while Bot B's save is still in flight
+		await rerender(<BotSettingsPanel activeBot={BOT_A} activeGroup={null} onDirtyChange={onDirtyChange} />);
 		expect(document.querySelector('[role="dialog"]')).toBeNull();
 
-		// Resolve Bot A's save after switching -> must NOT clobber Bot B's name input!
+		// Resolve Bot B's save after switching -> must NOT clobber Chief's name input!
 		await act(async () => {
-			saveDeferred.resolve({ ...BOT_A, name: "Alpha Updated" });
+			saveDeferred.resolve({ ...BOT_B, name: "Beta Updated" });
 			await saveDeferred.promise;
 		});
 		const nameInput = document.querySelector<HTMLInputElement>("input");
-		expect(nameInput?.value).toBe("Beta");
+		expect(nameInput?.value).toBe("Alpha");
+
+		// Chief (isMain: true) hides raw instructions textarea, role presets, and trust-zone selector, showing autonomous note instead.
+		expect(document.querySelector("textarea")).toBeNull();
+		expect(document.querySelector("[data-bot-role-presets]")).toBeNull();
+		expect(document.querySelector("[data-bot-trust-zone]")).toBeNull();
+		expect(document.querySelector("[data-chief-autonomous-note]")).not.toBeNull();
+		expect(document.body.textContent).not.toContain("Unsaved");
+
+		// Saving Chief preserves its internal instructions untouched.
+		updateBot.mockClear();
+		const chiefSaveBtn = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(
+			btn => btn.textContent?.trim() === "Save",
+		);
+		await act(async () => {
+			chiefSaveBtn?.click();
+		});
+		expect(updateBot).toHaveBeenCalledWith(
+			BOT_A.id,
+			expect.objectContaining({
+				instructions: BOT_A.instructions,
+				trustZone: "privileged",
+			}),
+		);
 	});
 
 	it("guards Delete Bot ConfirmDialog against rapid double-confirm and disables Save/Delete when remote disconnected", async () => {

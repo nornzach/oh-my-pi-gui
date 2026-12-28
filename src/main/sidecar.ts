@@ -196,6 +196,8 @@ export interface SidecarOptions {
 	stopTimeoutMs?: number;
 	/** Timeout in ms for startup handshake RPCs (defaults to 45s). */
 	handshakeTimeoutMs?: number;
+	/** Optional extra environment variables merged into the spawned sidecar process env (e.g. referenced Vault MCP secrets). */
+	extraEnv?: Record<string, string>;
 }
 
 /** One crash-loop step, as handed to `reportFailure`. */
@@ -464,6 +466,7 @@ export class SidecarManager extends EventEmitter {
 					// proxy env) keeps precedence over rc-file proxy exports.
 					...this.#shellEnvVars,
 					...this.#proxyEnvVars,
+					...(this.#options.extraEnv ?? {}),
 					PI_RPC_EMIT_TITLE: "1",
 					PI_NO_PTY: "1",
 					PI_NOTIFICATIONS: "off",

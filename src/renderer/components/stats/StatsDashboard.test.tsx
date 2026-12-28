@@ -19,6 +19,7 @@ vi.mock("react-chartjs-2", () => ({
 	Pie: ({ data }: { data: unknown }) => <div data-chart="pie" data-payload={JSON.stringify(data)} />,
 }));
 
+import { CostsRoute } from "./CostsRoute";
 import { GainRoute } from "./GainRoute";
 import { ModelsRoute } from "./ModelsRoute";
 import { OverviewRoute } from "./OverviewRoute";
@@ -455,5 +456,334 @@ describe("StatsDashboard sync guard and unmount cleanup", () => {
 		});
 		await flush();
 		expect((document.body.querySelector("#gain-project") as HTMLSelectElement | null)?.value).toBe("alpha");
+	});
+
+	it("merges local bot token/cost usage into Overview by default and supports All / Sessions / Local Bots scope switching", async () => {
+		const now = Date.now();
+		(window as unknown as { omp: unknown }).omp = {
+			stats: {
+				fetch: async (path: string) => {
+					if (path === "/api/sync" || path === "/api/status") {
+						return {
+							sync: { phase: "idle", current: 0, total: 1, processed: 1, lastSyncedAt: now, error: null },
+						};
+					}
+					if (path === "/api/stats/overview") {
+						const overview: OverviewData = {
+							overall: {
+								totalRequests: 4,
+								successfulRequests: 4,
+								failedRequests: 0,
+								errorRate: 0,
+								totalInputTokens: 2_000,
+								totalOutputTokens: 500,
+								totalCacheReadTokens: 1_000,
+								totalCacheWriteTokens: 0,
+								cacheRate: 1_000 / 3_000,
+								totalCost: 0.2,
+								avgDuration: 500,
+								avgTtft: 100,
+								avgTokensPerSecond: 50,
+							},
+							byAgentType: [
+								{
+									agentType: "main",
+									totalRequests: 4,
+									totalInputTokens: 2_000,
+									totalOutputTokens: 500,
+									totalCacheReadTokens: 1_000,
+									totalCacheWriteTokens: 0,
+									totalCost: 0.2,
+								},
+							],
+							timeSeries: [{ timestamp: now - 60_000, requests: 4, errors: 0, tokens: 3_500, cost: 0.2 }],
+						};
+						return overview;
+					}
+					return null;
+				},
+			},
+			bots: {
+				listUsageRuns: async () => [
+					{
+						id: "bot-run-1",
+						botId: "chief-local",
+						botName: "Chief",
+						botIsMain: true,
+						source: "local",
+						trigger: "routine",
+						state: "succeeded",
+						routineName: "Heartbeat",
+						routineTrack: "heartbeat",
+						createdAt: now - 30_000,
+						startedAt: now - 30_000,
+						endedAt: now - 20_000,
+						error: null,
+						model: "claude-sonnet-4-6",
+						provider: "anthropic",
+						inputTokens: 1_500,
+						outputTokens: 500,
+						cacheReadTokens: 3_000,
+						cacheWriteTokens: 0,
+						costUsd: 0.3,
+						turns: 2,
+					},
+				],
+			},
+		};
+
+		await mount(<StatsDashboard onClose={() => {}} open />);
+
+		// Default "All" scope merges both main sessions ($0.20) and local bot ($0.30) -> $0.50 & shows Bot (Local) · Chief!
+		expect(document.body.textContent).toContain("Bot (Local) · Chief");
+		expect(document.body.textContent).toContain("$0.50");
+
+		// Switch to "Sessions" -> hides local bot row and shows session-only $0.20!
+		const sessionsBtn = [...document.body.querySelectorAll("button")].find(b => b.textContent?.trim() === "Sessions");
+		expect(sessionsBtn).toBeDefined();
+		await act(async () => {
+			reactProps(sessionsBtn ?? null).onClick?.({});
+		});
+		await flush();
+		expect(document.body.textContent).not.toContain("Bot (Local) · Chief");
+		expect(document.body.textContent).toContain("$0.20");
+
+		// Switch to "Local Bots" -> isolates local bot row and shows $0.30!
+		const localBotsBtn = [...document.body.querySelectorAll("button")].find(
+			b => b.textContent?.trim() === "Local Bots",
+		);
+		expect(localBotsBtn).toBeDefined();
+		await act(async () => {
+			reactProps(localBotsBtn ?? null).onClick?.({});
+		});
+		await flush();
+		expect(document.body.textContent).toContain("Bot (Local) · Chief");
+		expect(document.body.textContent).toContain("$0.30");
+	});
+
+	it("hides source-scope pills and shows sessions-only copy on non-bot-aware tabs (Gain / Tools)", async () => {
+		const now = Date.now();
+		(window as unknown as { omp: unknown }).omp = {
+			stats: {
+				fetch: async (path: string) => {
+					if (path === "/api/sync" || path === "/api/status") {
+						return {
+							sync: { phase: "idle", current: 0, total: 1, processed: 1, lastSyncedAt: now, error: null },
+						};
+					}
+					if (path === "/api/stats/gain") {
+						return {
+							overall: {
+								savedTokens: 100,
+								savedBytes: 200,
+								hits: 1,
+								outputBytes: 100,
+								originalBytes: 300,
+								reductionPercent: 66,
+							},
+							bySource: {},
+							timeSeries: [],
+							project: null,
+							projects: [],
+						};
+					}
+					if (path === "/api/stats/tools") {
+						return { byTool: [], byToolModel: [], toolSeries: [] };
+					}
+					return {
+						overall: {
+							totalRequests: 1,
+							successfulRequests: 1,
+							failedRequests: 0,
+							errorRate: 0,
+							totalInputTokens: 10,
+							totalOutputTokens: 10,
+							totalCacheReadTokens: 0,
+							totalCacheWriteTokens: 0,
+							cacheRate: 0,
+							totalCost: 0.01,
+							avgDuration: 100,
+							avgTtft: null,
+							avgTokensPerSecond: null,
+						},
+						byAgentType: [],
+						timeSeries: [],
+					};
+				},
+			},
+			bots: { listUsageRuns: async () => [] },
+		};
+
+		await mount(<StatsDashboard onClose={() => {}} open />);
+
+		// Select "Local Bots" on Overview first, then switch to Gain and Tools.
+		const localBotsBtn = [...document.body.querySelectorAll("button")].find(
+			b => b.textContent?.trim() === "Local Bots",
+		);
+		expect(localBotsBtn).toBeDefined();
+		await act(async () => {
+			reactProps(localBotsBtn ?? null).onClick?.({});
+		});
+		await flush();
+		expect(document.body.textContent).toContain("Local bots · 24h");
+
+		for (const tabLabel of ["Gain", "Tools"]) {
+			const tab = [...document.body.querySelectorAll("nav button")].find(b => b.textContent?.trim() === tabLabel);
+			expect(tab).toBeDefined();
+			await act(async () => {
+				reactProps(tab ?? null).onClick?.({});
+			});
+			await flush();
+			// Source scope filter group must be hidden and replaced with sessions-only note + scope text.
+			expect(document.body.querySelector('[aria-label="Stats source filter"]')).toBeNull();
+			expect(document.body.textContent).toContain("Session-only view (bot runs are not tracked in this tab)");
+			expect(document.body.textContent).toContain("Local indexed history · 24h · across projects and sessions");
+			expect(document.body.textContent).not.toContain("Local bots · 24h");
+		}
+	});
+
+	it("renders — for output/cache cost in CostsRoute botOnly and omits empty throughput chart in ModelsRoute botOnly", async () => {
+		const now = Date.now();
+		setFetch(async () => ({ costSeries: [] }));
+		const botRuns = [
+			{
+				id: "cost-run-1",
+				botId: "chief-1",
+				botName: "Chief",
+				botIsMain: true,
+				source: "local" as const,
+				trigger: "message" as const,
+				state: "succeeded" as const,
+				routineName: null,
+				routineTrack: null,
+				createdAt: now - 60_000,
+				startedAt: now - 60_000,
+				endedAt: now - 50_000,
+				error: null,
+				model: "claude-sonnet-4-6",
+				provider: "anthropic",
+				inputTokens: 1_000,
+				outputTokens: 500,
+				cacheReadTokens: 0,
+				cacheWriteTokens: 0,
+				costUsd: 0.45,
+				turns: 3,
+			},
+		];
+
+		await mount(<CostsRoute botRuns={botRuns} range="24h" refreshKey={0} scope="local-bots" />);
+		expect(container.textContent).toContain("$0.45");
+		// Output cost and cache cost cards render em-dash instead of misleading $0.00.
+		const dashes = (container.textContent ?? "").match(/—/g) ?? [];
+		expect(dashes.length).toBeGreaterThanOrEqual(2);
+		expect(container.textContent).not.toContain("$0.00");
+
+		await act(async () => root.unmount());
+		container.remove();
+
+		// ModelsRoute in botOnly omits the empty throughput Line chart and shows only the requests Bar chart.
+		setFetch(async () => ({ byModel: [], modelSeries: [], modelPerformanceSeries: [] }));
+		await mount(<ModelsRoute botRuns={botRuns} range="24h" refreshKey={0} scope="local-bots" />);
+		expect(container.querySelector('[data-chart="bar"]')).not.toBeNull();
+		expect(container.querySelector('[data-chart="line"]')).toBeNull();
+	});
+
+	it("refreshes bots on Sync even when omp stats fails, and surfaces partial warning / remote unreachable states", async () => {
+		const now = Date.now();
+		let botCalls = 0;
+		let failStats = true;
+		(window as unknown as { omp: unknown }).omp = {
+			stats: {
+				fetch: async (path: string) => {
+					if (failStats) return { error: "stats server offline" };
+					if (path === "/api/sync" || path === "/api/status") {
+						return {
+							sync: { phase: "idle", current: 0, total: 1, processed: 0, lastSyncedAt: now, error: null },
+						};
+					}
+					return null;
+				},
+			},
+			bots: {
+				listUsageRuns: async () => {
+					botCalls += 1;
+					return [
+						{
+							id: `run-${botCalls}`,
+							botId: "chief-1",
+							botName: "Chief",
+							botIsMain: true,
+							source: "local",
+							trigger: "message",
+							state: "succeeded",
+							routineName: null,
+							routineTrack: null,
+							createdAt: now - 30_000,
+							startedAt: now - 30_000,
+							endedAt: now - 20_000,
+							error: null,
+							model: "claude-sonnet-4-6",
+							provider: "anthropic",
+							inputTokens: 1_000,
+							outputTokens: 200,
+							cacheReadTokens: 0,
+							cacheWriteTokens: 0,
+							costUsd: botCalls * 0.25,
+							turns: 1,
+						},
+					];
+				},
+			},
+		};
+
+		await mount(<StatsDashboard onClose={() => {}} open />);
+		// In "All" scope, bot data renders while the non-blocking partial warning banner still reports the omp stats failure.
+		expect(document.body.textContent).toContain("Bot (Local) · Chief");
+		expect(document.body.textContent).toContain("stats server offline");
+
+		const callsBeforeManualSync = botCalls;
+		const syncBtn = [...document.body.querySelectorAll("button")].find(b => b.textContent?.trim() === "Sync");
+		expect(syncBtn).toBeDefined();
+		await act(async () => {
+			reactProps(syncBtn ?? null).onClick?.({});
+		});
+		await flush();
+		expect(botCalls).toBeGreaterThan(callsBeforeManualSync);
+
+		// In "Local Bots" scope, Sync refreshes bots directly without showing a stats-sync error toast.
+		useToastStore.setState({ toasts: [] });
+		const localBotsBtn = [...document.body.querySelectorAll("button")].find(
+			b => b.textContent?.trim() === "Local Bots",
+		);
+		await act(async () => {
+			reactProps(localBotsBtn ?? null).onClick?.({});
+		});
+		await flush();
+		const callsBeforeLocalSync = botCalls;
+		await act(async () => {
+			reactProps(syncBtn ?? null).onClick?.({});
+		});
+		await flush();
+		expect(botCalls).toBeGreaterThan(callsBeforeLocalSync);
+		expect(useToastStore.getState().toasts).toHaveLength(0);
+
+		await act(async () => root.unmount());
+		container.remove();
+
+		// OverviewRoute on remote-bots shows remoteUnreachable when configured remote host is unreachable.
+		failStats = false;
+		setFetch(async () => null);
+		await mount(
+			<OverviewRoute
+				botLoading={false}
+				botRuns={[]}
+				hasRemoteConfigured
+				range="24h"
+				refreshKey={0}
+				remoteReachable={false}
+				scope="remote-bots"
+			/>,
+		);
+		expect(container.textContent).toContain("Remote bot host is currently unreachable.");
 	});
 });

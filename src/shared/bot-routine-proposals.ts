@@ -1,4 +1,11 @@
-import type { BotRoutine, BotRoutineProposal, BotRoutineProposalAction } from "./bot-protocol";
+import type {
+	BotRoutine,
+	BotRoutineMisfirePolicy,
+	BotRoutineMode,
+	BotRoutineProposal,
+	BotRoutineProposalAction,
+	BotRoutineTrack,
+} from "./bot-protocol";
 import { isValidCalendarDatePrefix, isValidTimeZone, nextFireAfter, parseCron, scheduleProblem } from "./schedule";
 import type { TaskSchedule } from "./scheduler-types";
 
@@ -11,6 +18,8 @@ export interface BotRoutineToolInput {
 	action?: unknown;
 	routine_id?: unknown;
 	routine_name?: unknown;
+	target_bot_id?: unknown;
+	targetBotId?: unknown;
 	name?: unknown;
 	instructions?: unknown;
 	schedule_type?: unknown;
@@ -22,6 +31,22 @@ export interface BotRoutineToolInput {
 	time?: unknown;
 	weekdays?: unknown;
 	enabled?: unknown;
+	mode?: unknown;
+	suppress_noop?: unknown;
+	suppressNoop?: unknown;
+	precheck_command?: unknown;
+	precheckCommand?: unknown;
+	model?: unknown;
+	gate_model?: unknown;
+	gateModel?: unknown;
+	misfire_policy?: unknown;
+	misfirePolicy?: unknown;
+	track?: unknown;
+}
+
+export interface PrepareRoutineProposalOptions {
+	/** When false, cross-bot targeting via `target_bot_id` / `targetBotId` is rejected. Defaults to true. */
+	allowTargetBot?: boolean;
 }
 
 export type PreparedRoutineProposal = Omit<
@@ -50,6 +75,15 @@ const WEEKDAYS: Record<string, number> = {
 };
 
 const ACTIONS = new Set<BotRoutineProposalAction>(["create", "update", "pause", "resume", "delete", "run_now"]);
+const ROUTINE_MODES = new Set<BotRoutineMode>(["full", "heartbeat"]);
+const MISFIRE_POLICIES = new Set<BotRoutineMisfirePolicy>(["skip", "fire_once"]);
+const ROUTINE_TRACKS = new Set<BotRoutineTrack>([
+	"heartbeat",
+	"sleep_dream",
+	"proactive_exec",
+	"weekly_evolution",
+	"custom",
+]);
 const SCHEDULE_KEYS = [
 	"schedule_type",
 	"at",
@@ -82,6 +116,57 @@ function text(value: unknown, field: string, max: number, required = true): stri
 function bool(value: unknown, field: string): boolean {
 	if (typeof value !== "boolean") throw new Error(`${field} must be true or false.`);
 	return value;
+}
+
+function optionalMode(value: unknown): BotRoutineMode | undefined {
+	if (value === undefined) return undefined;
+	const raw = text(value, "mode", 20);
+	if (!ROUTINE_MODES.has(raw as BotRoutineMode)) {
+		throw new Error("mode must be 'full' or 'heartbeat'.");
+	}
+	return raw as BotRoutineMode;
+}
+
+function optionalMisfirePolicy(value: unknown): BotRoutineMisfirePolicy | undefined {
+	if (value === undefined) return undefined;
+	const raw = text(value, "misfire_policy", 20);
+	if (!MISFIRE_POLICIES.has(raw as BotRoutineMisfirePolicy)) {
+		throw new Error("misfire_policy must be 'skip' or 'fire_once'.");
+	}
+	return raw as BotRoutineMisfirePolicy;
+}
+
+function optionalTrack(value: unknown): BotRoutineTrack | undefined {
+	if (value === undefined) return undefined;
+	const raw = text(value, "track", 32);
+	if (!ROUTINE_TRACKS.has(raw as BotRoutineTrack)) {
+		throw new Error("track must be heartbeat, sleep_dream, proactive_exec, weekly_evolution, or custom.");
+	}
+	return raw as BotRoutineTrack;
+}
+
+function optionalSingleLineNullable(value: unknown, field: string, max: number): string | null | undefined {
+	if (value === undefined) return undefined;
+	if (value === null) return null;
+	if (typeof value !== "string") throw new Error(`${field} must be text or null.`);
+	const trimmed = value.trim();
+	if (!trimmed) return null;
+	if (trimmed.length > max || /[\r\n]/.test(trimmed)) {
+		throw new Error(`${field} must be a single line of ${max} characters or fewer.`);
+	}
+	return trimmed;
+}
+
+function optionalCommandNullable(value: unknown, field: string, max: number): string | null | undefined {
+	if (value === undefined) return undefined;
+	if (value === null) return null;
+	if (typeof value !== "string") throw new Error(`${field} must be text or null.`);
+	const trimmed = value.trim();
+	if (!trimmed) return null;
+	if (trimmed.length > max) {
+		throw new Error(`${field} must be ${max.toLocaleString("en-US")} characters or fewer.`);
+	}
+	return trimmed;
 }
 
 const ISO_INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|([+-])(\d{2}):(\d{2}))$/i;
@@ -237,6 +322,7 @@ export function prepareRoutineProposal(
 	botId: string,
 	runId: string,
 	now = Date.now(),
+	options?: PrepareRoutineProposalOptions,
 ): PreparedRoutineProposal {
 	const input = record(value) as BotRoutineToolInput;
 	const action = text(input.action, "action", 20);
@@ -244,16 +330,38 @@ export function prepareRoutineProposal(
 		throw new Error("action must be create, update, pause, resume, delete, or run_now.");
 	}
 	const normalizedAction = action as BotRoutineProposalAction;
+
+	const rawTargetBot = input.target_bot_id !== undefined ? input.target_bot_id : input.targetBotId;
+	const requestedTargetBotId =
+		rawTargetBot === undefined || rawTargetBot === null ? undefined : text(rawTargetBot, "target_bot_id", 128);
+	if (requestedTargetBotId && requestedTargetBotId !== botId && options?.allowTargetBot === false) {
+		throw new Error("Only the Chief bot may manage routines for another bot.");
+	}
+	const effectiveBotId = requestedTargetBotId || botId;
+	const targetBotField = requestedTargetBotId ? { targetBotId: requestedTargetBotId } : {};
+
+	const mode = optionalMode(input.mode);
+	const rawSuppressNoop = input.suppress_noop !== undefined ? input.suppress_noop : input.suppressNoop;
+	const suppressNoop = rawSuppressNoop === undefined ? undefined : bool(rawSuppressNoop, "suppress_noop");
+	const rawPrecheck = input.precheck_command !== undefined ? input.precheck_command : input.precheckCommand;
+	const precheckCommand = optionalCommandNullable(rawPrecheck, "precheck_command", 2_000);
+	const model = optionalSingleLineNullable(input.model, "model", 160);
+	const rawGateModel = input.gate_model !== undefined ? input.gate_model : input.gateModel;
+	const gateModel = optionalSingleLineNullable(rawGateModel, "gate_model", 160);
+	const rawMisfire = input.misfire_policy !== undefined ? input.misfire_policy : input.misfirePolicy;
+	const misfirePolicy = optionalMisfirePolicy(rawMisfire);
+	const track = optionalTrack(input.track);
+
 	if (normalizedAction === "create") {
 		const instructions = text(input.instructions, "instructions", 20_000);
 		const name = input.name === undefined ? routineName(instructions) : text(input.name, "name", 80);
 		const schedule = normalizeSchedule(input, now);
 		const enabled = input.enabled === undefined ? true : bool(input.enabled, "enabled");
-		if (enabled && store.listRoutines(botId).filter(routine => routine.enabled).length >= 50) {
+		if (enabled && store.listRoutines(effectiveBotId).filter(routine => routine.enabled).length >= 50) {
 			throw new Error("This bot already has 50 enabled routines. Pause or delete one first.");
 		}
 		return {
-			botId,
+			botId: effectiveBotId,
 			runId,
 			action: normalizedAction,
 			routineId: null,
@@ -262,32 +370,63 @@ export function prepareRoutineProposal(
 			schedule,
 			enabled,
 			expectedUpdatedAt: null,
+			...targetBotField,
+			...(mode !== undefined ? { mode } : {}),
+			...(suppressNoop !== undefined ? { suppressNoop } : {}),
+			...(precheckCommand !== undefined ? { precheckCommand } : {}),
+			...(model !== undefined ? { model } : {}),
+			...(gateModel !== undefined ? { gateModel } : {}),
+			...(misfirePolicy !== undefined ? { misfirePolicy } : {}),
+			...(track !== undefined ? { track } : {}),
 		};
 	}
 
-	const current = ownedRoutine(store, botId, input);
+	const current = ownedRoutine(store, effectiveBotId, input);
 	if (normalizedAction === "update") {
 		const name = input.name === undefined ? current.name : text(input.name, "name", 80);
 		const prompt =
 			input.instructions === undefined ? current.prompt : text(input.instructions, "instructions", 20_000);
 		const schedule = hasSchedule(input) ? normalizeSchedule(input, now) : current.schedule;
 		const enabled = input.enabled === undefined ? current.enabled : bool(input.enabled, "enabled");
+
+		const nextMode = mode !== undefined ? mode : current.mode;
+		const nextSuppressNoop = suppressNoop !== undefined ? suppressNoop : current.suppressNoop;
+		const nextPrecheck = precheckCommand !== undefined ? precheckCommand : (current.precheckCommand ?? null);
+		const nextModel = model !== undefined ? model : (current.model ?? null);
+		const nextGateModel = gateModel !== undefined ? gateModel : (current.gateModel ?? null);
+		const nextMisfire = misfirePolicy !== undefined ? misfirePolicy : current.misfirePolicy;
+		const nextTrack = track !== undefined ? track : current.track;
+
+		const metadataChanged =
+			nextMode !== current.mode ||
+			nextSuppressNoop !== current.suppressNoop ||
+			nextPrecheck !== (current.precheckCommand ?? null) ||
+			nextModel !== (current.model ?? null) ||
+			nextGateModel !== (current.gateModel ?? null) ||
+			nextMisfire !== current.misfirePolicy ||
+			nextTrack !== current.track;
+
 		if (
 			name === current.name &&
 			prompt === current.prompt &&
 			schedule === current.schedule &&
-			enabled === current.enabled
+			enabled === current.enabled &&
+			!metadataChanged
 		) {
 			throw new Error("Choose at least one routine field to update.");
 		}
-		if (enabled && !current.enabled && store.listRoutines(botId).filter(routine => routine.enabled).length >= 50) {
+		if (
+			enabled &&
+			!current.enabled &&
+			store.listRoutines(effectiveBotId).filter(routine => routine.enabled).length >= 50
+		) {
 			throw new Error("This bot already has 50 enabled routines. Pause or delete one first.");
 		}
 		if (enabled && !hasSchedule(input) && nextFireAfter(schedule, now) === null) {
 			throw new Error("The schedule has no future run.");
 		}
 		return {
-			botId,
+			botId: effectiveBotId,
 			runId,
 			action: normalizedAction,
 			routineId: current.id,
@@ -296,11 +435,19 @@ export function prepareRoutineProposal(
 			schedule,
 			enabled,
 			expectedUpdatedAt: current.updatedAt,
+			...targetBotField,
+			...(mode !== undefined ? { mode: nextMode } : {}),
+			...(suppressNoop !== undefined ? { suppressNoop: nextSuppressNoop } : {}),
+			...(precheckCommand !== undefined ? { precheckCommand: nextPrecheck } : {}),
+			...(model !== undefined ? { model: nextModel } : {}),
+			...(gateModel !== undefined ? { gateModel: nextGateModel } : {}),
+			...(misfirePolicy !== undefined ? { misfirePolicy: nextMisfire } : {}),
+			...(track !== undefined ? { track: nextTrack } : {}),
 		};
 	}
 
 	if (normalizedAction === "resume") {
-		if (!current.enabled && store.listRoutines(botId).filter(routine => routine.enabled).length >= 50) {
+		if (!current.enabled && store.listRoutines(effectiveBotId).filter(routine => routine.enabled).length >= 50) {
 			throw new Error("This bot already has 50 enabled routines. Pause or delete one first.");
 		}
 		if (nextFireAfter(current.schedule, now) === null) {
@@ -309,7 +456,7 @@ export function prepareRoutineProposal(
 	}
 
 	return {
-		botId,
+		botId: effectiveBotId,
 		runId,
 		action: normalizedAction,
 		routineId: current.id,
@@ -318,5 +465,6 @@ export function prepareRoutineProposal(
 		schedule: current.schedule,
 		enabled: normalizedAction === "pause" ? false : normalizedAction === "resume" ? true : current.enabled,
 		expectedUpdatedAt: current.updatedAt,
+		...targetBotField,
 	};
 }

@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import {
+	BotExecutiveEngine,
 	BotMemoryEngine,
 	createNodeSqliteMemoryAdapter,
 	extractComplexRunTakeaway,
@@ -210,6 +211,627 @@ describe("BotMemoryEngine (FTS5 + 4-tier memory)", () => {
 			);
 			expect(parsed.requiresApproval).toBe(true);
 			expect(parsed.escalationReasons.some(r => /full-auto/i.test(r))).toBe(true);
+		} finally {
+			db.close();
+		}
+	});
+
+	it("migrates existing v1 bot_memories idempotently, raises content cap to 1600, and supports bi-temporal supersede & A-MEM links", () => {
+		const db = new DatabaseSync(":memory:");
+		try {
+			// Seed an existing v1 table without bi-temporal / A-MEM columns.
+			db.exec(`
+				CREATE TABLE bot_memories (
+					rowid_id INTEGER PRIMARY KEY AUTOINCREMENT,
+					id TEXT NOT NULL UNIQUE,
+					scope TEXT NOT NULL,
+					scope_id TEXT NOT NULL,
+					content TEXT NOT NULL,
+					kind TEXT NOT NULL DEFAULT 'fact',
+					pinned INTEGER NOT NULL DEFAULT 0,
+					author TEXT NOT NULL,
+					source_run_id TEXT,
+					created_at INTEGER NOT NULL,
+					updated_at INTEGER NOT NULL
+				);
+				INSERT INTO bot_memories(id, scope, scope_id, content, kind, pinned, author, source_run_id, created_at, updated_at)
+				VALUES ('legacy-1', 'user', 'global', 'Prefers dark mode in editor', 'preference', 1, 'user', NULL, 1000, 1000);
+			`);
+
+			const adapter = createNodeSqliteMemoryAdapter(db);
+			const engine = new BotMemoryEngine(adapter);
+			// Re-initializing a second time on the same DB must be 100% idempotent.
+			const engine2 = new BotMemoryEngine(adapter);
+			expect(engine2.get("legacy-1")?.content).toBe("Prefers dark mode in editor");
+
+			// Content cap raised from 600 to 1,600 chars.
+			const longText = "A".repeat(1_500);
+			const longMem = engine.add({
+				scope: "bot",
+				scopeId: "chief",
+				content: longText,
+				sourceKind: "sleep_compute",
+				trustLevel: "trusted_local",
+				confidence: 0.9,
+				keywords: ["architecture", "longform"],
+			}).item;
+			expect(longMem.content.length).toBe(1_500);
+			expect(longMem.sourceKind).toBe("sleep_compute");
+			expect(longMem.trustLevel).toBe("trusted_local");
+			expect(longMem.confidence).toBe(0.9);
+			expect(longMem.keywords).toEqual(["architecture", "longform"]);
+
+			// Bi-temporal supersede invalidates old entry and excludes it by default.
+			const { oldItem, newItem } = engine.supersede(
+				"legacy-1",
+				{
+					content: "Prefers solarized light mode during daytime",
+					sourceKind: "chat",
+					sourceRef: "msg-42",
+				},
+				5_000,
+			);
+			expect(oldItem.invalidatedAt).toBe(new Date(5_000).toISOString());
+			expect(newItem.supersedesId).toBe("legacy-1");
+			expect(newItem.invalidatedAt).toBeNull();
+			expect(newItem.pinned).toBe(true); // inherited from old pinned row
+
+			const userScope = [{ scope: "user" as const, scopeId: "global" }];
+			const activeList = engine.list({ scope: "user", scopeId: "global" });
+			expect(activeList.map(m => m.id)).toEqual([newItem.id]);
+
+			const allList = engine.list({ scope: "user", scopeId: "global", includeInvalidated: true });
+			expect(allList.map(m => m.id).sort()).toEqual(["legacy-1", newItem.id].sort());
+
+			const searchActive = engine.search(userScope, "dark mode");
+			expect(searchActive.some(m => m.id === "legacy-1")).toBe(false);
+			const searchAll = engine.search(userScope, "dark mode", 10, 6_000, { includeInvalidated: true });
+			expect(searchAll.some(m => m.id === "legacy-1")).toBe(true);
+
+			// A-MEM bidirectional links + 1-hop searchWithLinks respecting scope isolation.
+			const noteA = engine.add({
+				scope: "user",
+				scopeId: "global",
+				content: "Database migrations use WAL journal mode",
+				keywords: ["sqlite", "wal"],
+			}).item;
+			const noteB = engine.add({
+				scope: "team",
+				scopeId: "global",
+				content: "Never run VACUUM concurrently during backup snapshots",
+				keywords: ["backup", "vacuum"],
+			}).item;
+			const privateOtherBot = engine.add({
+				scope: "bot",
+				scopeId: "other-bot",
+				content: "Secret bot-only cache policy",
+			}).item;
+
+			expect(engine.linkMemories(noteA.id, noteB.id, 7_000)).toBe(true);
+			expect(engine.linkMemories(noteA.id, privateOtherBot.id, 7_000)).toBe(true);
+			expect(engine.linkMemories(noteA.id, noteA.id)).toBe(false);
+			expect(engine.get(noteA.id)?.links).toContain(noteB.id);
+			expect(engine.get(noteB.id)?.links).toContain(noteA.id);
+
+			const graphHits = engine.searchWithLinks(
+				"WAL journal",
+				[
+					{ scope: "user", scopeId: "global" },
+					{ scope: "team", scopeId: "global" },
+				],
+				5,
+				8_000,
+			);
+			expect(graphHits.direct.map(m => m.id)).toContain(noteA.id);
+			expect(graphHits.linked.map(m => m.id)).toContain(noteB.id);
+			// Linked memory from an unauthorized bot scope MUST NOT leak.
+			expect(graphHits.linked.map(m => m.id)).not.toContain(privateOtherBot.id);
+			expect(graphHits.items.length).toBe(graphHits.direct.length + graphHits.linked.length);
+		} finally {
+			db.close();
+		}
+	});
+
+	it("manages open loops, inner thoughts, briefings, implicit feedback weights, deferred approvals, skill stats, and watermarks", () => {
+		const { db, engine } = createEngine();
+		try {
+			const now = 1_750_000_000_000;
+			// Standalone BotExecutiveEngine also shares the exact same SQL adapter cleanly.
+			const exec = new BotExecutiveEngine(createNodeSqliteMemoryAdapter(db));
+
+			// 1. Open Loops
+			const loop1 = engine.addOpenLoop(
+				{
+					botId: "chief",
+					topic: "Track Letta Sleep-Time Compute benchmarks",
+					kind: "interest_watch",
+					summary: "Watch for follow-up implementation notes",
+					whyItMatters: "Informs T2 dream cycle design",
+					checkIntervalMin: 60,
+					salience: 0.85,
+				},
+				now,
+			);
+			expect(loop1.status).toBe("active");
+			expect(loop1.nextCheckAt).toBe(now + 60 * 60_000);
+			expect(engine.dueOpenLoops(now + 30 * 60_000, "chief")).toEqual([]);
+			expect(engine.dueOpenLoops(now + 65 * 60_000, "chief").map(l => l.id)).toEqual([loop1.id]);
+
+			const snoozed = engine.snoozeOpenLoop(loop1.id, 120, now + 65 * 60_000);
+			expect(snoozed?.status).toBe("snoozed");
+			expect(engine.dueOpenLoops(now + 100 * 60_000, "chief")).toEqual([]);
+			expect(engine.dueOpenLoops(now + 200 * 60_000, "chief").map(l => l.id)).toEqual([loop1.id]);
+
+			const resolved = engine.resolveOpenLoop(loop1.id, "Benchmark paper summarized", now + 210 * 60_000);
+			expect(resolved?.status).toBe("resolved");
+			expect(resolved?.nextCheckAt).toBeNull();
+			expect(resolved?.lastSnapshot).toBe("Benchmark paper summarized");
+
+			// 2. Inner Thoughts + Expiration Decay
+			const t1 = engine.recordThought(
+				{
+					botId: "chief",
+					thought: "CI flakes on Windows ARM could be fixed by caching natives",
+					category: "speculative_idea",
+					salience: 0.9,
+					novelty: 0.8,
+					interruptCost: 0.2,
+					linkedLoopId: loop1.id,
+					expiresAt: now + 3_600_000,
+				},
+				now,
+			);
+			const t2 = engine.recordThought(
+				{
+					botId: "chief",
+					thought: "Old stale reminder",
+					category: "follow_up",
+					salience: 0.3,
+					expiresAt: now - 1_000,
+				},
+				now,
+			);
+			expect(engine.decayExpiredThoughts(now)).toBe(1);
+			expect(engine.getThought(t2.id)?.status).toBe("decayed");
+			expect(engine.listThoughts({ botId: "chief", status: "pending", minSalience: 0.5 }).map(t => t.id)).toEqual([
+				t1.id,
+			]);
+			expect(engine.updateThoughtStatus(t1.id, "acted")?.status).toBe("acted");
+
+			// 3. Briefings + Audio + Followup + Feedback Calibration
+			const briefing = engine.createBriefing(
+				{
+					botId: "chief",
+					tier: "proactive",
+					title: "Speculative fix ready for native cache",
+					summary: "Prototyper built and verified a cache key fix.",
+					bodyMd: "### Origin\nCI failed yesterday...",
+					speculativeBranch: "bot/speculative-native-cache",
+					speculativeRepoCwd: "/repo/oh-my-pi",
+					speculativeDiffSummary: "2 files changed, +42/-8",
+					speculativeTestsPassed: true,
+					openLoopId: loop1.id,
+					topicTags: ["ci", "native-cache"],
+				},
+				now,
+			);
+			expect(briefing.readAt).toBeNull();
+			expect(briefing.speculativeTestsPassed).toBe(true);
+			expect(engine.markBriefingRead(briefing.id, now + 5_000)?.readAt).toBe(now + 5_000);
+			expect(engine.setBriefingAudio(briefing.id, "UklGRg==", "audio/wav")?.audioMimeType).toBe("audio/wav");
+			expect(engine.setBriefingCuratedFollowup(briefing.id, "Check Linux AppImage too")?.curatedFollowup).toBe(
+				"Check Linux AppImage too",
+			);
+			expect(engine.rateBriefing(briefing.id, 1, now + 6_000, { recordFeedback: true })?.rating).toBe(1);
+
+			engine.recordFeedback({ briefingId: briefing.id, topicTags: ["ci"], signal: "merged_pr" }, now + 7_000);
+			engine.recordFeedback({ topicTags: ["crypto-news"], signal: "thumbs_down" }, now + 7_000);
+			engine.recordFeedback({ topicTags: ["crypto-news"], signal: "dismissed" }, now + 7_000);
+			engine.recordFeedback({ topicTags: ["crypto-news"], signal: "ignored_24h" }, now + 7_000);
+
+			const calibrated = exec.computeTopicWeights({ now: now + 8_000 });
+			expect(calibrated.sampleCount).toBe(5);
+			expect(calibrated.topicWeights.ci).toBeGreaterThan(1.2);
+			expect(calibrated.topicWeights.ci).toBeLessThanOrEqual(2.0);
+			expect(calibrated.topicWeights["crypto-news"]).toBeLessThan(0.8);
+			expect(calibrated.topicWeights["crypto-news"]).toBeGreaterThanOrEqual(0.25);
+			expect(calibrated.recommendedSalienceThreshold).toBeGreaterThanOrEqual(0.35);
+			expect(calibrated.recommendedSalienceThreshold).toBeLessThanOrEqual(0.85);
+
+			// 4. Deferred Approvals (with secret redaction)
+			const deferred = engine.enqueueDeferredApproval(
+				{
+					botId: "chief",
+					runId: "run-99",
+					title: "Push PR to external repo",
+					actionSummary: "gh pr create with speculative patch",
+					toolName: "bash",
+					argsJson: JSON.stringify({ command: "gh pr create", token: "ghp_123456789012345678901234567890" }),
+					riskCategory: "irreversible_external",
+					tainted: true,
+					provenance: "github:issue#123",
+					speculativeBranch: "bot/speculative-native-cache",
+				},
+				now,
+			);
+			expect(deferred.argsJson).not.toContain("ghp_1234567890");
+			expect(deferred.argsJson).toContain("[REDACTED]");
+			expect(engine.listDeferredApprovals({ status: "pending" }).map(d => d.id)).toEqual([deferred.id]);
+			const approved = engine.resolveDeferredApproval(deferred.id, "approved", "Looks great", now + 10_000);
+			expect(approved?.status).toBe("approved");
+			expect(approved?.resolvedAt).toBe(now + 10_000);
+
+			// 5. Skill Stats + auto-deprecation on chronic failures
+			for (let i = 0; i < 4; i++) engine.recordSkillUsage("flaky-deploy", "failure", now + i);
+			const stat4 = engine.recordSkillUsage("flaky-deploy", "success", now + 5);
+			expect(stat4.invocations).toBe(5);
+			expect(stat4.failures).toBe(4);
+			expect(stat4.deprecated).toBe(true);
+			expect(engine.listSkillStats({ includeDeprecated: false })).toEqual([]);
+			expect(engine.listSkillStats({ includeDeprecated: true }).length).toBe(1);
+
+			// 6. Activity Watermarks
+			expect(engine.getWatermark("orca")).toBeNull();
+			engine.setWatermark("orca", "2026-12-27T12:00:00Z", now);
+			expect(engine.getWatermark("orca")).toEqual({
+				source: "orca",
+				cursor: "2026-12-27T12:00:00Z",
+				updatedAt: now,
+			});
+		} finally {
+			db.close();
+		}
+	});
+
+	it("exports and applies bidirectional Local <-> Remote sync deltas with LWW and tombstone propagation", () => {
+		const local = createEngine();
+		const remote = createEngine();
+		try {
+			const t0 = Date.parse("2026-12-27T00:00:00Z");
+			const t1 = Date.parse("2026-12-27T01:00:00Z");
+			const t2 = Date.parse("2026-12-27T02:00:00Z");
+
+			const m1 = local.engine.add(
+				{
+					scope: "user",
+					scopeId: "global",
+					content: "User builds on macOS arm64",
+					keywords: ["mac"],
+				},
+				t1,
+			).item;
+			const loop = local.engine.addOpenLoop(
+				{
+					botId: "chief",
+					topic: "Monitor v2.0 release",
+					kind: "project_followup",
+				},
+				t1,
+			);
+
+			const deltaToRemote = local.engine.exportSyncDelta(new Date(t0).toISOString(), t1);
+			expect(deltaToRemote.memories.length).toBe(1);
+			expect(deltaToRemote.openLoops.length).toBe(1);
+
+			const apply1 = remote.engine.applySyncDelta(deltaToRemote);
+			expect(apply1.memoriesInserted).toBe(1);
+			expect(apply1.openLoopsInserted).toBe(1);
+			expect(remote.engine.get(m1.id)?.content).toBe("User builds on macOS arm64");
+			expect(remote.engine.getOpenLoop(loop.id)?.topic).toBe("Monitor v2.0 release");
+
+			// Remote supersedes m1 and resolves the open loop at t2, then syncs back to local.
+			const { newItem: m2 } = remote.engine.supersede(
+				m1.id,
+				{ content: "User builds on macOS arm64 + Linux CI" },
+				t2,
+			);
+			remote.engine.resolveOpenLoop(loop.id, "Released cleanly", t2);
+
+			const deltaToLocal = remote.engine.exportSyncDelta(new Date(t1).toISOString(), t2);
+			const apply2 = local.engine.applySyncDelta(deltaToLocal);
+			expect(apply2.memoriesInserted).toBe(1);
+			expect(apply2.memoriesUpdated).toBe(1);
+			expect(apply2.openLoopsUpdated).toBe(1);
+
+			// Old m1 is now invalidated locally as well, and new m2 is active.
+			expect(local.engine.get(m1.id)?.invalidatedAt).toBe(new Date(t2).toISOString());
+			expect(local.engine.get(m2.id)?.supersedesId).toBe(m1.id);
+			expect(local.engine.list({ scope: "user", scopeId: "global" }).map(m => m.id)).toEqual([m2.id]);
+			expect(local.engine.getOpenLoop(loop.id)?.status).toBe("resolved");
+		} finally {
+			local.db.close();
+			remote.db.close();
+		}
+	});
+
+	it("supports speculativeResolution migration, idempotent ignored_24h, atomic approval CAS, 256KB valid JSON args, custom baseline, memory IDs, and Chief UUID sync remapping", () => {
+		const db = new DatabaseSync(":memory:");
+		const remoteDb = new DatabaseSync(":memory:");
+		try {
+			// Seed pre-migration bot_briefings table without speculative_resolution column.
+			db.exec(`
+				CREATE TABLE bot_briefings (
+					id TEXT PRIMARY KEY,
+					bot_id TEXT NOT NULL,
+					tier TEXT NOT NULL DEFAULT 'digest',
+					title TEXT NOT NULL,
+					summary TEXT NOT NULL,
+					body_md TEXT NOT NULL,
+					artifact_html TEXT,
+					speculative_branch TEXT,
+					speculative_repo_cwd TEXT,
+					speculative_diff_summary TEXT,
+					speculative_tests_passed INTEGER,
+					audio_base64 TEXT,
+					audio_mime_type TEXT,
+					open_loop_id TEXT,
+					topic_tags_json TEXT NOT NULL DEFAULT '[]',
+					delivered_at INTEGER,
+					read_at INTEGER,
+					rating INTEGER NOT NULL DEFAULT 0,
+					curated_followup TEXT,
+					created_at INTEGER NOT NULL
+				);
+			`);
+
+			const engine = new BotMemoryEngine(createNodeSqliteMemoryAdapter(db));
+			const remote = new BotMemoryEngine(createNodeSqliteMemoryAdapter(remoteDb));
+			const now = 1_760_000_000_000;
+
+			// 1. clearBriefingSpeculativeBranch clears branch and persists speculativeResolution.
+			const b1 = engine.createBriefing(
+				{
+					botId: "mac-chief",
+					tier: "proactive",
+					title: "Speculative patch",
+					summary: "Ready to merge",
+					bodyMd: "Details",
+					speculativeBranch: "bot/speculative-fix",
+					topicTags: ["ci", "cache"],
+				},
+				now - 48 * 3_600_000,
+			);
+			const cleared = engine.clearBriefingSpeculativeBranch(b1.id, "merged");
+			expect(cleared?.speculativeBranch).toBeUndefined();
+			expect(cleared?.speculativeResolution).toBe("merged");
+
+			// 2. recordIgnoredBriefingsOlderThan is idempotent and skips read, silent_log, and recent briefings.
+			const bRead = engine.createBriefing(
+				{ botId: "mac-chief", tier: "digest", title: "Read one", summary: "s", bodyMd: "b", topicTags: ["docs"] },
+				now - 48 * 3_600_000,
+			);
+			engine.markBriefingRead(bRead.id, now - 47 * 3_600_000);
+			engine.createBriefing(
+				{ botId: "mac-chief", tier: "silent_log", title: "Silent", summary: "s", bodyMd: "b", topicTags: ["ops"] },
+				now - 48 * 3_600_000,
+			);
+			engine.createBriefing(
+				{ botId: "mac-chief", tier: "proactive", title: "Fresh", summary: "s", bodyMd: "b", topicTags: ["fresh"] },
+				now - 2 * 3_600_000,
+			);
+
+			const cutoff = now - 24 * 3_600_000;
+			expect(engine.recordIgnoredBriefingsOlderThan(cutoff, now)).toBe(1);
+			expect(engine.recordIgnoredBriefingsOlderThan(cutoff, now + 1_000)).toBe(0);
+			const ignoredEvents = engine.listFeedback({ briefingId: b1.id, signal: "ignored_24h" });
+			expect(ignoredEvents).toHaveLength(1);
+			expect(ignoredEvents[0]?.topicTags).toEqual(["ci", "cache"]);
+
+			// 3. computeTopicWeights honors custom baseline.
+			const emptyWeights = remote.computeTopicWeights({ baseline: 0.72, now });
+			expect(emptyWeights.recommendedSalienceThreshold).toBe(0.72);
+			const customBaselineWeights = engine.computeTopicWeights({ baseline: 0.72, now });
+			expect(customBaselineWeights.recommendedSalienceThreshold).toBeGreaterThan(0.72);
+
+			// 4. Atomic CAS resolveDeferredApprovalIfPending + expireStaleDeferredApprovals + 256KB valid JSON args.
+			const mediumPayload = JSON.stringify({ data: "x".repeat(80_000) });
+			const d1 = engine.enqueueDeferredApproval(
+				{
+					botId: "mac-chief",
+					title: "Medium payload",
+					actionSummary: "Check large args",
+					toolName: "bash",
+					argsJson: mediumPayload,
+					riskCategory: "irreversible_external",
+				},
+				now - 10 * 3_600_000,
+			);
+			expect(d1.argsJson).toBe(mediumPayload);
+
+			const hugePayload = JSON.stringify({ data: "y".repeat(300_000) });
+			const dHuge = engine.enqueueDeferredApproval(
+				{
+					botId: "mac-chief",
+					title: "Huge payload",
+					actionSummary: "Oversized args",
+					toolName: "bash",
+					argsJson: hugePayload,
+					riskCategory: "irreversible_external",
+				},
+				now - 1_000,
+			);
+			const parsedHuge = JSON.parse(dHuge.argsJson) as { _truncated?: boolean; preview?: string };
+			expect(parsedHuge._truncated).toBe(true);
+			expect(typeof parsedHuge.preview).toBe("string");
+
+			const first = engine.resolveDeferredApprovalIfPending(dHuge.id, "approved", "OK", now);
+			expect(first.transitioned).toBe(true);
+			expect(first.approval?.status).toBe("approved");
+			const second = engine.resolveDeferredApprovalIfPending(dHuge.id, "rejected", "Duplicate click", now + 10);
+			expect(second.transitioned).toBe(false);
+			expect(second.approval?.status).toBe("approved");
+			expect(engine.resolveDeferredApproval(dHuge.id, "rejected", "Duplicate", now + 20)).toBeNull();
+
+			// Stale pending approval expires while already-resolved approval stays approved.
+			expect(engine.expireStaleDeferredApprovals(6 * 3_600_000, now)).toBe(1);
+			expect(engine.getDeferredApproval(d1.id)?.status).toBe("expired");
+			expect(engine.getDeferredApproval(dHuge.id)?.status).toBe("approved");
+
+			// 5. pinnedSummary() and formatLiveMemoryContext() include [id:...].
+			const chiefMem = engine.add(
+				{
+					scope: "bot",
+					scopeId: "mac-chief-uuid",
+					content: "Prefer Bun test runner in this repo",
+					pinned: true,
+					author: "chief",
+				},
+				now,
+			).item;
+			const pinnedStr = engine.pinnedSummary([{ scope: "bot", scopeId: "mac-chief-uuid" }]);
+			expect(pinnedStr).toContain(`[id:${chiefMem.id}]`);
+			const liveCtx = formatLiveMemoryContext([chiefMem], []);
+			expect(liveCtx).toContain(`[id:${chiefMem.id}]`);
+
+			// 6. Chief UUID canonicalization across MacBook <-> Remote VPS sync deltas.
+			const specialistMem = engine.add(
+				{
+					scope: "bot",
+					scopeId: "scout-uuid",
+					content: "Scout tracks upstream releases",
+					author: "scout",
+				},
+				now,
+			).item;
+			const chiefLoop = engine.addOpenLoop(
+				{
+					botId: "mac-chief-uuid",
+					ownerBotId: "mac-chief-uuid",
+					topic: "Ship Plan 25",
+					kind: "project_followup",
+				},
+				now,
+			);
+			const exported = engine.exportSyncDelta(null, { chiefBotId: "mac-chief-uuid", now });
+			expect(exported.memories.find(m => m.id === chiefMem.id)?.scopeId).toBe("__chief__");
+			expect(exported.memories.find(m => m.id === specialistMem.id)?.scopeId).toBe("scout-uuid");
+			expect(exported.openLoops.find(l => l.id === chiefLoop.id)?.botId).toBe("__chief__");
+			expect(exported.openLoops.find(l => l.id === chiefLoop.id)?.ownerBotId).toBe("__chief__");
+
+			remote.applySyncDelta(exported, { chiefBotId: "vps-chief-uuid" });
+			expect(remote.list({ scope: "bot", scopeId: "vps-chief-uuid" }).map(m => m.id)).toEqual([chiefMem.id]);
+			expect(remote.list({ scope: "bot", scopeId: "scout-uuid" }).map(m => m.id)).toEqual([specialistMem.id]);
+			const remoteLoops = remote.listOpenLoops({ botId: "vps-chief-uuid" });
+			expect(remoteLoops.map(l => l.id)).toEqual([chiefLoop.id]);
+			expect(remoteLoops[0]?.ownerBotId).toBe("vps-chief-uuid");
+		} finally {
+			db.close();
+			remoteDb.close();
+		}
+	});
+
+	it("persists bot_human_requests (atomic CAS resolve + stale expiry + secret redaction) and bot_evolution_ledger", () => {
+		const { db, engine } = createEngine();
+		try {
+			const now = 1_770_000_000_000;
+
+			// 1. Human Requests: create, get, list with filters, atomic CAS resolve, secret redaction, expiry.
+			const reqSecret = engine.createHumanRequest(
+				{
+					botId: "chief",
+					runId: "run-1",
+					kind: "secret",
+					title: "Provide Stripe read-only API key",
+					reason: "Need to query monthly revenue metrics automatically",
+					minimalScope: "read-only billing metrics",
+					estimatedCost: "$0/mo",
+					alternativesTried: ["Tried public status page", "Checked local CSV exports"],
+					secretKeyName: "STRIPE_READONLY_KEY",
+					actionUrl: "https://dashboard.stripe.com/apikeys",
+					parkedTaskPrompt: "Resume weekly revenue digest using STRIPE_READONLY_KEY",
+				},
+				now,
+			);
+			expect(reqSecret.status).toBe("pending");
+			expect(reqSecret.alternativesTried).toEqual(["Tried public status page", "Checked local CSV exports"]);
+			expect(reqSecret.secretKeyName).toBe("STRIPE_READONLY_KEY");
+			expect(engine.getHumanRequest(reqSecret.id)?.parkedTaskPrompt).toContain("Resume weekly revenue digest");
+
+			const reqStale = engine.createHumanRequest(
+				{
+					botId: "chief",
+					kind: "decision",
+					title: "Approve migration window",
+					reason: "Need sign-off before Saturday deploy",
+					alternativesTried: "Checked team calendar",
+				},
+				now - 48 * 3_600_000,
+			);
+			expect(reqStale.alternativesTried).toEqual(["Checked team calendar"]);
+
+			expect(engine.listHumanRequests({ botId: "chief", status: "pending" })).toHaveLength(2);
+			expect(engine.listHumanRequests({ kind: "secret" }).map(r => r.id)).toEqual([reqSecret.id]);
+
+			// Atomic CAS resolve redacts any accidental secret pasted into responseNote and prevents double-transition.
+			const firstResolve = engine.resolveHumanRequestIfPending(
+				reqSecret.id,
+				"fulfilled",
+				"Saved key sk-proj-shouldNeverPersistInPlaintext123456 in vault",
+				now + 5_000,
+			);
+			expect(firstResolve.transitioned).toBe(true);
+			expect(firstResolve.request?.status).toBe("fulfilled");
+			expect(firstResolve.request?.resolvedAt).toBe(now + 5_000);
+			expect(firstResolve.request?.responseNote).toContain("[REDACTED]");
+			expect(firstResolve.request?.responseNote).not.toContain("sk-proj-shouldNeverPersist");
+
+			const dupResolve = engine.resolveHumanRequestIfPending(reqSecret.id, "declined", "Too late", now + 6_000);
+			expect(dupResolve.transitioned).toBe(false);
+			expect(dupResolve.request?.status).toBe("fulfilled");
+
+			// Stale pending request expires without touching fulfilled request.
+			expect(engine.expireStaleHumanRequests(24 * 3_600_000, now + 7_000)).toBe(1);
+			expect(engine.getHumanRequest(reqStale.id)?.status).toBe("expired");
+			expect(engine.getHumanRequest(reqSecret.id)?.status).toBe("fulfilled");
+
+			// 2. Evolution Ledger: record, filter, update status with outcomeNote & reviewedAt.
+			const evo1 = engine.recordEvolutionEntry(
+				{
+					botId: "chief",
+					kind: "extension",
+					target: "extensions/bot-weather-radar/index.ts",
+					hypothesis: "Adding a native weather tool eliminates flaky curl scraping.",
+					commitSha: "abcdef123456",
+				},
+				now,
+			);
+			expect(evo1.status).toBe("active");
+			expect(evo1.reviewedAt).toBeUndefined();
+			expect(evo1.commitSha).toBe("abcdef123456");
+
+			const evo2 = engine.recordEvolutionEntry(
+				{
+					botId: "chief",
+					kind: "prompt",
+					target: "prompts/01-research.md",
+					hypothesis: "Requiring primary-source verification cuts hallucinated links.",
+				},
+				now + 1_000,
+			);
+
+			expect(engine.listEvolutionEntries({ botId: "chief" }).map(e => e.id)).toEqual([evo2.id, evo1.id]);
+			expect(engine.listEvolutionEntries({ kind: "extension" }).map(e => e.id)).toEqual([evo1.id]);
+
+			const kept = engine.updateEvolutionStatus(
+				evo1.id,
+				"verified_kept",
+				"12/12 calls succeeded over 7 days with 0 errors.",
+				now + 10_000,
+			);
+			expect(kept?.status).toBe("verified_kept");
+			expect(kept?.outcomeNote).toContain("12/12 calls succeeded");
+			expect(kept?.reviewedAt).toBe(now + 10_000);
+
+			const rolled = engine.updateEvolutionStatus(
+				evo2.id,
+				"rolled_back",
+				"Added unnecessary latency on simple lookups.",
+				now + 11_000,
+			);
+			expect(rolled?.status).toBe("rolled_back");
+			expect(engine.listEvolutionEntries({ status: "verified_kept" }).map(e => e.id)).toEqual([evo1.id]);
+			expect(engine.listEvolutionEntries({ status: ["verified_kept", "rolled_back"] })).toHaveLength(2);
+			expect(engine.updateEvolutionStatus("missing-id", "rolled_back")).toBeNull();
 		} finally {
 			db.close();
 		}

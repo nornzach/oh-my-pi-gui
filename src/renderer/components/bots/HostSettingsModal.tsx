@@ -1,6 +1,7 @@
 import {
 	AlertTriangle,
 	ArrowUpCircle,
+	Bell,
 	Check,
 	ChevronDown,
 	ChevronRight,
@@ -9,32 +10,69 @@ import {
 	Copy,
 	Cpu,
 	Download,
+	Link2,
+	Pencil,
 	PlugZap,
 	Plus,
 	RefreshCw,
 	Rocket,
+	Send,
 	Settings2,
+	ShieldCheck,
 	Terminal,
 	Trash2,
+	Unplug,
 } from "lucide-react";
-import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
 	DEFAULT_BOT_HOST_PORT,
 	findMatchingSavedRemoteHost,
 	getSavedHostCandidateUrls,
 	matchesSavedRemoteHost,
 } from "../../../shared/bot-host-url";
-import type { BotMigrationResult, RemoteHostBackend, SavedRemoteHost } from "../../../shared/bot-protocol";
+import type {
+	BotGlobalApprovalPolicy,
+	BotMigrationResult,
+	MessagingChannelConfig,
+	MessagingChannelKind,
+	RemoteHostBackend,
+	SavedRemoteHost,
+} from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
-import { useBotHostStore } from "../../stores/bot-host";
+import { type BotChannelStatusItem, type MessagingChannelTestInput, useBotHostStore } from "../../stores/bot-host";
 import { Button, ConfirmDialog, Input, Modal, Spinner } from "../common";
+import { SwitchTrack } from "../common/SwitchTrack";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
 import { RemoteDeployModal } from "./RemoteDeployModal";
 
 export interface HostSettingsModalProps {
 	open: boolean;
 	onClose: () => void;
+}
+
+const CHANNEL_KINDS: readonly MessagingChannelKind[] = ["telegram", "feishu", "discord", "slack", "webhook"];
+
+interface MessagingChannelWriteConfig extends MessagingChannelConfig {
+	botToken?: string;
+	allowedChatIds?: string[];
+	signingSecret?: string;
+}
+
+interface ChannelTestPayload extends MessagingChannelTestInput {
+	channelId?: string;
+}
+
+interface ChannelTestFeedback {
+	ok: boolean;
+	message: string;
+}
+
+function parseChatIds(raw: string): string[] {
+	return raw
+		.split(/[,\n]+/)
+		.map(entry => entry.trim())
+		.filter(Boolean);
 }
 
 function extractPort(hostUrl: string | null): string {
@@ -63,7 +101,8 @@ function hostNeedsUpgrade(hostVersion: string | null | undefined, capabilities: 
 			!capabilities.includes("migration-import") ||
 			!capabilities.includes("seed-merge-v2") ||
 			!capabilities.includes("migration-ecosystem-v2") ||
-			!capabilities.includes("fork-omp-rpc")
+			!capabilities.includes("fork-omp-rpc") ||
+			!capabilities.includes("executive-chief")
 		);
 	}
 	if (hostVersion) {
@@ -120,6 +159,7 @@ export function HostSettingsModal(props: HostSettingsModalProps) {
 
 function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 	const t = useT();
+	const fieldId = useId();
 	const hostMode = useBotHostStore(s => s.hostMode);
 	const hostBackend = useBotHostStore(s => s.hostBackend);
 	const connection = useBotHostStore(s => s.connection);
@@ -129,7 +169,20 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 	const hasHostCapability = (cap: string) => hostMode === "local" || hostCapabilities.includes(cap);
 	const savedRemoteHosts = useBotHostStore(s => s.savedRemoteHosts);
 	const activePairingCode = useBotHostStore(s => s.activePairingCode);
+	const connected = useBotHostStore(s => s.connected);
 	const connectionState = useBotHostStore(s => s.connectionState);
+	const workspaceSettings = useBotHostStore(s => s.workspaceSettings);
+	const updateWorkspaceSettings = useBotHostStore(s => s.updateWorkspaceSettings);
+	const executiveSettings = useBotHostStore(s => s.executiveSettings);
+	const channelStatuses = useBotHostStore(s => s.channelStatuses);
+	const companionLocalStatus = useBotHostStore(s => s.companionLocalStatus);
+	const loadExecutiveSettings = useBotHostStore(s => s.loadExecutiveSettings);
+	const updateExecutiveSettings = useBotHostStore(s => s.updateExecutiveSettings);
+	const loadChannelStatuses = useBotHostStore(s => s.loadChannelStatuses);
+	const testMessagingChannel = useBotHostStore(s => s.testMessagingChannel);
+	const loadCompanionNodes = useBotHostStore(s => s.loadCompanionNodes);
+	const linkCompanionToSavedHost = useBotHostStore(s => s.linkCompanionToSavedHost);
+	const connectCompanionBridge = useBotHostStore(s => s.connectCompanionBridge);
 	const dockerStatus = useBotHostStore(s => s.dockerStatus);
 	const dockerStarting = useBotHostStore(s => s.dockerStarting);
 	const remoteDeploying = useBotHostStore(s => s.remoteDeploying);
@@ -153,6 +206,7 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 	const startLocalDocker = useBotHostStore(s => s.startLocalDocker);
 	const stopLocalDocker = useBotHostStore(s => s.stopLocalDocker);
 
+	const [workspacePolicySaving, setWorkspacePolicySaving] = useState(false);
 	const [addOpen, setAddOpen] = useState(false);
 	const [addTab, setAddTab] = useState<"deploy" | "pair">("deploy");
 	const [remoteUrl, setRemoteUrl] = useState("");
@@ -173,6 +227,32 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 	const [showFallbackLogs, setShowFallbackLogs] = useState(false);
 	const [hostHealthById, setHostHealthById] = useState<Record<string, SavedHostHealthProbe>>({});
 	const [probingHosts, setProbingHosts] = useState(false);
+
+	// Compact companion bridge quick-link state (Local mode with saved remote hosts)
+	const [selectedCompanionHostId, setSelectedCompanionHostId] = useState("");
+	const [linkingCompanion, setLinkingCompanion] = useState(false);
+	const [disconnectingCompanion, setDisconnectingCompanion] = useState(false);
+	const [companionFeedback, setCompanionFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+
+	// Collapsed-by-default Optional External Messaging Channels state
+	const [channelsOpen, setChannelsOpen] = useState(false);
+	const [channelsLoading, setChannelsLoading] = useState(false);
+	const [addChannelOpen, setAddChannelOpen] = useState(false);
+	const [newChannelKind, setNewChannelKind] = useState<MessagingChannelKind>("telegram");
+	const [newChannelName, setNewChannelName] = useState("");
+	const [newBotToken, setNewBotToken] = useState("");
+	const [newAllowedChatIds, setNewAllowedChatIds] = useState("");
+	const [newWebhookUrl, setNewWebhookUrl] = useState("");
+	const [newSigningSecret, setNewSigningSecret] = useState("");
+	const [editingChannelId, setEditingChannelId] = useState<string | null>(null);
+	const [editChannelName, setEditChannelName] = useState("");
+	const [editBotToken, setEditBotToken] = useState("");
+	const [editAllowedChatIds, setEditAllowedChatIds] = useState("");
+	const [editWebhookUrl, setEditWebhookUrl] = useState("");
+	const [editSigningSecret, setEditSigningSecret] = useState("");
+	const [channelSaving, setChannelSaving] = useState(false);
+	const [testingChannelId, setTestingChannelId] = useState<string | null>(null);
+	const [channelFeedbackById, setChannelFeedbackById] = useState<Record<string, ChannelTestFeedback>>({});
 
 	// Inline Sync Local Bots sheet
 	const [syncOpen, setSyncOpen] = useState(false);
@@ -283,6 +363,11 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 			setSyncOpen(false);
 			setSyncResult(null);
 			setShowFallbackLogs(false);
+			setChannelsOpen(false);
+			setAddChannelOpen(false);
+			setEditingChannelId(null);
+			setChannelFeedbackById({});
+			setCompanionFeedback(null);
 			return;
 		}
 		void loadSavedRemoteHosts().then(hosts => {
@@ -290,6 +375,30 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 			runHostHealthProbes(hosts);
 		});
 	}, [open, loadSavedRemoteHosts, runHostHealthProbes]);
+
+	useEffect(() => {
+		if (!open || hostMode !== "local" || savedRemoteHosts.length === 0) return;
+		void loadCompanionNodes().catch(() => undefined);
+	}, [open, hostMode, savedRemoteHosts.length, loadCompanionNodes]);
+
+	useEffect(() => {
+		if (savedRemoteHosts.length === 0) {
+			if (selectedCompanionHostId) setSelectedCompanionHostId("");
+			return;
+		}
+		if (!selectedCompanionHostId || !savedRemoteHosts.some(host => host.id === selectedCompanionHostId)) {
+			setSelectedCompanionHostId(savedRemoteHosts[0]?.id ?? "");
+		}
+	}, [savedRemoteHosts, selectedCompanionHostId]);
+
+	useEffect(() => {
+		if (!open || !channelsOpen) return;
+		const sessionId = modalSessionRef.current;
+		setChannelsLoading(true);
+		void Promise.allSettled([loadExecutiveSettings(), loadChannelStatuses()]).finally(() => {
+			if (sessionId === modalSessionRef.current) setChannelsLoading(false);
+		});
+	}, [open, channelsOpen, loadExecutiveSettings, loadChannelStatuses]);
 
 	useEffect(() => {
 		if (!open || hostMode !== "local-docker") return;
@@ -415,6 +524,7 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 	};
 
 	const isLocalActive = hostMode === "local";
+	const isRemoteDisconnected = hostMode !== "local" && !connected && connectionState !== "connected";
 	const isLocalDockerActive = hostMode === "local-docker";
 	const isLocalDockerConnected = isLocalDockerActive && connectionState === "connected";
 	const isRemoteSelected = hostMode === "remote" && connection !== null;
@@ -428,7 +538,8 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 			!hasHostCapability("migration-import") ||
 			!hasHostCapability("seed-merge-v2") ||
 			!hasHostCapability("migration-ecosystem-v2") ||
-			!hasHostCapability("fork-omp-rpc"));
+			!hasHostCapability("fork-omp-rpc") ||
+			!hasHostCapability("executive-chief"));
 	const remoteActionBusy = migratingToRemote || remoteDeploying || remoteUpgradingHostId !== null;
 	const dockerBusy = dockerStarting || dockerStopping;
 	const showLegacyHostBanner =
@@ -436,6 +547,282 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 		connectionState === "connected" &&
 		hostBootstrapLoaded &&
 		!hasHostCapability("smart-auto");
+
+	const configuredChannels = executiveSettings?.messagingChannels ?? [];
+	const statusByChannelId = useMemo(() => {
+		const map = new Map<string, BotChannelStatusItem>();
+		for (const item of channelStatuses) map.set(item.id, item);
+		return map;
+	}, [channelStatuses]);
+	const parsedNewAllowedChatIds = useMemo(() => parseChatIds(newAllowedChatIds), [newAllowedChatIds]);
+	const canSubmitChannel = useMemo(() => {
+		if (channelSaving || isRemoteDisconnected) return false;
+		if (newChannelKind === "telegram") {
+			return Boolean(newBotToken.trim()) && parsedNewAllowedChatIds.length > 0;
+		}
+		return Boolean(newWebhookUrl.trim());
+	}, [channelSaving, isRemoteDisconnected, newChannelKind, newBotToken, parsedNewAllowedChatIds, newWebhookUrl]);
+
+	const canSubmitEditedChannel = useCallback(
+		(channel: MessagingChannelConfig) => {
+			if (channelSaving || isRemoteDisconnected) return false;
+			if (channel.kind === "telegram") {
+				const hasToken = Boolean(editBotToken.trim() || channel.botTokenConfigured);
+				return hasToken && parseChatIds(editAllowedChatIds).length > 0;
+			}
+			return Boolean(editWebhookUrl.trim());
+		},
+		[channelSaving, isRemoteDisconnected, editBotToken, editAllowedChatIds, editWebhookUrl],
+	);
+
+	const handleLinkCompanion = async () => {
+		const targetHostId = selectedCompanionHostId || savedRemoteHosts[0]?.id || "";
+		if (!targetHostId || linkingCompanion) return;
+		const sessionId = modalSessionRef.current;
+		setLinkingCompanion(true);
+		setCompanionFeedback(null);
+		setError(null);
+		try {
+			const res = await linkCompanionToSavedHost(targetHostId);
+			if (sessionId !== modalSessionRef.current) return;
+			if (res.ok) {
+				const targetHost = savedRemoteHosts.find(host => host.id === targetHostId);
+				setCompanionFeedback({
+					ok: true,
+					message: t("bots.executive.companion.linked", {
+						url: res.remoteUrl || targetHost?.baseUrl || targetHost?.name || "",
+					}),
+				});
+			} else {
+				setCompanionFeedback({ ok: false, message: res.error || t("common.unknownError") });
+			}
+		} catch (err) {
+			if (sessionId === modalSessionRef.current) {
+				setCompanionFeedback({ ok: false, message: botErrorMessage(err) });
+			}
+		} finally {
+			if (sessionId === modalSessionRef.current) setLinkingCompanion(false);
+		}
+	};
+
+	const handleDisconnectCompanion = async () => {
+		if (disconnectingCompanion) return;
+		const sessionId = modalSessionRef.current;
+		setDisconnectingCompanion(true);
+		setCompanionFeedback(null);
+		setError(null);
+		try {
+			await connectCompanionBridge({
+				disconnect: true,
+				enabled: false,
+				remoteUrl: null,
+				token: null,
+			});
+			if (sessionId !== modalSessionRef.current) return;
+			await loadCompanionNodes().catch(() => undefined);
+		} catch (err) {
+			if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
+		} finally {
+			if (sessionId === modalSessionRef.current) setDisconnectingCompanion(false);
+		}
+	};
+
+	const handleToggleChannel = async (channel: MessagingChannelConfig) => {
+		if (channelSaving || isRemoteDisconnected) return;
+		const sessionId = modalSessionRef.current;
+		setChannelSaving(true);
+		setError(null);
+		try {
+			const nextChannels: MessagingChannelConfig[] = configuredChannels.map(item =>
+				item.id === channel.id ? { ...item, enabled: !item.enabled } : item,
+			);
+			await updateExecutiveSettings({ messagingChannels: nextChannels });
+			if (sessionId === modalSessionRef.current) void loadChannelStatuses().catch(() => undefined);
+		} catch (err) {
+			if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
+		} finally {
+			if (sessionId === modalSessionRef.current) setChannelSaving(false);
+		}
+	};
+
+	const handleDeleteChannel = async (channelId: string) => {
+		if (channelSaving || isRemoteDisconnected) return;
+		const sessionId = modalSessionRef.current;
+		setChannelSaving(true);
+		setError(null);
+		try {
+			const nextChannels = configuredChannels.filter(item => item.id !== channelId);
+			await updateExecutiveSettings({ messagingChannels: nextChannels });
+			if (sessionId !== modalSessionRef.current) return;
+			if (editingChannelId === channelId) setEditingChannelId(null);
+			setChannelFeedbackById(prev => {
+				const next = { ...prev };
+				delete next[channelId];
+				return next;
+			});
+			void loadChannelStatuses().catch(() => undefined);
+		} catch (err) {
+			if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
+		} finally {
+			if (sessionId === modalSessionRef.current) setChannelSaving(false);
+		}
+	};
+
+	const startEditingChannel = (channel: MessagingChannelConfig) => {
+		setAddChannelOpen(false);
+		setEditingChannelId(channel.id);
+		setEditChannelName(channel.name);
+		setEditBotToken("");
+		setEditAllowedChatIds(channel.chatId ?? "");
+		setEditWebhookUrl(channel.webhookUrl ?? "");
+		setEditSigningSecret("");
+	};
+
+	const handleSaveEditedChannel = async (event: FormEvent, channel: MessagingChannelConfig) => {
+		event.preventDefault();
+		if (!canSubmitEditedChannel(channel)) return;
+		const sessionId = modalSessionRef.current;
+		setChannelSaving(true);
+		setError(null);
+		try {
+			const kindLabel = t(`bots.executive.channels.kind.${channel.kind}`);
+			const allowedChatIds = parseChatIds(editAllowedChatIds);
+			const nextChannels: MessagingChannelWriteConfig[] = configuredChannels.map(item => {
+				if (item.id !== channel.id) return item;
+				if (item.kind === "telegram") {
+					const trimmedToken = editBotToken.trim();
+					return {
+						...item,
+						name: editChannelName.trim() || kindLabel,
+						...(trimmedToken ? { botToken: trimmedToken, botTokenConfigured: true } : {}),
+						chatId: allowedChatIds.join(","),
+						allowedChatIds,
+						updatedAt: Date.now(),
+					};
+				}
+				const trimmedSecret = editSigningSecret.trim();
+				return {
+					...item,
+					name: editChannelName.trim() || kindLabel,
+					webhookUrl: editWebhookUrl.trim(),
+					...(item.kind === "feishu" || item.kind === "webhook"
+						? trimmedSecret
+							? { signingSecret: trimmedSecret, botTokenConfigured: true }
+							: {}
+						: {}),
+					updatedAt: Date.now(),
+				};
+			});
+			await updateExecutiveSettings({ messagingChannels: nextChannels });
+			if (sessionId !== modalSessionRef.current) return;
+			setEditingChannelId(null);
+			setEditBotToken("");
+			setEditSigningSecret("");
+			void loadChannelStatuses().catch(() => undefined);
+		} catch (err) {
+			if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
+		} finally {
+			if (sessionId === modalSessionRef.current) setChannelSaving(false);
+		}
+	};
+
+	const handleTestChannel = async (channel: MessagingChannelConfig) => {
+		if (testingChannelId) return;
+		const sessionId = modalSessionRef.current;
+		setTestingChannelId(channel.id);
+		setError(null);
+		try {
+			const payload: ChannelTestPayload = {
+				id: channel.id,
+				channelId: channel.id,
+				kind: channel.kind,
+				name: channel.name,
+				enabled: channel.enabled,
+				botTokenConfigured: channel.botTokenConfigured,
+				chatId: channel.chatId ?? null,
+				webhookUrl: channel.webhookUrl ?? null,
+			};
+			const res = await testMessagingChannel(payload);
+			if (sessionId !== modalSessionRef.current) return;
+			setChannelFeedbackById(prev => ({
+				...prev,
+				[channel.id]: res.ok
+					? { ok: true, message: t("bots.executive.channels.testSuccess") }
+					: {
+							ok: false,
+							message: t("bots.executive.channels.testFailed", {
+								error: res.error || res.message || t("common.unknownError"),
+							}),
+						},
+			}));
+			void loadChannelStatuses().catch(() => undefined);
+		} catch (err) {
+			if (sessionId === modalSessionRef.current) {
+				setChannelFeedbackById(prev => ({
+					...prev,
+					[channel.id]: {
+						ok: false,
+						message: t("bots.executive.channels.testFailed", { error: botErrorMessage(err) }),
+					},
+				}));
+			}
+		} finally {
+			if (sessionId === modalSessionRef.current) setTestingChannelId(prev => (prev === channel.id ? null : prev));
+		}
+	};
+
+	const handleAddChannel = async (event: FormEvent) => {
+		event.preventDefault();
+		if (!canSubmitChannel) return;
+		const sessionId = modalSessionRef.current;
+		setChannelSaving(true);
+		setError(null);
+		try {
+			const kindLabel = t(`bots.executive.channels.kind.${newChannelKind}`);
+			const channelId = `ch-${newChannelKind}-${Date.now().toString(36)}`;
+			const allowedChatIds = parsedNewAllowedChatIds;
+			const nextEntry: MessagingChannelWriteConfig =
+				newChannelKind === "telegram"
+					? {
+							id: channelId,
+							kind: "telegram",
+							name: newChannelName.trim() || kindLabel,
+							enabled: true,
+							botToken: newBotToken.trim(),
+							botTokenConfigured: true,
+							chatId: allowedChatIds.join(","),
+							allowedChatIds,
+							updatedAt: Date.now(),
+						}
+					: {
+							id: channelId,
+							kind: newChannelKind,
+							name: newChannelName.trim() || kindLabel,
+							enabled: true,
+							webhookUrl: newWebhookUrl.trim(),
+							...(newChannelKind === "feishu" || newChannelKind === "webhook"
+								? newSigningSecret.trim()
+									? { signingSecret: newSigningSecret.trim(), botTokenConfigured: true }
+									: {}
+								: {}),
+							updatedAt: Date.now(),
+						};
+			const nextChannels: MessagingChannelWriteConfig[] = [...configuredChannels, nextEntry];
+			await updateExecutiveSettings({ messagingChannels: nextChannels });
+			if (sessionId !== modalSessionRef.current) return;
+			setNewChannelName("");
+			setNewBotToken("");
+			setNewAllowedChatIds("");
+			setNewWebhookUrl("");
+			setNewSigningSecret("");
+			setAddChannelOpen(false);
+			void loadChannelStatuses().catch(() => undefined);
+		} catch (err) {
+			if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
+		} finally {
+			if (sessionId === modalSessionRef.current) setChannelSaving(false);
+		}
+	};
 
 	const renderSyncSheet = () => (
 		<div className="flex flex-col gap-2 rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) p-2.5 text-omp-xxs">
@@ -1296,7 +1683,9 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 												: dockerStatus
 													? dockerStatus.available
 														? dockerStatus.running
-															? t("bots.dockerRunning", { port: extractPort(dockerStatus.hostUrl) })
+															? t("bots.dockerRunning", {
+																	port: extractPort(dockerStatus.hostUrl),
+																})
 															: t("bots.dockerStopped")
 														: dockerStatus.error || t("bots.dockerMissing")
 													: t("bots.dockerChecking")}
@@ -1373,6 +1762,572 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 									)}
 								</div>
 								{isLocalDockerConnected && syncOpen && renderSyncSheet()}
+							</div>
+						)}
+					</div>
+
+					{/* 4. Global Approval Policy (including Executive Autonomy) */}
+					<div
+						data-host-global-approval=""
+						className="omp-bot-surface-subtle flex flex-col gap-1.5 rounded-xl p-2.5 text-omp-xxs"
+					>
+						<label className="flex flex-col gap-1">
+							<span className="inline-flex items-center gap-1.5 font-medium text-(--omp-text)">
+								<ShieldCheck size={12} className="shrink-0 text-(--omp-accent)" />
+								<span>{t("bots.settings.globalApprovalPolicy")}</span>
+							</span>
+							<select
+								data-bot-host-global-approval=""
+								disabled={isRemoteDisconnected || workspacePolicySaving}
+								value={workspaceSettings.defaultApprovalMode}
+								onChange={event => {
+									if (workspacePolicySaving || isRemoteDisconnected) return;
+									const next = event.target.value as BotGlobalApprovalPolicy;
+									const sessionId = modalSessionRef.current;
+									setWorkspacePolicySaving(true);
+									setError(null);
+									void updateWorkspaceSettings({ defaultApprovalMode: next })
+										.catch(err => {
+											if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
+										})
+										.finally(() => {
+											if (sessionId === modalSessionRef.current) setWorkspacePolicySaving(false);
+										});
+								}}
+								className="h-8 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+							>
+								<option value="smart-auto">{t("bots.approvalMode.smartAuto")}</option>
+								<option value="executive-auto">{t("bots.approvalMode.executiveAuto")}</option>
+								<option value="full-auto">{t("bots.approvalMode.autoAll")}</option>
+								<option value="ask">{t("bots.approvalMode.ask")}</option>
+							</select>
+						</label>
+						<p className="leading-snug text-(--omp-muted)">{t("bots.executive.autonomyModeHint")}</p>
+					</div>
+
+					{/* 5. Compact 1-line Companion Bridge row (Local mode when saved remote hosts exist) */}
+					{hostMode === "local" && savedRemoteHosts.length > 0 && (
+						<div
+							data-host-companion-bridge=""
+							className="flex flex-col gap-1.5 rounded-xl border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-2 text-omp-xxs"
+						>
+							<div className="flex flex-wrap items-center justify-between gap-2">
+								<div className="flex min-w-0 flex-1 items-center gap-1.5">
+									<span
+										aria-hidden="true"
+										className={cx(
+											"size-1.5 shrink-0 rounded-full",
+											companionLocalStatus?.connected ? "bg-(--omp-success)" : "bg-(--omp-dim)",
+										)}
+									/>
+									<span className="truncate text-(--omp-text-secondary)">
+										{companionLocalStatus?.connected
+											? t("bots.executive.companion.linked", {
+													url: companionLocalStatus.remoteUrl || "",
+												})
+											: t("bots.hostSettings.companionBridgeHint")}
+									</span>
+								</div>
+								<div className="flex shrink-0 items-center gap-1.5">
+									{savedRemoteHosts.length > 1 && (
+										<select
+											aria-label={t("bots.executive.companion.selectHost")}
+											data-companion-saved-host-select=""
+											disabled={linkingCompanion}
+											value={selectedCompanionHostId}
+											onChange={event => setSelectedCompanionHostId(event.target.value)}
+											className="h-7 max-w-[150px] rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-1.5 text-omp-xxs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none"
+										>
+											{savedRemoteHosts.map(host => (
+												<option key={host.id} value={host.id}>
+													{host.name}
+												</option>
+											))}
+										</select>
+									)}
+									<Button
+										type="button"
+										size="sm"
+										variant="secondary"
+										data-companion-link-btn=""
+										disabled={linkingCompanion || !selectedCompanionHostId}
+										onClick={() => void handleLinkCompanion()}
+									>
+										{linkingCompanion ? (
+											<Spinner size="sm" className="mr-1" />
+										) : (
+											<Link2 size={11} className="mr-1" />
+										)}
+										{linkingCompanion
+											? t("bots.executive.companion.linking")
+											: t("bots.executive.companion.linkHost")}
+									</Button>
+									{companionLocalStatus?.connected && (
+										<Button
+											type="button"
+											size="sm"
+											variant="ghost"
+											data-companion-disconnect-btn=""
+											disabled={disconnectingCompanion}
+											onClick={() => void handleDisconnectCompanion()}
+										>
+											<Unplug size={11} className="mr-1" />
+											{t("bots.executive.companion.disconnect")}
+										</Button>
+									)}
+								</div>
+							</div>
+							{companionFeedback && (
+								<div
+									data-companion-feedback={companionFeedback.ok ? "ok" : "error"}
+									className={cx(
+										"rounded-md px-2 py-1 text-omp-xxs",
+										companionFeedback.ok
+											? "bg-(--omp-success-dim) text-(--omp-success)"
+											: "bg-(--omp-error-dim) text-(--omp-error)",
+									)}
+								>
+									{companionFeedback.message}
+								</div>
+							)}
+						</div>
+					)}
+
+					{/* 6. Collapsed-by-default Optional External Messaging Channels (Telegram / Feishu / Discord / Slack / Webhook) */}
+					<div
+						data-host-external-channels=""
+						className="rounded-xl border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-2 text-omp-xxs"
+					>
+						<button
+							type="button"
+							data-host-channels-toggle=""
+							aria-expanded={channelsOpen}
+							onClick={() => setChannelsOpen(prev => !prev)}
+							className="flex w-full items-center justify-between gap-2 text-left font-medium text-(--omp-text-secondary) hover:text-(--omp-text)"
+						>
+							<span className="inline-flex min-w-0 items-center gap-1.5">
+								{channelsOpen ? (
+									<ChevronDown size={12} className="shrink-0" />
+								) : (
+									<ChevronRight size={12} className="shrink-0" />
+								)}
+								<Bell size={12} className="shrink-0 text-(--omp-accent)" />
+								<span className="truncate">{t("bots.hostSettings.externalChannelsToggle")}</span>
+							</span>
+							{configuredChannels.length > 0 && (
+								<span className="shrink-0 rounded-full bg-(--omp-selected-bg) px-1.5 py-0.5 font-mono text-omp-xxs tabular-nums text-(--omp-muted)">
+									{configuredChannels.length}
+								</span>
+							)}
+						</button>
+
+						{channelsOpen && (
+							<div
+								data-host-external-channels-body=""
+								className="mt-2.5 flex flex-col gap-2 border-t border-(--omp-border-muted)/60 pt-2.5"
+							>
+								<div className="flex items-center justify-between gap-2">
+									<span className="text-(--omp-muted)">{t("bots.executive.channels.subtitle")}</span>
+									<Button
+										type="button"
+										size="sm"
+										variant="secondary"
+										disabled={isRemoteDisconnected}
+										onClick={() => {
+											setEditingChannelId(null);
+											setAddChannelOpen(prev => !prev);
+										}}
+										className="shrink-0"
+									>
+										<Plus size={12} className="mr-1" />
+										{t("bots.executive.channels.add")}
+									</Button>
+								</div>
+
+								{channelsLoading && configuredChannels.length === 0 ? (
+									<div className="flex items-center gap-1.5 py-1 text-(--omp-muted)">
+										<Spinner size="sm" />
+										<span>{t("common.loading")}</span>
+									</div>
+								) : configuredChannels.length === 0 ? (
+									<div className="rounded-lg border border-dashed border-(--omp-border-muted) px-3 py-2 text-center text-(--omp-muted)">
+										{t("bots.executive.channels.empty")}
+									</div>
+								) : (
+									<div className="flex flex-col gap-1.5">
+										{configuredChannels.map(channel => {
+											const liveStatus = statusByChannelId.get(channel.id);
+											const feedback = channelFeedbackById[channel.id];
+											const isTesting = testingChannelId === channel.id;
+											const isEditing = editingChannelId === channel.id;
+											const targetLabel = channel.kind === "telegram" ? channel.chatId : channel.webhookUrl;
+											return (
+												<div
+													key={channel.id}
+													data-executive-channel={channel.id}
+													className="flex flex-col gap-1.5 rounded-lg border border-(--omp-border-muted) bg-(--omp-surface-subtle) px-2.5 py-2"
+												>
+													<div className="flex items-center justify-between gap-2">
+														<div className="min-w-0 flex-1">
+															<div className="flex flex-wrap items-center gap-1.5">
+																<span className="truncate text-omp-xs font-medium text-(--omp-text)">
+																	{channel.name}
+																</span>
+																<span className="rounded bg-(--omp-selected-bg) px-1.5 py-0.5 text-omp-xxs text-(--omp-text-secondary)">
+																	{t(`bots.executive.channels.kind.${channel.kind}`)}
+																</span>
+																<span
+																	className={cx(
+																		"rounded-full px-1.5 py-0.5 font-medium",
+																		liveStatus?.running
+																			? "bg-(--omp-success-dim) text-(--omp-success)"
+																			: "bg-(--omp-selected-bg) text-(--omp-muted)",
+																	)}
+																>
+																	{liveStatus?.running
+																		? t("bots.executive.channels.running")
+																		: t("bots.executive.channels.stopped")}
+																</span>
+															</div>
+															{targetLabel && (
+																<div className="mt-0.5 truncate font-mono text-omp-xxs text-(--omp-muted)">
+																	{targetLabel}
+																</div>
+															)}
+														</div>
+
+														<div className="flex shrink-0 items-center gap-1">
+															<Button
+																type="button"
+																size="sm"
+																variant="ghost"
+																disabled={
+																	isTesting || testingChannelId !== null || isRemoteDisconnected
+																}
+																onClick={() => void handleTestChannel(channel)}
+															>
+																{isTesting ? (
+																	<Spinner size="sm" className="mr-1" />
+																) : (
+																	<Send size={11} className="mr-1" />
+																)}
+																{isTesting
+																	? t("bots.executive.channels.testing")
+																	: t("bots.executive.channels.test")}
+															</Button>
+															<button
+																type="button"
+																data-executive-channel-edit={channel.id}
+																disabled={channelSaving || isRemoteDisconnected}
+																aria-label={t("bots.executive.channels.edit")}
+																title={t("bots.executive.channels.edit")}
+																onClick={() =>
+																	isEditing ? setEditingChannelId(null) : startEditingChannel(channel)
+																}
+																className="rounded-md p-1 text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-50"
+															>
+																<Pencil size={12} />
+															</button>
+															<button
+																type="button"
+																role="switch"
+																disabled={channelSaving || isRemoteDisconnected}
+																aria-checked={channel.enabled}
+																aria-label={channel.name}
+																onClick={() => void handleToggleChannel(channel)}
+																className="shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent) disabled:opacity-50"
+															>
+																<SwitchTrack on={channel.enabled} />
+															</button>
+															<button
+																type="button"
+																disabled={channelSaving || isRemoteDisconnected}
+																aria-label={t("bots.executive.channels.delete")}
+																title={t("bots.executive.channels.delete")}
+																onClick={() => void handleDeleteChannel(channel.id)}
+																className="rounded-md p-1 text-(--omp-muted) hover:text-(--omp-error) disabled:opacity-50"
+															>
+																<Trash2 size={12} />
+															</button>
+														</div>
+													</div>
+
+													{isEditing && (
+														<form
+															data-executive-edit-channel-form={channel.id}
+															onSubmit={event => void handleSaveEditedChannel(event, channel)}
+															className="mt-1 flex flex-col gap-2 border-t border-(--omp-border-muted)/60 pt-2"
+														>
+															<div className="flex flex-col gap-1">
+																<label
+																	htmlFor={`${fieldId}-edit-name-${channel.id}`}
+																	className="text-(--omp-muted)"
+																>
+																	{t("bots.executive.channels.name")}
+																</label>
+																<Input
+																	id={`${fieldId}-edit-name-${channel.id}`}
+																	compact
+																	value={editChannelName}
+																	onChange={event => setEditChannelName(event.target.value)}
+																	placeholder={t(`bots.executive.channels.kind.${channel.kind}`)}
+																/>
+															</div>
+
+															{channel.kind === "telegram" ? (
+																<>
+																	<div className="flex flex-col gap-1">
+																		<label
+																			htmlFor={`${fieldId}-edit-token-${channel.id}`}
+																			className="text-(--omp-muted)"
+																		>
+																			{t("bots.executive.channels.botToken")}
+																		</label>
+																		<Input
+																			id={`${fieldId}-edit-token-${channel.id}`}
+																			compact
+																			type="password"
+																			value={editBotToken}
+																			onChange={event => setEditBotToken(event.target.value)}
+																			placeholder={
+																				channel.botTokenConfigured
+																					? t("bots.executive.channels.tokenKeepHint")
+																					: t("bots.executive.channels.botTokenPlaceholder")
+																			}
+																		/>
+																	</div>
+																	<div className="flex flex-col gap-1">
+																		<label
+																			htmlFor={`${fieldId}-edit-chats-${channel.id}`}
+																			className="text-(--omp-muted)"
+																		>
+																			{t("bots.executive.channels.allowedChatIds")}
+																		</label>
+																		<Input
+																			id={`${fieldId}-edit-chats-${channel.id}`}
+																			compact
+																			value={editAllowedChatIds}
+																			onChange={event => setEditAllowedChatIds(event.target.value)}
+																			placeholder={t(
+																				"bots.executive.channels.allowedChatIdsPlaceholder",
+																			)}
+																		/>
+																		{parseChatIds(editAllowedChatIds).length === 0 && (
+																			<span className="text-(--omp-warning)">
+																				{t("bots.executive.channels.allowedChatIdsRequired")}
+																			</span>
+																		)}
+																	</div>
+																</>
+															) : (
+																<>
+																	<div className="flex flex-col gap-1">
+																		<label
+																			htmlFor={`${fieldId}-edit-url-${channel.id}`}
+																			className="text-(--omp-muted)"
+																		>
+																			{t("bots.executive.channels.webhookUrl")}
+																		</label>
+																		<Input
+																			id={`${fieldId}-edit-url-${channel.id}`}
+																			compact
+																			value={editWebhookUrl}
+																			onChange={event => setEditWebhookUrl(event.target.value)}
+																			placeholder={t(
+																				"bots.executive.channels.webhookUrlPlaceholder",
+																			)}
+																		/>
+																	</div>
+																	{(channel.kind === "feishu" || channel.kind === "webhook") && (
+																		<div className="flex flex-col gap-1">
+																			<label
+																				htmlFor={`${fieldId}-edit-secret-${channel.id}`}
+																				className="text-(--omp-muted)"
+																			>
+																				{t("bots.executive.channels.signingSecret")}
+																			</label>
+																			<Input
+																				id={`${fieldId}-edit-secret-${channel.id}`}
+																				compact
+																				type="password"
+																				value={editSigningSecret}
+																				onChange={event => setEditSigningSecret(event.target.value)}
+																				placeholder={
+																					channel.botTokenConfigured
+																						? t("bots.executive.channels.secretKeepHint")
+																						: t(
+																								"bots.executive.channels.signingSecretPlaceholder",
+																							)
+																				}
+																			/>
+																		</div>
+																	)}
+																</>
+															)}
+
+															<div className="flex items-center justify-end gap-2 pt-0.5">
+																<Button
+																	type="button"
+																	size="sm"
+																	variant="ghost"
+																	disabled={channelSaving}
+																	onClick={() => setEditingChannelId(null)}
+																>
+																	{t("common.cancel")}
+																</Button>
+																<Button
+																	type="submit"
+																	size="sm"
+																	variant="primary"
+																	disabled={!canSubmitEditedChannel(channel)}
+																>
+																	{channelSaving && <Spinner size="sm" className="mr-1.5" />}
+																	{t("bots.executive.channels.saveChanges")}
+																</Button>
+															</div>
+														</form>
+													)}
+
+													{liveStatus?.lastError && (
+														<div className="text-(--omp-error)">{liveStatus.lastError}</div>
+													)}
+
+													{feedback && (
+														<div
+															className={cx(
+																"rounded-md px-2 py-1",
+																feedback.ok
+																	? "bg-(--omp-success-dim) text-(--omp-success)"
+																	: "bg-(--omp-error-dim) text-(--omp-error)",
+															)}
+														>
+															{feedback.message}
+														</div>
+													)}
+												</div>
+											);
+										})}
+									</div>
+								)}
+
+								{addChannelOpen && (
+									<form
+										data-executive-add-channel-form=""
+										onSubmit={event => void handleAddChannel(event)}
+										className="flex flex-col gap-2 rounded-lg border border-(--omp-border-muted) bg-(--omp-surface-subtle) p-2.5"
+									>
+										<div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+											<label className="flex flex-col gap-1">
+												<span className="text-(--omp-muted)">{t("bots.executive.channels.title")}</span>
+												<select
+													value={newChannelKind}
+													onChange={event => setNewChannelKind(event.target.value as MessagingChannelKind)}
+													className="h-8 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none"
+												>
+													{CHANNEL_KINDS.map(kind => (
+														<option key={kind} value={kind}>
+															{t(`bots.executive.channels.kind.${kind}`)}
+														</option>
+													))}
+												</select>
+											</label>
+											<div className="flex flex-col gap-1">
+												<label htmlFor={`${fieldId}-ch-name`} className="text-(--omp-muted)">
+													{t("bots.executive.channels.name")}
+												</label>
+												<Input
+													id={`${fieldId}-ch-name`}
+													compact
+													value={newChannelName}
+													onChange={event => setNewChannelName(event.target.value)}
+													placeholder={t(`bots.executive.channels.kind.${newChannelKind}`)}
+												/>
+											</div>
+										</div>
+
+										{newChannelKind === "telegram" ? (
+											<>
+												<div className="flex flex-col gap-1">
+													<label htmlFor={`${fieldId}-tg-token`} className="text-(--omp-muted)">
+														{t("bots.executive.channels.botToken")}
+													</label>
+													<Input
+														id={`${fieldId}-tg-token`}
+														compact
+														type="password"
+														value={newBotToken}
+														onChange={event => setNewBotToken(event.target.value)}
+														placeholder={t("bots.executive.channels.botTokenPlaceholder")}
+													/>
+												</div>
+												<div className="flex flex-col gap-1">
+													<label htmlFor={`${fieldId}-tg-chats`} className="text-(--omp-muted)">
+														{t("bots.executive.channels.allowedChatIds")}
+													</label>
+													<Input
+														id={`${fieldId}-tg-chats`}
+														compact
+														required
+														value={newAllowedChatIds}
+														onChange={event => setNewAllowedChatIds(event.target.value)}
+														placeholder={t("bots.executive.channels.allowedChatIdsPlaceholder")}
+													/>
+													{parsedNewAllowedChatIds.length === 0 && (
+														<span className="text-(--omp-muted)">
+															{t("bots.executive.channels.allowedChatIdsRequired")}
+														</span>
+													)}
+												</div>
+											</>
+										) : (
+											<>
+												<div className="flex flex-col gap-1">
+													<label htmlFor={`${fieldId}-wh-url`} className="text-(--omp-muted)">
+														{t("bots.executive.channels.webhookUrl")}
+													</label>
+													<Input
+														id={`${fieldId}-wh-url`}
+														compact
+														value={newWebhookUrl}
+														onChange={event => setNewWebhookUrl(event.target.value)}
+														placeholder={t("bots.executive.channels.webhookUrlPlaceholder")}
+													/>
+												</div>
+												{(newChannelKind === "feishu" || newChannelKind === "webhook") && (
+													<div className="flex flex-col gap-1">
+														<label htmlFor={`${fieldId}-wh-secret`} className="text-(--omp-muted)">
+															{t("bots.executive.channels.signingSecret")}
+														</label>
+														<Input
+															id={`${fieldId}-wh-secret`}
+															compact
+															type="password"
+															value={newSigningSecret}
+															onChange={event => setNewSigningSecret(event.target.value)}
+															placeholder={t("bots.executive.channels.signingSecretPlaceholder")}
+														/>
+													</div>
+												)}
+											</>
+										)}
+
+										<div className="flex items-center justify-end gap-2 pt-0.5">
+											<Button
+												type="button"
+												size="sm"
+												variant="ghost"
+												disabled={channelSaving}
+												onClick={() => setAddChannelOpen(false)}
+											>
+												{t("common.cancel")}
+											</Button>
+											<Button type="submit" size="sm" variant="primary" disabled={!canSubmitChannel}>
+												{channelSaving && <Spinner size="sm" className="mr-1.5" />}
+												{t("bots.executive.channels.add")}
+											</Button>
+										</div>
+									</form>
+								)}
 							</div>
 						)}
 					</div>

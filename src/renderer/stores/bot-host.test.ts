@@ -8,11 +8,14 @@ import type {
 	BotRoutine,
 	BotRoutineProposal,
 } from "../../shared/bot-protocol";
+import { useBotAttentionStore } from "./bot-attention";
 import {
 	buildCandidateHostUrls,
+	computeBotTotalAttention,
 	connectorItemKey,
 	deriveConnectorItemAfterAction,
 	getHostSwitchGeneration,
+	mergeBriefingSummaryIntoTargets,
 	mergeGroupMessages,
 	mergeMessages,
 	useBotHostStore,
@@ -3046,5 +3049,1794 @@ describe("Bot Host store", () => {
 			useBotHostStore.getState().disconnect();
 			(globalThis as Record<string, unknown>).WebSocket = origWebSocket;
 		}
+	});
+});
+
+describe("Plan 25 Chief of Staff executive store state, actions, events & companion bridge", () => {
+	it("dispatches all executive actions to remote REST endpoints and updates store state", async () => {
+		const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+		const sampleBriefing = {
+			id: "bf-1",
+			botId: "chief",
+			tier: "proactive" as const,
+			title: "Morning Pulse",
+			summary: "Summary text",
+			bodyMd: "# Body",
+			topicTags: ["rust"],
+			deliveredAt: 100,
+			readAt: null,
+			rating: 0 as const,
+			createdAt: 100,
+		};
+		const sampleLoop = {
+			id: "loop-1",
+			botId: "chief",
+			topic: "Track release",
+			kind: "project_followup" as const,
+			summary: "",
+			whyItMatters: "",
+			status: "active" as const,
+			checkIntervalMin: 60,
+			nextCheckAt: 200,
+			lastCheckedAt: null,
+			lastNotifiedAt: null,
+			lastSnapshot: null,
+			ownerBotId: null,
+			sourceRef: null,
+			salience: 0.8,
+			createdAt: 100,
+			updatedAt: 100,
+		};
+		const sampleDeferred = {
+			id: "def-1",
+			botId: "chief",
+			title: "Push tag",
+			actionSummary: "git push origin v2.0.0",
+			toolName: "bash",
+			argsJson: "{}",
+			riskCategory: "external_write",
+			tainted: true,
+			provenance: "github:issue#42",
+			status: "pending" as const,
+			createdAt: 100,
+		};
+		const sampleExecSettings = {
+			enabled: true,
+			autonomyTrack: "executive" as const,
+			quietHours: { enabled: true, startHour: 23, endHour: 8 },
+			heartbeatIntervalMin: 60,
+			sleepDreamIntervalHours: 6,
+			proactiveDailyQuota: 4,
+			allowSpeculativeWorktrees: true,
+			deferExternalWritesToInbox: true,
+			enableVoiceBriefing: false,
+			activitySources: {
+				enabledSources: {
+					omp: true,
+					orca: true,
+					claude: true,
+					codex: true,
+					gemini: true,
+					github: true,
+					local_git: true,
+					"norn-m": true,
+					screenpipe: false,
+					activitywatch: false,
+				},
+				excludedPaths: [],
+			},
+			messagingChannels: [],
+		};
+
+		const localCompanionStatus = {
+			connected: true,
+			remoteUrl: connection.baseUrl,
+			nodeId: "mac-1",
+			lastSyncAt: "2026-12-27T10:00:00Z",
+			error: null,
+		};
+		const getCompanionStatus = vi.fn(async () => localCompanionStatus);
+		const connectCompanionBridge = vi.fn(async () => localCompanionStatus);
+		globalThis.window = {
+			omp: {
+				botHost: credentialStore,
+				bots: {
+					getCompanionStatus,
+					connectCompanionBridge,
+				},
+			},
+		} as unknown as Window & typeof globalThis;
+
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const method = init?.method ?? "GET";
+			const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+			calls.push({ url, method, body });
+
+			if (url.endsWith("/api/briefings?botId=chief&unreadOnly=true")) {
+				return jsonResponse({ briefings: [sampleBriefing] });
+			}
+			if (url.endsWith("/api/briefings/bf-1/read")) {
+				return jsonResponse({ briefing: { ...sampleBriefing, readAt: 500 } });
+			}
+			if (url.endsWith("/api/briefings/bf-1/rate")) {
+				return jsonResponse({ briefing: { ...sampleBriefing, readAt: 500, rating: 1 } });
+			}
+			if (url.endsWith("/api/briefings/bf-1/curate")) {
+				return jsonResponse({
+					briefing: { ...sampleBriefing, readAt: 500, rating: 1, curatedFollowup: "Dig deeper" },
+				});
+			}
+			if (url.endsWith("/api/briefings/bf-1/audio")) {
+				return jsonResponse({ audioBase64: "UklGRg==", audioMimeType: "audio/wav" });
+			}
+			if (url.endsWith("/api/briefings/bf-1/speculative/merge")) {
+				return jsonResponse({ ok: true, branch: "bot/speculative-1" });
+			}
+			if (url.endsWith("/api/briefings/bf-1/speculative/discard")) {
+				return jsonResponse({ ok: true, branch: "bot/speculative-1" });
+			}
+			if (url.endsWith("/api/open-loops?status=active")) {
+				return jsonResponse({ loops: [sampleLoop] });
+			}
+			if (url.endsWith("/api/open-loops") && method === "POST") {
+				return jsonResponse({ loop: { ...sampleLoop, id: "loop-2", topic: "New watch" } });
+			}
+			if (url.endsWith("/api/open-loops/loop-2") && method === "PATCH") {
+				return jsonResponse({ loop: { ...sampleLoop, id: "loop-2", topic: "New watch", status: "resolved" } });
+			}
+			if (url.endsWith("/api/deferred-approvals?status=pending")) {
+				return jsonResponse({ approvals: [sampleDeferred] });
+			}
+			if (url.endsWith("/api/deferred-approvals/def-1/resolve")) {
+				return jsonResponse({ deferred: { ...sampleDeferred, status: "approved", resolutionNote: "Ship it" } });
+			}
+			if (url.endsWith("/api/brain/files")) {
+				return jsonResponse({ files: [{ path: "SOUL.md", size: 120, updatedAt: 10, protected: true }] });
+			}
+			if (url.endsWith("/api/brain/file?path=SOUL.md")) {
+				return jsonResponse({ content: "# SOUL" });
+			}
+			if (url.endsWith("/api/brain/file") && method === "PUT") {
+				return jsonResponse({ ok: true, path: "USER.md", bytes: 42, commitSha: "abc1234" });
+			}
+			if (url.endsWith("/api/brain/commits?limit=20")) {
+				return jsonResponse({
+					commits: [{ sha: "abc1234", shortSha: "abc1234", message: "init", author: "chief", date: "2026-12-27" }],
+				});
+			}
+			if (url.endsWith("/api/brain/diff/abc1234")) {
+				return jsonResponse({ diff: "+hello" });
+			}
+			if (url.endsWith("/api/brain/revert/abc1234")) {
+				return jsonResponse({
+					ok: true,
+					commitSha: "def5678",
+					commit: { sha: "def5678", shortSha: "def5678", message: "revert", author: "user", date: "2026-12-27" },
+				});
+			}
+			if (url.endsWith("/api/executive-settings") && method === "GET") {
+				return jsonResponse({ settings: sampleExecSettings });
+			}
+			if (url.endsWith("/api/executive-settings") && method === "PUT") {
+				return jsonResponse({ settings: { ...sampleExecSettings, proactiveDailyQuota: 5 } });
+			}
+			if (url.endsWith("/api/activity/health")) {
+				return jsonResponse({ health: [{ source: "omp", enabled: true, available: true, itemCount: 12 }] });
+			}
+			if (url.endsWith("/api/companion/nodes")) {
+				return jsonResponse({
+					nodes: [
+						{
+							deviceId: "mac-1",
+							hostname: "MacBook-Pro",
+							platform: "darwin",
+							online: true,
+							capabilities: ["omp_sessions"],
+							lastSeenAt: 1000,
+						},
+					],
+				});
+			}
+			if (url.endsWith("/api/companion/sync")) {
+				return jsonResponse({ ok: true, syncedAt: "2026-12-27T11:00:00Z" });
+			}
+			if (url.endsWith("/api/channels/status")) {
+				return jsonResponse({
+					channels: [{ id: "ch-1", kind: "telegram", name: "Phone", enabled: true, running: true }],
+				});
+			}
+			if (url.endsWith("/api/channels/test")) {
+				return jsonResponse({ ok: true, message: "Delivered" });
+			}
+			if (url.endsWith("/api/bots/chief/trigger-track")) {
+				return jsonResponse({ ok: true, runId: "run-track-1" });
+			}
+			return jsonResponse({ error: `Unexpected ${method} ${url}` }, 500);
+		}) as unknown as typeof fetch;
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection,
+			connected: true,
+			bots: [{ ...bot("chief"), isMain: true }],
+		});
+
+		const s = useBotHostStore.getState();
+		await expect(s.loadBriefings({ botId: "chief", unreadOnly: true })).resolves.toHaveLength(1);
+		expect(useBotHostStore.getState().briefingsLoading).toBe(false);
+		await expect(s.markBriefingRead("bf-1")).resolves.toMatchObject({ readAt: 500 });
+		await expect(s.rateBriefing("bf-1", 1)).resolves.toMatchObject({ rating: 1 });
+		await expect(s.curateBriefing("bf-1", "Dig deeper")).resolves.toMatchObject({ curatedFollowup: "Dig deeper" });
+		await expect(s.generateBriefingAudio("bf-1")).resolves.toMatchObject({
+			audioBase64: "UklGRg==",
+			audioMimeType: "audio/wav",
+		});
+		await expect(s.mergeSpeculativeBranch("bf-1")).resolves.toMatchObject({ ok: true });
+		await expect(s.discardSpeculativeBranch("bf-1")).resolves.toMatchObject({ ok: true });
+
+		await expect(s.loadOpenLoops({ status: "active" })).resolves.toHaveLength(1);
+		expect(useBotHostStore.getState().openLoopsLoading).toBe(false);
+		await expect(s.createOpenLoop({ topic: "New watch" })).resolves.toMatchObject({ id: "loop-2" });
+		await expect(s.updateOpenLoop("loop-2", { status: "resolved" })).resolves.toMatchObject({ status: "resolved" });
+
+		await expect(s.loadDeferredApprovals({ status: "pending" })).resolves.toHaveLength(1);
+		await expect(s.resolveDeferredApproval("def-1", true, "Ship it")).resolves.toMatchObject({
+			status: "approved",
+			resolutionNote: "Ship it",
+		});
+
+		await expect(s.loadBrainFiles()).resolves.toHaveLength(1);
+		await expect(s.readBrainFile("SOUL.md")).resolves.toBe("# SOUL");
+		await expect(s.writeBrainFile("USER.md", "# Updated", { commitMessage: "edit" })).resolves.toMatchObject({
+			commitSha: "abc1234",
+		});
+		await expect(s.loadBrainCommits(20)).resolves.toHaveLength(1);
+		await expect(s.diffBrainCommit("abc1234")).resolves.toBe("+hello");
+		await expect(s.revertBrainCommit("abc1234")).resolves.toMatchObject({ ok: true, commitSha: "def5678" });
+		expect(useBotHostStore.getState().brainCommits[0]?.sha).toBe("def5678");
+
+		await expect(s.loadExecutiveSettings()).resolves.toMatchObject({ proactiveDailyQuota: 4 });
+		await expect(s.updateExecutiveSettings({ proactiveDailyQuota: 5 })).resolves.toMatchObject({
+			proactiveDailyQuota: 5,
+		});
+		await expect(s.loadActivityHealth()).resolves.toEqual([
+			{ source: "omp", enabled: true, available: true, itemCount: 12 },
+		]);
+
+		await expect(s.loadCompanionNodes()).resolves.toHaveLength(1);
+		expect(getCompanionStatus).toHaveBeenCalledTimes(1);
+		expect(useBotHostStore.getState().companionLocalStatus).toEqual(localCompanionStatus);
+
+		// connectCompanionBridge ALWAYS calls the local IPC bridge even in remote hostMode.
+		await expect(
+			s.connectCompanionBridge({ remoteUrl: connection.baseUrl, token: connection.token }),
+		).resolves.toEqual(localCompanionStatus);
+		expect(connectCompanionBridge).toHaveBeenCalledWith({
+			remoteUrl: connection.baseUrl,
+			token: connection.token,
+		});
+
+		await expect(s.syncCompanionNow()).resolves.toMatchObject({ ok: true, syncedAt: "2026-12-27T11:00:00Z" });
+		expect(useBotHostStore.getState().companionLocalStatus?.lastSyncAt).toBe("2026-12-27T11:00:00Z");
+
+		await expect(s.loadChannelStatuses()).resolves.toHaveLength(1);
+		await expect(s.testMessagingChannel({ kind: "telegram", botToken: "x" })).resolves.toMatchObject({ ok: true });
+		await expect(s.triggerBackgroundTrack("chief", "sleep_dream")).resolves.toMatchObject({
+			ok: true,
+			runId: "run-track-1",
+		});
+
+		expect(calls.some(c => c.url.endsWith("/api/bots/chief/trigger-track") && c.method === "POST")).toBe(true);
+	});
+
+	it("handles local mode fallback for older mocks and applies all new BotEvent types cleanly", async () => {
+		const listenerState: { handler: ((event: unknown) => void) | null } = { handler: null };
+		const listBriefings = vi.fn(async () => []);
+		const onEvent = vi.fn((cb: (event: unknown) => void) => {
+			listenerState.handler = cb;
+			return () => {
+				listenerState.handler = null;
+			};
+		});
+		const emitLocalEvent = (event: unknown) => {
+			if (!listenerState.handler) throw new Error("Expected local event listener to be registered.");
+			listenerState.handler(event);
+		};
+		const bootstrapFn = vi.fn(async () => ({
+			...bootstrap([bot("chief")]),
+			briefings: [],
+			openLoops: [],
+			deferredApprovals: [],
+			companionNodes: [],
+		}));
+		globalThis.window = {
+			omp: {
+				botHost: credentialStore,
+				bots: {
+					bootstrap: bootstrapFn,
+					onEvent,
+					listBriefings,
+					loadMessages: vi.fn(async () => []),
+					getComputer: vi.fn(async () => ({
+						botId: "chief",
+						state: "running",
+						containerId: null,
+						ip: null,
+						takeover: false,
+					})),
+					dockerStatus: vi.fn(async () => ({
+						available: false,
+						running: false,
+						runtime: null,
+						hostUrl: null,
+						pairingCode: null,
+						imageReady: false,
+						error: null,
+					})),
+				},
+			},
+		} as unknown as Window & typeof globalThis;
+
+		await useBotHostStore.getState().switchHostMode("local");
+		expect(useBotHostStore.getState().hostMode).toBe("local");
+
+		// Present method works; missing optional methods degrade cleanly without throwing TypeError.
+		await expect(useBotHostStore.getState().loadBriefings()).resolves.toEqual([]);
+		expect(listBriefings).toHaveBeenCalledTimes(1);
+		await expect(useBotHostStore.getState().loadOpenLoops()).resolves.toEqual([]);
+		await expect(useBotHostStore.getState().loadDeferredApprovals()).resolves.toEqual([]);
+		await expect(useBotHostStore.getState().loadBrainFiles()).resolves.toEqual([]);
+		await expect(useBotHostStore.getState().loadBrainCommits()).resolves.toEqual([]);
+		await expect(useBotHostStore.getState().loadExecutiveSettings()).resolves.toBeNull();
+		await expect(useBotHostStore.getState().loadActivityHealth()).resolves.toEqual([]);
+		await expect(useBotHostStore.getState().loadChannelStatuses()).resolves.toEqual([]);
+		await expect(useBotHostStore.getState().triggerBackgroundTrack("chief", "heartbeat")).resolves.toMatchObject({
+			ok: false,
+		});
+
+		// Fire all 7 new BotEvent types through local subscription.
+		expect(listenerState.handler).toBeTypeOf("function");
+		emitLocalEvent({
+			type: "briefing.created",
+			briefing: {
+				id: "bf-ev-1",
+				botId: "chief",
+				tier: "digest",
+				title: "Evening Brief",
+				summary: "All good",
+				bodyMd: "Body",
+				topicTags: [],
+				deliveredAt: 10,
+				readAt: null,
+				rating: 0,
+				createdAt: 10,
+			},
+		});
+		expect(useBotHostStore.getState().briefings).toHaveLength(1);
+
+		emitLocalEvent({
+			type: "briefing.updated",
+			briefing: {
+				id: "bf-ev-1",
+				botId: "chief",
+				tier: "digest",
+				title: "Evening Brief",
+				summary: "All good",
+				bodyMd: "Body",
+				topicTags: [],
+				deliveredAt: 10,
+				readAt: 99,
+				rating: 1,
+				createdAt: 10,
+			},
+		});
+		expect(useBotHostStore.getState().briefings[0]).toMatchObject({ readAt: 99, rating: 1 });
+
+		emitLocalEvent({
+			type: "open_loop.updated",
+			loop: {
+				id: "ol-1",
+				botId: "chief",
+				topic: "Watch CI",
+				kind: "interest_watch",
+				summary: "",
+				whyItMatters: "",
+				status: "active",
+				checkIntervalMin: 30,
+				nextCheckAt: 50,
+				lastCheckedAt: null,
+				lastNotifiedAt: null,
+				lastSnapshot: null,
+				ownerBotId: null,
+				sourceRef: null,
+				salience: 0.7,
+				createdAt: 10,
+				updatedAt: 10,
+			},
+		});
+		expect(useBotHostStore.getState().openLoops[0]?.topic).toBe("Watch CI");
+
+		emitLocalEvent({
+			type: "approval.deferred",
+			deferred: {
+				id: "da-1",
+				botId: "chief",
+				title: "Send email",
+				actionSummary: "Send summary",
+				toolName: "mail",
+				argsJson: "{}",
+				riskCategory: "external",
+				tainted: false,
+				status: "pending",
+				createdAt: 10,
+			},
+		});
+		expect(useBotHostStore.getState().deferredApprovals[0]?.status).toBe("pending");
+
+		emitLocalEvent({
+			type: "approval.deferred.resolved",
+			deferred: {
+				id: "da-1",
+				botId: "chief",
+				title: "Send email",
+				actionSummary: "Send summary",
+				toolName: "mail",
+				argsJson: "{}",
+				riskCategory: "external",
+				tainted: false,
+				status: "rejected",
+				createdAt: 10,
+				resolvedAt: 55,
+				resolutionNote: "Hold off",
+			},
+		});
+		expect(useBotHostStore.getState().deferredApprovals[0]).toMatchObject({
+			status: "rejected",
+			resolutionNote: "Hold off",
+		});
+
+		emitLocalEvent({
+			type: "brain.committed",
+			commit: { sha: "111aaaa", shortSha: "111aaaa", message: "dream", author: "archivist", date: "2026-12-27" },
+		});
+		expect(useBotHostStore.getState().brainCommits[0]?.sha).toBe("111aaaa");
+
+		emitLocalEvent({
+			type: "companion.nodes",
+			nodes: [
+				{
+					deviceId: "win-1",
+					hostname: "Workstation",
+					platform: "win32",
+					online: true,
+					capabilities: ["local_git"],
+					lastSeenAt: 100,
+				},
+			],
+		});
+		expect(useBotHostStore.getState().companionNodes[0]?.deviceId).toBe("win-1");
+
+		// Disconnecting resets all new transient state fields cleanly.
+		useBotHostStore.getState().disconnect();
+		const reset = useBotHostStore.getState();
+		expect(reset.briefings).toEqual([]);
+		expect(reset.openLoops).toEqual([]);
+		expect(reset.deferredApprovals).toEqual([]);
+		expect(reset.brainFiles).toEqual([]);
+		expect(reset.brainCommits).toEqual([]);
+		expect(reset.executiveSettings).toBeNull();
+		expect(reset.activityHealth).toEqual([]);
+		expect(reset.companionNodes).toEqual([]);
+		expect(reset.companionLocalStatus).toBeNull();
+		expect(reset.channelStatuses).toEqual([]);
+	});
+
+	it("auto-links companion bridge best-effort without blocking connect() or connectSavedRemoteHost()", async () => {
+		const connectCompanionBridge = vi.fn().mockRejectedValueOnce(new Error("bridge offline")).mockResolvedValueOnce({
+			connected: true,
+			remoteUrl: "https://saved.example.com",
+			nodeId: "mac-local",
+			lastSyncAt: null,
+			error: null,
+		});
+		const selectSavedHost = vi.fn(async () => ({
+			baseUrl: "https://saved.example.com",
+			token: "saved-token",
+			host: {
+				id: "h-saved",
+				name: "Saved VPS",
+				baseUrl: "https://saved.example.com",
+				lastConnectedAt: 1,
+			},
+		}));
+		globalThis.window = {
+			omp: {
+				botHost: {
+					...credentialStore,
+					listSavedHosts: vi.fn(async () => []),
+					selectSavedHost,
+				},
+				bots: {
+					connectCompanionBridge,
+				},
+			},
+		} as unknown as Window & typeof globalThis;
+
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.endsWith("/api/pair")) return jsonResponse({ token: "paired-token" });
+			if (url.endsWith("/api/events")) return jsonResponse({ ticket: "ws-ticket" });
+			if (url.endsWith("/api/bootstrap")) return jsonResponse(bootstrap());
+			return jsonResponse({});
+		}) as unknown as typeof fetch;
+
+		// connect() succeeds even when connectCompanionBridge rejects!
+		await useBotHostStore.getState().connect("https://paired.example.com", "CODE123", "remote");
+		expect(useBotHostStore.getState().hostBootstrapLoaded).toBe(true);
+		expect(connectCompanionBridge).toHaveBeenCalledWith({
+			remoteUrl: "https://paired.example.com",
+			token: "paired-token",
+		});
+
+		// connectSavedRemoteHost() also triggers connectCompanionBridge and updates companionLocalStatus.
+		await useBotHostStore.getState().connectSavedRemoteHost("h-saved");
+		expect(useBotHostStore.getState().hostBootstrapLoaded).toBe(true);
+		await vi.waitFor(() => {
+			expect(useBotHostStore.getState().companionLocalStatus).toMatchObject({
+				connected: true,
+				remoteUrl: "https://saved.example.com",
+				nodeId: "mac-local",
+			});
+		});
+		expect(connectCompanionBridge).toHaveBeenCalledWith({
+			remoteUrl: "https://saved.example.com",
+			token: "saved-token",
+		});
+	});
+
+	it("never swallows { ok: false, error } from local IPC for writeBrainFile, generateBriefingAudio, and resolveDeferredApproval", async () => {
+		const updatedFailedApproval = {
+			id: "def-fail",
+			botId: "chief",
+			title: "Push tag",
+			actionSummary: "git push",
+			toolName: "bash",
+			argsJson: "{}",
+			riskCategory: "external_write",
+			tainted: false,
+			status: "pending" as const,
+			createdAt: 100,
+			resolutionNote: "Command exited 1",
+		};
+		const writeBrainFile = vi.fn(async () => ({ ok: false, path: "SOUL.md", error: "SOUL.md is protected" }));
+		const generateBriefingAudio = vi
+			.fn()
+			.mockResolvedValueOnce({ ok: false, error: "TTS engine offline" })
+			.mockResolvedValueOnce({ ok: true, audioBase64: "UklGRg==", mimeType: "audio/mpeg" });
+		const resolveDeferredApproval = vi
+			.fn()
+			.mockResolvedValueOnce({ ok: false, approval: updatedFailedApproval, error: "Execution failed" })
+			.mockResolvedValueOnce({
+				ok: true,
+				approval: { ...updatedFailedApproval, status: "expired" as const },
+			});
+
+		globalThis.window = {
+			omp: {
+				botHost: credentialStore,
+				bots: {
+					writeBrainFile,
+					generateBriefingAudio,
+					resolveDeferredApproval,
+				},
+			},
+		} as unknown as Window & typeof globalThis;
+
+		const existingBriefing = {
+			id: "bf-audio",
+			botId: "chief",
+			tier: "proactive" as const,
+			title: "Audio Brief",
+			summary: "Summary",
+			bodyMd: "Body",
+			topicTags: [],
+			deliveredAt: 100,
+			readAt: null,
+			rating: 0 as const,
+			createdAt: 100,
+		};
+
+		useBotHostStore.setState({
+			hostMode: "local",
+			connection: null,
+			connected: true,
+			brainFiles: [{ path: "SOUL.md", size: 50, updatedAt: 10, protected: true }],
+			briefings: [existingBriefing],
+			deferredApprovals: [{ ...updatedFailedApproval, resolutionNote: null }],
+		});
+
+		// writeBrainFile rejects and does NOT mutate brainFiles
+		await expect(useBotHostStore.getState().writeBrainFile("SOUL.md", "tampered")).rejects.toThrow(
+			"SOUL.md is protected",
+		);
+		expect(useBotHostStore.getState().brainFiles[0]?.size).toBe(50);
+
+		// generateBriefingAudio rejects on { ok: false, error }, then reads mimeType fallback on success
+		await expect(useBotHostStore.getState().generateBriefingAudio("bf-audio")).rejects.toThrow("TTS engine offline");
+		const withAudio = await useBotHostStore.getState().generateBriefingAudio("bf-audio");
+		expect(withAudio).toMatchObject({ audioBase64: "UklGRg==", audioMimeType: "audio/mpeg" });
+
+		// resolveDeferredApproval upserts returned approval even when ok === false, then throws error
+		await expect(useBotHostStore.getState().resolveDeferredApproval("def-fail", true, "try")).rejects.toThrow(
+			"Execution failed",
+		);
+		expect(useBotHostStore.getState().deferredApprovals[0]?.resolutionNote).toBe("Command exited 1");
+
+		// Passing 4th arg resolution="expired" forwards all 4 args to local IPC
+		const expired = await useBotHostStore.getState().resolveDeferredApproval("def-fail", false, "stale", "expired");
+		expect(resolveDeferredApproval).toHaveBeenLastCalledWith("def-fail", false, "stale", "expired");
+		expect(expired?.status).toBe("expired");
+	});
+
+	it("preserves other bots' briefings/openLoops/deferredApprovals on scoped loads and loads companion nodes + links saved hosts in local mode", async () => {
+		const listBriefings = vi.fn(async () => [
+			{
+				id: "bf-worker-new",
+				botId: "worker",
+				tier: "digest" as const,
+				title: "Worker digest",
+				summary: "Updated worker summary",
+				bodyMd: "Body",
+				topicTags: [],
+				deliveredAt: 200,
+				readAt: null,
+				rating: 0 as const,
+				createdAt: 200,
+			},
+		]);
+		const listOpenLoops = vi.fn(async () => []);
+		const listDeferredApprovals = vi.fn(async () => []);
+		const listCompanionNodes = vi.fn(async () => [
+			{
+				deviceId: "mac-local-1",
+				hostname: "Zachs-MacBook",
+				platform: "darwin",
+				online: true,
+				capabilities: ["omp_sessions"],
+				lastSeenAt: 1000,
+			},
+		]);
+		const getCompanionStatus = vi.fn(async () => ({
+			connected: true,
+			remoteUrl: "https://vps.example.com",
+			nodeId: "mac-local-1",
+			lastSyncAt: "2026-12-27T12:00:00Z",
+			error: null,
+		}));
+		const linkCompanion = vi.fn(async (savedHostId: string) => ({
+			ok: true,
+			remoteUrl: `https://${savedHostId}.example.com`,
+			status: {
+				connected: true,
+				remoteUrl: `https://${savedHostId}.example.com`,
+				nodeId: "mac-local-1",
+				lastSyncAt: null,
+				error: null,
+			},
+		}));
+		const recordBriefingSignal = vi.fn(async (id: string, signal: "replied" | "dismissed") => ({
+			id,
+			botId: "chief",
+			tier: "proactive" as const,
+			title: "Chief Brief",
+			summary: `Signal: ${signal}`,
+			bodyMd: "Body",
+			topicTags: [],
+			deliveredAt: 100,
+			readAt: 555,
+			rating: 0 as const,
+			createdAt: 100,
+		}));
+
+		globalThis.window = {
+			omp: {
+				botHost: { ...credentialStore, linkCompanion },
+				bots: {
+					listBriefings,
+					listOpenLoops,
+					listDeferredApprovals,
+					listCompanionNodes,
+					getCompanionStatus,
+					recordBriefingSignal,
+				},
+			},
+		} as unknown as Window & typeof globalThis;
+
+		useBotHostStore.setState({
+			hostMode: "local",
+			connection: null,
+			connected: true,
+			briefings: [
+				{
+					id: "bf-chief",
+					botId: "chief",
+					tier: "proactive",
+					title: "Chief Brief",
+					summary: "Important",
+					bodyMd: "Body",
+					topicTags: [],
+					deliveredAt: 100,
+					readAt: null,
+					rating: 0,
+					createdAt: 100,
+				},
+				{
+					id: "bf-worker-old",
+					botId: "worker",
+					tier: "digest",
+					title: "Old worker",
+					summary: "Old",
+					bodyMd: "Body",
+					topicTags: [],
+					deliveredAt: 50,
+					readAt: null,
+					rating: 0,
+					createdAt: 50,
+				},
+			],
+			openLoops: [
+				{
+					id: "ol-chief",
+					botId: "chief",
+					topic: "Chief loop",
+					kind: "commitment",
+					summary: "",
+					whyItMatters: "",
+					status: "active",
+					checkIntervalMin: 60,
+					nextCheckAt: 200,
+					lastCheckedAt: null,
+					lastNotifiedAt: null,
+					lastSnapshot: null,
+					ownerBotId: null,
+					sourceRef: null,
+					salience: 0.9,
+					createdAt: 100,
+					updatedAt: 100,
+				},
+			],
+			deferredApprovals: [
+				{
+					id: "def-chief",
+					botId: "chief",
+					title: "Chief action",
+					actionSummary: "Deploy",
+					toolName: "bash",
+					argsJson: "{}",
+					riskCategory: "external_write",
+					tainted: false,
+					status: "pending",
+					createdAt: 100,
+				},
+			],
+		});
+
+		await useBotHostStore.getState().loadBriefings({ botId: "worker" });
+		await useBotHostStore.getState().loadOpenLoops({ botId: "worker" });
+		await useBotHostStore.getState().loadDeferredApprovals({ botId: "worker" });
+
+		// Chief's items are preserved; worker's old briefing is replaced by new worker briefing!
+		expect(useBotHostStore.getState().briefings.map(b => b.id)).toEqual(["bf-worker-new", "bf-chief"]);
+		expect(useBotHostStore.getState().openLoops.map(l => l.id)).toEqual(["ol-chief"]);
+		expect(useBotHostStore.getState().deferredApprovals.map(d => d.id)).toEqual(["def-chief"]);
+
+		// Local loadCompanionNodes uses bridge.listCompanionNodes() instead of wiping to []
+		const nodes = await useBotHostStore.getState().loadCompanionNodes();
+		expect(listCompanionNodes).toHaveBeenCalledTimes(1);
+		expect(nodes).toHaveLength(1);
+		expect(useBotHostStore.getState().companionNodes[0]?.deviceId).toBe("mac-local-1");
+
+		// linkCompanionToSavedHost calls botHost.linkCompanion and refreshes status + nodes
+		const linkRes = await useBotHostStore.getState().linkCompanionToSavedHost("host-vps-1");
+		expect(linkCompanion).toHaveBeenCalledWith("host-vps-1");
+		expect(linkRes.ok).toBe(true);
+		expect(useBotHostStore.getState().companionLocalStatus?.connected).toBe(true);
+
+		// recordBriefingSignal upserts returned briefing in store
+		const signaled = await useBotHostStore.getState().recordBriefingSignal("bf-chief", "dismissed");
+		expect(recordBriefingSignal).toHaveBeenCalledWith("bf-chief", "dismissed");
+		expect(signaled?.readAt).toBe(555);
+	});
+
+	it("normalizes remote syncCompanionNow/triggerBackgroundTrack/speculative actions, mirrors activitySources to local MacBook, and handles executive events/notifications/attention", async () => {
+		const localUpdateExec = vi.fn(async patch => patch);
+		const localListBrainFiles = vi.fn(async () => [{ path: "MEMORY.md", size: 88, updatedAt: 500 }]);
+		const localGetCompanionStatus = vi.fn(async () => ({
+			connected: true,
+			remoteUrl: connection.baseUrl,
+			nodeId: "mac-hydrated",
+			lastSyncAt: null,
+			error: null,
+		}));
+		const localConnectCompanion = vi.fn(async () => ({ ok: true }));
+		const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+
+		globalThis.window = {
+			omp: {
+				botHost: credentialStore,
+				bots: {
+					updateExecutiveSettings: localUpdateExec,
+					listBrainFiles: localListBrainFiles,
+					getCompanionStatus: localGetCompanionStatus,
+					connectCompanionBridge: localConnectCompanion,
+				},
+			},
+		} as unknown as Window & typeof globalThis;
+
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const method = init?.method ?? "GET";
+			const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+			calls.push({ url, method, body });
+
+			if (url.endsWith("/api/pair")) return jsonResponse({ token: "paired-tok" });
+			if (url.endsWith("/api/events")) return jsonResponse({ ticket: "ws-ticket" });
+			if (url.endsWith("/api/bootstrap")) return jsonResponse(bootstrap([bot("chief")]));
+			if (url.endsWith("/api/bots/chief/messages")) return jsonResponse({ messages: [] });
+			if (url.endsWith("/api/bots/chief/computer")) {
+				return jsonResponse({
+					computer: { botId: "chief", state: "running", containerId: null, ip: null, takeover: false },
+				});
+			}
+			if (url.endsWith("/api/companion/sync")) {
+				const syncCallCount = calls.filter(c => c.url.endsWith("/api/companion/sync")).length;
+				if (syncCallCount === 1) {
+					return jsonResponse({ ok: false, syncedNodes: [], error: "No online desktop nodes connected." });
+				}
+				return jsonResponse({
+					ok: true,
+					memoriesPulled: 2,
+					memoriesPushed: 3,
+					openLoopsPulled: 1,
+					openLoopsPushed: 1,
+					errors: [{ nodeId: "mac-2", error: "timeout" }],
+				});
+			}
+			if (url.endsWith("/api/bots/chief/trigger-track")) {
+				return jsonResponse({ ok: true, run: { id: "run-remote-track-7" } });
+			}
+			if (url.endsWith("/api/briefings/bf-spec/speculative/merge")) {
+				return jsonResponse({ ok: true, output: "Fast-forward merged shadow branch" });
+			}
+			if (url.endsWith("/api/briefings/bf-spec-2/speculative/discard")) {
+				return jsonResponse({ ok: true, output: "Removed shadow worktree" });
+			}
+			if (url.endsWith("/api/briefings/bf-spec/signal")) {
+				return jsonResponse({
+					briefing: {
+						id: "bf-spec",
+						botId: "chief",
+						tier: "proactive",
+						title: "Shadow PR",
+						summary: "Done",
+						bodyMd: "Body",
+						topicTags: [],
+						deliveredAt: 100,
+						readAt: 999,
+						rating: 0,
+						createdAt: 100,
+					},
+				});
+			}
+			if (url.endsWith("/api/deferred-approvals/def-rem/resolve")) {
+				return jsonResponse({
+					ok: true,
+					approval: {
+						id: "def-rem",
+						botId: "chief",
+						title: "Post tweet",
+						actionSummary: "Tweet",
+						toolName: "http",
+						argsJson: "{}",
+						riskCategory: "external",
+						tainted: false,
+						status: "expired",
+						createdAt: 100,
+					},
+				});
+			}
+			if (url.endsWith("/api/executive-settings") && method === "PUT") {
+				return jsonResponse({
+					settings: {
+						enabled: true,
+						autonomyTrack: "executive",
+						quietHours: { enabled: false, startHour: 23, endHour: 8 },
+						heartbeatIntervalMin: 60,
+						sleepDreamIntervalHours: 6,
+						proactiveDailyQuota: 5,
+						allowSpeculativeWorktrees: true,
+						deferExternalWritesToInbox: true,
+						enableVoiceBriefing: false,
+						activitySources: {
+							enabledSources: {
+								omp: true,
+								orca: true,
+								claude: true,
+								codex: true,
+								gemini: true,
+								github: true,
+								local_git: true,
+								"norn-m": true,
+								screenpipe: true,
+								activitywatch: true,
+							},
+							excludedPaths: ["~/Secrets"],
+						},
+						messagingChannels: [],
+					},
+				});
+			}
+			return jsonResponse({});
+		}) as unknown as typeof fetch;
+
+		// connect() calls connectCompanionBridge({ ok: true }) and then hydrates via getCompanionStatus()
+		await useBotHostStore.getState().connect(connection.baseUrl, "CODE-1", "remote");
+		await vi.waitFor(() => {
+			expect(useBotHostStore.getState().companionLocalStatus?.nodeId).toBe("mac-hydrated");
+		});
+
+		// Remote syncCompanionNow respects ok: false when 0 nodes online, then normalizes counts & errors array
+		const syncFail = await useBotHostStore.getState().syncCompanionNow();
+		expect(syncFail).toMatchObject({ ok: false, syncedAt: null, error: "No online desktop nodes connected." });
+		expect(useBotHostStore.getState().companionLocalStatus?.lastSyncAt).toBeNull();
+
+		const syncPartial = await useBotHostStore.getState().syncCompanionNow();
+		expect(syncPartial).toMatchObject({
+			ok: true,
+			memoriesSynced: 5,
+			openLoopsSynced: 2,
+			error: "mac-2: timeout",
+		});
+		expect(typeof syncPartial.syncedAt).toBe("string");
+
+		// Remote triggerBackgroundTrack normalizes res.run.id -> runId
+		const trig = await useBotHostStore.getState().triggerBackgroundTrack("chief", "heartbeat");
+		expect(trig).toMatchObject({ ok: true, runId: "run-remote-track-7" });
+
+		// Remote merge/discard speculative normalizes output -> message and clears speculativeBranch + sets resolution immediately
+		useBotHostStore.setState({
+			briefings: [
+				{
+					id: "bf-spec",
+					botId: "chief",
+					tier: "proactive",
+					title: "Shadow PR",
+					summary: "Ready",
+					bodyMd: "Body",
+					speculativeBranch: "bot/spec-1",
+					topicTags: [],
+					deliveredAt: 100,
+					readAt: null,
+					rating: 0,
+					createdAt: 100,
+				},
+				{
+					id: "bf-spec-2",
+					botId: "chief",
+					tier: "urgent",
+					title: "Shadow PR 2",
+					summary: "Ready 2",
+					bodyMd: "Body",
+					speculativeBranch: "bot/spec-2",
+					topicTags: [],
+					deliveredAt: 100,
+					readAt: null,
+					rating: 0,
+					createdAt: 100,
+				},
+			],
+		});
+		// Attention includes the 2 unread proactive/urgent briefings!
+		expect(computeBotTotalAttention(useBotHostStore.getState())).toBe(2);
+
+		const merged = await useBotHostStore.getState().mergeSpeculativeBranch("bf-spec");
+		expect(merged).toMatchObject({ ok: true, message: "Fast-forward merged shadow branch" });
+		expect(useBotHostStore.getState().briefings.find(b => b.id === "bf-spec")).toMatchObject({
+			speculativeBranch: null,
+			speculativeResolution: "merged",
+		});
+
+		const discarded = await useBotHostStore.getState().discardSpeculativeBranch("bf-spec-2");
+		expect(discarded).toMatchObject({ ok: true, message: "Removed shadow worktree" });
+		expect(useBotHostStore.getState().briefings.find(b => b.id === "bf-spec-2")).toMatchObject({
+			speculativeBranch: null,
+			speculativeResolution: "discarded",
+		});
+
+		// Remote recordBriefingSignal posts to /api/briefings/:id/signal
+		await useBotHostStore.getState().recordBriefingSignal("bf-spec", "replied");
+		expect(calls.some(c => c.url.endsWith("/api/briefings/bf-spec/signal") && c.method === "POST")).toBe(true);
+
+		// Remote resolveDeferredApproval sends { status: "expired" }
+		await useBotHostStore.getState().resolveDeferredApproval("def-rem", false, "ignore", "expired");
+		const resolveCall = calls.find(c => c.url.endsWith("/api/deferred-approvals/def-rem/resolve"));
+		expect(resolveCall?.body).toMatchObject({ approved: false, status: "expired", note: "ignore" });
+
+		// Remote updateExecutiveSettings mirrors activitySources exclusions back to local MacBook!
+		await useBotHostStore.getState().updateExecutiveSettings({
+			activitySources: { excludedPaths: ["~/Secrets"] },
+		});
+		expect(localUpdateExec).toHaveBeenCalledWith({
+			activitySources: { excludedPaths: ["~/Secrets"] },
+		});
+
+		// Legacy deep-link setActiveTarget with stale drawer opens the bot's chat directly without drawer redirects
+		useBotHostStore.getState().setActiveTarget({ kind: "bot", id: "chief", drawer: "inbox" });
+		expect(useBotHostStore.getState().activeTarget).toEqual({ kind: "bot", id: "chief" });
+	});
+
+	it("advertises executive local capabilities, notifies on approval.deferred & proactive/urgent briefings, refreshes brainFiles on brain.committed, and handles companion.status", async () => {
+		const listenerState: { handler: ((event: unknown) => void) | null } = { handler: null };
+		const listBrainFiles = vi.fn(async () => [{ path: "MEMORY.md", size: 120, updatedAt: 999 }]);
+		globalThis.window = {
+			omp: {
+				botHost: credentialStore,
+				bots: {
+					bootstrap: vi.fn(async () => ({ ...bootstrap([{ ...bot("chief"), isMain: true }]) })),
+					onEvent: vi.fn((cb: (event: unknown) => void) => {
+						listenerState.handler = cb;
+						return () => {
+							listenerState.handler = null;
+						};
+					}),
+					loadMessages: vi.fn(async () => []),
+					getComputer: vi.fn(async () => ({
+						botId: "chief",
+						state: "running",
+						containerId: null,
+						ip: null,
+						takeover: false,
+					})),
+					dockerStatus: vi.fn(async () => ({
+						available: false,
+						running: false,
+						runtime: null,
+						hostUrl: null,
+						pairingCode: null,
+						imageReady: false,
+						error: null,
+					})),
+					listBrainFiles,
+				},
+			},
+		} as unknown as Window & typeof globalThis;
+
+		useUiStore.setState({ botsOpen: false });
+		useToastStore.setState({ toasts: [] });
+
+		await useBotHostStore.getState().switchHostMode("local");
+		const caps = useBotHostStore.getState().hostCapabilities;
+		expect(caps).toContain("executive-chief");
+		expect(caps).toContain("companion-bridge");
+		expect(caps).toContain("channels");
+
+		// 1. approval.deferred pushes warning toast & increases total attention
+		listenerState.handler?.({
+			type: "approval.deferred",
+			deferred: {
+				id: "da-notify-1",
+				botId: "chief",
+				title: "Publish release tag",
+				actionSummary: "git push origin v3.0.0",
+				toolName: "bash",
+				argsJson: "{}",
+				riskCategory: "external_write",
+				tainted: false,
+				status: "pending",
+				createdAt: 100,
+			},
+		});
+		expect(
+			useToastStore
+				.getState()
+				.toasts.some(t => t.variant === "warning" && t.message.includes("Publish release tag")),
+		).toBe(true);
+		expect(useBotAttentionStore.getState().totalAttention).toBe(1);
+
+		// 2. briefing.created updates targetSummaries & unreadCounts for non-silent_log tiers; proactive/urgent also fires toast without double-counting attention
+		useToastStore.setState({ toasts: [] });
+		listenerState.handler?.({
+			type: "briefing.created",
+			briefing: {
+				id: "bf-digest-1",
+				botId: "chief",
+				tier: "digest",
+				title: "Quiet Digest",
+				summary: "Low priority recap",
+				bodyMd: "Body",
+				topicTags: [],
+				deliveredAt: 100,
+				readAt: null,
+				rating: 0,
+				createdAt: 100,
+			},
+		});
+		expect(useToastStore.getState().toasts).toHaveLength(0);
+		expect(useBotHostStore.getState().targetSummaries["bot:chief"]).toMatchObject({
+			lastMessageAt: 100,
+			lastPreview: "Quiet Digest",
+		});
+		expect(useBotHostStore.getState().unreadCounts["bot:chief"]).toBe(1);
+		expect(useBotAttentionStore.getState().totalAttention).toBe(2);
+
+		listenerState.handler?.({
+			type: "briefing.created",
+			briefing: {
+				id: "bf-urgent-1",
+				botId: "chief",
+				tier: "urgent",
+				title: "CI Pipeline Red",
+				summary: "Main branch build failed",
+				bodyMd: "Body",
+				topicTags: [],
+				deliveredAt: 101,
+				readAt: null,
+				rating: 0,
+				createdAt: 101,
+			},
+		});
+		expect(
+			useToastStore
+				.getState()
+				.toasts.some(t => t.variant === "warning" && t.message.includes("Main branch build failed")),
+		).toBe(true);
+		expect(useBotHostStore.getState().targetSummaries["bot:chief"]).toMatchObject({
+			lastMessageAt: 101,
+			lastPreview: "CI Pipeline Red",
+		});
+		expect(useBotHostStore.getState().unreadCounts["bot:chief"]).toBe(2);
+		expect(useBotAttentionStore.getState().totalAttention).toBe(3);
+
+		// 3. brain.committed lazily refreshes brainFiles
+		listenerState.handler?.({
+			type: "brain.committed",
+			commit: { sha: "aaa1111", shortSha: "aaa1111", message: "update memory", author: "chief", date: "2026-12-27" },
+		});
+		await vi.waitFor(() => {
+			expect(listBrainFiles).toHaveBeenCalledTimes(1);
+			expect(useBotHostStore.getState().brainFiles[0]?.path).toBe("MEMORY.md");
+		});
+
+		// 4. companion.status updates companionLocalStatus live
+		listenerState.handler?.({
+			type: "companion.status",
+			status: {
+				connected: true,
+				remoteUrl: "https://vps.example.com",
+				nodeId: "mac-live",
+				lastSyncAt: "2026-12-27T15:00:00Z",
+				error: null,
+			},
+		});
+		expect(useBotHostStore.getState().companionLocalStatus).toMatchObject({
+			connected: true,
+			nodeId: "mac-live",
+			remoteUrl: "https://vps.example.com",
+		});
+	});
+
+	it("merges non-silent briefings into targetSummaries, handles humanRequests CRUD + vault secrets (local & remote), and processes Plan 26 live events", async () => {
+		const chief = { ...bot("chief"), name: "Chief", isMain: true };
+		const ops = { ...bot("ops"), name: "Ops" };
+
+		// Direct helper check: skips silent_log and older briefings, picks newest non-silent title/summary
+		const merged = mergeBriefingSummaryIntoTargets(
+			{
+				"bot:chief": { lastMessageAt: 500, lastPreview: "Old DM", unreadCount: 0, lastReadAt: 500 },
+			},
+			[
+				{
+					id: "bf-old",
+					botId: "chief",
+					tier: "proactive",
+					title: "Older Briefing",
+					summary: "Should be ignored",
+					bodyMd: "Old",
+					topicTags: [],
+					deliveredAt: 400,
+					readAt: null,
+					rating: 0,
+					createdAt: 400,
+				},
+				{
+					id: "bf-silent",
+					botId: "chief",
+					tier: "silent_log",
+					title: "Silent Trace",
+					summary: "Should be ignored",
+					bodyMd: "Silent",
+					topicTags: [],
+					deliveredAt: 900,
+					readAt: null,
+					rating: 0,
+					createdAt: 900,
+				},
+				{
+					id: "bf-new",
+					botId: "chief",
+					tier: "proactive",
+					title: "Nightly Perf Summary",
+					summary: "Latency down 22%",
+					bodyMd: "Details",
+					topicTags: [],
+					deliveredAt: 800,
+					readAt: null,
+					rating: 0,
+					createdAt: 800,
+				},
+			],
+			[chief, ops],
+		);
+		expect(merged["bot:chief"]).toMatchObject({
+			lastMessageAt: 800,
+			lastPreview: "Nightly Perf Summary",
+		});
+
+		// Local mode: bootstrap hydrates humanRequests & briefing summaries, live events update previews/attention, actions enforce ok:false throws
+		const listenerState: { handler: ((event: unknown) => void) | null } = { handler: null };
+		const localListHumanRequests = vi.fn(async (opts?: { botId?: string }) =>
+			opts?.botId === "ops"
+				? [
+						{
+							id: "hr-ops-1",
+							botId: "ops",
+							kind: "permission" as const,
+							title: "Grant S3 read access",
+							reason: "Need log bucket access",
+							status: "pending" as const,
+							createdAt: 2000,
+						},
+					]
+				: [],
+		);
+		const localFulfillHumanRequest = vi
+			.fn()
+			.mockResolvedValueOnce({ ok: false, error: "Vault encryption unavailable" })
+			.mockResolvedValueOnce({
+				ok: true,
+				request: {
+					id: "hr-boot-1",
+					botId: "chief",
+					kind: "secret" as const,
+					title: "Provide API key",
+					reason: "Required for search",
+					secretKeyName: "SEARCH_API_KEY",
+					status: "fulfilled" as const,
+					createdAt: 1000,
+					resolvedAt: 2500,
+				},
+			});
+		const localDeclineHumanRequest = vi.fn(async (id: string, note?: string) => ({
+			ok: true,
+			request: {
+				id,
+				botId: "ops",
+				kind: "permission" as const,
+				title: "Grant S3 read access",
+				reason: "Need log bucket access",
+				status: "declined" as const,
+				responseNote: note ?? null,
+				createdAt: 2000,
+				resolvedAt: 2600,
+			},
+		}));
+		const localListBriefings = vi.fn(async () => [
+			{
+				id: "bf-load-1",
+				botId: "ops",
+				tier: "digest" as const,
+				title: "Ops Morning Digest",
+				summary: "All clusters green",
+				bodyMd: "All clusters green",
+				topicTags: [],
+				deliveredAt: 1800,
+				readAt: null,
+				rating: 0,
+				createdAt: 1800,
+			},
+		]);
+		const localListVaultSecrets = vi.fn(async () => [
+			{
+				keyName: "GITHUB_TOKEN",
+				description: "CI read",
+				scope: "actions:read",
+				maskedHint: "ghp_...99",
+				createdAt: 100,
+				updatedAt: 100,
+			},
+		]);
+		const localSetVaultSecret = vi.fn(async (keyName: string) => ({
+			ok: true,
+			secret: {
+				keyName,
+				description: "",
+				scope: "default",
+				maskedHint: "sk-...12",
+				createdAt: 200,
+				updatedAt: 200,
+			},
+		}));
+		const localDeleteVaultSecret = vi.fn(async () => ({ ok: true, deleted: true }));
+
+		globalThis.window = {
+			omp: {
+				botHost: credentialStore,
+				bots: {
+					bootstrap: vi.fn(async () => ({
+						...bootstrap([chief, ops]),
+						briefings: [
+							{
+								id: "bf-boot-1",
+								botId: "chief",
+								tier: "proactive",
+								title: "Bootstrap Chief Update",
+								summary: "PR merged",
+								bodyMd: "PR merged",
+								topicTags: [],
+								deliveredAt: 1200,
+								readAt: 1200,
+								rating: 0,
+								createdAt: 1200,
+							},
+						],
+						humanRequests: [
+							{
+								id: "hr-boot-1",
+								botId: "chief",
+								kind: "secret",
+								title: "Provide API key",
+								reason: "Required for search",
+								secretKeyName: "SEARCH_API_KEY",
+								status: "pending",
+								createdAt: 1000,
+							},
+						],
+					})),
+					onEvent: vi.fn((cb: (event: unknown) => void) => {
+						listenerState.handler = cb;
+						return () => {
+							listenerState.handler = null;
+						};
+					}),
+					loadMessages: vi.fn(async () => []),
+					getComputer: vi.fn(async () => ({
+						botId: "chief",
+						state: "running",
+						containerId: null,
+						ip: null,
+						takeover: false,
+					})),
+					dockerStatus: vi.fn(async () => ({
+						available: false,
+						running: false,
+						runtime: null,
+						hostUrl: null,
+						pairingCode: null,
+						imageReady: false,
+						error: null,
+					})),
+					listBriefings: localListBriefings,
+					listHumanRequests: localListHumanRequests,
+					fulfillHumanRequest: localFulfillHumanRequest,
+					declineHumanRequest: localDeclineHumanRequest,
+					listVaultSecrets: localListVaultSecrets,
+					setVaultSecret: localSetVaultSecret,
+					deleteVaultSecret: localDeleteVaultSecret,
+				},
+			},
+		} as unknown as Window & typeof globalThis;
+
+		useUiStore.setState({ botsOpen: false });
+		useToastStore.setState({ toasts: [] });
+
+		await useBotHostStore.getState().switchHostMode("local");
+		expect(useBotHostStore.getState().humanRequests).toHaveLength(1);
+		expect(useBotHostStore.getState().targetSummaries["bot:chief"]).toMatchObject({
+			lastMessageAt: 1200,
+			lastPreview: "Bootstrap Chief Update",
+		});
+		expect(useBotAttentionStore.getState().totalAttention).toBe(1);
+
+		// loadBriefings merges into targetSummaries and counts unread digest in totalAttention (P1-11)
+		await useBotHostStore.getState().loadBriefings({ botId: "ops" });
+		expect(useBotHostStore.getState().targetSummaries["bot:ops"]).toMatchObject({
+			lastMessageAt: 1800,
+			lastPreview: "Ops Morning Digest",
+		});
+		expect(useBotAttentionStore.getState().totalAttention).toBe(2);
+
+		// Scoped loadHumanRequests({ botId: "ops" }) preserves chief's requests!
+		await useBotHostStore.getState().loadHumanRequests({ botId: "ops" });
+		expect(
+			useBotHostStore
+				.getState()
+				.humanRequests.map(r => r.id)
+				.sort(),
+		).toEqual(["hr-boot-1", "hr-ops-1"]);
+		expect(useBotAttentionStore.getState().totalAttention).toBe(3);
+
+		// fulfillHumanRequest throws on { ok: false, error } and upserts on success
+		await expect(
+			useBotHostStore.getState().fulfillHumanRequest("hr-boot-1", { secretValue: "sk-123" }),
+		).rejects.toThrow("Vault encryption unavailable");
+		const fulfilled = await useBotHostStore.getState().fulfillHumanRequest("hr-boot-1", { secretValue: "sk-123" });
+		expect(fulfilled?.status).toBe("fulfilled");
+		expect(useBotHostStore.getState().humanRequests.find(r => r.id === "hr-boot-1")?.status).toBe("fulfilled");
+		expect(useBotAttentionStore.getState().totalAttention).toBe(2);
+
+		// declineHumanRequest upserts declined request
+		const declined = await useBotHostStore.getState().declineHumanRequest("hr-ops-1", "Not needed");
+		expect(declined?.status).toBe("declined");
+		expect(useBotAttentionStore.getState().totalAttention).toBe(1);
+
+		// Local vault secret actions
+		expect(await useBotHostStore.getState().listVaultSecrets()).toHaveLength(1);
+		expect((await useBotHostStore.getState().setVaultSecret("OPENAI_API_KEY", "sk-x"))?.keyName).toBe(
+			"OPENAI_API_KEY",
+		);
+		expect(await useBotHostStore.getState().deleteVaultSecret("OPENAI_API_KEY")).toBe(true);
+
+		// Live event: human_request.created updates targetSummaries, fires warning toast, increments attention
+		useToastStore.setState({ toasts: [] });
+		listenerState.handler?.({
+			type: "human_request.created",
+			request: {
+				id: "hr-live-1",
+				botId: "ops",
+				kind: "payment_budget",
+				title: "Approve $20 GPU budget",
+				reason: "Need A100 instance for 4h eval",
+				status: "pending",
+				createdAt: 3000,
+			},
+		});
+		expect(useBotHostStore.getState().targetSummaries["bot:ops"]).toMatchObject({
+			lastMessageAt: 3000,
+			lastPreview: "Approve $20 GPU budget",
+		});
+		expect(
+			useToastStore
+				.getState()
+				.toasts.some(t => t.variant === "warning" && t.message.includes("Approve $20 GPU budget")),
+		).toBe(true);
+		expect(useBotAttentionStore.getState().totalAttention).toBe(2);
+
+		// Live event: evolution.recorded is a complete UI no-op (zero toasts, zero attention change)
+		useToastStore.setState({ toasts: [] });
+		listenerState.handler?.({
+			type: "evolution.recorded",
+			entry: {
+				id: "ev-1",
+				botId: "chief",
+				kind: "prompt",
+				target: "SOUL.md",
+				hypothesis: "Shorter daily recap",
+				status: "active",
+				createdAt: 3100,
+			},
+		});
+		expect(useToastStore.getState().toasts).toHaveLength(0);
+		expect(useBotAttentionStore.getState().totalAttention).toBe(2);
+
+		// Live event: human_request.resolved updates item and clears its attention (digest briefing remains unread)
+		listenerState.handler?.({
+			type: "human_request.resolved",
+			request: {
+				id: "hr-live-1",
+				botId: "ops",
+				kind: "payment_budget",
+				title: "Approve $20 GPU budget",
+				reason: "Need A100 instance for 4h eval",
+				status: "fulfilled",
+				createdAt: 3000,
+				resolvedAt: 3200,
+			},
+		});
+		expect(useBotHostStore.getState().humanRequests.find(r => r.id === "hr-live-1")?.status).toBe("fulfilled");
+		expect(useBotAttentionStore.getState().totalAttention).toBe(1);
+
+		// Remote REST mode: verify /api/human-requests* and /api/vault/secrets* + disconnect reset
+		const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const method = init?.method ?? "GET";
+			const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+			calls.push({ url, method, body });
+			if (url.endsWith("/api/pair")) return jsonResponse({ token: "tok-rem" });
+			if (url.endsWith("/api/events")) return jsonResponse({ ticket: "ws-rem" });
+			if (url.endsWith("/api/bootstrap")) return jsonResponse(bootstrap([chief]));
+			if (url.endsWith("/api/bots/chief/messages")) return jsonResponse({ messages: [] });
+			if (url.endsWith("/api/bots/chief/computer")) {
+				return jsonResponse({
+					computer: { botId: "chief", state: "running", containerId: null, ip: null, takeover: false },
+				});
+			}
+			if (url.includes("/api/human-requests?botId=chief&status=pending")) {
+				return jsonResponse({
+					requests: [
+						{
+							id: "hr-rem-1",
+							botId: "chief",
+							kind: "secret",
+							title: "Remote Token",
+							reason: "Need token",
+							secretKeyName: "REM_KEY",
+							status: "pending",
+							createdAt: 4000,
+						},
+					],
+				});
+			}
+			if (url.endsWith("/api/human-requests/hr-rem-1/fulfill")) {
+				return jsonResponse({
+					ok: true,
+					request: {
+						id: "hr-rem-1",
+						botId: "chief",
+						kind: "secret",
+						title: "Remote Token",
+						reason: "Need token",
+						secretKeyName: "REM_KEY",
+						status: "fulfilled",
+						createdAt: 4000,
+						resolvedAt: 4100,
+					},
+				});
+			}
+			if (url.endsWith("/api/human-requests/hr-rem-2/decline")) {
+				return jsonResponse({ ok: false, error: "Already expired" });
+			}
+			if (url.endsWith("/api/vault/secrets") && method === "GET") {
+				return jsonResponse({
+					secrets: [
+						{
+							keyName: "REM_KEY",
+							description: "",
+							scope: "default",
+							maskedHint: "rm_...01",
+							createdAt: 1,
+							updatedAt: 1,
+						},
+					],
+				});
+			}
+			if (url.endsWith("/api/vault/secrets") && method === "POST") {
+				return jsonResponse({
+					ok: true,
+					secret: {
+						keyName: "NEW_KEY",
+						description: "desc",
+						scope: "read",
+						maskedHint: "nw_...02",
+						createdAt: 2,
+						updatedAt: 2,
+					},
+				});
+			}
+			if (url.endsWith("/api/vault/secrets/NEW_KEY") && method === "DELETE") {
+				return jsonResponse({ ok: true, deleted: true });
+			}
+			return jsonResponse({});
+		}) as unknown as typeof fetch;
+
+		await useBotHostStore.getState().connect(connection.baseUrl, "PAIR-1", "remote");
+		expect(useBotHostStore.getState().humanRequests).toEqual([]);
+
+		await useBotHostStore.getState().loadHumanRequests({ botId: "chief", status: "pending" });
+		expect(useBotHostStore.getState().humanRequests).toHaveLength(1);
+
+		const remFulfilled = await useBotHostStore
+			.getState()
+			.fulfillHumanRequest("hr-rem-1", { secretValue: "remote-secret" });
+		expect(remFulfilled?.status).toBe("fulfilled");
+		expect(
+			calls.some(
+				c =>
+					c.url.endsWith("/api/human-requests/hr-rem-1/fulfill") &&
+					c.method === "POST" &&
+					(c.body as { secretValue?: string })?.secretValue === "remote-secret",
+			),
+		).toBe(true);
+
+		await expect(useBotHostStore.getState().declineHumanRequest("hr-rem-2", "nope")).rejects.toThrow(
+			"Already expired",
+		);
+		expect(await useBotHostStore.getState().listVaultSecrets()).toHaveLength(1);
+		expect(
+			(await useBotHostStore.getState().setVaultSecret("NEW_KEY", "val", { description: "desc", scope: "read" }))
+				?.keyName,
+		).toBe("NEW_KEY");
+		expect(await useBotHostStore.getState().deleteVaultSecret("NEW_KEY")).toBe(true);
+
+		// disconnect resets humanRequests
+		useBotHostStore.getState().disconnect();
+		expect(useBotHostStore.getState().humanRequests).toEqual([]);
+	});
+
+	it("marks briefing read on recordBriefingSignal('replied' | 'dismissed'), includes non-silent briefings in attention (P1-11), and blocks stale hydration loads from resurrecting resolved cards (P1-14)", async () => {
+		const chief = { ...bot("chief"), name: "Chief", isMain: true };
+		const listenerState: { handler: ((event: unknown) => void) | null } = { handler: null };
+
+		let pendingBriefingsLoad = Promise.withResolvers<unknown>();
+		let pendingDeferredLoad = Promise.withResolvers<unknown>();
+		let pendingHumanLoad = Promise.withResolvers<unknown>();
+
+		const staleBriefing = {
+			id: "bf-race-1",
+			botId: chief.id,
+			tier: "digest" as const,
+			title: "Morning Digest",
+			summary: "Summary",
+			bodyMd: "Body",
+			topicTags: [],
+			deliveredAt: 1000,
+			readAt: null,
+			rating: 0 as const,
+			createdAt: 1000,
+		};
+		const staleDeferred = {
+			id: "def-race-1",
+			botId: chief.id,
+			title: "Deferred write",
+			actionSummary: "Push tag",
+			toolName: "gh_release",
+			argsJson: "{}",
+			riskCategory: "external_write",
+			tainted: false,
+			status: "pending" as const,
+			createdAt: 1000,
+		};
+		const staleHumanReq = {
+			id: "hr-race-1",
+			botId: chief.id,
+			kind: "decision" as const,
+			title: "Choose region",
+			reason: "Need region",
+			status: "pending" as const,
+			createdAt: 1000,
+		};
+
+		globalThis.window = {
+			omp: {
+				botHost: credentialStore,
+				bots: {
+					bootstrap: vi.fn(async () => ({
+						...bootstrap([chief]),
+						briefings: [
+							staleBriefing,
+							{
+								...staleBriefing,
+								id: "bf-silent-ignore",
+								tier: "silent_log" as const,
+							},
+						],
+						deferredApprovals: [staleDeferred],
+						humanRequests: [staleHumanReq],
+					})),
+					onEvent: vi.fn((cb: (event: unknown) => void) => {
+						listenerState.handler = cb;
+						return () => {
+							listenerState.handler = null;
+						};
+					}),
+					loadMessages: vi.fn(async () => []),
+					getComputer: vi.fn(async () => ({
+						botId: chief.id,
+						state: "running",
+						containerId: null,
+						ip: null,
+						takeover: false,
+					})),
+					dockerStatus: vi.fn(async () => ({
+						available: false,
+						running: false,
+						runtime: null,
+						hostUrl: null,
+						pairingCode: null,
+						imageReady: false,
+						error: null,
+					})),
+					listBriefings: vi.fn(() => pendingBriefingsLoad.promise),
+					listDeferredApprovals: vi.fn(() => pendingDeferredLoad.promise),
+					listHumanRequests: vi.fn(() => pendingHumanLoad.promise),
+					recordBriefingSignal: vi.fn(async () => ({ ok: true })),
+					resolveDeferredApproval: vi.fn(async () => ({ ok: true })),
+					fulfillHumanRequest: vi.fn(async () => ({ ok: true })),
+					declineHumanRequest: vi.fn(async () => ({ ok: true })),
+				},
+			},
+		} as unknown as Window & typeof globalThis;
+
+		await useBotHostStore.getState().switchHostMode("local");
+
+		// P1-11: computeBotTotalAttention counts unread digest + pending deferred + pending humanRequest, excluding silent_log!
+		expect(computeBotTotalAttention(useBotHostStore.getState())).toBe(3);
+
+		// P1-14 (Mutation race): start slow hydrations for all three collections
+		const slowBriefingsPromise = useBotHostStore.getState().loadBriefings();
+		const slowDeferredPromise = useBotHostStore.getState().loadDeferredApprovals();
+		const slowHumanPromise = useBotHostStore.getState().loadHumanRequests();
+		expect(useBotHostStore.getState().briefingsLoading).toBe(true);
+
+		// User acts BEFORE slow hydrations finish:
+		// - recordBriefingSignal("replied") immediately sets readAt even on { ok: true } fallback (P1-11)
+		const replied = await useBotHostStore.getState().recordBriefingSignal("bf-race-1", "replied");
+		expect(replied?.readAt).not.toBeNull();
+		expect(useBotHostStore.getState().briefings.find(b => b.id === "bf-race-1")?.readAt).not.toBeNull();
+
+		await useBotHostStore.getState().resolveDeferredApproval("def-race-1", true);
+		expect(useBotHostStore.getState().deferredApprovals.find(d => d.id === "def-race-1")?.status).toBe("approved");
+
+		await useBotHostStore.getState().fulfillHumanRequest("hr-race-1", { note: "us-east-1" });
+		expect(useBotHostStore.getState().humanRequests.find(r => r.id === "hr-race-1")?.status).toBe("fulfilled");
+		expect(computeBotTotalAttention(useBotHostStore.getState())).toBe(0);
+
+		// Now resolve stale slow hydrations with old pending/unread snapshots -> NONE may overwrite newer state!
+		pendingBriefingsLoad.resolve([staleBriefing]);
+		pendingDeferredLoad.resolve([staleDeferred]);
+		pendingHumanLoad.resolve([staleHumanReq]);
+		await Promise.all([slowBriefingsPromise, slowDeferredPromise, slowHumanPromise]);
+
+		expect(useBotHostStore.getState().briefingsLoading).toBe(false);
+		expect(useBotHostStore.getState().briefings.find(b => b.id === "bf-race-1")?.readAt).not.toBeNull();
+		expect(useBotHostStore.getState().deferredApprovals.find(d => d.id === "def-race-1")?.status).toBe("approved");
+		expect(useBotHostStore.getState().humanRequests.find(r => r.id === "hr-race-1")?.status).toBe("fulfilled");
+
+		// P1-14 (Live event race): start new slow hydrations, then live events resolve items before fetches return
+		pendingBriefingsLoad = Promise.withResolvers<unknown>();
+		pendingDeferredLoad = Promise.withResolvers<unknown>();
+		pendingHumanLoad = Promise.withResolvers<unknown>();
+
+		const slowBriefingsPromise2 = useBotHostStore.getState().loadBriefings();
+		const slowDeferredPromise2 = useBotHostStore.getState().loadDeferredApprovals();
+		const slowHumanPromise2 = useBotHostStore.getState().loadHumanRequests();
+
+		listenerState.handler?.({
+			type: "briefing.updated",
+			briefing: { ...staleBriefing, id: "bf-race-2", readAt: 7777 },
+		});
+		listenerState.handler?.({
+			type: "approval.deferred.resolved",
+			deferred: { ...staleDeferred, id: "def-race-2", status: "rejected", resolvedAt: 7778 },
+		});
+		listenerState.handler?.({
+			type: "human_request.resolved",
+			request: { ...staleHumanReq, id: "hr-race-2", status: "declined", resolvedAt: 7779 },
+		});
+
+		pendingBriefingsLoad.resolve([{ ...staleBriefing, id: "bf-race-2", readAt: null }]);
+		pendingDeferredLoad.resolve([{ ...staleDeferred, id: "def-race-2", status: "pending" }]);
+		pendingHumanLoad.resolve([{ ...staleHumanReq, id: "hr-race-2", status: "pending" }]);
+		await Promise.all([slowBriefingsPromise2, slowDeferredPromise2, slowHumanPromise2]);
+
+		expect(useBotHostStore.getState().briefingsLoading).toBe(false);
+		expect(useBotHostStore.getState().briefings.find(b => b.id === "bf-race-2")?.readAt).toBe(7777);
+		expect(useBotHostStore.getState().deferredApprovals.find(d => d.id === "def-race-2")?.status).toBe("rejected");
+		expect(useBotHostStore.getState().humanRequests.find(r => r.id === "hr-race-2")?.status).toBe("declined");
+
+		// P1-14 (abortInFlightConnectionOps on disconnect): late hydration resolves after disconnect -> ignored!
+		pendingDeferredLoad = Promise.withResolvers<unknown>();
+		pendingHumanLoad = Promise.withResolvers<unknown>();
+		const slowDeferredPromise3 = useBotHostStore.getState().loadDeferredApprovals();
+		const slowHumanPromise3 = useBotHostStore.getState().loadHumanRequests();
+
+		useBotHostStore.getState().disconnect();
+		pendingDeferredLoad.resolve([staleDeferred]);
+		pendingHumanLoad.resolve([staleHumanReq]);
+		await Promise.all([slowDeferredPromise3, slowHumanPromise3]);
+
+		expect(useBotHostStore.getState().deferredApprovals).toEqual([]);
+		expect(useBotHostStore.getState().humanRequests).toEqual([]);
 	});
 });

@@ -283,4 +283,44 @@ describe("CreateBotDialog", () => {
 		expect(listbox?.textContent).toContain("HTTP 502: Upstream model catalog timeout");
 		expect(listbox?.textContent).not.toContain("No models available");
 	});
+
+	it("includes the 4 executive specialist presets and defaults researcher to quarantined trustZone", async () => {
+		const createBot = vi.fn(async () => ({ ...makeBot("bot-scout"), trustZone: "quarantined" as const }));
+		const onClose = vi.fn();
+
+		useBotHostStore.setState({
+			...initialBotState,
+			hostMode: "local",
+			connectionState: "connected",
+			connected: true,
+			createBot,
+		});
+
+		await mount(<CreateBotDialog open onClose={onClose} />);
+
+		expect(document.querySelector('[data-bot-preset="researcher"]')).not.toBeNull();
+		expect(document.querySelector('[data-bot-preset="prototyper"]')).not.toBeNull();
+		expect(document.querySelector('[data-bot-preset="code_watcher"]')).not.toBeNull();
+		expect(document.querySelector('[data-bot-preset="archivist"]')).not.toBeNull();
+
+		const researcherBtn = document.querySelector<HTMLButtonElement>('[data-bot-preset="researcher"]');
+		await click(researcherBtn);
+
+		const nameInput = document.querySelector<HTMLInputElement>('input[placeholder="e.g. Research assistant"]')!;
+		expect(nameInput.value).toBe("Scout");
+
+		const trustZoneSelect = document.querySelector<HTMLSelectElement>("[data-bot-create-trust-zone]");
+		expect(trustZoneSelect?.value).toBe("quarantined");
+
+		await act(async () => {
+			nameInput.closest("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+		});
+		expect(createBot).toHaveBeenCalledWith(
+			expect.objectContaining({
+				name: "Scout",
+				trustZone: "quarantined",
+			}),
+		);
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
 });

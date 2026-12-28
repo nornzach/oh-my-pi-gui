@@ -1,10 +1,10 @@
 import { ChevronRight, Container, Palette, SlidersHorizontal, Sparkles } from "lucide-react";
 import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
-import { BOT_ROLE_PRESETS, isChineseLocale } from "../../../shared/bot-presets";
-import type { BotApprovalMode, BotContainerProfile } from "../../../shared/bot-protocol";
+import { BOT_ROLE_PRESETS, type BotPresetId, isChineseLocale } from "../../../shared/bot-presets";
+import type { BotApprovalMode, BotContainerProfile, BotTrustZone } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useLang, useT } from "../../lib/i18n";
-import { useBotHostStore } from "../../stores/bot-host";
+import { type CreateBotPayload, useBotHostStore } from "../../stores/bot-host";
 import { Button, Input, Modal, TextArea } from "../common";
 import { SwitchTrack } from "../common/SwitchTrack";
 import { ModelValueSelect } from "../settings/ModelValueSelect";
@@ -14,6 +14,11 @@ import { AVATAR_COLORS, AVATAR_PRESETS } from "./avatar/presets";
 export interface CreateBotDialogProps {
 	open: boolean;
 	onClose: () => void;
+}
+
+function tWithFallback(t: (key: string) => string, key: string, fallback: string): string {
+	const resolved = t(key);
+	return resolved === key ? fallback : resolved;
 }
 
 /**
@@ -37,6 +42,7 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 	const remoteModelsError = useBotHostStore(s => s.remoteModelsError);
 	const loadRemoteModels = useBotHostStore(s => s.loadRemoteModels);
 	const createBot = useBotHostStore(s => s.createBot);
+	const updateBot = useBotHostStore(s => s.updateBot);
 	const isRemoteHost = hostMode !== "local";
 	const isHostConnected = connectionState === "connected" || connected;
 	const hostDisconnected = isRemoteHost && !isHostConnected;
@@ -55,6 +61,8 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 	const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
 	const [advancedOpen, setAdvancedOpen] = useState(false);
 	const [approvalMode, setApprovalMode] = useState<BotApprovalMode>("inherit");
+	const [selectedPresetId, setSelectedPresetId] = useState<BotPresetId | null>(null);
+	const [trustZone, setTrustZone] = useState<BotTrustZone>("privileged");
 	const [computerEnabled, setComputerEnabled] = useState(false);
 	const [crossInstance, setCrossInstance] = useState(false);
 	const [containerProfile, setContainerProfile] = useState<BotContainerProfile>("desktop");
@@ -83,6 +91,8 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 			setAvatarPickerOpen(false);
 			setAdvancedOpen(false);
 			setApprovalMode("inherit");
+			setSelectedPresetId(null);
+			setTrustZone("privileged");
 			setComputerEnabled(false);
 			setCrossInstance(false);
 			setContainerProfile("desktop");
@@ -129,7 +139,7 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 		try {
 			const chosenModel = model.trim();
 			const [quotaCpus, quotaMem] = containerQuota.split("-").map(Number);
-			await createBot({
+			const payload: CreateBotPayload = {
 				name: trimmedName,
 				avatar: trimmedName.slice(0, 2).toUpperCase(),
 				avatarShape,
@@ -138,6 +148,7 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 				instructions: instructions.trim(),
 				model: chosenModel,
 				approvalMode,
+				trustZone,
 				actMode: "auto",
 				computerEnabled: computerUnavailable ? false : computerEnabled,
 				computerTakeover: "fallback",
@@ -150,8 +161,13 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 							containerMemoryMb: quotaMem,
 						}
 					: {}),
-			});
+			};
+			const created = await createBot(payload);
 			if (session !== sessionSeqRef.current) return;
+			if (created?.id && trustZone === "quarantined" && created.trustZone !== "quarantined") {
+				await updateBot(created.id, { trustZone }).catch(() => undefined);
+				if (session !== sessionSeqRef.current) return;
+			}
 			onClose();
 		} catch (err) {
 			if (session !== sessionSeqRef.current) return;
@@ -258,32 +274,44 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 						<span className="text-(--omp-dim)">{t("bots.presets.applyHint")}</span>
 					</div>
 					<div className="flex flex-wrap gap-1.5">
-						{BOT_ROLE_PRESETS.filter(preset => preset.id !== "chief").map(preset => (
-							<button
-								key={preset.id}
-								type="button"
-								title={t(`bots.preset.${preset.id}.tagline` as Parameters<typeof t>[0])}
-								onClick={() => {
-									const trimmed = name.trim();
-									const isDefaultPresetName =
-										!trimmed ||
-										BOT_ROLE_PRESETS.some(
-											item => item.defaultName.en === trimmed || item.defaultName.zh === trimmed,
-										);
-									if (isDefaultPresetName) {
-										setName(isZh ? preset.defaultName.zh : preset.defaultName.en);
-									}
-									setRole(t(`bots.preset.${preset.id}.defaultRole` as Parameters<typeof t>[0]));
-									setInstructions(isZh ? preset.instructions.zh : preset.instructions.en);
-									setAvatarShape(preset.avatarShape);
-									setAvatarColor(preset.avatarColor);
-								}}
-								className="inline-flex items-center gap-1 rounded-full border border-(--omp-border) px-2.5 py-1 text-omp-xxs font-medium text-(--omp-text-secondary) transition-colors hover:border-(--omp-accent) hover:bg-(--omp-accent-dim) hover:text-(--omp-accent)"
-							>
-								<Sparkles size={11} className="text-(--omp-accent)" />
-								<span>{t(`bots.preset.${preset.id}.label` as Parameters<typeof t>[0])}</span>
-							</button>
-						))}
+						{BOT_ROLE_PRESETS.filter(preset => preset.id !== "chief").map(preset => {
+							const active = selectedPresetId === preset.id;
+							return (
+								<button
+									key={preset.id}
+									type="button"
+									data-bot-preset={preset.id}
+									aria-pressed={active}
+									title={t(`bots.preset.${preset.id}.tagline` as Parameters<typeof t>[0])}
+									onClick={() => {
+										setSelectedPresetId(preset.id);
+										const trimmed = name.trim();
+										const isDefaultPresetName =
+											!trimmed ||
+											BOT_ROLE_PRESETS.some(
+												item => item.defaultName.en === trimmed || item.defaultName.zh === trimmed,
+											);
+										if (isDefaultPresetName) {
+											setName(isZh ? preset.defaultName.zh : preset.defaultName.en);
+										}
+										setRole(t(`bots.preset.${preset.id}.defaultRole` as Parameters<typeof t>[0]));
+										setInstructions(isZh ? preset.instructions.zh : preset.instructions.en);
+										setAvatarShape(preset.avatarShape);
+										setAvatarColor(preset.avatarColor);
+										setTrustZone(preset.defaultTrustZone ?? "privileged");
+									}}
+									className={cx(
+										"inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-omp-xxs font-medium transition-colors",
+										active
+											? "border-(--omp-accent) bg-(--omp-accent-dim) text-(--omp-accent)"
+											: "border-(--omp-border) text-(--omp-text-secondary) hover:border-(--omp-accent) hover:bg-(--omp-accent-dim) hover:text-(--omp-accent)",
+									)}
+								>
+									<Sparkles size={11} className="text-(--omp-accent)" />
+									<span>{t(`bots.preset.${preset.id}.label` as Parameters<typeof t>[0])}</span>
+								</button>
+							);
+						})}
 					</div>
 				</div>
 
@@ -387,8 +415,36 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 							>
 								<option value="inherit">{t("bots.approvalMode.inherit")}</option>
 								<option value="smart-auto">{t("bots.approvalMode.smartAuto")}</option>
+								<option value="executive-auto">{t("bots.approvalMode.executiveAuto")}</option>
 								<option value="full-auto">{t("bots.approvalMode.autoAll")}</option>
 								<option value="ask">{t("bots.approvalMode.ask")}</option>
+							</select>
+						</label>
+
+						<label className="flex flex-col gap-1 text-omp-xxs">
+							<span className="text-(--omp-muted)">
+								{tWithFallback(t, "bots.trustZone.label", isZh ? "安全隔离区 (CaMeL)" : "Trust Zone (CaMeL)")}
+							</span>
+							<select
+								data-bot-create-trust-zone=""
+								value={trustZone}
+								onChange={event => setTrustZone(event.target.value as BotTrustZone)}
+								className="h-8 w-full min-w-0 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none"
+							>
+								<option value="privileged">
+									{tWithFallback(
+										t,
+										"bots.trustZone.privileged",
+										isZh ? "特权工作区 (privileged)" : "Privileged (full workspace)",
+									)}
+								</option>
+								<option value="quarantined">
+									{tWithFallback(
+										t,
+										"bots.trustZone.quarantined",
+										isZh ? "只读隔离区 (quarantined)" : "Quarantined (read-only research)",
+									)}
+								</option>
 							</select>
 						</label>
 

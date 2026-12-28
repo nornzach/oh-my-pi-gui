@@ -114,7 +114,7 @@ describe("HostSettingsModal", () => {
 			Array.from(document.querySelectorAll("button")).find(btn => btn.textContent?.trim() === "Upgrade"),
 		).toBeDefined();
 
-		// Once upgraded to current capabilities (smart-auto + migration-import + seed-merge-v2), Upgrade button hides cleanly.
+		// Older v2 host missing executive-chief MUST still show Upgrade button.
 		await act(async () => {
 			useBotHostStore.setState({
 				hostCapabilities: [
@@ -124,6 +124,25 @@ describe("HostSettingsModal", () => {
 					"seed-merge-v2",
 					"migration-ecosystem-v2",
 					"fork-omp-rpc",
+					"native-host",
+				],
+			});
+		});
+		expect(
+			Array.from(document.querySelectorAll("button")).find(btn => btn.textContent?.trim() === "Upgrade"),
+		).toBeDefined();
+
+		// Once upgraded to current capabilities (including executive-chief), Upgrade button hides cleanly.
+		await act(async () => {
+			useBotHostStore.setState({
+				hostCapabilities: [
+					"smart-auto",
+					"host-upgrade",
+					"migration-import",
+					"seed-merge-v2",
+					"migration-ecosystem-v2",
+					"fork-omp-rpc",
+					"executive-chief",
 					"native-host",
 				],
 			});
@@ -173,6 +192,7 @@ describe("HostSettingsModal", () => {
 				"seed-merge-v2",
 				"migration-ecosystem-v2",
 				"fork-omp-rpc",
+				"executive-chief",
 			],
 			savedRemoteHosts: [],
 			loadSavedRemoteHosts: vi.fn(async () => []),
@@ -308,6 +328,7 @@ describe("HostSettingsModal", () => {
 				"seed-merge-v2",
 				"migration-ecosystem-v2",
 				"fork-omp-rpc",
+				"executive-chief",
 				"native-host",
 			],
 			savedRemoteHosts: [
@@ -630,5 +651,235 @@ describe("HostSettingsModal", () => {
 			offlineUpgradeBtn?.click();
 		});
 		expect(document.body.textContent).toContain("Remote host upgraded and reconnected.");
+	});
+
+	it("declutters Executive tab, wires executive-auto policy, compact companion bridge link, and collapsed-by-default external channels (inline edit, test delivery, Telegram chatIds required)", async () => {
+		const executiveSettings = {
+			enabled: true,
+			autonomyTrack: "executive" as const,
+			quietHours: { enabled: true, startHour: 23, endHour: 8, timezone: "Asia/Shanghai" },
+			heartbeatIntervalMin: 60,
+			sleepDreamIntervalHours: 6,
+			proactiveDailyQuota: 5,
+			allowSpeculativeWorktrees: true,
+			deferExternalWritesToInbox: true,
+			enableVoiceBriefing: false,
+			activitySources: {
+				enabledSources: {
+					omp: true,
+					orca: true,
+					claude: true,
+					codex: true,
+					gemini: true,
+					github: true,
+					local_git: true,
+					"norn-m": true,
+					screenpipe: true,
+					activitywatch: true,
+				},
+				excludedPaths: [],
+				maxScanDays: 14,
+				screenpipeMcpServer: null,
+				activityWatchMcpServer: null,
+			},
+			messagingChannels: [
+				{
+					id: "ch-slack-1",
+					kind: "slack" as const,
+					name: "Ops Slack",
+					enabled: true,
+					webhookUrl: "https://hooks.slack.com/services/test",
+					updatedAt: 1000,
+				},
+			],
+		};
+
+		const savedHosts = [
+			{
+				id: "host-vps-1",
+				name: "Always-On VPS",
+				baseUrl: "https://vps.example.com",
+				lastConnectedAt: Date.now(),
+			},
+		];
+
+		const updateWorkspaceSettings = vi.fn(async patch => {
+			const next = { ...useBotHostStore.getState().workspaceSettings, ...patch };
+			useBotHostStore.setState({ workspaceSettings: next });
+			return next;
+		});
+		const loadExecutiveSettings = vi.fn(async () => {
+			useBotHostStore.setState({ executiveSettings });
+			return executiveSettings;
+		});
+		const updateExecutiveSettings = vi.fn(async patch => {
+			const prev = useBotHostStore.getState().executiveSettings ?? executiveSettings;
+			const next = { ...prev, ...patch };
+			useBotHostStore.setState({ executiveSettings: next });
+			return next;
+		});
+		const loadCompanionNodes = vi.fn(async () => {
+			useBotHostStore.setState({
+				companionLocalStatus: {
+					connected: true,
+					remoteUrl: "https://vps.example.com",
+					nodeId: "node-local-1",
+					lastSyncAt: "2026-12-27T10:00:00Z",
+					error: null,
+				},
+			});
+			return [];
+		});
+		const linkCompanionToSavedHost = vi.fn(async () => ({
+			ok: true,
+			remoteUrl: "https://vps.example.com",
+		}));
+		const connectCompanionBridge = vi.fn(async () => null);
+		const loadChannelStatuses = vi.fn(async () => {
+			const statuses = [{ id: "ch-slack-1", kind: "slack", name: "Ops Slack", enabled: true, running: true }];
+			useBotHostStore.setState({ channelStatuses: statuses });
+			return statuses;
+		});
+		const testMessagingChannel = vi.fn(async () => ({ ok: true }));
+
+		useBotHostStore.setState({
+			hostMode: "local",
+			connection: null,
+			connected: true,
+			connectionState: "connected",
+			savedRemoteHosts: savedHosts,
+			workspaceSettings: { defaultApprovalMode: "smart-auto" },
+			loadSavedRemoteHosts: vi.fn(async () => savedHosts),
+			updateWorkspaceSettings,
+			loadExecutiveSettings,
+			updateExecutiveSettings,
+			loadCompanionNodes,
+			linkCompanionToSavedHost,
+			connectCompanionBridge,
+			loadChannelStatuses,
+			testMessagingChannel,
+		});
+
+		await mount(<HostSettingsModal open onClose={vi.fn()} />);
+
+		// Executive harness tab and background/activity-source/quiet-hours clutter are completely removed!
+		expect(document.querySelector('[data-host-settings-tab="executive"]')).toBeNull();
+		expect(document.querySelector("[data-executive-settings-panel]")).toBeNull();
+		expect(document.querySelector("[data-activity-source]")).toBeNull();
+		expect(document.querySelector("[data-executive-quiet-hours]")).toBeNull();
+
+		// Global approval policy selector includes executive-auto and updates workspace settings.
+		const policySelect = document.querySelector<HTMLSelectElement>("[data-bot-host-global-approval]");
+		expect(policySelect).not.toBeNull();
+		expect(Array.from(policySelect?.options ?? []).some(opt => opt.value === "executive-auto")).toBe(true);
+		const selectPropsKey = Object.getOwnPropertyNames(policySelect).find(k => k.startsWith("__reactProps$"));
+		const selectProps = selectPropsKey
+			? ((policySelect as unknown as Record<string, unknown>)[selectPropsKey] as {
+					onChange?: (e: { target: { value: string } }) => void;
+				})
+			: undefined;
+		await act(async () => {
+			selectProps?.onChange?.({ target: { value: "executive-auto" } });
+		});
+		expect(updateWorkspaceSettings).toHaveBeenCalledWith({ defaultApprovalMode: "executive-auto" });
+
+		// Compact 1-line Companion Bridge row appears in Local mode when saved remote hosts exist and links/disconnects cleanly.
+		expect(document.querySelector("[data-host-companion-bridge]")).not.toBeNull();
+		const linkBtn = document.querySelector<HTMLButtonElement>("[data-companion-link-btn]");
+		await act(async () => {
+			linkBtn?.click();
+		});
+		expect(linkCompanionToSavedHost).toHaveBeenCalledWith("host-vps-1");
+
+		const disconnectBridgeBtn = document.querySelector<HTMLButtonElement>("[data-companion-disconnect-btn]");
+		expect(disconnectBridgeBtn).not.toBeNull();
+		await act(async () => {
+			disconnectBridgeBtn?.click();
+		});
+		expect(connectCompanionBridge).toHaveBeenCalledWith(expect.objectContaining({ disconnect: true }));
+
+		// External Messaging Channels section is collapsed by default and lazy-loads when expanded.
+		expect(document.querySelector("[data-host-external-channels-body]")).toBeNull();
+		expect(loadExecutiveSettings).not.toHaveBeenCalled();
+		const channelsToggle = document.querySelector<HTMLButtonElement>("[data-host-channels-toggle]");
+		expect(channelsToggle).not.toBeNull();
+		await act(async () => {
+			channelsToggle?.click();
+		});
+		expect(document.querySelector("[data-host-external-channels-body]")).not.toBeNull();
+		expect(loadExecutiveSettings).toHaveBeenCalledTimes(1);
+		expect(loadChannelStatuses).toHaveBeenCalledTimes(1);
+
+		// Channel test delivery passes { id, channelId, kind } and renders inline success.
+		const testBtn = Array.from(document.querySelectorAll("button")).find(b =>
+			b.textContent?.includes("Test delivery"),
+		);
+		await act(async () => {
+			testBtn?.click();
+		});
+		expect(testMessagingChannel).toHaveBeenCalledWith(
+			expect.objectContaining({ id: "ch-slack-1", channelId: "ch-slack-1", kind: "slack" }),
+		);
+		expect(document.body.textContent).toContain("Test message delivered.");
+
+		// Inline Edit channel updates name without delete-and-readd.
+		const editChBtn = document.querySelector<HTMLButtonElement>('[data-executive-channel-edit="ch-slack-1"]');
+		await act(async () => {
+			editChBtn?.click();
+		});
+		const editForm = document.querySelector<HTMLFormElement>('[data-executive-edit-channel-form="ch-slack-1"]');
+		expect(editForm).not.toBeNull();
+		const editNameInput = editForm?.querySelector<HTMLInputElement>("input");
+		expect(editNameInput).not.toBeNull();
+		const namePropsKey = Object.getOwnPropertyNames(editNameInput).find(k => k.startsWith("__reactProps$"));
+		const nameProps = namePropsKey
+			? ((editNameInput as unknown as Record<string, unknown>)[namePropsKey] as {
+					onChange?: (e: { target: { value: string } }) => void;
+				})
+			: undefined;
+		await act(async () => {
+			nameProps?.onChange?.({ target: { value: "Renamed Slack" } });
+		});
+		await act(async () => {
+			editForm?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+		});
+		expect(updateExecutiveSettings).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				messagingChannels: [expect.objectContaining({ id: "ch-slack-1", name: "Renamed Slack" })],
+			}),
+		);
+
+		// Adding a Telegram channel requires non-empty allowedChatIds!
+		const addChannelBtn = Array.from(document.querySelectorAll("button")).find(b =>
+			b.textContent?.includes("Add channel"),
+		);
+		await act(async () => {
+			addChannelBtn?.click();
+		});
+		const addForm = document.querySelector<HTMLFormElement>("[data-executive-add-channel-form]");
+		expect(addForm).not.toBeNull();
+		const tokenInput = addForm?.querySelector<HTMLInputElement>('input[type="password"]');
+		const chatIdsInput = addForm?.querySelector<HTMLInputElement>('input[placeholder*="numeric chat IDs"]');
+		const submitAddBtn = addForm?.querySelector<HTMLButtonElement>('button[type="submit"]');
+		const setVal = (el: HTMLInputElement | null | undefined, val: string) => {
+			if (!el) return;
+			const pk = Object.getOwnPropertyNames(el).find(k => k.startsWith("__reactProps$"));
+			const p = pk
+				? ((el as unknown as Record<string, unknown>)[pk] as {
+						onChange?: (e: { target: { value: string } }) => void;
+					})
+				: undefined;
+			p?.onChange?.({ target: { value: val } });
+		};
+		await act(async () => {
+			setVal(tokenInput, "123456:telegram-secret");
+		});
+		// Token alone without allowedChatIds MUST keep submit disabled!
+		expect(submitAddBtn?.disabled).toBe(true);
+
+		await act(async () => {
+			setVal(chatIdsInput, "987654321");
+		});
+		expect(submitAddBtn?.disabled).toBe(false);
 	});
 });

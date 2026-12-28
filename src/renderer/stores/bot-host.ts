@@ -8,11 +8,18 @@ import {
 } from "../../shared/bot-host-url";
 import { isHiddenBotStubMessage, summarizeBotMessagePreview } from "../../shared/bot-message-preview";
 import type {
+	ActivitySourceId,
+	ActivitySourcesConfig,
 	BotActMode,
 	BotApproval,
 	BotAttachment,
 	BotAuditEntry,
 	BotBootstrapSnapshot,
+	BotBrainCommit,
+	BotBrainFileEntry,
+	BotBriefing,
+	BotBriefingRating,
+	BotBriefingTier,
 	BotComputer,
 	BotComputerTakeover,
 	BotConnectorActionInput,
@@ -23,14 +30,19 @@ import type {
 	BotConnectorSnapshot,
 	BotContainerProfile,
 	BotContainerStats,
+	BotDeferredApproval,
+	BotDeferredApprovalStatus,
 	BotDelegation,
 	BotDelegationDisplayMode,
 	BotEvent,
+	BotExecutiveSettings,
 	BotFileEntry,
 	BotFileWatch,
 	BotGroup,
 	BotGroupMessage,
 	BotHostMode,
+	BotHumanRequest,
+	BotHumanRequestStatus,
 	BotLogEntry,
 	BotMemoryItem,
 	BotMemoryScope,
@@ -39,21 +51,30 @@ import type {
 	BotMigrationExportOptions,
 	BotMigrationImportOptions,
 	BotMigrationResult,
+	BotOpenLoop,
+	BotOpenLoopKind,
+	BotOpenLoopStatus,
 	BotProfile,
+	BotQuietHours,
 	BotRoutine,
 	BotRoutineProposal,
+	BotRoutineTrack,
 	BotRun,
 	BotSkillItem,
 	BotTargetSummary,
 	BotToolStep,
+	BotTrustZone,
+	BotVaultSecretMeta,
 	BotWebhook,
 	BotWorkspaceSettings,
+	CompanionNodeInfo,
 	CreateBotFileWatchInput,
 	CreateBotInput,
 	CreateBotMemoryInput,
 	CreateBotWebhookInput,
 	CreateGroupInput,
 	LocalDockerStatus,
+	MessagingChannelKind,
 	RemoteDeployProgress,
 	RemoteDeployRequest,
 	RemoteDeployResult,
@@ -70,6 +91,7 @@ import type {
 	UpdateSavedRemoteHostPatch,
 } from "../../shared/bot-protocol";
 import { inferMcpTransport, isConnectorActive, mergeAuthoritativeConnectorItem } from "../../shared/connector-utils";
+import type { BotOpenDrawer } from "../../shared/ipc-types";
 import type { TaskSchedule } from "../../shared/scheduler-types";
 import { describeError } from "../lib/errors";
 import { translate } from "../lib/i18n";
@@ -98,6 +120,9 @@ const ALL_LOCAL_HOST_CAPABILITIES = [
 	"self-config",
 	"ask-back-answer",
 	"message-search",
+	"executive-chief",
+	"companion-bridge",
+	"channels",
 ];
 
 function guessFileMimeType(filePath: string): string {
@@ -182,6 +207,8 @@ export type SavedHostClearableField = "publicUrl" | "remoteDir" | "sshIdentityFi
 
 export type BotTarget = { kind: "bot"; id: string } | { kind: "group"; id: string };
 
+export type BotTargetWithDrawer = BotTarget & { drawer?: BotOpenDrawer };
+
 export interface CreateBotPayload {
 	name: string;
 	avatar?: string;
@@ -200,6 +227,7 @@ export interface CreateBotPayload {
 	containerProfile?: BotContainerProfile;
 	containerCpus?: number;
 	containerMemoryMb?: number;
+	trustZone?: BotTrustZone;
 }
 
 export interface CreateRoutinePayload {
@@ -231,6 +259,284 @@ export interface LateConfirmedSend {
 	confirmedAt: number;
 	nonce: number;
 }
+
+export interface BotActivityHealthItem {
+	source: ActivitySourceId;
+	enabled: boolean;
+	available: boolean;
+	itemCount?: number;
+	error?: string;
+	permissionHint?: string;
+}
+
+export interface CompanionLocalStatus {
+	connected: boolean;
+	remoteUrl: string | null;
+	nodeId: string;
+	lastSyncAt: string | null;
+	error: string | null;
+}
+
+export interface BotChannelStatusItem {
+	id: string;
+	kind: string;
+	name: string;
+	enabled: boolean;
+	running: boolean;
+	lastError?: string | null;
+	lastSentAt?: string | null;
+}
+
+export interface LoadBriefingsOptions {
+	botId?: string;
+	tier?: BotBriefingTier | readonly BotBriefingTier[];
+	unreadOnly?: boolean;
+	sinceMs?: number;
+	limit?: number;
+}
+
+export interface LoadOpenLoopsOptions {
+	botId?: string;
+	status?: BotOpenLoopStatus | readonly BotOpenLoopStatus[];
+	kind?: BotOpenLoopKind;
+	limit?: number;
+}
+
+export interface CreateOpenLoopInput {
+	botId?: string;
+	topic: string;
+	kind?: BotOpenLoopKind;
+	summary?: string;
+	whyItMatters?: string;
+	status?: BotOpenLoopStatus;
+	checkIntervalMin?: number;
+	nextCheckAt?: number | null;
+	ownerBotId?: string | null;
+	sourceRef?: string | null;
+	salience?: number;
+}
+
+export interface UpdateOpenLoopPatch {
+	topic?: string;
+	kind?: BotOpenLoopKind;
+	summary?: string;
+	whyItMatters?: string;
+	status?: BotOpenLoopStatus;
+	checkIntervalMin?: number;
+	nextCheckAt?: number | null;
+	lastSnapshot?: string | null;
+	ownerBotId?: string | null;
+	sourceRef?: string | null;
+	salience?: number;
+}
+
+export interface LoadDeferredApprovalsOptions {
+	botId?: string;
+	status?: BotDeferredApprovalStatus | readonly BotDeferredApprovalStatus[];
+	limit?: number;
+}
+
+export interface LoadHumanRequestsOptions {
+	botId?: string;
+	status?: BotHumanRequestStatus | readonly BotHumanRequestStatus[];
+	limit?: number;
+}
+
+export interface FulfillHumanRequestInput {
+	secretValue?: string;
+	note?: string;
+}
+
+export interface SetVaultSecretMeta {
+	description?: string;
+	scope?: string;
+}
+
+export interface WriteBrainFileOptions {
+	commitMessage?: string;
+	allowProtectedSoul?: boolean;
+	allowSoulEdit?: boolean;
+	actor?: string;
+}
+
+export interface BrainFileWriteResult {
+	ok?: boolean;
+	path: string;
+	bytes?: number;
+	sha?: string | null;
+	commitSha?: string | null;
+	warnings?: string[];
+	error?: string;
+}
+
+export interface BrainRevertResult {
+	ok: boolean;
+	commitSha?: string | null;
+	commit?: BotBrainCommit | null;
+	message?: string;
+	error?: string;
+}
+
+export interface SpeculativeBranchActionResult {
+	ok: boolean;
+	branch?: string | null;
+	briefing?: BotBriefing | null;
+	message?: string;
+	output?: string;
+	error?: string;
+}
+
+export interface CompanionBridgeConnectConfig {
+	remoteUrl?: string | null;
+	token?: string | null;
+	disconnect?: boolean;
+	enabled?: boolean;
+}
+
+export interface CompanionLinkResult {
+	ok: boolean;
+	remoteUrl?: string;
+	status?: CompanionLocalStatus;
+	error?: string;
+}
+
+export interface CompanionSyncResult {
+	ok: boolean;
+	syncedAt?: string | null;
+	memoriesSynced?: number;
+	openLoopsSynced?: number;
+	message?: string;
+	error?: string;
+}
+
+export interface MessagingChannelTestInput {
+	id?: string;
+	kind: MessagingChannelKind;
+	name?: string;
+	enabled?: boolean;
+	botToken?: string;
+	botTokenConfigured?: boolean;
+	chatId?: string | null;
+	allowedChatIds?: string[];
+	webhookUrl?: string | null;
+	signingSecret?: string | null;
+	headers?: Record<string, string>;
+	deliverTiers?: BotBriefingTier[];
+	allowApprovals?: boolean;
+	allowInboundCommands?: boolean;
+	updatedAt?: number;
+}
+
+export interface MessagingChannelTestResult {
+	ok: boolean;
+	message?: string;
+	latencyMs?: number;
+	error?: string;
+}
+
+export type BotBackgroundTrack = BotRoutineTrack;
+
+export interface TriggerBackgroundTrackResult {
+	ok: boolean;
+	runId?: string | null;
+	message?: string;
+	error?: string;
+}
+
+export type UpdateExecutiveSettingsPatch = Partial<Omit<BotExecutiveSettings, "quietHours" | "activitySources">> & {
+	quietHours?: Partial<BotQuietHours>;
+	activitySources?: Partial<Omit<ActivitySourcesConfig, "enabledSources">> & {
+		enabledSources?: Partial<Record<ActivitySourceId, boolean>>;
+	};
+};
+
+interface LocalBotsExecutiveBridge {
+	listBriefings?: (options?: LoadBriefingsOptions) => Promise<BotBriefing[] | { briefings?: BotBriefing[] }>;
+	markBriefingRead?: (id: string) => Promise<BotBriefing | { briefing?: BotBriefing | null; ok?: boolean } | null>;
+	rateBriefing?: (
+		id: string,
+		rating: BotBriefingRating,
+	) => Promise<BotBriefing | { briefing?: BotBriefing | null; ok?: boolean } | null>;
+	recordBriefingSignal?: (
+		id: string,
+		signal: "replied" | "dismissed",
+	) => Promise<BotBriefing | { briefing?: BotBriefing | null; ok?: boolean } | null>;
+	curateBriefing?: (
+		id: string,
+		followup: string,
+	) => Promise<BotBriefing | { briefing?: BotBriefing | null; ok?: boolean } | null>;
+	generateBriefingAudio?: (id: string) => Promise<
+		| BotBriefing
+		| {
+				ok?: boolean;
+				briefing?: BotBriefing | null;
+				audioBase64?: string | null;
+				audioMimeType?: string | null;
+				mimeType?: string | null;
+				error?: string;
+		  }
+		| null
+	>;
+	mergeSpeculativeBranch?: (id: string) => Promise<SpeculativeBranchActionResult>;
+	discardSpeculativeBranch?: (id: string) => Promise<SpeculativeBranchActionResult>;
+	listOpenLoops?: (options?: LoadOpenLoopsOptions) => Promise<BotOpenLoop[] | { loops?: BotOpenLoop[] }>;
+	createOpenLoop?: (input: CreateOpenLoopInput) => Promise<BotOpenLoop | { loop?: BotOpenLoop }>;
+	updateOpenLoop?: (
+		id: string,
+		patch: UpdateOpenLoopPatch,
+	) => Promise<BotOpenLoop | { loop?: BotOpenLoop | null } | null>;
+	listDeferredApprovals?: (
+		options?: LoadDeferredApprovalsOptions,
+	) => Promise<BotDeferredApproval[] | { approvals?: BotDeferredApproval[] }>;
+	resolveDeferredApproval?: (
+		id: string,
+		approved: boolean,
+		note?: string,
+		resolution?: "approved" | "rejected" | "expired",
+	) => Promise<
+		| BotDeferredApproval
+		| {
+				ok?: boolean;
+				approval?: BotDeferredApproval | null;
+				deferred?: BotDeferredApproval | null;
+				output?: string;
+				error?: string;
+		  }
+		| null
+	>;
+	listBrainFiles?: () => Promise<BotBrainFileEntry[] | { files?: BotBrainFileEntry[] }>;
+	readBrainFile?: (relPath: string) => Promise<string | { content?: string }>;
+	writeBrainFile?: (
+		relPath: string,
+		content: string,
+		options?: WriteBrainFileOptions,
+	) => Promise<BrainFileWriteResult>;
+	listBrainCommits?: (limit?: number) => Promise<BotBrainCommit[] | { commits?: BotBrainCommit[] }>;
+	diffBrainCommit?: (sha: string) => Promise<string | { diff?: string }>;
+	revertBrainCommit?: (sha: string) => Promise<BrainRevertResult>;
+	getExecutiveSettings?: () => Promise<BotExecutiveSettings | { settings?: BotExecutiveSettings } | null>;
+	updateExecutiveSettings?: (
+		patch: UpdateExecutiveSettingsPatch,
+	) => Promise<BotExecutiveSettings | { settings?: BotExecutiveSettings }>;
+	getActivityHealth?: () => Promise<BotActivityHealthItem[] | { health?: BotActivityHealthItem[] }>;
+	listCompanionNodes?: () => Promise<CompanionNodeInfo[] | { nodes?: CompanionNodeInfo[] }>;
+	getCompanionStatus?: () => Promise<CompanionLocalStatus | { status?: CompanionLocalStatus } | null>;
+	connectCompanionBridge?: (
+		config: CompanionBridgeConnectConfig,
+	) => Promise<CompanionLocalStatus | { status?: CompanionLocalStatus; ok?: boolean } | void>;
+	syncCompanionNow?: () => Promise<CompanionSyncResult>;
+	getChannelStatuses?: () => Promise<BotChannelStatusItem[] | { channels?: BotChannelStatusItem[] }>;
+	testMessagingChannel?: (config: MessagingChannelTestInput) => Promise<MessagingChannelTestResult>;
+	triggerBackgroundTrack?: (
+		botId: string,
+		track: BotBackgroundTrack,
+	) => Promise<TriggerBackgroundTrackResult & { run?: { id?: string } }>;
+}
+
+type LocalBotsBridge = NonNullable<Window["omp"]>["bots"];
+type LocalBotsBridgeWithExecutive = LocalBotsBridge & {
+	[K in keyof LocalBotsExecutiveBridge as K extends keyof LocalBotsBridge ? never : K]?: LocalBotsExecutiveBridge[K];
+};
 
 interface BotHostState {
 	hostMode: BotHostMode;
@@ -310,6 +616,19 @@ interface BotHostState {
 	migratingToRemote: boolean;
 	lastMigrationResult: BotMigrationResult | null;
 	restoreAttempted: boolean;
+	briefings: BotBriefing[];
+	briefingsLoading: boolean;
+	openLoops: BotOpenLoop[];
+	openLoopsLoading: boolean;
+	deferredApprovals: BotDeferredApproval[];
+	humanRequests: BotHumanRequest[];
+	brainFiles: BotBrainFileEntry[];
+	brainCommits: BotBrainCommit[];
+	executiveSettings: BotExecutiveSettings | null;
+	activityHealth: BotActivityHealthItem[];
+	companionNodes: CompanionNodeInfo[];
+	companionLocalStatus: CompanionLocalStatus | null;
+	channelStatuses: BotChannelStatusItem[];
 	workspaceSettings: BotWorkspaceSettings;
 	displayPrefs: BotChatDisplayPrefs;
 	setDisplayPrefs: (patch: Partial<BotChatDisplayPrefs>) => void;
@@ -356,7 +675,7 @@ interface BotHostState {
 	reconnectNow: () => Promise<void>;
 	setActiveBotId: (botId: string | null) => void;
 	setActiveBot: (botId: string | null) => void;
-	setActiveTarget: (target: BotTarget | null) => void;
+	setActiveTarget: (target: BotTargetWithDrawer | null) => void;
 	clearActiveUnread: () => void;
 	setTargetDraft: (targetKey: string, patch: { text?: string; attachments?: BotAttachment[] }) => void;
 	clearTargetDraft: (targetKey: string, options?: { preserveBlobUrls?: boolean }) => void;
@@ -470,6 +789,46 @@ interface BotHostState {
 	) => Promise<RemoteDeployResult>;
 	cancelRemoteDeploy: () => Promise<void>;
 	resetRemoteDeploy: () => void;
+	loadBriefings: (options?: LoadBriefingsOptions) => Promise<BotBriefing[]>;
+	markBriefingRead: (id: string) => Promise<BotBriefing | null>;
+	rateBriefing: (id: string, rating: BotBriefingRating) => Promise<BotBriefing | null>;
+	recordBriefingSignal: (id: string, signal: "replied" | "dismissed") => Promise<BotBriefing | null>;
+	curateBriefing: (id: string, followup: string) => Promise<BotBriefing | null>;
+	generateBriefingAudio: (id: string) => Promise<BotBriefing | null>;
+	mergeSpeculativeBranch: (id: string) => Promise<SpeculativeBranchActionResult>;
+	discardSpeculativeBranch: (id: string) => Promise<SpeculativeBranchActionResult>;
+	loadOpenLoops: (options?: LoadOpenLoopsOptions) => Promise<BotOpenLoop[]>;
+	createOpenLoop: (input: CreateOpenLoopInput) => Promise<BotOpenLoop>;
+	updateOpenLoop: (id: string, patch: UpdateOpenLoopPatch) => Promise<BotOpenLoop | null>;
+	loadDeferredApprovals: (options?: LoadDeferredApprovalsOptions) => Promise<BotDeferredApproval[]>;
+	resolveDeferredApproval: (
+		id: string,
+		approved: boolean,
+		note?: string,
+		resolution?: "approved" | "rejected" | "expired",
+	) => Promise<BotDeferredApproval | null>;
+	loadHumanRequests: (options?: LoadHumanRequestsOptions) => Promise<BotHumanRequest[]>;
+	fulfillHumanRequest: (id: string, input: FulfillHumanRequestInput) => Promise<BotHumanRequest | null>;
+	declineHumanRequest: (id: string, note?: string) => Promise<BotHumanRequest | null>;
+	listVaultSecrets: () => Promise<BotVaultSecretMeta[]>;
+	setVaultSecret: (keyName: string, value: string, meta?: SetVaultSecretMeta) => Promise<BotVaultSecretMeta | null>;
+	deleteVaultSecret: (keyName: string) => Promise<boolean>;
+	loadBrainFiles: () => Promise<BotBrainFileEntry[]>;
+	readBrainFile: (relPath: string) => Promise<string>;
+	writeBrainFile: (relPath: string, content: string, options?: WriteBrainFileOptions) => Promise<BrainFileWriteResult>;
+	loadBrainCommits: (limit?: number) => Promise<BotBrainCommit[]>;
+	diffBrainCommit: (sha: string) => Promise<string>;
+	revertBrainCommit: (sha: string) => Promise<BrainRevertResult>;
+	loadExecutiveSettings: () => Promise<BotExecutiveSettings | null>;
+	updateExecutiveSettings: (patch: UpdateExecutiveSettingsPatch) => Promise<BotExecutiveSettings>;
+	loadActivityHealth: () => Promise<BotActivityHealthItem[]>;
+	loadCompanionNodes: () => Promise<CompanionNodeInfo[]>;
+	connectCompanionBridge: (config: CompanionBridgeConnectConfig) => Promise<CompanionLocalStatus | null>;
+	linkCompanionToSavedHost: (savedHostId: string) => Promise<CompanionLinkResult>;
+	syncCompanionNow: () => Promise<CompanionSyncResult>;
+	loadChannelStatuses: () => Promise<BotChannelStatusItem[]>;
+	testMessagingChannel: (config: MessagingChannelTestInput) => Promise<MessagingChannelTestResult>;
+	triggerBackgroundTrack: (botId: string, track: BotBackgroundTrack) => Promise<TriggerBackgroundTrackResult>;
 }
 
 let socket: WebSocket | null = null;
@@ -480,6 +839,11 @@ let preflightGeneration = 0;
 let deployGeneration = 0;
 let migrationGeneration = 0;
 let remoteModelsReqSeq = 0;
+let briefingsReqSeq = 0;
+let briefingsLoadSeq = 0;
+let openLoopsReqSeq = 0;
+let deferredApprovalsReqSeq = 0;
+let humanRequestsReqSeq = 0;
 let connectionAbortController: AbortController | null = null;
 let pendingSwitchAbortController: AbortController | null = null;
 let upgradeAbortController: AbortController | null = null;
@@ -543,6 +907,11 @@ function abortInFlightConnectionOps(options?: { preserveUpgrade?: boolean }): vo
 	abortPendingHostSwitch();
 	connectorSearchSeq += 1;
 	remoteModelsReqSeq += 1;
+	briefingsReqSeq += 1;
+	briefingsLoadSeq += 1;
+	openLoopsReqSeq += 1;
+	deferredApprovalsReqSeq += 1;
+	humanRequestsReqSeq += 1;
 	if (connectionAbortController) {
 		try {
 			connectionAbortController.abort();
@@ -672,14 +1041,100 @@ function emptyTransientHostState() {
 		pendingOAuth: null as BotConnectorOAuthPrompt | null,
 		migratingToRemote: false,
 		lastMigrationResult: null as BotMigrationResult | null,
+		briefings: [] as BotBriefing[],
+		briefingsLoading: false,
+		openLoops: [] as BotOpenLoop[],
+		openLoopsLoading: false,
+		deferredApprovals: [] as BotDeferredApproval[],
+		humanRequests: [] as BotHumanRequest[],
+		brainFiles: [] as BotBrainFileEntry[],
+		brainCommits: [] as BotBrainCommit[],
+		executiveSettings: null as BotExecutiveSettings | null,
+		activityHealth: [] as BotActivityHealthItem[],
+		companionNodes: [] as CompanionNodeInfo[],
+		companionLocalStatus: null as CompanionLocalStatus | null,
+		channelStatuses: [] as BotChannelStatusItem[],
 		workspaceSettings: { ...DEFAULT_WORKSPACE_SETTINGS },
 		activeBotId: null as string | null,
 		activeTarget: null as BotTarget | null,
 	};
 }
 
-function getLocalBotsBridge(): NonNullable<Window["omp"]>["bots"] | undefined {
-	return typeof window !== "undefined" ? window.omp?.bots : undefined;
+function getLocalBotsBridge(): LocalBotsBridgeWithExecutive | undefined {
+	return typeof window !== "undefined" ? (window.omp?.bots as LocalBotsBridgeWithExecutive | undefined) : undefined;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function unwrapArrayPayload<T>(raw: unknown, keys: readonly string[]): T[] {
+	if (Array.isArray(raw)) return raw as T[];
+	if (isPlainRecord(raw)) {
+		for (const key of keys) {
+			const candidate = raw[key];
+			if (Array.isArray(candidate)) return candidate as T[];
+		}
+	}
+	return [];
+}
+
+function unwrapObjectPayload<T extends object>(raw: unknown, keys: readonly string[]): T | null {
+	if (!isPlainRecord(raw)) return null;
+	for (const key of keys) {
+		if (key in raw) {
+			const candidate = raw[key];
+			return isPlainRecord(candidate) ? (candidate as T) : null;
+		}
+	}
+	return raw as T;
+}
+
+function unwrapStringPayload(raw: unknown, keys: readonly string[]): string {
+	if (typeof raw === "string") return raw;
+	if (isPlainRecord(raw)) {
+		for (const key of keys) {
+			const candidate = raw[key];
+			if (typeof candidate === "string") return candidate;
+		}
+	}
+	return "";
+}
+
+function unwrapCompanionLocalStatus(raw: unknown): CompanionLocalStatus | null {
+	const candidate = unwrapObjectPayload<Record<string, unknown>>(raw, ["status", "companionStatus"]);
+	if (!candidate) return null;
+	if (typeof candidate.connected !== "boolean" || typeof candidate.nodeId !== "string") return null;
+	return {
+		connected: candidate.connected,
+		remoteUrl: typeof candidate.remoteUrl === "string" ? candidate.remoteUrl : null,
+		nodeId: candidate.nodeId,
+		lastSyncAt: typeof candidate.lastSyncAt === "string" ? candidate.lastSyncAt : null,
+		error: typeof candidate.error === "string" ? candidate.error : null,
+	};
+}
+
+function prependOrUpsertById<T extends { id: string }>(items: T[], item: T, maxLen = 200): T[] {
+	const idx = items.findIndex(existing => existing.id === item.id);
+	if (idx === -1) return [item, ...items].slice(0, maxLen);
+	const next = [...items];
+	next[idx] = item;
+	return next;
+}
+
+function mergeScopedByBotId<T extends { id: string; botId: string }>(
+	existing: T[],
+	incoming: T[],
+	scopedBotId?: string,
+): T[] {
+	if (!scopedBotId) return incoming;
+	const incomingIds = new Set(incoming.map(item => item.id));
+	const preserved = existing.filter(item => item.botId !== scopedBotId && !incomingIds.has(item.id));
+	return [...incoming, ...preserved];
+}
+
+function prependBrainCommit(commits: BotBrainCommit[], commit: BotBrainCommit, maxLen = 200): BotBrainCommit[] {
+	return [commit, ...commits.filter(existing => existing.sha !== commit.sha)].slice(0, maxLen);
 }
 
 function readPreferredMode(): BotHostMode | null {
@@ -1545,23 +2000,78 @@ function summarizeNotificationText(raw: string, maxLen = 120): string {
 	return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
 }
 
+export function mergeBriefingSummaryIntoTargets(
+	targetSummaries: Record<string, BotTargetSummary>,
+	briefings: readonly BotBriefing[],
+	bots: readonly BotProfile[],
+): Record<string, BotTargetSummary> {
+	if (briefings.length === 0) return targetSummaries;
+	const botIdSet = bots.length > 0 ? new Set(bots.map(b => b.id)) : null;
+	let next: Record<string, BotTargetSummary> | null = null;
+	for (const briefing of briefings) {
+		if (briefing.tier === "silent_log" || !briefing.botId) continue;
+		if (botIdSet && !botIdSet.has(briefing.botId)) continue;
+		const key = `bot:${briefing.botId}`;
+		const existing = (next ?? targetSummaries)[key];
+		if (briefing.createdAt <= (existing?.lastMessageAt ?? 0)) continue;
+		const rawText = briefing.title?.trim() || briefing.summary?.trim() || "";
+		const preview = summarizeBotMessagePreview({ content: rawText }) ?? existing?.lastPreview ?? null;
+		if (!next) next = { ...targetSummaries };
+		next[key] = {
+			lastMessageAt: briefing.createdAt,
+			lastPreview: preview,
+			unreadCount: existing?.unreadCount ?? 0,
+			lastReadAt: existing?.lastReadAt ?? null,
+		};
+	}
+	return next ?? targetSummaries;
+}
+
 export function computeBotTotalAttention(
 	state: Pick<
 		BotHostState,
 		"unreadCounts" | "approvals" | "routineProposals" | "computers" | "failedAttention" | "bots"
-	>,
+	> & {
+		deferredApprovals?: BotDeferredApproval[];
+		briefings?: BotBriefing[];
+		humanRequests?: BotHumanRequest[];
+	},
 ): number {
 	let total = 0;
-	for (const count of Object.values(state.unreadCounts)) total += count;
+	const unreadBriefingsByBot = new Map<string, number>();
+	for (const briefing of state.briefings ?? []) {
+		if (briefing.readAt === null && briefing.tier !== "silent_log") {
+			unreadBriefingsByBot.set(briefing.botId, (unreadBriefingsByBot.get(briefing.botId) ?? 0) + 1);
+		}
+	}
+	const accountedBotIds = new Set<string>();
+	for (const [key, count] of Object.entries(state.unreadCounts)) {
+		if (key.startsWith("bot:")) {
+			const botId = key.slice(4);
+			accountedBotIds.add(botId);
+			total += Math.max(count, unreadBriefingsByBot.get(botId) ?? 0);
+		} else {
+			total += count;
+		}
+	}
+	for (const [botId, count] of unreadBriefingsByBot) {
+		if (!accountedBotIds.has(botId)) total += count;
+	}
 	for (const approval of state.approvals) {
 		if (approval.state === "pending") total += 1;
+	}
+	for (const deferred of state.deferredApprovals ?? []) {
+		if (deferred.status === "pending") total += 1;
+	}
+	for (const req of state.humanRequests ?? []) {
+		if (req.status === "pending") total += 1;
 	}
 	for (const proposal of state.routineProposals) {
 		if (proposal.state === "pending") total += 1;
 	}
 	const alertedBots = new Set<string>();
 	for (const [botId, computer] of Object.entries(state.computers)) {
-		if (computer.controlState === "waiting_human") {
+		if (computer?.controlState === "waiting_human") {
 			total += 1;
 			alertedBots.add(botId);
 		}
@@ -1581,7 +2091,7 @@ function notifyIncomingBotActivity(opts: {
 	body: string;
 	variant?: "info" | "warning" | "error";
 	activelyViewing: boolean;
-	target?: BotTarget;
+	target?: BotTargetWithDrawer;
 	dedupeKey?: string;
 }): void {
 	const body = summarizeNotificationText(opts.body);
@@ -1743,6 +2253,13 @@ function applyBootstrapSnapshot(
 			: Array.isArray(data.capabilities)
 				? data.capabilities
 				: [];
+	const baseSummaries =
+		Object.keys(nextSummaries).length > 0 || hasServerSummaries ? nextSummaries : state.targetSummaries;
+	const mergedTargetSummaries = mergeBriefingSummaryIntoTargets(
+		baseSummaries,
+		data.briefings ?? state.briefings,
+		bots,
+	);
 	return {
 		...(modeOverride ? { hostMode: modeOverride } : {}),
 		hostVersion: effectiveMode === "local" ? "local" : (data.hostVersion ?? null),
@@ -1766,8 +2283,14 @@ function applyBootstrapSnapshot(
 		streaming: nextStreaming,
 		groupStreaming: nextGroupStreaming,
 		workingPhrases: nextWorkingPhrases,
-		targetSummaries: Object.keys(nextSummaries).length > 0 ? nextSummaries : state.targetSummaries,
+		targetSummaries: mergedTargetSummaries,
 		workspaceSettings: data.workspaceSettings ?? { ...DEFAULT_WORKSPACE_SETTINGS },
+		...(data.briefings !== undefined ? { briefings: data.briefings } : {}),
+		...(data.openLoops !== undefined ? { openLoops: data.openLoops } : {}),
+		...(data.deferredApprovals !== undefined ? { deferredApprovals: data.deferredApprovals } : {}),
+		...(data.humanRequests !== undefined ? { humanRequests: data.humanRequests } : {}),
+		...(data.companionNodes !== undefined ? { companionNodes: data.companionNodes } : {}),
+		...(data.executiveSettings !== undefined ? { executiveSettings: data.executiveSettings } : {}),
 		...(data.dailyRoutineRunsByBot ? { dailyRoutineRunsByBot: data.dailyRoutineRunsByBot } : {}),
 		...(data.dailyCostByBot ? { dailyCostByBot: data.dailyCostByBot } : {}),
 		...(typeof data.pairingCode === "string" && data.pairingCode ? { activePairingCode: data.pairingCode } : {}),
@@ -2320,10 +2843,17 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						routines: state.routines.filter(r => r.botId !== event.botId),
 						routineProposals: state.routineProposals.filter(p => p.botId !== event.botId),
 						approvals: state.approvals.filter(a => a.botId !== event.botId),
+						briefings: state.briefings.filter(b => b.botId !== event.botId),
+						openLoops: state.openLoops.filter(l => l.botId !== event.botId),
+						deferredApprovals: state.deferredApprovals.filter(d => d.botId !== event.botId),
+						humanRequests: state.humanRequests.filter(r => r.botId !== event.botId),
 						activeBotId: nextActiveBotId,
 						activeTarget: nextActiveTarget,
 					};
 				});
+				briefingsReqSeq += 1;
+				deferredApprovalsReqSeq += 1;
+				humanRequestsReqSeq += 1;
 				if (fallbackBotId && (prevTarget?.kind !== "bot" || prevTarget.id !== fallbackBotId)) {
 					void get().loadMessages(fallbackBotId);
 					void get()
@@ -2753,7 +3283,174 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				break;
 			}
 			case "approval.resolved": {
-				set(state => ({ approvals: upsertById(state.approvals, event.approval) }));
+				if (event.deferred) {
+					deferredApprovalsReqSeq += 1;
+				}
+				set(state => ({
+					approvals: upsertById(state.approvals, event.approval),
+					...(event.deferred
+						? { deferredApprovals: prependOrUpsertById(state.deferredApprovals, event.deferred) }
+						: {}),
+				}));
+				break;
+			}
+			case "approval.deferred": {
+				deferredApprovalsReqSeq += 1;
+				const alreadyKnown = get().deferredApprovals.some(item => item.id === event.deferred.id);
+				set(state => ({
+					deferredApprovals: prependOrUpsertById(state.deferredApprovals, event.deferred),
+				}));
+				if (!alreadyKnown && event.deferred.status === "pending") {
+					const botName = get().bots.find(b => b.id === event.deferred.botId)?.name ?? "Chief";
+					notifyIncomingBotActivity({
+						variant: "warning",
+						title: `${botName} · ${translate("bots.inbox.title")}`,
+						body: event.deferred.title || event.deferred.actionSummary,
+						activelyViewing: false,
+						target: { kind: "bot", id: event.deferred.botId },
+						dedupeKey: `bot-deferred:${event.deferred.id}`,
+					});
+				}
+				break;
+			}
+			case "approval.deferred.resolved": {
+				deferredApprovalsReqSeq += 1;
+				set(state => ({
+					deferredApprovals: prependOrUpsertById(state.deferredApprovals, event.deferred),
+				}));
+				break;
+			}
+			case "human_request.created": {
+				humanRequestsReqSeq += 1;
+				const alreadyKnown = get().humanRequests.some(item => item.id === event.request.id);
+				const key = `bot:${event.request.botId}`;
+				const activelyViewed = isTargetActivelyViewed(get().activeTarget, key);
+				set(state => {
+					const nextHumanRequests = prependOrUpsertById(state.humanRequests, event.request);
+					const prevSummary = state.targetSummaries[key];
+					const rawPreview = event.request.title?.trim() || event.request.reason?.trim() || "";
+					const preview = summarizeBotMessagePreview({ content: rawPreview }) ?? prevSummary?.lastPreview ?? null;
+					const nextSummaries =
+						event.request.createdAt >= (prevSummary?.lastMessageAt ?? 0)
+							? {
+									...state.targetSummaries,
+									[key]: {
+										lastMessageAt: Math.max(prevSummary?.lastMessageAt ?? 0, event.request.createdAt),
+										lastPreview: preview,
+										unreadCount: prevSummary?.unreadCount ?? 0,
+										lastReadAt: prevSummary?.lastReadAt ?? null,
+									},
+								}
+							: state.targetSummaries;
+					return {
+						humanRequests: nextHumanRequests,
+						targetSummaries: nextSummaries,
+					};
+				});
+				if (!alreadyKnown && event.request.status === "pending" && !activelyViewed) {
+					const botName = get().bots.find(b => b.id === event.request.botId)?.name ?? "Bot";
+					notifyIncomingBotActivity({
+						variant: "warning",
+						title: translate("bots.inlineHumanRequest.notifyTitle", { name: botName }),
+						body: event.request.title || event.request.reason,
+						activelyViewing: false,
+						target: { kind: "bot", id: event.request.botId },
+						dedupeKey: `bot-human-request:${event.request.id}`,
+					});
+				}
+				break;
+			}
+			case "human_request.resolved": {
+				humanRequestsReqSeq += 1;
+				set(state => ({
+					humanRequests: prependOrUpsertById(state.humanRequests, event.request),
+				}));
+				break;
+			}
+			case "evolution.recorded": {
+				// Internal self-evolution ledger telemetry; no UI toast or unread noise.
+				break;
+			}
+			case "briefing.created": {
+				briefingsReqSeq += 1;
+				const alreadyKnown = get().briefings.some(item => item.id === event.briefing.id);
+				const key = `bot:${event.briefing.botId}`;
+				const activelyViewed = isTargetActivelyViewed(get().activeTarget, key);
+				set(state => {
+					const nextBriefings = prependOrUpsertById(state.briefings, event.briefing);
+					const nextSummaries = mergeBriefingSummaryIntoTargets(
+						state.targetSummaries,
+						[event.briefing],
+						state.bots,
+					);
+					const shouldIncrementUnread =
+						!alreadyKnown &&
+						event.briefing.tier !== "silent_log" &&
+						event.briefing.readAt === null &&
+						!isTargetActivelyViewed(state.activeTarget, key);
+					return {
+						briefings: nextBriefings,
+						targetSummaries: nextSummaries,
+						...(shouldIncrementUnread
+							? {
+									unreadCounts: {
+										...state.unreadCounts,
+										[key]: (state.unreadCounts[key] ?? 0) + 1,
+									},
+								}
+							: {}),
+					};
+				});
+				if (
+					!alreadyKnown &&
+					!activelyViewed &&
+					(event.briefing.tier === "proactive" || event.briefing.tier === "urgent")
+				) {
+					const botName = get().bots.find(b => b.id === event.briefing.botId)?.name ?? "Chief";
+					notifyIncomingBotActivity({
+						variant: event.briefing.tier === "urgent" ? "warning" : "info",
+						title: `${botName} · ${event.briefing.title}`,
+						body: event.briefing.summary || event.briefing.title,
+						activelyViewing: false,
+						target: { kind: "bot", id: event.briefing.botId },
+						dedupeKey: `bot-briefing:${event.briefing.id}`,
+					});
+				}
+				break;
+			}
+			case "briefing.updated": {
+				briefingsReqSeq += 1;
+				set(state => ({
+					briefings: prependOrUpsertById(state.briefings, event.briefing),
+				}));
+				break;
+			}
+			case "open_loop.updated": {
+				set(state => ({
+					openLoops: prependOrUpsertById(state.openLoops, event.loop),
+				}));
+				break;
+			}
+			case "brain.committed": {
+				set(state => ({
+					brainCommits: prependBrainCommit(state.brainCommits, event.commit),
+				}));
+				const canRefreshBrainFiles = isRemoteTransport(get())
+					? Boolean(get().connection)
+					: typeof getLocalBotsBridge()?.listBrainFiles === "function";
+				if (canRefreshBrainFiles) {
+					void get()
+						.loadBrainFiles()
+						.catch(() => undefined);
+				}
+				break;
+			}
+			case "companion.nodes": {
+				set({ companionNodes: event.nodes });
+				break;
+			}
+			case "companion.status": {
+				set({ companionLocalStatus: event.status });
 				break;
 			}
 			case "audit.created": {
@@ -3117,6 +3814,26 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		get().setActiveTarget(botId ? { kind: "bot", id: botId } : null);
 	};
 
+	const linkCompanionBridgeBestEffort = (remoteUrl: string, token: string, expectedGen: number): void => {
+		const bridge = getLocalBotsBridge();
+		if (typeof bridge?.connectCompanionBridge !== "function") return;
+		void Promise.resolve(bridge.connectCompanionBridge({ remoteUrl, token }))
+			.then(async status => {
+				if (expectedGen !== modeSwitchGeneration) return;
+				const unwrapped = unwrapCompanionLocalStatus(status);
+				if (unwrapped) {
+					set({ companionLocalStatus: unwrapped });
+				}
+				if (typeof bridge.getCompanionStatus === "function") {
+					const hydrated = unwrapCompanionLocalStatus(await bridge.getCompanionStatus());
+					if (expectedGen === modeSwitchGeneration && hydrated) {
+						set({ companionLocalStatus: hydrated });
+					}
+				}
+			})
+			.catch(() => undefined);
+	};
+
 	return {
 		hostMode: defaultHostMode(),
 		hostVersion: null,
@@ -3193,6 +3910,19 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		switchingHostId: null,
 		migratingToRemote: false,
 		lastMigrationResult: null,
+		briefings: [],
+		briefingsLoading: false,
+		openLoops: [],
+		openLoopsLoading: false,
+		deferredApprovals: [],
+		humanRequests: [],
+		brainFiles: [],
+		brainCommits: [],
+		executiveSettings: null,
+		activityHealth: [],
+		companionNodes: [],
+		companionLocalStatus: null,
+		channelStatuses: [],
 		workspaceSettings: { ...DEFAULT_WORKSPACE_SETTINGS },
 		displayPrefs: readDisplayPrefs(),
 		setDisplayPrefs: patch => {
@@ -3278,7 +4008,11 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							connected: false,
 							restoreAttempted: true,
 						});
-						await connectSocket();
+						const wsOk = await connectSocket();
+						if (wsOk && mode === "remote" && restoreGen === modeSwitchGeneration) {
+							const activeConn = get().connection ?? modeMatched;
+							linkCompanionBridgeBestEffort(activeConn.baseUrl, activeConn.token, restoreGen);
+						}
 						return;
 					}
 					if (!canLocal || preferred === "remote" || preferred === "local-docker") {
@@ -3413,7 +4147,11 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					connectionState: "connecting",
 					connected: false,
 				});
-				await connectSocket();
+				const wsOk = await connectSocket();
+				if (wsOk && switchGen === modeSwitchGeneration) {
+					const activeConn = get().connection ?? { baseUrl: stored.baseUrl, token: stored.token };
+					linkCompanionBridgeBestEffort(activeConn.baseUrl, activeConn.token, switchGen);
+				}
 			} else {
 				set({
 					...emptyTransient,
@@ -3513,6 +4251,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				if (!get().hostBootstrapLoaded) {
 					closeSocket();
 					throw new Error(get().error || translate("bots.error.notConnected"));
+				}
+				if (mode === "remote") {
+					const activeConn = get().connection ?? connection;
+					linkCompanionBridgeBestEffort(activeConn.baseUrl, activeConn.token, gen);
 				}
 			} catch (error) {
 				if (committed) {
@@ -3648,6 +4390,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					closeSocket();
 					throw new Error(get().error || translate("bots.error.notConnected"));
 				}
+				const activeConn = get().connection ?? connection;
+				linkCompanionBridgeBestEffort(activeConn.baseUrl, activeConn.token, gen);
 			} catch (error) {
 				if (committed) {
 					if (commitGen !== modeSwitchGeneration) return;
@@ -3877,20 +4621,21 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		setActiveBot: setActiveBotInternal,
 
 		setActiveTarget: target => {
-			const key = targetKey(target);
+			const normalizedTarget: BotTarget | null = target ? { kind: target.kind, id: target.id } : null;
+			const key = targetKey(normalizedTarget);
 			set(state => {
 				const nextUnread = { ...state.unreadCounts };
 				const nextFailed = { ...state.failedAttention };
 				const nextDividers = { ...state.unreadDividerMessageIdByTarget };
 				const nextSummaries = { ...state.targetSummaries };
-				if (key && target) {
+				if (key && normalizedTarget) {
 					const unreadCount = state.unreadCounts[key] ?? 0;
 					const summary = state.targetSummaries[key];
 					const summaryReadAt = summary?.lastReadAt ?? null;
 					const isLoaded =
-						target.kind === "bot"
-							? Boolean(state.messagesLoadedByBot[target.id])
-							: Boolean(state.groupMessagesLoaded[target.id]);
+						normalizedTarget.kind === "bot"
+							? Boolean(state.messagesLoadedByBot[normalizedTarget.id])
+							: Boolean(state.groupMessagesLoaded[normalizedTarget.id]);
 					const pendingForKey = pendingUnreadDividerByTarget.get(key);
 					if (unreadCount > 0 || pendingForKey) {
 						const effectiveUnreadCount = unreadCount > 0 ? unreadCount : (pendingForKey?.unreadCount ?? 0);
@@ -3898,8 +4643,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							unreadCount > 0 ? summaryReadAt : (pendingForKey?.lastReadAt ?? summaryReadAt);
 						if (isLoaded) {
 							pendingUnreadDividerByTarget.delete(key);
-							if (target.kind === "bot") {
-								const list = (state.messages[target.id] ?? []).filter(
+							if (normalizedTarget.kind === "bot") {
+								const list = (state.messages[normalizedTarget.id] ?? []).filter(
 									m => m.role === "assistant" && !isHiddenBotStubMessage(m),
 								);
 								const firstUnread =
@@ -3908,7 +4653,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 										: list[Math.max(0, list.length - effectiveUnreadCount)];
 								if (firstUnread) nextDividers[key] = firstUnread.id;
 							} else {
-								const list = (state.groupMessages[target.id] ?? []).filter(
+								const list = (state.groupMessages[normalizedTarget.id] ?? []).filter(
 									m => m.senderKind === "bot" && !isHiddenBotStubMessage(m),
 								);
 								const firstUnread =
@@ -3926,9 +4671,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					delete nextUnread[key];
 					delete nextFailed[key];
 					const latestKnownTs =
-						target.kind === "bot"
-							? (state.messages[target.id]?.at(-1)?.createdAt ?? summary?.lastMessageAt ?? 0)
-							: (state.groupMessages[target.id]?.at(-1)?.createdAt ?? summary?.lastMessageAt ?? 0);
+						normalizedTarget.kind === "bot"
+							? (state.messages[normalizedTarget.id]?.at(-1)?.createdAt ?? summary?.lastMessageAt ?? 0)
+							: (state.groupMessages[normalizedTarget.id]?.at(-1)?.createdAt ?? summary?.lastMessageAt ?? 0);
 					const nextReadAt = Math.max(summary?.lastReadAt ?? 0, latestKnownTs, Date.now());
 					nextSummaries[key] = {
 						lastMessageAt: summary?.lastMessageAt ?? (latestKnownTs || null),
@@ -3938,8 +4683,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					};
 				}
 				return {
-					activeTarget: target,
-					activeBotId: target?.kind === "bot" ? target.id : state.activeBotId,
+					activeTarget: normalizedTarget,
+					activeBotId: normalizedTarget?.kind === "bot" ? normalizedTarget.id : state.activeBotId,
 					unreadCounts: nextUnread,
 					failedAttention: nextFailed,
 					unreadDividerMessageIdByTarget: nextDividers,
@@ -3947,13 +4692,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				};
 			});
 			if (key) persistMarkRead(key);
-			if (target?.kind === "bot") {
-				void get().loadMessages(target.id);
+			if (normalizedTarget?.kind === "bot") {
+				void get().loadMessages(normalizedTarget.id);
 				void get()
-					.refreshComputer(target.id)
+					.refreshComputer(normalizedTarget.id)
 					.catch(() => undefined);
-			} else if (target?.kind === "group") {
-				void get().loadGroupMessages(target.id);
+			} else if (normalizedTarget?.kind === "group") {
+				void get().loadGroupMessages(normalizedTarget.id);
 			}
 		},
 
@@ -4093,6 +4838,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					computerTakeover: payload.computerTakeover,
 					crossInstance: payload.crossInstance,
 					approvalTimeoutSec: payload.approvalTimeoutSec,
+					trustZone: payload.trustZone,
 				};
 				const bot = await bridge.createBot(input);
 				if (gen !== modeSwitchGeneration) return bot;
@@ -5327,9 +6073,11 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			if (!connection) throw new Error(translate("bots.error.notConnected"));
 			const res = await apiRequest<{ computer: BotComputer }>(connection, `/api/bots/${botId}/computer`);
 			if (gen !== modeSwitchGeneration || get().connection !== connection) return res.computer;
-			set(state => ({
-				computers: { ...state.computers, [botId]: res.computer },
-			}));
+			if (res.computer) {
+				set(state => ({
+					computers: { ...state.computers, [botId]: res.computer },
+				}));
+			}
 			return res.computer;
 		},
 
@@ -6708,6 +7456,1349 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				remotePreflightReport: null,
 			});
 		},
+
+		loadBriefings: async options => {
+			const gen = modeSwitchGeneration;
+			const reqSeq = ++briefingsReqSeq;
+			const loadSeq = ++briefingsLoadSeq;
+			const bridge = getLocalBotsBridge();
+			set({ briefingsLoading: true });
+			try {
+				let items: BotBriefing[];
+				if (!isRemoteTransport(get()) && bridge) {
+					if (typeof bridge.listBriefings === "function") {
+						const raw = await bridge.listBriefings(options);
+						items = unwrapArrayPayload<BotBriefing>(raw, ["briefings", "items"]);
+					} else {
+						items = [];
+					}
+				} else {
+					const connection = get().connection;
+					if (!connection) {
+						items = [];
+					} else {
+						const params = new URLSearchParams();
+						if (options?.botId) params.set("botId", options.botId);
+						if (options?.tier) {
+							params.set("tier", Array.isArray(options.tier) ? options.tier.join(",") : String(options.tier));
+						}
+						if (options?.unreadOnly) params.set("unreadOnly", "true");
+						if (typeof options?.sinceMs === "number" && Number.isFinite(options.sinceMs)) {
+							params.set("sinceMs", String(options.sinceMs));
+						}
+						if (typeof options?.limit === "number" && Number.isFinite(options.limit)) {
+							params.set("limit", String(options.limit));
+						}
+						const qs = params.toString();
+						try {
+							const raw = await apiRequest<unknown>(connection, `/api/briefings${qs ? `?${qs}` : ""}`);
+							items = unwrapArrayPayload<BotBriefing>(raw, ["briefings", "items"]);
+						} catch (error) {
+							if ((error as BotApiError | undefined)?.status === 404) {
+								items = [];
+							} else {
+								throw error;
+							}
+						}
+					}
+				}
+				if (gen === modeSwitchGeneration && reqSeq === briefingsReqSeq) {
+					set(state => {
+						const nextBriefings = mergeScopedByBotId(state.briefings, items, options?.botId);
+						return {
+							briefings: nextBriefings,
+							targetSummaries: mergeBriefingSummaryIntoTargets(state.targetSummaries, nextBriefings, state.bots),
+							briefingsLoading: false,
+						};
+					});
+				}
+				return items;
+			} finally {
+				if (gen === modeSwitchGeneration && loadSeq === briefingsLoadSeq && get().briefingsLoading) {
+					set({ briefingsLoading: false });
+				}
+			}
+		},
+
+		markBriefingRead: async id => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			let raw: unknown;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.markBriefingRead !== "function") return null;
+				raw = await bridge.markBriefingRead(id);
+			} else {
+				const connection = get().connection;
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				raw = await apiRequest<unknown>(connection, `/api/briefings/${encodeURIComponent(id)}/read`, {
+					method: "POST",
+				});
+			}
+			const updated = unwrapObjectPayload<BotBriefing>(raw, ["briefing", "item"]);
+			const hasFullBriefing = Boolean(
+				updated && typeof updated.id === "string" && typeof updated.title === "string",
+			);
+			if (gen === modeSwitchGeneration) {
+				briefingsReqSeq += 1;
+				if (hasFullBriefing && updated) {
+					set(state => ({ briefings: prependOrUpsertById(state.briefings, updated) }));
+					return updated;
+				}
+				const now = Date.now();
+				let patched: BotBriefing | null = null;
+				set(state => ({
+					briefings: state.briefings.map(b => {
+						if (b.id !== id) return b;
+						patched = { ...b, readAt: b.readAt ?? now };
+						return patched;
+					}),
+				}));
+				return patched;
+			}
+			return hasFullBriefing ? updated : null;
+		},
+
+		rateBriefing: async (id, rating) => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			let raw: unknown;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.rateBriefing !== "function") return null;
+				raw = await bridge.rateBriefing(id, rating);
+			} else {
+				const connection = get().connection;
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				raw = await apiRequest<unknown>(connection, `/api/briefings/${encodeURIComponent(id)}/rate`, {
+					method: "POST",
+					body: JSON.stringify({ rating }),
+				});
+			}
+			const updated = unwrapObjectPayload<BotBriefing>(raw, ["briefing", "item"]);
+			const hasFullBriefing = Boolean(
+				updated && typeof updated.id === "string" && typeof updated.title === "string",
+			);
+			if (gen === modeSwitchGeneration) {
+				briefingsReqSeq += 1;
+				if (hasFullBriefing && updated) {
+					set(state => ({ briefings: prependOrUpsertById(state.briefings, updated) }));
+					return updated;
+				}
+				let patched: BotBriefing | null = null;
+				set(state => ({
+					briefings: state.briefings.map(b => {
+						if (b.id !== id) return b;
+						patched = { ...b, rating };
+						return patched;
+					}),
+				}));
+				return patched;
+			}
+			return hasFullBriefing ? updated : null;
+		},
+
+		recordBriefingSignal: async (id, signal) => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			let raw: unknown;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.recordBriefingSignal !== "function") return null;
+				raw = await bridge.recordBriefingSignal(id, signal);
+			} else {
+				const connection = get().connection;
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				raw = await apiRequest<unknown>(connection, `/api/briefings/${encodeURIComponent(id)}/signal`, {
+					method: "POST",
+					body: JSON.stringify({ signal }),
+				});
+			}
+			const updated = unwrapObjectPayload<BotBriefing>(raw, ["briefing", "item"]);
+			const hasFullBriefing = Boolean(
+				updated && typeof updated.id === "string" && typeof updated.title === "string",
+			);
+			const marksRead = signal === "replied" || signal === "dismissed";
+			if (gen === modeSwitchGeneration) {
+				briefingsReqSeq += 1;
+				const now = Date.now();
+				if (hasFullBriefing && updated) {
+					const normalized = marksRead && updated.readAt === null ? { ...updated, readAt: now } : updated;
+					set(state => ({ briefings: prependOrUpsertById(state.briefings, normalized) }));
+					return normalized;
+				}
+				let patched: BotBriefing | null = null;
+				set(state => ({
+					briefings: state.briefings.map(b => {
+						if (b.id !== id) return b;
+						patched = marksRead ? { ...b, readAt: b.readAt ?? now } : b;
+						return patched;
+					}),
+				}));
+				return patched;
+			}
+			return hasFullBriefing ? updated : null;
+		},
+
+		curateBriefing: async (id, followup) => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			let raw: unknown;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.curateBriefing !== "function") return null;
+				raw = await bridge.curateBriefing(id, followup);
+			} else {
+				const connection = get().connection;
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				raw = await apiRequest<unknown>(connection, `/api/briefings/${encodeURIComponent(id)}/curate`, {
+					method: "POST",
+					body: JSON.stringify({ followup }),
+				});
+			}
+			const updated = unwrapObjectPayload<BotBriefing>(raw, ["briefing", "item"]);
+			const hasFullBriefing = Boolean(
+				updated && typeof updated.id === "string" && typeof updated.title === "string",
+			);
+			if (gen === modeSwitchGeneration) {
+				briefingsReqSeq += 1;
+				if (hasFullBriefing && updated) {
+					set(state => ({ briefings: prependOrUpsertById(state.briefings, updated) }));
+					return updated;
+				}
+				let patched: BotBriefing | null = null;
+				set(state => ({
+					briefings: state.briefings.map(b => {
+						if (b.id !== id) return b;
+						patched = { ...b, curatedFollowup: followup };
+						return patched;
+					}),
+				}));
+				return patched;
+			}
+			return hasFullBriefing ? updated : null;
+		},
+
+		generateBriefingAudio: async id => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			let raw: unknown;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.generateBriefingAudio !== "function") return null;
+				raw = await bridge.generateBriefingAudio(id);
+			} else {
+				const connection = get().connection;
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				raw = await apiRequest<unknown>(connection, `/api/briefings/${encodeURIComponent(id)}/audio`, {
+					method: "POST",
+					timeoutMs: 90_000,
+				});
+			}
+			if (isPlainRecord(raw) && raw.ok === false) {
+				const errText =
+					typeof raw.error === "string" && raw.error.trim() ? raw.error : translate("bots.error.generic");
+				throw new Error(errText);
+			}
+			const rawAudioMimeType =
+				isPlainRecord(raw) && typeof raw.audioMimeType === "string" && raw.audioMimeType
+					? raw.audioMimeType
+					: isPlainRecord(raw) && typeof raw.mimeType === "string" && raw.mimeType
+						? raw.mimeType
+						: "audio/wav";
+			const updated = unwrapObjectPayload<BotBriefing>(raw, ["briefing", "item"]);
+			const hasFullBriefing = Boolean(
+				updated && typeof updated.id === "string" && typeof updated.title === "string",
+			);
+			if (gen === modeSwitchGeneration) {
+				if (hasFullBriefing && updated) {
+					briefingsReqSeq += 1;
+					const hydrated: BotBriefing =
+						!updated.audioBase64 && isPlainRecord(raw) && typeof raw.audioBase64 === "string"
+							? {
+									...updated,
+									audioBase64: raw.audioBase64,
+									audioMimeType: updated.audioMimeType || rawAudioMimeType,
+								}
+							: updated;
+					set(state => ({ briefings: prependOrUpsertById(state.briefings, hydrated) }));
+					return hydrated;
+				}
+				if (isPlainRecord(raw) && typeof raw.audioBase64 === "string") {
+					briefingsReqSeq += 1;
+					const audioBase64 = raw.audioBase64;
+					let patched: BotBriefing | null = null;
+					set(state => ({
+						briefings: state.briefings.map(b => {
+							if (b.id !== id) return b;
+							patched = { ...b, audioBase64, audioMimeType: rawAudioMimeType };
+							return patched;
+						}),
+					}));
+					return patched;
+				}
+			}
+			return hasFullBriefing ? updated : null;
+		},
+
+		mergeSpeculativeBranch: async id => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			let raw: unknown;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.mergeSpeculativeBranch !== "function") {
+					return { ok: false, error: translate("bots.error.generic") };
+				}
+				raw = await bridge.mergeSpeculativeBranch(id);
+			} else {
+				const connection = get().connection;
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				raw = await apiRequest<unknown>(connection, `/api/briefings/${encodeURIComponent(id)}/speculative/merge`, {
+					method: "POST",
+					timeoutMs: 60_000,
+				});
+			}
+			const rec = isPlainRecord(raw) ? raw : {};
+			const ok = rec.ok === true;
+			const message =
+				typeof rec.message === "string" ? rec.message : typeof rec.output === "string" ? rec.output : undefined;
+			const error = typeof rec.error === "string" ? rec.error : undefined;
+			const branch = typeof rec.branch === "string" || rec.branch === null ? rec.branch : undefined;
+			const rawBriefing = unwrapObjectPayload<BotBriefing>(rec, ["briefing"]);
+			const hasFullBriefing = Boolean(
+				rawBriefing && typeof rawBriefing.id === "string" && typeof rawBriefing.title === "string",
+			);
+			const result: SpeculativeBranchActionResult = {
+				ok,
+				...(branch !== undefined ? { branch } : {}),
+				...(hasFullBriefing ? { briefing: rawBriefing } : {}),
+				...(message !== undefined ? { message } : {}),
+				...(error !== undefined ? { error } : {}),
+			};
+			if (gen === modeSwitchGeneration) {
+				if (hasFullBriefing && rawBriefing) {
+					briefingsReqSeq += 1;
+					set(state => ({ briefings: prependOrUpsertById(state.briefings, rawBriefing) }));
+				} else if (ok) {
+					briefingsReqSeq += 1;
+					set(state => ({
+						briefings: state.briefings.map(b =>
+							b.id === id ? { ...b, speculativeBranch: null, speculativeResolution: "merged" } : b,
+						),
+					}));
+				}
+			}
+			return result;
+		},
+
+		discardSpeculativeBranch: async id => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			let raw: unknown;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.discardSpeculativeBranch !== "function") {
+					return { ok: false, error: translate("bots.error.generic") };
+				}
+				raw = await bridge.discardSpeculativeBranch(id);
+			} else {
+				const connection = get().connection;
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				raw = await apiRequest<unknown>(
+					connection,
+					`/api/briefings/${encodeURIComponent(id)}/speculative/discard`,
+					{
+						method: "POST",
+						timeoutMs: 60_000,
+					},
+				);
+			}
+			const rec = isPlainRecord(raw) ? raw : {};
+			const ok = rec.ok === true;
+			const message =
+				typeof rec.message === "string" ? rec.message : typeof rec.output === "string" ? rec.output : undefined;
+			const error = typeof rec.error === "string" ? rec.error : undefined;
+			const branch = typeof rec.branch === "string" || rec.branch === null ? rec.branch : undefined;
+			const rawBriefing = unwrapObjectPayload<BotBriefing>(rec, ["briefing"]);
+			const hasFullBriefing = Boolean(
+				rawBriefing && typeof rawBriefing.id === "string" && typeof rawBriefing.title === "string",
+			);
+			const result: SpeculativeBranchActionResult = {
+				ok,
+				...(branch !== undefined ? { branch } : {}),
+				...(hasFullBriefing ? { briefing: rawBriefing } : {}),
+				...(message !== undefined ? { message } : {}),
+				...(error !== undefined ? { error } : {}),
+			};
+			if (gen === modeSwitchGeneration) {
+				if (hasFullBriefing && rawBriefing) {
+					briefingsReqSeq += 1;
+					set(state => ({ briefings: prependOrUpsertById(state.briefings, rawBriefing) }));
+				} else if (ok) {
+					briefingsReqSeq += 1;
+					set(state => ({
+						briefings: state.briefings.map(b =>
+							b.id === id ? { ...b, speculativeBranch: null, speculativeResolution: "discarded" } : b,
+						),
+					}));
+				}
+			}
+			return result;
+		},
+
+		loadOpenLoops: async options => {
+			const gen = modeSwitchGeneration;
+			const reqSeq = ++openLoopsReqSeq;
+			const bridge = getLocalBotsBridge();
+			set({ openLoopsLoading: true });
+			try {
+				let items: BotOpenLoop[];
+				if (!isRemoteTransport(get()) && bridge) {
+					if (typeof bridge.listOpenLoops === "function") {
+						const raw = await bridge.listOpenLoops(options);
+						items = unwrapArrayPayload<BotOpenLoop>(raw, ["loops", "openLoops", "items"]);
+					} else {
+						items = [];
+					}
+				} else {
+					const connection = get().connection;
+					if (!connection) {
+						items = [];
+					} else {
+						const params = new URLSearchParams();
+						if (options?.botId) params.set("botId", options.botId);
+						if (options?.status) {
+							params.set(
+								"status",
+								Array.isArray(options.status) ? options.status.join(",") : String(options.status),
+							);
+						}
+						if (options?.kind) params.set("kind", options.kind);
+						if (typeof options?.limit === "number" && Number.isFinite(options.limit)) {
+							params.set("limit", String(options.limit));
+						}
+						const qs = params.toString();
+						try {
+							const raw = await apiRequest<unknown>(connection, `/api/open-loops${qs ? `?${qs}` : ""}`);
+							items = unwrapArrayPayload<BotOpenLoop>(raw, ["loops", "openLoops", "items"]);
+						} catch (error) {
+							if ((error as BotApiError | undefined)?.status === 404) {
+								items = [];
+							} else {
+								throw error;
+							}
+						}
+					}
+				}
+				if (gen === modeSwitchGeneration && reqSeq === openLoopsReqSeq) {
+					set(state => ({
+						openLoops: mergeScopedByBotId(state.openLoops, items, options?.botId),
+						openLoopsLoading: false,
+					}));
+				}
+				return items;
+			} finally {
+				if (gen === modeSwitchGeneration && reqSeq === openLoopsReqSeq && get().openLoopsLoading) {
+					set({ openLoopsLoading: false });
+				}
+			}
+		},
+
+		createOpenLoop: async input => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			const defaultBotId =
+				input.botId ?? get().bots.find(b => b.isMain)?.id ?? get().activeBotId ?? get().bots[0]?.id ?? "";
+			const payload: CreateOpenLoopInput = { ...input, botId: defaultBotId };
+			let raw: unknown;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.createOpenLoop !== "function") {
+					throw new Error(translate("bots.error.generic"));
+				}
+				raw = await bridge.createOpenLoop(payload);
+			} else {
+				const connection = get().connection;
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				raw = await apiRequest<unknown>(connection, "/api/open-loops", {
+					method: "POST",
+					body: JSON.stringify(payload),
+				});
+			}
+			const created = unwrapObjectPayload<BotOpenLoop>(raw, ["loop", "openLoop", "item"]);
+			if (!created || typeof created.id !== "string" || typeof created.topic !== "string") {
+				throw new Error(translate("bots.error.generic"));
+			}
+			if (gen === modeSwitchGeneration) {
+				set(state => ({ openLoops: prependOrUpsertById(state.openLoops, created) }));
+			}
+			return created;
+		},
+
+		updateOpenLoop: async (id, patch) => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			let raw: unknown;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.updateOpenLoop !== "function") return null;
+				raw = await bridge.updateOpenLoop(id, patch);
+			} else {
+				const connection = get().connection;
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				raw = await apiRequest<unknown>(connection, `/api/open-loops/${encodeURIComponent(id)}`, {
+					method: "PATCH",
+					body: JSON.stringify(patch),
+				});
+			}
+			const updated = unwrapObjectPayload<BotOpenLoop>(raw, ["loop", "openLoop", "item"]);
+			const hasFullLoop = Boolean(updated && typeof updated.id === "string" && typeof updated.topic === "string");
+			if (gen === modeSwitchGeneration) {
+				if (hasFullLoop && updated) {
+					set(state => ({ openLoops: prependOrUpsertById(state.openLoops, updated) }));
+					return updated;
+				}
+				const now = Date.now();
+				let patched: BotOpenLoop | null = null;
+				set(state => ({
+					openLoops: state.openLoops.map(loop => {
+						if (loop.id !== id) return loop;
+						patched = { ...loop, ...patch, updatedAt: now };
+						return patched;
+					}),
+				}));
+				return patched;
+			}
+			return hasFullLoop ? updated : null;
+		},
+
+		loadDeferredApprovals: async options => {
+			const gen = modeSwitchGeneration;
+			const reqSeq = ++deferredApprovalsReqSeq;
+			const bridge = getLocalBotsBridge();
+			let items: BotDeferredApproval[];
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.listDeferredApprovals === "function") {
+					const raw = await bridge.listDeferredApprovals(options);
+					items = unwrapArrayPayload<BotDeferredApproval>(raw, ["approvals", "deferredApprovals", "items"]);
+				} else {
+					items = [];
+				}
+			} else {
+				const connection = get().connection;
+				if (!connection) {
+					items = [];
+				} else {
+					const params = new URLSearchParams();
+					if (options?.botId) params.set("botId", options.botId);
+					if (options?.status) {
+						params.set(
+							"status",
+							Array.isArray(options.status) ? options.status.join(",") : String(options.status),
+						);
+					}
+					if (typeof options?.limit === "number" && Number.isFinite(options.limit)) {
+						params.set("limit", String(options.limit));
+					}
+					const qs = params.toString();
+					try {
+						const raw = await apiRequest<unknown>(connection, `/api/deferred-approvals${qs ? `?${qs}` : ""}`);
+						items = unwrapArrayPayload<BotDeferredApproval>(raw, ["approvals", "deferredApprovals", "items"]);
+					} catch (error) {
+						if ((error as BotApiError | undefined)?.status === 404) {
+							items = [];
+						} else {
+							throw error;
+						}
+					}
+				}
+			}
+			if (gen === modeSwitchGeneration && reqSeq === deferredApprovalsReqSeq) {
+				set(state => ({
+					deferredApprovals: mergeScopedByBotId(state.deferredApprovals, items, options?.botId),
+				}));
+			}
+			return items;
+		},
+
+		resolveDeferredApproval: async (id, approved, note, resolution) => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			const effectiveResolution: Exclude<BotDeferredApprovalStatus, "pending"> =
+				resolution ?? (approved ? "approved" : "rejected");
+			let raw: unknown;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.resolveDeferredApproval !== "function") return null;
+				raw =
+					resolution !== undefined
+						? await bridge.resolveDeferredApproval(id, approved, note, resolution)
+						: await bridge.resolveDeferredApproval(id, approved, note);
+			} else {
+				const connection = get().connection;
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				raw = await apiRequest<unknown>(connection, `/api/deferred-approvals/${encodeURIComponent(id)}/resolve`, {
+					method: "POST",
+					body: JSON.stringify({
+						approved,
+						status: effectiveResolution,
+						...(note !== undefined ? { note } : {}),
+					}),
+					timeoutMs: 60_000,
+				});
+			}
+			const updated = unwrapObjectPayload<BotDeferredApproval>(raw, ["deferred", "approval", "item"]);
+			const hasFullItem = Boolean(updated && typeof updated.id === "string" && typeof updated.status === "string");
+			if (isPlainRecord(raw) && raw.ok === false) {
+				if (gen === modeSwitchGeneration && hasFullItem && updated) {
+					deferredApprovalsReqSeq += 1;
+					set(state => ({ deferredApprovals: prependOrUpsertById(state.deferredApprovals, updated) }));
+				}
+				const errText =
+					typeof raw.error === "string" && raw.error.trim() ? raw.error : translate("bots.error.generic");
+				throw new Error(errText);
+			}
+			if (gen === modeSwitchGeneration) {
+				deferredApprovalsReqSeq += 1;
+				if (hasFullItem && updated) {
+					set(state => ({ deferredApprovals: prependOrUpsertById(state.deferredApprovals, updated) }));
+					return updated;
+				}
+				const now = Date.now();
+				let patched: BotDeferredApproval | null = null;
+				set(state => ({
+					deferredApprovals: state.deferredApprovals.map(item => {
+						if (item.id !== id) return item;
+						patched = {
+							...item,
+							status: effectiveResolution,
+							resolvedAt: now,
+							...(note !== undefined ? { resolutionNote: note } : {}),
+						};
+						return patched;
+					}),
+				}));
+				return patched;
+			}
+			return hasFullItem ? updated : null;
+		},
+
+		loadHumanRequests: async options => {
+			const gen = modeSwitchGeneration;
+			const reqSeq = ++humanRequestsReqSeq;
+			const bridge = getLocalBotsBridge();
+			let items: BotHumanRequest[];
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.listHumanRequests === "function") {
+					const raw = await bridge.listHumanRequests(options);
+					items = unwrapArrayPayload<BotHumanRequest>(raw, ["requests", "humanRequests", "items"]);
+				} else {
+					items = [];
+				}
+			} else {
+				const connection = get().connection;
+				if (!connection) {
+					items = [];
+				} else {
+					const params = new URLSearchParams();
+					if (options?.botId) params.set("botId", options.botId);
+					if (options?.status) {
+						params.set(
+							"status",
+							Array.isArray(options.status) ? options.status.join(",") : String(options.status),
+						);
+					}
+					if (typeof options?.limit === "number" && Number.isFinite(options.limit)) {
+						params.set("limit", String(options.limit));
+					}
+					const qs = params.toString();
+					try {
+						const raw = await apiRequest<unknown>(connection, `/api/human-requests${qs ? `?${qs}` : ""}`);
+						items = unwrapArrayPayload<BotHumanRequest>(raw, ["requests", "humanRequests", "items"]);
+					} catch (error) {
+						if ((error as BotApiError | undefined)?.status === 404) {
+							items = [];
+						} else {
+							throw error;
+						}
+					}
+				}
+			}
+			if (gen === modeSwitchGeneration && reqSeq === humanRequestsReqSeq) {
+				set(state => ({
+					humanRequests: mergeScopedByBotId(state.humanRequests, items, options?.botId),
+				}));
+			}
+			return items;
+		},
+
+		fulfillHumanRequest: async (id, input) => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			let raw: unknown;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.fulfillHumanRequest !== "function") {
+					throw new Error(translate("bots.error.generic"));
+				}
+				raw = await bridge.fulfillHumanRequest(id, input);
+			} else {
+				const connection = get().connection;
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				raw = await apiRequest<unknown>(connection, `/api/human-requests/${encodeURIComponent(id)}/fulfill`, {
+					method: "POST",
+					body: JSON.stringify(input),
+					timeoutMs: 60_000,
+				});
+			}
+			const updated = unwrapObjectPayload<BotHumanRequest>(raw, ["request", "humanRequest", "item"]);
+			const hasFullItem = Boolean(updated && typeof updated.id === "string" && typeof updated.status === "string");
+			if (isPlainRecord(raw) && raw.ok === false) {
+				if (gen === modeSwitchGeneration && hasFullItem && updated) {
+					humanRequestsReqSeq += 1;
+					set(state => ({ humanRequests: prependOrUpsertById(state.humanRequests, updated) }));
+				}
+				const errText =
+					typeof raw.error === "string" && raw.error.trim() ? raw.error : translate("bots.error.generic");
+				throw new Error(errText);
+			}
+			if (gen === modeSwitchGeneration) {
+				humanRequestsReqSeq += 1;
+				if (hasFullItem && updated) {
+					set(state => ({ humanRequests: prependOrUpsertById(state.humanRequests, updated) }));
+					return updated;
+				}
+				const now = Date.now();
+				let patched: BotHumanRequest | null = null;
+				set(state => ({
+					humanRequests: state.humanRequests.map(item => {
+						if (item.id !== id) return item;
+						patched = {
+							...item,
+							status: "fulfilled",
+							resolvedAt: now,
+							...(input.note !== undefined ? { responseNote: input.note } : {}),
+						};
+						return patched;
+					}),
+				}));
+				return patched;
+			}
+			return hasFullItem ? updated : null;
+		},
+
+		declineHumanRequest: async (id, note) => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			let raw: unknown;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.declineHumanRequest !== "function") {
+					throw new Error(translate("bots.error.generic"));
+				}
+				raw = await bridge.declineHumanRequest(id, note);
+			} else {
+				const connection = get().connection;
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				raw = await apiRequest<unknown>(connection, `/api/human-requests/${encodeURIComponent(id)}/decline`, {
+					method: "POST",
+					body: JSON.stringify(note !== undefined ? { note } : {}),
+				});
+			}
+			const updated = unwrapObjectPayload<BotHumanRequest>(raw, ["request", "humanRequest", "item"]);
+			const hasFullItem = Boolean(updated && typeof updated.id === "string" && typeof updated.status === "string");
+			if (isPlainRecord(raw) && raw.ok === false) {
+				if (gen === modeSwitchGeneration && hasFullItem && updated) {
+					humanRequestsReqSeq += 1;
+					set(state => ({ humanRequests: prependOrUpsertById(state.humanRequests, updated) }));
+				}
+				const errText =
+					typeof raw.error === "string" && raw.error.trim() ? raw.error : translate("bots.error.generic");
+				throw new Error(errText);
+			}
+			if (gen === modeSwitchGeneration) {
+				humanRequestsReqSeq += 1;
+				if (hasFullItem && updated) {
+					set(state => ({ humanRequests: prependOrUpsertById(state.humanRequests, updated) }));
+					return updated;
+				}
+				const now = Date.now();
+				let patched: BotHumanRequest | null = null;
+				set(state => ({
+					humanRequests: state.humanRequests.map(item => {
+						if (item.id !== id) return item;
+						patched = {
+							...item,
+							status: "declined",
+							resolvedAt: now,
+							...(note !== undefined ? { responseNote: note } : {}),
+						};
+						return patched;
+					}),
+				}));
+				return patched;
+			}
+			return hasFullItem ? updated : null;
+		},
+
+		listVaultSecrets: async () => {
+			const bridge = getLocalBotsBridge();
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.listVaultSecrets !== "function") return [];
+				const raw = await bridge.listVaultSecrets();
+				return unwrapArrayPayload<BotVaultSecretMeta>(raw, ["secrets", "items"]);
+			}
+			const connection = get().connection;
+			if (!connection) return [];
+			try {
+				const raw = await apiRequest<unknown>(connection, "/api/vault/secrets");
+				return unwrapArrayPayload<BotVaultSecretMeta>(raw, ["secrets", "items"]);
+			} catch (error) {
+				if ((error as BotApiError | undefined)?.status === 404) return [];
+				throw error;
+			}
+		},
+
+		setVaultSecret: async (keyName, value, meta) => {
+			const bridge = getLocalBotsBridge();
+			let raw: unknown;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.setVaultSecret !== "function") {
+					throw new Error(translate("bots.error.generic"));
+				}
+				raw = await bridge.setVaultSecret(keyName, value, meta);
+			} else {
+				const connection = get().connection;
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				raw = await apiRequest<unknown>(connection, "/api/vault/secrets", {
+					method: "POST",
+					body: JSON.stringify({
+						keyName,
+						value,
+						...(meta?.description !== undefined ? { description: meta.description } : {}),
+						...(meta?.scope !== undefined ? { scope: meta.scope } : {}),
+					}),
+				});
+			}
+			if (isPlainRecord(raw) && raw.ok === false) {
+				const errText =
+					typeof raw.error === "string" && raw.error.trim() ? raw.error : translate("bots.error.generic");
+				throw new Error(errText);
+			}
+			const secret = unwrapObjectPayload<BotVaultSecretMeta>(raw, ["secret", "item"]);
+			return secret && typeof secret.keyName === "string" ? secret : null;
+		},
+
+		deleteVaultSecret: async keyName => {
+			const bridge = getLocalBotsBridge();
+			let raw: unknown;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.deleteVaultSecret !== "function") {
+					throw new Error(translate("bots.error.generic"));
+				}
+				raw = await bridge.deleteVaultSecret(keyName);
+			} else {
+				const connection = get().connection;
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				raw = await apiRequest<unknown>(connection, `/api/vault/secrets/${encodeURIComponent(keyName)}`, {
+					method: "DELETE",
+				});
+			}
+			if (isPlainRecord(raw) && raw.ok === false) {
+				const errText =
+					typeof raw.error === "string" && raw.error.trim() ? raw.error : translate("bots.error.generic");
+				throw new Error(errText);
+			}
+			if (isPlainRecord(raw)) {
+				return Boolean(raw.deleted ?? raw.ok ?? true);
+			}
+			return Boolean(raw);
+		},
+
+		loadBrainFiles: async () => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			let files: BotBrainFileEntry[];
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.listBrainFiles === "function") {
+					const raw = await bridge.listBrainFiles();
+					files = unwrapArrayPayload<BotBrainFileEntry>(raw, ["files", "items"]);
+				} else {
+					files = [];
+				}
+			} else {
+				const connection = get().connection;
+				if (!connection) {
+					files = [];
+				} else {
+					try {
+						const raw = await apiRequest<unknown>(connection, "/api/brain/files");
+						files = unwrapArrayPayload<BotBrainFileEntry>(raw, ["files", "items"]);
+					} catch (error) {
+						if ((error as BotApiError | undefined)?.status === 404) {
+							files = [];
+						} else {
+							throw error;
+						}
+					}
+				}
+			}
+			if (gen === modeSwitchGeneration) {
+				set({ brainFiles: files });
+			}
+			return files;
+		},
+
+		readBrainFile: async relPath => {
+			const bridge = getLocalBotsBridge();
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.readBrainFile !== "function") return "";
+				const raw = await bridge.readBrainFile(relPath);
+				return unwrapStringPayload(raw, ["content", "text"]);
+			}
+			const connection = get().connection;
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
+			const raw = await apiRequest<unknown>(connection, `/api/brain/file?path=${encodeURIComponent(relPath)}`);
+			return unwrapStringPayload(raw, ["content", "text"]);
+		},
+
+		writeBrainFile: async (relPath, content, options) => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			let result: BrainFileWriteResult;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.writeBrainFile !== "function") {
+					throw new Error(translate("bots.error.generic"));
+				}
+				result = await bridge.writeBrainFile(relPath, content, options);
+			} else {
+				const connection = get().connection;
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				result = await apiRequest<BrainFileWriteResult>(connection, "/api/brain/file", {
+					method: "PUT",
+					body: JSON.stringify({ path: relPath, content, ...(options ?? {}) }),
+				});
+			}
+			if (isPlainRecord(result) && result.ok === false) {
+				const errText =
+					typeof result.error === "string" && result.error.trim() ? result.error : translate("bots.error.generic");
+				throw new Error(errText);
+			}
+			const normalizedResult: BrainFileWriteResult = {
+				...result,
+				commitSha: result.commitSha ?? result.sha ?? null,
+			};
+			if (gen === modeSwitchGeneration) {
+				const now = Date.now();
+				const nextSize = typeof normalizedResult.bytes === "number" ? normalizedResult.bytes : content.length;
+				set(state => {
+					const exists = state.brainFiles.some(f => f.path === relPath);
+					const nextFiles = exists
+						? state.brainFiles.map(f => (f.path === relPath ? { ...f, size: nextSize, updatedAt: now } : f))
+						: [...state.brainFiles, { path: relPath, size: nextSize, updatedAt: now }];
+					return { brainFiles: nextFiles };
+				});
+			}
+			return normalizedResult;
+		},
+
+		loadBrainCommits: async limit => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			let commits: BotBrainCommit[];
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.listBrainCommits === "function") {
+					const raw = await bridge.listBrainCommits(limit);
+					commits = unwrapArrayPayload<BotBrainCommit>(raw, ["commits", "items"]);
+				} else {
+					commits = [];
+				}
+			} else {
+				const connection = get().connection;
+				if (!connection) {
+					commits = [];
+				} else {
+					const qs =
+						typeof limit === "number" && Number.isFinite(limit)
+							? `?limit=${encodeURIComponent(String(limit))}`
+							: "";
+					try {
+						const raw = await apiRequest<unknown>(connection, `/api/brain/commits${qs}`);
+						commits = unwrapArrayPayload<BotBrainCommit>(raw, ["commits", "items"]);
+					} catch (error) {
+						if ((error as BotApiError | undefined)?.status === 404) {
+							commits = [];
+						} else {
+							throw error;
+						}
+					}
+				}
+			}
+			if (gen === modeSwitchGeneration) {
+				set({ brainCommits: commits });
+			}
+			return commits;
+		},
+
+		diffBrainCommit: async sha => {
+			const bridge = getLocalBotsBridge();
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.diffBrainCommit !== "function") return "";
+				const raw = await bridge.diffBrainCommit(sha);
+				return unwrapStringPayload(raw, ["diff", "patch", "content"]);
+			}
+			const connection = get().connection;
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
+			const raw = await apiRequest<unknown>(connection, `/api/brain/diff/${encodeURIComponent(sha)}`);
+			return unwrapStringPayload(raw, ["diff", "patch", "content"]);
+		},
+
+		revertBrainCommit: async sha => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			let result: BrainRevertResult;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.revertBrainCommit !== "function") {
+					return { ok: false, error: translate("bots.error.generic") };
+				}
+				result = await bridge.revertBrainCommit(sha);
+			} else {
+				const connection = get().connection;
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				result = await apiRequest<BrainRevertResult>(connection, `/api/brain/revert/${encodeURIComponent(sha)}`, {
+					method: "POST",
+				});
+			}
+			if (gen === modeSwitchGeneration && result.commit) {
+				const commit = result.commit;
+				set(state => ({ brainCommits: prependBrainCommit(state.brainCommits, commit) }));
+			}
+			return result;
+		},
+
+		loadExecutiveSettings: async () => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			let settings: BotExecutiveSettings | null;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.getExecutiveSettings === "function") {
+					const raw = await bridge.getExecutiveSettings();
+					settings = unwrapObjectPayload<BotExecutiveSettings>(raw, ["settings", "executiveSettings"]);
+				} else {
+					settings = null;
+				}
+			} else {
+				const connection = get().connection;
+				if (!connection) {
+					settings = null;
+				} else {
+					try {
+						const raw = await apiRequest<unknown>(connection, "/api/executive-settings");
+						settings = unwrapObjectPayload<BotExecutiveSettings>(raw, ["settings", "executiveSettings"]);
+					} catch (error) {
+						if ((error as BotApiError | undefined)?.status === 404) {
+							settings = null;
+						} else {
+							throw error;
+						}
+					}
+				}
+			}
+			if (gen === modeSwitchGeneration) {
+				set({ executiveSettings: settings });
+			}
+			return settings;
+		},
+
+		updateExecutiveSettings: async patch => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			const remote = isRemoteTransport(get());
+			let raw: unknown;
+			if (!remote && bridge) {
+				if (typeof bridge.updateExecutiveSettings !== "function") {
+					throw new Error(translate("bots.error.generic"));
+				}
+				raw = await bridge.updateExecutiveSettings(patch as Partial<BotExecutiveSettings>);
+			} else {
+				const connection = get().connection;
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				raw = await apiRequest<unknown>(connection, "/api/executive-settings", {
+					method: "PUT",
+					body: JSON.stringify(patch),
+				});
+				if (patch.activitySources && typeof bridge?.updateExecutiveSettings === "function") {
+					void bridge
+						.updateExecutiveSettings({ activitySources: patch.activitySources } as Partial<BotExecutiveSettings>)
+						.catch(() => undefined);
+				}
+			}
+			const updated = unwrapObjectPayload<BotExecutiveSettings>(raw, ["settings", "executiveSettings"]);
+			if (!updated) throw new Error(translate("bots.error.generic"));
+			if (gen === modeSwitchGeneration) {
+				set({ executiveSettings: updated });
+			}
+			return updated;
+		},
+
+		loadActivityHealth: async () => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			let health: BotActivityHealthItem[];
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.getActivityHealth === "function") {
+					const raw = await bridge.getActivityHealth();
+					health = unwrapArrayPayload<BotActivityHealthItem>(raw, ["health", "sources", "items"]);
+				} else {
+					health = [];
+				}
+			} else {
+				const connection = get().connection;
+				if (!connection) {
+					health = [];
+				} else {
+					try {
+						const raw = await apiRequest<unknown>(connection, "/api/activity/health");
+						health = unwrapArrayPayload<BotActivityHealthItem>(raw, ["health", "sources", "items"]);
+					} catch (error) {
+						if ((error as BotApiError | undefined)?.status === 404) {
+							health = [];
+						} else {
+							throw error;
+						}
+					}
+				}
+			}
+			if (gen === modeSwitchGeneration) {
+				set({ activityHealth: health });
+			}
+			return health;
+		},
+
+		loadCompanionNodes: async () => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			const localStatusPromise: Promise<CompanionLocalStatus | null | undefined> =
+				typeof bridge?.getCompanionStatus === "function"
+					? Promise.resolve(bridge.getCompanionStatus())
+							.then(raw => unwrapCompanionLocalStatus(raw))
+							.catch(() => undefined)
+					: Promise.resolve(undefined);
+
+			const nodesPromise: Promise<CompanionNodeInfo[]> = (async () => {
+				if (isRemoteTransport(get())) {
+					const connection = get().connection;
+					if (!connection) return [];
+					try {
+						const raw = await apiRequest<unknown>(connection, "/api/companion/nodes");
+						return unwrapArrayPayload<CompanionNodeInfo>(raw, ["nodes", "companionNodes", "items"]);
+					} catch (error) {
+						if ((error as BotApiError | undefined)?.status === 404) return [];
+						throw error;
+					}
+				}
+				if (typeof bridge?.listCompanionNodes === "function") {
+					const raw = await bridge.listCompanionNodes();
+					return unwrapArrayPayload<CompanionNodeInfo>(raw, ["nodes", "companionNodes", "items"]);
+				}
+				return [];
+			})();
+
+			const [nodes, localStatus] = await Promise.all([nodesPromise, localStatusPromise]);
+			if (gen === modeSwitchGeneration) {
+				set({
+					companionNodes: nodes,
+					...(localStatus !== undefined ? { companionLocalStatus: localStatus } : {}),
+				});
+			}
+			return nodes;
+		},
+
+		connectCompanionBridge: async config => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			if (typeof bridge?.connectCompanionBridge !== "function") return null;
+			const raw = await bridge.connectCompanionBridge(config);
+			let status = unwrapCompanionLocalStatus(raw);
+			if (!status && typeof bridge.getCompanionStatus === "function") {
+				try {
+					status = unwrapCompanionLocalStatus(await bridge.getCompanionStatus());
+				} catch {
+					status = null;
+				}
+			}
+			if (gen === modeSwitchGeneration && status) {
+				set({ companionLocalStatus: status });
+			}
+			return status;
+		},
+
+		linkCompanionToSavedHost: async savedHostId => {
+			const gen = modeSwitchGeneration;
+			const hostStore = typeof window !== "undefined" ? window.omp?.botHost : undefined;
+			if (typeof hostStore?.linkCompanion !== "function") {
+				return { ok: false, error: translate("bots.error.savedHostsDesktopOnly") };
+			}
+			const raw = await hostStore.linkCompanion(savedHostId);
+			const unwrappedStatus = unwrapCompanionLocalStatus(raw?.status);
+			if (gen === modeSwitchGeneration) {
+				if (unwrappedStatus) {
+					set({ companionLocalStatus: unwrappedStatus });
+				}
+				await get()
+					.loadCompanionNodes()
+					.catch(() => []);
+			}
+			const latestStatus =
+				gen === modeSwitchGeneration ? (get().companionLocalStatus ?? unwrappedStatus) : unwrappedStatus;
+			return {
+				ok: Boolean(raw?.ok),
+				...(typeof raw?.remoteUrl === "string" ? { remoteUrl: raw.remoteUrl } : {}),
+				...(latestStatus ? { status: latestStatus } : {}),
+				...(typeof raw?.error === "string" && raw.error ? { error: raw.error } : {}),
+			};
+		},
+
+		syncCompanionNow: async () => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			let raw: unknown;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.syncCompanionNow !== "function") {
+					return { ok: false, error: translate("bots.error.generic") };
+				}
+				raw = await bridge.syncCompanionNow();
+			} else {
+				const connection = get().connection;
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				raw = await apiRequest<unknown>(connection, "/api/companion/sync", {
+					method: "POST",
+				});
+			}
+			const rec = isPlainRecord(raw) ? raw : {};
+			const ok = rec.ok === true;
+			const syncedAt =
+				typeof rec.syncedAt === "string" && rec.syncedAt ? rec.syncedAt : ok ? new Date().toISOString() : null;
+			const memoriesSynced =
+				typeof rec.memoriesSynced === "number"
+					? rec.memoriesSynced
+					: typeof rec.memoriesPulled === "number" || typeof rec.memoriesPushed === "number"
+						? Number(rec.memoriesPulled ?? 0) + Number(rec.memoriesPushed ?? 0)
+						: typeof rec.applied === "number"
+							? rec.applied
+							: undefined;
+			const openLoopsSynced =
+				typeof rec.openLoopsSynced === "number"
+					? rec.openLoopsSynced
+					: typeof rec.openLoopsPulled === "number" || typeof rec.openLoopsPushed === "number"
+						? Number(rec.openLoopsPulled ?? 0) + Number(rec.openLoopsPushed ?? 0)
+						: undefined;
+			const joinedErrors =
+				Array.isArray(rec.errors) && rec.errors.length > 0
+					? rec.errors
+							.map(entry =>
+								isPlainRecord(entry)
+									? `${String(entry.nodeId ?? "node")}: ${String(entry.error ?? "")}`.trim()
+									: String(entry),
+							)
+							.filter(Boolean)
+							.join("; ")
+					: undefined;
+			const error =
+				(typeof rec.error === "string" && rec.error.trim() ? rec.error.trim() : undefined) || joinedErrors;
+			const message = typeof rec.message === "string" && rec.message.trim() ? rec.message.trim() : undefined;
+			const result: CompanionSyncResult = {
+				ok,
+				syncedAt,
+				...(memoriesSynced !== undefined ? { memoriesSynced } : {}),
+				...(openLoopsSynced !== undefined ? { openLoopsSynced } : {}),
+				...(message !== undefined ? { message } : {}),
+				...(error !== undefined ? { error } : {}),
+			};
+			if (gen === modeSwitchGeneration && result.ok && typeof result.syncedAt === "string") {
+				const nextSyncAt = result.syncedAt;
+				set(state =>
+					state.companionLocalStatus
+						? { companionLocalStatus: { ...state.companionLocalStatus, lastSyncAt: nextSyncAt } }
+						: {},
+				);
+			}
+			return result;
+		},
+
+		loadChannelStatuses: async () => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			let statuses: BotChannelStatusItem[];
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.getChannelStatuses === "function") {
+					const raw = await bridge.getChannelStatuses();
+					statuses = unwrapArrayPayload<BotChannelStatusItem>(raw, ["channels", "statuses", "items"]);
+				} else {
+					statuses = [];
+				}
+			} else {
+				const connection = get().connection;
+				if (!connection) {
+					statuses = [];
+				} else {
+					try {
+						const raw = await apiRequest<unknown>(connection, "/api/channels/status");
+						statuses = unwrapArrayPayload<BotChannelStatusItem>(raw, ["channels", "statuses", "items"]);
+					} catch (error) {
+						if ((error as BotApiError | undefined)?.status === 404) {
+							statuses = [];
+						} else {
+							throw error;
+						}
+					}
+				}
+			}
+			if (gen === modeSwitchGeneration) {
+				set({ channelStatuses: statuses });
+			}
+			return statuses;
+		},
+
+		testMessagingChannel: async config => {
+			const bridge = getLocalBotsBridge();
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.testMessagingChannel !== "function") {
+					return { ok: false, error: translate("bots.error.generic") };
+				}
+				return await bridge.testMessagingChannel(config);
+			}
+			const connection = get().connection;
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
+			return await apiRequest<MessagingChannelTestResult>(connection, "/api/channels/test", {
+				method: "POST",
+				body: JSON.stringify(config),
+			});
+		},
+
+		triggerBackgroundTrack: async (botId, track) => {
+			const bridge = getLocalBotsBridge();
+			let raw: unknown;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.triggerBackgroundTrack !== "function") {
+					return { ok: false, error: translate("bots.error.generic") };
+				}
+				raw = await bridge.triggerBackgroundTrack(botId, track as Exclude<BotBackgroundTrack, "custom">);
+			} else {
+				const connection = get().connection;
+				if (!connection) throw new Error(translate("bots.error.notConnected"));
+				raw = await apiRequest<unknown>(connection, `/api/bots/${encodeURIComponent(botId)}/trigger-track`, {
+					method: "POST",
+					body: JSON.stringify({ track }),
+				});
+			}
+			const rec = isPlainRecord(raw) ? raw : {};
+			const runObj = isPlainRecord(rec.run) ? rec.run : null;
+			const runId =
+				typeof rec.runId === "string" && rec.runId
+					? rec.runId
+					: typeof runObj?.id === "string" && runObj.id
+						? runObj.id
+						: null;
+			const ok = rec.ok === true || (rec.ok !== false && Boolean(runId));
+			const message = typeof rec.message === "string" ? rec.message : undefined;
+			const error = typeof rec.error === "string" ? rec.error : undefined;
+			return {
+				ok,
+				...(runId !== null ? { runId } : {}),
+				...(message !== undefined ? { message } : {}),
+				...(error !== undefined ? { error } : {}),
+			};
+		},
 	};
 });
 
@@ -6731,6 +8822,9 @@ useBotHostStore.subscribe((state, prev) => {
 	const attentionChanged =
 		state.unreadCounts !== prev.unreadCounts ||
 		state.approvals !== prev.approvals ||
+		state.deferredApprovals !== prev.deferredApprovals ||
+		state.humanRequests !== prev.humanRequests ||
+		state.briefings !== prev.briefings ||
 		state.routineProposals !== prev.routineProposals ||
 		state.computers !== prev.computers ||
 		state.failedAttention !== prev.failedAttention ||

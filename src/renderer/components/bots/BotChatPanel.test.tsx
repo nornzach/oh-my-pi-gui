@@ -1070,4 +1070,504 @@ describe("BotChatPanel hardening", () => {
 		expect(textarea.value).toBe("Second attempt with extra details");
 		expect(document.querySelector("[data-bot-action-error]")).toBeNull();
 	});
+
+	it("interleaves proactive briefings chronologically, renders inline deferred approvals, records implicit replied signal, auto-marks read on dwell, and handles /memory in chat", async () => {
+		vi.useFakeTimers();
+		try {
+			const now = Date.now();
+			const chiefBot: BotProfile = { ...BASE_BOT, id: "chief-chat", name: "Chief", isMain: true };
+			const sendMessage = vi.fn(async () => {});
+			const markBriefingRead = vi.fn(async () => null);
+			const recordBriefingSignal = vi.fn(async () => null);
+			const onOpenDrawer = vi.fn();
+
+			const msgEarly: BotMessage = {
+				id: "m-early",
+				botId: chiefBot.id,
+				runId: "r-1",
+				role: "assistant",
+				content: "Earlier chat reply",
+				createdAt: now - 30_000,
+			};
+			const msgLate: BotMessage = {
+				id: "m-late",
+				botId: chiefBot.id,
+				runId: "r-2",
+				role: "assistant",
+				content: "Later chat reply",
+				createdAt: now - 5_000,
+			};
+
+			useBotHostStore.setState({
+				hostMode: "local",
+				connected: true,
+				connectionState: "connected",
+				bots: [chiefBot],
+				messagesLoadedByBot: { [chiefBot.id]: true },
+				messages: { [chiefBot.id]: [msgEarly, msgLate] },
+				briefings: [
+					{
+						id: "bf-mid",
+						botId: chiefBot.id,
+						tier: "proactive",
+						title: "Midstream Proactive Note",
+						summary: "Discovered a flaky test",
+						bodyMd: "Discovered a flaky test in CI.",
+						topicTags: ["ci"],
+						deliveredAt: now - 15_000,
+						readAt: null,
+						rating: 0,
+						createdAt: now - 15_000,
+					},
+					{
+						id: "bf-silent",
+						botId: chiefBot.id,
+						tier: "silent_log",
+						title: "Hidden Silent Log",
+						summary: "Should not render",
+						bodyMd: "Silent internal log",
+						topicTags: [],
+						deliveredAt: now - 10_000,
+						readAt: null,
+						rating: 0,
+						createdAt: now - 10_000,
+					},
+					{
+						id: "bf-stale",
+						botId: chiefBot.id,
+						tier: "digest",
+						title: "Yesterday Digest",
+						summary: "Old digest",
+						bodyMd: "Older than 12 hours",
+						topicTags: [],
+						deliveredAt: now - 15 * 60 * 60_000,
+						readAt: null,
+						rating: 0,
+						createdAt: now - 15 * 60 * 60_000,
+					},
+				],
+				deferredApprovals: [
+					{
+						id: "def-chat-1",
+						botId: chiefBot.id,
+						title: "Send release note",
+						actionSummary: "Publish changelog to repo",
+						toolName: "gh_release",
+						argsJson: "{}",
+						riskCategory: "external_write",
+						tainted: false,
+						status: "pending",
+						createdAt: now - 2_000,
+					},
+				],
+				listSkills: vi.fn(async () => []),
+				sendMessage,
+				markBriefingRead,
+				recordBriefingSignal,
+			});
+
+			await mount(<BotChatPanel bot={chiefBot} onOpenDrawer={onOpenDrawer} />);
+
+			// Proactive briefing renders chronologically between m-early and m-late; silent_log is excluded!
+			const nodes = Array.from(document.querySelectorAll("[data-bot-message-id], [data-bot-briefing-id]"));
+			const order = nodes.map(
+				el => el.getAttribute("data-bot-message-id") ?? el.getAttribute("data-bot-briefing-id"),
+			);
+			expect(order).toEqual(["bf-stale", "m-early", "bf-mid", "m-late"]);
+			expect(document.body.textContent).not.toContain("Hidden Silent Log");
+
+			// Pending deferred approval renders inline at the bottom of the chat stream
+			expect(document.querySelector('[data-inline-deferred-approval="def-chat-1"]')?.textContent).toContain(
+				"Send release note",
+			);
+
+			// Sending a message fires implicit "replied" signal ONLY for unread briefings within 12h (bf-mid, not bf-stale or bf-silent)
+			const textarea = document.querySelector("textarea") as HTMLTextAreaElement;
+			await act(async () => {
+				const props = getReactProps(textarea) as
+					| { onChange?: (e: { target: { value: string } }) => void }
+					| undefined;
+				props?.onChange?.({ target: { value: "Looks great, please fix the test." } });
+			});
+			const sendBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Send message"]');
+			await act(async () => {
+				sendBtn?.click();
+				await Promise.resolve();
+			});
+			expect(recordBriefingSignal).toHaveBeenCalledWith("bf-mid", "replied");
+			expect(recordBriefingSignal).not.toHaveBeenCalledWith("bf-silent", "replied");
+			expect(recordBriefingSignal).not.toHaveBeenCalledWith("bf-stale", "replied");
+
+			// After 1.5s dwell near bottom, visible unread briefings are auto-marked read silently
+			expect(markBriefingRead).not.toHaveBeenCalled();
+			await act(async () => {
+				vi.advanceTimersByTime(1500);
+				await Promise.resolve();
+			});
+			expect(markBriefingRead).toHaveBeenCalledWith("bf-mid");
+
+			// Selecting /memory slash command asks in chat instead of opening a drawer
+			sendMessage.mockClear();
+			await act(async () => {
+				const props = getReactProps(textarea) as
+					| { onChange?: (e: { target: { value: string } }) => void }
+					| undefined;
+				props?.onChange?.({ target: { value: "/mem" } });
+			});
+			const memoryOpt = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]')).find(el =>
+				el.textContent?.includes("/memory"),
+			);
+			expect(memoryOpt).toBeDefined();
+			await act(async () => {
+				memoryOpt?.click();
+				await Promise.resolve();
+			});
+			expect(onOpenDrawer).not.toHaveBeenCalled();
+			expect(sendMessage).toHaveBeenCalledWith(
+				chiefBot.id,
+				"What do you currently remember about me and my preferences?",
+			);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("does not hide pending human requests or deferred approvals behind empty state on a brand-new Chief, and keeps briefings visible under the routines filter", async () => {
+		const now = Date.now();
+		const chiefBot: BotProfile = { ...BASE_BOT, id: "chief-new", name: "Chief", isMain: true };
+
+		// 1. Brand-new Chief with 0 messages + 1 pending human request -> shows inline human request card, NOT empty greeting or filterEmpty!
+		useBotHostStore.setState({
+			hostMode: "local",
+			connected: true,
+			connectionState: "connected",
+			bots: [chiefBot],
+			messagesLoadedByBot: { [chiefBot.id]: true },
+			messages: { [chiefBot.id]: [] },
+			briefings: [],
+			deferredApprovals: [],
+			humanRequests: [
+				{
+					id: "hr-brand-new",
+					botId: chiefBot.id,
+					kind: "secret",
+					title: "Provide OPENAI_API_KEY",
+					reason: "Required to enable voice briefings.",
+					secretKeyName: "OPENAI_API_KEY",
+					status: "pending",
+					createdAt: now - 1_000,
+				},
+			],
+			listSkills: vi.fn(async () => []),
+		});
+
+		await mount(<BotChatPanel bot={chiefBot} />);
+
+		expect(document.querySelector('[data-inline-human-request="hr-brand-new"]')).not.toBeNull();
+		expect(document.body.textContent).toContain("Provide OPENAI_API_KEY");
+		expect(document.body.textContent).not.toContain("Say hi to Chief");
+		expect(document.body.textContent).not.toContain("No messages match this filter");
+
+		// 2. With chat + routine messages + proactive briefing, switching filter to "Routines" keeps proactive briefings visible!
+		await act(async () => {
+			useBotHostStore.setState({
+				messages: {
+					[chiefBot.id]: [
+						{
+							id: "m-chat-1",
+							botId: chiefBot.id,
+							runId: "r-chat",
+							role: "assistant",
+							source: "chat",
+							content: "Direct chat answer",
+							createdAt: now - 30_000,
+						},
+						{
+							id: "m-routine-1",
+							botId: chiefBot.id,
+							runId: "r-routine",
+							role: "assistant",
+							source: "routine",
+							routineName: "Morning Check",
+							content: "Scheduled routine report",
+							createdAt: now - 20_000,
+						},
+					],
+				},
+				briefings: [
+					{
+						id: "bf-routine-visible",
+						botId: chiefBot.id,
+						tier: "proactive",
+						title: "Background PR Alert",
+						summary: "CI failure detected on main",
+						bodyMd: "CI failure detected on main.",
+						topicTags: ["ci"],
+						deliveredAt: now - 10_000,
+						readAt: null,
+						rating: 0,
+						createdAt: now - 10_000,
+					},
+				],
+			});
+		});
+
+		// Both chat, routine, and briefing visible in "All"
+		expect(document.querySelector('[data-bot-briefing-id="bf-routine-visible"]')).not.toBeNull();
+		expect(document.body.textContent).toContain("Direct chat answer");
+		expect(document.body.textContent).toContain("Scheduled routine report");
+
+		// Switch to "Routines" tab -> proactive briefing & routine message stay visible, chat message hidden!
+		const routinesTab = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(
+			el => el.textContent?.trim() === "Routines",
+		);
+		expect(routinesTab).toBeDefined();
+		await act(async () => {
+			routinesTab?.click();
+		});
+		expect(document.querySelector('[data-bot-briefing-id="bf-routine-visible"]')).not.toBeNull();
+		expect(document.body.textContent).toContain("Scheduled routine report");
+		expect(document.body.textContent).not.toContain("Direct chat answer");
+	});
+
+	it("gates briefing dwell auto-read on window focus & visibility (P0-7b) and clears older/unread-divider briefings cleanly (P1-11)", async () => {
+		vi.useFakeTimers();
+		const origHiddenDesc = Object.getOwnPropertyDescriptor(document, "hidden");
+		const origHasFocusDesc = Object.getOwnPropertyDescriptor(document, "hasFocus");
+		let hidden = true;
+		let focused = false;
+		Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+		Object.defineProperty(document, "hasFocus", { configurable: true, value: () => focused });
+
+		try {
+			const now = Date.now();
+			const chiefBot: BotProfile = { ...BASE_BOT, id: "chief-focus", name: "Chief", isMain: true };
+			const markBriefingRead = vi.fn(async () => null);
+
+			// 1. Window starts hidden/unfocused + >80 messages pushing an older unread briefing outside the 80-item tail window
+			const manyMessages: BotMessage[] = Array.from({ length: 90 }, (_, idx) => ({
+				id: `m-tail-${idx + 1}`,
+				botId: chiefBot.id,
+				runId: `r-tail-${idx + 1}`,
+				role: idx % 2 === 0 ? "user" : "assistant",
+				content: `Message ${idx + 1}`,
+				createdAt: now - (95 - idx) * 1000,
+			}));
+
+			useBotHostStore.setState({
+				hostMode: "local",
+				connected: true,
+				connectionState: "connected",
+				bots: [chiefBot],
+				messagesLoadedByBot: { [chiefBot.id]: true },
+				messages: { [chiefBot.id]: manyMessages },
+				briefings: [
+					{
+						id: "bf-ancient-outside-window",
+						botId: chiefBot.id,
+						tier: "digest",
+						title: "Older Unread Digest",
+						summary: "Beyond 80-item window",
+						bodyMd: "Beyond 80-item window",
+						topicTags: [],
+						deliveredAt: now - 100_000,
+						readAt: null,
+						rating: 0,
+						createdAt: now - 100_000,
+					},
+				],
+				listSkills: vi.fn(async () => []),
+				markBriefingRead,
+			});
+
+			await mount(<BotChatPanel bot={chiefBot} />);
+			// Verify bf-ancient-outside-window is indeed sliced out of the 80-item DOM window
+			expect(document.querySelector('[data-bot-briefing-id="bf-ancient-outside-window"]')).toBeNull();
+
+			// While hidden/unfocused, dwelling for 5s MUST NOT mark read
+			await act(async () => {
+				vi.advanceTimersByTime(5000);
+				await Promise.resolve();
+			});
+			expect(markBriefingRead).not.toHaveBeenCalled();
+
+			// Window becomes visible & focused -> arms 1.5s dwell timer, then blur cancels before 1.5s!
+			hidden = false;
+			focused = true;
+			await act(async () => {
+				window.dispatchEvent(new Event("focus"));
+			});
+			await act(async () => {
+				vi.advanceTimersByTime(1000);
+			});
+			focused = false;
+			await act(async () => {
+				window.dispatchEvent(new Event("blur"));
+			});
+			await act(async () => {
+				vi.advanceTimersByTime(5000);
+				await Promise.resolve();
+			});
+			expect(markBriefingRead).not.toHaveBeenCalled();
+
+			// Regaining focus arms fresh 1.5s dwell timer -> marks even the >80-item-old briefing read!
+			focused = true;
+			await act(async () => {
+				window.dispatchEvent(new Event("focus"));
+			});
+			await act(async () => {
+				vi.advanceTimersByTime(1500);
+				await Promise.resolve();
+			});
+			expect(markBriefingRead).toHaveBeenCalledWith("bf-ancient-outside-window");
+		} finally {
+			if (origHiddenDesc) Object.defineProperty(document, "hidden", origHiddenDesc);
+			else delete (document as unknown as Record<string, unknown>).hidden;
+			if (origHasFocusDesc) Object.defineProperty(document, "hasFocus", origHasFocusDesc);
+			else delete (document as unknown as Record<string, unknown>).hasFocus;
+			vi.useRealTimers();
+		}
+	});
+
+	it("re-arms briefing dwell read after scrolling down from an unread divider (P1-11) and attributes cross-bot inline cards in Chief chat (P2-15)", async () => {
+		vi.useFakeTimers();
+		try {
+			const now = Date.now();
+			const chiefBot: BotProfile = { ...BASE_BOT, id: "chief-attr", name: "Chief", isMain: true };
+			const workerBot: BotProfile = { ...BASE_BOT, id: "worker-attr", name: "Researcher", isMain: false };
+			const markBriefingRead = vi.fn(async () => null);
+			const targetKey = `bot:${chiefBot.id}`;
+
+			useBotHostStore.setState({
+				hostMode: "local",
+				connected: true,
+				connectionState: "connected",
+				bots: [chiefBot, workerBot],
+				messagesLoadedByBot: { [chiefBot.id]: true },
+				unreadDividerMessageIdByTarget: { [targetKey]: "m-unread-1" },
+				messages: {
+					[chiefBot.id]: [
+						{
+							id: "m-read-1",
+							botId: chiefBot.id,
+							runId: "r-1",
+							role: "assistant",
+							content: "Already read",
+							createdAt: now - 20_000,
+						},
+						{
+							id: "m-unread-1",
+							botId: chiefBot.id,
+							runId: "r-2",
+							role: "assistant",
+							content: "First unread message",
+							createdAt: now - 10_000,
+						},
+					],
+				},
+				briefings: [
+					{
+						id: "bf-after-divider",
+						botId: chiefBot.id,
+						tier: "proactive",
+						title: "After Divider Update",
+						summary: "Needs scroll down",
+						bodyMd: "Needs scroll down",
+						topicTags: [],
+						deliveredAt: now - 5_000,
+						readAt: null,
+						rating: 0,
+						createdAt: now - 5_000,
+					},
+				],
+				deferredApprovals: [
+					{
+						id: "def-from-worker",
+						botId: workerBot.id,
+						title: "Publish worker report",
+						actionSummary: "Post summary",
+						toolName: "gh_comment",
+						argsJson: "{}",
+						riskCategory: "external_write",
+						tainted: false,
+						status: "pending",
+						createdAt: now - 3_000,
+					},
+					{
+						id: "def-from-chief",
+						botId: chiefBot.id,
+						title: "Chief own action",
+						actionSummary: "Run task",
+						toolName: "bash",
+						argsJson: "{}",
+						riskCategory: "external_write",
+						tainted: false,
+						status: "pending",
+						createdAt: now - 2_000,
+					},
+				],
+				humanRequests: [
+					{
+						id: "hr-from-worker",
+						botId: workerBot.id,
+						kind: "decision",
+						title: "Pick dataset",
+						reason: "Need direction",
+						status: "pending",
+						createdAt: now - 1_000,
+					},
+					{
+						id: "hr-from-chief",
+						botId: chiefBot.id,
+						kind: "decision",
+						title: "Chief question",
+						reason: "Confirm plan",
+						status: "pending",
+						createdAt: now - 500,
+					},
+				],
+				listSkills: vi.fn(async () => []),
+				markBriefingRead,
+			});
+
+			await mount(<BotChatPanel bot={chiefBot} />);
+
+			// P2-15: cross-bot cards in Chief's chat display "From Researcher", while Chief's own cards do not
+			const workerDefCard = document.querySelector('[data-inline-deferred-approval="def-from-worker"]');
+			const chiefDefCard = document.querySelector('[data-inline-deferred-approval="def-from-chief"]');
+			const workerHrCard = document.querySelector('[data-inline-human-request="hr-from-worker"]');
+			const chiefHrCard = document.querySelector('[data-inline-human-request="hr-from-chief"]');
+			expect(workerDefCard?.querySelector('[data-inline-card-source-bot="Researcher"]')?.textContent).toBe(
+				"From Researcher",
+			);
+			expect(chiefDefCard?.querySelector("[data-inline-card-source-bot]")).toBeNull();
+			expect(workerHrCard?.querySelector('[data-inline-card-source-bot="Researcher"]')?.textContent).toBe(
+				"From Researcher",
+			);
+			expect(chiefHrCard?.querySelector("[data-inline-card-source-bot]")).toBeNull();
+
+			// P1-11: Unread divider jumped away from bottom -> clientHeight was 0 -> pinnedToBottomRef=false & isNearBottom=false
+			await act(async () => {
+				vi.advanceTimersByTime(3000);
+				await Promise.resolve();
+			});
+			expect(markBriefingRead).not.toHaveBeenCalled();
+
+			// Now scroll down to the bottom -> isNearBottom transitions false -> true and arms dwell timer!
+			const scroller = document.querySelector(".omp-bot-transcript-scroll") as HTMLDivElement;
+			Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 1200 });
+			Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 400 });
+			scroller.scrollTop = 800;
+			await act(async () => {
+				scroller.dispatchEvent(new Event("scroll"));
+			});
+			await act(async () => {
+				vi.advanceTimersByTime(1500);
+				await Promise.resolve();
+			});
+			expect(markBriefingRead).toHaveBeenCalledWith("bf-after-divider");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });

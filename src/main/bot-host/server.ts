@@ -3,13 +3,25 @@ import type { Server, ServerWebSocket } from "bun";
 import { startOfTodayMs } from "../../shared/bot-core/message-utils";
 import { RfbReadOnlyFilter } from "../../shared/bot-core/rfb-filter";
 import type {
+	ActivitySourceId,
+	BotAutonomyTrack,
+	BotBriefingRating,
+	BotBriefingTier,
 	BotConnectorActionInput,
+	BotDeferredApprovalStatus,
+	BotHumanRequestStatus,
 	BotMemoryKind,
 	BotMemoryScope,
 	BotMigrationBundle,
 	BotMigrationImportOptions,
+	BotOpenLoopKind,
+	BotOpenLoopStatus,
+	BotQuietHours,
+	BotRoutineTrack,
+	BotTrustZone,
 } from "../../shared/bot-protocol";
 import { nextFireAfter, validateRoutineSchedule } from "../../shared/schedule";
+import type { ChannelConfig } from "./channels/types";
 import type {
 	BotActMode,
 	BotApprovalMode,
@@ -24,7 +36,7 @@ import type {
 	UpdateGroupInput,
 } from "./protocol";
 import { type BotRuntime, wrapRoutinePrompt } from "./runtime";
-import type { BotStore } from "./store";
+import type { BotStore, UpdateExecutiveSettingsInput } from "./store";
 import {
 	MAX_FILE_BODY_BYTES,
 	MAX_JSON_BODY_BYTES,
@@ -41,6 +53,7 @@ interface EventSocket {
 	afterSeq?: number;
 	botId?: string;
 	vnc?: boolean;
+	companion?: boolean;
 	readOnly?: boolean;
 	rfbFilter?: RfbReadOnlyFilter;
 	pendingRemote?: Array<string | Buffer | Uint8Array>;
@@ -83,14 +96,35 @@ const VNC_STATIC_PATH = /^(?:app\/|core\/|vendor\/|styles\/|images\/|favicon\.ic
 const ALLOWED_APPROVAL_MODES = new Set<BotApprovalMode>([
 	"inherit",
 	"smart-auto",
+	"executive-auto",
 	"ask",
 	"workspace-auto",
 	"full-auto",
 ]);
-const ALLOWED_GLOBAL_APPROVAL_POLICIES = new Set<BotGlobalApprovalPolicy>(["smart-auto", "full-auto", "ask"]);
+const ALLOWED_GLOBAL_APPROVAL_POLICIES = new Set<BotGlobalApprovalPolicy>([
+	"smart-auto",
+	"executive-auto",
+	"full-auto",
+	"ask",
+]);
 const ALLOWED_ACT_MODES = new Set<BotActMode>(["auto", "on", "off"]);
 const ALLOWED_TAKEOVER_POLICIES = new Set<BotComputerTakeover>(["fallback", "foreground", "always", "refuse"]);
 const ALLOWED_CONTAINER_PROFILES = new Set<BotContainerProfile>(["desktop", "headless"]);
+const ALLOWED_TRUST_ZONES = new Set<BotTrustZone>(["privileged", "quarantined"]);
+const ALLOWED_AUTONOMY_TRACKS = new Set<BotAutonomyTrack>(["standard", "executive"]);
+const ALLOWED_ROUTINE_TRACKS = new Set<BotRoutineTrack>([
+	"heartbeat",
+	"sleep_dream",
+	"proactive_exec",
+	"weekly_evolution",
+	"custom",
+]);
+const ALLOWED_BACKGROUND_TRACKS = new Set<Exclude<BotRoutineTrack, "custom">>([
+	"heartbeat",
+	"sleep_dream",
+	"proactive_exec",
+	"weekly_evolution",
+]);
 const MAX_APPROVAL_TIMEOUT_SEC = 86_400;
 const MIN_APPROVAL_TIMEOUT_SEC = 30;
 const DEFAULT_APPROVAL_TIMEOUT_SEC = 600;
@@ -109,6 +143,9 @@ export const HOST_CAPABILITIES = [
 	"migration-import",
 	"seed-merge-v2",
 	"migration-ecosystem-v2",
+	"executive-chief",
+	"companion-bridge",
+	"channels",
 ] as const;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -199,6 +236,9 @@ function validateBotCapabilityFields(
 	| "containerMemoryMb"
 	| "dailyBudgetUsd"
 	| "maxRunCostUsd"
+	| "trustZone"
+	| "quietHours"
+	| "autonomyTrack"
 > {
 	const result: Pick<
 		UpdateBotInput,
@@ -213,6 +253,9 @@ function validateBotCapabilityFields(
 		| "containerMemoryMb"
 		| "dailyBudgetUsd"
 		| "maxRunCostUsd"
+		| "trustZone"
+		| "quietHours"
+		| "autonomyTrack"
 	> = {};
 	if (record.approvalMode !== undefined) {
 		if (
@@ -314,6 +357,42 @@ function validateBotCapabilityFields(
 		} else {
 			result.maxRunCostUsd = record.maxRunCostUsd > 0 ? record.maxRunCostUsd : null;
 		}
+	}
+	if (record.trustZone !== undefined) {
+		if (typeof record.trustZone !== "string" || !ALLOWED_TRUST_ZONES.has(record.trustZone as BotTrustZone)) {
+			throw new RequestBodyError("Invalid trustZone.", 400);
+		}
+		result.trustZone = record.trustZone as BotTrustZone;
+	}
+	if (record.autonomyTrack !== undefined) {
+		if (
+			typeof record.autonomyTrack !== "string" ||
+			!ALLOWED_AUTONOMY_TRACKS.has(record.autonomyTrack as BotAutonomyTrack)
+		) {
+			throw new RequestBodyError("Invalid autonomyTrack.", 400);
+		}
+		result.autonomyTrack = record.autonomyTrack as BotAutonomyTrack;
+	}
+	if (record.quietHours !== undefined) {
+		if (!isPlainRecord(record.quietHours)) {
+			throw new RequestBodyError("quietHours must be an object.", 400);
+		}
+		const qh = record.quietHours;
+		if (
+			typeof qh.enabled !== "boolean" ||
+			typeof qh.startHour !== "number" ||
+			!Number.isFinite(qh.startHour) ||
+			typeof qh.endHour !== "number" ||
+			!Number.isFinite(qh.endHour)
+		) {
+			throw new RequestBodyError("quietHours requires enabled, startHour, and endHour.", 400);
+		}
+		result.quietHours = {
+			enabled: qh.enabled,
+			startHour: Math.max(0, Math.min(23, Math.floor(qh.startHour))),
+			endHour: Math.max(0, Math.min(23, Math.floor(qh.endHour))),
+			...(typeof qh.timezone === "string" && qh.timezone.trim() ? { timezone: qh.timezone.trim() } : {}),
+		} as BotQuietHours;
 	}
 	return result;
 }
@@ -502,6 +581,7 @@ export class BotHostServer {
 	readonly #eventTickets = new Map<string, { tokenId: string; expiresAt: number }>();
 	readonly #eventSockets = new Set<ServerWebSocket<EventSocket>>();
 	readonly #vncSockets = new Set<ServerWebSocket<EventSocket>>();
+	readonly #companionSockets = new Set<ServerWebSocket<EventSocket>>();
 	readonly #consumedVncWsTickets = new Map<string, number>();
 	readonly #vncTicketOwners = new Map<string, { tokenId: string; expiresAt: number }>();
 	readonly #recentVncAccess = new Map<string, number>();
@@ -568,6 +648,15 @@ export class BotHostServer {
 			}
 		}
 		for (const socket of this.#vncSockets) {
+			if (socket.data.tokenId === tokenId) {
+				try {
+					socket.close(4001, "Token revoked");
+				} catch {
+					// ignore
+				}
+			}
+		}
+		for (const socket of this.#companionSockets) {
 			if (socket.data.tokenId === tokenId) {
 				try {
 					socket.close(4001, "Token revoked");
@@ -667,7 +756,7 @@ export class BotHostServer {
 					return respond(
 						new Response(null, {
 							headers: {
-								"access-control-allow-methods": "GET, POST, PATCH, DELETE, OPTIONS",
+								"access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
 								"access-control-allow-headers": "authorization, content-type",
 							},
 						}),
@@ -832,6 +921,25 @@ export class BotHostServer {
 					const issued = this.#store.issueApiToken(deviceName, now);
 					return respond(json({ token: issued.token, tokenId: issued.id }));
 				}
+				if (url.pathname === "/api/companion-bridge" && request.method === "GET") {
+					const authHeader = request.headers.get("authorization") ?? "";
+					const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+					const queryToken = url.searchParams.get("token")?.trim() ?? "";
+					const token = bearer || queryToken;
+					const auth = token ? this.#store.verifyApiToken(token) : null;
+					if (!auth) return respond(error("Unauthorized.", 401));
+					if (!this.#runtime.companionHub) {
+						return respond(error("Companion bridge is unavailable.", 501));
+					}
+					if (
+						server.upgrade(request, {
+							data: { companion: true, tokenId: auth.id },
+							headers: upgradeHeaders,
+						})
+					)
+						return;
+					return respond(error("WebSocket upgrade failed.", 500));
+				}
 				if (url.pathname === "/api/events" && request.method === "GET") {
 					const ticket = url.searchParams.get("ticket") ?? "";
 					const entry = this.#eventTickets.get(ticket);
@@ -981,6 +1089,11 @@ export class BotHostServer {
 			},
 			websocket: {
 				open: socket => {
+					if (socket.data.companion) {
+						this.#companionSockets.add(socket);
+						this.#runtime.companionHub?.attachSocket(socket);
+						return;
+					}
 					if (socket.data.botId) {
 						this.#vncSockets.add(socket);
 						void this.#openVnc(socket);
@@ -1016,6 +1129,11 @@ export class BotHostServer {
 					socket.data.pingTimer = pingTimer;
 				},
 				close: socket => {
+					if (socket.data.companion) {
+						this.#companionSockets.delete(socket);
+						this.#runtime.companionHub?.handleClose(socket);
+						return;
+					}
 					this.#eventSockets.delete(socket);
 					this.#vncSockets.delete(socket);
 					if (socket.data.pingTimer) {
@@ -1025,6 +1143,10 @@ export class BotHostServer {
 					socket.data.remote?.close();
 				},
 				message: (socket, message) => {
+					if (socket.data.companion) {
+						void this.#runtime.companionHub?.handleMessage(socket, message);
+						return;
+					}
 					let outbound: string | Buffer | Uint8Array = message;
 					if (socket.data.readOnly) {
 						const filter = socket.data.rfbFilter ?? new RfbReadOnlyFilter();
@@ -1099,11 +1221,19 @@ export class BotHostServer {
 				// ignore
 			}
 		}
+		for (const socket of this.#companionSockets) {
+			try {
+				socket.close(1001, "Server stopping");
+			} catch {
+				// ignore
+			}
+		}
 		this.#server?.stop(true);
 		this.#server = null;
 		this.#eventTickets.clear();
 		this.#eventSockets.clear();
 		this.#vncSockets.clear();
+		this.#companionSockets.clear();
 		this.#vncTicketOwners.clear();
 		this.#consumedVncWsTickets.clear();
 		this.#recentVncAccess.clear();
@@ -1229,6 +1359,16 @@ export class BotHostServer {
 					latestSeq: this.#runtime.events.latestSeq,
 					dailyRoutineRunsByBot: this.#store.getDailyRoutineCountsByBot(Date.now() - 24 * 60 * 60_000),
 					dailyCostByBot: this.#store.getDailyCostByBot(startOfTodayMs()),
+					briefings: this.#store.listBriefings({ limit: 50 }),
+					openLoops: this.#store.listOpenLoops({ limit: 100 }),
+					deferredApprovals: this.#store.listDeferredApprovals({ limit: 100 }),
+					humanRequests:
+						typeof this.#runtime.listHumanRequests === "function"
+							? this.#runtime.listHumanRequests({ limit: 100 })
+							: this.#store.listHumanRequests({ limit: 100 }),
+					companionNodes:
+						typeof this.#runtime.listCompanionNodes === "function" ? this.#runtime.listCompanionNodes() : [],
+					executiveSettings: this.#store.getExecutiveSettings(),
 					hostVersion: HOST_PROTOCOL_VERSION,
 					hostBackend: this.#runtime.hostBackend ?? "docker",
 					hostPlatform: this.#runtime.hostPlatform ?? process.platform,
@@ -1323,6 +1463,18 @@ export class BotHostServer {
 				if (route.length === 3 && route[2] === "reset-session" && request.method === "POST") {
 					await this.#runtime.resetSession(botId);
 					return json({ ok: true });
+				}
+				if (route.length === 3 && route[2] === "trigger-track" && request.method === "POST") {
+					const body = await readJsonRecord(request);
+					const track = typeof body.track === "string" ? body.track.trim() : "";
+					if (!ALLOWED_BACKGROUND_TRACKS.has(track as Exclude<BotRoutineTrack, "custom">)) {
+						return error("track must be heartbeat, sleep_dream, proactive_exec, or weekly_evolution.", 400);
+					}
+					const run = await this.#runtime.triggerBackgroundTrack(
+						botId,
+						track as Exclude<BotRoutineTrack, "custom">,
+					);
+					return json({ ok: true, runId: run.id, run }, 201);
 				}
 				if (route.length === 3 && route[2] === "logs" && request.method === "GET") {
 					const rawLimit = Number(url.searchParams.get("limit") ?? 200);
@@ -1484,6 +1636,12 @@ export class BotHostServer {
 							...(body.misfirePolicy === "skip" || body.misfirePolicy === "fire_once"
 								? { misfirePolicy: body.misfirePolicy }
 								: {}),
+							...(typeof body.track === "string" && ALLOWED_ROUTINE_TRACKS.has(body.track as BotRoutineTrack)
+								? { track: body.track as BotRoutineTrack }
+								: {}),
+							...(typeof body.ownerBotId === "string" && body.ownerBotId.trim()
+								? { ownerBotId: body.ownerBotId.trim() }
+								: {}),
 						};
 						const routine = this.#store.createRoutine(routineInput, check.nextRunAt);
 						this.#runtime.events.emit({ type: "routine.updated", routine });
@@ -1600,6 +1758,12 @@ export class BotHostServer {
 						...(body.misfirePolicy === "skip" || body.misfirePolicy === "fire_once"
 							? { misfirePolicy: body.misfirePolicy }
 							: {}),
+						...(typeof body.track === "string" && ALLOWED_ROUTINE_TRACKS.has(body.track as BotRoutineTrack)
+							? { track: body.track as BotRoutineTrack }
+							: {}),
+						...(typeof body.ownerBotId === "string" && body.ownerBotId.trim()
+							? { ownerBotId: body.ownerBotId.trim() }
+							: {}),
 						...(shouldRecomputeNext ? { nextRunAt } : {}),
 					});
 					if (updated) {
@@ -1676,6 +1840,18 @@ export class BotHostServer {
 			}
 			if (route.length === 1 && route[0] === "runs" && request.method === "GET")
 				return json({ runs: this.#store.listRuns() });
+			if (route.length === 1 && route[0] === "usage-runs" && request.method === "GET") {
+				const rawSince = url.searchParams.get("sinceMs");
+				const parsedSince = rawSince !== null ? Number(rawSince) : Number.NaN;
+				const sinceMs = Number.isFinite(parsedSince) && parsedSince > 0 ? parsedSince : undefined;
+				const rawLimit = Number(url.searchParams.get("limit") ?? 10_000);
+				const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(25_000, Math.round(rawLimit))) : 10_000;
+				const runs =
+					typeof this.#runtime.listUsageRuns === "function"
+						? this.#runtime.listUsageRuns({ ...(sinceMs !== undefined ? { sinceMs } : {}), limit })
+						: this.#store.listUsageRuns(sinceMs, limit);
+				return json({ runs });
+			}
 			if (
 				route.length === 3 &&
 				route[0] === "runs" &&
@@ -1949,6 +2125,544 @@ export class BotHostServer {
 						const res = this.#runtime.deleteMemory(memId);
 						return res.ok ? json({ ok: true }) : error("Memory not found.", 404);
 					}
+				}
+			}
+			// ---- Executive Chief of Staff Routes ----
+			if (route[0] === "briefings") {
+				if (route.length === 1 && request.method === "GET") {
+					const botId = url.searchParams.get("botId") ?? undefined;
+					const rawTier = url.searchParams.get("tier");
+					const parsedTiers = rawTier
+						? rawTier
+								.split(",")
+								.map(t => t.trim())
+								.filter(
+									(t): t is BotBriefingTier =>
+										t === "silent_log" || t === "digest" || t === "proactive" || t === "urgent",
+								)
+						: [];
+					const tier: BotBriefingTier | BotBriefingTier[] | undefined =
+						parsedTiers.length === 1 ? parsedTiers[0] : parsedTiers.length > 1 ? parsedTiers : undefined;
+					const unreadOnly =
+						url.searchParams.get("unreadOnly") === "1" || url.searchParams.get("unreadOnly") === "true";
+					const rawSinceMs = url.searchParams.get("sinceMs");
+					const parsedSinceMs = rawSinceMs !== null ? Number(rawSinceMs) : Number.NaN;
+					const sinceMs = Number.isFinite(parsedSinceMs) && parsedSinceMs > 0 ? parsedSinceMs : undefined;
+					const rawLimit = Number(url.searchParams.get("limit") ?? 50);
+					const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.round(rawLimit))) : 50;
+					return json({
+						briefings: this.#runtime.listBriefings({
+							...(botId ? { botId } : {}),
+							...(tier ? { tier } : {}),
+							...(unreadOnly ? { unreadOnly: true } : {}),
+							...(sinceMs !== undefined ? { sinceMs } : {}),
+							limit,
+						}),
+					});
+				}
+				if (route[1]) {
+					const briefingId = route[1];
+					if (route.length === 3 && route[2] === "read" && request.method === "POST") {
+						const briefing = this.#runtime.markBriefingRead(briefingId);
+						return briefing ? json({ briefing }) : error("Briefing not found.", 404);
+					}
+					if (route.length === 3 && route[2] === "rate" && request.method === "POST") {
+						const body = await readJsonRecord(request);
+						const rating = body.rating;
+						if (rating !== -1 && rating !== 0 && rating !== 1) {
+							return error("rating must be -1, 0, or 1.", 400);
+						}
+						const briefing = this.#runtime.rateBriefing(briefingId, rating as BotBriefingRating);
+						return briefing ? json({ briefing }) : error("Briefing not found.", 404);
+					}
+					if (route.length === 3 && route[2] === "signal" && request.method === "POST") {
+						const body = await readJsonRecord(request);
+						if (body.signal !== "replied" && body.signal !== "dismissed") {
+							return error("signal must be 'replied' or 'dismissed'.", 400);
+						}
+						const briefing = this.#runtime.recordBriefingSignal(briefingId, body.signal);
+						return briefing ? json({ briefing }) : error("Briefing not found.", 404);
+					}
+					if (route.length === 3 && route[2] === "curate" && request.method === "POST") {
+						const body = await readJsonRecord(request);
+						const followup = typeof body.followup === "string" ? body.followup : "";
+						const result = await this.#runtime.curateBriefingFollowup(briefingId, followup);
+						return result ? json(result) : error("Briefing not found.", 404);
+					}
+					if (route.length === 3 && route[2] === "audio" && request.method === "POST") {
+						try {
+							const briefing = await this.#runtime.generateBriefingAudio(briefingId);
+							return briefing ? json({ briefing }) : error("Briefing not found.", 404);
+						} catch (cause) {
+							const msg = cause instanceof Error ? cause.message : String(cause);
+							const code =
+								cause && typeof cause === "object" && "code" in cause
+									? (cause as { code?: unknown }).code
+									: undefined;
+							if (code === "tts_unavailable" || /tts_unavailable|Local TTS model is unavailable/i.test(msg)) {
+								return error(msg, 503);
+							}
+							throw cause;
+						}
+					}
+					if (
+						route.length === 4 &&
+						route[2] === "speculative" &&
+						route[3] === "merge" &&
+						request.method === "POST"
+					) {
+						if (!this.#runtime.getBriefing(briefingId)) return error("Briefing not found.", 404);
+						try {
+							return json(await this.#runtime.mergeSpeculativeBranch(briefingId));
+						} catch (cause) {
+							return error(cause instanceof Error ? cause.message : String(cause), 400);
+						}
+					}
+					if (
+						route.length === 4 &&
+						route[2] === "speculative" &&
+						route[3] === "discard" &&
+						request.method === "POST"
+					) {
+						if (!this.#runtime.getBriefing(briefingId)) return error("Briefing not found.", 404);
+						try {
+							return json(await this.#runtime.discardSpeculativeBranch(briefingId));
+						} catch (cause) {
+							return error(cause instanceof Error ? cause.message : String(cause), 400);
+						}
+					}
+				}
+			}
+			if (route[0] === "open-loops") {
+				if (route.length === 1 && request.method === "GET") {
+					const botId = url.searchParams.get("botId") ?? undefined;
+					const rawStatus = url.searchParams.get("status");
+					const parsedStatuses = rawStatus
+						? rawStatus
+								.split(",")
+								.map(s => s.trim())
+								.filter(
+									(s): s is BotOpenLoopStatus =>
+										s === "active" || s === "snoozed" || s === "resolved" || s === "dismissed",
+								)
+						: [];
+					const status: BotOpenLoopStatus | BotOpenLoopStatus[] | undefined =
+						parsedStatuses.length === 1
+							? parsedStatuses[0]
+							: parsedStatuses.length > 1
+								? parsedStatuses
+								: undefined;
+					const rawKind = url.searchParams.get("kind");
+					const kind: BotOpenLoopKind | undefined =
+						rawKind === "interest_watch" ||
+						rawKind === "project_followup" ||
+						rawKind === "research_idea" ||
+						rawKind === "commitment" ||
+						rawKind === "waiting_on"
+							? rawKind
+							: undefined;
+					const rawLimit = Number(url.searchParams.get("limit") ?? 100);
+					const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.round(rawLimit))) : 100;
+					return json({
+						loops: this.#runtime.listOpenLoops({
+							...(botId ? { botId } : {}),
+							...(status ? { status } : {}),
+							...(kind ? { kind } : {}),
+							limit,
+						}),
+					});
+				}
+				if (route.length === 1 && request.method === "POST") {
+					const body = await readJsonRecord(request);
+					const topic = typeof body.topic === "string" ? body.topic.trim() : "";
+					if (!topic) return error("topic is required.", 400);
+					const botId =
+						typeof body.botId === "string" && body.botId.trim()
+							? body.botId.trim()
+							: this.#store.ensureChiefBot().id;
+					const loop = await this.#runtime.createOpenLoop({
+						botId,
+						topic,
+						...(typeof body.kind === "string" ? { kind: body.kind as BotOpenLoopKind } : {}),
+						...(typeof body.summary === "string" ? { summary: body.summary } : {}),
+						...(typeof body.whyItMatters === "string" ? { whyItMatters: body.whyItMatters } : {}),
+						...(typeof body.status === "string" ? { status: body.status as BotOpenLoopStatus } : {}),
+						...(typeof body.checkIntervalMin === "number" ? { checkIntervalMin: body.checkIntervalMin } : {}),
+						...(typeof body.ownerBotId === "string" || body.ownerBotId === null
+							? { ownerBotId: body.ownerBotId }
+							: {}),
+						...(typeof body.sourceRef === "string" || body.sourceRef === null
+							? { sourceRef: body.sourceRef }
+							: {}),
+						...(typeof body.salience === "number" ? { salience: body.salience } : {}),
+					});
+					return json({ loop }, 201);
+				}
+				if (route.length === 2 && route[1] && request.method === "PATCH") {
+					const body = await readJsonRecord(request);
+					const loop = await this.#runtime.updateOpenLoop(route[1], {
+						...(typeof body.topic === "string" ? { topic: body.topic } : {}),
+						...(typeof body.kind === "string" ? { kind: body.kind as BotOpenLoopKind } : {}),
+						...(typeof body.summary === "string" ? { summary: body.summary } : {}),
+						...(typeof body.whyItMatters === "string" ? { whyItMatters: body.whyItMatters } : {}),
+						...(typeof body.status === "string" ? { status: body.status as BotOpenLoopStatus } : {}),
+						...(typeof body.checkIntervalMin === "number" ? { checkIntervalMin: body.checkIntervalMin } : {}),
+						...(typeof body.nextCheckAt === "number" || body.nextCheckAt === null
+							? { nextCheckAt: body.nextCheckAt }
+							: {}),
+						...(typeof body.lastSnapshot === "string" || body.lastSnapshot === null
+							? { lastSnapshot: body.lastSnapshot }
+							: {}),
+						...(typeof body.ownerBotId === "string" || body.ownerBotId === null
+							? { ownerBotId: body.ownerBotId }
+							: {}),
+						...(typeof body.sourceRef === "string" || body.sourceRef === null
+							? { sourceRef: body.sourceRef }
+							: {}),
+						...(typeof body.salience === "number" ? { salience: body.salience } : {}),
+					});
+					return loop ? json({ loop }) : error("Open loop not found.", 404);
+				}
+			}
+			if (route[0] === "deferred-approvals") {
+				if (route.length === 1 && request.method === "GET") {
+					const botId = url.searchParams.get("botId") ?? undefined;
+					const rawStatus = url.searchParams.get("status");
+					const parsedStatuses = rawStatus
+						? rawStatus
+								.split(",")
+								.map(s => s.trim())
+								.filter(
+									(s): s is BotDeferredApprovalStatus =>
+										s === "pending" || s === "approved" || s === "rejected" || s === "expired",
+								)
+						: [];
+					const status: BotDeferredApprovalStatus | BotDeferredApprovalStatus[] | undefined =
+						parsedStatuses.length === 1
+							? parsedStatuses[0]
+							: parsedStatuses.length > 1
+								? parsedStatuses
+								: undefined;
+					const rawLimit = Number(url.searchParams.get("limit") ?? 100);
+					const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.round(rawLimit))) : 100;
+					return json({
+						approvals: this.#runtime.listDeferredApprovals({
+							...(botId ? { botId } : {}),
+							...(status ? { status } : {}),
+							limit,
+						}),
+					});
+				}
+				if (route.length === 3 && route[1] && route[2] === "resolve" && request.method === "POST") {
+					const body = await readJsonRecord(request);
+					let nextStatus: Exclude<BotDeferredApprovalStatus, "pending">;
+					if (body.status === "approved" || body.status === "rejected" || body.status === "expired") {
+						nextStatus = body.status;
+					} else if (typeof body.approved === "boolean") {
+						nextStatus = body.approved ? "approved" : "rejected";
+					} else {
+						return error("status ('approved'|'rejected'|'expired') or approved boolean is required.", 400);
+					}
+					const note =
+						typeof body.note === "string"
+							? body.note
+							: typeof body.resolutionNote === "string"
+								? body.resolutionNote
+								: undefined;
+					const result = await this.#runtime.resolveDeferredApproval(route[1], nextStatus, note);
+					if (!result.approval) return error("Deferred approval not found.", 404);
+					return json({
+						ok: result.ok,
+						approval: result.approval,
+						deferred: result.approval,
+						...(result.output !== undefined ? { output: result.output } : {}),
+						...(result.error !== undefined ? { error: result.error } : {}),
+					});
+				}
+			}
+			if (route[0] === "human-requests") {
+				if (route.length === 1 && request.method === "GET") {
+					const botId = url.searchParams.get("botId")?.trim() || undefined;
+					const rawStatus = url.searchParams.get("status");
+					const parsedStatuses = rawStatus
+						? rawStatus
+								.split(",")
+								.map(s => s.trim())
+								.filter(
+									(s): s is BotHumanRequestStatus =>
+										s === "pending" || s === "fulfilled" || s === "declined" || s === "expired",
+								)
+						: [];
+					const status: BotHumanRequestStatus | BotHumanRequestStatus[] | undefined =
+						parsedStatuses.length === 1
+							? parsedStatuses[0]
+							: parsedStatuses.length > 1
+								? parsedStatuses
+								: undefined;
+					const rawLimit = Number(url.searchParams.get("limit") ?? 100);
+					const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.round(rawLimit))) : 100;
+					return json({
+						requests: this.#runtime.listHumanRequests({
+							...(botId ? { botId } : {}),
+							...(status ? { status } : {}),
+							limit,
+						}),
+					});
+				}
+				if (route.length === 3 && route[1] && route[2] === "fulfill" && request.method === "POST") {
+					const body = await readOptionalJsonRecord(request);
+					if (body.secretValue !== undefined && typeof body.secretValue !== "string") {
+						return json({ ok: false, request: null, error: "secretValue must be a string." }, 400);
+					}
+					if (body.note !== undefined && typeof body.note !== "string") {
+						return json({ ok: false, request: null, error: "note must be a string." }, 400);
+					}
+					const result = await this.#runtime.fulfillHumanRequest(route[1], {
+						...(typeof body.secretValue === "string" ? { secretValue: body.secretValue } : {}),
+						...(typeof body.note === "string" ? { note: body.note } : {}),
+					});
+					const status = result.ok ? 200 : result.request === null ? 404 : 400;
+					return json(
+						{
+							ok: result.ok,
+							request: result.request,
+							...(result.resumedRunId !== undefined ? { resumedRunId: result.resumedRunId } : {}),
+							...(result.error !== undefined ? { error: result.error } : {}),
+						},
+						status,
+					);
+				}
+				if (route.length === 3 && route[1] && route[2] === "decline" && request.method === "POST") {
+					const body = await readOptionalJsonRecord(request);
+					if (body.note !== undefined && typeof body.note !== "string") {
+						return json({ ok: false, request: null, error: "note must be a string." }, 400);
+					}
+					const result = await this.#runtime.declineHumanRequest(
+						route[1],
+						typeof body.note === "string" ? body.note : undefined,
+					);
+					const status = result.ok ? 200 : result.request === null ? 404 : 400;
+					return json(
+						{
+							ok: result.ok,
+							request: result.request,
+							...(result.error !== undefined ? { error: result.error } : {}),
+						},
+						status,
+					);
+				}
+			}
+			if (route[0] === "vault" && route[1] === "secrets") {
+				if (route.length === 2 && request.method === "GET") {
+					return json({ secrets: await this.#runtime.listVaultSecrets() });
+				}
+				if (route.length === 2 && request.method === "POST") {
+					const body = await readJsonRecord(request);
+					const keyName = typeof body.keyName === "string" ? body.keyName.trim() : "";
+					const value = typeof body.value === "string" ? body.value : "";
+					if (!keyName || value.length === 0) {
+						return json({ ok: false, error: "keyName and non-empty value are required." }, 400);
+					}
+					if (body.description !== undefined && typeof body.description !== "string") {
+						return json({ ok: false, error: "description must be a string." }, 400);
+					}
+					if (body.scope !== undefined && typeof body.scope !== "string") {
+						return json({ ok: false, error: "scope must be a string." }, 400);
+					}
+					const result = await this.#runtime.setVaultSecret(keyName, value, {
+						...(typeof body.description === "string" ? { description: body.description } : {}),
+						...(typeof body.scope === "string" ? { scope: body.scope } : {}),
+					});
+					return json(
+						{
+							ok: result.ok,
+							...(result.secret !== undefined ? { secret: result.secret } : {}),
+							...(result.error !== undefined ? { error: result.error } : {}),
+						},
+						result.ok ? 200 : 400,
+					);
+				}
+				if (route.length === 3 && route[2] && request.method === "DELETE") {
+					let keyName: string;
+					try {
+						keyName = decodeURIComponent(route[2]);
+					} catch {
+						return json({ ok: false, deleted: false, error: "Invalid keyName encoding." }, 400);
+					}
+					const result = await this.#runtime.deleteVaultSecret(keyName);
+					return json(
+						{
+							ok: result.ok,
+							deleted: result.deleted,
+							...(result.error !== undefined ? { error: result.error } : {}),
+						},
+						result.ok ? 200 : 400,
+					);
+				}
+			}
+			if (route[0] === "brain") {
+				if (route.length === 2 && route[1] === "files" && request.method === "GET") {
+					return json({ files: await this.#runtime.listBrainFiles() });
+				}
+				if (route.length === 2 && route[1] === "file") {
+					if (request.method === "GET") {
+						const filePath = url.searchParams.get("path") ?? "";
+						if (!filePath.trim()) return error("path query parameter is required.", 400);
+						try {
+							const file = await this.#runtime.readBrainFile(filePath);
+							return file ? json(file) : error("Brain file not found.", 404);
+						} catch (cause) {
+							const msg = cause instanceof Error ? cause.message : String(cause);
+							return error(msg, 400);
+						}
+					}
+					if (request.method === "PUT") {
+						const body = await readJsonRecord(request);
+						const filePath = typeof body.path === "string" ? body.path.trim() : "";
+						if (!filePath || typeof body.content !== "string") {
+							return error("path and content are required.", 400);
+						}
+						try {
+							const res = await this.#runtime.writeBrainFile(filePath, body.content, {
+								actor: typeof body.actor === "string" ? body.actor : "user",
+								commitMessage: typeof body.commitMessage === "string" ? body.commitMessage : undefined,
+								allowProtectedSoul: body.allowProtectedSoul === true || body.allowSoulEdit === true,
+							});
+							return json({ ok: true, ...res });
+						} catch (cause) {
+							const msg = cause instanceof Error ? cause.message : String(cause);
+							const status = /protected|quarantined/i.test(msg) ? 403 : 400;
+							return error(msg, status);
+						}
+					}
+				}
+				if (route.length === 2 && route[1] === "commits" && request.method === "GET") {
+					const rawLimit = Number(url.searchParams.get("limit") ?? 30);
+					const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.round(rawLimit))) : 30;
+					return json({ commits: await this.#runtime.listBrainCommits(limit) });
+				}
+				if (route.length === 3 && route[1] === "diff" && route[2] && request.method === "GET") {
+					try {
+						const sha = route[2];
+						const diff = await this.#runtime.diffBrainCommit(sha);
+						return json({ sha, diff });
+					} catch (cause) {
+						return error(cause instanceof Error ? cause.message : String(cause), 400);
+					}
+				}
+				if (route.length === 3 && route[1] === "revert" && route[2] && request.method === "POST") {
+					try {
+						const sha = route[2];
+						const res = await this.#runtime.revertBrainCommit(sha);
+						return json({ ok: true, ...res });
+					} catch (cause) {
+						return error(cause instanceof Error ? cause.message : String(cause), 400);
+					}
+				}
+			}
+			if (route.length === 1 && route[0] === "executive-settings") {
+				if (request.method === "GET") {
+					return json({ settings: this.#runtime.getExecutiveSettings() });
+				}
+				if (request.method === "PUT") {
+					const body = await readJsonRecord(request);
+					const settings = await this.#runtime.updateExecutiveSettings(
+						body as unknown as UpdateExecutiveSettingsInput,
+					);
+					return json({ settings });
+				}
+			}
+			if (route[0] === "activity" && route.length === 2) {
+				if (route[1] === "health" && request.method === "GET") {
+					return json({ sources: await this.#runtime.getActivityHealth() });
+				}
+				if (route[1] === "digest" && request.method === "GET") {
+					const since = url.searchParams.get("since")?.trim() || undefined;
+					const rawSources = url.searchParams.get("sources");
+					const sources = rawSources
+						? rawSources
+								.split(",")
+								.map(s => s.trim())
+								.filter((s): s is ActivitySourceId => Boolean(s))
+						: undefined;
+					const rawLimit = url.searchParams.get("limitPerSource") ?? url.searchParams.get("limit");
+					const parsedLimit = rawLimit !== null ? Number(rawLimit) : Number.NaN;
+					const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.round(parsedLimit) : undefined;
+					const botId = url.searchParams.get("botId")?.trim() || undefined;
+					const includeStats =
+						url.searchParams.get("includeStats") === "1" || url.searchParams.get("includeStats") === "true";
+					const digest = await this.#runtime.getActivityDigest({
+						...(since ? { since } : {}),
+						...(sources && sources.length > 0 ? { sources } : {}),
+						...(limit !== undefined ? { limit } : {}),
+						...(botId ? { botId } : {}),
+						includeStats,
+					});
+					return json({ digest });
+				}
+				if (route[1] === "digest" && request.method === "POST") {
+					const body = await readOptionalJsonRecord(request);
+					const rawLimit =
+						typeof body.limitPerSource === "number" && Number.isFinite(body.limitPerSource)
+							? body.limitPerSource
+							: typeof body.limit === "number" && Number.isFinite(body.limit)
+								? body.limit
+								: undefined;
+					const digest = await this.#runtime.getActivityDigest({
+						...(typeof body.since === "string" ? { since: body.since } : {}),
+						...(Array.isArray(body.sources)
+							? { sources: body.sources.filter((s): s is ActivitySourceId => typeof s === "string") }
+							: {}),
+						...(rawLimit !== undefined ? { limit: rawLimit } : {}),
+						...(typeof body.botId === "string" ? { botId: body.botId } : {}),
+						includeStats: body.includeStats === true,
+					});
+					return json({ digest });
+				}
+			}
+			if (route[0] === "companion" && route.length === 2) {
+				if (route[1] === "nodes" && request.method === "GET") {
+					return json({ nodes: this.#runtime.listCompanionNodes() });
+				}
+				if (route[1] === "sync" && request.method === "POST") {
+					const body = await readOptionalJsonRecord(request);
+					const report = await this.#runtime.syncCompanionNodes({
+						...(typeof body.nodeId === "string" && body.nodeId.trim() ? { nodeId: body.nodeId.trim() } : {}),
+						...(typeof body.sinceIso === "string" && body.sinceIso.trim()
+							? { sinceIso: body.sinceIso.trim() }
+							: {}),
+						...(body.direction === "pull" || body.direction === "push" || body.direction === "bidirectional"
+							? { direction: body.direction }
+							: {}),
+					});
+					return json({
+						ok: report.ok,
+						syncedAt: report.syncedAt,
+						syncedNodes: report.syncedNodes,
+						offlineNodes: report.offlineNodes,
+						memoriesPulled: report.memoriesPulled,
+						memoriesPushed: report.memoriesPushed,
+						memoriesSynced: report.memoriesSynced,
+						openLoopsPulled: report.openLoopsPulled,
+						openLoopsPushed: report.openLoopsPushed,
+						openLoopsSynced: report.openLoopsSynced,
+						brainFilesMerged: report.brainFilesMerged,
+						message: report.message,
+						...(report.error !== undefined ? { error: report.error } : {}),
+						errors: report.errors,
+					});
+				}
+			}
+			if (route[0] === "channels" && route.length === 2) {
+				if (route[1] === "status" && request.method === "GET") {
+					return json({ statuses: this.#runtime.getChannelsStatus() });
+				}
+				if (route[1] === "test" && request.method === "POST") {
+					const body = await readJsonRecord(request);
+					const result = await this.#runtime.testChannel(
+						body as unknown as ChannelConfig | { channelId?: string; id?: string },
+					);
+					return json(result);
 				}
 			}
 			return error("Not found.", 404);

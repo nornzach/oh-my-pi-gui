@@ -26,6 +26,7 @@ import type {
 	BotGlobalApprovalPolicy,
 	BotGroup,
 	BotProfile,
+	BotTrustZone,
 } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useLang, useT } from "../../lib/i18n";
@@ -52,6 +53,16 @@ function normalizeBotApprovalDraft(mode: BotApprovalMode | undefined): BotApprov
 	return mode;
 }
 
+function normalizeTrustZoneDraft(bot: Pick<BotProfile, "isMain" | "trustZone">): BotTrustZone {
+	if (bot.isMain) return "privileged";
+	return bot.trustZone === "quarantined" ? "quarantined" : "privileged";
+}
+
+function tWithFallback(t: (key: string) => string, key: string, fallback: string): string {
+	const resolved = t(key);
+	return resolved === key ? fallback : resolved;
+}
+
 function isBuiltInPresetInstructions(text: string): boolean {
 	const trimmed = text.trim();
 	if (!trimmed) return true;
@@ -62,7 +73,7 @@ function isBuiltInPresetInstructions(text: string): boolean {
 
 /**
  * Streamlined Bot & Group profile inspector.
- * Host/Docker/VPS setup lives in `HostSettingsModal`, Memory lives in its own drawer tab,
+ * Host/Docker/VPS setup lives in `HostSettingsModal`, Memory lives natively in chat (via `/memory` and conversation),
  * and low-frequency engineering knobs sit quietly under the collapsed `Advanced` section
  * with optimal defaults (plus conversational self-configuration via `configure_self`).
  */
@@ -104,6 +115,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	const [botColor, setBotColor] = useState("");
 	const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
 	const [botApprovalMode, setBotApprovalMode] = useState<BotApprovalMode>("inherit");
+	const [botTrustZone, setBotTrustZone] = useState<BotTrustZone>("privileged");
 	const [botComputerEnabled, setBotComputerEnabled] = useState(false);
 	const [botComputerTakeover, setBotComputerTakeover] = useState<BotComputerTakeover>("fallback");
 	const [botCrossInstance, setBotCrossInstance] = useState(false);
@@ -194,13 +206,14 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 			botColor !== (synced.avatarColor ?? AVATAR_COLORS[0] ?? "#4F7DF3") ||
 			draftModel !== (synced.model ?? "") ||
 			botApprovalMode !== normalizeBotApprovalDraft(synced.approvalMode) ||
+			(!synced.isMain && botTrustZone !== normalizeTrustZoneDraft(synced)) ||
 			botComputerEnabled !== Boolean(synced.computerEnabled) ||
 			botComputerTakeover !== (synced.computerTakeover ?? "fallback") ||
 			botCrossInstance !== Boolean(synced.crossInstance) ||
 			(isDockerHost && (botContainerProfile !== syncedProfile || botContainerQuota !== syncedQuota)) ||
 			botDailyBudgetUsd.trim() !== syncedDaily ||
 			botMaxRunCostUsd.trim() !== syncedMaxRun ||
-			botInstructions !== (synced.instructions ?? "")
+			(!synced.isMain && botInstructions !== (synced.instructions ?? ""))
 		);
 	}, [
 		activeBot,
@@ -210,6 +223,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		botColor,
 		botModel,
 		botApprovalMode,
+		botTrustZone,
 		botComputerEnabled,
 		botComputerTakeover,
 		botCrossInstance,
@@ -290,6 +304,16 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 						patched = { ...patched, approvalMode: activeBot.approvalMode };
 					} else if (botApprovalMode === nextApproval) {
 						patched = { ...patched, approvalMode: activeBot.approvalMode };
+					}
+				}
+				const nextTrustZone = normalizeTrustZoneDraft(activeBot);
+				const prevTrustZone = normalizeTrustZoneDraft(prevSynced);
+				if (nextTrustZone !== prevTrustZone) {
+					if (botTrustZone === prevTrustZone) {
+						setBotTrustZone(nextTrustZone);
+						patched = { ...patched, trustZone: activeBot.trustZone };
+					} else if (botTrustZone === nextTrustZone) {
+						patched = { ...patched, trustZone: activeBot.trustZone };
 					}
 				}
 				if (Boolean(activeBot.computerEnabled) !== Boolean(prevSynced.computerEnabled)) {
@@ -384,6 +408,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		setBotColor(activeBot.avatarColor ?? AVATAR_COLORS[0] ?? "#4F7DF3");
 		setBotModel(activeBot.model ?? "");
 		setBotApprovalMode(normalizeBotApprovalDraft(activeBot.approvalMode));
+		setBotTrustZone(normalizeTrustZoneDraft(activeBot));
 		setBotComputerEnabled(Boolean(activeBot.computerEnabled));
 		setBotComputerTakeover(activeBot.computerTakeover ?? "fallback");
 		setBotCrossInstance(Boolean(activeBot.crossInstance));
@@ -556,6 +581,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 				avatarColor: botColor,
 				model: resolvedModel,
 				approvalMode: botApprovalMode,
+				trustZone: activeBot.isMain ? "privileged" : botTrustZone,
 				computerEnabled: isDockerHost && botContainerProfile === "headless" ? false : botComputerEnabled,
 				computerTakeover: botComputerTakeover,
 				...(hostMode === "local" ? { crossInstance: botCrossInstance } : {}),
@@ -568,7 +594,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 							containerMemoryMb: Number(botContainerQuota.split("-")[1]) || undefined,
 						}
 					: {}),
-				instructions: botInstructions,
+				instructions: activeBot.isMain ? (activeBot.instructions ?? "") : botInstructions,
 			});
 			if (!mountedRef.current || activeBotIdRef.current !== targetBotId) return false;
 			if (updated) {
@@ -579,6 +605,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 				setBotColor(updated.avatarColor ?? AVATAR_COLORS[0] ?? "#4F7DF3");
 				setBotModel(updated.model ?? "");
 				setBotApprovalMode(normalizeBotApprovalDraft(updated.approvalMode));
+				setBotTrustZone(normalizeTrustZoneDraft(updated));
 				setBotComputerEnabled(Boolean(updated.computerEnabled));
 				setBotComputerTakeover(updated.computerTakeover ?? "fallback");
 				setBotCrossInstance(Boolean(updated.crossInstance));
@@ -846,58 +873,121 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 								>
 									<option value="inherit">{t("bots.approvalMode.inherit")}</option>
 									<option value="smart-auto">{t("bots.approvalMode.smartAuto")}</option>
+									<option value="executive-auto">{t("bots.approvalMode.executiveAuto")}</option>
 									<option value="full-auto">{t("bots.approvalMode.autoAll")}</option>
 									<option value="ask">{t("bots.approvalMode.ask")}</option>
 								</select>
 							</label>
 						</div>
 
-						{/* Instructions + Role Presets */}
-						<div className="flex flex-col gap-1.5 text-omp-xxs">
-							<div className="flex items-center justify-between gap-2">
-								<label htmlFor={`${fieldId}-bot-instructions`} className="font-medium text-(--omp-text)">
-									{t("bots.instructions")}
-								</label>
-								<button
-									type="button"
-									onClick={() => {
-										setPromptEditorTab("edit");
-										setPromptEditorOpen(true);
-									}}
-									className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-accent) hover:bg-(--omp-accent-dim)"
+						{/* CaMeL Trust Zone (worker bots only; hidden on Chief) */}
+						{!activeBot.isMain && (
+							<label className="flex min-w-0 flex-col gap-1 text-omp-xxs">
+								<span className="text-(--omp-muted)">
+									{tWithFallback(
+										t,
+										"bots.trustZone.label",
+										isZh ? "安全隔离区 (CaMeL)" : "Trust Zone (CaMeL)",
+									)}
+								</span>
+								<select
+									data-bot-trust-zone=""
+									value={botTrustZone}
+									onChange={event => setBotTrustZone(event.target.value as BotTrustZone)}
+									className="h-8 w-full min-w-0 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
 								>
-									<Maximize2 size={11} />
-									<span>{t("bots.prompt.expand")}</span>
-								</button>
-							</div>
-							<div className="flex flex-wrap gap-1" data-bot-role-presets="">
-								{BOT_ROLE_PRESETS.map(preset => (
-									<button
-										key={preset.id}
-										type="button"
-										title={presetTagline(preset)}
-										onClick={() => requestApplyPreset(preset)}
-										className="inline-flex items-center gap-1 rounded-full border border-(--omp-border-muted) px-2 py-0.5 text-omp-xxs text-(--omp-muted) transition-colors hover:border-(--omp-accent) hover:text-(--omp-accent)"
-									>
-										<Sparkles size={10} />
-										<span>{presetLabel(preset)}</span>
-									</button>
-								))}
-							</div>
-							<TextArea
-								id={`${fieldId}-bot-instructions`}
-								rows={5}
-								value={botInstructions}
-								placeholder={t("bots.instructionsPlaceholder")}
-								onChange={event => setBotInstructions(event.target.value)}
-								className="font-mono text-omp-xs leading-relaxed"
-							/>
-						</div>
+									<option value="privileged">
+										{tWithFallback(
+											t,
+											"bots.trustZone.privileged",
+											isZh ? "特权工作区 (privileged)" : "Privileged (full workspace)",
+										)}
+									</option>
+									<option value="quarantined">
+										{tWithFallback(
+											t,
+											"bots.trustZone.quarantined",
+											isZh ? "只读隔离区 (quarantined)" : "Quarantined (read-only research)",
+										)}
+									</option>
+								</select>
+							</label>
+						)}
 
-						<div className="omp-bot-surface-subtle flex items-start gap-2 rounded-xl px-2.5 py-2 text-omp-xxs text-(--omp-muted)">
-							<Sparkles size={12} className="mt-0.5 shrink-0 text-(--omp-accent)" />
-							<span className="leading-snug">{t("bots.settings.selfConfigHint")}</span>
-						</div>
+						{/* Chief self-evolving identity note vs. custom worker Instructions + Role Presets */}
+						{activeBot.isMain ? (
+							<>
+								{hostMode === "local" && activeBot.workDir && (
+									<div
+										data-chief-workdir=""
+										className="flex items-center justify-between gap-2 rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-1.5 text-omp-xxs"
+									>
+										<span className="shrink-0 text-(--omp-muted)">{t("bots.workspace")}</span>
+										<span
+											className="min-w-0 truncate font-mono text-(--omp-text-secondary)"
+											title={activeBot.workDir}
+										>
+											{activeBot.workDir.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~")}
+										</span>
+									</div>
+								)}
+								<div
+									data-chief-autonomous-note=""
+									className="omp-bot-surface-subtle flex items-start gap-2 rounded-xl px-2.5 py-2 text-omp-xxs text-(--omp-muted)"
+								>
+									<Sparkles size={12} className="mt-0.5 shrink-0 text-(--omp-accent)" />
+									<span className="leading-snug">{t("bots.settings.chiefAutonomousNote")}</span>
+								</div>
+							</>
+						) : (
+							<>
+								<div className="flex flex-col gap-1.5 text-omp-xxs">
+									<div className="flex items-center justify-between gap-2">
+										<label htmlFor={`${fieldId}-bot-instructions`} className="font-medium text-(--omp-text)">
+											{t("bots.instructions")}
+										</label>
+										<button
+											type="button"
+											onClick={() => {
+												setPromptEditorTab("edit");
+												setPromptEditorOpen(true);
+											}}
+											className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-accent) hover:bg-(--omp-accent-dim)"
+										>
+											<Maximize2 size={11} />
+											<span>{t("bots.prompt.expand")}</span>
+										</button>
+									</div>
+									<div className="flex flex-wrap gap-1" data-bot-role-presets="">
+										{BOT_ROLE_PRESETS.map(preset => (
+											<button
+												key={preset.id}
+												type="button"
+												title={presetTagline(preset)}
+												onClick={() => requestApplyPreset(preset)}
+												className="inline-flex items-center gap-1 rounded-full border border-(--omp-border-muted) px-2 py-0.5 text-omp-xxs text-(--omp-muted) transition-colors hover:border-(--omp-accent) hover:text-(--omp-accent)"
+											>
+												<Sparkles size={10} />
+												<span>{presetLabel(preset)}</span>
+											</button>
+										))}
+									</div>
+									<TextArea
+										id={`${fieldId}-bot-instructions`}
+										rows={5}
+										value={botInstructions}
+										placeholder={t("bots.instructionsPlaceholder")}
+										onChange={event => setBotInstructions(event.target.value)}
+										className="font-mono text-omp-xs leading-relaxed"
+									/>
+								</div>
+
+								<div className="omp-bot-surface-subtle flex items-start gap-2 rounded-xl px-2.5 py-2 text-omp-xxs text-(--omp-muted)">
+									<Sparkles size={12} className="mt-0.5 shrink-0 text-(--omp-accent)" />
+									<span className="leading-snug">{t("bots.settings.selfConfigHint")}</span>
+								</div>
+							</>
+						)}
 
 						<div className="flex items-center justify-between gap-2 pt-0.5">
 							<span title={activeBot.isMain ? t("bots.chiefCannotDelete") : undefined} className="inline-flex">
@@ -1247,6 +1337,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 							className="h-8 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) disabled:cursor-not-allowed disabled:opacity-50"
 						>
 							<option value="smart-auto">{t("bots.approvalMode.smartAuto")}</option>
+							<option value="executive-auto">{t("bots.approvalMode.executiveAuto")}</option>
 							<option value="full-auto">{t("bots.approvalMode.autoAll")}</option>
 							<option value="ask">{t("bots.approvalMode.ask")}</option>
 						</select>
@@ -1408,7 +1499,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 				/>
 			)}
 
-			{activeBot && (
+			{activeBot && !activeBot.isMain && (
 				<Modal
 					open={workspaceActive && promptEditorOpen}
 					onClose={() => setPromptEditorOpen(false)}

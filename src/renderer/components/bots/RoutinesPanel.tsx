@@ -142,7 +142,9 @@ export function RoutinesPanel({ bot, onClose }: { bot: BotProfile; onClose?: () 
 	const now = useMinuteTick(workspaceActive);
 
 	const routines = useMemo(() => {
-		const filtered = allRoutines.filter(routine => routine.botId === bot.id);
+		const filtered = allRoutines.filter(
+			routine => routine.botId === bot.id && !(routine.track && routine.track !== "custom"),
+		);
 		filtered.sort((a, b) => {
 			if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
 			return (a.nextRunAt ?? Number.MAX_SAFE_INTEGER) - (b.nextRunAt ?? Number.MAX_SAFE_INTEGER);

@@ -39,7 +39,10 @@ import { isHiddenBotStubMessage } from "../../../shared/bot-message-preview";
 import type {
 	BotApproval,
 	BotAttachment,
+	BotBriefing,
+	BotDeferredApproval,
 	BotDelegation,
+	BotHumanRequest,
 	BotMessage,
 	BotProfile,
 	BotRoutineProposal,
@@ -76,6 +79,11 @@ import { BotConnectorOAuthBar } from "./BotConnectorCard";
 import { BotConnectorPopover } from "./BotConnectorPopover";
 import { DelegationChainCard } from "./BotDelegationTopology";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
+import {
+	BotInlineBriefingMessage,
+	BotInlineDeferredApprovalCard,
+	BotInlineHumanRequestCard,
+} from "./BotInlineExecutiveCard";
 import { BotComposerQuickControls, BotInlineFindBar, BotMessageActionBar } from "./BotMessageActions";
 import { type BotSlashItem, BotSlashPopover } from "./BotSlashPopover";
 import { BotViewCardRenderer } from "./BotViewCardRenderer";
@@ -104,7 +112,7 @@ import { formatRiskReasonLabel, friendlyToolProgressLabel } from "./delegation-f
 import { RoutineProposalCard } from "./RoutineProposalCard";
 import { ToolRunGroup, WorkingDots } from "./ToolRunGroup";
 
-export type BotDrawerTab = "computer" | "routines" | "memory" | "activity" | "settings";
+export type BotDrawerTab = "computer" | "routines" | "activity" | "settings";
 
 export interface BotChatPanelProps {
 	bot: BotProfile;
@@ -115,6 +123,8 @@ export interface BotChatPanelProps {
 const SCROLL_BOTTOM_THRESHOLD = 24;
 const JUMP_TO_LATEST_SHOW_THRESHOLD = 160;
 const AUTO_RECEIPT_WINDOW_MS = 90 * 1000;
+const BRIEFING_REPLIED_WINDOW_MS = 12 * 60 * 60_000;
+const BRIEFING_DWELL_READ_MS = 1500;
 const INITIAL_TIMELINE_WINDOW = 80;
 const TIMELINE_WINDOW_STEP = 60;
 const TOP_EXPAND_SCROLL_THRESHOLD = 160;
@@ -126,9 +136,17 @@ const EMPTY_RUNS: BotRun[] = [];
 const EMPTY_APPROVALS: BotApproval[] = [];
 const EMPTY_PROPOSALS: BotRoutineProposal[] = [];
 const EMPTY_DELEGATIONS: BotDelegation[] = [];
+const EMPTY_BRIEFINGS: BotBriefing[] = [];
+const EMPTY_DEFERRED_APPROVALS: BotDeferredApproval[] = [];
+const EMPTY_HUMAN_REQUESTS: BotHumanRequest[] = [];
 const EMPTY_TOOL_STEPS_MAP: Record<string, BotToolStep[]> = {};
 const EMPTY_PHRASES_MAP: Record<string, string> = {};
 const FILTER_KEYS = ["all", "chat", "routines"] as const;
+
+function isDocumentWindowFocused(): boolean {
+	if (typeof document === "undefined") return true;
+	return !document.hidden && (typeof document.hasFocus !== "function" || document.hasFocus());
+}
 
 /** O(D) parent-adjacency BFS replacing O(D²) repeated linear scans. */
 function collectBotDelegations(allDelegations: readonly BotDelegation[], botId: string): BotDelegation[] {
@@ -739,7 +757,7 @@ const BotComposerInput = memo(function BotComposerInput({
 		if (item.id === "reset") {
 			onConfirmReset();
 		} else if (item.id === "memory") {
-			onOpenDrawer?.("settings", "memory");
+			void onSendText(t("bots.slash.memoryPrompt"), [], { fromComposer: false }).catch(() => undefined);
 		} else if (item.id === "routine") {
 			onOpenDrawer?.("routines");
 		} else if (item.id === "logs") {
@@ -1029,6 +1047,31 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 			workspaceActive ? s.routineProposals.filter((p: BotRoutineProposal) => p.botId === bot.id) : EMPTY_PROPOSALS,
 		),
 	);
+	const botBriefings = useBotHostStore(
+		useShallow(s =>
+			workspaceActive
+				? s.briefings.filter((b: BotBriefing) => b.tier !== "silent_log" && (bot.isMain || b.botId === bot.id))
+				: EMPTY_BRIEFINGS,
+		),
+	);
+	const pendingDeferredApprovals = useBotHostStore(
+		useShallow(s =>
+			workspaceActive
+				? s.deferredApprovals.filter(
+						(a: BotDeferredApproval) => a.status === "pending" && (bot.isMain || a.botId === bot.id),
+					)
+				: EMPTY_DEFERRED_APPROVALS,
+		),
+	);
+	const pendingHumanRequests = useBotHostStore(
+		useShallow(s =>
+			workspaceActive
+				? s.humanRequests.filter(
+						(r: BotHumanRequest) => r.status === "pending" && (bot.isMain || r.botId === bot.id),
+					)
+				: EMPTY_HUMAN_REQUESTS,
+		),
+	);
 	const bots = useBotHostStore(s => s.bots);
 	const displayPrefs = useBotHostStore(s => s.displayPrefs);
 	const rawDelegations = useBotHostStore(s =>
@@ -1089,6 +1132,8 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const resetBotSession = useBotHostStore(s => s.resetBotSession);
 	const takeover = useBotHostStore(s => s.takeover);
 	const release = useBotHostStore(s => s.release);
+	const markBriefingRead = useBotHostStore(s => s.markBriefingRead);
+	const recordBriefingSignal = useBotHostStore(s => s.recordBriefingSignal);
 
 	const composerHandleRef = useRef<LocalDraftComposerHandle | null>(null);
 	const setDraft = useCallback(
@@ -1118,7 +1163,12 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const [actionError, setActionError] = useState<string | null>(null);
 	const lastSendErrorRef = useRef<string | null>(null);
 	const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+	const [isNearBottom, setIsNearBottom] = useState(true);
+	const [windowFocused, setWindowFocused] = useState(isDocumentWindowFocused);
+	const windowFocusedRef = useRef(windowFocused);
+	windowFocusedRef.current = windowFocused;
 	const [unseenBelowCount, setUnseenBelowCount] = useState(0);
+	const autoMarkedBriefingIdsRef = useRef<Set<string>>(new Set());
 	const [renderedWindowCount, setRenderedWindowCount] = useState(INITIAL_TIMELINE_WINDOW);
 	const pendingWindowScrollAnchorRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
 	const [transcriptFilter, setTranscriptFilter] = useState<"all" | "chat" | "routines">("all");
@@ -1315,10 +1365,11 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const timelineItems = useMemo(() => {
 		type RawTimelineItem =
 			| { kind: "message"; id: string; message: BotMessage }
-			| { kind: "delegation"; id: string; delegation: BotDelegation };
+			| { kind: "delegation"; id: string; delegation: BotDelegation }
+			| { kind: "briefing"; id: string; createdAt: number; briefing: BotBriefing };
 		type TimelineItem = RawTimelineItem | { kind: "delegation-chain"; id: string; delegations: BotDelegation[] };
 		// Preserve backend run-grouped message ordering as the timeline spine,
-		// interleaving delegations chronologically without re-sorting messages.
+		// interleaving delegations and proactive briefings chronologically without re-sorting messages.
 		const raw: RawTimelineItem[] = visibleMessages.map(message => ({
 			kind: "message",
 			id: `msg:${message.id}`,
@@ -1357,11 +1408,49 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 						if (!existing) continue;
 						if (existing.kind === "message" && existing.message.id.startsWith("optimistic:")) continue;
 						const existingTs =
-							existing.kind === "message" ? existing.message.createdAt : existing.delegation.createdAt;
+							existing.kind === "message"
+								? existing.message.createdAt
+								: existing.kind === "delegation"
+									? existing.delegation.createdAt
+									: existing.createdAt;
 						if (existingTs <= delegation.createdAt) {
 							insertAt = i + 1;
 							break;
 						}
+					}
+				}
+				if (insertAt === -1) {
+					const firstNonOptimistic = raw.findIndex(
+						existing => existing.kind === "message" && !existing.message.id.startsWith("optimistic:"),
+					);
+					insertAt = firstNonOptimistic === -1 ? 0 : firstNonOptimistic;
+				}
+				raw.splice(insertAt, 0, entry);
+			}
+		}
+		if ((transcriptFilter === "all" || transcriptFilter === "routines") && botBriefings.length > 0) {
+			const sortedBriefings = [...botBriefings].sort((a, b) => a.createdAt - b.createdAt);
+			for (const briefing of sortedBriefings) {
+				const entry: RawTimelineItem = {
+					kind: "briefing",
+					id: `briefing:${briefing.id}`,
+					createdAt: briefing.createdAt,
+					briefing,
+				};
+				let insertAt = -1;
+				for (let i = raw.length - 1; i >= 0; i -= 1) {
+					const existing = raw[i];
+					if (!existing) continue;
+					if (existing.kind === "message" && existing.message.id.startsWith("optimistic:")) continue;
+					const existingTs =
+						existing.kind === "message"
+							? existing.message.createdAt
+							: existing.kind === "delegation"
+								? existing.delegation.createdAt
+								: existing.createdAt;
+					if (existingTs <= briefing.createdAt) {
+						insertAt = i + 1;
+						break;
 					}
 				}
 				if (insertAt === -1) {
@@ -1409,7 +1498,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 			idx = j;
 		}
 		return items;
-	}, [visibleMessages, botDelegations, displayPrefs.delegationDisplay, transcriptFilter]);
+	}, [visibleMessages, botDelegations, botBriefings, displayPrefs.delegationDisplay, transcriptFilter]);
 	const timelineEntries = useMemo(() => {
 		let maxTimelineTs = 0;
 		return timelineItems.map((item, index) => {
@@ -1419,7 +1508,9 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 					? item.delegation.createdAt
 					: item.kind === "delegation-chain"
 						? (item.delegations[0]?.createdAt ?? maxTimelineTs)
-						: item.message.createdAt;
+						: item.kind === "briefing"
+							? item.createdAt
+							: item.message.createdAt;
 			const effectiveTs = Math.max(rawTs, maxTimelineTs);
 			const prevEffectiveTs = index > 0 ? maxTimelineTs : undefined;
 			const sameRunAsPrev =
@@ -1722,6 +1813,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 			el.scrollTop = el.scrollHeight;
 			savedScrollTopRef.current = el.scrollTop;
 			pinnedToBottomRef.current = true;
+			setIsNearBottom(true);
 			setShowJumpToLatest(false);
 			setUnseenBelowCount(0);
 		};
@@ -1752,7 +1844,9 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		lastSendErrorRef.current = null;
 		setActionError(null);
 		setShowJumpToLatest(false);
+		setIsNearBottom(true);
 		setUnseenBelowCount(0);
+		autoMarkedBriefingIdsRef.current.clear();
 		setRenderedWindowCount(INITIAL_TIMELINE_WINDOW);
 		pendingWindowScrollAnchorRef.current = null;
 		savedScrollTopRef.current = null;
@@ -1857,6 +1951,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
 		const nearBottom = distanceFromBottom <= SCROLL_BOTTOM_THRESHOLD;
 		if (Date.now() < jumpSuppressAutoPinUntilRef.current) {
+			setIsNearBottom(nearBottom);
 			if (nearBottom) {
 				setShowJumpToLatest(false);
 				setUnseenBelowCount(0);
@@ -1866,6 +1961,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 			return;
 		}
 		pinnedToBottomRef.current = nearBottom;
+		setIsNearBottom(nearBottom);
 		if (nearBottom) {
 			setShowJumpToLatest(false);
 			setUnseenBelowCount(0);
@@ -1904,7 +2000,14 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 			Boolean(pendingJumpTarget) ||
 			(jumpToRunRequest?.target.kind === "bot" && jumpToRunRequest.target.id === bot.id) ||
 			Date.now() < jumpSuppressAutoPinUntilRef.current;
-		const contentChanged = visibleMessages.length > 0 || showLiveTurn || hasStreamingText || hasActiveRunSteps;
+		const contentChanged =
+			visibleMessages.length > 0 ||
+			botBriefings.length > 0 ||
+			pendingDeferredApprovals.length > 0 ||
+			pendingHumanRequests.length > 0 ||
+			showLiveTurn ||
+			hasStreamingText ||
+			hasActiveRunSteps;
 		if (!contentChanged) return;
 		if (jumpActive) return;
 		if (unreadDividerMessageId && scrolledUnreadIdRef.current !== unreadDividerMessageId) {
@@ -1920,9 +2023,11 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 				if (el && el.clientHeight > 0) {
 					const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
 					pinnedToBottomRef.current = distanceFromBottom <= SCROLL_BOTTOM_THRESHOLD;
+					setIsNearBottom(pinnedToBottomRef.current);
 					setShowJumpToLatest(distanceFromBottom > JUMP_TO_LATEST_SHOW_THRESHOLD);
 				} else {
 					pinnedToBottomRef.current = false;
+					setIsNearBottom(false);
 					setShowJumpToLatest(true);
 				}
 				return;
@@ -1937,6 +2042,9 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	}, [
 		workspaceActive,
 		visibleMessages,
+		botBriefings.length,
+		pendingDeferredApprovals.length,
+		pendingHumanRequests.length,
 		showLiveTurn,
 		hasStreamingText,
 		hasActiveRunSteps,
@@ -1951,19 +2059,102 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		for (const item of timelineItems) {
 			seenTimelineIdsRef.current.add(item.id);
 		}
-		if (!hydratedRef.current && (messagesLoaded || messages.length > 0 || botDelegations.length > 0)) {
+		if (
+			!hydratedRef.current &&
+			(messagesLoaded || messages.length > 0 || botDelegations.length > 0 || botBriefings.length > 0)
+		) {
 			hydratedRef.current = true;
 		}
-	}, [timelineItems, messagesLoaded, messages.length, botDelegations.length]);
+	}, [timelineItems, messagesLoaded, messages.length, botDelegations.length, botBriefings.length]);
+
+	useEffect(() => {
+		if (!workspaceActive || typeof window === "undefined" || typeof document === "undefined") return;
+		const syncFocus = () => {
+			const focused = isDocumentWindowFocused();
+			windowFocusedRef.current = focused;
+			setWindowFocused(focused);
+		};
+		const onBlur = () => {
+			windowFocusedRef.current = false;
+			setWindowFocused(false);
+		};
+		syncFocus();
+		window.addEventListener("focus", syncFocus);
+		window.addEventListener("blur", onBlur);
+		document.addEventListener("visibilitychange", syncFocus);
+		return () => {
+			window.removeEventListener("focus", syncFocus);
+			window.removeEventListener("blur", onBlur);
+			document.removeEventListener("visibilitychange", syncFocus);
+		};
+	}, [workspaceActive]);
+
+	const unreadVisibleBriefingKey = useMemo(() => {
+		const ids: string[] = [];
+		for (const briefing of botBriefings) {
+			if (briefing.tier !== "silent_log" && briefing.readAt === null) {
+				ids.push(briefing.id);
+			}
+		}
+		return ids.join(",");
+	}, [botBriefings]);
+	const canSyncBriefingState = hostMode === "local" || connected || connectionState === "connected";
+
+	useEffect(() => {
+		if (
+			!workspaceActive ||
+			!windowFocused ||
+			!isDocumentWindowFocused() ||
+			!isNearBottom ||
+			!canSyncBriefingState ||
+			!unreadVisibleBriefingKey
+		) {
+			return;
+		}
+		const pendingIds = unreadVisibleBriefingKey
+			.split(",")
+			.filter(id => id && !autoMarkedBriefingIdsRef.current.has(id));
+		if (pendingIds.length === 0) return;
+		const timer = setTimeout(() => {
+			if (
+				!mountedRef.current ||
+				!workspaceActiveRef.current ||
+				!windowFocusedRef.current ||
+				!isDocumentWindowFocused() ||
+				!pinnedToBottomRef.current
+			) {
+				return;
+			}
+			for (const id of pendingIds) {
+				autoMarkedBriefingIdsRef.current.add(id);
+				void markBriefingRead(id).catch(() => {
+					autoMarkedBriefingIdsRef.current.delete(id);
+				});
+			}
+		}, BRIEFING_DWELL_READ_MS);
+		return () => clearTimeout(timer);
+	}, [workspaceActive, windowFocused, isNearBottom, canSyncBriefingState, unreadVisibleBriefingKey, markBriefingRead]);
 
 	const latestFailedRunId = latestFailedRun?.id ?? null;
 	useEffect(() => {
-		if (!pinnedToBottomRef.current && (latestFailedRunId || pendingApprovals.length > 0)) {
+		if (
+			!pinnedToBottomRef.current &&
+			(latestFailedRunId ||
+				pendingApprovals.length > 0 ||
+				pendingDeferredApprovals.length > 0 ||
+				pendingHumanRequests.length > 0)
+		) {
 			setShowJumpToLatest(true);
 		}
-	}, [latestFailedRunId, pendingApprovals.length]);
+	}, [latestFailedRunId, pendingApprovals.length, pendingDeferredApprovals.length, pendingHumanRequests.length]);
 
-	const hasTranscript = messages.length > 0 || showLiveTurn || botDelegations.length > 0;
+	const hasTranscript =
+		messages.length > 0 ||
+		showLiveTurn ||
+		botDelegations.length > 0 ||
+		botBriefings.length > 0 ||
+		pendingDeferredApprovals.length > 0 ||
+		pendingHumanRequests.length > 0;
 	useEffect(() => {
 		if (!workspaceActive || !hasTranscript || typeof ResizeObserver === "undefined") return;
 		const contentEl = transcriptContentRef.current;
@@ -2111,6 +2302,16 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 				? (startState.draftsByTarget[targetKey]?.attachments ?? EMPTY_ATTACHMENTS)
 				: (attachmentsToSend ?? []);
 			if (!trimmed && list.length === 0) return;
+			const nowMs = Date.now();
+			const recentUnreadBriefingIds = startState.briefings
+				.filter(
+					b =>
+						b.tier !== "silent_log" &&
+						(bot.isMain || b.botId === bot.id) &&
+						b.readAt === null &&
+						nowMs - b.createdAt < BRIEFING_REPLIED_WINDOW_MS,
+				)
+				.map(b => b.id);
 			sendingRef.current = true;
 			setSending(true);
 			lastSendErrorRef.current = null;
@@ -2128,6 +2329,9 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 			try {
 				if (list.length > 0) await sendMessage(bot.id, trimmed, list);
 				else await sendMessage(bot.id, trimmed);
+				for (const briefingId of recentUnreadBriefingIds) {
+					void recordBriefingSignal(briefingId, "replied").catch(() => undefined);
+				}
 				if (mountedRef.current) scrollToBottom();
 			} catch (err) {
 				if (fromComposer) composerHandleRef.current?.flushDraft();
@@ -2161,7 +2365,18 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 				if (mountedRef.current) setSending(false);
 			}
 		},
-		[bot.id, clearTargetDraft, clearUnreadDivider, scrollToBottom, sendMessage, setDraft, setTargetDraft, targetKey],
+		[
+			bot.id,
+			bot.isMain,
+			clearTargetDraft,
+			clearUnreadDivider,
+			recordBriefingSignal,
+			scrollToBottom,
+			sendMessage,
+			setDraft,
+			setTargetDraft,
+			targetKey,
+		],
 	);
 
 	const handleCancelRun = useCallback(
@@ -2356,6 +2571,9 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		!visibleFailedRun &&
 		!visibleCancelledRun &&
 		botDelegations.length === 0 &&
+		botBriefings.length === 0 &&
+		pendingDeferredApprovals.length === 0 &&
+		pendingHumanRequests.length === 0 &&
 		visibleQueuedUserMessages.length === 0 &&
 		transcriptFilter === "all";
 
@@ -2474,6 +2692,9 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 					{nonQueuedMessages.length === 0 &&
 					!showLiveTurn &&
 					botDelegations.length === 0 &&
+					botBriefings.length === 0 &&
+					pendingDeferredApprovals.length === 0 &&
+					pendingHumanRequests.length === 0 &&
 					visibleQueuedUserMessages.length === 0 ? (
 						awaitingInitialMessages ? (
 							<div className="m-auto flex items-center justify-center py-10">
@@ -2579,9 +2800,15 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 									</div>
 								</div>
 							)}
-							{timelineEntries.length === 0 && !showLiveTurn && visibleQueuedUserMessages.length === 0 && (
-								<div className="py-10 text-center text-omp-xs text-(--omp-muted)">{t("bots.filterEmpty")}</div>
-							)}
+							{timelineEntries.length === 0 &&
+								!showLiveTurn &&
+								visibleQueuedUserMessages.length === 0 &&
+								pendingDeferredApprovals.length === 0 &&
+								pendingHumanRequests.length === 0 && (
+									<div className="py-10 text-center text-omp-xs text-(--omp-muted)">
+										{t("bots.filterEmpty")}
+									</div>
+								)}
 							{windowedTimelineEntries.map(
 								({ item, prevItem, rawTs: itemTs, showDateDivider, showTimeGap }, windowIdx) => {
 									const effectiveShowDateDivider = showDateDivider || windowIdx === 0;
@@ -2659,6 +2886,20 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 														onSelectBot={handleSelectDelegationBot}
 													/>
 												</div>
+											</Fragment>
+										);
+									}
+									if (item.kind === "briefing") {
+										return (
+											<Fragment key={item.id}>
+												{timeSeparator}
+												<BotInlineBriefingMessage
+													briefing={item.briefing}
+													bot={botsById.get(item.briefing.botId) ?? bot}
+													showTimeGap={effectiveShowTimeGap}
+													animateItem={isFresh}
+													onQuote={handleQuoteInsert}
+												/>
 											</Fragment>
 										);
 									}
@@ -2893,6 +3134,39 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 									</div>
 								</Collapse>
 							))}
+						</div>
+					)}
+
+					{pendingDeferredApprovals.length > 0 && (
+						<div
+							data-bot-inline-deferred-approvals=""
+							className={`omp-msg-enter mx-auto mt-4 flex w-full ${colWidthClass} flex-col gap-2.5`}
+						>
+							{pendingDeferredApprovals.map(item => {
+								const ownerBot = item.botId !== bot.id ? botsById.get(item.botId) : undefined;
+								return (
+									<BotInlineDeferredApprovalCard key={item.id} item={item} sourceBotName={ownerBot?.name} />
+								);
+							})}
+						</div>
+					)}
+
+					{pendingHumanRequests.length > 0 && (
+						<div
+							data-bot-inline-human-requests=""
+							className={`omp-msg-enter mx-auto mt-4 flex w-full ${colWidthClass} flex-col gap-2.5`}
+						>
+							{pendingHumanRequests.map(item => {
+								const ownerBot = item.botId !== bot.id ? botsById.get(item.botId) : undefined;
+								return (
+									<BotInlineHumanRequestCard
+										key={item.id}
+										item={item}
+										sourceBotName={ownerBot?.name}
+										workspaceActive={workspaceActive}
+									/>
+								);
+							})}
 						</div>
 					)}
 				</div>

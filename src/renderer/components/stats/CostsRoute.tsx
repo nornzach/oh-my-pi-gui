@@ -6,13 +6,35 @@ import { useEffect, useMemo } from "react";
 import { Line } from "react-chartjs-2";
 import { baseChartOptions, bucketLabels, formatUsd, getChartColors, useThemeRevision } from "../../lib/chart";
 import "../../lib/chart";
+import type { BotUsageRunRecord } from "../../../shared/bot-protocol";
+import { mergeCostsData, type StatsSourceScope } from "../../../shared/bot-stats-merge";
 import type { CostsData } from "../../../shared/stats-types";
 import { useStats } from "../../hooks/use-stats";
 import { useT } from "../../lib/i18n";
 import type { StatsRange } from "./StatsDashboard";
 import { ChartBox, MetricCard, RouteFrame, SectionTitle, safeFinite } from "./shared";
 
-export function CostsRoute({ range, refreshKey }: { range: StatsRange; refreshKey: number }) {
+const EMPTY_BOT_RUNS: readonly BotUsageRunRecord[] = [];
+
+export function CostsRoute({
+	range,
+	refreshKey,
+	scope = "all",
+	botRuns = EMPTY_BOT_RUNS,
+	botLoading = false,
+	remoteReachable = true,
+	hasRemoteConfigured = false,
+	onRefetchBots,
+}: {
+	range: StatsRange;
+	refreshKey: number;
+	scope?: StatsSourceScope;
+	botRuns?: readonly BotUsageRunRecord[];
+	botLoading?: boolean;
+	remoteReachable?: boolean;
+	hasRemoteConfigured?: boolean;
+	onRefetchBots?: () => void;
+}) {
 	const t = useT();
 	const themeRevision = useThemeRevision();
 	const params = useMemo(() => ({ range }), [range]);
@@ -22,7 +44,8 @@ export function CostsRoute({ range, refreshKey }: { range: StatsRange; refreshKe
 		if (refreshKey > 0) refetch();
 	}, [refreshKey, refetch]);
 
-	const stats = data;
+	const botOnly = scope === "local-bots" || scope === "remote-bots";
+	const stats = useMemo(() => mergeCostsData(data, botRuns, range, scope), [botRuns, data, range, scope]);
 	const series = stats?.costSeries ?? [];
 	// biome-ignore lint/correctness/useExhaustiveDependencies: themeRevision triggers re-reading root CSS vars on theme change
 	const colors = useMemo(() => getChartColors(), [themeRevision]);
@@ -80,19 +103,38 @@ export function CostsRoute({ range, refreshKey }: { range: StatsRange; refreshKe
 		};
 	}, [themeRevision]);
 
+	const hasMatchingRows = series.length > 0;
+	const routeError = botOnly
+		? scope === "remote-bots" && !botLoading && hasRemoteConfigured && !remoteReachable && !hasMatchingRows
+			? t("stats.remoteUnreachable")
+			: null
+		: error;
+	const routeLoading = botOnly
+		? botLoading && botRuns.length === 0
+		: isLoading && data === null && (botLoading || botRuns.length === 0);
+	const handleRetry = () => {
+		if (botOnly) {
+			if (onRefetchBots) onRefetchBots();
+			else refetch();
+			return;
+		}
+		refetch();
+		if (scope === "all") onRefetchBots?.();
+	};
+
 	return (
 		<RouteFrame
-			hasData={data !== null}
-			empty={series.length === 0}
-			error={error}
-			loading={isLoading}
-			onRetry={refetch}
+			hasData={botOnly ? hasMatchingRows : stats !== null}
+			empty={!hasMatchingRows}
+			error={routeError}
+			loading={routeLoading}
+			onRetry={handleRetry}
 		>
 			<div className="grid grid-cols-2 gap-2.5 md:grid-cols-4">
 				<MetricCard label={t("stats.costs.totalCost")} tone="accent" value={formatUsd(total)} />
 				<MetricCard label={t("stats.col.requests")} value={new Intl.NumberFormat().format(totalRequests)} />
-				<MetricCard label={t("stats.costs.outputCost")} value={formatUsd(totalOutputCost)} />
-				<MetricCard label={t("stats.costs.cacheCost")} value={formatUsd(totalCacheCost)} />
+				<MetricCard label={t("stats.costs.outputCost")} value={botOnly ? "—" : formatUsd(totalOutputCost)} />
+				<MetricCard label={t("stats.costs.cacheCost")} value={botOnly ? "—" : formatUsd(totalCacheCost)} />
 			</div>
 			<SectionTitle>{t("stats.costs.dailyByProvider")}</SectionTitle>
 			<ChartBox height={280}>

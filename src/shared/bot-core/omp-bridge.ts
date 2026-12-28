@@ -653,6 +653,89 @@ function extractMessageText(content: unknown): string {
 	return parts.join("\n").trim();
 }
 
+const MEMORY_EDIT_SCHEMA_HINT =
+	'Expected one of: { kind: "note", action: "add", text }, { kind: "note"|"lesson", action: "update", line, text, context? }, { kind: "note"|"lesson", action: "delete", line }, { kind: "source", action: "forget"|"restore", threadId }, or { kind: "erase" }.';
+
+/**
+ * Strictly validate an `omp_memory` `edit` payload against Core's `RpcMemoryEdit` discriminated union
+ * before sending `edit_memory` RPC (preventing Core's switch statement from silently returning `{ ok: true }`
+ * on mismatched shapes).
+ */
+export function validateRpcMemoryEdit(raw: unknown): RpcMemoryEdit {
+	const rec = asRecord(raw);
+	if (!rec) {
+		throw new Error(`Invalid omp_memory edit payload: must be a JSON object. ${MEMORY_EDIT_SCHEMA_HINT}`);
+	}
+	const kind = rec.kind;
+	if (kind === "erase") {
+		return { kind: "erase" };
+	}
+	if (kind === "note" || kind === "lesson") {
+		const action = rec.action;
+		if (action === "add") {
+			if (kind !== "note") {
+				throw new Error(
+					'Invalid omp_memory edit: lessons are captured by the agent and cannot use action="add" (only kind="note" supports add).',
+				);
+			}
+			const text = typeof rec.text === "string" ? rec.text.trim() : "";
+			if (!text) {
+				throw new Error('Invalid omp_memory edit: non-empty "text" string is required for note add.');
+			}
+			return { kind: "note", action: "add", text };
+		}
+		if (action === "update") {
+			const line = typeof rec.line === "string" ? rec.line : "";
+			const text = typeof rec.text === "string" ? rec.text.trim() : "";
+			if (!line.trim()) {
+				throw new Error(`Invalid omp_memory edit: non-empty "line" string is required for ${kind} update.`);
+			}
+			if (!text) {
+				throw new Error(`Invalid omp_memory edit: non-empty "text" string is required for ${kind} update.`);
+			}
+			if (rec.context !== undefined && typeof rec.context !== "string") {
+				throw new Error(`Invalid omp_memory edit: optional "context" must be a string for ${kind} update.`);
+			}
+			return {
+				kind,
+				action: "update",
+				line,
+				text,
+				...(typeof rec.context === "string" ? { context: rec.context } : {}),
+			};
+		}
+		if (action === "delete") {
+			const line = typeof rec.line === "string" ? rec.line : "";
+			if (!line.trim()) {
+				throw new Error(`Invalid omp_memory edit: non-empty "line" string is required for ${kind} delete.`);
+			}
+			return { kind, action: "delete", line };
+		}
+		throw new Error(
+			`Invalid omp_memory edit.action (${JSON.stringify(action)}) for kind="${kind}". ${MEMORY_EDIT_SCHEMA_HINT}`,
+		);
+	}
+	if (kind === "source") {
+		const action = rec.action;
+		if (action !== "forget" && action !== "restore") {
+			throw new Error(
+				`Invalid omp_memory edit.action (${JSON.stringify(action)}) for kind="source"; expected "forget" or "restore".`,
+			);
+		}
+		const rawThreadId =
+			typeof rec.threadId === "string"
+				? rec.threadId.trim()
+				: typeof rec.thread_id === "string"
+					? rec.thread_id.trim()
+					: "";
+		if (!rawThreadId) {
+			throw new Error('Invalid omp_memory edit: non-empty "threadId" string is required for kind="source".');
+		}
+		return { kind: "source", action, threadId: rawThreadId };
+	}
+	throw new Error(`Invalid omp_memory edit.kind (${JSON.stringify(kind)}). ${MEMORY_EDIT_SCHEMA_HINT}`);
+}
+
 export class OmpEcosystemBridge {
 	readonly #deps: OmpBridgeDeps;
 	#seededCatalogs = false;
@@ -1564,8 +1647,8 @@ export class OmpEcosystemBridge {
 	}
 
 	async queryMemory(
-		action: "overview" | "report" | "skills" | "edit",
-		params?: { cwd?: string; edit?: RpcMemoryEdit },
+		action: "overview" | "report" | "skills" | "activity" | "update" | "edit",
+		params?: { cwd?: string; edit?: RpcMemoryEdit | unknown; minIdleMinutes?: number },
 	): Promise<unknown> {
 		switch (action) {
 			case "report": {
@@ -1578,9 +1661,33 @@ export class OmpEcosystemBridge {
 				if (!res.success) throw new Error(res.error);
 				return res.data;
 			}
+			case "activity": {
+				const res = await this.#runRpc({ type: "get_memory_activity", cwd: params?.cwd }, 60_000);
+				if (!res.success) throw new Error(res.error);
+				return res.data;
+			}
+			case "update": {
+				const minIdleMinutes =
+					typeof params?.minIdleMinutes === "number" &&
+					Number.isFinite(params.minIdleMinutes) &&
+					params.minIdleMinutes >= 0
+						? Math.floor(params.minIdleMinutes)
+						: undefined;
+				const res = await this.#runRpc(
+					{
+						type: "update_memory",
+						cwd: params?.cwd,
+						...(minIdleMinutes !== undefined ? { minIdleMinutes } : {}),
+					},
+					120_000,
+				);
+				if (!res.success) throw new Error(res.error);
+				return res.data;
+			}
 			case "edit": {
-				if (!params?.edit) throw new Error("edit payload is required for memory edit.");
-				const res = await this.#runRpc({ type: "edit_memory", cwd: params.cwd, edit: params.edit }, 120_000);
+				if (!params?.edit) throw new Error(`edit payload is required for memory edit. ${MEMORY_EDIT_SCHEMA_HINT}`);
+				const validatedEdit = validateRpcMemoryEdit(params.edit);
+				const res = await this.#runRpc({ type: "edit_memory", cwd: params.cwd, edit: validatedEdit }, 120_000);
 				if (!res.success) throw new Error(res.error);
 				return res.data;
 			}

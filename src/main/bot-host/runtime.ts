@@ -1,3 +1,4 @@
+import * as childProcess from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -10,6 +11,8 @@ import {
 	parseApprovalTitle,
 	resolveApprovalChoice,
 } from "../../shared/approval-prompt";
+import { BotLab } from "../../shared/bot-core/bot-lab";
+import { BotBrainFs, isCoreBrainPromptFile } from "../../shared/bot-core/brain-fs";
 import {
 	appendConnectorNote,
 	buildConnectorUpdateNote,
@@ -19,8 +22,15 @@ import { ConnectorOAuthTracker } from "../../shared/bot-core/connector-oauth";
 import { type ConnectorCardPayload, runOmpPluginsToolAction } from "../../shared/bot-core/connector-tools";
 import {
 	type BotMemoryScopeRef,
+	type CreateBotOpenLoopInput,
 	extractComplexRunTakeaway,
 	formatLiveMemoryContext,
+	type ListBotBriefingsFilter,
+	type ListBotDeferredApprovalsFilter,
+	type ListBotEvolutionFilter,
+	type ListBotHumanRequestsFilter,
+	type ListBotOpenLoopsFilter,
+	type UpdateBotOpenLoopInput,
 } from "../../shared/bot-core/memory-db";
 import {
 	buildSubBotCheckInMessage,
@@ -36,42 +46,80 @@ import {
 } from "../../shared/bot-core/message-utils";
 import { OmpEcosystemBridge } from "../../shared/bot-core/omp-bridge";
 import { BOT_ROUTINE_HOST_TOOL } from "../../shared/bot-core/routine-tool";
+import {
+	BotSecretVault,
+	isValidVaultKeyName,
+	redactPreservingVaultPlaceholders,
+} from "../../shared/bot-core/secret-vault";
 import { redactBotSecrets } from "../../shared/bot-core/secrets";
+import { BotSelfExtendManager, type CanaryValidationResult } from "../../shared/bot-core/self-extend";
 import { BOT_SAVE_SKILL_HOST_TOOL, validateAndFormatBotSkill } from "../../shared/bot-core/skill-tool";
 import {
 	botHostToolDefinitions,
 	buildBotIdentityPrompt as buildSharedBotIdentityPrompt,
+	buildSituationalBrief,
+	filterToolsForTrustZone,
 	isReadOnlyHostToolCall,
 	isReadOnlyMemoryApproval,
 	isReadOnlyPluginsApproval,
 	parseBotConfigToolArgs,
 	parseCreateBotToolArgs,
+	parseExecutionModeArg,
 	wrapRoutinePrompt,
 } from "../../shared/bot-core/team-tools";
 import { BotRunUsageAccumulator, extractSessionStatsSample, isHeartbeatNoopReply } from "../../shared/bot-core/usage";
 import { parseGroupMentions } from "../../shared/bot-mentions";
-import type {
-	BotAttachment,
-	BotConnectorActionInput,
-	BotConnectorActionResult,
-	BotConnectorSnapshot,
-	BotLogEntry,
-	BotMemoryItem,
-	BotMemoryKind,
-	BotMemoryScope,
-	BotMessageSearchHit,
-	BotMigrationBundle,
-	BotMigrationImportOptions,
-	BotMigrationResult,
-	BotSkillItem,
-	BotViewCard,
-	BotWebhook,
-	BotWorkspaceSettings,
-	CreateBotMemoryInput,
-	RemoteHostBackend,
-	RemoteHostInfo,
-	RemoteHostUpgradeResult,
-	UpdateBotMemoryInput,
+import { type BotPresetId, getPresetById } from "../../shared/bot-presets";
+import {
+	ACTIVITY_SOURCE_IDS,
+	type ActivitySourceHealth,
+	type ActivitySourceId,
+	type BotAttachment,
+	type BotBrainCommit,
+	type BotBrainFileEntry,
+	type BotBriefing,
+	type BotBriefingRating,
+	type BotBriefingTier,
+	type BotConnectorActionInput,
+	type BotConnectorActionResult,
+	type BotConnectorSnapshot,
+	type BotDeferredApproval,
+	type BotDeferredApprovalStatus,
+	type BotEvolutionKind,
+	type BotEvolutionStatus,
+	type BotExecutionMode,
+	type BotExecutiveSettings,
+	type BotHumanRequest,
+	type BotHumanRequestKind,
+	type BotInnerThoughtCategory,
+	type BotInnerThoughtStatus,
+	type BotLogEntry,
+	type BotMemoryItem,
+	type BotMemoryKind,
+	type BotMemoryScope,
+	type BotMemorySourceKind,
+	type BotMessageSearchHit,
+	type BotMigrationBundle,
+	type BotMigrationImportOptions,
+	type BotMigrationResult,
+	type BotOpenLoop,
+	type BotOpenLoopKind,
+	type BotOpenLoopStatus,
+	type BotQuietHours,
+	type BotRoutineTrack,
+	type BotSkillItem,
+	type BotTrustZone,
+	type BotUsageRunRecord,
+	type BotVaultSecretMeta,
+	type BotViewCard,
+	type BotWebhook,
+	type BotWorkspaceSettings,
+	type CompanionNodeInfo,
+	type CreateBotMemoryInput,
+	type RemoteHostBackend,
+	type RemoteHostInfo,
+	type RemoteHostUpgradeResult,
+	type UpdateBotMemoryInput,
 } from "../../shared/bot-protocol";
 import {
 	BOT_RUN_MAX_RETRIES,
@@ -86,11 +134,17 @@ import {
 	wouldCreateWaitCycle,
 } from "../../shared/bot-retry";
 import {
+	AUTO_APPROVE_HOST_TOOLS,
+	type BotTaintLevel,
 	classifyBotActionRisk,
+	decideBotApprovalAction,
+	isTaintedActionBlocked,
+	normalizeTaintLevel,
+	parseApprovalToolArgs,
+	READONLY_HOST_TOOLS,
 	redactSensitiveToolArgs,
 	resolveEffectiveApprovalMode,
 	shouldAutoApplyRoutine,
-	shouldAutoApproveBotAction,
 } from "../../shared/bot-risk";
 import { timeoutForCommand } from "../../shared/rpc-client";
 import {
@@ -98,11 +152,25 @@ import {
 	type ExtensionUIRequest,
 	type HostToolDefinition,
 	type ImageContent,
+	isThinkingLevel,
 	type RpcCommand,
+	type RpcMcpServerInfo,
 	type RpcMcpServerInput,
 	type RpcResponse,
+	type ThinkingLevel,
 } from "../../shared/rpc-types";
 import { nextFireAfter, validateRoutineSchedule } from "../../shared/schedule";
+import { type ChannelAdapterFactory, ChannelManager, isWithinQuietHours } from "./channels/manager";
+import type {
+	ChannelActionOutcome,
+	ChannelConfig,
+	ChannelQuietHours,
+	ChannelStatusSnapshot,
+	ChannelTestResult,
+	InboundChannelAction,
+	InboundChannelMessage,
+} from "./channels/types";
+import { CompanionMeshHub, type CompanionSyncReport } from "./companion-hub";
 import {
 	type ComputerHostMode,
 	ComputerToolExecutor,
@@ -132,11 +200,12 @@ import type {
 } from "./protocol";
 import { prepareRoutineProposal } from "./routine-proposals";
 import { parseSafeTarGzBase64 } from "./safe-tar";
-import type { BotCheckBack, BotStore } from "./store";
+import type { BotCheckBack, BotStore, UpdateExecutiveSettingsInput } from "./store";
 import {
 	type BotHostSupervisor,
 	type ExecSession,
 	RequestBodyError,
+	SupervisorClient,
 	type SupervisorContainer,
 } from "./supervisor-client";
 
@@ -158,6 +227,149 @@ const MAX_PARALLEL_GROUP_BOTS = 4;
 const ROUTINE_CIRCUIT_BREAKER_THRESHOLD = 5;
 const MIN_CHECK_BACK_MINUTES = 1;
 const MAX_CHECK_BACK_MINUTES = 129_600;
+const PREAPPROVED_ACTION_TTL_MS = 15 * 60_000;
+const PROMPT_MODULE_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const DOCKER_CANARY_TIMEOUT_MS = 8_000;
+const DOCKER_CANARY_MARKER = "__OMP_CANARY_JSON__:";
+
+function canonicalizeToolArgs(value: unknown): string {
+	const sortVal = (v: unknown): unknown => {
+		if (Array.isArray(v)) return v.map(sortVal);
+		if (v && typeof v === "object") {
+			const sorted: Record<string, unknown> = {};
+			for (const key of Object.keys(v as Record<string, unknown>).sort()) {
+				const child = (v as Record<string, unknown>)[key];
+				if (child !== undefined) sorted[key] = sortVal(child);
+			}
+			return sorted;
+		}
+		return v;
+	};
+	try {
+		return JSON.stringify(sortVal(value));
+	} catch {
+		return String(value);
+	}
+}
+
+function extractBashCommandFromApproval(args: Record<string, unknown>, rawBody?: string): string | null {
+	if (typeof args.command === "string" && args.command.trim()) return args.command.trim();
+	if (typeof rawBody === "string" && rawBody.trim()) {
+		const trimmed = rawBody.trim();
+		const m = /(?:^|\n)Command:\s*([^\n]+)/i.exec(trimmed);
+		if (m?.[1]?.trim()) return m[1].trim();
+		if (!trimmed.startsWith("{") && typeof args.raw === "string" && args.raw.trim() === trimmed) {
+			return trimmed;
+		}
+	}
+	if (typeof args.raw === "string" && args.raw.trim() && !args.raw.trim().startsWith("{")) {
+		return args.raw.trim();
+	}
+	return null;
+}
+
+function buildDockerCanaryHarnessSource(): string {
+	return `import { pathToFileURL } from "node:url";
+
+const MARKER = ${JSON.stringify(DOCKER_CANARY_MARKER)};
+const target = process.env.OMP_CANARY_TARGET;
+
+function emit(payload) {
+	process.stdout.write("\\n" + MARKER + JSON.stringify(payload) + "\\n");
+}
+
+function createSchemaStub() {
+	const fn = (..._args) => createSchemaStub();
+	return new Proxy(fn, {
+		get: (_target, prop) => {
+			if (prop === "then") return undefined;
+			return createSchemaStub();
+		},
+	});
+}
+
+async function main() {
+	if (!target) {
+		emit({ ok: false, registeredTools: [], registeredCommands: [], error: "Missing OMP_CANARY_TARGET." });
+		process.exit(1);
+	}
+	const fileUrl = pathToFileURL(target).href + "?canary=" + Date.now();
+	const mod = await import(fileUrl);
+	const factory = mod && mod.default;
+	if (typeof factory !== "function") {
+		emit({
+			ok: false,
+			registeredTools: [],
+			registeredCommands: [],
+			error: "Extension must export a default function (pi: ExtensionAPI) => void | Promise<void>.",
+		});
+		process.exit(1);
+	}
+	const registeredTools = [];
+	const registeredCommands = [];
+	const noop = () => {};
+	const schemaStub = createSchemaStub();
+	const stubApi = {
+		logger: { info: noop, warn: noop, error: noop, debug: noop },
+		events: { on: noop, off: noop, emit: noop },
+		typebox: { Type: schemaStub },
+		arktype: schemaStub,
+		zod: schemaStub,
+		pi: {},
+		on(event, handler) {
+			if (typeof event !== "string" || !event.trim()) {
+				throw new Error("pi.on(event, handler) requires a non-empty event name.");
+			}
+			if (typeof handler !== "function") {
+				throw new Error('pi.on("' + event + '", handler) requires a handler function.');
+			}
+		},
+		registerTool(tool) {
+			if (!tool || typeof tool !== "object" || typeof tool.name !== "string" || !tool.name.trim()) {
+				throw new Error("pi.registerTool(tool) requires a tool object with a non-empty name.");
+			}
+			registeredTools.push(tool.name.trim());
+		},
+		registerCommand(name, options) {
+			if (typeof name !== "string" || !name.trim()) {
+				throw new Error("pi.registerCommand(name, options) requires a non-empty command name.");
+			}
+			if (!options || typeof options.handler !== "function") {
+				throw new Error('pi.registerCommand("' + name + '", options) requires a handler function.');
+			}
+			registeredCommands.push(name.trim());
+		},
+		registerFlag(name, options) {
+			if (typeof name !== "string" || !name.trim()) {
+				throw new Error("pi.registerFlag(name, options) requires a non-empty flag name.");
+			}
+			if (!options || (options.type !== "boolean" && options.type !== "string")) {
+				throw new Error('pi.registerFlag("' + name + '", options) requires type "boolean" or "string".');
+			}
+		},
+		registerShortcut: noop,
+		getShortcutConflict: () => undefined,
+		setLabel: noop,
+		getFlag: () => undefined,
+		registerMessageRenderer: noop,
+		registerAssistantThinkingRenderer: noop,
+		registerAssistantTextRenderer: noop,
+		registerTranscriptPresenter: () => noop,
+		registerLinkScheme: noop,
+		registerFileWriteFallback: noop,
+		registerFileDeleteFallback: noop,
+	};
+	await Promise.resolve(factory(stubApi));
+	emit({ ok: true, registeredTools, registeredCommands });
+}
+
+main().catch(err => {
+	const message = err instanceof Error ? err.message : String(err);
+	emit({ ok: false, registeredTools: [], registeredCommands: [], error: message });
+	process.exit(1);
+});
+`;
+}
 
 function parseRawMcpServerEntry(rawJson: string, name: string): RpcMcpServerInput | null {
 	try {
@@ -315,41 +527,234 @@ export class BotEventBus {
 
 const MAX_REMOTE_DELEGATION_DEPTH = 4;
 const MAX_REMOTE_DELEGATIONS_PER_ROOT = 8;
-const READONLY_REMOTE_HOST_TOOLS = new Set([
-	"list_bots",
-	"bot_recall",
-	"workspace_exec_status",
+const READONLY_REMOTE_HOST_TOOLS = new Set([...READONLY_HOST_TOOLS, "computer_screenshot", "computer_exec_status"]);
+const AUTO_APPROVE_REMOTE_HOST_TOOLS = new Set([
+	...AUTO_APPROVE_HOST_TOOLS,
 	"computer_screenshot",
 	"computer_exec_status",
-	"omp_models",
-	"omp_usage",
-	"omp_sessions",
 ]);
-const AUTO_APPROVE_REMOTE_HOST_TOOLS = new Set([
-	"bot_routine",
-	"list_bots",
-	"bot_remember",
-	"bot_recall",
-	"note_bot",
-	"check_back",
-	"show_view",
-	"omp_models",
-	"omp_usage",
-	"omp_sessions",
-	"delegate_work",
-	"dispatch_work",
-	"wait_work",
-	"ask_back",
-	"answer_work",
-	"cancel_work",
-	"create_group",
-	"post_to_group",
+const TAINT_SOURCE_TOOL_RE =
+	/^(?:web_fetch|web_search|fetch|fetch_url|browser|http_get|scrape|search_web|read_url|github_issue|mail_read|email_read)$/i;
+const SAFE_GIT_BRANCH_RE = /^[a-zA-Z0-9._/-]{1,120}$/;
+const QUARANTINED_SAFE_SIDECAR_TOOLS = new Set(["read", "grep", "find", "ls", "glob", "web_search", "web_fetch"]);
+const MEMORY_MCP_NAME_RE = /(?:norn|mem|memory|knowledge|brain|graphiti|zep)/i;
+const LOOP_TIME_UNIT_RE = /^(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$/i;
+const LOOP_COMPACT_DURATION_RE =
+	/^(?:\d+(?:h|hr|hrs|hour|hours|m|min|mins|minute|minutes|s|sec|secs|second|seconds))+$/i;
+const TAINT_RANK: Record<BotTaintLevel, number> = {
+	none: 0,
+	digest_metadata: 1,
+	external_untrusted: 2,
+};
+
+function elevateTaintLevel(current: BotTaintLevel, next: BotTaintLevel): BotTaintLevel {
+	return TAINT_RANK[next] > TAINT_RANK[current] ? next : current;
+}
+
+function toChannelQuietHours(qh?: BotQuietHours | null): ChannelQuietHours | undefined {
+	if (!qh?.enabled) return undefined;
+	return {
+		enabled: true,
+		start: `${String(Math.max(0, Math.min(23, Math.floor(qh.startHour)))).padStart(2, "0")}:00`,
+		end: `${String(Math.max(0, Math.min(23, Math.floor(qh.endHour)))).padStart(2, "0")}:00`,
+		...(qh.timezone?.trim() ? { timeZone: qh.timezone.trim() } : {}),
+	};
+}
+
+function isSoulBrainPath(relPath: string): boolean {
+	const normalized = path.posix
+		.normalize(relPath.trim().replace(/\\/g, "/"))
+		.replace(/^\.\/+/, "")
+		.toLowerCase();
+	return normalized === "soul.md" || /(?:^|\/)soul\.md$/.test(normalized);
+}
+
+function stripLoopArgsPrompt(rawArgs?: string): string {
+	const trimmed = rawArgs?.trim() ?? "";
+	if (!trimmed) return "";
+	const kept: string[] = [];
+	let rest = trimmed;
+
+	const firstMatch = /^(\S+)([\s\S]*)$/.exec(rest);
+	if (firstMatch) {
+		const first = firstMatch[1]!;
+		const tail = firstMatch[2]!.trimStart();
+		if (/^\d+$/.test(first)) {
+			kept.push(first);
+			const secondMatch = /^(\S+)([\s\S]*)$/.exec(tail);
+			if (secondMatch && LOOP_TIME_UNIT_RE.test(secondMatch[1]!)) {
+				kept.push(secondMatch[1]!);
+				rest = secondMatch[2]!.trimStart();
+			} else {
+				rest = tail;
+			}
+		} else if (LOOP_COMPACT_DURATION_RE.test(first)) {
+			kept.push(first);
+			rest = tail;
+		}
+	}
+
+	const condMatch = /^(--(?:while|until))(?:\s*=\s*|\s+)([\s\S]*)$/.exec(rest);
+	if (condMatch) {
+		const flag = condMatch[1]!;
+		const afterFlag = condMatch[2]!;
+		let cmdToken = "";
+		if (afterFlag.startsWith("'") || afterFlag.startsWith('"')) {
+			const quote = afterFlag[0]!;
+			let i = 1;
+			while (i < afterFlag.length) {
+				const ch = afterFlag[i]!;
+				if (ch === "\\" && quote === '"' && i + 1 < afterFlag.length) {
+					i += 2;
+					continue;
+				}
+				if (ch === quote) {
+					i += 1;
+					break;
+				}
+				i += 1;
+			}
+			cmdToken = afterFlag.slice(0, i);
+		} else {
+			cmdToken = /^\S+/.exec(afterFlag)?.[0] ?? "";
+		}
+		if (cmdToken) {
+			kept.push(flag, cmdToken);
+		}
+	}
+
+	return kept.join(" ").trim();
+}
+
+function sanitizeWorktreeSlug(branchPrefix?: string): string {
+	const raw = (branchPrefix || "spec")
+		.toLowerCase()
+		.replace(/^bot\/speculative-?/, "")
+		.replace(/^bot\//, "")
+		.replace(/[^a-z0-9-]+/g, "-")
+		.replace(/-+/g, "-")
+		.replace(/^-+|-+$/g, "");
+	const stamp = `${Date.now().toString(36).slice(-5)}-${randomUUID().slice(0, 4)}`;
+	const maxPrefixLen = Math.max(1, 30 - stamp.length - 1);
+	const base = (raw || "spec").slice(0, maxPrefixLen).replace(/-+$/g, "") || "spec";
+	const slug = `${base}-${stamp}`
+		.replace(/[^a-z0-9-]/g, "")
+		.slice(0, 31)
+		.replace(/^-+|-+$/g, "");
+	return /^[a-z0-9][a-z0-9-]{0,30}$/.test(slug) ? slug : `spec-${randomUUID().slice(0, 8)}`;
+}
+
+function parseWorktreePathFromPorcelain(porcelainOutput: string, branch: string): string | null {
+	const targetRef = `refs/heads/${branch}`;
+	let currentPath: string | null = null;
+	for (const rawLine of porcelainOutput.split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (!line) {
+			currentPath = null;
+			continue;
+		}
+		if (line.startsWith("worktree ")) {
+			currentPath = line.slice("worktree ".length).trim();
+		} else if (line.startsWith("branch ") && line.slice("branch ".length).trim() === targetRef && currentPath) {
+			return currentPath;
+		}
+	}
+	return null;
+}
+
+function createTaggedError(message: string, code: string): Error & { code: string } {
+	const err = new Error(message) as Error & { code: string };
+	err.code = code;
+	return err;
+}
+
+const QUARANTINED_FORBIDDEN_HOST_TOOLS = new Set([
 	"configure_self",
 	"update_bot",
-	"computer_screenshot",
-	"computer_exec_status",
-	"workspace_exec_status",
+	"create_bot",
+	"retire_bot",
+	"stop_bot",
+	"self_tune",
+	"resolve_confirmation",
+	"speculative_branch",
+	"bot_lab",
+	"self_extend",
+	"request_human_help",
+	"evolution_ledger",
+	"bot_routine",
+	"brain_write",
+	"omp_plugins",
+	"local_bot_invoke",
+	"local_memory_sync",
+	"workspace_exec_bg",
+	"bot_save_skill",
+	"create_group",
+	"post_to_group",
+	"delegate_work",
+	"dispatch_work",
+	"deliver_briefing",
+	"check_back",
+	"note_bot",
+	"set_execution_mode",
+	"bot_remember",
 ]);
+
+function isSafeGitBranchName(branch: string): boolean {
+	const trimmed = branch.trim();
+	if (!SAFE_GIT_BRANCH_RE.test(trimmed)) return false;
+	if (trimmed.startsWith("-") || trimmed.startsWith("/") || trimmed.endsWith("/") || trimmed.endsWith(".lock")) {
+		return false;
+	}
+	if (trimmed.includes("..") || trimmed.includes("//") || trimmed.includes("@{")) return false;
+	return true;
+}
+
+function execLocalGit(cwd: string, args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+	const { promise, resolve } = Promise.withResolvers<{ ok: boolean; stdout: string; stderr: string }>();
+	childProcess.execFile(
+		"git",
+		args,
+		{
+			cwd,
+			windowsHide: true,
+			timeout: 30_000,
+			maxBuffer: 4 * 1024 * 1024,
+			env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+		},
+		(error, stdout, stderr) => {
+			resolve({
+				ok: !error,
+				stdout: String(stdout ?? ""),
+				stderr: String(stderr ?? error?.message ?? ""),
+			});
+		},
+	);
+	return promise;
+}
+
+function requiresSessionSettled(mode?: BotExecutionMode | null): boolean {
+	if (!mode) return false;
+	return mode.strategy === "goal" || mode.strategy === "loop" || mode.advisor === true;
+}
+
+export interface ResolveDeferredApprovalResult {
+	ok: boolean;
+	approval: BotDeferredApproval | null;
+	deferred?: BotDeferredApproval | null;
+	output?: string;
+	error?: string;
+}
+
+interface PreApprovedActionGrant {
+	approvalId: string;
+	toolName: string;
+	actionSummary: string;
+	argsCanonical: string;
+	rawArgs: Record<string, unknown>;
+	expiresAt: number;
+	uiMatched: boolean;
+	consumed: boolean;
+}
 
 interface PendingPrompt {
 	resolve: () => void;
@@ -383,6 +788,18 @@ interface ActiveRun {
 	ancestors: readonly string[];
 	retryPausedTimeout?: boolean;
 	lastAutoRetryFailure?: string | null;
+	executionMode?: BotExecutionMode | null;
+	appliedExecutionMode?: BotExecutionMode | null;
+	awaitingSessionSettled: boolean;
+	promptCompleted: boolean;
+	effectiveTrustZone: BotTrustZone;
+	taintLevel: BotTaintLevel;
+	tainted: boolean;
+	taintProvenance?: string | null;
+	isManualTrigger?: boolean;
+	preApprovedAction?: PreApprovedActionGrant | null;
+	speculativeWorktree?: { path: string; branch: string; baseCwd: string; baseHeadSha?: string | null } | null;
+	speculativeDiffSummary?: string | null;
 }
 
 interface QueuedRun {
@@ -399,6 +816,12 @@ interface QueuedRun {
 	modelOverride?: string | null;
 	precheckCommand?: string | null;
 	routineSnapshot?: BotRoutine | null;
+	executionMode?: BotExecutionMode | null;
+	trustZoneOverride?: BotTrustZone | null;
+	initialTaintLevel?: BotTaintLevel;
+	taintProvenance?: string | null;
+	isManualTrigger?: boolean;
+	preApprovedAction?: PreApprovedActionGrant | null;
 	depth: number;
 	rootKey: string;
 	ancestors: readonly string[];
@@ -426,6 +849,7 @@ interface RemoteDelegationEntry {
 	runId: string;
 	mode: "sync" | "async";
 	deliverTo: "me" | "user";
+	trustZone?: BotTrustZone;
 	promise: Promise<string>;
 	cancelled: boolean;
 	askBackListeners: Set<{
@@ -445,8 +869,12 @@ export function buildBotIdentityPrompt(
 	bot: BotProfile,
 	memorySummary = "",
 	groupContext: BotGroup | null = null,
+	brainContext = "",
 ): string {
-	return buildSharedBotIdentityPrompt(bot, memorySummary, groupContext, { hostMode: "remote" });
+	return buildSharedBotIdentityPrompt(bot, memorySummary, groupContext, {
+		hostMode: "remote",
+		...(brainContext ? { brainContext } : {}),
+	});
 }
 
 export { wrapRoutinePrompt };
@@ -463,6 +891,18 @@ export class BotRuntime {
 	readonly #store: BotStore;
 	readonly #supervisor: BotHostSupervisor;
 	readonly #events: BotEventBus;
+	readonly #dataDir: string;
+	readonly #ephemeralDataDir: string | null;
+	readonly #brainFs: BotBrainFs;
+	readonly #secretVault: BotSecretVault;
+	readonly #botLab: BotLab;
+	readonly #selfExtend: BotSelfExtendManager;
+	readonly #hostSourceRepo: string | null;
+	#brainInitPromise: Promise<void> | null = null;
+	readonly #companionHub: CompanionMeshHub;
+	readonly #ownsCompanionHub: boolean;
+	readonly #channelManager: ChannelManager;
+	readonly #ownsChannelManager: boolean;
 	readonly #hostBackend: RemoteHostBackend;
 	readonly #hostPlatform: string;
 	readonly #upgradeCommand: string | null;
@@ -499,6 +939,8 @@ export class BotRuntime {
 	readonly #runUsage = new Map<string, BotRunUsageAccumulator>();
 	readonly #readyContainers = new Map<string, { containerId: string; startedAt: number | null; verifiedAt: number }>();
 	readonly #pendingContainers = new Map<string, Promise<SupervisorContainer>>();
+	readonly #dockerSyncQueues = new Map<string, Promise<void>>();
+	readonly #humanRequestLocks = new Map<string, Promise<void>>();
 	readonly #pendingDeltas = new Map<string, { botId: string; runId: string; groupId: string | null; delta: string }>();
 	readonly #pendingSessions = new Map<string, Promise<BotSession>>();
 	readonly #sessionGenerations = new Map<string, number>();
@@ -539,6 +981,7 @@ export class BotRuntime {
 		},
 	});
 	readonly #pendingConnectorNotes = new Map<string, string[]>();
+	readonly #mcpServersCache = new Map<string, { at: number; servers: RpcMcpServerInfo[] }>();
 	#modelsCache: { at: number; models: Array<{ id: string; provider: string; name?: string }> } | null = null;
 	readonly #maxRunRetries: number;
 	readonly #retryBaseDelayMs: number;
@@ -572,12 +1015,74 @@ export class BotRuntime {
 			hostPlatform?: string;
 			upgradeCommand?: string;
 			forkOmpRpcSupported?: boolean;
+			dataDir?: string;
+			agentDir?: string;
+			hostSourceRepo?: string | null;
+			watchdogWindowMs?: number;
+			watchdogFailureThreshold?: number;
+			companionHub?: CompanionMeshHub;
+			channelManager?: ChannelManager;
+			channelAdapterFactory?: ChannelAdapterFactory;
 		},
 	) {
 		this.#store = store;
 		this.#supervisor = supervisor;
 		this.#events = events;
+		if (options?.dataDir?.trim()) {
+			this.#dataDir = options.dataDir.trim();
+			this.#ephemeralDataDir = null;
+		} else if (store.dbPath && store.dbPath !== ":memory:") {
+			this.#dataDir = path.dirname(store.dbPath);
+			this.#ephemeralDataDir = null;
+		} else {
+			this.#ephemeralDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-bot-host-brain-"));
+			this.#dataDir = this.#ephemeralDataDir;
+		}
+		this.#brainFs = new BotBrainFs(path.join(this.#dataDir, "brain"));
+		this.#secretVault = new BotSecretVault(path.join(this.#dataDir, "bot-vault"));
+		this.#botLab = new BotLab(path.join(this.#dataDir, "bot-lab"), {
+			getVaultEnv: () => this.#secretVault.getSecretValues(),
+			redactOutput: text => this.#secretVault.redactSecrets(text),
+		});
 		this.#hostBackend = options?.hostBackend ?? supervisor.backend ?? "docker";
+		const useDockerCanary =
+			this.#hostBackend === "docker" && (supervisor instanceof SupervisorClient || supervisor.backend === "docker");
+		this.#selfExtend = new BotSelfExtendManager({
+			agentDir: options?.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? path.join(this.#dataDir, "agent"),
+			brainFs: this.#brainFs,
+			getVaultEnv: () => this.#secretVault.getSecretValues(),
+			...(useDockerCanary ? { canaryExecutor: (slug, code) => this.#runDockerCanary(slug, code) } : {}),
+			...(options?.watchdogWindowMs !== undefined ? { watchdogWindowMs: options.watchdogWindowMs } : {}),
+			...(options?.watchdogFailureThreshold !== undefined
+				? { watchdogFailureThreshold: options.watchdogFailureThreshold }
+				: {}),
+		});
+		this.#hostSourceRepo =
+			options?.hostSourceRepo !== undefined
+				? options.hostSourceRepo?.trim() || null
+				: process.env.OMP_HOST_SOURCE_REPO?.trim() || null;
+		this.#ownsCompanionHub = !options?.companionHub;
+		this.#companionHub =
+			options?.companionHub ??
+			new CompanionMeshHub({
+				store,
+				events,
+				brainFs: this.#brainFs,
+			});
+		this.#ownsChannelManager = !options?.channelManager;
+		this.#channelManager =
+			options?.channelManager ??
+			new ChannelManager({
+				callbacks: {
+					onMessage: message => this.#handleInboundChannelMessage(message),
+					onAction: action => this.#handleInboundChannelAction(action),
+				},
+				statePersistence: {
+					load: () => this.#store.getChannelManagerState(),
+					save: state => this.#store.setChannelManagerState(state),
+				},
+				...(options?.channelAdapterFactory ? { adapterFactory: options.channelAdapterFactory } : {}),
+			});
 		this.#hostPlatform = options?.hostPlatform ?? process.platform;
 		this.#forkOmpRpcSupported = options?.forkOmpRpcSupported ?? true;
 		this.#upgradeCommand = options?.upgradeCommand?.trim() || process.env.OMP_BOT_UPGRADE_CMD?.trim() || null;
@@ -612,6 +1117,190 @@ export class BotRuntime {
 		});
 		this.#idleSweepTimer = setInterval(() => this.#sweepIdleSessions(), 60_000);
 		this.#idleSweepTimer.unref?.();
+		try {
+			const persistedChannels = this.#store.getChannelConfigs();
+			if (persistedChannels.length > 0) {
+				void this.#channelManager.configure(persistedChannels);
+			}
+		} catch {
+			// ignore channel auto-start errors on minimal mock stores
+		}
+	}
+
+	get companionHub(): CompanionMeshHub {
+		return this.#companionHub;
+	}
+
+	get brainFs(): BotBrainFs {
+		return this.#brainFs;
+	}
+
+	get secretVault(): BotSecretVault {
+		return this.#secretVault;
+	}
+
+	get botLab(): BotLab {
+		return this.#botLab;
+	}
+
+	get selfExtend(): BotSelfExtendManager {
+		return this.#selfExtend;
+	}
+
+	get channelManager(): ChannelManager {
+		return this.#channelManager;
+	}
+
+	async ensureBrainReady(): Promise<void> {
+		await this.#ensureBrainInitialized();
+	}
+
+	async #ensureBrainInitialized(): Promise<void> {
+		if (!this.#brainInitPromise) {
+			this.#brainInitPromise = this.#brainFs
+				.ensureInitialized()
+				.then(() => undefined)
+				.catch(() => {
+					this.#brainInitPromise = null;
+				});
+		}
+		await this.#brainInitPromise;
+	}
+
+	async #handleInboundChannelMessage(message: InboundChannelMessage): Promise<void> {
+		const text = message.text.trim();
+		if (!text) return;
+		const chief = this.#store.ensureChiefBot();
+		const senderLabel = message.senderName?.trim() || message.senderId;
+		const formatted = `[Inbound ${message.kind} from ${senderLabel}]: ${text}`;
+		this.#recordAudit(
+			chief.id,
+			"channel.inbound_message",
+			"info",
+			`${message.kind}:${senderLabel}: ${text.slice(0, 120)}`,
+		);
+		const replyWaiter = Promise.withResolvers<string>();
+		try {
+			await this.#enqueue(
+				chief.id,
+				formatted,
+				"message",
+				null,
+				"queue",
+				"chat",
+				null,
+				null,
+				replyWaiter.resolve,
+				replyWaiter.reject,
+				undefined,
+				{ displayContent: formatted },
+			);
+			const reply = await replyWaiter.promise;
+			if (reply.trim()) {
+				await this.#channelManager.dispatchText(reply.trim(), {
+					channelId: message.channelId,
+					chatId: message.chatId,
+				});
+			}
+		} catch (err) {
+			const errMsg = err instanceof Error ? err.message : String(err);
+			await this.#channelManager
+				.dispatchText(`Chief could not complete that request: ${errMsg}`, {
+					channelId: message.channelId,
+					chatId: message.chatId,
+				})
+				.catch(() => undefined);
+		}
+	}
+
+	async #handleInboundChannelAction(action: InboundChannelAction): Promise<ChannelActionOutcome> {
+		switch (action.action) {
+			case "briefing_up": {
+				const updated = this.rateBriefing(action.targetId, 1);
+				return updated
+					? { ok: true, message: `Saved thumbs up for "${updated.title}".` }
+					: { ok: false, message: "Briefing not found." };
+			}
+			case "briefing_down": {
+				const updated = this.rateBriefing(action.targetId, -1);
+				return updated
+					? { ok: true, message: `Saved thumbs down for "${updated.title}".` }
+					: { ok: false, message: "Briefing not found." };
+			}
+			case "approve": {
+				const res = await this.resolveDeferredApproval(
+					action.targetId,
+					"approved",
+					`Approved via ${action.kind} by ${action.senderId}`,
+				);
+				return {
+					ok: res.ok,
+					message: res.ok ? res.output || "Approved and executed." : res.error || "Deferred approval failed.",
+				};
+			}
+			case "reject": {
+				const res = await this.resolveDeferredApproval(
+					action.targetId,
+					"rejected",
+					`Rejected via ${action.kind} by ${action.senderId}`,
+				);
+				return {
+					ok: res.ok,
+					message: res.ok ? res.output || "Rejected." : res.error || "Failed to reject deferred approval.",
+				};
+			}
+		}
+	}
+
+	async runPeriodicMaintenance(): Promise<void> {
+		const now = Date.now();
+		await this.#channelManager.flushQueuedBriefings().catch(() => undefined);
+		try {
+			this.#store.recordIgnoredBriefingsOlderThan(now - 24 * 60 * 60_000, now);
+		} catch {
+			// non-fatal maintenance sweep
+		}
+		try {
+			this.#store.expireStaleDeferredApprovals(7 * 24 * 60 * 60_000, now);
+		} catch {
+			// non-fatal maintenance sweep
+		}
+		try {
+			this.#store.expireStaleHumanRequests(14 * 24 * 60 * 60_000, now);
+		} catch {
+			// non-fatal maintenance sweep
+		}
+		try {
+			this.#store.decayExpiredThoughts(now);
+		} catch {
+			// non-fatal maintenance sweep
+		}
+	}
+
+	#defaultExecutionModeForTrack(track?: BotRoutineTrack | null): BotExecutionMode | null {
+		switch (track) {
+			case "sleep_dream":
+				return {
+					strategy: "goal",
+					goalObjective:
+						"Complete sleep-time memory consolidation, bi-temporal conflict resolution, and SLEEP_PRECOMPUTE.md updates.",
+				};
+			case "proactive_exec":
+				return {
+					strategy: "goal",
+					advisor: true,
+					goalObjective:
+						"Triage pending inner thoughts and due open loops, execute highest-ROI work, and deliver verified briefings.",
+				};
+			case "weekly_evolution":
+				return {
+					strategy: "goal",
+					goalObjective:
+						"Complete weekly self-evolution review, tune routines/skills, write weekly reflection, and deliver the Living Mirror briefing.",
+				};
+			default:
+				return null;
+		}
 	}
 
 	get hostBackend(): RemoteHostBackend {
@@ -797,7 +1486,8 @@ export class BotRuntime {
 			updated.approvalMode !== previous.approvalMode ||
 			updated.computerEnabled !== previous.computerEnabled ||
 			updated.containerProfile !== previous.containerProfile ||
-			updated.workDir !== previous.workDir;
+			updated.workDir !== previous.workDir ||
+			updated.trustZone !== previous.trustZone;
 		const modelChanged = updated.model !== previous.model;
 		const runtimeSettingChanged =
 			updated.actMode !== previous.actMode ||
@@ -946,6 +1636,26 @@ export class BotRuntime {
 		this.#watchVncTickets.clear();
 		this.#oauth.dispose();
 		this.#pendingConnectorNotes.clear();
+		if (this.#ownsCompanionHub) {
+			this.#companionHub.dispose();
+		}
+		if (this.#ownsChannelManager) {
+			void this.#channelManager.dispose();
+		}
+		const labDispose = this.#botLab.dispose().catch(() => undefined);
+		void labDispose;
+		if (this.#ephemeralDataDir) {
+			const dirToClean = this.#ephemeralDataDir;
+			const cleanup = () => {
+				try {
+					fs.rmSync(dirToClean, { recursive: true, force: true });
+				} catch {
+					// ignore ephemeral temp cleanup failure
+				}
+			};
+			cleanup();
+			void Promise.allSettled([this.#brainInitPromise ?? Promise.resolve(), labDispose]).finally(cleanup);
+		}
 	}
 
 	markRead(targetKey: string, readAt?: number): void {
@@ -1037,6 +1747,7 @@ export class BotRuntime {
 	}
 
 	#recordLog(botId: string, level: BotLogEntry["level"], message: string, runId: string | null = null): void {
+		if (this.#disposed) return;
 		const trimmed = message.trim();
 		if (!trimmed) return;
 		const entry = this.#store.addLog(botId, level, trimmed, runId);
@@ -1327,6 +2038,7 @@ export class BotRuntime {
 		}
 		const suppressNoop = routine.mode === "heartbeat" || routine.suppressNoop === true;
 		const modelOverride = routine.gateModel?.trim() || routine.model?.trim() || null;
+		const executionMode = this.#defaultExecutionModeForTrack(routine.track);
 		// One-shot routines queue instead of skipping on overlap (#10); precheckCommand runs serialized inside #drain (#12).
 		const overlap: "queue" | "skip" = routine.schedule.kind === "once" ? "queue" : "skip";
 		return await this.#enqueue(
@@ -1347,6 +2059,7 @@ export class BotRuntime {
 				modelOverride,
 				precheckCommand: routine.precheckCommand?.trim() || null,
 				routineSnapshot: routine,
+				...(executionMode ? { executionMode } : {}),
 			},
 		);
 	}
@@ -1483,11 +2196,18 @@ export class BotRuntime {
 
 	async #proposeRoutineForBot(botId: string, runId: string, input: unknown): Promise<BotRoutineProposal> {
 		if (this.#store.getComputer(botId).takeover) throw new Error("A person is controlling this bot's computer.");
-		const prepared = prepareRoutineProposal(input, this.#store, botId, runId);
+		const actor = this.#store.getBot(botId);
+		const prepared = prepareRoutineProposal(input, this.#store, botId, runId, Date.now(), {
+			allowTargetBot: Boolean(actor?.isMain),
+		});
+		const targetBotId = prepared.targetBotId ?? prepared.botId;
+		if (targetBotId !== botId) {
+			const targetBot = this.#store.getBot(targetBotId);
+			if (!targetBot) throw new Error(`Target bot "${targetBotId}" not found.`);
+		}
 		const previousRoutine = prepared.routineId ? this.#store.getRoutine(prepared.routineId) : null;
-		const bot = this.#store.getBot(botId);
 		const effectivePolicy = resolveEffectiveApprovalMode(
-			bot?.approvalMode,
+			actor?.approvalMode,
 			this.#store.getWorkspaceSettings().defaultApprovalMode,
 		);
 		if (shouldAutoApplyRoutine(effectivePolicy)) {
@@ -1549,18 +2269,31 @@ export class BotRuntime {
 					if (current.enabled && nextRunAt === null) throw new Error("The schedule has no future run.");
 					routine = this.#store.createRoutine(
 						{
-							botId: current.botId,
+							botId: current.targetBotId ?? current.botId,
 							name: current.name,
 							prompt: current.prompt,
 							schedule: current.schedule,
 							enabled: current.enabled ?? true,
+							...(current.mode ? { mode: current.mode } : {}),
+							...(current.suppressNoop !== undefined && current.suppressNoop !== null
+								? { suppressNoop: current.suppressNoop }
+								: {}),
+							...(current.precheckCommand !== undefined ? { precheckCommand: current.precheckCommand } : {}),
+							...(current.model !== undefined ? { model: current.model } : {}),
+							...(current.gateModel !== undefined ? { gateModel: current.gateModel } : {}),
+							...(current.misfirePolicy ? { misfirePolicy: current.misfirePolicy } : {}),
+							...(current.track ? { track: current.track } : {}),
+							...(current.targetBotId
+								? { ownerBotId: this.#store.getRun(current.runId)?.botId ?? current.botId }
+								: {}),
 						},
 						nextRunAt,
 					);
 					resultRoutineId = routine.id;
 				} else {
 					const existing = current.routineId ? this.#store.getRoutine(current.routineId) : null;
-					if (!existing || existing.botId !== current.botId) throw new Error("That routine no longer exists.");
+					const expectedBotId = current.targetBotId ?? current.botId;
+					if (!existing || existing.botId !== expectedBotId) throw new Error("That routine no longer exists.");
 					if (current.expectedUpdatedAt !== existing.updatedAt)
 						throw new Error("The routine changed after this proposal was created.");
 					resultRoutineId = existing.id;
@@ -1575,6 +2308,15 @@ export class BotRuntime {
 								prompt: current.prompt,
 								schedule: current.schedule,
 								enabled: current.enabled ?? existing.enabled,
+								...(current.mode ? { mode: current.mode } : {}),
+								...(current.suppressNoop !== undefined && current.suppressNoop !== null
+									? { suppressNoop: current.suppressNoop }
+									: {}),
+								...(current.precheckCommand !== undefined ? { precheckCommand: current.precheckCommand } : {}),
+								...(current.model !== undefined ? { model: current.model } : {}),
+								...(current.gateModel !== undefined ? { gateModel: current.gateModel } : {}),
+								...(current.misfirePolicy ? { misfirePolicy: current.misfirePolicy } : {}),
+								...(current.track ? { track: current.track } : {}),
 								nextRunAt,
 							});
 							if (!existing.enabled && routine?.enabled) {
@@ -2050,14 +2792,17 @@ export class BotRuntime {
 			if (this.#disposed) return;
 			try {
 				await this.#ensureComputer(bot);
+				if (this.#disposed) return;
 				const ready = this.#store.updateBot(bot.id, { status: "ready" });
 				if (ready) this.#events.emit({ type: "bot.updated", bot: ready });
 				return;
 			} catch (error) {
-				if (attempt < 2 && isRetryableBotRunError(error) && !this.#disposed) {
+				if (this.#disposed) return;
+				if (attempt < 2 && isRetryableBotRunError(error)) {
 					await cancellableSleep(1_000 * 2 ** attempt, () => this.#disposed);
 					continue;
 				}
+				if (this.#disposed) return;
 				const failed = this.#store.updateBot(bot.id, { status: "error" });
 				if (failed) this.#events.emit({ type: "bot.updated", bot: failed });
 				this.#events.emit({ type: "log", botId: bot.id, level: "error", message: String(error) });
@@ -2161,7 +2906,12 @@ export class BotRuntime {
 			Date.now() - cached.verifiedAt < CONTAINER_READY_CACHE_TTL_MS;
 		if (!isFreshReady) {
 			await this.#waitForContainerReady(bot, container, runId);
+			if (this.#disposed) return container;
+			if (this.#hostBackend === "docker") {
+				await this.#syncManagedExtensionsToDockerContainers([bot.id]).catch(() => undefined);
+			}
 		}
+		if (this.#disposed) return container;
 		// Restore bot status back to "ready" when starting a stopped container via chat/run (#7).
 		let effectiveBot = this.#store.getBot(bot.id) ?? bot;
 		if (container.state === "running" && effectiveBot.status === "stopped") {
@@ -2397,6 +3147,12 @@ export class BotRuntime {
 			precheckCommand?: string | null;
 			routineSnapshot?: BotRoutine | null;
 			clientMessageId?: string | null;
+			executionMode?: BotExecutionMode | null;
+			trustZoneOverride?: BotTrustZone | null;
+			initialTaintLevel?: BotTaintLevel;
+			taintProvenance?: string | null;
+			isManualTrigger?: boolean;
+			preApprovedAction?: PreApprovedActionGrant | null;
 		},
 	): Promise<BotRun> {
 		const bot = this.#store.getBot(botId);
@@ -2457,6 +3213,12 @@ export class BotRuntime {
 			modelOverride: extra?.modelOverride ?? null,
 			precheckCommand: extra?.precheckCommand ?? null,
 			routineSnapshot: extra?.routineSnapshot ?? null,
+			executionMode: extra?.executionMode ?? null,
+			trustZoneOverride: extra?.trustZoneOverride ?? null,
+			initialTaintLevel: extra?.initialTaintLevel,
+			taintProvenance: extra?.taintProvenance ?? null,
+			isManualTrigger: extra?.isManualTrigger === true,
+			preApprovedAction: extra?.preApprovedAction ?? null,
 			depth: lineage?.depth ?? 0,
 			rootKey,
 			ancestors: lineage?.ancestors ?? [botId],
@@ -2944,14 +3706,338 @@ export class BotRuntime {
 	}
 
 	async #sendRpcCommand(bot: BotProfile, command: RpcCommand, timeoutMs?: number): Promise<RpcResponse> {
-		const botSession = await this.#getSession(bot);
-		await botSession.ready;
+		const botSession = await this.#getReadySession(bot);
 		return await this.#sendRpcOnSession(
 			botSession,
 			bot.id,
 			command,
 			timeoutMs ?? timeoutForCommand(command) ?? 30_000,
 		);
+	}
+
+	async #selectDockerCanaryBotId(): Promise<string | null> {
+		const nonStopped = this.#store
+			.listBots()
+			.filter(b => b.status !== "stopped")
+			.sort((a, b) => Number(Boolean(b.isMain)) - Number(Boolean(a.isMain)));
+
+		for (const bot of nonStopped) {
+			if (
+				this.#readyContainers.has(bot.id) ||
+				this.#sessions.has(bot.id) ||
+				this.#store.getComputer(bot.id).state === "running"
+			) {
+				return bot.id;
+			}
+		}
+
+		for (const bot of nonStopped) {
+			try {
+				const container = await this.#supervisor.getContainer(bot.id);
+				if (container.state === "running") {
+					return bot.id;
+				}
+			} catch {
+				// try next candidate
+			}
+		}
+
+		return null;
+	}
+
+	async #runDockerCanary(slug: string, code: string): Promise<CanaryValidationResult> {
+		const targetBotId = await this.#selectDockerCanaryBotId();
+		if (!targetBotId) {
+			return {
+				ok: false,
+				registeredTools: [],
+				registeredCommands: [],
+				error: "No running Docker bot container is available to isolate Canary validation.",
+			};
+		}
+
+		const safeSlug = slug.replace(/[^a-z0-9-]/gi, "-").slice(0, 40) || "ext";
+		const harnessB64 = Buffer.from(buildDockerCanaryHarnessSource(), "utf8").toString("base64");
+		const codeB64 = Buffer.from(code, "utf8").toString("base64");
+		const canaryScript = [
+			"set -eu",
+			"d=$(mktemp -d /tmp/omp-ext-canary.XXXXXX)",
+			`trap 'rm -rf -- "$d"' EXIT INT TERM`,
+			'printf "%s" "$1" | base64 -d > "$d/canary-runner.mjs"',
+			`base64 -d > "$d/bot-${safeSlug}.ts"`,
+			`env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/tmp TMPDIR="$d" OMP_CANARY_TARGET="$d/bot-${safeSlug}.ts" bun "$d/canary-runner.mjs"`,
+		].join("\n");
+
+		let res: { stdout: string; stderr: string; exitCode: number };
+		try {
+			res = await this.#supervisor.command(targetBotId, ["sh", "-c", canaryScript, "sh", harnessB64], codeB64, {
+				timeoutMs: DOCKER_CANARY_TIMEOUT_MS,
+			});
+		} catch (err) {
+			return {
+				ok: false,
+				registeredTools: [],
+				registeredCommands: [],
+				error: redactBotSecrets(err instanceof Error ? err.message : String(err)),
+			};
+		}
+
+		if (res.exitCode === 124) {
+			return {
+				ok: false,
+				registeredTools: [],
+				registeredCommands: [],
+				error: `Canary validation timed out after ${DOCKER_CANARY_TIMEOUT_MS}ms.`,
+			};
+		}
+
+		const markerIdx = res.stdout.lastIndexOf(DOCKER_CANARY_MARKER);
+		if (markerIdx !== -1) {
+			const jsonLine = res.stdout.slice(markerIdx + DOCKER_CANARY_MARKER.length).split(/\r?\n/)[0] ?? "";
+			try {
+				const parsed = JSON.parse(jsonLine) as Partial<CanaryValidationResult>;
+				if (parsed.ok === true && res.exitCode === 0) {
+					return {
+						ok: true,
+						registeredTools: Array.isArray(parsed.registeredTools)
+							? parsed.registeredTools.filter((s): s is string => typeof s === "string")
+							: [],
+						registeredCommands: Array.isArray(parsed.registeredCommands)
+							? parsed.registeredCommands.filter((s): s is string => typeof s === "string")
+							: [],
+					};
+				}
+				return {
+					ok: false,
+					registeredTools: [],
+					registeredCommands: [],
+					error: redactBotSecrets(
+						typeof parsed.error === "string" && parsed.error.trim()
+							? parsed.error.trim()
+							: res.stderr.trim() || `Canary exited with code ${res.exitCode}.`,
+					),
+				};
+			} catch {
+				// fall through to stderr reporting
+			}
+		}
+
+		const combinedErr = (res.stderr || res.stdout || `Docker canary exited with code ${res.exitCode}`).trim();
+		return {
+			ok: false,
+			registeredTools: [],
+			registeredCommands: [],
+			error: redactBotSecrets(combinedErr.slice(0, 2_000)),
+		};
+	}
+
+	async #syncSingleDockerContainer(botId: string, extraRemovedMcpNames: readonly string[]): Promise<void> {
+		if (this.#disposed) return;
+		const [managed, persistedRemovedMcpNames] = await Promise.all([
+			this.#selfExtend.listManaged(),
+			this.#selfExtend.listRemovedMcpNames().catch(() => [] as string[]),
+		]);
+		if (this.#disposed) return;
+		const removedMcpSet = new Set<string>([...persistedRemovedMcpNames, ...extraRemovedMcpNames]);
+
+		// Collect enabled TS extension files from host agentDir.
+		const enabledExtensions: Array<{ slug: string; dirName: string; bytes: Uint8Array }> = [];
+		for (const item of managed) {
+			if (item.kind !== "extension" || !item.enabled || item.quarantined) continue;
+			try {
+				const raw = await fs.promises.readFile(item.filePath);
+				enabledExtensions.push({
+					slug: item.slug,
+					dirName: `bot-${item.slug}`,
+					bytes: new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength),
+				});
+			} catch {
+				// Skip unreadable file cleanly; caller still prunes stale dirs.
+			}
+		}
+
+		// Collect authoritative bot-managed MCP entries from host agentDir/mcp.json.
+		const managedMcpItems = managed.filter(item => item.kind === "mcp");
+		let hostMcpServers: Record<string, unknown> = {};
+		if (managedMcpItems.length > 0) {
+			try {
+				const rawMcp = await fs.promises.readFile(path.join(this.#selfExtend.agentDir, "mcp.json"), "utf8");
+				const parsed = JSON.parse(rawMcp) as unknown;
+				if (isRecord(parsed) && isRecord(parsed.mcpServers)) {
+					hostMcpServers = parsed.mcpServers;
+				}
+			} catch {
+				hostMcpServers = {};
+			}
+		}
+		const shouldSyncMcp = managedMcpItems.length > 0 || removedMcpSet.size > 0;
+		const enabledDirNames = enabledExtensions.map(e => e.dirName);
+
+		// 1. Write every currently enabled bot-managed TS extension into `/data/.omp/agent/extensions/bot-<slug>/index.ts`.
+		for (const ext of enabledExtensions) {
+			await this.#supervisor.writeFile(botId, `/data/.omp/agent/extensions/${ext.dirName}/index.ts`, ext.bytes);
+		}
+
+		// 2. Always prune any disabled, removed, or Watchdog-quarantined `bot-*` extension directories
+		// (even when `managed.length === 0`) without touching user-owned extensions.
+		const pruneScript = [
+			'ext_root="/data/.omp/agent/extensions"',
+			'[ -d "$ext_root" ] || exit 0',
+			'for d in "$ext_root"/bot-*; do',
+			'  [ -e "$d" ] || continue',
+			'  name=$(basename "$d")',
+			"  keep=0",
+			'  for allowed in "$@"; do',
+			'    if [ "$name" = "$allowed" ]; then keep=1; break; fi',
+			"  done",
+			'  if [ "$keep" = "0" ]; then rm -rf -- "$d"; fi',
+			"done",
+		].join("\n");
+		await this.#supervisor.command(botId, ["sh", "-c", pruneScript, "sh", ...enabledDirNames], undefined, {
+			timeoutMs: 10_000,
+		});
+
+		// 3. Merge bot-managed MCP entries into `/data/.omp/agent/mcp.json`, preserving all user-owned entries (e.g. `norn-m`).
+		if (shouldSyncMcp) {
+			let root: Record<string, unknown> = {};
+			let servers: Record<string, unknown> = {};
+			let existed = false;
+			try {
+				const existingBytes = await this.#supervisor.readFile(botId, "/data/.omp/agent/mcp.json");
+				if (existingBytes.byteLength > 0) {
+					const parsed = JSON.parse(new TextDecoder().decode(existingBytes)) as unknown;
+					if (isRecord(parsed)) {
+						existed = true;
+						root = { ...parsed };
+						if (isRecord(parsed.mcpServers)) {
+							servers = { ...parsed.mcpServers };
+						}
+					}
+				}
+			} catch {
+				// File may not exist yet in the bot container; start clean.
+			}
+			for (const removedName of removedMcpSet) {
+				delete servers[removedName];
+			}
+			for (const item of managedMcpItems) {
+				if (item.enabled && !item.quarantined && Object.hasOwn(hostMcpServers, item.slug)) {
+					servers[item.slug] = hostMcpServers[item.slug];
+				} else {
+					delete servers[item.slug];
+				}
+			}
+			if (existed || Object.keys(servers).length > 0) {
+				const nextJson = `${JSON.stringify({ ...root, mcpServers: servers }, null, 2)}\n`;
+				await this.#supervisor.writeFile(botId, "/data/.omp/agent/mcp.json", new TextEncoder().encode(nextJson));
+			}
+		}
+	}
+
+	async #syncManagedExtensionsToDockerContainers(
+		botIds?: readonly string[],
+		options?: { removedMcpNames?: readonly string[] },
+	): Promise<{ syncedBotIds: string[]; errors: string[] }> {
+		if (this.#disposed || this.#hostBackend !== "docker") {
+			return { syncedBotIds: [], errors: [] };
+		}
+
+		const targetBotIds = botIds
+			? [...new Set(botIds)]
+			: this.#store
+					.listBots()
+					.filter(
+						b =>
+							b.status !== "stopped" &&
+							(this.#readyContainers.has(b.id) ||
+								this.#sessions.has(b.id) ||
+								this.#store.getComputer(b.id).state === "running"),
+					)
+					.map(b => b.id);
+
+		const extraRemoved = options?.removedMcpNames ?? [];
+		const syncedBotIds: string[] = [];
+		const errors: string[] = [];
+
+		await Promise.allSettled(
+			targetBotIds.map(async botId => {
+				const prev = this.#dockerSyncQueues.get(botId) ?? Promise.resolve();
+				const task = prev
+					.catch(() => undefined)
+					.then(async () => {
+						if (this.#disposed) return;
+						await this.#syncSingleDockerContainer(botId, extraRemoved);
+						syncedBotIds.push(botId);
+					});
+				const queueTail = task.catch(() => undefined);
+				this.#dockerSyncQueues.set(botId, queueTail);
+				try {
+					await task;
+				} catch (err) {
+					errors.push(`${botId}: ${err instanceof Error ? err.message : String(err)}`);
+				} finally {
+					if (this.#dockerSyncQueues.get(botId) === queueTail) {
+						this.#dockerSyncQueues.delete(botId);
+					}
+				}
+			}),
+		);
+
+		return { syncedBotIds, errors };
+	}
+
+	async #hotReloadAllSessions(options?: { extensionModulesChanged?: boolean }): Promise<{
+		reloadedBotIds: string[];
+		failedBotIds: string[];
+		staleBotIds: string[];
+		sidecarRecycleScheduled: boolean;
+	}> {
+		const reloadedBotIds: string[] = [];
+		const failedBotIds: string[] = [];
+		const staleBotIds: string[] = [];
+		const entries = [...this.#sessions.entries()];
+		await Promise.all(
+			entries.map(async ([botId, botSession]) => {
+				try {
+					const pluginsRes = await this.#sendRpcOnSession(
+						botSession,
+						botId,
+						{ type: "reload_plugins" },
+						15_000,
+					).catch(() => null);
+					const reloadRes = await this.#sendRpcOnSession(
+						botSession,
+						botId,
+						{ type: "reload", tree: true, keep: true },
+						15_000,
+					).catch(() => null);
+					this.#mcpServersCache.delete(botId);
+					if ((pluginsRes && pluginsRes.success !== false) || (reloadRes && reloadRes.success !== false)) {
+						reloadedBotIds.push(botId);
+					} else {
+						failedBotIds.push(botId);
+						this.#staleSessions.add(botId);
+						staleBotIds.push(botId);
+					}
+				} catch {
+					failedBotIds.push(botId);
+					this.#staleSessions.add(botId);
+					staleBotIds.push(botId);
+				}
+			}),
+		);
+		// OMP Core loads TypeScript `extensions/bot-<slug>/index.ts` at session startup,
+		// so extension mutations schedule clean next-turn session recycling across bots.
+		const sidecarRecycleScheduled = options?.extensionModulesChanged === true;
+		if (sidecarRecycleScheduled) {
+			for (const [botId] of entries) {
+				this.#staleSessions.add(botId);
+				if (!staleBotIds.includes(botId)) {
+					staleBotIds.push(botId);
+				}
+			}
+		}
+		return { reloadedBotIds, failedBotIds, staleBotIds, sidecarRecycleScheduled };
 	}
 
 	#queryRemoteUsageStats(endpoint: string, params?: Record<string, string>): unknown {
@@ -3366,6 +4452,7 @@ export class BotRuntime {
 		options?: { runId?: string | null; recordConversationNote?: boolean },
 	): void {
 		if (input.action === "test") return;
+		this.#mcpServersCache.delete(bot.id);
 		const detail = redactBotSecrets(
 			`${input.itemType}:${input.id}${input.scope ? ` (${input.scope})` : ""}${result.ok ? "" : ` - ${result.error || result.message}`}`,
 		).slice(0, 400);
@@ -3492,7 +4579,16 @@ export class BotRuntime {
 	async runCheckBack(checkBack: BotCheckBack): Promise<BotRun | null> {
 		const bot = this.#store.getBot(checkBack.botId);
 		if (!bot || bot.status === "stopped") return null;
-		const prompt = `[Scheduled Check-Back]\nYou asked to check back on:\n${checkBack.note}\n\nFollow up concisely and report only useful updates.`;
+		const suppressNoop = checkBack.suppressNoop !== false;
+		const prompt = [
+			"[Scheduled Check-Back]",
+			"You asked to check back on:",
+			checkBack.note,
+			"",
+			suppressNoop
+				? "Follow up concisely. If nothing meaningful changed or needs the user's attention, reply with exactly [HEARTBEAT_OK] and nothing else."
+				: "Follow up concisely and report only useful updates.",
+		].join("\n");
 		this.#recordAudit(bot.id, "bot.check_back.fire", "info", checkBack.note);
 		return await this.#enqueue(
 			bot.id,
@@ -3506,11 +4602,12 @@ export class BotRuntime {
 			undefined,
 			undefined,
 			{ depth: 0, rootKey: randomUUID(), ancestors: [bot.id] },
+			{ suppressNoop },
 		);
 	}
 
-	#hostToolDefinitions(bot: BotProfile): HostToolDefinition[] {
-		return [
+	#hostToolDefinitions(bot: BotProfile, trustZoneOverride?: BotTrustZone | null): HostToolDefinition[] {
+		const raw: HostToolDefinition[] = [
 			BOT_ROUTINE_HOST_TOOL,
 			BOT_SAVE_SKILL_HOST_TOOL,
 			...workspaceBgHostToolDefinitions(),
@@ -3519,6 +4616,8 @@ export class BotRuntime {
 				: computerHostToolDefinitions(this.#computerTools.hostMode)),
 			...remoteTeamHostToolDefinitions(Boolean(bot.isMain)),
 		];
+		const zone: BotTrustZone = trustZoneOverride ?? bot.trustZone ?? "privileged";
+		return filterToolsForTrustZone(raw, zone);
 	}
 
 	async #getSession(bot: BotProfile): Promise<BotSession> {
@@ -3586,6 +4685,8 @@ export class BotRuntime {
 				}, this.#sessionReadyTimeoutMs);
 				readyTimer.unref?.();
 				const bootStartedAt = Date.now();
+				await this.#ensureBrainInitialized();
+				const brainContext = await this.#brainFs.buildCoreContextBlock().catch(() => "");
 				const memorySummary = this.#store.pinnedMemorySummary(this.#memoryScopes(bot.id, null), 3_000);
 				const effectivePolicy = resolveEffectiveApprovalMode(
 					bot.approvalMode,
@@ -3593,14 +4694,41 @@ export class BotRuntime {
 				);
 				const sessionBot: BotProfile = {
 					...bot,
-					approvalMode: effectivePolicy,
-					instructions: buildBotIdentityPrompt(bot, memorySummary),
+					approvalMode: bot.trustZone === "quarantined" ? "ask" : effectivePolicy,
+					instructions: buildBotIdentityPrompt(bot, memorySummary, null, brainContext),
 				};
 				let lastErrorLog: string | null = null;
+				let bootReady = false;
+				let bootWatchdogRecorded = false;
+				const recordBootFailure = async (err: unknown): Promise<void> => {
+					const errMsg = err instanceof Error ? err.message : String(err);
+					if (bootWatchdogRecorded || isSessionStale() || errMsg === "Bot session invalidated.") return;
+					bootWatchdogRecorded = true;
+					const wd = await this.#selfExtend
+						.recordSidecarBootResult(false, errMsg, bootStartedAt)
+						.catch(() => ({ quarantinedSlugs: [] as string[], message: undefined as string | undefined }));
+					if (wd.quarantinedSlugs.length > 0) {
+						if (this.#hostBackend === "docker") {
+							await this.#syncManagedExtensionsToDockerContainers().catch(() => undefined);
+						}
+						const notice =
+							wd.message ?? `Watchdog quarantined broken extension(s): ${wd.quarantinedSlugs.join(", ")}`;
+						this.#recordLog(bot.id, "warn", notice);
+						this.#recordAudit(bot.id, "self_extend.watchdog_quarantine", "deny", notice);
+						if (err && typeof err === "object") {
+							(err as { watchdogQuarantined?: boolean }).watchdogQuarantined = true;
+						}
+					}
+				};
 				try {
 					if (this.#ompReadyGate) {
 						await this.#ompReadyGate.catch(() => undefined);
 					}
+					const refKeys = await this.#selfExtend.getReferencedVaultEnvKeys().catch(() => []);
+					const resolvedVaultEnv =
+						refKeys.length > 0 ? await this.#secretVault.getSecretValues(refKeys).catch(() => ({})) : undefined;
+					const extraEnv =
+						resolvedVaultEnv && Object.keys(resolvedVaultEnv).length > 0 ? resolvedVaultEnv : undefined;
 					session = await this.#supervisor.connectExec(
 						sessionBot,
 						routineToken,
@@ -3617,6 +4745,7 @@ export class BotRuntime {
 								}
 							}
 							if (frame.type === "ready") {
+								bootReady = true;
 								clearReadyTimer();
 								ready.resolve();
 								return;
@@ -3636,17 +4765,22 @@ export class BotRuntime {
 							if (opened) this.#sessions.delete(bot.id);
 							this.#oauth.clearForBot(bot.id, true);
 							this.#rejectRpcWaitersForBot(bot.id, new Error(disconnectMsg));
-							const active = this.#activeRuns.get(bot.id);
-							if (active) {
-								this.#denyPendingApprovals(active.runId);
-								active.pending.reject(new Error(disconnectMsg));
+							if (bootReady) {
+								const active = this.#activeRuns.get(bot.id);
+								if (active) {
+									this.#denyPendingApprovals(active.runId);
+									active.pending.reject(new Error(disconnectMsg));
+								}
 							}
 						},
+						extraEnv,
 					);
 				} catch (error) {
 					clearReadyTimer();
 					clearRoutineToken();
-					throw error;
+					const normalizedErr = error instanceof Error ? error : new Error(String(error));
+					await recordBootFailure(normalizedErr);
+					throw normalizedErr;
 				}
 				if (isSessionStale()) {
 					clearReadyTimer();
@@ -3661,14 +4795,22 @@ export class BotRuntime {
 							cleanupFailedSession(session);
 							throw new Error("Bot session invalidated.");
 						}
+						if (!bootWatchdogRecorded) {
+							bootWatchdogRecorded = true;
+							void this.#selfExtend
+								.recordSidecarBootResult(true, undefined, bootStartedAt)
+								.catch(() => undefined);
+						}
 						const tools = this.#hostToolDefinitions(bot);
 						if (tools.length > 0) {
 							session.send({ type: "set_host_tools", tools });
 						}
 					})
-					.catch(err => {
+					.catch(async err => {
 						cleanupFailedSession(session);
-						throw err;
+						const normalizedErr = err instanceof Error ? err : new Error(String(err));
+						await recordBootFailure(normalizedErr);
+						throw normalizedErr;
 					});
 				readyWithTools.catch(() => {});
 				const state: BotSession = {
@@ -3701,6 +4843,517 @@ export class BotRuntime {
 		} finally {
 			if (this.#pendingSessions.get(bot.id) === createPromise) {
 				this.#pendingSessions.delete(bot.id);
+			}
+		}
+	}
+
+	async #getReadySession(bot: BotProfile, allowWatchdogRetry = true): Promise<BotSession> {
+		try {
+			const botSession = await this.#getSession(bot);
+			await botSession.ready;
+			return botSession;
+		} catch (err) {
+			const quarantined = Boolean(
+				err && typeof err === "object" && (err as { watchdogQuarantined?: boolean }).watchdogQuarantined,
+			);
+			if (quarantined && allowWatchdogRetry && !this.#disposed && this.#store.getBot(bot.id)) {
+				const stale = this.#sessions.get(bot.id);
+				if (stale) {
+					this.#sessions.delete(bot.id);
+					try {
+						stale.session.close();
+					} catch {
+						// ignore
+					}
+				}
+				return await this.#getReadySession(bot, false);
+			}
+			throw err;
+		}
+	}
+
+	async #runGitInRepo(
+		botId: string,
+		cwd: string,
+		args: string[],
+	): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+		if (this.#hostBackend === "native") {
+			return await execLocalGit(cwd, args);
+		}
+		const res = await this.#supervisor.command(botId, ["git", "-C", cwd, ...args]);
+		return { ok: res.exitCode === 0, stdout: res.stdout, stderr: res.stderr };
+	}
+
+	async #findWorktreePathForBranch(botId: string, repoCwd: string, branch: string): Promise<string | null> {
+		const stored = this.#store.getSpeculativeWorktreeMeta(branch);
+		if (stored?.worktreePath) return stored.worktreePath;
+		const listRes = await this.#runGitInRepo(botId, repoCwd, ["worktree", "list", "--porcelain"]).catch(() => null);
+		if (listRes?.ok && listRes.stdout) {
+			return parseWorktreePathFromPorcelain(listRes.stdout, branch);
+		}
+		return null;
+	}
+
+	async #captureSpeculativeDiffSummary(
+		botId: string,
+		worktree: { path: string; branch: string; baseCwd: string; baseHeadSha?: string | null },
+	): Promise<string | null> {
+		const sections: string[] = [];
+		const statusRes = await this.#runGitInRepo(botId, worktree.path, ["status", "--short"]).catch(() => null);
+		if (statusRes?.ok && statusRes.stdout.trim()) {
+			sections.push(`Status:\n${statusRes.stdout.trim()}`);
+		}
+		const unstagedRes = await this.#runGitInRepo(botId, worktree.path, ["diff", "--stat"]).catch(() => null);
+		if (unstagedRes?.ok && unstagedRes.stdout.trim()) {
+			sections.push(`Unstaged:\n${unstagedRes.stdout.trim()}`);
+		}
+		const stagedRes = await this.#runGitInRepo(botId, worktree.path, ["diff", "--cached", "--stat"]).catch(
+			() => null,
+		);
+		if (stagedRes?.ok && stagedRes.stdout.trim()) {
+			sections.push(`Staged:\n${stagedRes.stdout.trim()}`);
+		}
+		if (worktree.baseHeadSha) {
+			const commitDiffRes = await this.#runGitInRepo(botId, worktree.path, [
+				"diff",
+				"--stat",
+				`${worktree.baseHeadSha}..HEAD`,
+			]).catch(() => null);
+			if (commitDiffRes?.ok && commitDiffRes.stdout.trim()) {
+				sections.push(`Committed (${worktree.baseHeadSha.slice(0, 7)}..HEAD):\n${commitDiffRes.stdout.trim()}`);
+			}
+		}
+		const summary = sections.join("\n\n").trim();
+		return summary ? redactBotSecrets(summary).slice(0, 4_000) : null;
+	}
+
+	async #probeMcpServers(
+		botId: string,
+		botSession?: BotSession | null,
+		options?: { timeoutMs?: number; maxAgeMs?: number },
+	): Promise<RpcMcpServerInfo[]> {
+		const maxAgeMs = options?.maxAgeMs ?? 60_000;
+		const cached = this.#mcpServersCache.get(botId);
+		if (cached && Date.now() - cached.at < maxAgeMs) {
+			return cached.servers;
+		}
+		const liveSession = botSession ?? this.#sessions.get(botId) ?? null;
+		if (liveSession && this.#forkOmpRpcSupported !== false) {
+			const timeoutMs = options?.timeoutMs ?? 2_000;
+			const res = await this.#sendRpcOnSession(liveSession, botId, { type: "get_mcp_servers" }, timeoutMs).catch(
+				() => null,
+			);
+			if (res && res.success !== false && isRecord(res.data) && Array.isArray(res.data.servers)) {
+				const servers = res.data.servers as RpcMcpServerInfo[];
+				this.#mcpServersCache.set(botId, { at: Date.now(), servers });
+				return servers;
+			}
+			// Cache empty result briefly on timeout/unsupported to avoid repeatedly stalling subsequent turns.
+			this.#mcpServersCache.set(botId, { at: Date.now(), servers: [] });
+			return [];
+		}
+		return cached?.servers ?? [];
+	}
+
+	#markAllBrainSessionsStale(): void {
+		for (const botId of this.#sessions.keys()) {
+			this.#staleSessions.add(botId);
+		}
+	}
+
+	async #markSessionsStaleIfMcpReferencesKey(keyName: string): Promise<void> {
+		if (!keyName) return;
+		const refKeys = await this.#selfExtend.getReferencedVaultEnvKeys().catch((): string[] => []);
+		if (refKeys.includes(keyName)) {
+			for (const botId of [...this.#sessions.keys()]) {
+				if (this.#running.has(botId) || this.#activeRuns.has(botId)) {
+					this.#staleSessions.add(botId);
+				} else {
+					this.#closeSession(botId);
+				}
+			}
+		}
+	}
+
+	async #redactWithVault(text: string): Promise<string> {
+		if (!text) return text;
+		const vaultRedacted = await this.#secretVault.redactSecrets(text).catch(() => text);
+		return redactPreservingVaultPlaceholders(vaultRedacted);
+	}
+
+	async #withHumanRequestLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+		const prev = this.#humanRequestLocks.get(id) ?? Promise.resolve();
+		const gate = Promise.withResolvers<void>();
+		const next = prev.then(() => gate.promise);
+		this.#humanRequestLocks.set(id, next);
+		await prev;
+		try {
+			return await fn();
+		} finally {
+			gate.resolve();
+			if (this.#humanRequestLocks.get(id) === next) {
+				this.#humanRequestLocks.delete(id);
+			}
+		}
+	}
+
+	#consumePreApprovedAction(
+		active: ActiveRun | undefined,
+		toolName: string,
+		args: Record<string, unknown>,
+		stage: "ui" | "host",
+		rawBody?: string,
+	): boolean {
+		const grant = active?.preApprovedAction;
+		if (!grant || grant.consumed) return false;
+		if (Date.now() > grant.expiresAt) return false;
+		const expected = grant.toolName.trim().toLowerCase();
+		const actual = toolName.trim().toLowerCase();
+		if (!expected || expected !== actual) return false;
+		if (stage === "ui" && grant.uiMatched) return false;
+
+		let matched = canonicalizeToolArgs(args) === grant.argsCanonical;
+		if (!matched && actual === "bash") {
+			const incomingCmd = extractBashCommandFromApproval(args, rawBody);
+			const expectedCmd = extractBashCommandFromApproval(grant.rawArgs);
+			if (incomingCmd && expectedCmd && incomingCmd === expectedCmd) {
+				matched = true;
+			}
+		}
+		if (!matched) return false;
+
+		const isHostTool =
+			AUTO_APPROVE_REMOTE_HOST_TOOLS.has(toolName) ||
+			READONLY_REMOTE_HOST_TOOLS.has(toolName) ||
+			QUARANTINED_FORBIDDEN_HOST_TOOLS.has(toolName) ||
+			toolName === "omp_memory" ||
+			toolName === "omp_sessions" ||
+			toolName === "omp_usage";
+		if (stage === "ui" && isHostTool) {
+			grant.uiMatched = true;
+		} else {
+			grant.consumed = true;
+		}
+		return true;
+	}
+
+	async #applyExecutionMode(
+		bot: BotProfile,
+		botSession: BotSession,
+		active: ActiveRun,
+		mode: BotExecutionMode,
+	): Promise<{ worktree?: { path: string; branch: string; baseCwd: string; baseHeadSha?: string | null } }> {
+		active.executionMode = mode;
+		active.appliedExecutionMode = {
+			...(active.appliedExecutionMode ?? { strategy: "standard" }),
+			...mode,
+		};
+		let worktree: { path: string; branch: string; baseCwd: string; baseHeadSha?: string | null } | undefined;
+
+		if (mode.strategy === "goal") {
+			await this.#sendRpcOnSession(
+				botSession,
+				bot.id,
+				{ type: "set_setting", path: "goal.enabled", value: true, scope: "runtime" },
+				15_000,
+			).catch(() => null);
+			await this.#sendRpcOnSession(
+				botSession,
+				bot.id,
+				{
+					type: "set_setting",
+					path: "goal.continuationModes",
+					value: ["interactive"],
+					scope: "runtime",
+				},
+				15_000,
+			).catch(() => null);
+			const objective =
+				mode.goalObjective?.trim() || "Complete the assigned objective thoroughly and verify results.";
+			const tokenBudget =
+				typeof mode.goalTokenBudget === "number" &&
+				Number.isFinite(mode.goalTokenBudget) &&
+				mode.goalTokenBudget > 0
+					? Math.round(mode.goalTokenBudget)
+					: undefined;
+			await this.#sendRpcOnSession(
+				botSession,
+				bot.id,
+				{
+					type: "goal",
+					op: "create",
+					objective,
+					...(tokenBudget !== undefined ? { token_budget: tokenBudget } : {}),
+				} as unknown as RpcCommand,
+				15_000,
+			).catch(() => null);
+			await this.#sendRpcOnSession(
+				botSession,
+				bot.id,
+				{
+					type: "set_setting",
+					path: "goal.continuationModes",
+					value: ["interactive", "rpc"],
+					scope: "runtime",
+				},
+				15_000,
+			).catch(() => null);
+		} else if (mode.strategy === "loop") {
+			await this.#sendRpcOnSession(
+				botSession,
+				bot.id,
+				{ type: "set_setting", path: "loop.mode", value: "prompt", scope: "runtime" },
+				15_000,
+			).catch(() => null);
+			const strippedArgs = stripLoopArgsPrompt(mode.loopArgs);
+			await this.#sendRpcOnSession(
+				botSession,
+				bot.id,
+				{
+					type: "set_loop_mode",
+					enabled: true,
+					...(strippedArgs ? { args: strippedArgs } : {}),
+				},
+				15_000,
+			).catch(() => null);
+		}
+
+		if (mode.advisor === true) {
+			const advisorRes = await this.#sendRpcOnSession(
+				botSession,
+				bot.id,
+				{ type: "set_setting", path: "advisor.enabled", value: true, scope: "runtime" },
+				15_000,
+			).catch(() => null);
+			await this.#sendRpcOnSession(
+				botSession,
+				bot.id,
+				{ type: "set_setting", path: "advisor.syncBacklog", value: "strict", scope: "runtime" },
+				15_000,
+			).catch(() => null);
+			if (
+				advisorRes &&
+				advisorRes.success !== false &&
+				isRecord(advisorRes.data) &&
+				advisorRes.data.advisorActive === false
+			) {
+				this.#recordLog(
+					bot.id,
+					"warn",
+					"Advisor mode enabled for run, but advisorActive is false (no advisor model configured).",
+					active.runId,
+				);
+			}
+			if (mode.advisorReviewMode) {
+				await this.#sendRpcOnSession(
+					botSession,
+					bot.id,
+					{ type: "set_setting", path: "advisor.reviewMode", value: mode.advisorReviewMode, scope: "runtime" },
+					15_000,
+				).catch(() => null);
+			}
+			if (mode.advisorSeverity) {
+				await this.#sendRpcOnSession(
+					botSession,
+					bot.id,
+					{
+						type: "set_setting",
+						path: "advisor.continueSeverity",
+						value: mode.advisorSeverity,
+						scope: "runtime",
+					},
+					15_000,
+				).catch(() => null);
+			}
+		} else if (mode.advisor === false) {
+			await this.#sendRpcOnSession(
+				botSession,
+				bot.id,
+				{ type: "set_setting", path: "advisor.enabled", value: false, scope: "runtime" },
+				15_000,
+			).catch(() => null);
+		}
+
+		if (mode.speculativeWorktree) {
+			const settings = this.#store.getExecutiveSettings();
+			if (!settings.allowSpeculativeWorktrees) {
+				throw new Error("Speculative git worktrees are disabled in executive settings.");
+			}
+			const repoCwd = mode.speculativeWorktree.repoCwd.trim();
+			if (!repoCwd) {
+				throw new Error("Speculative worktree repoCwd is required.");
+			}
+			const slug = sanitizeWorktreeSlug(mode.speculativeWorktree.branchPrefix);
+			const branch = `bot/speculative-${slug}`;
+			if (!isSafeGitBranchName(branch)) {
+				throw new Error(`Invalid speculative branch name "${branch}".`);
+			}
+
+			if (this.#hostBackend === "native" && fs.existsSync(repoCwd)) {
+				const topRes = await execLocalGit(repoCwd, ["rev-parse", "--show-toplevel"]);
+				if (!topRes.ok || !topRes.stdout.trim()) {
+					throw new Error(`Speculative worktree creation failed: "${repoCwd}" is not a git repository.`);
+				}
+				const repoRoot = topRes.stdout.trim();
+				const headRes = await execLocalGit(repoRoot, ["rev-parse", "HEAD"]);
+				const baseHeadSha = headRes.ok ? headRes.stdout.trim() : null;
+				const wtBase = path.join(this.#dataDir, "speculative-worktrees");
+				fs.mkdirSync(wtBase, { recursive: true });
+				const wtPath = path.join(wtBase, slug);
+				const addRes = await execLocalGit(repoRoot, ["worktree", "add", "-b", branch, wtPath, "HEAD"]);
+				if (!addRes.ok) {
+					throw new Error(
+						`Speculative worktree creation failed (refusing to edit main workspace): ${addRes.stderr.trim() || addRes.stdout.trim() || "git worktree add failed"}`,
+					);
+				}
+				worktree = { path: wtPath, branch, baseCwd: repoRoot, baseHeadSha };
+			} else if (this.#hostBackend !== "native") {
+				const topRes = await this.#runGitInRepo(bot.id, repoCwd, ["rev-parse", "--show-toplevel"]).catch(
+					() => null,
+				);
+				if (topRes?.ok && topRes.stdout.trim()) {
+					const repoRoot = topRes.stdout.trim();
+					const headRes = await this.#runGitInRepo(bot.id, repoRoot, ["rev-parse", "HEAD"]).catch(() => null);
+					const baseHeadSha = headRes?.ok ? headRes.stdout.trim() : null;
+					const wtPath = `/tmp/omp-speculative-wt/${slug}`;
+					await this.#supervisor.command(bot.id, ["mkdir", "-p", "/tmp/omp-speculative-wt"]).catch(() => null);
+					const addRes = await this.#runGitInRepo(bot.id, repoRoot, [
+						"worktree",
+						"add",
+						"-b",
+						branch,
+						wtPath,
+						"HEAD",
+					]);
+					if (!addRes.ok) {
+						throw new Error(
+							`Speculative worktree creation failed (refusing to edit main workspace): ${addRes.stderr.trim() || addRes.stdout.trim() || "git worktree add failed"}`,
+						);
+					}
+					worktree = { path: wtPath, branch, baseCwd: repoRoot, baseHeadSha };
+				}
+			}
+
+			if (!worktree) {
+				const wtRes = await this.#sendRpcOnSession(
+					botSession,
+					bot.id,
+					{
+						type: "worktree_create",
+						name: slug,
+						baseCwd: repoCwd,
+						baseRef: "HEAD",
+					},
+					30_000,
+				).catch(() => null);
+				if (
+					wtRes &&
+					wtRes.success !== false &&
+					isRecord(wtRes.data) &&
+					typeof wtRes.data.path === "string" &&
+					wtRes.data.path.trim() &&
+					typeof wtRes.data.branch === "string" &&
+					wtRes.data.branch.trim()
+				) {
+					worktree = {
+						path: wtRes.data.path.trim(),
+						branch: wtRes.data.branch.trim(),
+						baseCwd:
+							typeof wtRes.data.baseCwd === "string" && wtRes.data.baseCwd.trim()
+								? wtRes.data.baseCwd.trim()
+								: repoCwd,
+						baseHeadSha: null,
+					};
+				} else {
+					const errMsg =
+						wtRes && wtRes.success === false && typeof wtRes.error === "string"
+							? wtRes.error
+							: "Failed to create isolated speculative worktree";
+					throw new Error(`${errMsg} (refusing to edit main workspace).`);
+				}
+			}
+
+			active.speculativeWorktree = worktree;
+			this.#store.setSpeculativeWorktreeMeta(worktree.branch, {
+				branch: worktree.branch,
+				worktreePath: worktree.path,
+				repoCwd: worktree.baseCwd,
+				baseHeadSha: worktree.baseHeadSha ?? null,
+				createdAt: Date.now(),
+			});
+		}
+
+		this.#events.emit({
+			type: "execution_mode.updated",
+			botId: bot.id,
+			runId: active.runId,
+			mode,
+			status: "active",
+			...(worktree ? { detail: `worktree ${worktree.branch} at ${worktree.path}` } : {}),
+		});
+		return { worktree };
+	}
+
+	async #resetExecutionMode(bot: BotProfile, botSession: BotSession, appliedMode: BotExecutionMode): Promise<void> {
+		if (appliedMode.strategy === "goal") {
+			await this.#sendRpcOnSession(
+				botSession,
+				bot.id,
+				{ type: "goal", op: "drop" } as unknown as RpcCommand,
+				10_000,
+			).catch(() => null);
+			await this.#sendRpcOnSession(
+				botSession,
+				bot.id,
+				{ type: "set_setting", path: "goal.continuationModes", value: undefined, scope: "runtime" },
+				10_000,
+			).catch(() => null);
+			await this.#sendRpcOnSession(
+				botSession,
+				bot.id,
+				{ type: "set_setting", path: "goal.enabled", value: undefined, scope: "runtime" },
+				10_000,
+			).catch(() => null);
+		}
+		if (appliedMode.strategy === "loop") {
+			await this.#sendRpcOnSession(botSession, bot.id, { type: "set_loop_mode", enabled: false }, 10_000).catch(
+				() => null,
+			);
+			await this.#sendRpcOnSession(
+				botSession,
+				bot.id,
+				{ type: "set_setting", path: "loop.mode", value: undefined, scope: "runtime" },
+				10_000,
+			).catch(() => null);
+		}
+		if (appliedMode.advisor !== undefined) {
+			await this.#sendRpcOnSession(
+				botSession,
+				bot.id,
+				{ type: "set_setting", path: "advisor.enabled", value: undefined, scope: "runtime" },
+				10_000,
+			).catch(() => null);
+			await this.#sendRpcOnSession(
+				botSession,
+				bot.id,
+				{ type: "set_setting", path: "advisor.syncBacklog", value: undefined, scope: "runtime" },
+				10_000,
+			).catch(() => null);
+			if (appliedMode.advisorReviewMode) {
+				await this.#sendRpcOnSession(
+					botSession,
+					bot.id,
+					{ type: "set_setting", path: "advisor.reviewMode", value: undefined, scope: "runtime" },
+					10_000,
+				).catch(() => null);
+			}
+			if (appliedMode.advisorSeverity) {
+				await this.#sendRpcOnSession(
+					botSession,
+					bot.id,
+					{ type: "set_setting", path: "advisor.continueSeverity", value: undefined, scope: "runtime" },
+					10_000,
+				).catch(() => null);
 			}
 		}
 	}
@@ -3764,7 +5417,12 @@ export class BotRuntime {
 		};
 		const usage = this.#runUsage.get(runId) ?? new BotRunUsageAccumulator();
 		this.#runUsage.set(runId, usage);
-		this.#activeRuns.set(bot.id, {
+		const effectiveTrustZone: BotTrustZone = meta?.trustZoneOverride ?? bot.trustZone ?? "privileged";
+		const initialTaintLevel: BotTaintLevel = elevateTaintLevel(
+			effectiveTrustZone === "quarantined" ? "external_untrusted" : "none",
+			normalizeTaintLevel(meta?.initialTaintLevel),
+		);
+		const activeRun: ActiveRun = {
 			runId,
 			promptId,
 			pending,
@@ -3777,16 +5435,29 @@ export class BotRuntime {
 			depth: meta?.depth ?? 0,
 			rootKey: meta?.rootKey ?? randomUUID(),
 			ancestors: meta?.ancestors ?? [bot.id],
-		});
+			executionMode: meta?.executionMode ?? null,
+			appliedExecutionMode: null,
+			awaitingSessionSettled: false,
+			promptCompleted: false,
+			effectiveTrustZone,
+			taintLevel: initialTaintLevel,
+			tainted: initialTaintLevel !== "none",
+			taintProvenance:
+				meta?.taintProvenance ?? (effectiveTrustZone === "quarantined" ? "quarantined_trust_zone" : null),
+			isManualTrigger: meta?.isManualTrigger === true,
+			preApprovedAction: meta?.preApprovedAction ?? null,
+			speculativeWorktree: null,
+			speculativeDiffSummary: null,
+		};
+		this.#activeRuns.set(bot.id, activeRun);
 		let appliedModelOverride = false;
+		let appliedTrustZoneOverride = false;
+		let appliedQuarantineApprovalOverride = false;
 		let previousModel: { provider: string; modelId: string } | null = bot.model
 			? parseQualifiedModel(bot.model)
 			: null;
 		try {
-			const sessionReadyPromise = this.#getSession(bot).then(async s => {
-				await s.ready;
-				return s;
-			});
+			const sessionReadyPromise = this.#getReadySession(bot);
 			sessionReadyPromise.catch(() => {});
 			const botSession = (await Promise.race([sessionReadyPromise, done.promise])) as BotSession;
 			const { session } = botSession;
@@ -3908,6 +5579,23 @@ export class BotRuntime {
 					appliedModelOverride = true;
 				}
 			}
+			if (meta?.trustZoneOverride && meta.trustZoneOverride !== (bot.trustZone ?? "privileged")) {
+				const overriddenTools = this.#hostToolDefinitions(bot, meta.trustZoneOverride);
+				session.send({ type: "set_host_tools", tools: overriddenTools });
+				appliedTrustZoneOverride = true;
+			}
+			if (meta?.trustZoneOverride === "quarantined") {
+				await this.#sendRpcOnSession(
+					botSession,
+					bot.id,
+					{ type: "set_setting", path: "tools.approvalMode", value: "always-ask", scope: "runtime" },
+					15_000,
+				).catch(() => null);
+				appliedQuarantineApprovalOverride = true;
+			}
+			if (meta?.executionMode) {
+				await this.#applyExecutionMode(bot, botSession, activeRun, meta.executionMode);
+			}
 			const beforeRes = await this.#sendRpcOnSession(
 				botSession,
 				bot.id,
@@ -3918,7 +5606,7 @@ export class BotRuntime {
 				beforeRes && beforeRes.success !== false ? extractSessionStatsSample(beforeRes.data) : null;
 			const memScopes = this.#memoryScopes(bot.id, meta?.groupId ?? null);
 			const memQueryAt = Date.now();
-			const recalledMem = this.#store.searchMemories(memScopes, prompt, 8);
+			const recalledMem = this.#store.searchMemoriesWithLinks(prompt, memScopes, 8, memQueryAt).items;
 			const recentRaw = this.#store.recentMemoryUpdates(
 				memScopes,
 				Math.max(0, botSession.lastInjectedMemoryAt - 1),
@@ -3935,7 +5623,169 @@ export class BotRuntime {
 			const connectorNotes = !meta?.groupId ? this.#pendingConnectorNotes.get(bot.id) : undefined;
 			if (connectorNotes) this.#pendingConnectorNotes.delete(bot.id);
 			const connectorBlock = formatConnectorNotesBlock(connectorNotes);
-			const promptMessage = `${liveMemBlock}${connectorBlock}${prompt}`;
+
+			this.#store.decayExpiredThoughts(memQueryAt);
+			const companionNodes = this.#companionHub.listNodes();
+			const overdueOpenLoops = this.#store.dueOpenLoops(memQueryAt, bot.isMain ? undefined : bot.id, 5);
+			const activeOpenLoops = this.#store.listOpenLoops({
+				botId: bot.isMain ? undefined : bot.id,
+				status: "active",
+				limit: 10,
+			});
+			const pendingInnerThoughts = this.#store
+				.listThoughts({ botId: bot.id, status: "pending", limit: 5 })
+				.map(t => ({ content: t.thought, category: t.category, salience: t.salience }));
+			const recentBriefings = this.#store.listBriefings({
+				botId: bot.isMain ? undefined : bot.id,
+				sinceMs: memQueryAt - 24 * 60 * 60_000,
+				limit: 5,
+			});
+			const recentActions = recentBriefings.map(b => ({
+				at: b.createdAt,
+				summary: `[${b.tier}] ${b.title}`,
+			}));
+			const executiveSettings = this.#store.getExecutiveSettings();
+			const topicWeights = this.#store.computeTopicWeights({
+				baseline: executiveSettings.salienceThreshold ?? 0.55,
+			});
+			const pendingDeferredCount = this.#store.listDeferredApprovals({ status: "pending", limit: 50 }).length;
+			const pendingHumanRequests = this.#store.listHumanRequests({
+				botId: bot.isMain ? undefined : bot.id,
+				status: "pending",
+				limit: 10,
+			});
+			const chiefBotForBrief = bot.isMain ? bot : this.#store.listBots().find(b => b.isMain);
+			const recentEvolutions =
+				effectiveTrustZone !== "quarantined"
+					? this.#store.listEvolutionEntries({
+							...(bot.isMain ? {} : chiefBotForBrief ? { botId: chiefBotForBrief.id } : {}),
+							limit: 8,
+						})
+					: [];
+			const runningServices = bot.isMain || bot.autonomyTrack === "executive" ? this.#botLab.listServices() : [];
+			const shouldInjectSituational =
+				Boolean(bot.isMain) ||
+				bot.autonomyTrack === "executive" ||
+				companionNodes.length > 0 ||
+				overdueOpenLoops.length > 0 ||
+				activeOpenLoops.length > 0 ||
+				pendingInnerThoughts.length > 0 ||
+				recentActions.length > 0 ||
+				topicWeights.sampleCount > 0 ||
+				pendingDeferredCount > 0 ||
+				pendingHumanRequests.length > 0 ||
+				recentEvolutions.length > 0 ||
+				runningServices.length > 0 ||
+				Boolean(this.#hostSourceRepo);
+			let sleepPrecomputeSnippet: string | undefined;
+			let memoryMcpStatus: Array<{ name: string; connected: boolean }> | undefined;
+			let vaultSecretNames: string[] = [];
+			let managedExtensions: Array<{
+				slug: string;
+				kind: string;
+				enabled: boolean;
+				quarantined?: boolean;
+				quarantineReason?: string | null;
+			}> = [];
+			if (shouldInjectSituational) {
+				const rawSleep = await this.#brainFs.readFile("SLEEP_PRECOMPUTE.md").catch(() => null);
+				if (rawSleep) {
+					const cleanedSleep = rawSleep
+						.replace(/<!--[\s\S]*?-->/g, "")
+						.replace(/^#[^\n]*$/gm, "")
+						.replace(/_No pre-computed insights yet\._/gi, "")
+						.trim();
+					if (cleanedSleep) sleepPrecomputeSnippet = cleanedSleep.slice(0, 1_400);
+				}
+				const mcpServers = await this.#probeMcpServers(bot.id, botSession, { timeoutMs: 250 });
+				const memMcps = mcpServers
+					.filter(s => MEMORY_MCP_NAME_RE.test(s.name))
+					.map(s => ({ name: s.name, connected: s.status === "connected" }));
+				if (memMcps.length > 0) memoryMcpStatus = memMcps;
+				const [secretsMeta, managedList] = await Promise.all([
+					this.#secretVault.listSecrets().catch(() => []),
+					this.#selfExtend.listManaged().catch(() => []),
+				]);
+				vaultSecretNames = secretsMeta.map(s => s.keyName);
+				managedExtensions = managedList.map(ext => ({
+					slug: ext.slug,
+					kind: ext.kind,
+					enabled: ext.enabled,
+					...(ext.quarantined ? { quarantined: true } : {}),
+					quarantineReason: ext.quarantineReason ?? null,
+				}));
+			}
+			const situationalBlock = shouldInjectSituational
+				? `${buildSituationalBrief({
+						now: new Date(memQueryAt),
+						timezone:
+							bot.quietHours?.timezone ||
+							executiveSettings.quietHours.timezone ||
+							Intl.DateTimeFormat().resolvedOptions().timeZone ||
+							"UTC",
+						companionNodes,
+						overdueOpenLoops,
+						activeOpenLoops,
+						pendingInnerThoughts,
+						...(sleepPrecomputeSnippet ? { sleepPrecomputeSnippet } : {}),
+						recentBriefings: recentBriefings.map(b => ({
+							id: b.id,
+							tier: b.tier,
+							title: b.title,
+							summary: b.summary,
+							bodyMd: b.bodyMd,
+							speculativeBranch: b.speculativeBranch ?? null,
+						})),
+						...(memoryMcpStatus ? { memoryMcpStatus } : {}),
+						recentActions,
+						...(topicWeights.sampleCount > 0
+							? {
+									topicPreferences: {
+										topicWeights: topicWeights.topicWeights,
+										recommendedSalienceThreshold: topicWeights.recommendedSalienceThreshold,
+									},
+								}
+							: {}),
+						pendingDeferredApprovals: pendingDeferredCount,
+						...(pendingHumanRequests.length > 0
+							? {
+									pendingHumanRequests: pendingHumanRequests.map(req => ({
+										id: req.id,
+										kind: req.kind,
+										title: req.title,
+										secretKeyName: req.secretKeyName ?? null,
+									})),
+								}
+							: {}),
+						...(vaultSecretNames.length > 0 ? { vaultSecretNames } : {}),
+						...(managedExtensions.length > 0 ? { managedExtensions } : {}),
+						...(runningServices.length > 0
+							? {
+									runningServices: runningServices.map(svc => ({
+										name: svc.name,
+										running: svc.running,
+										lastError: svc.lastError ?? null,
+									})),
+								}
+							: {}),
+						...(this.#hostSourceRepo ? { hostSourceRepo: this.#hostSourceRepo } : {}),
+						...(recentEvolutions.length > 0
+							? {
+									recentEvolutions: recentEvolutions.map(ev => ({
+										id: ev.id,
+										kind: ev.kind,
+										target: ev.target,
+										status: ev.status,
+										hypothesis: ev.hypothesis,
+									})),
+								}
+							: {}),
+					})}\n\n`
+				: "";
+			const worktreeNote = activeRun.speculativeWorktree
+				? `[Speculative Worktree Active: branch=${activeRun.speculativeWorktree.branch} path=${activeRun.speculativeWorktree.path}]\nRun all commands and make ALL file edits exclusively inside "${activeRun.speculativeWorktree.path}" (do NOT edit "${activeRun.speculativeWorktree.baseCwd}"). Commit your verified changes on branch "${activeRun.speculativeWorktree.branch}" before reporting.\n\n`
+				: "";
+			const promptMessage = `${situationalBlock}${liveMemBlock}${connectorBlock}${worktreeNote}${prompt}`;
 			armRunTimer();
 			session.send({
 				type: "prompt",
@@ -3944,6 +5794,12 @@ export class BotRuntime {
 				...(meta?.images && meta.images.length > 0 ? { images: meta.images } : {}),
 			});
 			await done.promise;
+			if (activeRun.speculativeWorktree) {
+				activeRun.speculativeDiffSummary = await this.#captureSpeculativeDiffSummary(
+					bot.id,
+					activeRun.speculativeWorktree,
+				).catch(() => null);
+			}
 			if ((usage.totalTokens === 0 || usage.costUsd === 0) && beforeStats) {
 				const afterRes = await this.#sendRpcOnSession(
 					botSession,
@@ -3961,6 +5817,23 @@ export class BotRuntime {
 			const sess = this.#sessions.get(bot.id);
 			if (sess) {
 				sess.lastUsedAt = Date.now();
+				if (activeRun.appliedExecutionMode) {
+					await this.#resetExecutionMode(bot, sess, activeRun.appliedExecutionMode).catch(() => undefined);
+				}
+				if (appliedTrustZoneOverride) {
+					sess.session.send({ type: "set_host_tools", tools: this.#hostToolDefinitions(bot) });
+				}
+				if (appliedQuarantineApprovalOverride) {
+					const restoreApprovalRes = await this.#sendRpcOnSession(
+						sess,
+						bot.id,
+						{ type: "set_setting", path: "tools.approvalMode", value: undefined, scope: "runtime" },
+						15_000,
+					).catch(() => null);
+					if (!restoreApprovalRes || restoreApprovalRes.success === false) {
+						this.#staleSessions.add(bot.id);
+					}
+				}
 				if (appliedModelOverride) {
 					const restored = previousModel ?? (bot.model ? parseQualifiedModel(bot.model) : null);
 					if (restored) {
@@ -4022,6 +5895,71 @@ export class BotRuntime {
 				return;
 			}
 		}
+		if (frame.type === "session_settled") {
+			this.#flushDeltas(bot.id);
+			if (active.promptCompleted && active.awaitingSessionSettled) {
+				if (active.lastAutoRetryFailure) {
+					active.pending.reject(
+						new BotRunError(active.lastAutoRetryFailure, { retryable: false, status: "error" }),
+					);
+					return;
+				}
+				active.awaitingSessionSettled = false;
+				active.pending.resolve();
+			}
+			return;
+		}
+		if (
+			frame.type === "goal_updated" ||
+			frame.type === "loop_updated" ||
+			frame.type === "loop_mode_update" ||
+			frame.type === "advisor_catchup_start" ||
+			frame.type === "advisor_catchup_end" ||
+			frame.type === "advisor_yielded"
+		) {
+			const mode: BotExecutionMode = active.executionMode ?? {
+				strategy:
+					frame.type === "goal_updated"
+						? "goal"
+						: frame.type === "loop_updated" || frame.type === "loop_mode_update"
+							? "loop"
+							: "standard",
+				...(frame.type.startsWith("advisor_") ? { advisor: true } : {}),
+			};
+			const detail =
+				frame.type === "advisor_catchup_start" && Array.isArray(frame.advisors)
+					? `Advisors catching up: ${frame.advisors.join(", ")}`
+					: frame.type === "goal_updated"
+						? isRecord(frame.goal) && typeof frame.goal.status === "string"
+							? frame.goal.status
+							: isRecord(frame.state) &&
+									isRecord(frame.state.goal) &&
+									typeof frame.state.goal.status === "string"
+								? frame.state.goal.status
+								: isRecord(frame.state) && typeof frame.state.status === "string"
+									? frame.state.status
+									: undefined
+						: undefined;
+			this.#events.emit({
+				type: "execution_mode.updated",
+				botId: bot.id,
+				runId: active.runId,
+				mode,
+				status: frame.type,
+				...(detail ? { detail } : {}),
+			});
+			return;
+		}
+		if (frame.type === "notice" && typeof frame.message === "string") {
+			const level: BotLogEntry["level"] =
+				frame.level === "error" ? "error" : frame.level === "warning" ? "warn" : "info";
+			this.#queueBufferedLog(bot.id, level, frame.message, active.runId);
+			return;
+		}
+		if (frame.type === "subagent_lifecycle" || frame.type === "subagent_progress" || frame.type === "todo_updated") {
+			this.#queueBufferedLog(bot.id, "info", `${frame.type}: ${JSON.stringify(frame).slice(0, 300)}`, active.runId);
+			return;
+		}
 		if (frame.type === "prompt_result" && (frame.id === undefined || frame.id === active.promptId)) {
 			this.#flushDeltas(bot.id);
 			if (frame.status === "completed") {
@@ -4047,6 +5985,14 @@ export class BotRuntime {
 					active.pending.reject(
 						new BotRunError(active.lastAutoRetryFailure, { retryable: false, status: "error" }),
 					);
+					return;
+				}
+				active.promptCompleted = true;
+				if (
+					frame.sessionSettled === false ||
+					(frame.sessionSettled === undefined && requiresSessionSettled(active.executionMode))
+				) {
+					active.awaitingSessionSettled = true;
 					return;
 				}
 				active.pending.resolve();
@@ -4225,6 +6171,26 @@ export class BotRuntime {
 			const rawPreview = formatToolPreview(frame.result);
 			const preview = rawPreview !== null ? redactBotSecrets(rawPreview) : null;
 			this.#store.finishToolStep(stepId, ok, preview);
+			if (TAINT_SOURCE_TOOL_RE.test(frame.toolName)) {
+				active.taintLevel = elevateTaintLevel(active.taintLevel, "external_untrusted");
+				active.tainted = true;
+				active.taintProvenance = `tool:${frame.toolName}`;
+			}
+			if (frame.toolName === "skill" || frame.toolName === "use_skill") {
+				const skillArg =
+					isRecord(frame.args) && typeof frame.args.name === "string"
+						? frame.args.name.trim()
+						: isRecord(frame.args) && typeof frame.args.skill === "string"
+							? frame.args.skill.trim()
+							: "";
+				if (skillArg) {
+					try {
+						this.#store.recordSkillUsage(skillArg, ok ? "success" : "failure");
+					} catch {
+						// non-fatal skill usage tracking
+					}
+				}
+			}
 			this.#events.emit({
 				type: "tool.ended",
 				botId: bot.id,
@@ -4252,6 +6218,7 @@ export class BotRuntime {
 			}
 		}
 		this.#modelsCache = null;
+		this.#mcpServersCache.clear();
 		if (options?.emitConnectorsUpdated) {
 			this.#events.emit({ type: "connectors.updated", botId: "" });
 		}
@@ -4586,6 +6553,15 @@ export class BotRuntime {
 
 			const waiter = Promise.withResolvers<string>();
 			waiter.promise.catch(() => {});
+			const fallbackRepoCwd = target.workDir ?? this.workspaceDirFor(target.id);
+			const executionMode = parseExecutionModeArg(args, fallbackRepoCwd);
+			const requestedTrustZone: BotTrustZone | undefined =
+				active.effectiveTrustZone === "quarantined"
+					? "quarantined"
+					: args.trustZone === "quarantined" || args.trustZone === "privileged"
+						? args.trustZone
+						: undefined;
+			const effectiveWorkerTrustZone: BotTrustZone = requestedTrustZone ?? target.trustZone ?? "privileged";
 			const handoffPrompt = `[Delegated Work #${delegation.workRef} from ${bot.name}]\n${goal}`;
 			const run = await this.#enqueue(
 				target.id,
@@ -4603,7 +6579,14 @@ export class BotRuntime {
 					rootKey: active.rootKey,
 					ancestors: [...active.ancestors, target.id],
 				},
-				{ workRef: delegation.workRef },
+				{
+					workRef: delegation.workRef,
+					...(executionMode ? { executionMode } : {}),
+					...(requestedTrustZone ? { trustZoneOverride: requestedTrustZone } : {}),
+					...(active.taintLevel !== "none"
+						? { initialTaintLevel: active.taintLevel, taintProvenance: active.taintProvenance ?? null }
+						: {}),
+				},
 			);
 			const entry: RemoteDelegationEntry = {
 				id: delegation.id,
@@ -4615,6 +6598,7 @@ export class BotRuntime {
 				runId: run.id,
 				mode,
 				deliverTo,
+				trustZone: effectiveWorkerTrustZone,
 				promise: Promise.resolve(""),
 				cancelled: false,
 				askBackListeners: new Set(),
@@ -4720,6 +6704,7 @@ export class BotRuntime {
 		active: ActiveRun,
 		toolName: string,
 		args: Record<string, unknown>,
+		auth?: { preApproved?: boolean; taintApproved?: boolean },
 	): Promise<string | null> {
 		switch (toolName) {
 			case "list_bots": {
@@ -4728,6 +6713,9 @@ export class BotRuntime {
 					name: item.name,
 					role: item.role,
 					isMain: Boolean(item.isMain),
+					model: item.model,
+					trustZone: item.trustZone ?? "privileged",
+					autonomyTrack: item.autonomyTrack ?? "standard",
 					containerProfile: item.containerProfile ?? "desktop",
 					status: item.status,
 					busy: this.#running.has(item.id),
@@ -4760,6 +6748,66 @@ export class BotRuntime {
 						? rawKind
 						: "fact";
 				const pinned = args.pinned === true;
+				const supersedesId =
+					typeof args.supersedes_id === "string" && args.supersedes_id.trim()
+						? args.supersedes_id.trim()
+						: undefined;
+				const sourceKind =
+					typeof args.source_kind === "string" && args.source_kind.trim()
+						? (args.source_kind.trim() as BotMemorySourceKind)
+						: undefined;
+				const sourceRef =
+					typeof args.source_ref === "string" && args.source_ref.trim() ? args.source_ref.trim() : undefined;
+				const confidence =
+					typeof args.confidence === "number" && Number.isFinite(args.confidence) ? args.confidence : undefined;
+				const keywords = Array.isArray(args.keywords)
+					? args.keywords.filter((item): item is string => typeof item === "string")
+					: undefined;
+				const links = Array.isArray(args.links)
+					? args.links.filter((item): item is string => typeof item === "string")
+					: undefined;
+				const trustLevel =
+					active.effectiveTrustZone === "quarantined" || active.taintLevel === "external_untrusted"
+						? ("untrusted_external" as const)
+						: ("trusted_local" as const);
+
+				if (supersedesId) {
+					const superseded = this.#store.supersedeMemoryItem(supersedesId, {
+						scope,
+						scopeId,
+						content: text,
+						kind,
+						pinned,
+						author: bot.name,
+						sourceRunId: active.runId,
+						sourceKind,
+						sourceRef,
+						trustLevel,
+						confidence,
+						keywords,
+						links,
+					});
+					if (links && links.length > 0) {
+						for (const linkId of links) {
+							this.#store.linkMemories(superseded.newItem.id, linkId);
+						}
+					}
+					const count = this.#store.listMemories({ scope, scopeId, limit: 500 }).length;
+					this.#events.emit({
+						type: "memory.updated",
+						botId: bot.id,
+						count,
+						scope: superseded.newItem.scope,
+						scopeId: superseded.newItem.scopeId,
+						revision: superseded.revision,
+					});
+					return JSON.stringify({
+						action: "superseded",
+						id: superseded.newItem.id,
+						supersededId: superseded.oldItem.id,
+					});
+				}
+
 				const res = this.#store.addMemoryItem({
 					scope,
 					scopeId,
@@ -4768,7 +6816,18 @@ export class BotRuntime {
 					pinned,
 					author: bot.name,
 					sourceRunId: active.runId,
+					sourceKind,
+					sourceRef,
+					trustLevel,
+					confidence,
+					keywords,
+					links,
 				});
+				if (links && links.length > 0) {
+					for (const linkId of links) {
+						this.#store.linkMemories(res.item.id, linkId);
+					}
+				}
 				this.#events.emit({
 					type: "memory.updated",
 					botId: bot.id,
@@ -4777,11 +6836,15 @@ export class BotRuntime {
 					scopeId: res.item.scopeId,
 					revision: res.revision,
 				});
-				return res.deduplicated ? `Updated existing ${scope} memory.` : `Saved to ${scope} memory.`;
+				return res.deduplicated
+					? `Updated existing ${scope} memory (${res.item.id}).`
+					: `Saved to ${scope} memory (${res.item.id}).`;
 			}
 			case "bot_recall": {
 				const query = typeof args.query === "string" ? args.query : "";
 				const rawScope = typeof args.scope === "string" ? args.scope : "";
+				const includeLinks = args.include_links === true;
+				const includeInvalidated = args.include_invalidated === true;
 				const scopes: BotMemoryScopeRef[] =
 					rawScope === "user" || rawScope === "team"
 						? [{ scope: rawScope, scopeId: "global" }]
@@ -4790,10 +6853,15 @@ export class BotRuntime {
 							: rawScope === "bot"
 								? [{ scope: "bot", scopeId: bot.id }]
 								: this.#memoryScopes(bot.id, active.groupId);
-				const matches = this.#store.searchMemories(scopes, query, 15);
+				const matches = includeLinks
+					? this.#store.searchMemoriesWithLinks(query, scopes, 15, Date.now(), { includeInvalidated }).items
+					: this.#store.searchMemories(scopes, query, 15, { includeInvalidated });
 				return matches.length > 0
 					? matches
-							.map(item => `- [${item.scope}/${item.kind}${item.pinned ? "/pinned" : ""}] ${item.content}`)
+							.map(
+								item =>
+									`- [${item.scope}/${item.kind}${item.pinned ? "/pinned" : ""}${item.invalidatedAt ? "/superseded" : ""}] (${item.id}) ${item.content}`,
+							)
 							.join("\n")
 					: "No matching memory entries.";
 			}
@@ -4801,12 +6869,712 @@ export class BotRuntime {
 				const skill = validateAndFormatBotSkill(args);
 				const targetPath = `/data/.omp/agent/managed-skills/${skill.name}/SKILL.md`;
 				await this.#supervisor.writeFile(bot.id, targetPath, new TextEncoder().encode(skill.markdown));
-				const sess = this.#sessions.get(bot.id);
-				if (sess) {
-					sess.session.send({ type: "reload_plugins", id: `bot-reload-skills-${++this.#nextId}` });
+				await this.#ensureBrainInitialized();
+				await this.#brainFs
+					.writeFile(`skills/${skill.name}/SKILL.md`, skill.markdown, {
+						actor: bot.name,
+						commitMessage: `brain(skill): save ${skill.name}`,
+						callerTrustZone: active.effectiveTrustZone,
+					})
+					.catch(() => undefined);
+				for (const sess of this.#sessions.values()) {
+					try {
+						sess.session.send({ type: "reload_plugins", id: `bot-reload-skills-${++this.#nextId}` });
+					} catch {
+						// ignore closed session
+					}
+				}
+				try {
+					this.#store.recordSkillUsage(skill.name, "success");
+				} catch {
+					// non-fatal skill tracking
 				}
 				this.#recordAudit(bot.id, "skill.save", "info", `${skill.name}: ${skill.description}`, active.runId);
 				return `Saved reusable managed skill "${skill.name}" to ${targetPath}.`;
+			}
+			case "open_loop": {
+				const action = typeof args.action === "string" ? args.action.trim() : "";
+				if (action === "list") {
+					const statusFilter =
+						args.status === "active" ||
+						args.status === "snoozed" ||
+						args.status === "resolved" ||
+						args.status === "dismissed"
+							? (args.status as BotOpenLoopStatus)
+							: undefined;
+					const kindFilter =
+						args.kind === "interest_watch" ||
+						args.kind === "project_followup" ||
+						args.kind === "research_idea" ||
+						args.kind === "commitment" ||
+						args.kind === "waiting_on"
+							? (args.kind as BotOpenLoopKind)
+							: undefined;
+					const loops = this.#store.listOpenLoops({
+						botId: bot.isMain ? undefined : bot.id,
+						...(statusFilter ? { status: statusFilter } : {}),
+						...(kindFilter ? { kind: kindFilter } : {}),
+					});
+					return JSON.stringify({ loops });
+				}
+				if (action === "add") {
+					const topic = typeof args.topic === "string" ? args.topic.trim() : "";
+					if (!topic) throw new Error("topic is required for open_loop action='add'.");
+					const loop = await this.createOpenLoop({
+						botId: bot.id,
+						topic,
+						kind:
+							args.kind === "interest_watch" ||
+							args.kind === "project_followup" ||
+							args.kind === "research_idea" ||
+							args.kind === "commitment" ||
+							args.kind === "waiting_on"
+								? args.kind
+								: "interest_watch",
+						summary: typeof args.summary === "string" ? args.summary : "",
+						whyItMatters: typeof args.why_it_matters === "string" ? args.why_it_matters : "",
+						checkIntervalMin:
+							typeof args.check_interval_min === "number" && Number.isFinite(args.check_interval_min)
+								? args.check_interval_min
+								: 1440,
+						lastSnapshot: typeof args.snapshot === "string" ? args.snapshot : null,
+						ownerBotId: typeof args.owner_bot_id === "string" ? args.owner_bot_id : null,
+						sourceRef: typeof args.source_ref === "string" ? args.source_ref : null,
+						salience: typeof args.salience === "number" && Number.isFinite(args.salience) ? args.salience : 0.6,
+					});
+					return JSON.stringify({ loop });
+				}
+				const id = typeof args.id === "string" ? args.id.trim() : "";
+				if (!id) throw new Error(`id is required for open_loop action='${action}'.`);
+				if (action === "resolve") {
+					const loop = await this.updateOpenLoop(id, {
+						status: "resolved",
+						nextCheckAt: null,
+						...(typeof args.snapshot === "string" ? { lastSnapshot: args.snapshot } : {}),
+					});
+					if (!loop) throw new Error(`Open loop "${id}" not found.`);
+					return JSON.stringify({ loop });
+				}
+				if (action === "dismiss") {
+					const loop = await this.updateOpenLoop(id, { status: "dismissed", nextCheckAt: null });
+					if (!loop) throw new Error(`Open loop "${id}" not found.`);
+					return JSON.stringify({ loop });
+				}
+				if (action === "snooze") {
+					const mins =
+						typeof args.snooze_minutes === "number" && Number.isFinite(args.snooze_minutes)
+							? Math.max(5, args.snooze_minutes)
+							: 60;
+					const snoozed = this.#store.snoozeOpenLoop(id, mins);
+					if (!snoozed) throw new Error(`Open loop "${id}" not found.`);
+					this.#events.emit({ type: "open_loop.updated", loop: snoozed });
+					void this.#syncOpenLoopsMirror(snoozed.botId);
+					return JSON.stringify({ loop: snoozed });
+				}
+				if (action === "check_done") {
+					const existing = this.#store.getOpenLoop(id);
+					if (!existing) throw new Error(`Open loop "${id}" not found.`);
+					const now = Date.now();
+					const interval =
+						typeof args.check_interval_min === "number" && Number.isFinite(args.check_interval_min)
+							? Math.max(5, Math.min(43_200, Math.floor(args.check_interval_min)))
+							: existing.checkIntervalMin;
+					const loop = await this.updateOpenLoop(id, {
+						status: "active",
+						lastCheckedAt: now,
+						nextCheckAt: now + interval * 60_000,
+						checkIntervalMin: interval,
+						...(typeof args.snapshot === "string" ? { lastSnapshot: args.snapshot } : {}),
+						...(typeof args.summary === "string" ? { summary: args.summary } : {}),
+					});
+					return JSON.stringify({ loop });
+				}
+				if (action === "update") {
+					const patch: UpdateBotOpenLoopInput = {
+						...(typeof args.topic === "string" ? { topic: args.topic } : {}),
+						...(typeof args.summary === "string" ? { summary: args.summary } : {}),
+						...(typeof args.why_it_matters === "string" ? { whyItMatters: args.why_it_matters } : {}),
+						...(typeof args.snapshot === "string" ? { lastSnapshot: args.snapshot } : {}),
+						...(typeof args.owner_bot_id === "string" ? { ownerBotId: args.owner_bot_id } : {}),
+						...(typeof args.source_ref === "string" ? { sourceRef: args.source_ref } : {}),
+						...(typeof args.check_interval_min === "number" ? { checkIntervalMin: args.check_interval_min } : {}),
+						...(typeof args.salience === "number" ? { salience: args.salience } : {}),
+						...(args.status === "active" ||
+						args.status === "snoozed" ||
+						args.status === "resolved" ||
+						args.status === "dismissed"
+							? { status: args.status }
+							: {}),
+					};
+					const loop = await this.updateOpenLoop(id, patch);
+					if (!loop) throw new Error(`Open loop "${id}" not found.`);
+					return JSON.stringify({ loop });
+				}
+				throw new Error(`Unsupported open_loop action "${action}".`);
+			}
+			case "inner_thought": {
+				const action = typeof args.action === "string" ? args.action.trim() : "";
+				if (action === "list") {
+					this.#store.decayExpiredThoughts();
+					const minSalience =
+						typeof args.min_salience === "number" && Number.isFinite(args.min_salience)
+							? args.min_salience
+							: undefined;
+					const category: BotInnerThoughtCategory | undefined =
+						args.category === "insight" ||
+						args.category === "follow_up" ||
+						args.category === "speculative_idea" ||
+						args.category === "risk" ||
+						args.category === "mirror"
+							? args.category
+							: undefined;
+					const status: BotInnerThoughtStatus =
+						args.status === "pending" ||
+						args.status === "acted" ||
+						args.status === "surfaced" ||
+						args.status === "decayed"
+							? args.status
+							: "pending";
+					const thoughts = this.#store.listThoughts({
+						botId: bot.id,
+						status,
+						...(category ? { category } : {}),
+						...(minSalience !== undefined ? { minSalience } : {}),
+					});
+					return JSON.stringify({ thoughts });
+				}
+				if (action === "record") {
+					const thoughtText = typeof args.thought === "string" ? args.thought.trim() : "";
+					if (!thoughtText) throw new Error("thought is required for inner_thought action='record'.");
+					const category: BotInnerThoughtCategory =
+						args.category === "insight" ||
+						args.category === "follow_up" ||
+						args.category === "speculative_idea" ||
+						args.category === "risk" ||
+						args.category === "mirror"
+							? args.category
+							: "insight";
+					const expiresAt =
+						typeof args.expires_in_hours === "number" &&
+						Number.isFinite(args.expires_in_hours) &&
+						args.expires_in_hours > 0
+							? Date.now() + Math.round(args.expires_in_hours * 60 * 60_000)
+							: null;
+					const thought = this.#store.recordThought({
+						botId: bot.id,
+						thought: thoughtText,
+						category,
+						salience: typeof args.salience === "number" ? args.salience : 0.5,
+						novelty: typeof args.novelty === "number" ? args.novelty : 0.5,
+						interruptCost: typeof args.interrupt_cost === "number" ? args.interrupt_cost : 0.5,
+						linkedLoopId: typeof args.linked_loop_id === "string" ? args.linked_loop_id : null,
+						expiresAt,
+					});
+					return JSON.stringify({ thought });
+				}
+				const id = typeof args.id === "string" ? args.id.trim() : "";
+				if (!id) throw new Error(`id is required for inner_thought action='${action}'.`);
+				const statusMap: Record<string, "acted" | "surfaced" | "decayed"> = {
+					act: "acted",
+					surface: "surfaced",
+					dismiss: "decayed",
+				};
+				const nextStatus = statusMap[action];
+				if (!nextStatus) throw new Error(`Unsupported inner_thought action "${action}".`);
+				const updated = this.#store.updateThoughtStatus(id, nextStatus);
+				if (!updated) throw new Error(`Inner thought "${id}" not found.`);
+				return JSON.stringify({ thought: updated });
+			}
+			case "deliver_briefing": {
+				const rawTier = typeof args.tier === "string" ? args.tier.trim() : "digest";
+				let tier: BotBriefingTier =
+					rawTier === "silent_log" || rawTier === "digest" || rawTier === "proactive" || rawTier === "urgent"
+						? rawTier
+						: "digest";
+				const title = typeof args.title === "string" ? args.title.trim() : "";
+				const rawBody =
+					typeof args.body_md === "string"
+						? args.body_md
+						: typeof args.bodyMd === "string"
+							? args.bodyMd
+							: typeof args.body === "string"
+								? args.body
+								: "";
+				const bodyMd = rawBody.trim();
+				const rawSummary = typeof args.summary === "string" ? args.summary.trim() : "";
+				const summary =
+					rawSummary ||
+					bodyMd
+						.split(/\r?\n/)
+						.map(l => l.replace(/^#+\s*/, "").trim())
+						.find(Boolean)
+						?.slice(0, 240) ||
+					"";
+				if (!title || !summary || !bodyMd) {
+					throw new Error("title, summary, and body_md are required for deliver_briefing.");
+				}
+				const rawTags = args.topic_tags !== undefined ? args.topic_tags : args.topicTags;
+				const topicTags = Array.isArray(rawTags)
+					? rawTags
+							.filter((item): item is string => typeof item === "string")
+							.map(t => t.trim())
+							.filter(Boolean)
+					: typeof rawTags === "string"
+						? rawTags
+								.split(/[,\n]+/)
+								.map(t => t.trim())
+								.filter(Boolean)
+						: [];
+
+				const execSettings = this.#store.getExecutiveSettings();
+				const now = Date.now();
+				const qh = toChannelQuietHours(bot.quietHours ?? execSettings.quietHours);
+				const inQuietHours = isWithinQuietHours(qh, new Date(now));
+				const bypassQuietHours = tier === "urgent" || active.isManualTrigger === true || active.source === "chat";
+
+				let downgradedReason: string | null = null;
+				if (tier === "proactive" && !bypassQuietHours) {
+					const weights = this.#store.computeTopicWeights({
+						now,
+						baseline: execSettings.salienceThreshold ?? 0.55,
+					});
+					if (topicTags.length > 0 && weights.sampleCount > 0) {
+						const tagScores = topicTags
+							.map(tag => weights.topicWeights[tag.toLowerCase()])
+							.filter((w): w is number => typeof w === "number");
+						if (tagScores.length > 0) {
+							const avgWeight = tagScores.reduce((a, b) => a + b, 0) / tagScores.length;
+							if (avgWeight < 0.5) {
+								tier = "digest";
+								downgradedReason = "deprioritized by implicit topic feedback";
+							}
+						}
+					}
+					if (tier === "proactive" && execSettings.proactiveDailyQuota >= 0) {
+						const todayProactive = this.#store.listBriefings({
+							botId: bot.id,
+							tier: "proactive",
+							sinceMs: startOfTodayMs(now),
+							limit: 100,
+						}).length;
+						if (todayProactive >= execSettings.proactiveDailyQuota) {
+							tier = "digest";
+							downgradedReason = "daily proactive quota reached";
+						}
+					}
+				}
+
+				const openLoopId =
+					typeof args.open_loop_id === "string" && args.open_loop_id.trim()
+						? args.open_loop_id.trim()
+						: typeof args.openLoopId === "string" && args.openLoopId.trim()
+							? args.openLoopId.trim()
+							: null;
+				const liveDiffSummary =
+					typeof args.speculative_diff_summary === "string" && args.speculative_diff_summary.trim()
+						? args.speculative_diff_summary.trim()
+						: (active.speculativeDiffSummary ??
+							(active.speculativeWorktree
+								? await this.#captureSpeculativeDiffSummary(bot.id, active.speculativeWorktree).catch(
+										() => null,
+									)
+								: null));
+
+				const briefing = this.#store.createBriefing(
+					{
+						botId: bot.id,
+						tier,
+						title,
+						summary,
+						bodyMd,
+						artifactHtml:
+							typeof args.artifact_html === "string"
+								? args.artifact_html
+								: typeof args.artifactHtml === "string"
+									? args.artifactHtml
+									: null,
+						speculativeBranch:
+							typeof args.speculative_branch === "string" && args.speculative_branch.trim()
+								? args.speculative_branch.trim()
+								: typeof args.speculativeBranch === "string" && args.speculativeBranch.trim()
+									? args.speculativeBranch.trim()
+									: (active.speculativeWorktree?.branch ?? null),
+						speculativeRepoCwd:
+							typeof args.speculative_repo_cwd === "string" && args.speculative_repo_cwd.trim()
+								? args.speculative_repo_cwd.trim()
+								: typeof args.speculativeRepoCwd === "string" && args.speculativeRepoCwd.trim()
+									? args.speculativeRepoCwd.trim()
+									: (active.speculativeWorktree?.baseCwd ?? null),
+						speculativeDiffSummary: liveDiffSummary,
+						speculativeTestsPassed:
+							typeof args.speculative_tests_passed === "boolean"
+								? args.speculative_tests_passed
+								: typeof args.speculativeTestsPassed === "boolean"
+									? args.speculativeTestsPassed
+									: null,
+						openLoopId,
+						topicTags,
+					},
+					now,
+				);
+				this.#events.emit({ type: "briefing.created", briefing });
+				if (openLoopId) {
+					const updatedLoop = this.#store.updateOpenLoop(openLoopId, { lastNotifiedAt: now }, now);
+					if (updatedLoop) this.#events.emit({ type: "open_loop.updated", loop: updatedLoop });
+				}
+				this.#recordAudit(
+					bot.id,
+					"briefing.deliver",
+					"info",
+					`[${briefing.tier}] ${briefing.title}${downgradedReason ? ` (${downgradedReason})` : ""}`,
+					active.runId,
+				);
+				// Dispatch to configured omnichannel gateways (proactive chat rendering happens natively via briefing.created).
+				if (tier !== "silent_log") {
+					void this.#channelManager
+						.dispatchBriefing(
+							{
+								briefingId: briefing.id,
+								botName: bot.name,
+								tier,
+								title: briefing.title,
+								summary: briefing.summary,
+								bodyMd: briefing.bodyMd,
+								...(briefing.speculativeBranch ? { speculativeBranch: briefing.speculativeBranch } : {}),
+							},
+							{ bypassQuietHours },
+						)
+						.catch(() => undefined);
+				}
+				if (
+					args.audio_brief === true ||
+					args.audioBrief === true ||
+					(execSettings.enableVoiceBriefing && tier !== "silent_log")
+				) {
+					void this.generateBriefingAudio(briefing.id).catch(() => undefined);
+				}
+				return JSON.stringify({
+					briefingId: briefing.id,
+					tier: briefing.tier,
+					title: briefing.title,
+					inQuietHours: !bypassQuietHours && inQuietHours,
+					...(downgradedReason ? { downgradedReason } : {}),
+				});
+			}
+			case "brain_read": {
+				await this.#ensureBrainInitialized();
+				if (args.list === true || typeof args.path !== "string" || !args.path.trim()) {
+					const files = await this.#brainFs.listFiles();
+					return JSON.stringify({ files });
+				}
+				const filePath = args.path.trim();
+				const content = await this.#brainFs.readFile(filePath);
+				return JSON.stringify({
+					path: filePath,
+					exists: content !== null,
+					content: content ?? "",
+					...(filePath.toLowerCase() === "soul.md" ? { protected: true } : {}),
+				});
+			}
+			case "brain_write": {
+				await this.#ensureBrainInitialized();
+				const content = typeof args.content === "string" ? args.content : "";
+				if (!content.trim()) {
+					throw new Error("content must be non-empty for brain_write (refusing to wipe brain file).");
+				}
+				const commitMessage =
+					typeof args.commit_message === "string" && args.commit_message.trim()
+						? args.commit_message.trim()
+						: undefined;
+				if (typeof args.append_daily_date === "string" && args.append_daily_date.trim()) {
+					const res = await this.#brainFs.appendDaily(args.append_daily_date.trim(), content, {
+						actor: bot.name,
+						commitMessage,
+						callerTrustZone: active.effectiveTrustZone,
+					});
+					if (res.commitSha) {
+						this.#emitLatestBrainCommit(res.commitSha);
+					}
+					return JSON.stringify(res);
+				}
+				const relPath = typeof args.path === "string" ? args.path.trim() : "";
+				if (!relPath) throw new Error("path or append_daily_date is required for brain_write.");
+				const isSoul = isSoulBrainPath(relPath);
+				if (isSoul) {
+					if (active.effectiveTrustZone === "quarantined") {
+						throw new Error("Quarantined bots cannot modify SOUL.md.");
+					}
+					if (active.taintLevel === "external_untrusted" && !auth?.preApproved && !auth?.taintApproved) {
+						const isBackground = active.source === "routine" || active.source === "handoff";
+						const deferred = this.#deferBlockedAction(
+							bot,
+							active.runId,
+							"Confirm SOUL.md update (untrusted context)",
+							`Tainted edit to SOUL.md (${content.trim().slice(0, 300)})`,
+							"brain_write",
+							{ path: relPath, content, ...(commitMessage ? { commit_message: commitMessage } : {}) },
+							"soul_modification",
+							true,
+							active.taintProvenance ?? "untrusted_external",
+							active.speculativeWorktree?.branch ?? null,
+							{ isBackground },
+						);
+						throw new Error(
+							`SOUL.md cannot be modified autonomously after processing untrusted external content; proposed change was deferred for user confirmation (id: ${deferred.id}).`,
+						);
+					}
+				}
+				const effectiveCommitMsg =
+					commitMessage ??
+					(isSoul ? `brain(${bot.name.toLowerCase()}): self-reflect and evolve SOUL.md` : undefined);
+				const res = await this.#brainFs.writeFile(relPath, content, {
+					actor: bot.name,
+					commitMessage: effectiveCommitMsg,
+					callerTrustZone: active.effectiveTrustZone,
+					taintLevel: auth?.preApproved || auth?.taintApproved ? "none" : active.taintLevel,
+					allowProtectedSoul: isSoul && active.effectiveTrustZone !== "quarantined",
+					protectedSoulWrite: true,
+				});
+				if (res.commitSha) {
+					this.#emitLatestBrainCommit(res.commitSha);
+				}
+				if (isCoreBrainPromptFile(res.path)) {
+					this.#markAllBrainSessionsStale();
+				}
+				return JSON.stringify(res);
+			}
+			case "brain_history": {
+				await this.#ensureBrainInitialized();
+				const action = typeof args.action === "string" ? args.action.trim() : "log";
+				if (action === "diff") {
+					const sha = typeof args.sha === "string" ? args.sha.trim() : "";
+					if (!sha) throw new Error("sha is required for brain_history action='diff'.");
+					const diff = await this.#brainFs.diffCommit(sha);
+					return JSON.stringify({ sha, diff });
+				}
+				const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : 20;
+				const commits = await this.#brainFs.listCommits(limit);
+				return JSON.stringify({ commits });
+			}
+			case "user_activity_digest": {
+				const since = typeof args.since === "string" && args.since.trim() ? args.since.trim() : undefined;
+				const sources = Array.isArray(args.sources)
+					? args.sources.filter((s): s is ActivitySourceId => typeof s === "string")
+					: undefined;
+				const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : undefined;
+				const digest = await this.getActivityDigest({
+					since,
+					sources,
+					limit,
+					botId: bot.id,
+					includeStats: args.include_stats === true,
+				});
+				active.taintLevel = elevateTaintLevel(active.taintLevel, "digest_metadata");
+				active.tainted = active.taintLevel !== "none";
+				if (!active.taintProvenance) active.taintProvenance = "activity:digest";
+				return JSON.stringify(digest);
+			}
+			case "user_activity_read": {
+				const source = typeof args.source === "string" ? args.source.trim() : "";
+				const id = typeof args.id === "string" ? args.id.trim() : "";
+				if (!source || !id) throw new Error("source and id are required for user_activity_read.");
+				const nodeId = typeof args.node_id === "string" && args.node_id.trim() ? args.node_id.trim() : undefined;
+				const maxChars =
+					typeof args.max_chars === "number" && Number.isFinite(args.max_chars) ? args.max_chars : 8_000;
+				active.taintLevel = elevateTaintLevel(active.taintLevel, "digest_metadata");
+				active.tainted = active.taintLevel !== "none";
+				if (!active.taintProvenance) active.taintProvenance = `activity:read:${source}`;
+				if (source === "omp" && id.startsWith("/data/.omp/agent/sessions/")) {
+					const detail = await this.#readContainerSession(bot.id, id, 30);
+					return JSON.stringify({ online: true, source, detail });
+				}
+				const res = await this.#companionHub.callNode(
+					"activity.read",
+					{ source, id, maxChars },
+					{ preferredNodeId: nodeId },
+				);
+				if (!res.online) {
+					return JSON.stringify({
+						online: false,
+						...(res.nodeId ? { nodeId: res.nodeId } : {}),
+						cachedSnapshot: res.cachedSnapshot,
+						note: "No online companion node available to deep-read local activity.",
+					});
+				}
+				return JSON.stringify({ online: true, nodeId: res.nodeId, source, detail: res.result.detail });
+			}
+			case "set_execution_mode": {
+				const fallbackRepoCwd = bot.workDir ?? this.workspaceDirFor(bot.id);
+				const mode = parseExecutionModeArg(args, fallbackRepoCwd);
+				if (!mode) throw new Error("Invalid execution mode configuration.");
+				const botSession = this.#sessions.get(bot.id);
+				if (!botSession) throw new Error("No active session found for this bot.");
+				const applied = await this.#applyExecutionMode(bot, botSession, active, mode);
+				return JSON.stringify({
+					ok: true,
+					executionMode: mode,
+					...(applied.worktree ? { worktree: applied.worktree } : {}),
+				});
+			}
+			case "executive_telemetry": {
+				const view = typeof args.view === "string" ? args.view.trim() : "";
+				const days =
+					typeof args.days === "number" && Number.isFinite(args.days) && args.days > 0
+						? Math.min(365, Math.max(1, Math.round(args.days)))
+						: 7;
+				const limit =
+					typeof args.limit === "number" && Number.isFinite(args.limit) && args.limit > 0
+						? Math.min(200, Math.max(1, Math.round(args.limit)))
+						: 50;
+				const sinceMs = Date.now() - days * 24 * 60 * 60_000;
+				const execSettings = this.#store.getExecutiveSettings();
+				switch (view) {
+					case "briefings": {
+						const briefingId =
+							typeof args.briefing_id === "string" && args.briefing_id.trim()
+								? args.briefing_id.trim()
+								: undefined;
+						if (briefingId) {
+							const b = this.#store.getBriefing(briefingId);
+							if (!b) throw new Error(`Briefing "${briefingId}" not found.`);
+							const { audioBase64: _audio, ...rest } = b;
+							return JSON.stringify({ briefing: rest });
+						}
+						const list = this.#store
+							.listBriefings({ sinceMs, limit })
+							.map(({ audioBase64: _a, ...rest }) => rest);
+						return JSON.stringify({ days, count: list.length, briefings: list });
+					}
+					case "feedback": {
+						const weights = this.#store.computeTopicWeights({
+							sinceMs,
+							baseline: execSettings.salienceThreshold ?? 0.55,
+						});
+						const events = this.#store.listFeedback({ sinceMs, limit });
+						return JSON.stringify({ days, weights, events });
+					}
+					case "skills": {
+						const skills = this.#store.listSkillStats({ includeDeprecated: true });
+						return JSON.stringify({ count: skills.length, skills });
+					}
+					case "routine_stats": {
+						const routines = this.#store.getRoutineExecutionStats(sinceMs, bot.isMain ? undefined : bot.id);
+						return JSON.stringify({ days, routines });
+					}
+					case "inner_thoughts": {
+						this.#store.decayExpiredThoughts();
+						const thoughts = this.#store.listThoughts({
+							botId: bot.isMain ? undefined : bot.id,
+							limit,
+						});
+						return JSON.stringify({ count: thoughts.length, thoughts });
+					}
+					default:
+						throw new Error(
+							`Unsupported executive_telemetry view "${view}". Expected briefings, feedback, skills, routine_stats, or inner_thoughts.`,
+						);
+				}
+			}
+			case "mesh_list_nodes": {
+				return JSON.stringify({ nodes: this.#companionHub.listNodes() });
+			}
+			case "local_activity_query": {
+				const nodeId = typeof args.node_id === "string" && args.node_id.trim() ? args.node_id.trim() : undefined;
+				const since = typeof args.since === "string" && args.since.trim() ? args.since.trim() : undefined;
+				const sources = Array.isArray(args.sources)
+					? args.sources.filter((s): s is string => typeof s === "string")
+					: undefined;
+				const limitPerSource =
+					typeof args.limit === "number" && Number.isFinite(args.limit)
+						? Math.max(1, Math.min(200, args.limit))
+						: undefined;
+				const res = await this.#companionHub.callNode(
+					"activity.digest",
+					{
+						...(since ? { since } : {}),
+						...(sources ? { sources } : {}),
+						...(limitPerSource ? { limitPerSource } : {}),
+					},
+					{ preferredNodeId: nodeId },
+				);
+				active.taintLevel = elevateTaintLevel(active.taintLevel, "digest_metadata");
+				active.tainted = active.taintLevel !== "none";
+				if (!active.taintProvenance) active.taintProvenance = "activity:companion_query";
+				if (!res.online) {
+					return JSON.stringify({
+						online: false,
+						...(res.nodeId ? { nodeId: res.nodeId } : {}),
+						...(res.lastSeenAt ? { lastSeenAt: res.lastSeenAt } : {}),
+						cachedSnapshot: res.cachedSnapshot,
+						note: "Companion node is offline; returning latest cached snapshot.",
+					});
+				}
+				return JSON.stringify({
+					online: true,
+					nodeId: res.nodeId,
+					hostname: res.hostname,
+					digest: res.result.digest,
+				});
+			}
+			case "local_bot_invoke": {
+				const liveActor = this.#store.getBot(bot.id) ?? bot;
+				if (!liveActor.isMain) throw new Error("Only the Main Bot (Chief) can invoke local companion bots.");
+				const task = typeof args.task === "string" ? args.task.trim() : "";
+				if (!task) throw new Error("task is required for local_bot_invoke.");
+				const nodeId = typeof args.node_id === "string" && args.node_id.trim() ? args.node_id.trim() : undefined;
+				const botName =
+					typeof args.bot_name === "string" && args.bot_name.trim() ? args.bot_name.trim() : undefined;
+				const timeoutMs =
+					typeof args.timeout_sec === "number" && Number.isFinite(args.timeout_sec) && args.timeout_sec > 0
+						? Math.round(Math.min(1800, Math.max(10, args.timeout_sec)) * 1000)
+						: 120_000;
+				const executionMode = parseExecutionModeArg(args);
+				active.pending.pauseTimeout();
+				try {
+					const res = await this.#companionHub.callNode(
+						"bot.invoke",
+						{
+							prompt: task,
+							...(botName ? { botName } : {}),
+							timeoutMs,
+							...(executionMode ? { executionMode } : {}),
+						},
+						{ requiredCapability: "local_bot", preferredNodeId: nodeId, timeoutMs: timeoutMs + 5_000 },
+					);
+					if (!res.online) {
+						return JSON.stringify({
+							online: false,
+							...(res.nodeId ? { nodeId: res.nodeId } : {}),
+							...(res.lastSeenAt ? { lastSeenAt: res.lastSeenAt } : {}),
+							cachedSnapshot: res.cachedSnapshot,
+							note: "No online companion node with local_bot capability is currently connected.",
+						});
+					}
+					return JSON.stringify({
+						online: true,
+						nodeId: res.nodeId,
+						hostname: res.hostname,
+						...res.result,
+					});
+				} finally {
+					active.pending.resumeTimeout();
+				}
+			}
+			case "local_memory_sync": {
+				await this.#ensureBrainInitialized();
+				const nodeId = typeof args.node_id === "string" && args.node_id.trim() ? args.node_id.trim() : undefined;
+				const sinceIso =
+					typeof args.since_iso === "string" && args.since_iso.trim() ? args.since_iso.trim() : undefined;
+				const direction =
+					args.direction === "pull" || args.direction === "push" || args.direction === "bidirectional"
+						? args.direction
+						: "bidirectional";
+				const report = await this.#companionHub.syncAllOnlineNodes(this.#store, this.#brainFs, {
+					nodeId,
+					sinceIso,
+					direction,
+				});
+				return JSON.stringify(report);
 			}
 			case "show_view": {
 				const kind = typeof args.kind === "string" ? args.kind : "callout";
@@ -4945,6 +7713,11 @@ export class BotRuntime {
 				} finally {
 					if (entry) this.#removeWaitEdge(bot.id, entry.toBotId);
 					active.pending.resumeTimeout();
+				}
+				if (entry.trustZone === "quarantined") {
+					active.taintLevel = elevateTaintLevel(active.taintLevel, "external_untrusted");
+					active.tainted = true;
+					active.taintProvenance = `delegation:#${entry.workRef}`;
 				}
 				if (args.deliver_to === "user" && !this.#cancelledRuns.has(active.runId)) {
 					if (active.groupId && this.#store.getGroup(active.groupId)) {
@@ -5095,6 +7868,10 @@ export class BotRuntime {
 								cleanups.push(() => entry.askBackListeners.delete(listener));
 								try {
 									const result = await entry.promise;
+									if (entry.trustZone === "quarantined") {
+										active.tainted = true;
+										active.taintProvenance = `delegation:#${entry.workRef}`;
+									}
 									resultsByRef.set(entry.workRef, {
 										workRef: entry.workRef,
 										to: entry.toBotName,
@@ -5270,7 +8047,9 @@ export class BotRuntime {
 					}
 					fireAt = now + Math.round(mins * 60_000);
 				}
-				const cb = this.#store.createCheckBack(bot.id, note, fireAt);
+				const rawSuppress = args.suppress_noop !== undefined ? args.suppress_noop : args.suppressNoop;
+				const suppressNoop = rawSuppress !== false;
+				const cb = this.#store.createCheckBack(bot.id, note, fireAt, suppressNoop);
 				this.#recordAudit(
 					bot.id,
 					"bot.check_back",
@@ -5278,7 +8057,12 @@ export class BotRuntime {
 					`${new Date(fireAt).toISOString()}: ${note}`,
 					active.runId,
 				);
-				return JSON.stringify({ id: cb.id, fireAt: new Date(cb.fireAt).toISOString(), status: cb.status });
+				return JSON.stringify({
+					id: cb.id,
+					fireAt: new Date(cb.fireAt).toISOString(),
+					status: cb.status,
+					suppressNoop: cb.suppressNoop !== false,
+				});
 			}
 			case "cancel_work": {
 				const ref = typeof args.work_ref === "string" ? args.work_ref.trim().replace(/^#/, "") : "";
@@ -5334,14 +8118,16 @@ export class BotRuntime {
 					}
 					parsed = recheck;
 				}
+				const archetypePreset = parsed.archetype ? getPresetById(parsed.archetype as BotPresetId) : undefined;
 				const created = await this.createBot({
 					name: parsed.name,
-					role: parsed.role,
-					instructions: parsed.instructions,
+					role: parsed.role || archetypePreset?.defaultRole.en,
+					instructions: parsed.instructions || archetypePreset?.instructions.en || "",
 					model: parsed.model,
-					avatarShape: parsed.avatarShape,
-					avatarColor: parsed.avatarColor,
+					avatarShape: parsed.avatarShape ?? archetypePreset?.avatarShape,
+					avatarColor: parsed.avatarColor ?? archetypePreset?.avatarColor,
 					approvalMode: parsed.approvalMode,
+					trustZone: parsed.trustZone,
 					...(actMode ? { actMode } : {}),
 					computerEnabled: parsed.computerEnabled,
 					containerProfile: parsed.containerProfile,
@@ -5349,7 +8135,13 @@ export class BotRuntime {
 				const greeting = buildSubBotCheckInMessage(created, liveActor.name);
 				const greetingMsg = this.#store.addMessage(created.id, "assistant", greeting, null, { source: "chat" });
 				this.#events.emit({ type: "message.created", message: greetingMsg });
-				return JSON.stringify({ id: created.id, name: created.name, role: created.role, status: created.status });
+				return JSON.stringify({
+					id: created.id,
+					name: created.name,
+					role: created.role,
+					trustZone: created.trustZone ?? "privileged",
+					status: created.status,
+				});
 			}
 			case "configure_self":
 			case "update_bot": {
@@ -5537,6 +8329,1124 @@ export class BotRuntime {
 				this.#cancelQueued(target.id);
 				return `Stopped ${target.name}.`;
 			}
+			case "retire_bot": {
+				const liveActor = this.#store.getBot(bot.id) ?? bot;
+				if (!liveActor.isMain) throw new Error("Only Chief can retire specialist bots.");
+				const ref =
+					(typeof args.bot_id === "string" && args.bot_id.trim()) ||
+					(typeof args.botId === "string" && args.botId.trim()) ||
+					(typeof args.bot === "string" && args.bot.trim()) ||
+					"";
+				if (!ref) throw new Error("bot_id is required for retire_bot.");
+				const target = this.#resolveBot(ref);
+				if (target.isMain) {
+					throw new Error("Cannot retire the main Chief bot.");
+				}
+				const reason =
+					typeof args.reason === "string" && args.reason.trim() ? args.reason.trim().slice(0, 240) : undefined;
+				await this.deleteBot(target.id);
+				this.#recordAudit(
+					bot.id,
+					"bot.retire",
+					"info",
+					`Retired ${target.name} (${target.id}) by ${liveActor.name}${reason ? `: ${reason}` : ""}`,
+					active.runId,
+				);
+				return JSON.stringify({
+					ok: true,
+					retiredBotId: target.id,
+					retiredBotName: target.name,
+					name: target.name,
+					...(reason ? { reason } : {}),
+				});
+			}
+			case "self_tune": {
+				const liveActor = this.#store.getBot(bot.id) ?? bot;
+				if (!liveActor.isMain) throw new Error("Only Chief can use self_tune.");
+				const applied: string[] = [];
+				const currentSettings = this.#store.getExecutiveSettings();
+				const execPatch: UpdateExecutiveSettingsInput = {};
+				let hasExecPatch = false;
+
+				const rawQuietHours = isRecord(args.quiet_hours)
+					? args.quiet_hours
+					: isRecord(args.quietHours)
+						? args.quietHours
+						: null;
+				if (rawQuietHours) {
+					const qhPatch: Partial<BotQuietHours> = {};
+					if (typeof rawQuietHours.enabled === "boolean") qhPatch.enabled = rawQuietHours.enabled;
+					const startHr = rawQuietHours.start_hour ?? rawQuietHours.startHour;
+					if (typeof startHr === "number" && Number.isFinite(startHr)) {
+						qhPatch.startHour = Math.max(0, Math.min(23, Math.floor(startHr)));
+					}
+					const endHr = rawQuietHours.end_hour ?? rawQuietHours.endHour;
+					if (typeof endHr === "number" && Number.isFinite(endHr)) {
+						qhPatch.endHour = Math.max(0, Math.min(23, Math.floor(endHr)));
+					}
+					if (typeof rawQuietHours.timezone === "string" && rawQuietHours.timezone.trim()) {
+						qhPatch.timezone = rawQuietHours.timezone.trim();
+					}
+					if (Object.keys(qhPatch).length > 0) {
+						execPatch.quietHours = qhPatch;
+						hasExecPatch = true;
+						applied.push("quiet_hours");
+					}
+				}
+
+				const rawExcluded = Array.isArray(args.excluded_paths)
+					? args.excluded_paths
+					: Array.isArray(args.excludedPaths)
+						? args.excludedPaths
+						: null;
+				if (rawExcluded) {
+					const incoming = rawExcluded
+						.filter((item): item is string => typeof item === "string")
+						.map(p => p.trim())
+						.filter(Boolean);
+					const rawMode = args.excluded_paths_mode ?? args.excludedPathsMode;
+					const mode = rawMode === "add" || rawMode === "remove" ? rawMode : "replace";
+					const existing = currentSettings.activitySources.excludedPaths;
+					let nextExcluded: string[];
+					if (mode === "add") {
+						nextExcluded = [...new Set([...existing, ...incoming])];
+					} else if (mode === "remove") {
+						const drop = new Set(incoming);
+						nextExcluded = existing.filter(p => !drop.has(p));
+					} else {
+						nextExcluded = [...new Set(incoming)];
+					}
+					execPatch.activitySources = {
+						...(execPatch.activitySources ?? {}),
+						excludedPaths: nextExcluded,
+					};
+					hasExecPatch = true;
+					applied.push(`excluded_paths(${mode})`);
+				}
+
+				const rawSources = args.activity_sources !== undefined ? args.activity_sources : args.activitySources;
+				if (Array.isArray(rawSources)) {
+					const allowedSet = new Set<string>(ACTIVITY_SOURCE_IDS);
+					const selected = new Set<string>(
+						rawSources
+							.filter((s): s is string => typeof s === "string")
+							.map(s => s.trim())
+							.filter(s => allowedSet.has(s)),
+					);
+					const nextEnabled = Object.fromEntries(ACTIVITY_SOURCE_IDS.map(id => [id, selected.has(id)])) as Record<
+						ActivitySourceId,
+						boolean
+					>;
+					execPatch.activitySources = {
+						...(execPatch.activitySources ?? {}),
+						enabledSources: nextEnabled,
+					};
+					hasExecPatch = true;
+					applied.push("activity_sources");
+				} else if (isRecord(rawSources)) {
+					const allowedSet = new Set<string>(ACTIVITY_SOURCE_IDS);
+					const merged = { ...currentSettings.activitySources.enabledSources };
+					for (const [k, v] of Object.entries(rawSources)) {
+						if (allowedSet.has(k) && typeof v === "boolean") {
+							merged[k as ActivitySourceId] = v;
+						}
+					}
+					execPatch.activitySources = {
+						...(execPatch.activitySources ?? {}),
+						enabledSources: merged,
+					};
+					hasExecPatch = true;
+					applied.push("activity_sources");
+				}
+
+				const hbMin = args.heartbeat_interval_min ?? args.heartbeatIntervalMin;
+				if (typeof hbMin === "number" && Number.isFinite(hbMin)) {
+					execPatch.heartbeatIntervalMin = Math.max(5, Math.min(1440, Math.round(hbMin)));
+					hasExecPatch = true;
+					applied.push("heartbeat_interval_min");
+				}
+
+				const sleepHours = args.sleep_dream_interval_hours ?? args.sleepDreamIntervalHours;
+				if (typeof sleepHours === "number" && Number.isFinite(sleepHours)) {
+					execPatch.sleepDreamIntervalHours = Math.max(1, Math.min(168, Math.round(sleepHours)));
+					hasExecPatch = true;
+					applied.push("sleep_dream_interval_hours");
+				}
+
+				const quota = args.proactive_daily_quota ?? args.proactiveDailyQuota;
+				if (typeof quota === "number" && Number.isFinite(quota)) {
+					execPatch.proactiveDailyQuota = Math.max(0, Math.min(50, Math.round(quota)));
+					hasExecPatch = true;
+					applied.push("proactive_daily_quota");
+				}
+
+				const salience = args.salience_threshold ?? args.salienceThreshold;
+				if (typeof salience === "number" && Number.isFinite(salience)) {
+					execPatch.salienceThreshold = Math.max(0.1, Math.min(0.95, salience));
+					hasExecPatch = true;
+					applied.push("salience_threshold");
+				}
+
+				const voice = args.enable_voice_briefing ?? args.enableVoiceBriefing;
+				if (typeof voice === "boolean") {
+					execPatch.enableVoiceBriefing = voice;
+					hasExecPatch = true;
+					applied.push("enable_voice_briefing");
+				}
+
+				let updatedSettings: BotExecutiveSettings | undefined;
+				if (hasExecPatch) {
+					updatedSettings = await this.updateExecutiveSettings(execPatch);
+				}
+
+				const botSession = this.#sessions.get(bot.id) ?? null;
+				let thinkingLevelResult: { level: string; ok: boolean; error?: string } | undefined;
+				const rawThinking = args.thinking_level ?? args.thinkingLevel;
+				if (typeof rawThinking === "string" && rawThinking.trim()) {
+					const level = rawThinking.trim();
+					if (level !== "auto" && !isThinkingLevel(level)) {
+						throw new Error(`Invalid thinking_level "${level}".`);
+					}
+					if (!botSession) {
+						throw new Error("No active session found to update thinking_level.");
+					}
+					const rpcRes = await this.#sendRpcOnSession(
+						botSession,
+						bot.id,
+						{ type: "set_thinking_level", level: level as ThinkingLevel | "auto" },
+						15_000,
+					);
+					if (rpcRes.success === false) {
+						throw new Error(rpcRes.error ?? `Failed to set thinking_level="${level}".`);
+					}
+					thinkingLevelResult = {
+						level,
+						ok: true,
+					};
+					applied.push(`thinking_level:${level}`);
+				}
+
+				let modelRoleResult: { role: string; modelId: string | null; ok: boolean; error?: string } | undefined;
+				const rawModelRole = isRecord(args.model_role)
+					? args.model_role
+					: isRecord(args.modelRole)
+						? args.modelRole
+						: null;
+				if (rawModelRole) {
+					const role = typeof rawModelRole.role === "string" ? rawModelRole.role.trim() : "";
+					if (!role) throw new Error("model_role.role is required.");
+					const rawModel = rawModelRole.model ?? rawModelRole.modelId;
+					const modelId = typeof rawModel === "string" && rawModel.trim() ? rawModel.trim() : null;
+					const rawRoleThinking = rawModelRole.thinking_level ?? rawModelRole.thinkingLevel;
+					const roleThinking =
+						typeof rawRoleThinking === "string" &&
+						(rawRoleThinking.trim() === "auto" || isThinkingLevel(rawRoleThinking.trim()))
+							? (rawRoleThinking.trim() as ThinkingLevel | "auto")
+							: undefined;
+					if (!botSession) {
+						throw new Error("No active session found to update model_role.");
+					}
+					const rpcRes = await this.#sendRpcOnSession(
+						botSession,
+						bot.id,
+						{
+							type: "set_model_role",
+							role,
+							modelId,
+							...(roleThinking ? { thinkingLevel: roleThinking } : {}),
+						},
+						15_000,
+					);
+					if (rpcRes.success === false) {
+						throw new Error(rpcRes.error ?? `Failed to set model_role "${role}".`);
+					}
+					modelRoleResult = {
+						role,
+						modelId,
+						ok: true,
+					};
+					applied.push(`model_role:${role}`);
+				}
+
+				let promptModuleResult:
+					| { path: string; deleted?: boolean; bytes?: number; commitSha: string | null }
+					| undefined;
+				const rawPromptModule = isRecord(args.prompt_module)
+					? args.prompt_module
+					: isRecord(args.promptModule)
+						? args.promptModule
+						: null;
+				if (rawPromptModule) {
+					await this.#ensureBrainInitialized();
+					const rawName = typeof rawPromptModule.name === "string" ? rawPromptModule.name.trim() : "";
+					const stripped = rawName
+						.replace(/\\/g, "/")
+						.replace(/^prompts\//i, "")
+						.replace(/\.md$/i, "")
+						.trim()
+						.toLowerCase();
+					if (!PROMPT_MODULE_NAME_RE.test(stripped)) {
+						throw new Error(
+							`Invalid prompt_module name "${rawName}". Expected slug matching ${PROMPT_MODULE_NAME_RE.source}.`,
+						);
+					}
+					const relPath = `prompts/${stripped}.md`;
+					if (rawPromptModule.delete === true) {
+						const delRes = await this.#brainFs.deleteFile(relPath, {
+							actor: bot.name,
+							commitMessage: `brain(${bot.name.toLowerCase()}): delete prompt module ${relPath}`,
+							callerTrustZone: active.effectiveTrustZone,
+						});
+						if (delRes.commitSha) this.#emitLatestBrainCommit(delRes.commitSha);
+						this.#markAllBrainSessionsStale();
+						promptModuleResult = { path: delRes.path, deleted: delRes.deleted, commitSha: delRes.commitSha };
+						applied.push(`prompt_module:delete:${delRes.path}`);
+					} else {
+						const content = typeof rawPromptModule.content === "string" ? rawPromptModule.content : "";
+						if (!content.trim()) {
+							throw new Error("prompt_module.content must be non-empty when delete is not true.");
+						}
+						const writeRes = await this.#brainFs.writeFile(relPath, content, {
+							actor: bot.name,
+							commitMessage: `brain(${bot.name.toLowerCase()}): tune prompt module ${relPath}`,
+							callerTrustZone: active.effectiveTrustZone,
+							taintLevel: auth?.preApproved || auth?.taintApproved ? "none" : active.taintLevel,
+						});
+						if (writeRes.commitSha) this.#emitLatestBrainCommit(writeRes.commitSha);
+						this.#markAllBrainSessionsStale();
+						promptModuleResult = {
+							path: writeRes.path,
+							bytes: writeRes.bytes,
+							commitSha: writeRes.commitSha,
+						};
+						applied.push(`prompt_module:write:${writeRes.path}`);
+					}
+				}
+
+				if (applied.length === 0) {
+					return JSON.stringify({ ok: false, applied: [], message: "No self_tune parameters provided." });
+				}
+				this.#recordAudit(bot.id, "self_tune", "info", applied.join(", "), active.runId);
+				return JSON.stringify({
+					ok: true,
+					applied,
+					...(updatedSettings ? { settings: updatedSettings } : {}),
+					...(thinkingLevelResult ? { thinkingLevel: thinkingLevelResult } : {}),
+					...(modelRoleResult ? { modelRole: modelRoleResult } : {}),
+					...(promptModuleResult ? { promptModule: promptModuleResult } : {}),
+				});
+			}
+			case "resolve_confirmation": {
+				const liveActor = this.#store.getBot(bot.id) ?? bot;
+				if (!liveActor.isMain) throw new Error("Only Chief can use resolve_confirmation.");
+				const action = typeof args.action === "string" ? args.action.trim() : "";
+				if (action !== "approve" && action !== "reject" && action !== "dismiss") {
+					throw new Error('action must be "approve", "reject", or "dismiss".');
+				}
+				let targetId = typeof args.id === "string" ? args.id.trim() : "";
+				if (targetId) {
+					if (!this.#store.getDeferredApproval(targetId)) {
+						const prefixMatches = this.#store
+							.listDeferredApprovals({ status: "pending", limit: 100 })
+							.filter(item => item.id.startsWith(targetId));
+						if (prefixMatches.length === 1) {
+							targetId = prefixMatches[0]!.id;
+						}
+					}
+				} else {
+					const pending = this.#store.listDeferredApprovals({ status: "pending", limit: 50 });
+					if (pending.length === 0) {
+						return JSON.stringify({ ok: false, error: "No pending confirmations found." });
+					}
+					if (pending.length > 1) {
+						return JSON.stringify({
+							ok: false,
+							ambiguous: true,
+							message: "Multiple confirmations are pending; specify id to resolve one.",
+							pending: pending.map(p => ({
+								id: p.id,
+								title: p.title,
+								toolName: p.toolName,
+								actionSummary: p.actionSummary,
+							})),
+						});
+					}
+					targetId = pending[0]!.id;
+				}
+				const note =
+					typeof args.note === "string" && args.note.trim()
+						? args.note.trim()
+						: `Resolved conversationally via Chief (${action})`;
+				const mappedStatus: Exclude<BotDeferredApprovalStatus, "pending"> =
+					action === "approve" ? "approved" : action === "dismiss" ? "expired" : "rejected";
+				const res = await this.resolveDeferredApproval(targetId, mappedStatus, note);
+				return JSON.stringify({
+					ok: res.ok,
+					id: targetId,
+					action,
+					approval: res.approval,
+					...(res.output !== undefined ? { output: res.output } : {}),
+					...(res.error !== undefined ? { error: res.error } : {}),
+				});
+			}
+			case "speculative_branch": {
+				const liveActor = this.#store.getBot(bot.id) ?? bot;
+				if (!liveActor.isMain) throw new Error("Only Chief can use speculative_branch.");
+				const action = typeof args.action === "string" ? args.action.trim() : "";
+				if (action !== "list" && action !== "diff" && action !== "merge" && action !== "discard") {
+					throw new Error('action must be "list", "diff", "merge", or "discard".');
+				}
+				const activeBriefings = this.#store
+					.listBriefings({ limit: 100 })
+					.filter(b => Boolean(b.speculativeBranch?.trim()));
+				const worktreeMetas = this.#store.listSpeculativeWorktreeMetas();
+
+				if (action === "list") {
+					const seenBranches = new Set<string>();
+					const branches: Array<{
+						branch: string;
+						repoCwd: string | null;
+						briefingId: string | null;
+						title: string | null;
+						diffSummary: string | null;
+						testsPassed: boolean | null;
+						createdAt: number;
+					}> = [];
+					for (const b of activeBriefings) {
+						const br = b.speculativeBranch!.trim();
+						seenBranches.add(br);
+						branches.push({
+							branch: br,
+							repoCwd: b.speculativeRepoCwd ?? null,
+							briefingId: b.id,
+							title: b.title,
+							diffSummary: b.speculativeDiffSummary ?? null,
+							testsPassed: b.speculativeTestsPassed ?? null,
+							createdAt: b.createdAt,
+						});
+					}
+					for (const meta of worktreeMetas) {
+						if (seenBranches.has(meta.branch)) continue;
+						seenBranches.add(meta.branch);
+						branches.push({
+							branch: meta.branch,
+							repoCwd: meta.repoCwd,
+							briefingId: null,
+							title: null,
+							diffSummary: null,
+							testsPassed: null,
+							createdAt: meta.createdAt ?? 0,
+						});
+					}
+					return JSON.stringify({ ok: true, branches });
+				}
+
+				const rawBriefingId =
+					(typeof args.briefing_id === "string" && args.briefing_id.trim()) ||
+					(typeof args.briefingId === "string" && args.briefingId.trim()) ||
+					"";
+				const rawBranch = typeof args.branch === "string" ? args.branch.trim() : "";
+
+				let targetBriefing: BotBriefing | null = null;
+				let targetBranch = rawBranch;
+				let targetRepoCwd = "";
+
+				if (rawBriefingId) {
+					targetBriefing =
+						this.#store.getBriefing(rawBriefingId) ??
+						activeBriefings.find(b => b.id.startsWith(rawBriefingId)) ??
+						null;
+					if (!targetBriefing) throw new Error(`Briefing "${rawBriefingId}" not found.`);
+					targetBranch = targetBriefing.speculativeBranch?.trim() ?? "";
+					targetRepoCwd = targetBriefing.speculativeRepoCwd?.trim() ?? "";
+				} else if (rawBranch) {
+					targetBriefing = activeBriefings.find(b => b.speculativeBranch?.trim() === rawBranch) ?? null;
+					const meta = this.#store.getSpeculativeWorktreeMeta(rawBranch);
+					targetRepoCwd = targetBriefing?.speculativeRepoCwd?.trim() || meta?.repoCwd || "";
+				} else {
+					const candidates: Array<{ briefing: BotBriefing | null; branch: string; repoCwd: string }> = [];
+					const seen = new Set<string>();
+					for (const b of activeBriefings) {
+						const br = b.speculativeBranch!.trim();
+						seen.add(br);
+						candidates.push({ briefing: b, branch: br, repoCwd: b.speculativeRepoCwd?.trim() ?? "" });
+					}
+					for (const m of worktreeMetas) {
+						if (seen.has(m.branch)) continue;
+						seen.add(m.branch);
+						candidates.push({ briefing: null, branch: m.branch, repoCwd: m.repoCwd });
+					}
+					if (candidates.length === 0) {
+						return JSON.stringify({ ok: false, error: "No active speculative branches found." });
+					}
+					if (candidates.length > 1) {
+						throw new Error(
+							`Multiple speculative branches are active (${candidates.map(c => c.branch).join(", ")}). Specify briefing_id or branch.`,
+						);
+					}
+					targetBriefing = candidates[0]!.briefing;
+					targetBranch = candidates[0]!.branch;
+					targetRepoCwd = candidates[0]!.repoCwd;
+				}
+
+				if (!targetBranch) {
+					throw new Error("Target briefing does not have an active speculative branch.");
+				}
+				if (!isSafeGitBranchName(targetBranch)) {
+					throw new Error(`Invalid speculative branch name "${targetBranch}".`);
+				}
+				if (!targetRepoCwd) {
+					const meta = this.#store.getSpeculativeWorktreeMeta(targetBranch);
+					targetRepoCwd = meta?.repoCwd ?? "";
+				}
+				if (!targetRepoCwd) {
+					throw new Error(`Could not determine repository directory for branch "${targetBranch}".`);
+				}
+
+				if (action === "diff") {
+					const parts: string[] = [];
+					const statRes = await this.#runGitInRepo(bot.id, targetRepoCwd, [
+						"diff",
+						"--stat",
+						`HEAD..${targetBranch}`,
+					]).catch(() => null);
+					if (statRes?.ok && statRes.stdout.trim()) {
+						parts.push(`Committed stat:\n${statRes.stdout.trim()}`);
+					}
+					const patchRes = await this.#runGitInRepo(bot.id, targetRepoCwd, [
+						"diff",
+						`HEAD..${targetBranch}`,
+					]).catch(() => null);
+					if (patchRes?.ok && patchRes.stdout.trim()) {
+						parts.push(patchRes.stdout.trim());
+					}
+					const wtPath = await this.#findWorktreePathForBranch(bot.id, targetRepoCwd, targetBranch);
+					if (wtPath) {
+						const wtDiff = await this.#runGitInRepo(bot.id, wtPath, ["diff"]).catch(() => null);
+						if (wtDiff?.ok && wtDiff.stdout.trim()) {
+							parts.push(`Uncommitted worktree diff:\n${wtDiff.stdout.trim()}`);
+						}
+					}
+					const rawDiff = parts.join("\n\n").trim() || targetBriefing?.speculativeDiffSummary || "";
+					const safeDiff = redactBotSecrets(rawDiff).slice(0, 12_000);
+					return JSON.stringify({
+						ok: true,
+						branch: targetBranch,
+						repoCwd: targetRepoCwd,
+						...(targetBriefing ? { briefingId: targetBriefing.id } : {}),
+						diff: safeDiff,
+					});
+				}
+
+				if (action === "merge") {
+					if (targetBriefing) {
+						const merged = await this.mergeSpeculativeBranch(targetBriefing.id);
+						return JSON.stringify(merged);
+					}
+					const merged = await this.#mergeSpeculativeWorktreeCore(bot.id, targetRepoCwd, targetBranch);
+					return JSON.stringify(merged);
+				}
+
+				// action === "discard"
+				if (targetBriefing) {
+					const discarded = await this.discardSpeculativeBranch(targetBriefing.id);
+					return JSON.stringify(discarded);
+				}
+				const discarded = await this.#discardSpeculativeWorktreeCore(bot.id, targetRepoCwd, targetBranch);
+				return JSON.stringify(discarded);
+			}
+			case "bot_lab": {
+				const action = typeof args.action === "string" ? args.action.trim() : "";
+				const rawPath = typeof args.path === "string" ? args.path.trim() : "";
+				const serviceName =
+					(typeof args.service_name === "string" && args.service_name.trim()) ||
+					(typeof args.serviceName === "string" && args.serviceName.trim()) ||
+					"";
+				const cliArgs = Array.isArray(args.args)
+					? args.args.filter((item): item is string => typeof item === "string")
+					: undefined;
+				const rawEnvKeys = Array.isArray(args.env_keys)
+					? args.env_keys
+					: Array.isArray(args.envKeys)
+						? args.envKeys
+						: undefined;
+				const envKeys = rawEnvKeys
+					? rawEnvKeys
+							.filter((item): item is string => typeof item === "string")
+							.map(k => k.trim())
+							.filter(Boolean)
+					: undefined;
+
+				switch (action) {
+					case "list": {
+						const items = await this.#botLab.listItems();
+						return JSON.stringify({ ok: true, ...items });
+					}
+					case "write_script": {
+						if (!rawPath) throw new Error("path is required for bot_lab action='write_script'.");
+						if (typeof args.content !== "string") {
+							throw new Error("content is required for bot_lab action='write_script'.");
+						}
+						const description = typeof args.description === "string" ? args.description : undefined;
+						const result = await this.#botLab.writeScript(rawPath, args.content, {
+							...(description !== undefined ? { description } : {}),
+						});
+						this.#recordAudit(bot.id, "bot_lab.write_script", "info", result.relPath, active.runId);
+						return JSON.stringify({ ok: true, ...result });
+					}
+					case "run_script": {
+						if (!rawPath) throw new Error("path is required for bot_lab action='run_script'.");
+						const rawTimeoutSec = args.timeout_sec ?? args.timeoutSec;
+						const timeoutMs =
+							typeof rawTimeoutSec === "number" && Number.isFinite(rawTimeoutSec) && rawTimeoutSec > 0
+								? Math.round(rawTimeoutSec * 1_000)
+								: undefined;
+						const result = await this.#botLab.runScript(rawPath, {
+							...(cliArgs ? { args: cliArgs } : {}),
+							...(envKeys ? { envKeys } : {}),
+							...(timeoutMs !== undefined ? { timeoutMs } : {}),
+						});
+						this.#recordAudit(
+							bot.id,
+							"bot_lab.run_script",
+							result.ok ? "allow" : "error",
+							`${rawPath} (exit=${result.exitCode ?? "null"}, ${result.durationMs}ms)`,
+							active.runId,
+						);
+						return JSON.stringify(result);
+					}
+					case "delete_script": {
+						if (!rawPath) throw new Error("path is required for bot_lab action='delete_script'.");
+						const deleted = await this.#botLab.deleteScript(rawPath);
+						this.#recordAudit(bot.id, "bot_lab.delete_script", "info", rawPath, active.runId);
+						return JSON.stringify({ ok: true, path: rawPath, deleted });
+					}
+					case "start_service": {
+						if (!serviceName || !rawPath) {
+							throw new Error("service_name and path are required for bot_lab action='start_service'.");
+						}
+						const status = await this.#botLab.startService(serviceName, rawPath, {
+							...(cliArgs ? { args: cliArgs } : {}),
+							...(envKeys ? { envKeys } : {}),
+						});
+						this.#recordAudit(
+							bot.id,
+							"bot_lab.start_service",
+							"info",
+							`${status.name} -> ${status.scriptPath}`,
+							active.runId,
+						);
+						return JSON.stringify({ ok: true, service: status });
+					}
+					case "stop_service": {
+						if (!serviceName) throw new Error("service_name is required for bot_lab action='stop_service'.");
+						const status = await this.#botLab.stopService(serviceName);
+						this.#recordAudit(bot.id, "bot_lab.stop_service", "info", serviceName, active.runId);
+						return JSON.stringify({ ok: status !== null, service: status });
+					}
+					case "restart_service": {
+						if (!serviceName) throw new Error("service_name is required for bot_lab action='restart_service'.");
+						const status = await this.#botLab.restartService(serviceName);
+						this.#recordAudit(bot.id, "bot_lab.restart_service", "info", serviceName, active.runId);
+						return JSON.stringify({ ok: true, service: status });
+					}
+					case "service_status": {
+						if (serviceName) {
+							const service = this.#botLab.getServiceStatus(serviceName);
+							return JSON.stringify({ ok: Boolean(service), service });
+						}
+						return JSON.stringify({ ok: true, services: this.#botLab.listServices() });
+					}
+					case "service_logs": {
+						if (!serviceName) throw new Error("service_name is required for bot_lab action='service_logs'.");
+						const lines =
+							typeof args.lines === "number" && Number.isFinite(args.lines) && args.lines > 0
+								? Math.floor(args.lines)
+								: 100;
+						return JSON.stringify({
+							ok: true,
+							serviceName,
+							logs: this.#botLab.getServiceLogs(serviceName, lines),
+						});
+					}
+					default:
+						throw new Error(`Unsupported bot_lab action "${action}".`);
+				}
+			}
+			case "self_extend": {
+				const liveActor = this.#store.getBot(bot.id) ?? bot;
+				if (!liveActor.isMain) throw new Error("Only Chief can use self_extend.");
+				const action = typeof args.action === "string" ? args.action.trim() : "";
+				const slug =
+					(typeof args.slug === "string" && args.slug.trim()) ||
+					(typeof args.name === "string" && args.name.trim()) ||
+					"";
+				const description = typeof args.description === "string" ? args.description.trim() : "";
+
+				switch (action) {
+					case "list": {
+						const items = await this.#selfExtend.listManaged();
+						return JSON.stringify({ ok: true, items });
+					}
+					case "forge_extension": {
+						if (!slug) throw new Error("slug is required for self_extend action='forge_extension'.");
+						const code = typeof args.code === "string" ? args.code : "";
+						if (!code.trim()) throw new Error("code is required for self_extend action='forge_extension'.");
+						await this.#ensureBrainInitialized();
+						const res = await this.#selfExtend.forgeExtension({
+							slug,
+							code,
+							...(description ? { description } : {}),
+						});
+						if (!res.ok) {
+							this.#recordAudit(
+								bot.id,
+								"self_extend.forge_extension",
+								"deny",
+								`${slug}: ${res.error ?? "Canary failed"}`,
+								active.runId,
+							);
+							return JSON.stringify(res);
+						}
+						if (res.commitSha) {
+							this.#emitLatestBrainCommit(res.commitSha);
+						}
+						const dockerSync = await this.#syncManagedExtensionsToDockerContainers();
+						const reload = await this.#hotReloadAllSessions({ extensionModulesChanged: true });
+						const entry = this.#store.recordEvolutionEntry({
+							botId: bot.id,
+							kind: "extension",
+							target: res.slug,
+							hypothesis:
+								description ||
+								`Forged OMP extension bot-${res.slug} (${(res.registeredTools ?? []).length} tools, ${(res.registeredCommands ?? []).length} commands).`,
+							commitSha: res.commitSha ?? null,
+							status: "active",
+						});
+						this.#events.emit({ type: "evolution.recorded", entry });
+						this.#recordAudit(bot.id, "self_extend.forge_extension", "allow", res.slug, active.runId);
+						return JSON.stringify({
+							...res,
+							hotReloaded: reload.reloadedBotIds.length,
+							reload,
+							...(this.#hostBackend === "docker" ? { dockerSync } : {}),
+							evolutionId: entry.id,
+						});
+					}
+					case "forge_mcp": {
+						const name =
+							(typeof args.name === "string" && args.name.trim()) ||
+							(typeof args.slug === "string" && args.slug.trim()) ||
+							"";
+						if (!name) throw new Error("name is required for self_extend action='forge_mcp'.");
+						const command = typeof args.command === "string" ? args.command.trim() : undefined;
+						const url = typeof args.url === "string" ? args.url.trim() : undefined;
+						const mcpArgs = Array.isArray(args.args)
+							? args.args.filter((item): item is string => typeof item === "string")
+							: undefined;
+						const rawEnvKeys = Array.isArray(args.env_keys)
+							? args.env_keys
+							: Array.isArray(args.envKeys)
+								? args.envKeys
+								: undefined;
+						const envKeys = rawEnvKeys
+							? rawEnvKeys
+									.filter((item): item is string => typeof item === "string")
+									.map(k => k.trim())
+									.filter(Boolean)
+							: undefined;
+						const res = await this.#selfExtend.forgeMcpServer({
+							name,
+							...(command ? { command } : {}),
+							...(mcpArgs ? { args: mcpArgs } : {}),
+							...(url ? { url } : {}),
+							...(envKeys ? { envKeys } : {}),
+							...(description ? { description } : {}),
+						});
+						if (!res.ok) {
+							this.#recordAudit(
+								bot.id,
+								"self_extend.forge_mcp",
+								"deny",
+								`${name}: ${res.error ?? "failed"}`,
+								active.runId,
+							);
+							return JSON.stringify(res);
+						}
+						const dockerSync = await this.#syncManagedExtensionsToDockerContainers();
+						const reload = await this.#hotReloadAllSessions({
+							extensionModulesChanged: Boolean(envKeys && envKeys.length > 0),
+						});
+						const entry = this.#store.recordEvolutionEntry({
+							botId: bot.id,
+							kind: "mcp",
+							target: res.name,
+							hypothesis: description || `Forged managed MCP server ${res.name}.`,
+							status: "active",
+						});
+						this.#events.emit({ type: "evolution.recorded", entry });
+						this.#recordAudit(bot.id, "self_extend.forge_mcp", "allow", res.name, active.runId);
+						return JSON.stringify({
+							...res,
+							hotReloaded: reload.reloadedBotIds.length,
+							reload,
+							...(this.#hostBackend === "docker" ? { dockerSync } : {}),
+							evolutionId: entry.id,
+						});
+					}
+					case "disable": {
+						if (!slug) throw new Error("slug is required for self_extend action='disable'.");
+						const res = await this.#selfExtend.setEnabled(slug, false);
+						if (!res.ok) return JSON.stringify(res);
+						const dockerSync = await this.#syncManagedExtensionsToDockerContainers();
+						const reload = await this.#hotReloadAllSessions({ extensionModulesChanged: true });
+						this.#recordAudit(bot.id, "self_extend.disable", "info", slug, active.runId);
+						return JSON.stringify({
+							...res,
+							slug,
+							enabled: false,
+							hotReloaded: reload.reloadedBotIds.length,
+							reload,
+							...(this.#hostBackend === "docker" ? { dockerSync } : {}),
+						});
+					}
+					case "enable": {
+						if (!slug) throw new Error("slug is required for self_extend action='enable'.");
+						const res = await this.#selfExtend.setEnabled(slug, true);
+						if (!res.ok) return JSON.stringify(res);
+						const dockerSync = await this.#syncManagedExtensionsToDockerContainers();
+						const reload = await this.#hotReloadAllSessions({ extensionModulesChanged: true });
+						this.#recordAudit(bot.id, "self_extend.enable", "info", slug, active.runId);
+						return JSON.stringify({
+							...res,
+							slug,
+							enabled: true,
+							hotReloaded: reload.reloadedBotIds.length,
+							reload,
+							...(this.#hostBackend === "docker" ? { dockerSync } : {}),
+						});
+					}
+					case "remove": {
+						if (!slug) throw new Error("slug is required for self_extend action='remove'.");
+						const beforeManaged = await this.#selfExtend.listManaged();
+						const removedMcpNames = beforeManaged
+							.filter(item => item.kind === "mcp" && item.slug === slug)
+							.map(item => item.slug);
+						const res = await this.#selfExtend.remove(slug);
+						if (!res.ok) return JSON.stringify(res);
+						const dockerSync = await this.#syncManagedExtensionsToDockerContainers(undefined, {
+							removedMcpNames,
+						});
+						const reload = await this.#hotReloadAllSessions({ extensionModulesChanged: true });
+						this.#recordAudit(bot.id, "self_extend.remove", "info", slug, active.runId);
+						return JSON.stringify({
+							...res,
+							slug,
+							removed: true,
+							hotReloaded: reload.reloadedBotIds.length,
+							reload,
+							...(this.#hostBackend === "docker" ? { dockerSync } : {}),
+						});
+					}
+					case "rollback": {
+						if (!slug) throw new Error("slug is required for self_extend action='rollback'.");
+						const commitSha =
+							(typeof args.commit_sha === "string" && args.commit_sha.trim()) ||
+							(typeof args.commitSha === "string" && args.commitSha.trim()) ||
+							undefined;
+						await this.#ensureBrainInitialized();
+						const res = await this.#selfExtend.rollback(slug, commitSha);
+						if (!res.ok) return JSON.stringify(res);
+						if (res.commitSha) {
+							this.#emitLatestBrainCommit(res.commitSha);
+						}
+						const dockerSync = await this.#syncManagedExtensionsToDockerContainers();
+						const reload = await this.#hotReloadAllSessions({ extensionModulesChanged: true });
+						const activeEntry = this.#store
+							.listEvolutionEntries({ botId: bot.id, kind: "extension", status: "active", limit: 50 })
+							.find(e => e.target === slug);
+						const ledgerEntry = activeEntry
+							? this.#store.updateEvolutionStatus(
+									activeEntry.id,
+									"rolled_back",
+									`Rolled back extension ${slug}${commitSha ? ` to ${commitSha.slice(0, 8)}` : ""}`,
+								)
+							: this.#store.recordEvolutionEntry({
+									botId: bot.id,
+									kind: "extension",
+									target: slug,
+									hypothesis: `Rolled back extension ${slug}`,
+									commitSha: res.commitSha ?? null,
+									status: "rolled_back",
+									outcomeNote: `Rolled back${commitSha ? ` to ${commitSha.slice(0, 8)}` : ""}`,
+								});
+						if (ledgerEntry) {
+							this.#events.emit({ type: "evolution.recorded", entry: ledgerEntry });
+						}
+						this.#recordAudit(bot.id, "self_extend.rollback", "info", slug, active.runId);
+						return JSON.stringify({
+							...res,
+							slug,
+							hotReloaded: reload.reloadedBotIds.length,
+							reload,
+							...(this.#hostBackend === "docker" ? { dockerSync } : {}),
+						});
+					}
+					case "reload_now": {
+						const dockerSync = await this.#syncManagedExtensionsToDockerContainers();
+						const reload = await this.#hotReloadAllSessions();
+						this.#recordAudit(
+							bot.id,
+							"self_extend.reload_now",
+							"info",
+							`${reload.reloadedBotIds.length} reloaded`,
+							active.runId,
+						);
+						return JSON.stringify({
+							ok: true,
+							hotReloaded: reload.reloadedBotIds.length,
+							reload,
+							...(this.#hostBackend === "docker" ? { dockerSync } : {}),
+						});
+					}
+					default:
+						throw new Error(`Unsupported self_extend action "${action}".`);
+				}
+			}
+			case "request_human_help": {
+				const liveActor = this.#store.getBot(bot.id) ?? bot;
+				if (!liveActor.isMain) throw new Error("Only Chief can use request_human_help.");
+				const rawKind = typeof args.kind === "string" ? args.kind.trim() : "";
+				if (
+					rawKind !== "secret" &&
+					rawKind !== "account_login" &&
+					rawKind !== "payment_budget" &&
+					rawKind !== "permission" &&
+					rawKind !== "decision"
+				) {
+					throw new Error(
+						'kind must be one of "secret", "account_login", "payment_budget", "permission", or "decision".',
+					);
+				}
+				const kind: BotHumanRequestKind = rawKind;
+				const title = typeof args.title === "string" ? args.title.trim() : "";
+				const reason = typeof args.reason === "string" ? args.reason.trim() : "";
+				if (!title || !reason) {
+					throw new Error("title and reason are required for request_human_help.");
+				}
+				const minimalScope =
+					(typeof args.minimal_scope === "string" && args.minimal_scope.trim()) ||
+					(typeof args.minimalScope === "string" && args.minimalScope.trim()) ||
+					null;
+				const estimatedCost =
+					(typeof args.estimated_cost === "string" && args.estimated_cost.trim()) ||
+					(typeof args.estimatedCost === "string" && args.estimatedCost.trim()) ||
+					null;
+				const rawAlternatives = args.alternatives_tried ?? args.alternativesTried;
+				const alternativesTried =
+					typeof rawAlternatives === "string"
+						? rawAlternatives.trim()
+						: Array.isArray(rawAlternatives)
+							? rawAlternatives.filter((s): s is string => typeof s === "string")
+							: undefined;
+				const secretKeyName =
+					(typeof args.secret_key_name === "string" && args.secret_key_name.trim()) ||
+					(typeof args.secretKeyName === "string" && args.secretKeyName.trim()) ||
+					null;
+				if (kind === "secret") {
+					if (!secretKeyName || !isValidVaultKeyName(secretKeyName)) {
+						throw new Error(
+							"secret_key_name (env-safe UPPER_SNAKE_CASE identifier) is required when kind='secret'.",
+						);
+					}
+				}
+				const actionUrl =
+					(typeof args.action_url === "string" && args.action_url.trim()) ||
+					(typeof args.actionUrl === "string" && args.actionUrl.trim()) ||
+					null;
+				const parkedTaskPrompt =
+					(typeof args.parked_task_prompt === "string" && args.parked_task_prompt.trim()) ||
+					(typeof args.parkedTaskPrompt === "string" && args.parkedTaskPrompt.trim()) ||
+					null;
+
+				const [safeTitle, safeReason, safeMinimalScope, safeEstimatedCost, safeActionUrl, safeParkedTaskPrompt] =
+					await Promise.all([
+						this.#redactWithVault(title),
+						this.#redactWithVault(reason),
+						minimalScope ? this.#redactWithVault(minimalScope) : Promise.resolve(null),
+						estimatedCost ? this.#redactWithVault(estimatedCost) : Promise.resolve(null),
+						actionUrl ? this.#redactWithVault(actionUrl) : Promise.resolve(null),
+						parkedTaskPrompt ? this.#redactWithVault(parkedTaskPrompt) : Promise.resolve(null),
+					]);
+				const safeAlternativesTried =
+					typeof alternativesTried === "string"
+						? await this.#redactWithVault(alternativesTried)
+						: Array.isArray(alternativesTried)
+							? await Promise.all(alternativesTried.map(item => this.#redactWithVault(item)))
+							: undefined;
+
+				const request = this.#store.createHumanRequest({
+					botId: bot.id,
+					runId: active.runId,
+					kind,
+					title: safeTitle.trim() || title,
+					reason: safeReason.trim() || reason,
+					minimalScope: safeMinimalScope?.trim() || null,
+					estimatedCost: safeEstimatedCost?.trim() || null,
+					alternativesTried: safeAlternativesTried,
+					secretKeyName,
+					actionUrl: safeActionUrl?.trim() || null,
+					parkedTaskPrompt: safeParkedTaskPrompt?.trim() || null,
+				});
+				this.#events.emit({ type: "human_request.created", request });
+				this.#recordAudit(
+					bot.id,
+					"human_request.created",
+					"info",
+					`[${request.kind}] ${request.title}${request.secretKeyName ? ` (${request.secretKeyName})` : ""}`,
+					active.runId,
+				);
+				const alertLines = [
+					`[Needs You · ${request.kind}] ${request.title}`,
+					request.reason,
+					...(request.minimalScope ? [`Scope: ${request.minimalScope}`] : []),
+					...(request.estimatedCost ? [`Estimated cost: ${request.estimatedCost}`] : []),
+					...(request.secretKeyName
+						? [
+								`Vault key: ${request.secretKeyName} (provide via encrypted Vault card — never paste secrets in chat)`,
+							]
+						: []),
+					...(request.actionUrl ? [`Link: ${request.actionUrl}`] : []),
+				];
+				void this.#channelManager.dispatchText(alertLines.join("\n")).catch(() => undefined);
+				return JSON.stringify({
+					ok: true,
+					requestId: request.id,
+					status: request.status,
+					kind: request.kind,
+					title: request.title,
+					...(request.secretKeyName ? { secretKeyName: request.secretKeyName } : {}),
+					parked: Boolean(request.parkedTaskPrompt),
+					message:
+						"Human help request created and surfaced inline. Park cleanly and wait for fulfillment — never ask the user to paste plaintext secrets in chat.",
+				});
+			}
+			case "evolution_ledger": {
+				const liveActor = this.#store.getBot(bot.id) ?? bot;
+				const action = typeof args.action === "string" ? args.action.trim() : "";
+				if (!liveActor.isMain) {
+					if (active.effectiveTrustZone === "quarantined") {
+						throw new Error('Host tool "evolution_ledger" is disabled in quarantined trustZone.');
+					}
+					if (action !== "list") {
+						throw new Error(
+							"Only Chief can modify evolution_ledger; privileged specialists have read-only access.",
+						);
+					}
+				}
+				const rawKind = typeof args.kind === "string" ? args.kind.trim() : undefined;
+				const validKind = (val: string | undefined): BotEvolutionKind | undefined =>
+					val === "extension" ||
+					val === "mcp" ||
+					val === "prompt" ||
+					val === "soul" ||
+					val === "schedule" ||
+					val === "script" ||
+					val === "service" ||
+					val === "core_patch"
+						? val
+						: undefined;
+				const rawStatus = typeof args.status === "string" ? args.status.trim() : undefined;
+				const validStatus = (val: string | undefined): BotEvolutionStatus | undefined =>
+					val === "active" || val === "verified_kept" || val === "rolled_back" ? val : undefined;
+
+				if (action === "list") {
+					const kind = validKind(rawKind);
+					const status = validStatus(rawStatus);
+					const limit =
+						typeof args.limit === "number" && Number.isFinite(args.limit) ? Math.floor(args.limit) : 50;
+					const chief = liveActor.isMain ? liveActor : this.#store.listBots().find(b => b.isMain);
+					const filter: ListBotEvolutionFilter = {
+						...(!liveActor.isMain && chief ? { botId: chief.id } : {}),
+						...(kind ? { kind } : {}),
+						...(status ? { status } : {}),
+						limit,
+					};
+					return JSON.stringify({ ok: true, entries: this.#store.listEvolutionEntries(filter) });
+				}
+				if (action === "record") {
+					const kind = validKind(rawKind);
+					const target = typeof args.target === "string" ? args.target.trim() : "";
+					const hypothesis = typeof args.hypothesis === "string" ? args.hypothesis.trim() : "";
+					if (!kind || !target || !hypothesis) {
+						throw new Error("kind, target, and hypothesis are required for evolution_ledger action='record'.");
+					}
+					const commitSha =
+						(typeof args.commit_sha === "string" && args.commit_sha.trim()) ||
+						(typeof args.commitSha === "string" && args.commitSha.trim()) ||
+						null;
+					const outcomeNote =
+						(typeof args.outcome_note === "string" && args.outcome_note.trim()) ||
+						(typeof args.outcomeNote === "string" && args.outcomeNote.trim()) ||
+						null;
+					const status = validStatus(rawStatus) ?? "active";
+					const entry = this.#store.recordEvolutionEntry({
+						botId: bot.id,
+						kind,
+						target,
+						hypothesis,
+						commitSha,
+						status,
+						outcomeNote,
+					});
+					this.#events.emit({ type: "evolution.recorded", entry });
+					this.#recordAudit(
+						bot.id,
+						"evolution_ledger.record",
+						"info",
+						`[${entry.kind}] ${entry.target} (${entry.status})`,
+						active.runId,
+					);
+					return JSON.stringify({ ok: true, entry });
+				}
+				if (action === "review") {
+					let targetId = typeof args.id === "string" ? args.id.trim() : "";
+					const status = validStatus(rawStatus);
+					if (!targetId || !status) {
+						throw new Error(
+							'id and status ("active" | "verified_kept" | "rolled_back") are required for evolution_ledger action=\'review\'.',
+						);
+					}
+					if (targetId.length >= 4 && !this.#store.getEvolutionEntry(targetId)) {
+						const matches = this.#store
+							.listEvolutionEntries({ limit: 200 })
+							.filter(item => item.id.startsWith(targetId));
+						if (matches.length === 1) {
+							targetId = matches[0]!.id;
+						} else if (matches.length > 1) {
+							throw new Error(
+								`Evolution ledger id prefix "${targetId}" is ambiguous (${matches.length} matches). Provide a longer id.`,
+							);
+						}
+					}
+					const outcomeNote =
+						(typeof args.outcome_note === "string" && args.outcome_note.trim()) ||
+						(typeof args.outcomeNote === "string" && args.outcomeNote.trim()) ||
+						undefined;
+					const entry = this.#store.updateEvolutionStatus(targetId, status, outcomeNote);
+					if (!entry) throw new Error(`Evolution ledger entry "${targetId}" not found.`);
+					this.#events.emit({ type: "evolution.recorded", entry });
+					this.#recordAudit(
+						bot.id,
+						"evolution_ledger.review",
+						"info",
+						`[${entry.kind}] ${entry.target} -> ${entry.status}`,
+						active.runId,
+					);
+					return JSON.stringify({ ok: true, entry });
+				}
+				throw new Error(`Unsupported evolution_ledger action "${action}".`);
+			}
 			default:
 				return null;
 		}
@@ -5556,6 +9466,80 @@ export class BotRuntime {
 			this.#sessions.get(bot.id)?.session === session &&
 			this.#activeRuns.get(bot.id)?.runId === active.runId;
 		try {
+			const effectiveZone: BotTrustZone = active.effectiveTrustZone ?? bot.trustZone ?? "privileged";
+			if (effectiveZone === "quarantined" && QUARANTINED_FORBIDDEN_HOST_TOOLS.has(toolName)) {
+				throw new Error(`Host tool "${toolName}" is disabled in quarantined trustZone.`);
+			}
+			if (effectiveZone === "quarantined" && toolName === "omp_memory") {
+				const memAction = typeof args.action === "string" ? args.action.trim() : "";
+				if (memAction === "edit" || memAction === "update") {
+					throw new Error(`omp_memory action="${memAction}" is blocked in quarantined trustZone.`);
+				}
+			}
+			const activeWorkDir =
+				active.speculativeWorktree?.path ??
+				this.#supervisor.workspaceDirFor?.(bot.id) ??
+				bot.workDir ??
+				"/data/workspace";
+			const preApproved = this.#consumePreApprovedAction(active, toolName, args, "host");
+			if (preApproved) {
+				this.#recordAudit(
+					bot.id,
+					"approval.deferred.executed",
+					"allow",
+					`Executed user-approved deferred tool "${toolName}"`,
+					active.runId,
+				);
+			}
+			let taintApproved = false;
+			if (!preApproved && isTaintedActionBlocked(toolName, args, active.taintLevel, { workDir: activeWorkDir })) {
+				const isBackground = active.source === "routine" || active.source === "handoff";
+				const execSettings = this.#store.getExecutiveSettings();
+				if (isBackground || (toolName === "brain_write" && execSettings.deferExternalWritesToInbox)) {
+					const isSoulTarget =
+						toolName === "brain_write" && typeof args.path === "string" && isSoulBrainPath(args.path);
+					const deferred = this.#deferBlockedAction(
+						bot,
+						active.runId,
+						isSoulTarget ? "Confirm SOUL.md update (untrusted context)" : `Blocked tainted action: ${toolName}`,
+						JSON.stringify(redactSensitiveToolArgs(toolName, args)).slice(0, 1000),
+						toolName,
+						args,
+						isSoulTarget ? "soul_modification" : "tainted_capability",
+						true,
+						active.taintProvenance ?? "untrusted_external",
+						active.speculativeWorktree?.branch ?? null,
+						{ isBackground },
+					);
+					if (!isCurrentRun()) return;
+					session.send({
+						type: "host_tool_result",
+						id: requestId,
+						result: {
+							content: [
+								{
+									type: "text",
+									text: `Action "${toolName}" was deferred for user confirmation (id: ${deferred.id}) because this run consumed untrusted external data (CaMeL guard). Do not retry autonomously.`,
+								},
+							],
+						},
+						isError: true,
+					});
+					return;
+				}
+				// Foreground interactive run: NEVER fall through! Require explicit inline approval.
+				const approved = await this.#requestInlineToolApproval(
+					bot,
+					active,
+					`CaMeL guard: allow tainted "${toolName}"?`,
+					JSON.stringify(redactSensitiveToolArgs(toolName, args)).slice(0, 1000),
+				);
+				if (!approved) {
+					throw new Error(`Action "${toolName}" was blocked by CaMeL guard (denied by user).`);
+				}
+				taintApproved = true;
+				if (!isCurrentRun()) return;
+			}
 			if (
 				!this.#computerTools.canHandle(toolName) &&
 				!READONLY_REMOTE_HOST_TOOLS.has(toolName) &&
@@ -5568,8 +9552,14 @@ export class BotRuntime {
 			}
 			if (toolName === "bot_routine") {
 				if (args.action === "list") {
+					const rawTargetBot = args.target_bot_id !== undefined ? args.target_bot_id : args.targetBotId;
+					const requestedTarget = typeof rawTargetBot === "string" ? rawTargetBot.trim() : "";
+					if (requestedTarget && requestedTarget !== bot.id && !bot.isMain) {
+						throw new Error("Only the Chief bot may list routines for another bot.");
+					}
+					const targetBotId = requestedTarget || bot.id;
 					const text = JSON.stringify({
-						routines: this.#store.listRoutines(bot.id),
+						routines: this.#store.listRoutines(targetBotId),
 						now: Date.now(),
 						timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
 					});
@@ -5644,7 +9634,10 @@ export class BotRuntime {
 				});
 				return;
 			}
-			const teamText = await this.#executeTeamHostTool(bot, active, toolName, args);
+			const teamText = await this.#executeTeamHostTool(bot, active, toolName, args, {
+				preApproved,
+				taintApproved,
+			});
 			if (teamText !== null) {
 				if (!isCurrentRun()) return;
 				session.send({
@@ -5701,6 +9694,58 @@ export class BotRuntime {
 		}
 	}
 
+	#deferBlockedAction(
+		bot: BotProfile | null,
+		runId: string | null,
+		title: string,
+		actionSummary: string,
+		toolName: string,
+		args: Record<string, unknown>,
+		riskCategory: string,
+		tainted: boolean,
+		provenance: string | null,
+		speculativeBranch: string | null,
+		dispatchOpts?: { isBackground?: boolean; urgent?: boolean },
+	): BotDeferredApproval {
+		const botId = bot?.id ?? this.#store.ensureChiefBot().id;
+		const safeArgs = redactSensitiveToolArgs(toolName, args);
+		const deferred = this.#store.enqueueDeferredApproval({
+			botId,
+			runId,
+			title,
+			actionSummary,
+			toolName,
+			argsJson: JSON.stringify(safeArgs),
+			riskCategory,
+			tainted,
+			provenance,
+			speculativeBranch,
+		});
+		this.#events.emit({ type: "approval.deferred", deferred });
+		this.#recordAudit(
+			botId,
+			"approval.deferred",
+			"deny",
+			`${title} (${riskCategory}${tainted ? ", tainted" : ""})`,
+			runId,
+		);
+		void this.#channelManager
+			.dispatchApproval(
+				{
+					approvalId: deferred.id,
+					botName: bot?.name ?? "Bot",
+					title: deferred.title,
+					actionSummary: deferred.actionSummary,
+					riskCategory: deferred.riskCategory,
+					tainted: deferred.tainted,
+					...(deferred.speculativeBranch ? { speculativeBranch: deferred.speculativeBranch } : {}),
+				},
+				dispatchOpts,
+			)
+			.catch(() => undefined);
+		return deferred;
+	}
+
 	async #handleExtensionUi(botId: string, runId: string, request: ExtensionUIRequest): Promise<void> {
 		const session = this.#sessions.get(botId)?.session;
 		if (!session) return;
@@ -5722,23 +9767,35 @@ export class BotRuntime {
 			}
 			return;
 		}
+		const active = this.#activeRuns.get(botId);
+		const activeForRun = active?.runId === runId ? active : undefined;
+		const taintLevel: BotTaintLevel = activeForRun?.taintLevel ?? "none";
+		const isTainted = taintLevel !== "none";
+		const isBackground =
+			(activeForRun !== undefined && (activeForRun.source === "routine" || activeForRun.source === "handoff")) ||
+			run.trigger === "routine";
+		const bot = this.#store.getBot(botId);
+		const effectiveTrustZone: BotTrustZone = activeForRun?.effectiveTrustZone ?? bot?.trustZone ?? "privileged";
+		const effectivePolicy = resolveEffectiveApprovalMode(
+			bot?.approvalMode,
+			this.#store.getWorkspaceSettings().defaultApprovalMode,
+		);
+		const execSettings = this.#store.getExecutiveSettings();
+		const activeWorkDir =
+			activeForRun?.speculativeWorktree?.path ??
+			this.#supervisor.workspaceDirFor?.(botId) ??
+			bot?.workDir ??
+			"/data/workspace";
+
 		let title: string;
 		let body: string;
 		let options: string[];
+		let parsedToolName = "";
+		let parsedArgs: Record<string, unknown> = {};
 		if (isSelectApproval) {
 			const parsed = parseApprovalTitle(request.title);
-			if (
-				AUTO_APPROVE_REMOTE_HOST_TOOLS.has(parsed.toolName) ||
-				isReadOnlyPluginsApproval(parsed.toolName, parsed.body) ||
-				isReadOnlyMemoryApproval(parsed.toolName, parsed.body)
-			) {
-				session.send({
-					type: "extension_ui_response",
-					id: request.id,
-					value: resolveApprovalChoice(request.options, true),
-				});
-				return;
-			}
+			parsedToolName = parsed.toolName;
+			parsedArgs = parseApprovalToolArgs(parsed.body) ?? { raw: parsed.body };
 			title = parsed.toolName || "Tool approval";
 			body = parsed.body;
 			options = request.options;
@@ -5746,27 +9803,96 @@ export class BotRuntime {
 			title = request.title || "Allow foreground computer control?";
 			body = request.message;
 			options = [APPROVAL_APPROVE, APPROVAL_DENY];
+			parsedToolName = title;
+			parsedArgs = { message: body };
 		}
-		const bot = this.#store.getBot(botId);
-		const effectivePolicy = resolveEffectiveApprovalMode(
-			bot?.approvalMode,
-			this.#store.getWorkspaceSettings().defaultApprovalMode,
-		);
+
+		// User explicitly pre-approved this exact deferred action in Needs-You / Telegram.
+		if (this.#consumePreApprovedAction(activeForRun, parsedToolName, parsedArgs, "ui", body)) {
+			this.#recordAudit(botId, "approval.deferred.executed", "allow", `${title}: ${body.slice(0, 140)}`, runId);
+			if (isConfirmApproval) {
+				session.send({ type: "extension_ui_response", id: request.id, confirmed: true });
+			} else {
+				session.send({
+					type: "extension_ui_response",
+					id: request.id,
+					value: resolveApprovalChoice(options, true),
+				});
+			}
+			return;
+		}
+
+		// CaMeL quarantined trust zone: block mutating sidecar tools unconditionally.
+		if (effectiveTrustZone === "quarantined") {
+			const lowerTool = parsedToolName.trim().toLowerCase();
+			const isAllowedQuarantined =
+				!isConfirmApproval &&
+				(QUARANTINED_SAFE_SIDECAR_TOOLS.has(lowerTool) ||
+					READONLY_REMOTE_HOST_TOOLS.has(parsedToolName) ||
+					isReadOnlyHostToolCall(parsedToolName, parsedArgs) ||
+					isReadOnlyPluginsApproval(parsedToolName, body) ||
+					isReadOnlyMemoryApproval(parsedToolName, body));
+			if (!isAllowedQuarantined) {
+				this.#recordAudit(
+					botId,
+					"camel.quarantined_deny",
+					"deny",
+					`Blocked mutating tool "${parsedToolName}" in quarantined trustZone`,
+					runId,
+				);
+				if (isConfirmApproval) {
+					session.send({ type: "extension_ui_response", id: request.id, confirmed: false });
+				} else {
+					session.send({
+						type: "extension_ui_response",
+						id: request.id,
+						value: resolveApprovalChoice(options, false),
+					});
+				}
+				return;
+			}
+		}
+
+		const taintBlocked =
+			isTainted && isTaintedActionBlocked(parsedToolName, parsedArgs, taintLevel, { workDir: activeWorkDir });
+
+		if (isSelectApproval && !taintBlocked) {
+			const isReadOnlyApproval =
+				READONLY_REMOTE_HOST_TOOLS.has(parsedToolName) ||
+				isReadOnlyHostToolCall(parsedToolName, parsedArgs) ||
+				isReadOnlyPluginsApproval(parsedToolName, body) ||
+				isReadOnlyMemoryApproval(parsedToolName, body);
+			const isAutoHostTool = effectivePolicy !== "ask" && AUTO_APPROVE_REMOTE_HOST_TOOLS.has(parsedToolName);
+			if (isReadOnlyApproval || isAutoHostTool) {
+				session.send({
+					type: "extension_ui_response",
+					id: request.id,
+					value: resolveApprovalChoice(options, true),
+				});
+				return;
+			}
+		}
+
 		const risk = classifyBotActionRisk({
-			toolName: isSelectApproval ? parseApprovalTitle(request.title).toolName : title,
+			toolName: parsedToolName,
 			title,
 			body,
 			isConfirm: isConfirmApproval,
-			workDir: this.#supervisor.workspaceDirFor?.(botId) ?? bot?.workDir ?? "/data/workspace",
+			workDir: activeWorkDir,
 		});
-		if (
-			shouldAutoApproveBotAction({
-				effectivePolicy,
-				isConfirmApproval,
-				risk,
-				computerTakeover: bot?.computerTakeover,
-			})
-		) {
+		const decision = decideBotApprovalAction({
+			effectivePolicy,
+			isConfirmApproval,
+			risk,
+			computerTakeover: bot?.computerTakeover,
+			isBackground,
+			toolName: parsedToolName,
+			args: parsedArgs,
+			tainted: taintLevel,
+			deferExternalWritesToInbox: execSettings.deferExternalWritesToInbox,
+			workDir: activeWorkDir,
+		});
+		if (decision === "approve") {
 			this.#recordAudit(botId, "approval.auto_approved", "allow", `${title}: ${body.slice(0, 140)}`, runId);
 			if (isConfirmApproval) {
 				session.send({ type: "extension_ui_response", id: request.id, confirmed: true });
@@ -5779,10 +9905,35 @@ export class BotRuntime {
 			}
 			return;
 		}
+		if (decision === "defer_to_inbox" || (isBackground && taintBlocked && execSettings.deferExternalWritesToInbox)) {
+			this.#deferBlockedAction(
+				bot,
+				runId,
+				title,
+				body.slice(0, 1_000),
+				parsedToolName || title,
+				parsedArgs,
+				risk.reasonCode ?? (taintBlocked ? "tainted_capability" : "high_risk"),
+				taintLevel === "external_untrusted",
+				activeForRun?.taintProvenance ?? null,
+				activeForRun?.speculativeWorktree?.branch ?? null,
+				{ isBackground },
+			);
+			// Respond immediately with denial so background runs never stall for 600s.
+			if (isConfirmApproval) {
+				session.send({ type: "extension_ui_response", id: request.id, confirmed: false });
+			} else {
+				session.send({
+					type: "extension_ui_response",
+					id: request.id,
+					value: resolveApprovalChoice(options, false),
+				});
+			}
+			return;
+		}
 		const rawTimeoutSec = bot?.approvalTimeoutSec ?? 600;
 		const timeoutSec = rawTimeoutSec > 0 ? Math.max(30, rawTimeoutSec) : 600;
 		const expiresAt = Date.now() + timeoutSec * 1000;
-		const active = this.#activeRuns.get(botId);
 		const groupId = active?.runId === runId ? active.groupId : (run.groupId ?? null);
 		const approval = this.#store.createApproval(
 			botId,
@@ -5792,7 +9943,7 @@ export class BotRuntime {
 			options,
 			expiresAt,
 			groupId,
-			risk.reasonCode,
+			risk.reasonCode ?? (isTainted ? "tainted_capability" : null),
 		);
 		const result = Promise.withResolvers<ApprovalResolution>();
 		const timer = setTimeout(() => this.#settleApproval(approval.id, false, "timed_out"), timeoutSec * 1000);
@@ -5918,6 +10069,7 @@ export class BotRuntime {
 		this.#upgradeWatchdogTimer.unref?.();
 
 		const timer = setTimeout(() => {
+			if (this.#disposed) return;
 			try {
 				const child = Bun.spawn(["bash", "-c", upgradeCmd], {
 					stdin: "ignore",
@@ -5932,6 +10084,7 @@ export class BotRuntime {
 						clearTimeout(this.#upgradeWatchdogTimer);
 						this.#upgradeWatchdogTimer = null;
 					}
+					if (this.#disposed) return;
 					if (code !== 0) {
 						const errText = await new Response(child.stderr).text().catch(() => "");
 						this.#recordLog(
@@ -5987,10 +10140,17 @@ export class BotRuntime {
 		let workspacesSynced = 0;
 		let agentSeedApplied = false;
 
-		const allowedApprovalModes = new Set(["inherit", "smart-auto", "ask", "workspace-auto", "full-auto"]);
+		const allowedApprovalModes = new Set([
+			"inherit",
+			"smart-auto",
+			"executive-auto",
+			"ask",
+			"workspace-auto",
+			"full-auto",
+		]);
 		const allowedActModes = new Set(["auto", "on", "off"]);
 		const allowedTakeoverModes = new Set(["fallback", "foreground", "always", "refuse"]);
-		const allowedGlobalPolicies = new Set(["smart-auto", "full-auto", "ask"]);
+		const allowedGlobalPolicies = new Set(["smart-auto", "executive-auto", "full-auto", "ask"]);
 		const allowedMsgRoles = new Set(["user", "assistant", "system"]);
 
 		if (
@@ -6491,5 +10651,1265 @@ export class BotRuntime {
 			botIdMap,
 			warnings,
 		};
+	}
+
+	// ---- Executive Chief of Staff Public API (used by server.ts & host tools) ----
+
+	listBriefings(filter?: ListBotBriefingsFilter): BotBriefing[] {
+		return this.#store.listBriefings(filter);
+	}
+
+	getBriefing(id: string): BotBriefing | null {
+		return this.#store.getBriefing(id);
+	}
+
+	markBriefingRead(id: string): BotBriefing | null {
+		const before = this.#store.getBriefing(id);
+		if (!before) return null;
+		const updated = this.#store.markBriefingRead(id);
+		if (!updated) return null;
+		if (before.readAt === null) {
+			this.#store.recordFeedback({
+				briefingId: updated.id,
+				topicTags: updated.topicTags,
+				signal: "opened",
+			});
+		}
+		this.#events.emit({ type: "briefing.updated", briefing: updated });
+		return updated;
+	}
+
+	rateBriefing(id: string, rating: BotBriefingRating): BotBriefing | null {
+		const updated = this.#store.rateBriefing(id, rating, Date.now(), { recordFeedback: true });
+		if (!updated) return null;
+		this.#events.emit({ type: "briefing.updated", briefing: updated });
+		this.#recordAudit(updated.botId, "briefing.rate", "info", `${updated.title}: ${rating}`);
+		return updated;
+	}
+
+	recordBriefingSignal(id: string, signal: "replied" | "dismissed"): BotBriefing | null {
+		const existing = this.#store.getBriefing(id);
+		if (!existing) return null;
+		this.#store.recordFeedback({
+			briefingId: existing.id,
+			topicTags: existing.topicTags,
+			signal,
+		});
+		const updated =
+			(signal === "dismissed" || signal === "replied") && existing.readAt === null
+				? (this.#store.markBriefingRead(id) ?? existing)
+				: existing;
+		this.#events.emit({ type: "briefing.updated", briefing: updated });
+		this.#recordAudit(updated.botId, `briefing.${signal}`, "info", updated.title);
+		return updated;
+	}
+
+	async curateBriefingFollowup(
+		id: string,
+		followup: string,
+	): Promise<{ briefing: BotBriefing; loop?: BotOpenLoop } | null> {
+		const clean = followup.trim();
+		const updated = this.#store.setBriefingCuratedFollowup(id, clean || null);
+		if (!updated) return null;
+		this.#events.emit({ type: "briefing.updated", briefing: updated });
+		let loop: BotOpenLoop | undefined;
+		if (clean) {
+			this.#store.recordFeedback({
+				briefingId: updated.id,
+				topicTags: updated.topicTags,
+				signal: "replied",
+			});
+			loop = await this.createOpenLoop({
+				botId: updated.botId,
+				topic: clean.slice(0, 200),
+				kind: "research_idea",
+				summary: `User curated follow-up from briefing "${updated.title}": ${clean}`,
+				whyItMatters: "Explicitly requested by the user for next background cycle.",
+				checkIntervalMin: 360,
+				sourceRef: `briefing:${updated.id}`,
+				salience: 0.9,
+			});
+		}
+		return { briefing: updated, ...(loop ? { loop } : {}) };
+	}
+
+	async generateBriefingAudio(id: string): Promise<BotBriefing | null> {
+		const briefing = this.#store.getBriefing(id);
+		if (!briefing) return null;
+		if (typeof briefing.audioBase64 === "string" && briefing.audioBase64.trim()) {
+			return briefing;
+		}
+		const bot =
+			this.#store.getBot(briefing.botId) ??
+			this.#store.listBots().find(b => b.isMain && b.status !== "stopped") ??
+			this.#store.listBots().find(b => b.status !== "stopped");
+		if (!bot || bot.status === "stopped") {
+			throw new Error("No running bot available to synthesize speech.");
+		}
+		await this.#ensureComputer(bot);
+		const script = `${briefing.title}. ${briefing.summary}`.slice(0, 4_000);
+		const res = await this.#sendRpcCommand(bot, { type: "synthesize_speech", text: script }, 90_000);
+		if (!res.success) {
+			const msg = res.error || "Speech synthesis failed.";
+			const code = "code" in res && typeof res.code === "string" ? res.code : undefined;
+			if (code === "tts_unavailable" || /tts_unavailable|Local TTS model is unavailable/i.test(msg)) {
+				throw createTaggedError(msg, "tts_unavailable");
+			}
+			throw new Error(msg);
+		}
+		if (!isRecord(res.data) || typeof res.data.audioBase64 !== "string" || !res.data.audioBase64.trim()) {
+			throw new Error("Speech synthesis returned empty audio data.");
+		}
+		const mimeType = typeof res.data.mimeType === "string" && res.data.mimeType ? res.data.mimeType : "audio/wav";
+		const updated = this.#store.setBriefingAudio(briefing.id, res.data.audioBase64.trim(), mimeType);
+		if (updated) {
+			this.#events.emit({ type: "briefing.updated", briefing: updated });
+		}
+		return updated;
+	}
+
+	async #mergeSpeculativeWorktreeCore(
+		botId: string,
+		repoCwd: string,
+		branch: string,
+	): Promise<{
+		ok: boolean;
+		branch: string;
+		message?: string;
+		output?: string;
+		error?: string;
+	}> {
+		if (!isSafeGitBranchName(branch)) {
+			throw new Error(`Invalid speculative branch name "${branch}".`);
+		}
+		// 1. Refuse detached HEAD in target repository.
+		const headCheck = await this.#runGitInRepo(botId, repoCwd, ["symbolic-ref", "--quiet", "HEAD"]);
+		if (!headCheck.ok) {
+			const errMsg = "Cannot merge speculative branch while target repository is in detached HEAD state.";
+			this.#recordAudit(botId, "speculative.merge", "error", `${branch}: ${errMsg}`);
+			return { ok: false, branch, error: errMsg };
+		}
+
+		// 2. Auto-commit any uncommitted changes inside the linked worktree (ZERO data loss).
+		const worktreePath = await this.#findWorktreePathForBranch(botId, repoCwd, branch);
+		if (worktreePath) {
+			const wtStatus = await this.#runGitInRepo(botId, worktreePath, ["status", "--porcelain"]);
+			if (wtStatus.ok && wtStatus.stdout.trim()) {
+				const addRes = await this.#runGitInRepo(botId, worktreePath, ["add", "-A"]);
+				if (!addRes.ok) {
+					const errMsg = `Failed to stage speculative worktree changes: ${(addRes.stderr || addRes.stdout).trim()}`;
+					this.#recordAudit(botId, "speculative.merge", "error", `${branch}: ${errMsg.slice(0, 300)}`);
+					return { ok: false, branch, error: errMsg };
+				}
+				const commitRes = await this.#runGitInRepo(botId, worktreePath, [
+					"-c",
+					"user.name=omp-bot",
+					"-c",
+					"user.email=bot@omp.local",
+					"commit",
+					"-m",
+					`chore(bot): auto-commit speculative worktree changes (${branch})`,
+					"--no-gpg-sign",
+				]);
+				if (!commitRes.ok) {
+					const errMsg = `Failed to auto-commit speculative worktree changes: ${(commitRes.stderr || commitRes.stdout).trim()}`;
+					this.#recordAudit(botId, "speculative.merge", "error", `${branch}: ${errMsg.slice(0, 300)}`);
+					return { ok: false, branch, error: errMsg };
+				}
+			}
+		}
+
+		// 3. Verify commits ahead > 0.
+		const aheadRes = await this.#runGitInRepo(botId, repoCwd, ["rev-list", "--count", `HEAD..${branch}`]);
+		if (!aheadRes.ok) {
+			const errMsg = `Failed to inspect speculative branch "${branch}": ${(aheadRes.stderr || aheadRes.stdout).trim()}`;
+			this.#recordAudit(botId, "speculative.merge", "error", `${branch}: ${errMsg.slice(0, 300)}`);
+			return { ok: false, branch, error: errMsg };
+		}
+		const aheadCount = Number.parseInt(aheadRes.stdout.trim(), 10);
+		if (!Number.isFinite(aheadCount) || aheadCount <= 0) {
+			const errMsg = `Speculative branch "${branch}" has no commits ahead of HEAD to merge.`;
+			this.#recordAudit(botId, "speculative.merge", "error", `${branch}: ${errMsg}`);
+			return { ok: false, branch, error: errMsg };
+		}
+
+		// 4. Require clean main working tree before merging.
+		const mainStatus = await this.#runGitInRepo(botId, repoCwd, ["status", "--porcelain"]);
+		if (!mainStatus.ok || mainStatus.stdout.trim()) {
+			const errMsg =
+				"Target repository has uncommitted changes. Commit or stash them before merging the speculative branch.";
+			this.#recordAudit(botId, "speculative.merge", "error", `${branch}: ${errMsg}`);
+			return { ok: false, branch, error: errMsg };
+		}
+
+		// 5. Merge and abort cleanly on conflict so the repo is NEVER wedged in MERGING state.
+		const mergeRes = await this.#runGitInRepo(botId, repoCwd, ["merge", "--no-ff", "--no-edit", branch]);
+		const output = (mergeRes.stdout || mergeRes.stderr).trim();
+		if (!mergeRes.ok) {
+			await this.#runGitInRepo(botId, repoCwd, ["merge", "--abort"]).catch(() => undefined);
+			this.#recordAudit(botId, "speculative.merge", "error", `${branch}: ${output.slice(0, 300)}`);
+			return { ok: false, branch, error: output || "Git merge failed (aborted cleanly)." };
+		}
+
+		// 6. Clean up worktree + branch + persisted metadata.
+		if (worktreePath) {
+			await this.#runGitInRepo(botId, repoCwd, ["worktree", "remove", "--force", worktreePath]).catch(
+				() => undefined,
+			);
+			await this.#runGitInRepo(botId, repoCwd, ["worktree", "prune"]).catch(() => undefined);
+		}
+		await this.#runGitInRepo(botId, repoCwd, ["branch", "-d", branch]).catch(() => undefined);
+		this.#store.deleteSpeculativeWorktreeMeta(branch);
+		this.#recordAudit(botId, "speculative.merge", "allow", `${branch} in ${repoCwd}`);
+		return {
+			ok: true,
+			branch,
+			message: `Merged speculative branch ${branch} cleanly.`,
+			output,
+		};
+	}
+
+	async #discardSpeculativeWorktreeCore(
+		botId: string,
+		repoCwd: string,
+		branch: string,
+	): Promise<{
+		ok: boolean;
+		branch: string;
+		message?: string;
+		output?: string;
+		error?: string;
+	}> {
+		if (!isSafeGitBranchName(branch)) {
+			throw new Error(`Invalid speculative branch name "${branch}".`);
+		}
+		const worktreePath = await this.#findWorktreePathForBranch(botId, repoCwd, branch);
+		if (worktreePath) {
+			await this.#runGitInRepo(botId, repoCwd, ["worktree", "remove", "--force", worktreePath]).catch(
+				() => undefined,
+			);
+		}
+		await this.#runGitInRepo(botId, repoCwd, ["worktree", "prune"]).catch(() => undefined);
+		const deleteRes = await this.#runGitInRepo(botId, repoCwd, ["branch", "-D", branch]);
+		const output = (deleteRes.stdout || deleteRes.stderr).trim();
+		if (deleteRes.ok) {
+			this.#store.deleteSpeculativeWorktreeMeta(branch);
+			this.#recordAudit(botId, "speculative.discard", "info", `${branch} in ${repoCwd}`);
+			return {
+				ok: true,
+				branch,
+				message: `Discarded speculative branch ${branch}.`,
+				output,
+			};
+		}
+		this.#recordAudit(botId, "speculative.discard", "error", `${branch}: ${output.slice(0, 300)}`);
+		return { ok: false, branch, error: output || "Git branch delete failed." };
+	}
+
+	async mergeSpeculativeBranch(briefingId: string): Promise<{
+		ok: boolean;
+		branch: string;
+		message?: string;
+		output?: string;
+		error?: string;
+		briefing?: BotBriefing;
+	}> {
+		const briefing = this.#store.getBriefing(briefingId);
+		if (!briefing) throw new Error("Briefing not found.");
+		const branch = briefing.speculativeBranch?.trim() ?? "";
+		const repoCwd = briefing.speculativeRepoCwd?.trim() ?? "";
+		if (!branch || !repoCwd) {
+			throw new Error("This briefing does not have an associated speculative branch.");
+		}
+		const coreRes = await this.#mergeSpeculativeWorktreeCore(briefing.botId, repoCwd, branch);
+		if (!coreRes.ok) return coreRes;
+
+		const updated = this.#store.clearBriefingSpeculativeBranch(briefing.id, "merged") ?? briefing;
+		this.#store.recordFeedback({
+			briefingId: briefing.id,
+			topicTags: briefing.topicTags,
+			signal: "merged_pr",
+		});
+		this.#events.emit({ type: "briefing.updated", briefing: updated });
+		return {
+			...coreRes,
+			briefing: updated,
+		};
+	}
+
+	async discardSpeculativeBranch(briefingId: string): Promise<{
+		ok: boolean;
+		branch: string;
+		message?: string;
+		output?: string;
+		error?: string;
+		briefing?: BotBriefing;
+	}> {
+		const briefing = this.#store.getBriefing(briefingId);
+		if (!briefing) throw new Error("Briefing not found.");
+		const branch = briefing.speculativeBranch?.trim() ?? "";
+		const repoCwd = briefing.speculativeRepoCwd?.trim() ?? "";
+		if (!branch || !repoCwd) {
+			throw new Error("This briefing does not have an associated speculative branch.");
+		}
+		const coreRes = await this.#discardSpeculativeWorktreeCore(briefing.botId, repoCwd, branch);
+		if (!coreRes.ok) return coreRes;
+
+		const updated = this.#store.clearBriefingSpeculativeBranch(briefing.id, "discarded") ?? briefing;
+		this.#store.recordFeedback({
+			briefingId: briefing.id,
+			topicTags: briefing.topicTags,
+			signal: "discarded_pr",
+		});
+		this.#events.emit({ type: "briefing.updated", briefing: updated });
+		return {
+			...coreRes,
+			briefing: updated,
+		};
+	}
+
+	listOpenLoops(filter?: ListBotOpenLoopsFilter): BotOpenLoop[] {
+		return this.#store.listOpenLoops(filter);
+	}
+
+	async createOpenLoop(input: CreateBotOpenLoopInput): Promise<BotOpenLoop> {
+		const loop = this.#store.addOpenLoop(input);
+		this.#events.emit({ type: "open_loop.updated", loop });
+		void this.#syncOpenLoopsMirror(loop.botId);
+		return loop;
+	}
+
+	async updateOpenLoop(id: string, patch: UpdateBotOpenLoopInput): Promise<BotOpenLoop | null> {
+		const loop = this.#store.updateOpenLoop(id, patch);
+		if (!loop) return null;
+		this.#events.emit({ type: "open_loop.updated", loop });
+		void this.#syncOpenLoopsMirror(loop.botId);
+		return loop;
+	}
+
+	async #syncOpenLoopsMirror(botId?: string): Promise<void> {
+		try {
+			await this.#ensureBrainInitialized();
+			const loops = this.#store.listOpenLoops(botId ? { botId, limit: 200 } : { limit: 200 });
+			const res = await this.#brainFs.syncOpenLoopsMirror(loops, { actor: "loops" });
+			if (res.commitSha) {
+				this.#emitLatestBrainCommit(res.commitSha);
+			}
+		} catch {
+			// non-fatal mirror failure
+		}
+	}
+
+	listDeferredApprovals(filter?: ListBotDeferredApprovalsFilter): BotDeferredApproval[] {
+		return this.#store.listDeferredApprovals(filter);
+	}
+
+	async resolveDeferredApproval(
+		id: string,
+		status: Exclude<BotDeferredApprovalStatus, "pending">,
+		resolutionNote?: string | null,
+	): Promise<ResolveDeferredApprovalResult> {
+		const { approval: updated, transitioned } = this.#store.resolveDeferredApprovalIfPending(
+			id,
+			status,
+			resolutionNote,
+		);
+		if (!updated) {
+			return { ok: false, approval: null, deferred: null, error: "Deferred approval not found." };
+		}
+		if (!transitioned) {
+			return {
+				ok: false,
+				approval: updated,
+				deferred: updated,
+				error: `Deferred approval was already ${updated.status}.`,
+			};
+		}
+		this.#events.emit({ type: "approval.deferred.resolved", deferred: updated });
+		this.#recordAudit(
+			updated.botId,
+			`approval.deferred.${status}`,
+			status === "approved" ? "allow" : "deny",
+			`${updated.title}${resolutionNote ? ` (${resolutionNote})` : ""}`,
+			updated.runId ?? null,
+		);
+		if (status !== "approved") {
+			return {
+				ok: true,
+				approval: updated,
+				deferred: updated,
+				output: `Deferred approval ${status}.`,
+			};
+		}
+
+		// Execute the approved deferred action for real!
+		try {
+			let parsedArgs: Record<string, unknown> = {};
+			try {
+				const raw: unknown = JSON.parse(updated.argsJson);
+				if (isRecord(raw)) parsedArgs = raw;
+			} catch {
+				parsedArgs = {};
+			}
+
+			if (updated.toolName === "brain_write") {
+				await this.#ensureBrainInitialized();
+				const content = typeof parsedArgs.content === "string" ? parsedArgs.content : "";
+				if (!content.trim()) {
+					return {
+						ok: false,
+						approval: updated,
+						deferred: updated,
+						error: "Approved brain_write has empty content.",
+					};
+				}
+				const commitMessage =
+					typeof parsedArgs.commit_message === "string" && parsedArgs.commit_message.trim()
+						? parsedArgs.commit_message.trim()
+						: undefined;
+				if (typeof parsedArgs.append_daily_date === "string" && parsedArgs.append_daily_date.trim()) {
+					const res = await this.#brainFs.appendDaily(parsedArgs.append_daily_date.trim(), content, {
+						actor: "user-approved",
+						commitMessage: commitMessage ?? `brain(approved): append ${parsedArgs.append_daily_date.trim()}`,
+					});
+					if (res.commitSha) this.#emitLatestBrainCommit(res.commitSha);
+					return {
+						ok: true,
+						approval: updated,
+						deferred: updated,
+						output: `Appended approved daily entry to ${res.path}.`,
+					};
+				}
+				const relPath = typeof parsedArgs.path === "string" ? parsedArgs.path.trim() : "";
+				if (!relPath) {
+					return {
+						ok: false,
+						approval: updated,
+						deferred: updated,
+						error: "Approved brain_write is missing a target path.",
+					};
+				}
+				const res = await this.#brainFs.writeFile(relPath, content, {
+					actor: "user-approved",
+					commitMessage: commitMessage ?? `brain(approved): update ${relPath}`,
+					callerTrustZone: "privileged",
+					allowProtectedSoul: true,
+					protectedSoulWrite: true,
+				});
+				if (res.commitSha) this.#emitLatestBrainCommit(res.commitSha);
+				if (isCoreBrainPromptFile(res.path)) {
+					this.#markAllBrainSessionsStale();
+				}
+				return {
+					ok: true,
+					approval: updated,
+					deferred: updated,
+					output: `Wrote approved brain file ${res.path} (${res.bytes} bytes).`,
+				};
+			}
+
+			if (updated.toolName === "speculative_merge") {
+				const rawBriefingId =
+					typeof parsedArgs.briefingId === "string" && parsedArgs.briefingId.trim()
+						? parsedArgs.briefingId.trim()
+						: typeof parsedArgs.briefing_id === "string" && parsedArgs.briefing_id.trim()
+							? parsedArgs.briefing_id.trim()
+							: updated.speculativeBranch
+								? this.#store
+										.listBriefings({ limit: 50 })
+										.find(b => b.speculativeBranch === updated.speculativeBranch)?.id
+								: undefined;
+				if (!rawBriefingId) {
+					return {
+						ok: false,
+						approval: updated,
+						deferred: updated,
+						error: "Could not locate briefing for approved speculative_merge.",
+					};
+				}
+				const mergeRes = await this.mergeSpeculativeBranch(rawBriefingId);
+				return {
+					ok: mergeRes.ok,
+					approval: updated,
+					deferred: updated,
+					...(mergeRes.message || mergeRes.output ? { output: mergeRes.message ?? mergeRes.output } : {}),
+					...(mergeRes.error ? { error: mergeRes.error } : {}),
+				};
+			}
+
+			const owningBot = this.#store.getBot(updated.botId) ?? this.#store.ensureChiefBot();
+			if (owningBot.status === "stopped") {
+				return {
+					ok: false,
+					approval: updated,
+					deferred: updated,
+					error: `Bot "${owningBot.name}" is stopped and cannot execute the approved action.`,
+				};
+			}
+			const followUpPrompt = [
+				`[User-Approved Deferred Action #${updated.id}]`,
+				`The user explicitly approved the following previously deferred action${resolutionNote ? ` (note: ${resolutionNote})` : ""}:`,
+				`Title: ${updated.title}`,
+				`Tool: ${updated.toolName}`,
+				`Summary: ${updated.actionSummary}`,
+				`Arguments: ${updated.argsJson}`,
+				...(updated.speculativeBranch ? [`Speculative branch: ${updated.speculativeBranch}`] : []),
+				"",
+				"Execute ONLY this approved action now (it has a one-shot pre-approval grant) and report the concrete outcome concisely.",
+			].join("\n");
+			let parsedDeferredArgs: Record<string, unknown> = {};
+			try {
+				const rawParsed = JSON.parse(updated.argsJson) as unknown;
+				if (isRecord(rawParsed)) parsedDeferredArgs = rawParsed;
+			} catch {
+				parsedDeferredArgs = {};
+			}
+			const grant: PreApprovedActionGrant = {
+				approvalId: updated.id,
+				toolName: updated.toolName,
+				actionSummary: updated.actionSummary,
+				argsCanonical: canonicalizeToolArgs(parsedDeferredArgs),
+				rawArgs: parsedDeferredArgs,
+				expiresAt: Date.now() + PREAPPROVED_ACTION_TTL_MS,
+				uiMatched: false,
+				consumed: false,
+			};
+			const followUpRun = await this.#enqueue(
+				owningBot.id,
+				followUpPrompt,
+				"manual",
+				null,
+				"queue",
+				"manual",
+				`Approved: ${updated.title}`,
+				null,
+				undefined,
+				undefined,
+				undefined,
+				{
+					displayContent: `Approved deferred action: **${updated.title}** (${updated.toolName})`,
+					isManualTrigger: true,
+					preApprovedAction: grant,
+				},
+			);
+			return {
+				ok: true,
+				approval: updated,
+				deferred: updated,
+				output: `Queued authorized execution run ${followUpRun.id} for "${updated.title}".`,
+			};
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			this.#recordAudit(updated.botId, "approval.deferred.exec_error", "error", `${updated.title}: ${msg}`);
+			return {
+				ok: false,
+				approval: updated,
+				deferred: updated,
+				error: msg,
+			};
+		}
+	}
+
+	async listBrainFiles(): Promise<BotBrainFileEntry[]> {
+		await this.#ensureBrainInitialized();
+		return await this.#brainFs.listFiles();
+	}
+
+	async readBrainFile(relPath: string): Promise<{ path: string; content: string; protected?: boolean } | null> {
+		await this.#ensureBrainInitialized();
+		const content = await this.#brainFs.readFile(relPath);
+		if (content === null) return null;
+		const normalized = relPath.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+		return {
+			path: normalized,
+			content,
+			...(normalized.toLowerCase() === "soul.md" ? { protected: true } : {}),
+		};
+	}
+
+	async writeBrainFile(
+		relPath: string,
+		content: string,
+		options?: { actor?: string; commitMessage?: string; allowProtectedSoul?: boolean },
+	) {
+		await this.#ensureBrainInitialized();
+		const result = await this.#brainFs.writeFile(relPath, content, {
+			actor: options?.actor ?? "user",
+			commitMessage: options?.commitMessage,
+			callerTrustZone: "privileged",
+			allowProtectedSoul: options?.allowProtectedSoul === true,
+			protectedSoulWrite: true,
+		});
+		if (result.commitSha) {
+			this.#emitLatestBrainCommit(result.commitSha);
+		}
+		if (isCoreBrainPromptFile(result.path)) {
+			this.#markAllBrainSessionsStale();
+		}
+		return result;
+	}
+
+	async listBrainCommits(limit = 30): Promise<BotBrainCommit[]> {
+		await this.#ensureBrainInitialized();
+		return await this.#brainFs.listCommits(limit);
+	}
+
+	async diffBrainCommit(sha: string): Promise<string> {
+		await this.#ensureBrainInitialized();
+		return await this.#brainFs.diffCommit(sha);
+	}
+
+	async revertBrainCommit(sha: string, actor = "user"): Promise<{ commitSha: string | null; revertedTo: string }> {
+		await this.#ensureBrainInitialized();
+		const result = await this.#brainFs.revertToCommit(sha, { actor });
+		if (result.commitSha) {
+			this.#emitLatestBrainCommit(result.commitSha);
+		}
+		this.#markAllBrainSessionsStale();
+		return result;
+	}
+
+	#emitLatestBrainCommit(sha: string): void {
+		void this.#brainFs
+			.listCommits(1)
+			.then(commits => {
+				const commit = commits.find(c => c.sha === sha) ?? commits[0];
+				if (commit) {
+					this.#events.emit({ type: "brain.committed", commit });
+				}
+			})
+			.catch(() => undefined);
+	}
+
+	getExecutiveSettings(): BotExecutiveSettings {
+		return this.#store.getExecutiveSettings();
+	}
+
+	async updateExecutiveSettings(patch: UpdateExecutiveSettingsInput): Promise<BotExecutiveSettings> {
+		const updated = this.#store.updateExecutiveSettings(patch);
+		const chief = this.#store.listBots().find(b => b.isMain);
+		if (chief) {
+			const synced = this.#store.syncChiefExecutiveRoutines(chief.id, updated);
+			for (const routine of synced) {
+				this.#events.emit({ type: "routine.updated", routine });
+			}
+		}
+		const channelConfigs = this.#store.getChannelConfigs();
+		await this.#channelManager.configure(channelConfigs);
+		return updated;
+	}
+
+	async getActivityHealth(): Promise<
+		Array<
+			ActivitySourceHealth & {
+				onlineNode?: string;
+			}
+		>
+	> {
+		const settings = this.#store.getExecutiveSettings();
+		const onlineNodes = this.#companionHub.listNodes().filter(n => n.online);
+		const primaryNode = onlineNodes[0];
+
+		const companionHealthRes = await this.#companionHub.queryActivityHealth(undefined, 12_000).catch(() => null);
+		const companionBySource = new Map<ActivitySourceId, ActivitySourceHealth>();
+		if (companionHealthRes?.health) {
+			for (const entry of companionHealthRes.health) {
+				companionBySource.set(entry.source, entry);
+			}
+		}
+
+		// Real MCP server probe for norn-m / ambient MCPs (NEVER hardcode available: true).
+		const primaryBot =
+			this.#store.listBots().find(b => b.isMain && b.status !== "stopped") ??
+			this.#store.listBots().find(b => b.status !== "stopped");
+		let mcpServers: RpcMcpServerInfo[] = [];
+		if (primaryBot) {
+			mcpServers = await this.#probeMcpServers(primaryBot.id, undefined, { timeoutMs: 2_000, maxAgeMs: 15_000 });
+		}
+		const findMcpServer = (name: string): RpcMcpServerInfo | undefined =>
+			mcpServers.find(s => s.name.toLowerCase() === name.toLowerCase());
+
+		const capabilityBySource: Partial<Record<ActivitySourceId, string>> = {
+			omp: "omp_sessions",
+			orca: "orca_sessions",
+			claude: "claude_sessions",
+			codex: "codex_sessions",
+			gemini: "gemini_sessions",
+			local_git: "local_git",
+			screenpipe: "ambient_screenpipe",
+			activitywatch: "ambient_activitywatch",
+		};
+
+		return ACTIVITY_SOURCE_IDS.map(source => {
+			const enabled = Boolean(settings.activitySources.enabledSources[source]);
+			if (source === "norn-m") {
+				const liveMcp = findMcpServer("norn-m");
+				if (liveMcp) {
+					const available = liveMcp.status === "connected" && liveMcp.enabled !== false;
+					return {
+						source,
+						enabled,
+						available,
+						...(available ? {} : { error: liveMcp.lastError || `norn-m MCP status: ${liveMcp.status}` }),
+					};
+				}
+				const comp = companionBySource.get("norn-m");
+				if (comp) {
+					return {
+						...comp,
+						enabled,
+						...(companionHealthRes?.hostname ? { onlineNode: companionHealthRes.hostname } : {}),
+					};
+				}
+				return {
+					source,
+					enabled,
+					available: false,
+					error: "norn-m MCP server is not connected.",
+				};
+			}
+
+			const companionEntry = companionBySource.get(source);
+			if (companionEntry) {
+				return {
+					source,
+					enabled,
+					available: companionEntry.available,
+					...(companionEntry.itemCount !== undefined ? { itemCount: companionEntry.itemCount } : {}),
+					...(companionEntry.error ? { error: companionEntry.error } : {}),
+					...(companionEntry.permissionHint ? { permissionHint: companionEntry.permissionHint } : {}),
+					...(companionHealthRes?.hostname
+						? { onlineNode: companionHealthRes.hostname }
+						: primaryNode
+							? { onlineNode: primaryNode.hostname }
+							: {}),
+				};
+			}
+
+			if (source === "omp" || source === "local_git") {
+				return {
+					source,
+					enabled,
+					available: true,
+					...(primaryNode ? { onlineNode: primaryNode.hostname } : {}),
+				};
+			}
+
+			if (source === "screenpipe" || source === "activitywatch") {
+				const configuredName =
+					source === "screenpipe"
+						? settings.activitySources.screenpipeMcpServer
+						: settings.activitySources.activityWatchMcpServer;
+				const liveMcp = configuredName ? findMcpServer(configuredName) : findMcpServer(source);
+				if (liveMcp) {
+					const available = liveMcp.status === "connected" && liveMcp.enabled !== false;
+					return {
+						source,
+						enabled,
+						available,
+						...(available ? {} : { error: liveMcp.lastError || `${liveMcp.name} MCP status: ${liveMcp.status}` }),
+					};
+				}
+			}
+
+			const reqCap = capabilityBySource[source];
+			const matchingNode = reqCap ? onlineNodes.find(n => n.capabilities.includes(reqCap)) : primaryNode;
+			return {
+				source,
+				enabled,
+				available: Boolean(matchingNode),
+				...(matchingNode
+					? { onlineNode: matchingNode.hostname }
+					: { error: "No online desktop companion node reporting this source." }),
+			};
+		});
+	}
+
+	async getActivityDigest(options?: {
+		since?: string;
+		sources?: ActivitySourceId[];
+		limit?: number;
+		botId?: string;
+		includeStats?: boolean;
+	}): Promise<{
+		generatedAt: string;
+		since?: string;
+		companionOnline: boolean;
+		companionNode?: string;
+		companionDigest?: unknown;
+		cachedSnapshot?: unknown;
+		remoteSessions: Array<{ id: string; path: string; title: string; modified: string }>;
+		remoteGitLog: string[];
+		usageStats?: unknown;
+		warnings: string[];
+	}> {
+		const warnings: string[] = [];
+		const settings = this.#store.getExecutiveSettings();
+		const targetBotId =
+			options?.botId ?? this.#store.listBots().find(b => b.isMain)?.id ?? this.#store.listBots()[0]?.id ?? "";
+		const requestedSources: ActivitySourceId[] =
+			options?.sources && options.sources.length > 0
+				? [...new Set(options.sources)]
+				: ACTIVITY_SOURCE_IDS.filter(s => settings.activitySources.enabledSources[s]);
+
+		const explicitSince =
+			typeof options?.since === "string" && options.since.trim() ? options.since.trim() : undefined;
+		let effectiveSince = explicitSince;
+		if (!effectiveSince) {
+			let earliestCursor: string | undefined;
+			let earliestMs = Number.POSITIVE_INFINITY;
+			for (const src of requestedSources) {
+				const wm = this.#store.getWatermark(`activity_digest:${src}`);
+				if (!wm?.cursor) continue;
+				const parsedMs = Date.parse(wm.cursor);
+				if (Number.isFinite(parsedMs) && parsedMs < earliestMs) {
+					earliestMs = parsedMs;
+					earliestCursor = wm.cursor;
+				}
+			}
+			effectiveSince = earliestCursor ?? this.#store.getWatermark("user_activity_digest")?.cursor ?? undefined;
+		}
+
+		// 1. Companion desktop mesh digest (with offline cached snapshot fallback)
+		let companionOnline = false;
+		let companionNode: string | undefined;
+		let companionDigest: unknown;
+		let cachedSnapshot: unknown;
+		try {
+			const bridgeRes = await this.#companionHub.callNode("activity.digest", {
+				...(effectiveSince ? { since: effectiveSince } : {}),
+				...(requestedSources.length > 0 ? { sources: requestedSources } : {}),
+				...(options?.limit ? { limitPerSource: options.limit } : {}),
+			});
+			if (bridgeRes.online) {
+				companionOnline = true;
+				companionNode = bridgeRes.hostname;
+				companionDigest = bridgeRes.result.digest;
+			} else {
+				cachedSnapshot = bridgeRes.cachedSnapshot;
+				if (!bridgeRes.cachedSnapshot) {
+					warnings.push("No online companion desktop node and no cached offline snapshot available.");
+				}
+			}
+		} catch (err) {
+			warnings.push(`Companion activity query failed: ${err instanceof Error ? err.message : String(err)}`);
+			cachedSnapshot = this.#companionHub.getCachedSnapshot();
+		}
+
+		// 2. Remote bot container / native host sessions & git log
+		const remoteSessions = targetBotId
+			? (await this.#listContainerSessions(targetBotId).catch(() => [])).slice(0, options?.limit ?? 20).map(s => ({
+					id: s.id,
+					path: s.path,
+					title: s.title,
+					modified: s.modified,
+				}))
+			: [];
+
+		let remoteGitLog: string[] = [];
+		if (targetBotId) {
+			const gitRes = await this.#supervisor
+				.command(targetBotId, ["sh", "-c", "git log -n 10 --oneline 2>/dev/null || true"], undefined, {
+					timeoutMs: 8_000,
+				})
+				.catch(() => null);
+			if (gitRes?.exitCode === 0 && gitRes.stdout.trim()) {
+				remoteGitLog = redactBotSecrets(gitRes.stdout)
+					.split(/\r?\n/)
+					.map(line => line.trim())
+					.filter(Boolean);
+			}
+		}
+
+		const generatedAt = new Date().toISOString();
+		// NEVER advance per-source watermarks when explicit `since` was passed OR while companion is offline!
+		if (!explicitSince && companionOnline) {
+			for (const src of requestedSources) {
+				this.#store.setWatermark(`activity_digest:${src}`, generatedAt);
+			}
+			this.#store.setWatermark("user_activity_digest", generatedAt);
+		}
+		return {
+			generatedAt,
+			...(effectiveSince ? { since: effectiveSince } : {}),
+			companionOnline,
+			...(companionNode ? { companionNode } : {}),
+			...(companionDigest !== undefined ? { companionDigest } : {}),
+			...(cachedSnapshot !== undefined ? { cachedSnapshot } : {}),
+			remoteSessions,
+			remoteGitLog,
+			...(options?.includeStats ? { usageStats: this.#queryRemoteUsageStats("/overview", { days: "7" }) } : {}),
+			warnings,
+		};
+	}
+
+	listCompanionNodes(): CompanionNodeInfo[] {
+		return this.#companionHub.listNodes();
+	}
+
+	async syncCompanionNodes(options?: {
+		nodeId?: string;
+		sinceIso?: string;
+		direction?: "pull" | "push" | "bidirectional";
+	}): Promise<CompanionSyncReport> {
+		await this.#ensureBrainInitialized();
+		return await this.#companionHub.syncAllOnlineNodes(this.#store, this.#brainFs, options);
+	}
+
+	getChannelsStatus(): ChannelStatusSnapshot[] {
+		return this.#channelManager.status();
+	}
+
+	async testChannel(input: ChannelConfig | { channelId?: string; id?: string }): Promise<ChannelTestResult> {
+		const rawInput: unknown = input;
+		const rec: Record<string, unknown> = isRecord(rawInput) ? rawInput : {};
+		const lookupId =
+			(typeof rec.channelId === "string" && rec.channelId.trim()) ||
+			(typeof rec.id === "string" && rec.id.trim()) ||
+			"";
+		const saved = lookupId ? this.#store.getChannelConfigs().find(c => c.id === lookupId) : undefined;
+		const hasKind = typeof rec.kind === "string" && rec.kind.trim().length > 0;
+		if (!hasKind) {
+			if (!saved) {
+				return { ok: false, message: `Channel "${lookupId || "unknown"}" not found or not configured.` };
+			}
+			return await this.#channelManager.testChannel(saved);
+		}
+		// Merge stored credentials if testing an edited saved channel without re-entering secrets.
+		let configToTest = input as ChannelConfig;
+		if (saved && saved.kind === configToTest.kind) {
+			if (configToTest.kind === "telegram" && saved.kind === "telegram") {
+				const rawChat =
+					Array.isArray(configToTest.allowedChatIds) && configToTest.allowedChatIds.length > 0
+						? configToTest.allowedChatIds
+						: typeof rec.chatId === "string" && rec.chatId.trim()
+							? rec.chatId
+									.split(/[,\n]+/)
+									.map((s: string) => s.trim())
+									.filter(Boolean)
+							: saved.allowedChatIds;
+				configToTest = {
+					...saved,
+					...configToTest,
+					botToken: configToTest.botToken?.trim() ? configToTest.botToken.trim() : saved.botToken,
+					allowedChatIds: rawChat,
+				};
+			} else if (configToTest.kind !== "telegram" && saved.kind !== "telegram") {
+				const savedHeaders = saved.kind !== "feishu" ? saved.headers : undefined;
+				const nextHeaders = configToTest.kind !== "feishu" ? configToTest.headers : undefined;
+				configToTest = {
+					...saved,
+					...configToTest,
+					webhookUrl: configToTest.webhookUrl?.trim() ? configToTest.webhookUrl.trim() : saved.webhookUrl,
+					...(configToTest.signingSecret?.trim()
+						? { signingSecret: configToTest.signingSecret.trim() }
+						: saved.signingSecret
+							? { signingSecret: saved.signingSecret }
+							: {}),
+					...(configToTest.kind !== "feishu" && (nextHeaders ?? savedHeaders)
+						? { headers: nextHeaders ?? savedHeaders }
+						: {}),
+				} as ChannelConfig;
+			}
+		}
+		return await this.#channelManager.testChannel(configToTest);
+	}
+
+	async triggerBackgroundTrack(botId: string, track: Exclude<BotRoutineTrack, "custom">): Promise<BotRun> {
+		const bot = this.#store.getBot(botId);
+		if (!bot) throw new Error("Bot not found.");
+		if (bot.status === "stopped") throw new Error("Target bot is stopped.");
+		const existing = this.#store.listRoutines(botId).find(r => r.track === track);
+		const trackRoutine: BotRoutine = existing ?? {
+			id: `track:${track}`,
+			botId,
+			name: `Executive Track: ${track}`,
+			prompt:
+				track === "heartbeat"
+					? "Run T1 lightweight patrol across recent activity and due open loops. Reply [HEARTBEAT_OK] if nothing needs attention."
+					: track === "sleep_dream"
+						? "Run T2 sleep-time consolidation & pre-compute cycle across MEMORY.md, USER.md, SLEEP_PRECOMPUTE.md, and bi-temporal memories."
+						: track === "proactive_exec"
+							? "Run T3 proactive execution cycle: triage inner_thought & open_loops, execute highest-ROI work, and call deliver_briefing."
+							: "Run T4 weekly self-evolution & Living Mirror review: evaluate feedback, tune routines/skills, and deliver Living Mirror briefing.",
+			schedule: { kind: "interval", everyMs: 60 * 60_000, anchor: Date.now() },
+			enabled: true,
+			nextRunAt: null,
+			mode: "heartbeat",
+			suppressNoop: true,
+			track,
+			createdAt: Date.now(),
+			updatedAt: Date.now(),
+		};
+		const prompt = wrapRoutinePrompt(trackRoutine);
+		const executionMode = this.#defaultExecutionModeForTrack(track);
+		const run = await this.#enqueue(
+			botId,
+			prompt,
+			"manual",
+			existing?.id ?? null,
+			"queue",
+			"routine",
+			trackRoutine.name,
+			null,
+			undefined,
+			undefined,
+			undefined,
+			{
+				suppressNoop: true,
+				modelOverride: existing?.gateModel?.trim() || existing?.model?.trim() || null,
+				isManualTrigger: true,
+				...(executionMode ? { executionMode } : {}),
+			},
+		);
+		this.#recordAudit(botId, `executive.track.${track}`, "info", trackRoutine.name, run.id);
+		return run;
+	}
+
+	// ---- Plan 26 Human-as-a-Resource & Encrypted Secret Vault Public API ----
+
+	listUsageRuns(options?: { sinceMs?: number; limit?: number }): BotUsageRunRecord[] {
+		const sinceMs =
+			typeof options?.sinceMs === "number" && Number.isFinite(options.sinceMs) ? options.sinceMs : undefined;
+		const limit =
+			typeof options?.limit === "number" && Number.isFinite(options.limit)
+				? Math.max(1, Math.min(25_000, Math.round(options.limit)))
+				: 10_000;
+		return this.#store.listUsageRuns(sinceMs, limit);
+	}
+
+	listHumanRequests(filter?: ListBotHumanRequestsFilter): BotHumanRequest[] {
+		return this.#store.listHumanRequests(filter);
+	}
+
+	async fulfillHumanRequest(
+		id: string,
+		input: { secretValue?: string; note?: string },
+	): Promise<{ ok: boolean; request: BotHumanRequest | null; resumedRunId?: string | null; error?: string }> {
+		const outcome = await this.#withHumanRequestLock(id, async () => {
+			const existing = this.#store.getHumanRequest(id);
+			if (!existing) {
+				return { ok: false as const, request: null, error: "Human request not found." };
+			}
+			if (existing.status !== "pending") {
+				return { ok: false as const, request: existing, error: `Human request was already ${existing.status}.` };
+			}
+
+			const rawSecret = typeof input.secretValue === "string" ? input.secretValue : "";
+			const trimmedSecret = rawSecret.trim();
+			const keyName = existing.secretKeyName?.trim() ?? "";
+			let storedSecret = false;
+
+			if (existing.kind === "secret") {
+				if (trimmedSecret) {
+					if (!keyName || !isValidVaultKeyName(keyName)) {
+						return {
+							ok: false as const,
+							request: existing,
+							error: "Secret request is missing a valid secretKeyName.",
+						};
+					}
+					try {
+						await this.#secretVault.setSecret(keyName, trimmedSecret, {
+							description: existing.title,
+							scope: existing.botId,
+						});
+						storedSecret = true;
+					} catch (err) {
+						return {
+							ok: false as const,
+							request: existing,
+							error: err instanceof Error ? err.message : String(err),
+						};
+					}
+				} else {
+					const alreadyStored = keyName ? await this.#secretVault.hasSecret(keyName).catch(() => false) : false;
+					if (!alreadyStored) {
+						return {
+							ok: false as const,
+							request: existing,
+							error: "secretValue is required to fulfill a secret request.",
+						};
+					}
+				}
+			}
+
+			// Sanitize response note so plaintext secret values can NEVER leak into SQLite, logs, events, or prompts.
+			let safeNote = typeof input.note === "string" ? input.note.trim() : "";
+			if (safeNote) {
+				if (trimmedSecret) {
+					safeNote = safeNote.replaceAll(rawSecret, `[VAULT:${keyName || "SECRET"}]`);
+					safeNote = safeNote.replaceAll(trimmedSecret, `[VAULT:${keyName || "SECRET"}]`);
+				}
+				safeNote = await this.#secretVault.redactSecrets(safeNote).catch(() => safeNote);
+				safeNote = redactPreservingVaultPlaceholders(safeNote);
+			} else if (existing.kind === "secret" && keyName) {
+				safeNote = `Stored ${keyName} in encrypted Vault.`;
+			}
+
+			const { request: updated, transitioned } = this.#store.resolveHumanRequestIfPending(
+				id,
+				"fulfilled",
+				safeNote || null,
+			);
+			if (!updated) {
+				return { ok: false as const, request: null, error: "Human request not found." };
+			}
+			if (!transitioned) {
+				return { ok: false as const, request: updated, error: `Human request was already ${updated.status}.` };
+			}
+
+			if (storedSecret && keyName) {
+				await this.#markSessionsStaleIfMcpReferencesKey(keyName);
+			}
+
+			this.#events.emit({ type: "human_request.resolved", request: updated });
+			this.#recordAudit(
+				updated.botId,
+				"human_request.fulfilled",
+				"allow",
+				`${updated.title} (${updated.kind}${keyName ? `, key=${keyName}` : ""})`,
+				updated.runId ?? null,
+			);
+			return { ok: true as const, request: updated };
+		});
+
+		if (!outcome.ok) {
+			return outcome;
+		}
+		const updated = outcome.request;
+
+		const owningBot = this.#store.getBot(updated.botId) ?? this.#store.ensureChiefBot();
+		if (owningBot.status === "stopped") {
+			return { ok: true, request: updated, resumedRunId: null };
+		}
+
+		const resumeLines = [
+			`[Human Request Fulfilled #${updated.id}]`,
+			`The user fulfilled your ${updated.kind} request: "${updated.title}".`,
+			...(updated.kind === "secret" && updated.secretKeyName
+				? [
+						`Secret "${updated.secretKeyName}" is now securely stored in the encrypted Vault (reference it via env_keys: ["${updated.secretKeyName}"] in bot_lab or self_extend; never ask for or print the raw value).`,
+					]
+				: []),
+			...(updated.responseNote ? [`User note: ${updated.responseNote}`] : []),
+			"",
+			...(updated.parkedTaskPrompt
+				? ["Resume your parked task now:", updated.parkedTaskPrompt]
+				: ["Continue the previously blocked workflow now and report the concrete outcome concisely."]),
+		];
+		const displayContent =
+			updated.kind === "secret" && updated.secretKeyName
+				? `Saved encrypted secret **${updated.secretKeyName}** for: **${updated.title}**`
+				: `Fulfilled request: **${updated.title}**${updated.responseNote ? ` — ${updated.responseNote}` : ""}`;
+		try {
+			const resumedRun = await this.#enqueue(
+				owningBot.id,
+				resumeLines.join("\n"),
+				"manual",
+				null,
+				"queue",
+				"manual",
+				`Resumed: ${updated.title}`,
+				null,
+				undefined,
+				undefined,
+				undefined,
+				{
+					displayContent,
+					isManualTrigger: true,
+				},
+			);
+			return { ok: true, request: updated, resumedRunId: resumedRun.id };
+		} catch (err) {
+			this.#recordLog(
+				owningBot.id,
+				"warn",
+				`Human request "${updated.title}" fulfilled, but auto-resume could not enqueue: ${err instanceof Error ? err.message : String(err)}`,
+			);
+			return { ok: true, request: updated, resumedRunId: null };
+		}
+	}
+
+	async declineHumanRequest(
+		id: string,
+		note?: string,
+	): Promise<{ ok: boolean; request: BotHumanRequest | null; error?: string }> {
+		return await this.#withHumanRequestLock(id, async () => {
+			let cleanNote: string | null = null;
+			if (typeof note === "string" && note.trim()) {
+				const vaultRedacted = await this.#secretVault.redactSecrets(note.trim()).catch(() => note.trim());
+				cleanNote = redactPreservingVaultPlaceholders(vaultRedacted).trim() || null;
+			}
+			const { request: updated, transitioned } = this.#store.resolveHumanRequestIfPending(id, "declined", cleanNote);
+			if (!updated) {
+				return { ok: false, request: null, error: "Human request not found." };
+			}
+			if (!transitioned) {
+				return { ok: false, request: updated, error: `Human request was already ${updated.status}.` };
+			}
+			this.#events.emit({ type: "human_request.resolved", request: updated });
+			this.#recordAudit(
+				updated.botId,
+				"human_request.declined",
+				"deny",
+				`${updated.title}${cleanNote ? ` (${cleanNote})` : ""}`,
+				updated.runId ?? null,
+			);
+			return { ok: true, request: updated };
+		});
+	}
+
+	async listVaultSecrets(): Promise<BotVaultSecretMeta[]> {
+		return await this.#secretVault.listSecrets();
+	}
+
+	async setVaultSecret(
+		keyName: string,
+		value: string,
+		meta?: { description?: string; scope?: string },
+	): Promise<{ ok: boolean; secret?: BotVaultSecretMeta; error?: string }> {
+		const cleanKey = typeof keyName === "string" ? keyName.trim() : "";
+		if (!cleanKey) {
+			return { ok: false, error: "keyName is required." };
+		}
+		if (typeof value !== "string" || value.length === 0) {
+			return { ok: false, error: "value must be a non-empty string." };
+		}
+		try {
+			const secret = await this.#secretVault.setSecret(cleanKey, value, meta);
+			await this.#markSessionsStaleIfMcpReferencesKey(cleanKey);
+			const chief = this.#store.listBots().find(b => b.isMain);
+			if (chief) {
+				this.#recordAudit(chief.id, "vault.secret.set", "info", cleanKey);
+			}
+			return { ok: true, secret };
+		} catch (err) {
+			return { ok: false, error: err instanceof Error ? err.message : String(err) };
+		}
+	}
+
+	async deleteVaultSecret(keyName: string): Promise<{ ok: boolean; deleted: boolean; error?: string }> {
+		const cleanKey = typeof keyName === "string" ? keyName.trim() : "";
+		if (!isValidVaultKeyName(cleanKey)) {
+			return {
+				ok: false,
+				deleted: false,
+				error: `Invalid secret key name "${cleanKey}". Expected uppercase env-safe identifier.`,
+			};
+		}
+		try {
+			const deleted = await this.#secretVault.deleteSecret(cleanKey);
+			if (deleted) {
+				await this.#markSessionsStaleIfMcpReferencesKey(cleanKey);
+				const chief = this.#store.listBots().find(b => b.isMain);
+				if (chief) {
+					this.#recordAudit(chief.id, "vault.secret.delete", "info", cleanKey);
+				}
+			}
+			return { ok: true, deleted };
+		} catch (err) {
+			return { ok: false, deleted: false, error: err instanceof Error ? err.message : String(err) };
+		}
 	}
 }

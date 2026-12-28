@@ -11,6 +11,7 @@ import {
 	buildProposedMcpItem,
 	normalizePluginToolActionInput,
 	OmpEcosystemBridge,
+	validateRpcMemoryEdit,
 } from "./omp-bridge";
 
 function ok(command: RpcCommand["type"], data: unknown): RpcResponse {
@@ -1422,7 +1423,12 @@ describe("OmpEcosystemBridge", () => {
 		await bridge.queryMemory("overview");
 		await bridge.queryMemory("report");
 		await bridge.queryMemory("skills");
-		await bridge.queryMemory("edit", { edit: { op: "delete", scope: "global", id: "m1" } as never });
+		await bridge.queryMemory("activity", { cwd: "/repo" });
+		await bridge.queryMemory("update", { cwd: "/repo", minIdleMinutes: 5 });
+		await bridge.queryMemory("edit", {
+			cwd: "/repo",
+			edit: { kind: "note", action: "add", text: "Always verify with vitest" },
+		});
 
 		const timeoutFor = (type: RpcCommand["type"], action?: string) =>
 			recorded.find(entry => entry.type === type && (action === undefined || entry.action === action))?.timeoutMs;
@@ -1445,7 +1451,60 @@ describe("OmpEcosystemBridge", () => {
 		expect(timeoutFor("get_usage")).toBe(60_000);
 		expect(timeoutFor("get_memory_overview")).toBe(120_000);
 		expect(timeoutFor("get_memory_report")).toBe(120_000);
+		expect(timeoutFor("get_memory_activity")).toBe(60_000);
+		expect(timeoutFor("update_memory")).toBe(120_000);
 		expect(timeoutFor("edit_memory")).toBe(120_000);
 		expect(timeoutFor("get_skills")).toBe(60_000);
+	});
+
+	it("validates Core RpcMemoryEdit discriminated union strictly and rejects invalid edit payloads before RPC", async () => {
+		const commands: RpcCommand[] = [];
+		const runRpc = vi.fn(async (cmd: RpcCommand): Promise<RpcResponse> => {
+			commands.push(cmd);
+			return ok(cmd.type, { ok: true });
+		});
+		const bridge = new OmpEcosystemBridge({ runRpc });
+
+		// Valid Core RpcMemoryEdit shapes pass validation and emit exact edit_memory RPCs.
+		const validEdits = [
+			{ kind: "note", action: "add", text: "Use Bun.file for async reads" },
+			{ kind: "note", action: "update", line: "- old line", text: "new line", context: "migrated" },
+			{ kind: "note", action: "delete", line: "- old line" },
+			{ kind: "lesson", action: "update", line: "- old lesson", text: "refined lesson" },
+			{ kind: "lesson", action: "delete", line: "- stale lesson" },
+			{ kind: "source", action: "forget", threadId: "thread-42" },
+			{ kind: "source", action: "restore", thread_id: "thread-42" },
+			{ kind: "erase" },
+		];
+		for (const edit of validEdits) {
+			await bridge.queryMemory("edit", { cwd: "/repo", edit });
+		}
+		expect(commands).toHaveLength(validEdits.length);
+		expect(commands[6]).toEqual({
+			type: "edit_memory",
+			cwd: "/repo",
+			edit: { kind: "source", action: "restore", threadId: "thread-42" },
+		});
+
+		// Invalid shapes MUST throw descriptive schema errors and NEVER send edit_memory RPC.
+		runRpc.mockClear();
+		const invalidEdits: unknown[] = [
+			null,
+			"rewrite",
+			{ op: "delete", scope: "global", id: "m1" },
+			{ kind: "lesson", action: "add", text: "Lessons cannot be added" },
+			{ kind: "note", action: "add", text: "   " },
+			{ kind: "note", action: "update", text: "missing line" },
+			{ kind: "note", action: "delete" },
+			{ kind: "source", action: "forget" },
+			{ kind: "source", action: "delete", threadId: "t1" },
+		];
+		for (const bad of invalidEdits) {
+			expect(() => validateRpcMemoryEdit(bad), JSON.stringify(bad)).toThrow(/Invalid omp_memory edit/);
+			await expect(bridge.queryMemory("edit", { cwd: "/repo", edit: bad })).rejects.toThrow(
+				/omp_memory edit|edit payload is required/,
+			);
+		}
+		expect(runRpc).not.toHaveBeenCalled();
 	});
 });

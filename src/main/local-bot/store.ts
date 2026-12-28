@@ -2,53 +2,103 @@ import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import {
+	type ApplySyncDeltaResult,
+	type BotActivityWatermark,
 	BotMemoryEngine,
 	type BotMemoryScopeRef,
+	type BotMemorySearchWithLinksResult,
+	type BotTopicWeightsResult,
+	type CreateBotBriefingInput,
+	type CreateBotHumanRequestInput,
+	type CreateBotOpenLoopInput,
 	createNodeSqliteMemoryAdapter,
+	type EnqueueBotDeferredApprovalInput,
+	type ListBotBriefingsFilter,
+	type ListBotDeferredApprovalsFilter,
+	type ListBotEvolutionFilter,
+	type ListBotFeedbackFilter,
+	type ListBotHumanRequestsFilter,
+	type ListBotInnerThoughtsFilter,
+	type ListBotOpenLoopsFilter,
+	type RecordBotEvolutionInput,
+	type RecordBotFeedbackInput,
+	type RecordBotInnerThoughtInput,
+	type ResolveDeferredApprovalOutcome,
+	type ResolveHumanRequestOutcome,
+	type SupersedeBotMemoryInput,
+	type SupersedeBotMemoryResult,
+	type SyncDeltaOptions,
+	type UpdateBotOpenLoopInput,
 } from "../../shared/bot-core/memory-db";
 import { redactBotSecrets } from "../../shared/bot-core/secrets";
 import { isHiddenBotStubMessage, summarizeBotMessagePreview } from "../../shared/bot-message-preview";
 import { defaultChiefInstructions, isLegacyDefaultChiefInstructions } from "../../shared/bot-presets";
-import type {
-	BotActMode,
-	BotApproval,
-	BotApprovalState,
-	BotAttachment,
-	BotAuditEntry,
-	BotComputer,
-	BotComputerTakeover,
-	BotDelegation,
-	BotFileWatch,
-	BotGroup,
-	BotGroupMessage,
-	BotLogEntry,
-	BotMemoryItem,
-	BotMemoryScope,
-	BotMessage,
-	BotMessageSearchHit,
-	BotProfile,
-	BotRoutine,
-	BotRoutineMisfirePolicy,
-	BotRoutineMode,
-	BotRoutineProposal,
-	BotRun,
-	BotRunState,
-	BotTargetSummary,
-	BotToolStep,
-	BotWorkspaceSettings,
-	CreateBotFileWatchInput,
-	CreateBotInput,
-	CreateBotMemoryInput,
-	CreateGroupInput,
-	CreateRoutineInput,
-	UpdateBotFileWatchInput,
-	UpdateBotInput,
-	UpdateBotMemoryInput,
-	UpdateGroupInput,
+import {
+	type ActivitySourceId,
+	type BotActMode,
+	type BotApproval,
+	type BotApprovalState,
+	type BotAttachment,
+	type BotAuditEntry,
+	type BotAutonomyTrack,
+	type BotBriefing,
+	type BotBriefingRating,
+	type BotComputer,
+	type BotComputerTakeover,
+	type BotDeferredApproval,
+	type BotDeferredApprovalStatus,
+	type BotDelegation,
+	type BotEvolutionEntry,
+	type BotEvolutionStatus,
+	type BotExecutiveSettings,
+	type BotFeedbackEvent,
+	type BotFileWatch,
+	type BotGroup,
+	type BotGroupMessage,
+	type BotHumanRequest,
+	type BotHumanRequestStatus,
+	type BotInnerThought,
+	type BotInnerThoughtStatus,
+	type BotLogEntry,
+	type BotMemoryItem,
+	type BotMemoryScope,
+	type BotMemorySyncDelta,
+	type BotMessage,
+	type BotMessageSearchHit,
+	type BotOpenLoop,
+	type BotProfile,
+	type BotQuietHours,
+	type BotRoutine,
+	type BotRoutineMisfirePolicy,
+	type BotRoutineMode,
+	type BotRoutineProposal,
+	type BotRoutineTrack,
+	type BotRun,
+	type BotRunState,
+	type BotSkillStat,
+	type BotTargetSummary,
+	type BotToolStep,
+	type BotTrustZone,
+	type BotUsageRunRecord,
+	type BotWorkspaceSettings,
+	type CreateBotFileWatchInput,
+	type CreateBotInput,
+	type CreateBotMemoryInput,
+	type CreateGroupInput,
+	type CreateRoutineInput,
+	defaultExecutiveSettings,
+	type MessagingChannelConfig,
+	type UpdateBotFileWatchInput,
+	type UpdateBotInput,
+	type UpdateBotMemoryInput,
+	type UpdateGroupInput,
 } from "../../shared/bot-protocol";
 import { DEFAULT_GLOBAL_APPROVAL_POLICY } from "../../shared/bot-risk";
 import { nextFireAfter } from "../../shared/schedule";
 import type { TaskSchedule } from "../../shared/scheduler-types";
+import type { ChannelManagerPersistedState } from "../bot-host/channels/types";
+
+export { defaultExecutiveSettings };
 
 interface BotRow {
 	id: string;
@@ -73,6 +123,9 @@ interface BotRow {
 	approval_timeout_sec: number | null;
 	daily_budget_usd: number | null;
 	max_run_cost_usd: number | null;
+	trust_zone?: BotTrustZone | null;
+	quiet_hours_json?: string | null;
+	autonomy_track?: BotAutonomyTrack | null;
 	created_at: number;
 	updated_at: number;
 }
@@ -121,6 +174,8 @@ interface RoutineRow {
 	gate_model: string | null;
 	suppress_noop: number | null;
 	misfire_policy: BotRoutineMisfirePolicy | null;
+	track?: BotRoutineTrack | null;
+	owner_bot_id?: string | null;
 	created_at: number;
 	updated_at: number;
 }
@@ -139,6 +194,14 @@ interface RoutineProposalRow {
 	state: BotRoutineProposal["state"];
 	auto_applied: number | null;
 	previous_routine_json: string | null;
+	mode?: BotRoutineMode | null;
+	suppress_noop?: number | null;
+	precheck_command?: string | null;
+	model?: string | null;
+	gate_model?: string | null;
+	misfire_policy?: BotRoutineMisfirePolicy | null;
+	track?: BotRoutineTrack | null;
+	target_bot_id?: string | null;
 	created_at: number;
 	resolved_at: number | null;
 	result_routine_id: string | null;
@@ -279,6 +342,7 @@ export interface BotCheckBack {
 	note: string;
 	fireAt: number;
 	status: "pending" | "fired" | "cancelled";
+	suppressNoop: boolean;
 	createdAt: number;
 	firedAt: number | null;
 }
@@ -289,8 +353,73 @@ interface CheckBackRow {
 	note: string;
 	fire_at: number;
 	status: BotCheckBack["status"];
+	suppress_noop?: number | null;
 	created_at: number;
 	fired_at: number | null;
+}
+
+export interface StoredChannelSecret {
+	botToken?: string;
+	signingSecret?: string;
+	headers?: Record<string, string>;
+}
+
+export interface CompanionBridgeStoredConfig {
+	remoteUrl: string;
+	token: string;
+}
+
+export interface BotRoutineExecutionStat {
+	routineId: string;
+	botId: string;
+	name: string;
+	track: BotRoutineTrack | null;
+	enabled: boolean;
+	consecutiveFailures: number;
+	totalExecutions: number;
+	succeeded: number;
+	failed: number;
+	skipped: number;
+	capped: number;
+	missed: number;
+	lastRunAt: number | null;
+}
+
+const EXECUTIVE_TRACK_SET: ReadonlySet<string> = new Set([
+	"heartbeat",
+	"sleep_dream",
+	"proactive_exec",
+	"weekly_evolution",
+]);
+
+function detectChiefInstructionLang(instructions: string): "en" | "zh" {
+	const trimmed = instructions.trim();
+	if (!trimmed) return "zh";
+	return /[\u4e00-\u9fff]/.test(trimmed) ? "zh" : "en";
+}
+
+function parseQuietHoursJson(raw: string | null | undefined): BotQuietHours | undefined {
+	if (!raw) return undefined;
+	try {
+		const parsed = JSON.parse(raw) as Partial<BotQuietHours>;
+		if (typeof parsed !== "object" || parsed === null) return undefined;
+		const startHour =
+			typeof parsed.startHour === "number" && Number.isFinite(parsed.startHour)
+				? Math.max(0, Math.min(23, Math.floor(parsed.startHour)))
+				: 23;
+		const endHour =
+			typeof parsed.endHour === "number" && Number.isFinite(parsed.endHour)
+				? Math.max(0, Math.min(23, Math.floor(parsed.endHour)))
+				: 8;
+		return {
+			enabled: Boolean(parsed.enabled),
+			startHour,
+			endHour,
+			...(typeof parsed.timezone === "string" && parsed.timezone.trim() ? { timezone: parsed.timezone.trim() } : {}),
+		};
+	} catch {
+		return undefined;
+	}
 }
 
 interface FileWatchRow {
@@ -323,32 +452,42 @@ const fileWatchFromRow = (row: FileWatchRow): BotFileWatch => ({
 
 const MAX_PENDING_CHECK_BACKS_PER_BOT = 50;
 
-const botFromRow = (row: BotRow): BotProfile => ({
-	id: row.id,
-	name: row.name,
-	avatar: row.avatar,
-	role: row.role ?? undefined,
-	isMain: row.is_main === 1,
-	avatarShape: row.avatar_shape ?? undefined,
-	avatarColor: row.avatar_color ?? undefined,
-	instructions: row.instructions,
-	model: row.model,
-	engine: row.engine,
-	status: row.status,
-	section: row.section,
-	pinned: row.pinned === 1,
-	approvalMode: row.approval_mode ?? "inherit",
-	workDir: row.work_dir,
-	actMode: row.act_mode ?? "auto",
-	computerEnabled: row.computer_enabled === 1,
-	computerTakeover: row.computer_takeover ?? "fallback",
-	crossInstance: row.cross_instance === 1,
-	approvalTimeoutSec: row.approval_timeout_sec ?? 600,
-	...(row.daily_budget_usd != null ? { dailyBudgetUsd: row.daily_budget_usd } : {}),
-	...(row.max_run_cost_usd != null ? { maxRunCostUsd: row.max_run_cost_usd } : {}),
-	createdAt: row.created_at,
-	updatedAt: row.updated_at,
-});
+const botFromRow = (row: BotRow): BotProfile => {
+	const quietHours = parseQuietHoursJson(row.quiet_hours_json);
+	const trustZone: BotTrustZone | undefined =
+		row.trust_zone === "quarantined" || row.trust_zone === "privileged" ? row.trust_zone : undefined;
+	const autonomyTrack: BotAutonomyTrack | undefined =
+		row.autonomy_track === "executive" || row.autonomy_track === "standard" ? row.autonomy_track : undefined;
+	return {
+		id: row.id,
+		name: row.name,
+		avatar: row.avatar,
+		role: row.role ?? undefined,
+		isMain: row.is_main === 1,
+		avatarShape: row.avatar_shape ?? undefined,
+		avatarColor: row.avatar_color ?? undefined,
+		instructions: row.instructions,
+		model: row.model,
+		engine: row.engine,
+		status: row.status,
+		section: row.section,
+		pinned: row.pinned === 1,
+		approvalMode: row.approval_mode ?? "inherit",
+		workDir: row.work_dir,
+		actMode: row.act_mode ?? "auto",
+		computerEnabled: row.computer_enabled === 1,
+		computerTakeover: row.computer_takeover ?? "fallback",
+		crossInstance: row.cross_instance === 1,
+		approvalTimeoutSec: row.approval_timeout_sec ?? 600,
+		...(row.daily_budget_usd != null ? { dailyBudgetUsd: row.daily_budget_usd } : {}),
+		...(row.max_run_cost_usd != null ? { maxRunCostUsd: row.max_run_cost_usd } : {}),
+		...(trustZone ? { trustZone } : {}),
+		...(quietHours ? { quietHours } : {}),
+		...(autonomyTrack ? { autonomyTrack } : {}),
+		createdAt: row.created_at,
+		updatedAt: row.updated_at,
+	};
+};
 
 function parseAttachmentsJson(raw: string | null | undefined): BotAttachment[] | undefined {
 	if (!raw) return undefined;
@@ -490,6 +629,8 @@ const routineFromRow = (row: RoutineRow): BotRoutine => ({
 	...(row.gate_model != null ? { gateModel: row.gate_model } : {}),
 	...(row.suppress_noop === 1 ? { suppressNoop: true } : {}),
 	...(row.misfire_policy ? { misfirePolicy: row.misfire_policy } : {}),
+	...(row.track ? { track: row.track } : {}),
+	...(row.owner_bot_id ? { ownerBotId: row.owner_bot_id } : {}),
 	createdAt: row.created_at,
 	updatedAt: row.updated_at,
 });
@@ -519,6 +660,16 @@ const routineProposalFromRow = (row: RoutineProposalRow): BotRoutineProposal => 
 		state: row.state,
 		...(row.auto_applied === 1 ? { autoApplied: true } : {}),
 		...(previousRoutine ? { previousRoutine } : {}),
+		...(row.mode != null ? { mode: row.mode } : {}),
+		...(row.suppress_noop != null ? { suppressNoop: row.suppress_noop === 1 } : {}),
+		...(row.precheck_command !== undefined && row.precheck_command !== null
+			? { precheckCommand: row.precheck_command }
+			: {}),
+		...(row.model !== undefined && row.model !== null ? { model: row.model } : {}),
+		...(row.gate_model !== undefined && row.gate_model !== null ? { gateModel: row.gate_model } : {}),
+		...(row.misfire_policy != null ? { misfirePolicy: row.misfire_policy } : {}),
+		...(row.track != null ? { track: row.track } : {}),
+		...(row.target_bot_id != null ? { targetBotId: row.target_bot_id } : {}),
 		createdAt: row.created_at,
 		resolvedAt: row.resolved_at,
 		resultRoutineId: row.result_routine_id,
@@ -876,6 +1027,9 @@ export class LocalBotStore {
 		this.#ensureColumn("bots", "approval_timeout_sec", "INTEGER");
 		this.#ensureColumn("bots", "daily_budget_usd", "REAL");
 		this.#ensureColumn("bots", "max_run_cost_usd", "REAL");
+		this.#ensureColumn("bots", "trust_zone", "TEXT");
+		this.#ensureColumn("bots", "quiet_hours_json", "TEXT");
+		this.#ensureColumn("bots", "autonomy_track", "TEXT");
 		this.#ensureColumn("runs", "group_id", "TEXT");
 		this.#ensureColumn("runs", "model", "TEXT");
 		this.#ensureColumn("runs", "provider", "TEXT");
@@ -892,12 +1046,23 @@ export class LocalBotStore {
 		this.#ensureColumn("routines", "suppress_noop", "INTEGER DEFAULT 0");
 		this.#ensureColumn("routines", "misfire_policy", "TEXT DEFAULT 'skip'");
 		this.#ensureColumn("routines", "consecutive_failures", "INTEGER NOT NULL DEFAULT 0");
+		this.#ensureColumn("routines", "track", "TEXT");
+		this.#ensureColumn("routines", "owner_bot_id", "TEXT");
 		this.#ensureColumn("queued_runs", "attachments_json", "TEXT");
 		this.#ensureColumn("approvals", "expires_at", "INTEGER");
 		this.#ensureColumn("approvals", "group_id", "TEXT");
 		this.#ensureColumn("approvals", "risk_reason", "TEXT");
 		this.#ensureColumn("routine_proposals", "auto_applied", "INTEGER NOT NULL DEFAULT 0");
 		this.#ensureColumn("routine_proposals", "previous_routine_json", "TEXT");
+		this.#ensureColumn("routine_proposals", "mode", "TEXT");
+		this.#ensureColumn("routine_proposals", "suppress_noop", "INTEGER");
+		this.#ensureColumn("routine_proposals", "precheck_command", "TEXT");
+		this.#ensureColumn("routine_proposals", "model", "TEXT");
+		this.#ensureColumn("routine_proposals", "gate_model", "TEXT");
+		this.#ensureColumn("routine_proposals", "misfire_policy", "TEXT");
+		this.#ensureColumn("routine_proposals", "track", "TEXT");
+		this.#ensureColumn("routine_proposals", "target_bot_id", "TEXT");
+		this.#ensureColumn("check_backs", "suppress_noop", "INTEGER NOT NULL DEFAULT 1");
 		this.#ensureColumn("delegations", "summary", "TEXT");
 		this.#ensureColumn("delegations", "group_id", "TEXT");
 		this.#ensureColumn("delegations", "from_run_id", "TEXT");
@@ -928,14 +1093,44 @@ export class LocalBotStore {
 			this.#db.prepare("UPDATE bots SET approval_mode = 'inherit' WHERE approval_mode = 'workspace-auto'").run();
 			this.setSetting("migration.inherit_default_v1", "1");
 		}
-		if (!this.getSetting("migration.chief_prompt_v1")) {
+		if (!this.getSetting("migration.chief_prompt_v2")) {
 			const bots = this.listBots();
 			for (const b of bots) {
-				if (b.isMain && isLegacyDefaultChiefInstructions(b.instructions)) {
-					this.updateBot(b.id, { instructions: defaultChiefInstructions("zh") });
+				if (!b.isMain) continue;
+				const patch: UpdateBotInput = {};
+				if (isLegacyDefaultChiefInstructions(b.instructions)) {
+					patch.instructions = defaultChiefInstructions(detectChiefInstructionLang(b.instructions));
+				}
+				if (b.autonomyTrack !== "executive") {
+					patch.autonomyTrack = "executive";
+				}
+				if (Object.keys(patch).length > 0) {
+					this.updateBot(b.id, patch);
 				}
 			}
 			this.setSetting("migration.chief_prompt_v1", "1");
+			this.setSetting("migration.chief_prompt_v2", "1");
+		}
+		if (!this.getSetting("migration.chief_prompt_v3")) {
+			const wsDefault = this.getWorkspaceSettings().defaultApprovalMode;
+			const bots = this.listBots();
+			for (const b of bots) {
+				if (!b.isMain) continue;
+				const patch: UpdateBotInput = {};
+				if (isLegacyDefaultChiefInstructions(b.instructions)) {
+					patch.instructions = defaultChiefInstructions(detectChiefInstructionLang(b.instructions));
+				}
+				if (b.autonomyTrack !== "executive") {
+					patch.autonomyTrack = "executive";
+				}
+				if (b.approvalMode === "smart-auto" || (b.approvalMode === "inherit" && wsDefault === "smart-auto")) {
+					patch.approvalMode = "executive-auto";
+				}
+				if (Object.keys(patch).length > 0) {
+					this.updateBot(b.id, patch);
+				}
+			}
+			this.setSetting("migration.chief_prompt_v3", "1");
 		}
 		this.#memory = new BotMemoryEngine(createNodeSqliteMemoryAdapter(this.#db));
 	}
@@ -990,6 +1185,16 @@ export class LocalBotStore {
 		).run(key, value);
 	}
 
+	deleteSetting(key: string): void {
+		this.#stmt("DELETE FROM settings WHERE key = ?").run(key);
+	}
+
+	listSettingsByPrefix(prefix: string): Array<{ key: string; value: string }> {
+		return this.#stmt("SELECT key, value FROM settings WHERE key LIKE ? ESCAPE '\\' ORDER BY key ASC").all(
+			`${escapeLikePattern(prefix)}%`,
+		) as unknown as Array<{ key: string; value: string }>;
+	}
+
 	getWorkspaceSettings(): BotWorkspaceSettings {
 		const raw = this.getSetting("workspace_settings");
 		if (raw) {
@@ -997,6 +1202,7 @@ export class LocalBotStore {
 				const parsed = JSON.parse(raw) as Partial<BotWorkspaceSettings>;
 				if (
 					parsed.defaultApprovalMode === "smart-auto" ||
+					parsed.defaultApprovalMode === "executive-auto" ||
 					parsed.defaultApprovalMode === "full-auto" ||
 					parsed.defaultApprovalMode === "ask"
 				) {
@@ -1013,6 +1219,7 @@ export class LocalBotStore {
 		const current = this.getWorkspaceSettings();
 		const nextMode =
 			patch.defaultApprovalMode === "smart-auto" ||
+			patch.defaultApprovalMode === "executive-auto" ||
 			patch.defaultApprovalMode === "full-auto" ||
 			patch.defaultApprovalMode === "ask"
 				? patch.defaultApprovalMode
@@ -1022,10 +1229,456 @@ export class LocalBotStore {
 		return next;
 	}
 
+	getExecutiveSettings(): BotExecutiveSettings {
+		const defaults = defaultExecutiveSettings();
+		const raw = this.getSetting("executive_settings");
+		if (!raw) return defaults;
+		try {
+			const parsed = JSON.parse(raw) as Partial<BotExecutiveSettings>;
+			const quietHours: BotQuietHours = {
+				enabled:
+					typeof parsed.quietHours?.enabled === "boolean"
+						? parsed.quietHours.enabled
+						: defaults.quietHours.enabled,
+				startHour:
+					typeof parsed.quietHours?.startHour === "number" && Number.isFinite(parsed.quietHours.startHour)
+						? Math.max(0, Math.min(23, Math.floor(parsed.quietHours.startHour)))
+						: defaults.quietHours.startHour,
+				endHour:
+					typeof parsed.quietHours?.endHour === "number" && Number.isFinite(parsed.quietHours.endHour)
+						? Math.max(0, Math.min(23, Math.floor(parsed.quietHours.endHour)))
+						: defaults.quietHours.endHour,
+				timezone:
+					typeof parsed.quietHours?.timezone === "string" && parsed.quietHours.timezone.trim()
+						? parsed.quietHours.timezone.trim()
+						: defaults.quietHours.timezone,
+			};
+			const enabledSources: Record<ActivitySourceId, boolean> = {
+				...defaults.activitySources.enabledSources,
+				...(parsed.activitySources?.enabledSources ?? {}),
+			};
+			const excludedPaths = Array.isArray(parsed.activitySources?.excludedPaths)
+				? parsed.activitySources.excludedPaths.filter(
+						(p): p is string => typeof p === "string" && p.trim().length > 0,
+					)
+				: defaults.activitySources.excludedPaths;
+			const messagingChannels: MessagingChannelConfig[] = Array.isArray(parsed.messagingChannels)
+				? parsed.messagingChannels.filter(
+						(ch): ch is MessagingChannelConfig =>
+							typeof ch === "object" && ch !== null && typeof ch.id === "string" && typeof ch.kind === "string",
+					)
+				: [];
+			return {
+				enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : defaults.enabled,
+				autonomyTrack:
+					parsed.autonomyTrack === "standard" || parsed.autonomyTrack === "executive"
+						? parsed.autonomyTrack
+						: defaults.autonomyTrack,
+				quietHours,
+				heartbeatIntervalMin:
+					typeof parsed.heartbeatIntervalMin === "number" && Number.isFinite(parsed.heartbeatIntervalMin)
+						? Math.max(5, Math.min(1440, Math.floor(parsed.heartbeatIntervalMin)))
+						: defaults.heartbeatIntervalMin,
+				sleepDreamIntervalHours:
+					typeof parsed.sleepDreamIntervalHours === "number" && Number.isFinite(parsed.sleepDreamIntervalHours)
+						? Math.max(1, Math.min(168, Math.floor(parsed.sleepDreamIntervalHours)))
+						: defaults.sleepDreamIntervalHours,
+				proactiveDailyQuota:
+					typeof parsed.proactiveDailyQuota === "number" && Number.isFinite(parsed.proactiveDailyQuota)
+						? Math.max(0, Math.min(50, Math.floor(parsed.proactiveDailyQuota)))
+						: defaults.proactiveDailyQuota,
+				allowSpeculativeWorktrees:
+					typeof parsed.allowSpeculativeWorktrees === "boolean"
+						? parsed.allowSpeculativeWorktrees
+						: defaults.allowSpeculativeWorktrees,
+				deferExternalWritesToInbox:
+					typeof parsed.deferExternalWritesToInbox === "boolean"
+						? parsed.deferExternalWritesToInbox
+						: defaults.deferExternalWritesToInbox,
+				enableVoiceBriefing:
+					typeof parsed.enableVoiceBriefing === "boolean"
+						? parsed.enableVoiceBriefing
+						: defaults.enableVoiceBriefing,
+				activitySources: {
+					enabledSources,
+					excludedPaths,
+					maxScanDays:
+						typeof parsed.activitySources?.maxScanDays === "number" &&
+						Number.isFinite(parsed.activitySources.maxScanDays)
+							? Math.max(1, Math.min(90, Math.floor(parsed.activitySources.maxScanDays)))
+							: defaults.activitySources.maxScanDays,
+					screenpipeMcpServer:
+						typeof parsed.activitySources?.screenpipeMcpServer === "string"
+							? parsed.activitySources.screenpipeMcpServer
+							: null,
+					activityWatchMcpServer:
+						typeof parsed.activitySources?.activityWatchMcpServer === "string"
+							? parsed.activitySources.activityWatchMcpServer
+							: null,
+				},
+				messagingChannels,
+				...(typeof parsed.salienceThreshold === "number" && Number.isFinite(parsed.salienceThreshold)
+					? { salienceThreshold: Math.max(0, Math.min(1, parsed.salienceThreshold)) }
+					: { salienceThreshold: defaults.salienceThreshold }),
+			};
+		} catch {
+			return defaults;
+		}
+	}
+
+	updateExecutiveSettings(patch: Partial<BotExecutiveSettings>): BotExecutiveSettings {
+		const current = this.getExecutiveSettings();
+		const sanitizedChannels = Array.isArray(patch.messagingChannels)
+			? patch.messagingChannels.map(rawCh => {
+					const rec = rawCh as MessagingChannelConfig & {
+						botToken?: string;
+						signingSecret?: string;
+						headers?: Record<string, string>;
+					};
+					const existingSecret = this.getChannelSecret(rec.id) ?? {};
+					let secretChanged = false;
+					const nextSecret: StoredChannelSecret = { ...existingSecret };
+					if (typeof rec.botToken === "string" && rec.botToken.trim()) {
+						nextSecret.botToken = rec.botToken.trim();
+						secretChanged = true;
+					}
+					if (typeof rec.signingSecret === "string" && rec.signingSecret.trim()) {
+						nextSecret.signingSecret = rec.signingSecret.trim();
+						secretChanged = true;
+					}
+					if (rec.headers && typeof rec.headers === "object") {
+						nextSecret.headers = { ...rec.headers };
+						secretChanged = true;
+					}
+					if (secretChanged) {
+						this.setChannelSecret(rec.id, nextSecret);
+					}
+					const clean: MessagingChannelConfig = {
+						id: rec.id,
+						kind: rec.kind,
+						name: rec.name,
+						enabled: Boolean(rec.enabled),
+						botTokenConfigured: Boolean(
+							nextSecret.botToken || nextSecret.signingSecret || rec.botTokenConfigured,
+						),
+						chatId: rec.chatId ?? null,
+						webhookUrl: rec.webhookUrl ?? null,
+						...(rec.deliverTiers ? { deliverTiers: [...rec.deliverTiers] } : {}),
+						...(typeof rec.allowApprovals === "boolean" ? { allowApprovals: rec.allowApprovals } : {}),
+						...(typeof rec.allowInboundCommands === "boolean"
+							? { allowInboundCommands: rec.allowInboundCommands }
+							: {}),
+						updatedAt: Date.now(),
+					};
+					return clean;
+				})
+			: current.messagingChannels;
+
+		if (Array.isArray(patch.messagingChannels)) {
+			const keptIds = new Set(sanitizedChannels.map(ch => ch.id));
+			const secretRows = this.#stmt("SELECT key FROM settings WHERE key LIKE 'executive_channel_secret:%'").all() as
+				| Array<{ key: string }>
+				| undefined;
+			for (const row of secretRows ?? []) {
+				const channelId = row.key.slice("executive_channel_secret:".length);
+				if (!keptIds.has(channelId)) {
+					this.deleteSetting(row.key);
+				}
+			}
+		}
+
+		const next: BotExecutiveSettings = {
+			...current,
+			...(typeof patch.enabled === "boolean" ? { enabled: patch.enabled } : {}),
+			...(patch.autonomyTrack === "standard" || patch.autonomyTrack === "executive"
+				? { autonomyTrack: patch.autonomyTrack }
+				: {}),
+			quietHours: patch.quietHours
+				? {
+						enabled:
+							typeof patch.quietHours.enabled === "boolean"
+								? patch.quietHours.enabled
+								: current.quietHours.enabled,
+						startHour:
+							typeof patch.quietHours.startHour === "number" && Number.isFinite(patch.quietHours.startHour)
+								? Math.max(0, Math.min(23, Math.floor(patch.quietHours.startHour)))
+								: current.quietHours.startHour,
+						endHour:
+							typeof patch.quietHours.endHour === "number" && Number.isFinite(patch.quietHours.endHour)
+								? Math.max(0, Math.min(23, Math.floor(patch.quietHours.endHour)))
+								: current.quietHours.endHour,
+						timezone:
+							typeof patch.quietHours.timezone === "string" && patch.quietHours.timezone.trim()
+								? patch.quietHours.timezone.trim()
+								: current.quietHours.timezone,
+					}
+				: current.quietHours,
+			...(typeof patch.heartbeatIntervalMin === "number" && Number.isFinite(patch.heartbeatIntervalMin)
+				? { heartbeatIntervalMin: Math.max(5, Math.min(1440, Math.floor(patch.heartbeatIntervalMin))) }
+				: {}),
+			...(typeof patch.sleepDreamIntervalHours === "number" && Number.isFinite(patch.sleepDreamIntervalHours)
+				? { sleepDreamIntervalHours: Math.max(1, Math.min(168, Math.floor(patch.sleepDreamIntervalHours))) }
+				: {}),
+			...(typeof patch.proactiveDailyQuota === "number" && Number.isFinite(patch.proactiveDailyQuota)
+				? { proactiveDailyQuota: Math.max(0, Math.min(50, Math.floor(patch.proactiveDailyQuota))) }
+				: {}),
+			...(typeof patch.allowSpeculativeWorktrees === "boolean"
+				? { allowSpeculativeWorktrees: patch.allowSpeculativeWorktrees }
+				: {}),
+			...(typeof patch.deferExternalWritesToInbox === "boolean"
+				? { deferExternalWritesToInbox: patch.deferExternalWritesToInbox }
+				: {}),
+			...(typeof patch.enableVoiceBriefing === "boolean" ? { enableVoiceBriefing: patch.enableVoiceBriefing } : {}),
+			activitySources: patch.activitySources
+				? {
+						enabledSources: {
+							...current.activitySources.enabledSources,
+							...(patch.activitySources.enabledSources ?? {}),
+						},
+						excludedPaths: Array.isArray(patch.activitySources.excludedPaths)
+							? patch.activitySources.excludedPaths.filter(
+									(p): p is string => typeof p === "string" && p.trim().length > 0,
+								)
+							: current.activitySources.excludedPaths,
+						maxScanDays:
+							typeof patch.activitySources.maxScanDays === "number" &&
+							Number.isFinite(patch.activitySources.maxScanDays)
+								? Math.max(1, Math.min(90, Math.floor(patch.activitySources.maxScanDays)))
+								: current.activitySources.maxScanDays,
+						screenpipeMcpServer:
+							patch.activitySources.screenpipeMcpServer !== undefined
+								? patch.activitySources.screenpipeMcpServer
+								: current.activitySources.screenpipeMcpServer,
+						activityWatchMcpServer:
+							patch.activitySources.activityWatchMcpServer !== undefined
+								? patch.activitySources.activityWatchMcpServer
+								: current.activitySources.activityWatchMcpServer,
+					}
+				: current.activitySources,
+			messagingChannels: sanitizedChannels,
+			...(typeof patch.salienceThreshold === "number" && Number.isFinite(patch.salienceThreshold)
+				? { salienceThreshold: Math.max(0, Math.min(1, patch.salienceThreshold)) }
+				: {}),
+		};
+		this.setSetting("executive_settings", JSON.stringify(next));
+		return next;
+	}
+
+	getChannelSecret(channelId: string): StoredChannelSecret | null {
+		const raw = this.getSetting(`executive_channel_secret:${channelId}`);
+		if (!raw) return null;
+		try {
+			const parsed = JSON.parse(raw) as StoredChannelSecret;
+			return typeof parsed === "object" && parsed !== null ? parsed : null;
+		} catch {
+			return null;
+		}
+	}
+
+	setChannelSecret(channelId: string, secret: StoredChannelSecret | null): void {
+		const key = `executive_channel_secret:${channelId}`;
+		if (!secret) {
+			this.#stmt("DELETE FROM settings WHERE key = ?").run(key);
+			return;
+		}
+		this.setSetting(key, JSON.stringify(secret));
+	}
+
+	getChannelManagerState(): Partial<ChannelManagerPersistedState> | null {
+		const raw = this.getSetting("executive_channel_state");
+		if (!raw) return null;
+		try {
+			const parsed = JSON.parse(raw) as Partial<ChannelManagerPersistedState>;
+			return typeof parsed === "object" && parsed !== null ? parsed : null;
+		} catch {
+			return null;
+		}
+	}
+
+	setChannelManagerState(state: ChannelManagerPersistedState | null): void {
+		if (!state) {
+			this.deleteSetting("executive_channel_state");
+			return;
+		}
+		this.setSetting("executive_channel_state", JSON.stringify(state));
+	}
+
+	getCompanionBridgeConfig(): CompanionBridgeStoredConfig | null {
+		const raw = this.getSetting("companion_bridge_config");
+		if (!raw) return null;
+		try {
+			const parsed = JSON.parse(raw) as Partial<CompanionBridgeStoredConfig>;
+			if (
+				typeof parsed.remoteUrl === "string" &&
+				parsed.remoteUrl.trim() &&
+				typeof parsed.token === "string" &&
+				parsed.token
+			) {
+				return { remoteUrl: parsed.remoteUrl.trim(), token: parsed.token };
+			}
+			return null;
+		} catch {
+			return null;
+		}
+	}
+
+	setCompanionBridgeConfig(config: CompanionBridgeStoredConfig | null): void {
+		if (!config) {
+			this.#stmt("DELETE FROM settings WHERE key = 'companion_bridge_config'").run();
+			return;
+		}
+		this.setSetting(
+			"companion_bridge_config",
+			JSON.stringify({ remoteUrl: config.remoteUrl.trim(), token: config.token }),
+		);
+	}
+
+	getOrCreateCompanionNodeId(): string {
+		const existing = this.getSetting("companion_node_id");
+		if (existing?.trim()) return existing.trim();
+		const created = `node-${randomUUID()}`;
+		this.setSetting("companion_node_id", created);
+		return created;
+	}
+
+	/**
+	 * Synchronizes the 4 Chief executive background-track routines (`heartbeat`,
+	 * `sleep_dream`, `proactive_exec`, `weekly_evolution`) with `settings`:
+	 * - When `settings.enabled === false`: pauses existing T1–T4 tracks (`enabled: false, nextRunAt: null`).
+	 * - When `settings.enabled !== false`: idempotently creates missing T1–T4 tracks, ensures they
+	 *   are enabled, and updates schedules + `nextRunAt` whenever intervals or timezone changed.
+	 */
+	syncChiefExecutiveRoutines(botId: string, settingsOverride?: BotExecutiveSettings): BotRoutine[] {
+		const bot = this.getBot(botId);
+		if (!bot) return [];
+		const settings = settingsOverride ?? this.getExecutiveSettings();
+		const tz = settings.quietHours.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+		const existing = this.listRoutines(botId);
+		const now = Date.now();
+
+		if (settings.enabled === false) {
+			for (const routine of existing) {
+				if (!routine.track || !EXECUTIVE_TRACK_SET.has(routine.track)) continue;
+				if (routine.enabled || routine.nextRunAt !== null) {
+					this.updateRoutine(routine.id, { enabled: false, nextRunAt: null });
+				}
+			}
+			return this.listRoutines(botId).filter(r => r.track != null && EXECUTIVE_TRACK_SET.has(r.track));
+		}
+
+		const specs: Array<{
+			track: Exclude<BotRoutineTrack, "custom">;
+			name: string;
+			schedule: TaskSchedule;
+			prompt: string;
+		}> = [
+			{
+				track: "heartbeat",
+				name: "T1 Lightweight Patrol (Heartbeat)",
+				schedule: { kind: "interval", everyMs: settings.heartbeatIntervalMin * 60_000, anchor: now },
+				prompt:
+					"Run a quiet incremental check: inspect user_activity_digest, due open_loop items, and completed async delegations. Record genuine signals in inner_thought or reply [HEARTBEAT_OK] if nothing needs attention.",
+			},
+			{
+				track: "sleep_dream",
+				name: "T2 Sleep-Time Compute & Auto-Dream",
+				schedule: { kind: "interval", everyMs: settings.sleepDreamIntervalHours * 60 * 60_000, anchor: now },
+				prompt:
+					"Consolidate cross-tool activity and memories (superseding contradicted facts and linking related items), distill MEMORY.md (<=200 lines) and USER.md, pre-reason active themes into SLEEP_PRECOMPUTE.md, and sync durable insights to omp_memory / external Memory MCPs.",
+			},
+			{
+				track: "proactive_exec",
+				name: "T3 Proactive Execution & Daily Pulse",
+				schedule: { kind: "cron", expr: "0 9 * * *", tz },
+				prompt:
+					"Review pending inner_thought candidates and due open_loop items. Pick the highest-ROI 1-2 opportunities, dispatch quarantined researchers or speculative prototypers when warranted, and deliver verified results via deliver_briefing.",
+			},
+			{
+				track: "weekly_evolution",
+				name: "T4 Weekly Self-Evolution & Living Mirror",
+				schedule: { kind: "cron", expr: "0 10 * * 0", tz },
+				prompt:
+					"Review the past week's feedback weights, skill stats, routine noise, and cross-tool activity vs USER.md goals. Save proven workflows via bot_save_skill, write reflections/weekly-YYYY-WNN.md, and deliver a candid Living Mirror briefing.",
+			},
+		];
+
+		for (const spec of specs) {
+			const found = existing.find(r => r.track === spec.track);
+			if (!found) {
+				const nextRunAt = nextFireAfter(spec.schedule, now);
+				this.createRoutine(
+					{
+						botId,
+						name: spec.name,
+						prompt: spec.prompt,
+						schedule: spec.schedule,
+						enabled: true,
+						mode: "heartbeat",
+						suppressNoop: true,
+						misfirePolicy: "skip",
+						track: spec.track,
+						ownerBotId: botId,
+					},
+					nextRunAt,
+				);
+				continue;
+			}
+
+			let nextSchedule: TaskSchedule = found.schedule;
+			let scheduleChanged = false;
+			if (spec.track === "heartbeat" || spec.track === "sleep_dream") {
+				const targetEveryMs = spec.schedule.kind === "interval" ? spec.schedule.everyMs : 0;
+				if (found.schedule.kind === "interval" && found.schedule.everyMs !== targetEveryMs) {
+					nextSchedule = { kind: "interval", everyMs: targetEveryMs, anchor: now };
+					scheduleChanged = true;
+				}
+			} else if (found.schedule.kind === "cron" && (found.schedule.tz ?? "") !== tz) {
+				nextSchedule = { ...found.schedule, tz };
+				scheduleChanged = true;
+			}
+
+			if (scheduleChanged || !found.enabled || found.nextRunAt === null) {
+				const nextRunAt = nextFireAfter(nextSchedule, now);
+				this.updateRoutine(found.id, {
+					...(scheduleChanged ? { schedule: nextSchedule } : {}),
+					enabled: true,
+					nextRunAt,
+				});
+				if (!found.enabled) {
+					this.resetRoutineFailures(found.id, now);
+				}
+			}
+		}
+
+		return this.listRoutines(botId).filter(r => r.track != null && EXECUTIVE_TRACK_SET.has(r.track));
+	}
+
+	/**
+	 * Idempotently ensures Chief's 4 executive background-track routines exist and match
+	 * requested enabled state; delegates to `syncChiefExecutiveRoutines`.
+	 */
+	ensureChiefExecutiveRoutines(botId: string, options?: { enabled?: boolean }): BotRoutine[] {
+		const settings = this.getExecutiveSettings();
+		const effectiveSettings = options?.enabled !== undefined ? { ...settings, enabled: options.enabled } : settings;
+		return this.syncChiefExecutiveRoutines(botId, effectiveSettings);
+	}
+
 	ensureChiefBot(defaultWorkRoot: string): BotProfile {
 		const existing = this.listBots();
 		const main = existing.find(bot => bot.isMain);
-		if (main) return main;
+		if (main) {
+			const patch: UpdateBotInput = {};
+			if (isLegacyDefaultChiefInstructions(main.instructions)) {
+				patch.instructions = defaultChiefInstructions(detectChiefInstructionLang(main.instructions));
+			}
+			if (!main.autonomyTrack) {
+				patch.autonomyTrack = "executive";
+			}
+			if (Object.keys(patch).length > 0) {
+				return this.updateBot(main.id, patch) ?? main;
+			}
+			return main;
+		}
 		if (existing.length > 0) return existing[0]!;
 		const chief = this.createBot({
 			name: "Chief",
@@ -1034,7 +1687,8 @@ export class LocalBotStore {
 			avatar: "CH",
 			avatarShape: "squircle",
 			avatarColor: "#4F7DF3",
-			approvalMode: "inherit",
+			approvalMode: "executive-auto",
+			autonomyTrack: "executive",
 			pinned: true,
 			instructions: defaultChiefInstructions("zh"),
 			workDir: path.join(defaultWorkRoot, "chief"),
@@ -1043,7 +1697,7 @@ export class LocalBotStore {
 		this.addMessage(
 			chief.id,
 			"assistant",
-			"你好，我是 **Chief**（团队总管）。你可以直接向我下达任务，也可以让我帮你组建多 Bot 团队或定时工作流 — 先告诉我你想完成什么？",
+			"你好，我是 **Chief**（个人核心幕僚长）。你可以直接向我下达任务、让我组建专职团队，或者随口告诉我你希望调整的巡检节奏与关注重点 — 先告诉我你想完成什么？",
 			null,
 			{ source: "chat" },
 		);
@@ -1100,6 +1754,13 @@ export class LocalBotStore {
 			...(typeof input.maxRunCostUsd === "number" && Number.isFinite(input.maxRunCostUsd) && input.maxRunCostUsd > 0
 				? { maxRunCostUsd: input.maxRunCostUsd }
 				: {}),
+			...(input.trustZone === "privileged" || input.trustZone === "quarantined"
+				? { trustZone: input.trustZone }
+				: {}),
+			...(input.quietHours ? { quietHours: input.quietHours } : {}),
+			...(input.autonomyTrack === "standard" || input.autonomyTrack === "executive"
+				? { autonomyTrack: input.autonomyTrack }
+				: {}),
 			createdAt: now,
 			updatedAt: now,
 		};
@@ -1109,9 +1770,9 @@ export class LocalBotStore {
 					id, name, avatar, role, is_main, avatar_shape, avatar_color,
 					instructions, model, engine, status, section, pinned, approval_mode, work_dir,
 					act_mode, computer_enabled, computer_takeover, cross_instance, approval_timeout_sec,
-					daily_budget_usd, max_run_cost_usd,
+					daily_budget_usd, max_run_cost_usd, trust_zone, quiet_hours_json, autonomy_track,
 					created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				bot.id,
@@ -1136,6 +1797,9 @@ export class LocalBotStore {
 				bot.approvalTimeoutSec ?? 600,
 				bot.dailyBudgetUsd ?? null,
 				bot.maxRunCostUsd ?? null,
+				bot.trustZone ?? null,
+				bot.quietHours ? JSON.stringify(bot.quietHours) : null,
+				bot.autonomyTrack ?? null,
 				bot.createdAt,
 				bot.updatedAt,
 			);
@@ -1154,6 +1818,14 @@ export class LocalBotStore {
 				: patch.approvalTimeoutSec === 0
 					? 600
 					: (current.approvalTimeoutSec ?? 600);
+		const nextTrustZone: BotTrustZone | undefined =
+			patch.trustZone === "privileged" || patch.trustZone === "quarantined" ? patch.trustZone : current.trustZone;
+		const nextQuietHours: BotQuietHours | undefined =
+			patch.quietHours !== undefined ? patch.quietHours : current.quietHours;
+		const nextAutonomyTrack: BotAutonomyTrack | undefined =
+			patch.autonomyTrack === "standard" || patch.autonomyTrack === "executive"
+				? patch.autonomyTrack
+				: current.autonomyTrack;
 		const next: BotProfile = {
 			...current,
 			...patch,
@@ -1186,6 +1858,9 @@ export class LocalBotStore {
 						? patch.maxRunCostUsd
 						: null
 					: (current.maxRunCostUsd ?? null),
+			...(nextTrustZone ? { trustZone: nextTrustZone } : {}),
+			...(nextQuietHours ? { quietHours: nextQuietHours } : {}),
+			...(nextAutonomyTrack ? { autonomyTrack: nextAutonomyTrack } : {}),
 			updatedAt: Date.now(),
 		};
 		this.#db
@@ -1194,7 +1869,7 @@ export class LocalBotStore {
 					name = ?, avatar = ?, role = ?, avatar_shape = ?, avatar_color = ?,
 					instructions = ?, model = ?, section = ?, pinned = ?, approval_mode = ?, work_dir = ?,
 					act_mode = ?, computer_enabled = ?, computer_takeover = ?, cross_instance = ?, approval_timeout_sec = ?,
-					daily_budget_usd = ?, max_run_cost_usd = ?,
+					daily_budget_usd = ?, max_run_cost_usd = ?, trust_zone = ?, quiet_hours_json = ?, autonomy_track = ?,
 					updated_at = ?
 				WHERE id = ?`,
 			)
@@ -1217,6 +1892,9 @@ export class LocalBotStore {
 				next.approvalTimeoutSec ?? 600,
 				next.dailyBudgetUsd ?? null,
 				next.maxRunCostUsd ?? null,
+				next.trustZone ?? null,
+				next.quietHours ? JSON.stringify(next.quietHours) : null,
+				next.autonomyTrack ?? null,
 				next.updatedAt,
 				next.id,
 			);
@@ -1248,6 +1926,12 @@ export class LocalBotStore {
 			this.#stmt("DELETE FROM routines WHERE bot_id = ?").run(id);
 			this.#stmt("DELETE FROM delegations WHERE from_bot_id = ? OR to_bot_id = ?").run(id, id);
 			this.#memory.deleteScope("bot", id);
+			this.#stmt("DELETE FROM bot_open_loops WHERE bot_id = ?").run(id);
+			this.#stmt("DELETE FROM bot_inner_thoughts WHERE bot_id = ?").run(id);
+			this.#stmt("DELETE FROM bot_briefings WHERE bot_id = ?").run(id);
+			this.#stmt("DELETE FROM bot_deferred_approvals WHERE bot_id = ?").run(id);
+			this.#stmt("DELETE FROM bot_human_requests WHERE bot_id = ?").run(id);
+			this.#stmt("DELETE FROM bot_evolution_ledger WHERE bot_id = ?").run(id);
 			this.#stmt("DELETE FROM settings WHERE key = ?").run(`computer:${id}`);
 			this.#stmt("DELETE FROM settings WHERE key LIKE ? ESCAPE '\\'").run(`session_file:${escapeLikePattern(id)}:%`);
 			this.#stmt("DELETE FROM read_cursors WHERE target_key = ?").run(`bot:${id}`);
@@ -1614,6 +2298,8 @@ export class LocalBotStore {
 			...(input.gateModel?.trim() ? { gateModel: input.gateModel.trim() } : {}),
 			...(input.suppressNoop || mode === "heartbeat" ? { suppressNoop: true } : {}),
 			misfirePolicy,
+			...(input.track ? { track: input.track } : {}),
+			...(input.ownerBotId ? { ownerBotId: input.ownerBotId } : {}),
 			createdAt: now,
 			updatedAt: now,
 		};
@@ -1622,9 +2308,10 @@ export class LocalBotStore {
 				`INSERT INTO routines(
 					id, bot_id, name, prompt, schedule, enabled, next_run_at,
 					mode, model, precheck_command, gate_model, suppress_noop, misfire_policy,
+					track, owner_bot_id,
 					created_at, updated_at
 				)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				routine.id,
@@ -1640,6 +2327,8 @@ export class LocalBotStore {
 				routine.gateModel ?? null,
 				routine.suppressNoop ? 1 : 0,
 				routine.misfirePolicy ?? "skip",
+				routine.track ?? null,
+				routine.ownerBotId ?? null,
 				routine.createdAt,
 				routine.updatedAt,
 			);
@@ -1674,6 +2363,8 @@ export class LocalBotStore {
 				| "gateModel"
 				| "suppressNoop"
 				| "misfirePolicy"
+				| "track"
+				| "ownerBotId"
 			>
 		>,
 	): BotRoutine | null {
@@ -1685,6 +2376,7 @@ export class LocalBotStore {
 				`UPDATE routines SET
 					name = ?, prompt = ?, schedule = ?, enabled = ?, next_run_at = ?,
 					mode = ?, model = ?, precheck_command = ?, gate_model = ?, suppress_noop = ?, misfire_policy = ?,
+					track = ?, owner_bot_id = ?,
 					updated_at = ?
 				WHERE id = ?`,
 			)
@@ -1700,6 +2392,8 @@ export class LocalBotStore {
 				next.gateModel ?? null,
 				next.suppressNoop ? 1 : 0,
 				next.misfirePolicy ?? "skip",
+				next.track ?? null,
+				next.ownerBotId ?? null,
 				next.updatedAt,
 				next.id,
 			);
@@ -1718,9 +2412,10 @@ export class LocalBotStore {
 				`INSERT OR REPLACE INTO routines(
 					id, bot_id, name, prompt, schedule, enabled, next_run_at,
 					mode, model, precheck_command, gate_model, suppress_noop, misfire_policy,
+					track, owner_bot_id,
 					created_at, updated_at
 				)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				restored.id,
@@ -1736,6 +2431,8 @@ export class LocalBotStore {
 				restored.gateModel ?? null,
 				restored.suppressNoop ? 1 : 0,
 				restored.misfirePolicy ?? "skip",
+				restored.track ?? null,
+				restored.ownerBotId ?? null,
 				restored.createdAt,
 				restored.updatedAt,
 			);
@@ -1767,8 +2464,10 @@ export class LocalBotStore {
 			.prepare(
 				`INSERT INTO routine_proposals(
 					id, bot_id, run_id, action, routine_id, name, prompt, schedule, enabled,
-					expected_updated_at, state, auto_applied, previous_routine_json, created_at, resolved_at, result_routine_id, error
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expected_updated_at, state, auto_applied, previous_routine_json,
+					mode, suppress_noop, precheck_command, model, gate_model, misfire_policy, track, target_bot_id,
+					created_at, resolved_at, result_routine_id, error
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				proposal.id,
@@ -1784,6 +2483,14 @@ export class LocalBotStore {
 				proposal.state,
 				proposal.autoApplied ? 1 : 0,
 				proposal.previousRoutine ? JSON.stringify(proposal.previousRoutine) : null,
+				proposal.mode ?? null,
+				proposal.suppressNoop == null ? null : proposal.suppressNoop ? 1 : 0,
+				proposal.precheckCommand ?? null,
+				proposal.model ?? null,
+				proposal.gateModel ?? null,
+				proposal.misfirePolicy ?? null,
+				proposal.track ?? null,
+				proposal.targetBotId ?? null,
 				proposal.createdAt,
 				proposal.resolvedAt,
 				proposal.resultRoutineId,
@@ -2068,6 +2775,67 @@ export class LocalBotStore {
 			? this.#db.prepare("SELECT * FROM runs WHERE bot_id = ? ORDER BY created_at DESC LIMIT ?").all(botId, limit)
 			: this.#db.prepare("SELECT * FROM runs ORDER BY created_at DESC LIMIT ?").all(limit)) as unknown as RunRow[];
 		return rows.map(runFromRow);
+	}
+
+	listUsageRuns(sinceMs?: number, limit = 10_000): BotUsageRunRecord[] {
+		const safeLimit = Math.max(1, Math.min(25_000, Math.floor(limit)));
+		const hasSince = typeof sinceMs === "number" && Number.isFinite(sinceMs) && sinceMs > 0;
+		const sql = hasSince
+			? `SELECT r.*, b.name AS bot_name, b.is_main AS bot_is_main, rt.name AS routine_name, rt.track AS routine_track
+			   FROM runs r
+			   LEFT JOIN bots b ON b.id = r.bot_id
+			   LEFT JOIN routines rt ON rt.id = r.routine_id
+			   WHERE COALESCE(r.ended_at, r.started_at, r.created_at) >= ?
+			     AND (
+			       r.state = 'failed'
+			       OR COALESCE(r.input_tokens, 0) + COALESCE(r.output_tokens, 0) + COALESCE(r.cache_read_tokens, 0) + COALESCE(r.cache_write_tokens, 0) > 0
+			       OR COALESCE(r.cost_usd, 0) > 0
+			     )
+			   ORDER BY COALESCE(r.ended_at, r.started_at, r.created_at) DESC
+			   LIMIT ?`
+			: `SELECT r.*, b.name AS bot_name, b.is_main AS bot_is_main, rt.name AS routine_name, rt.track AS routine_track
+			   FROM runs r
+			   LEFT JOIN bots b ON b.id = r.bot_id
+			   LEFT JOIN routines rt ON rt.id = r.routine_id
+			   WHERE (
+			       r.state = 'failed'
+			       OR COALESCE(r.input_tokens, 0) + COALESCE(r.output_tokens, 0) + COALESCE(r.cache_read_tokens, 0) + COALESCE(r.cache_write_tokens, 0) > 0
+			       OR COALESCE(r.cost_usd, 0) > 0
+			     )
+			   ORDER BY COALESCE(r.ended_at, r.started_at, r.created_at) DESC
+			   LIMIT ?`;
+		type UsageRunJoinRow = RunRow & {
+			bot_name: string | null;
+			bot_is_main: number | null;
+			routine_name: string | null;
+			routine_track: BotRoutineTrack | null;
+		};
+		const rows = (hasSince
+			? this.#db.prepare(sql).all(Math.floor(sinceMs), safeLimit)
+			: this.#db.prepare(sql).all(safeLimit)) as unknown as UsageRunJoinRow[];
+		return rows.map(row => ({
+			id: row.id,
+			botId: row.bot_id,
+			botName: row.bot_name?.trim() || "Bot",
+			...(row.bot_is_main === 1 ? { botIsMain: true } : {}),
+			source: "local" as const,
+			trigger: row.trigger,
+			state: row.state,
+			routineName: row.routine_name ?? null,
+			routineTrack: row.routine_track ?? null,
+			createdAt: row.created_at,
+			startedAt: row.started_at ?? null,
+			endedAt: row.ended_at ?? null,
+			error: row.error ?? null,
+			model: row.model ?? null,
+			provider: row.provider ?? null,
+			inputTokens: Number(row.input_tokens ?? 0),
+			outputTokens: Number(row.output_tokens ?? 0),
+			cacheReadTokens: Number(row.cache_read_tokens ?? 0),
+			cacheWriteTokens: Number(row.cache_write_tokens ?? 0),
+			costUsd: Number(row.cost_usd ?? 0),
+			turns: Number(row.turns ?? 0),
+		}));
 	}
 
 	listActiveRuns(): BotRun[] {
@@ -2658,12 +3426,262 @@ export class LocalBotStore {
 		scopeId?: string;
 		query?: string;
 		limit?: number;
+		includeInvalidated?: boolean;
 	}): BotMemoryItem[] {
 		return this.#memory.list(filter);
 	}
 
-	searchMemories(scopes: readonly BotMemoryScopeRef[], query: string, limit = 12): BotMemoryItem[] {
-		return this.#memory.search(scopes, query, limit);
+	searchMemories(
+		scopes: readonly BotMemoryScopeRef[],
+		query: string,
+		limit = 12,
+		now?: number,
+		options?: { includeInvalidated?: boolean },
+	): BotMemoryItem[] {
+		return this.#memory.search(scopes, query, limit, now, options);
+	}
+
+	supersedeMemoryItem(oldId: string, newInput: SupersedeBotMemoryInput, now?: number): SupersedeBotMemoryResult {
+		return this.#memory.supersede(oldId, newInput, now);
+	}
+
+	linkMemories(idA: string, idB: string, now?: number): boolean {
+		return this.#memory.linkMemories(idA, idB, now);
+	}
+
+	searchMemoriesWithLinks(
+		query: string,
+		scopes: readonly BotMemoryScopeRef[],
+		limit = 12,
+		now?: number,
+		options?: { includeInvalidated?: boolean; maxLinked?: number },
+	): BotMemorySearchWithLinksResult {
+		return this.#memory.searchWithLinks(query, scopes, limit, now, options);
+	}
+
+	// ---- Executive State Delegations ----
+
+	addOpenLoop(input: CreateBotOpenLoopInput, now?: number): BotOpenLoop {
+		return this.#memory.addOpenLoop(input, now);
+	}
+
+	getOpenLoop(id: string): BotOpenLoop | null {
+		return this.#memory.getOpenLoop(id);
+	}
+
+	updateOpenLoop(id: string, patch: UpdateBotOpenLoopInput, now?: number): BotOpenLoop | null {
+		return this.#memory.updateOpenLoop(id, patch, now);
+	}
+
+	listOpenLoops(filter?: ListBotOpenLoopsFilter): BotOpenLoop[] {
+		return this.#memory.listOpenLoops(filter);
+	}
+
+	dueOpenLoops(now?: number, botId?: string, limit?: number): BotOpenLoop[] {
+		return this.#memory.dueOpenLoops(now, botId, limit);
+	}
+
+	resolveOpenLoop(id: string, lastSnapshot?: string | null, now?: number): BotOpenLoop | null {
+		return this.#memory.resolveOpenLoop(id, lastSnapshot, now);
+	}
+
+	snoozeOpenLoop(
+		id: string,
+		untilMsOrMinutes: number | { untilMs?: number; minutes?: number },
+		now?: number,
+	): BotOpenLoop | null {
+		return this.#memory.snoozeOpenLoop(id, untilMsOrMinutes, now);
+	}
+
+	recordThought(input: RecordBotInnerThoughtInput, now?: number): BotInnerThought {
+		return this.#memory.recordThought(input, now);
+	}
+
+	getThought(id: string): BotInnerThought | null {
+		return this.#memory.getThought(id);
+	}
+
+	listThoughts(filter?: ListBotInnerThoughtsFilter): BotInnerThought[] {
+		return this.#memory.listThoughts(filter);
+	}
+
+	updateThoughtStatus(id: string, status: BotInnerThoughtStatus): BotInnerThought | null {
+		return this.#memory.updateThoughtStatus(id, status);
+	}
+
+	decayExpiredThoughts(now?: number): number {
+		return this.#memory.decayExpiredThoughts(now);
+	}
+
+	createBriefing(input: CreateBotBriefingInput, now?: number): BotBriefing {
+		return this.#memory.createBriefing(input, now);
+	}
+
+	getBriefing(id: string): BotBriefing | null {
+		return this.#memory.getBriefing(id);
+	}
+
+	listBriefings(filter?: ListBotBriefingsFilter): BotBriefing[] {
+		return this.#memory.listBriefings(filter);
+	}
+
+	markBriefingRead(id: string, now?: number): BotBriefing | null {
+		return this.#memory.markBriefingRead(id, now);
+	}
+
+	rateBriefing(
+		id: string,
+		rating: BotBriefingRating,
+		now?: number,
+		options?: { recordFeedback?: boolean },
+	): BotBriefing | null {
+		return this.#memory.rateBriefing(id, rating, now, options);
+	}
+
+	setBriefingAudio(id: string, audioBase64: string, audioMimeType: string): BotBriefing | null {
+		return this.#memory.setBriefingAudio(id, audioBase64, audioMimeType);
+	}
+
+	setBriefingCuratedFollowup(id: string, followup: string | null): BotBriefing | null {
+		return this.#memory.setBriefingCuratedFollowup(id, followup);
+	}
+
+	clearBriefingSpeculativeBranch(id: string, resolution: "merged" | "discarded"): BotBriefing | null {
+		return this.#memory.clearBriefingSpeculativeBranch(id, resolution);
+	}
+
+	recordIgnoredBriefingsOlderThan(cutoffMs: number, now?: number): number {
+		return this.#memory.recordIgnoredBriefingsOlderThan(cutoffMs, now);
+	}
+
+	recordFeedback(input: RecordBotFeedbackInput, now?: number): BotFeedbackEvent {
+		return this.#memory.recordFeedback(input, now);
+	}
+
+	listFeedback(filter?: ListBotFeedbackFilter): BotFeedbackEvent[] {
+		return this.#memory.listFeedback(filter);
+	}
+
+	computeTopicWeights(options?: {
+		sinceMs?: number;
+		halfLifeDays?: number;
+		now?: number;
+		baseline?: number;
+	}): BotTopicWeightsResult {
+		const baseline = options?.baseline ?? this.getExecutiveSettings().salienceThreshold;
+		return this.#memory.computeTopicWeights({ ...options, baseline });
+	}
+
+	enqueueDeferredApproval(input: EnqueueBotDeferredApprovalInput, now?: number): BotDeferredApproval {
+		return this.#memory.enqueueDeferredApproval(input, now);
+	}
+
+	getDeferredApproval(id: string): BotDeferredApproval | null {
+		return this.#memory.getDeferredApproval(id);
+	}
+
+	listDeferredApprovals(filter?: ListBotDeferredApprovalsFilter): BotDeferredApproval[] {
+		return this.#memory.listDeferredApprovals(filter);
+	}
+
+	resolveDeferredApprovalIfPending(
+		id: string,
+		status: Exclude<BotDeferredApprovalStatus, "pending">,
+		resolutionNote?: string | null,
+		now?: number,
+	): ResolveDeferredApprovalOutcome {
+		return this.#memory.resolveDeferredApprovalIfPending(id, status, resolutionNote, now);
+	}
+
+	resolveDeferredApproval(
+		id: string,
+		status: Exclude<BotDeferredApprovalStatus, "pending">,
+		resolutionNote?: string | null,
+		now?: number,
+	): BotDeferredApproval | null {
+		return this.#memory.resolveDeferredApproval(id, status, resolutionNote, now);
+	}
+
+	expireStaleDeferredApprovals(maxAgeMs: number, now?: number): number {
+		return this.#memory.expireStaleDeferredApprovals(maxAgeMs, now);
+	}
+
+	recordSkillUsage(skillName: string, outcome: "success" | "failure", now?: number): BotSkillStat {
+		return this.#memory.recordSkillUsage(skillName, outcome, now);
+	}
+
+	setSkillDeprecated(skillName: string, deprecated: boolean, now?: number): BotSkillStat | null {
+		return this.#memory.setSkillDeprecated(skillName, deprecated, now);
+	}
+
+	listSkillStats(filter?: { includeDeprecated?: boolean }): BotSkillStat[] {
+		return this.#memory.listSkillStats(filter);
+	}
+
+	getWatermark(source: string): BotActivityWatermark | null {
+		return this.#memory.getWatermark(source);
+	}
+
+	setWatermark(source: string, cursor: string, now?: number): BotActivityWatermark {
+		return this.#memory.setWatermark(source, cursor, now);
+	}
+
+	createHumanRequest(input: CreateBotHumanRequestInput, now?: number): BotHumanRequest {
+		return this.#memory.createHumanRequest(input, now);
+	}
+
+	getHumanRequest(id: string): BotHumanRequest | null {
+		return this.#memory.getHumanRequest(id);
+	}
+
+	listHumanRequests(filter?: ListBotHumanRequestsFilter): BotHumanRequest[] {
+		return this.#memory.listHumanRequests(filter);
+	}
+
+	resolveHumanRequestIfPending(
+		id: string,
+		status: Exclude<BotHumanRequestStatus, "pending">,
+		responseNote?: string | null,
+		now?: number,
+	): ResolveHumanRequestOutcome {
+		return this.#memory.resolveHumanRequestIfPending(id, status, responseNote, now);
+	}
+
+	expireStaleHumanRequests(maxAgeMs: number, now?: number): number {
+		return this.#memory.expireStaleHumanRequests(maxAgeMs, now);
+	}
+
+	recordEvolutionEntry(input: RecordBotEvolutionInput, now?: number): BotEvolutionEntry {
+		return this.#memory.recordEvolutionEntry(input, now);
+	}
+
+	getEvolutionEntry(id: string): BotEvolutionEntry | null {
+		return this.#memory.getEvolutionEntry(id);
+	}
+
+	listEvolutionEntries(filter?: ListBotEvolutionFilter): BotEvolutionEntry[] {
+		return this.#memory.listEvolutionEntries(filter);
+	}
+
+	updateEvolutionStatus(
+		id: string,
+		status: BotEvolutionStatus,
+		outcomeNote?: string | null,
+		now?: number,
+	): BotEvolutionEntry | null {
+		return this.#memory.updateEvolutionStatus(id, status, outcomeNote, now);
+	}
+
+	exportSyncDelta(
+		sinceIso?: string | number | null,
+		nowOrOpts?: number | SyncDeltaOptions,
+		extraOpts?: SyncDeltaOptions,
+	): BotMemorySyncDelta {
+		return this.#memory.exportSyncDelta(sinceIso, nowOrOpts, extraOpts);
+	}
+
+	applySyncDelta(delta: BotMemorySyncDelta, opts?: { chiefBotId?: string | null }): ApplySyncDeltaResult {
+		return this.#memory.applySyncDelta(delta, opts);
 	}
 
 	pinnedMemorySummary(scopes: readonly BotMemoryScopeRef[], maxChars = 3_000): string {
@@ -2805,7 +3823,7 @@ export class LocalBotStore {
 		});
 	}
 
-	createCheckBack(botId: string, note: string, fireAt: number): BotCheckBack {
+	createCheckBack(botId: string, note: string, fireAt: number, suppressNoop = true): BotCheckBack {
 		return this.#tx(() => {
 			const pendingCount = this.#stmt(
 				"SELECT COUNT(*) as cnt FROM check_backs WHERE bot_id = ? AND status = 'pending'",
@@ -2819,18 +3837,20 @@ export class LocalBotStore {
 				note: note.trim(),
 				fireAt,
 				status: "pending",
+				suppressNoop,
 				createdAt: Date.now(),
 				firedAt: null,
 			};
 			this.#stmt(
-				`INSERT INTO check_backs(id, bot_id, note, fire_at, status, created_at, fired_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT INTO check_backs(id, bot_id, note, fire_at, status, suppress_noop, created_at, fired_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			).run(
 				checkBack.id,
 				checkBack.botId,
 				checkBack.note,
 				checkBack.fireAt,
 				checkBack.status,
+				checkBack.suppressNoop ? 1 : 0,
 				checkBack.createdAt,
 				checkBack.firedAt,
 			);
@@ -2848,6 +3868,7 @@ export class LocalBotStore {
 			note: row.note,
 			fireAt: row.fire_at,
 			status: row.status,
+			suppressNoop: row.suppress_noop !== 0,
 			createdAt: row.created_at,
 			firedAt: row.fired_at,
 		}));
@@ -2870,6 +3891,7 @@ export class LocalBotStore {
 			note: row.note,
 			fireAt: row.fire_at,
 			status: row.status,
+			suppressNoop: row.suppress_noop !== 0,
 			createdAt: row.created_at,
 			firedAt: row.fired_at,
 		}));
@@ -2887,13 +3909,111 @@ export class LocalBotStore {
 		return Number(info.changes) > 0;
 	}
 
-	countBotRoutineRunsSince(botId: string, sinceMs: number): number {
+	countBotRoutineRunsSince(
+		botId: string,
+		sinceMs: number,
+		options?: { excludeHeartbeatTrack?: boolean; routineId?: string },
+	): number {
+		if (options?.routineId) {
+			const row = this.#db
+				.prepare(
+					"SELECT COUNT(*) as cnt FROM routine_executions WHERE bot_id = ? AND routine_id = ? AND created_at >= ? AND status NOT IN ('capped', 'skipped', 'missed')",
+				)
+				.get(botId, options.routineId, sinceMs) as { cnt: number };
+			return row.cnt;
+		}
+		if (options?.excludeHeartbeatTrack) {
+			const row = this.#db
+				.prepare(
+					`SELECT COUNT(*) as cnt
+					FROM routine_executions re
+					LEFT JOIN routines r ON r.id = re.routine_id
+					WHERE re.bot_id = ? AND re.created_at >= ?
+						AND re.status NOT IN ('capped', 'skipped', 'missed')
+						AND COALESCE(r.track, '') != 'heartbeat'`,
+				)
+				.get(botId, sinceMs) as { cnt: number };
+			return row.cnt;
+		}
 		const row = this.#db
 			.prepare(
 				"SELECT COUNT(*) as cnt FROM routine_executions WHERE bot_id = ? AND created_at >= ? AND status NOT IN ('capped', 'skipped', 'missed')",
 			)
 			.get(botId, sinceMs) as { cnt: number };
 		return row.cnt;
+	}
+
+	listRoutineExecutionStats(botId?: string, sinceMs = 0): BotRoutineExecutionStat[] {
+		const routines = this.listRoutines(botId);
+		const rows = (botId
+			? this.#db
+					.prepare(
+						`SELECT routine_id, status, COUNT(*) AS cnt, MAX(updated_at) AS last_at
+						FROM routine_executions
+						WHERE bot_id = ? AND created_at >= ?
+						GROUP BY routine_id, status`,
+					)
+					.all(botId, sinceMs)
+			: this.#db
+					.prepare(
+						`SELECT routine_id, status, COUNT(*) AS cnt, MAX(updated_at) AS last_at
+						FROM routine_executions
+						WHERE created_at >= ?
+						GROUP BY routine_id, status`,
+					)
+					.all(sinceMs)) as unknown as Array<{
+			routine_id: string;
+			status: string;
+			cnt: number;
+			last_at: number | null;
+		}>;
+		const byRoutine = new Map<
+			string,
+			{
+				succeeded: number;
+				failed: number;
+				skipped: number;
+				capped: number;
+				missed: number;
+				total: number;
+				lastAt: number | null;
+			}
+		>();
+		for (const row of rows) {
+			let agg = byRoutine.get(row.routine_id);
+			if (!agg) {
+				agg = { succeeded: 0, failed: 0, skipped: 0, capped: 0, missed: 0, total: 0, lastAt: null };
+				byRoutine.set(row.routine_id, agg);
+			}
+			const count = Number(row.cnt ?? 0);
+			agg.total += count;
+			if (row.status === "succeeded") agg.succeeded += count;
+			else if (row.status === "failed") agg.failed += count;
+			else if (row.status === "skipped") agg.skipped += count;
+			else if (row.status === "capped") agg.capped += count;
+			else if (row.status === "missed") agg.missed += count;
+			if (row.last_at != null && (agg.lastAt === null || row.last_at > agg.lastAt)) {
+				agg.lastAt = row.last_at;
+			}
+		}
+		return routines.map(r => {
+			const agg = byRoutine.get(r.id);
+			return {
+				routineId: r.id,
+				botId: r.botId,
+				name: r.name,
+				track: r.track ?? null,
+				enabled: r.enabled,
+				consecutiveFailures: r.consecutiveFailures ?? 0,
+				totalExecutions: agg?.total ?? 0,
+				succeeded: agg?.succeeded ?? 0,
+				failed: agg?.failed ?? 0,
+				skipped: agg?.skipped ?? 0,
+				capped: agg?.capped ?? 0,
+				missed: agg?.missed ?? 0,
+				lastRunAt: agg?.lastAt ?? null,
+			};
+		});
 	}
 
 	recordUnattendedExecution(

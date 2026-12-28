@@ -3,6 +3,8 @@
  */
 
 import { useEffect, useMemo } from "react";
+import type { BotUsageRunRecord } from "../../../shared/bot-protocol";
+import { mergeErrorsData, type StatsSourceScope } from "../../../shared/bot-stats-merge";
 import type { ErrorRow } from "../../../shared/stats-types";
 import { useStatsList } from "../../hooks/use-stats";
 import { getFormattingLocale, useT } from "../../lib/i18n";
@@ -10,7 +12,27 @@ import { Badge } from "../common";
 import type { StatsRange } from "./StatsDashboard";
 import { RouteFrame, SectionTitle, type StatColumn, StatTable, safeCompact, safeFinite } from "./shared";
 
-export function ErrorsRoute({ range, refreshKey }: { range: StatsRange; refreshKey: number }) {
+const EMPTY_BOT_RUNS: readonly BotUsageRunRecord[] = [];
+
+export function ErrorsRoute({
+	range,
+	refreshKey,
+	scope = "all",
+	botRuns = EMPTY_BOT_RUNS,
+	botLoading = false,
+	remoteReachable = true,
+	hasRemoteConfigured = false,
+	onRefetchBots,
+}: {
+	range: StatsRange;
+	refreshKey: number;
+	scope?: StatsSourceScope;
+	botRuns?: readonly BotUsageRunRecord[];
+	botLoading?: boolean;
+	remoteReachable?: boolean;
+	hasRemoteConfigured?: boolean;
+	onRefetchBots?: () => void;
+}) {
 	const t = useT();
 	const params = useMemo(() => ({ range, limit: "100" }), [range]);
 	const { data, isLoading, error, refetch } = useStatsList<ErrorRow>("/api/stats/errors", params);
@@ -19,10 +41,13 @@ export function ErrorsRoute({ range, refreshKey }: { range: StatsRange; refreshK
 		if (refreshKey > 0) refetch();
 	}, [refreshKey, refetch]);
 
+	const botOnly = scope === "local-bots" || scope === "remote-bots";
+	const merged = useMemo(() => mergeErrorsData(data, botRuns, range, scope), [botRuns, data, range, scope]);
+
 	const rows = useMemo(() => {
-		const list = data ?? [];
+		const list = merged ?? [];
 		return [...list].sort((a, b) => safeFinite(b.timestamp) - safeFinite(a.timestamp));
-	}, [data]);
+	}, [merged]);
 
 	const columns: StatColumn<ErrorRow>[] = useMemo(
 		() => [
@@ -76,8 +101,33 @@ export function ErrorsRoute({ range, refreshKey }: { range: StatsRange; refreshK
 		[t],
 	);
 
+	const hasMatchingRows = rows.length > 0;
+	const routeError = botOnly
+		? scope === "remote-bots" && !botLoading && hasRemoteConfigured && !remoteReachable && !hasMatchingRows
+			? t("stats.remoteUnreachable")
+			: null
+		: error;
+	const routeLoading = botOnly
+		? botLoading && botRuns.length === 0
+		: isLoading && data === null && (botLoading || botRuns.length === 0);
+	const handleRetry = () => {
+		if (botOnly) {
+			if (onRefetchBots) onRefetchBots();
+			else refetch();
+			return;
+		}
+		refetch();
+		if (scope === "all") onRefetchBots?.();
+	};
+
 	return (
-		<RouteFrame hasData={data !== null} empty={rows.length === 0} error={error} loading={isLoading} onRetry={refetch}>
+		<RouteFrame
+			hasData={botOnly ? hasMatchingRows : merged !== null}
+			empty={!hasMatchingRows}
+			error={routeError}
+			loading={routeLoading}
+			onRetry={handleRetry}
+		>
 			<SectionTitle>{t("stats.errors.sectionTitle", { count: rows.length })}</SectionTitle>
 			<StatTable
 				columns={columns}

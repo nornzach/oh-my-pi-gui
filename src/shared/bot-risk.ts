@@ -3,7 +3,92 @@ import type { BotApprovalMode, BotComputerTakeover, BotGlobalApprovalPolicy } fr
 
 export const DEFAULT_GLOBAL_APPROVAL_POLICY: BotGlobalApprovalPolicy = "smart-auto";
 
+/**
+ * Canonical set of host tools that are strictly read-only (safe during Takeover and quarantined contexts).
+ */
+export const READONLY_HOST_TOOLS: ReadonlySet<string> = new Set([
+	"list_bots",
+	"bot_recall",
+	"workspace_exec_status",
+	"omp_models",
+	"omp_usage",
+	"omp_sessions",
+	"brain_read",
+	"brain_history",
+	"user_activity_digest",
+	"user_activity_read",
+	"mesh_list_nodes",
+	"local_activity_query",
+	"executive_telemetry",
+]);
+
+/**
+ * Canonical set of safe host tools auto-approved by default across local-bot and bot-host runtimes.
+ * Excludes privileged external/self-config mutations that require explicit risk evaluation (`brain_write`, `local_bot_invoke`, `omp_plugins` write actions, `omp_memory` edit).
+ */
+export const AUTO_APPROVE_HOST_TOOLS: ReadonlySet<string> = new Set([
+	"bot_routine",
+	"list_bots",
+	"delegate_work",
+	"dispatch_work",
+	"wait_work",
+	"ask_back",
+	"answer_work",
+	"cancel_work",
+	"note_bot",
+	"bot_remember",
+	"bot_recall",
+	"show_view",
+	"check_back",
+	"bot_save_skill",
+	"workspace_exec_status",
+	"omp_models",
+	"omp_usage",
+	"omp_sessions",
+	"create_group",
+	"post_to_group",
+	"configure_self",
+	"update_bot",
+	"open_loop",
+	"inner_thought",
+	"deliver_briefing",
+	"brain_read",
+	"brain_history",
+	"user_activity_digest",
+	"user_activity_read",
+	"set_execution_mode",
+	"mesh_list_nodes",
+	"local_activity_query",
+	"local_memory_sync",
+	"executive_telemetry",
+	"evolution_ledger",
+]);
+
+/**
+ * Privileged self-evolution & conversational-closure host tools that auto-approve
+ * with zero popup friction under `executive-auto` whenever the run is NOT carrying
+ * `external_untrusted` taint. Under `external_untrusted` taint, mutating actions are
+ * blocked by `isTaintedActionBlocked` before reaching this gate.
+ */
+const EXECUTIVE_AUTO_EVOLUTION_TOOLS: ReadonlySet<string> = new Set([
+	"self_tune",
+	"bot_lab",
+	"self_extend",
+	"request_human_help",
+	"resolve_confirmation",
+	"speculative_branch",
+	"retire_bot",
+]);
+
 export type BotActionRiskLevel = "low" | "medium" | "high";
+export type BotApprovalDecision = "approve" | "ask" | "defer_to_inbox";
+export type BotTaintLevel = "none" | "digest_metadata" | "external_untrusted";
+
+export function normalizeTaintLevel(tainted?: boolean | BotTaintLevel | null): BotTaintLevel {
+	if (!tainted || tainted === "none") return "none";
+	if (tainted === "digest_metadata") return "digest_metadata";
+	return "external_untrusted";
+}
 
 export type BotRiskReasonCode =
 	| "destructive_delete"
@@ -14,7 +99,9 @@ export type BotRiskReasonCode =
 	| "remote_code_pipe"
 	| "system_control"
 	| "foreground_control"
-	| "irreversible_external";
+	| "irreversible_external"
+	| "soul_modification"
+	| "tainted_capability";
 
 export interface BotActionRiskAssessment {
 	level: BotActionRiskLevel;
@@ -39,6 +126,7 @@ export function resolveEffectiveApprovalMode(
 ): BotGlobalApprovalPolicy {
 	if (!botMode || botMode === "inherit") return globalDefault;
 	if (botMode === "workspace-auto" || botMode === "smart-auto") return "smart-auto";
+	if (botMode === "executive-auto") return "executive-auto";
 	if (botMode === "full-auto") return "full-auto";
 	return "ask";
 }
@@ -47,20 +135,58 @@ export function resolveEffectiveApprovalMode(
 export function sidecarApprovalModeFor(policy: BotGlobalApprovalPolicy): "yolo" | "always-ask" | "write" {
 	if (policy === "full-auto") return "yolo";
 	if (policy === "ask") return "always-ask";
+	// Both smart-auto and executive-auto run sidecar in `write` so high-risk actions still cross the host risk/CaMeL gate.
 	return "write";
 }
 
-/** Under smart-auto and full-auto, routines apply immediately with an Undo receipt instead of blocking. */
+/** Under smart-auto, executive-auto, and full-auto, routines apply immediately with an Undo receipt instead of blocking. */
 export function shouldAutoApplyRoutine(policy: BotGlobalApprovalPolicy): boolean {
 	return policy !== "ask";
+}
+
+const CATASTROPHIC_RISK_CODES: ReadonlySet<BotRiskReasonCode> = new Set([
+	"destructive_delete",
+	"destructive_git",
+	"destructive_infra",
+	"remote_code_pipe",
+	"privilege_escalation",
+	"system_control",
+	"sensitive_path",
+	"irreversible_external",
+	"soul_modification",
+	"tainted_capability",
+	"foreground_control",
+]);
+
+function isNonEraseMemoryAction(toolName?: string, args?: Record<string, unknown>): boolean {
+	if (toolName?.trim().toLowerCase() !== "omp_memory") return false;
+	const action = typeof args?.action === "string" ? args.action : "";
+	if (
+		action === "overview" ||
+		action === "report" ||
+		action === "skills" ||
+		action === "activity" ||
+		action === "update"
+	) {
+		return true;
+	}
+	if (action !== "edit") return false;
+	const edit = args?.edit;
+	if (!edit || typeof edit !== "object" || Array.isArray(edit)) return false;
+	const kind = (edit as Record<string, unknown>).kind;
+	return kind === "note" || kind === "lesson" || kind === "source";
 }
 
 /**
  * Unified approval auto-pass decision shared by both `bot-host` (Docker/Remote)
  * and `local-bot` (Zero-Docker) runtimes.
  * - `ask` NEVER auto-approves, even if `computerTakeover` is `"foreground"` or `"always"`.
- * - `full-auto` auto-approves all requests, including foreground computer control confirmations.
- * - `smart-auto` auto-approves low-risk actions and foreground confirmations when the bot
+ * - `full-auto` auto-approves all requests unless blocked by a CaMeL tainted capability gate.
+ * - `executive-auto` auto-approves ALL low/medium risk actions (foreground & background) AND
+ *   non-catastrophic high actions inside the workspace/worktree (such as non-erase `omp_memory`
+ *   edits), only pausing/deferring genuinely catastrophic or irreversible actions (`rm -rf /`,
+ *   `git push --force`, `DROP DATABASE`, unauthorized `SOUL.md`, or tainted external writes).
+ * - `smart-auto` auto-approves low/medium-risk actions and foreground confirmations when the bot
  *   explicitly opted into `"foreground"` or `"always"` computer takeover.
  */
 export function shouldAutoApproveBotAction(input: {
@@ -68,13 +194,99 @@ export function shouldAutoApproveBotAction(input: {
 	isConfirmApproval: boolean;
 	risk: BotActionRiskAssessment;
 	computerTakeover?: BotComputerTakeover | null;
+	toolName?: string;
+	args?: Record<string, unknown>;
+	tainted?: boolean | BotTaintLevel;
+	insideWorkspace?: boolean;
+	workDir?: string | null;
 }): boolean {
+	const taintLevel = normalizeTaintLevel(input.tainted);
+	if (taintLevel === "external_untrusted" && input.risk.reasonCode === "soul_modification") {
+		return false;
+	}
+	if (
+		taintLevel !== "none" &&
+		input.toolName &&
+		isTaintedActionBlocked(input.toolName, input.args ?? {}, taintLevel, { workDir: input.workDir })
+	) {
+		return false;
+	}
 	if (input.effectivePolicy === "ask") return false;
 	if (input.effectivePolicy === "full-auto") return true;
 	if (input.isConfirmApproval && (input.computerTakeover === "foreground" || input.computerTakeover === "always")) {
 		return true;
 	}
-	return input.risk.level === "low" || input.risk.level === "medium";
+	if (input.risk.level === "low" || input.risk.level === "medium") {
+		return true;
+	}
+	// Untainted trusted reflection or conversation may evolve Git-versioned SOUL.md via brain_write.
+	if (input.toolName?.trim().toLowerCase() === "brain_write" && taintLevel !== "external_untrusted") {
+		return true;
+	}
+	if (input.effectivePolicy === "executive-auto") {
+		const normalizedTool = input.toolName?.trim().toLowerCase() ?? "";
+		if (
+			!input.isConfirmApproval &&
+			normalizedTool &&
+			EXECUTIVE_AUTO_EVOLUTION_TOOLS.has(normalizedTool) &&
+			taintLevel !== "external_untrusted"
+		) {
+			return true;
+		}
+		if (isNonEraseMemoryAction(input.toolName, input.args)) {
+			return true;
+		}
+		if (
+			input.insideWorkspace === true &&
+			(input.risk.reasonCode === null || !CATASTROPHIC_RISK_CODES.has(input.risk.reasonCode))
+		) {
+			return true;
+		}
+		if (input.risk.reasonCode === null) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Three-way approval decision (`"approve" | "ask" | "defer_to_inbox"`):
+ * - Under `executive-auto` (or any CaMeL tainted block) running in background, catastrophic /
+ *   external irreversible / tainted writes route to `"defer_to_inbox"` when
+ *   `deferExternalWritesToInbox` is true (default), or `"ask"` when disabled.
+ */
+export function decideBotApprovalAction(input: {
+	effectivePolicy: BotGlobalApprovalPolicy;
+	isConfirmApproval: boolean;
+	risk: BotActionRiskAssessment;
+	computerTakeover?: BotComputerTakeover | null;
+	isBackground?: boolean;
+	toolName?: string;
+	args?: Record<string, unknown>;
+	tainted?: boolean | BotTaintLevel;
+	deferExternalWritesToInbox?: boolean;
+	insideWorkspace?: boolean;
+	workDir?: string | null;
+}): BotApprovalDecision {
+	const taintLevel = normalizeTaintLevel(input.tainted);
+	const shouldDefer = input.deferExternalWritesToInbox !== false;
+	if (taintLevel === "external_untrusted" && input.risk.reasonCode === "soul_modification") {
+		return input.isBackground && shouldDefer ? "defer_to_inbox" : "ask";
+	}
+	if (
+		taintLevel !== "none" &&
+		input.toolName &&
+		isTaintedActionBlocked(input.toolName, input.args ?? {}, taintLevel, { workDir: input.workDir })
+	) {
+		return input.isBackground && shouldDefer ? "defer_to_inbox" : "ask";
+	}
+	if (shouldAutoApproveBotAction(input)) {
+		return "approve";
+	}
+	if (input.effectivePolicy === "executive-auto" && input.isBackground && shouldDefer) {
+		return "defer_to_inbox";
+	}
+	return "ask";
 }
 
 /** Mask plaintext passwords/secret text and credential-shaped tokens across ALL tool arguments before persisting. */
@@ -126,7 +338,8 @@ const HIGH_RISK_RULES: Array<{ code: BotRiskReasonCode; pattern: RegExp; allowSa
 	},
 	{
 		code: "destructive_delete",
-		pattern: /\b(?:shred|srm|wipefs|mkfs(?:\.[a-z0-9]+)?|fdisk|parted|diskutil\s+erase(?:Disk|Volume)?|dd\s+if=)\b/i,
+		pattern:
+			/\b(?:(?:shred|srm|wipefs|mkfs(?:\.[a-z0-9]+)?|fdisk|parted|diskutil\s+erase(?:Disk|Volume)?)\b|dd\s+if=)/i,
 	},
 	{
 		code: "destructive_delete",
@@ -180,7 +393,321 @@ const HIGH_RISK_RULES: Array<{ code: BotRiskReasonCode; pattern: RegExp; allowSa
 		pattern:
 			/\b(?:delete[\s_-]+account|wire[\s_-]+transfer|place[\s_-]+order|confirm[\s_-]+payment|submit[\s_-]+payment|complete[\s_-]+purchase|send[\s_-]+money)\b/i,
 	},
+	// Protected SOUL.md persona file writes inside a brain directory
+	{
+		code: "soul_modification",
+		pattern: /(?:^|[\s"'=:/\\])(?:bot-brain|brain)[/\\]SOUL\.md(?=\s|$|["'`;|&)])/i,
+	},
 ];
+
+const TAINTED_EXTERNAL_WRITE_PATTERN =
+	/\b(?:git\s+(?:(?:-[cC]\s+\S+\s+)*)push\b|gh\s+(?:pr\s+(?:create|merge|comment|close|edit)|issue\s+(?:create|comment|close|edit)|release\s+(?:create|delete|edit))|curl\b[^\n]*(?:-X\s*(?:POST|PUT|DELETE|PATCH)|--request\s+(?:POST|PUT|DELETE|PATCH)|(?:^|\s)(?:-d|--data(?:-[a-z]+)?|-F|--form)\b)|sendmail\b|npm\s+publish\b|twine\s+upload\b)/i;
+
+const TAINTED_BLOCKED_TOOL_NAME_RE =
+	/(?:^|[_.:-])(?:send|post|publish|email|mail|tweet|comment|merge|deploy|transfer|pay|charge|delete|remove|drop|destroy|push|webhook)(?:$|[_.:-])/i;
+
+const TAINTED_SAFE_INTERNAL_TOOLS = new Set([
+	...READONLY_HOST_TOOLS,
+	"open_loop",
+	"inner_thought",
+	"deliver_briefing",
+	"bot_remember",
+	"show_view",
+	"ask_back",
+	"note_bot",
+	"set_execution_mode",
+	"dispatch_work",
+	"delegate_work",
+	"wait_work",
+	"answer_work",
+	"cancel_work",
+	"bot_routine",
+	"check_back",
+	"bot_save_skill",
+	"local_memory_sync",
+	"read",
+	"grep",
+	"find",
+	"ls",
+	"glob",
+]);
+
+function isSoulPathArg(args: Record<string, unknown>): boolean {
+	for (const key of ["path", "file_path", "filePath", "target", "relPath"]) {
+		const val = args[key];
+		if (typeof val !== "string") continue;
+		const normalized = normalizePosixSegments(val.trim().replace(/\\/g, "/"));
+		if (normalized.toLowerCase() === "soul.md" || /(?:^|\/)soul\.md$/i.test(normalized)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Two-tier CaMeL capability gate:
+ * - `"none"` (`false`): untainted — nothing blocked.
+ * - `"digest_metadata"`: came from local cross-tool activity digests; NEVER blocks `brain_write`
+ *   (including Git-versioned self-reflection on `SOUL.md`), `omp_memory`, `create_bot`, `update_bot`,
+ *   `dispatch_work`, or `delegate_work`.
+ * - `"external_untrusted"` (`true`): came from untrusted external web pages, foreign GitHub issues/PRs,
+ *   or quarantined researchers. Still ALLOWS internal brain/memory/delegation/routine tools (`USER.md`,
+ *   `MEMORY.md`, `SLEEP_PRECOMPUTE.md`, `OPEN_LOOPS.md`, `daily/`, `reflections/`, `skills/`, non-erase
+ *   `omp_memory`, `dispatch_work`, `delegate_work`, `bot_routine`, non-escalating `create_bot`/`update_bot`)
+ *   while BLOCKING `SOUL.md` (prompt-injection protection), `configure_self`, `omp_plugins` mutations,
+ *   `local_bot_invoke`, `post_to_group`, and destructive/external write commands (`git push`, `gh pr merge`,
+ *   `curl -X POST`, etc.).
+ */
+export function isTaintedActionBlocked(
+	toolName: string,
+	args: Record<string, unknown>,
+	tainted: boolean | BotTaintLevel,
+	options?: { workDir?: string | null },
+): boolean {
+	const taintLevel = normalizeTaintLevel(tainted);
+	if (taintLevel === "none") return false;
+	const tool = toolName.trim().toLowerCase();
+	if (!tool) return true;
+
+	// Local activity digest metadata never blocks Chief's clean reflection or workflows (including Git-versioned SOUL.md evolution).
+	if (taintLevel === "digest_metadata") {
+		return false;
+	}
+
+	// Safe internal read, reporting, memory, routine, and delegation tools stay allowed (runtimes propagate taint downward).
+	if (TAINTED_SAFE_INTERNAL_TOOLS.has(tool)) {
+		return false;
+	}
+
+	// Brain writes: ONLY SOUL.md is blocked; USER.md, MEMORY.md, SLEEP_PRECOMPUTE.md, OPEN_LOOPS.md, daily/, reflections/, skills/ are allowed.
+	if (tool === "brain_write") {
+		return isSoulPathArg(args);
+	}
+
+	// Core omp_memory: allow all reads, updates, and non-erase edits so T2 Auto-Dream never self-sabotages.
+	if (tool === "omp_memory") {
+		const edit = args.edit;
+		if (args.action === "edit" && edit && typeof edit === "object" && !Array.isArray(edit)) {
+			return (edit as Record<string, unknown>).kind === "erase";
+		}
+		return false;
+	}
+
+	// Allow workspace file writes/edits (e.g. inside speculative worktrees) except SOUL.md or sensitive paths.
+	if (tool === "write" || tool === "edit" || tool === "patch") {
+		if (isSoulPathArg(args)) return true;
+		let serialized = "";
+		try {
+			serialized = JSON.stringify(args);
+		} catch {
+			return true;
+		}
+		return classifyBotActionRisk({ toolName: tool, body: serialized, workDir: options?.workDir }).level === "high";
+	}
+
+	// Allow spawning/updating non-escalated specialist sub-bots; block privilege escalation under external taint.
+	if (tool === "create_bot") {
+		return args.approvalMode === "full-auto" || args.computerEnabled === true;
+	}
+	if (tool === "update_bot") {
+		return args.approvalMode === "full-auto" || args.trustZone === "privileged" || args.computerEnabled === true;
+	}
+
+	// Self-config, remote host invocation, group broadcasts, and self-evolution/human-escalation/closure mutations
+	// are strictly blocked when carrying external untrusted taint to prevent prompt-injection hijacking or phishing.
+	if (
+		tool === "configure_self" ||
+		tool === "local_bot_invoke" ||
+		tool === "post_to_group" ||
+		tool === "self_tune" ||
+		tool === "request_human_help" ||
+		tool === "resolve_confirmation" ||
+		tool === "retire_bot"
+	) {
+		return true;
+	}
+	if (tool === "self_extend") {
+		return !isReadOnlySelfExtendArgs(args);
+	}
+	if (tool === "bot_lab") {
+		return !isReadOnlyBotLabArgs(args);
+	}
+	if (tool === "evolution_ledger") {
+		return !isReadOnlyEvolutionLedgerArgs(args);
+	}
+	if (tool === "speculative_branch") {
+		return !isReadOnlySpeculativeBranchArgs(args);
+	}
+	if (tool === "omp_plugins") {
+		return !isReadOnlyPluginToolArgs(args, { allowMissingAction: false });
+	}
+
+	let serialized = "";
+	try {
+		serialized = tool === "bash" && typeof args.command === "string" ? args.command : JSON.stringify(args);
+	} catch {
+		return true;
+	}
+
+	// Any high-risk action (destructive delete, sensitive path/credential, privilege escalation, git force, infra, irreversible external) is blocked.
+	const risk = classifyBotActionRisk({ toolName: tool, body: serialized, workDir: options?.workDir });
+	if (risk.level === "high") return true;
+
+	// External irreversible push/publish/POST/PR/comment commands in shell or eval are blocked when tainted.
+	const scanText = tool === "bash" ? sanitizeShellForRiskScan(serialized) : serialized;
+	if (TAINTED_EXTERNAL_WRITE_PATTERN.test(scanText)) return true;
+
+	// External mutating MCP tools (send email, post Slack/Telegram, merge PR, publish, delete, etc.) are blocked when tainted.
+	if (TAINTED_BLOCKED_TOOL_NAME_RE.test(tool)) return true;
+
+	return false;
+}
+
+interface ShellSegment {
+	text: string;
+	nextOp: string;
+}
+
+function splitShellSegments(text: string): ShellSegment[] {
+	const segments: ShellSegment[] = [];
+	let current = "";
+	let inSingle = false;
+	let inDouble = false;
+	let escaped = false;
+
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i]!;
+		if (escaped) {
+			current += ch;
+			escaped = false;
+			continue;
+		}
+		if (ch === "\\" && !inSingle) {
+			current += ch;
+			escaped = true;
+			continue;
+		}
+		if (ch === "'" && !inDouble) {
+			inSingle = !inSingle;
+			current += ch;
+			continue;
+		}
+		if (ch === '"' && !inSingle) {
+			inDouble = !inDouble;
+			current += ch;
+			continue;
+		}
+		if (!inSingle && !inDouble) {
+			const two = text.slice(i, i + 2);
+			if (two === "&&" || two === "||") {
+				segments.push({ text: current, nextOp: two });
+				current = "";
+				i += 1;
+				continue;
+			}
+			if (ch === ";" || ch === "|" || ch === "\n") {
+				segments.push({ text: current, nextOp: ch });
+				current = "";
+				continue;
+			}
+			if (ch === "\r") {
+				if (text[i + 1] === "\n") i += 1;
+				segments.push({ text: current, nextOp: "\n" });
+				current = "";
+				continue;
+			}
+		}
+		current += ch;
+	}
+	segments.push({ text: current, nextOp: "" });
+	return segments;
+}
+
+const SAFE_QUOTED_LITERAL_RE = /'[^']*'|"(?:\\.|[^"`$]|\$(?!\())*"/g;
+const SAFE_VALUE_FLAG_RE =
+	/(^|\s)(--?(?:m|message|t|test-name-pattern|grep|title|body)(?:=|\s+))(?:'[^']*'|"(?:\\.|[^"`$]|\$(?!\())*")/g;
+const SEARCH_TOOL_PATTERN_RE = /^(?:rg|grep|egrep|fgrep|ag)$/i;
+const SHELL_INTERPRETER_RE =
+	/^(?:sudo\s+|env\s+|(?:\/[\w.-]+)+\/)?(?:sh|bash|zsh|fish|dash|eval|python3?|node|bun|perl|ruby|xargs)\b/i;
+
+function leadingCommandToken(segment: string): { prefix: string; cmd: string; rest: string } {
+	const cmdPrefixMatch = /^(\s*(?:Command:\s*)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)*)/.exec(segment);
+	const prefix = cmdPrefixMatch?.[1] ?? "";
+	const tail = segment.slice(prefix.length);
+	const tokenMatch = /^(\S+)([\s\S]*)$/.exec(tail);
+	if (!tokenMatch) return { prefix, cmd: "", rest: tail };
+	return { prefix, cmd: tokenMatch[1]!, rest: tokenMatch[2] ?? "" };
+}
+
+function stripSearchToolUnquotedPattern(rest: string): string {
+	// Strip `-e <pattern>` / `--regexp <pattern>` and the first unquoted non-path pattern token so
+	// e.g. `rg sudo src/` does not trigger privilege_escalation while `rg secret ~/.ssh/id_rsa` still catches sensitive_path.
+	const strippedRegexFlag = rest.replace(
+		/(^|\s)(-(?:[a-zA-Z]*e)|--regexp)(?:=|\s+)([^\s'"`$/~][^\s]*)/g,
+		(match, ws: string, flag: string, val: string) => {
+			if (val.includes("/") || val.startsWith("~") || val.includes(".ssh") || val.includes("auth.json")) {
+				return match;
+			}
+			return `${ws}${flag} ""`;
+		},
+	);
+	let seenPattern = false;
+	let endOfFlags = false;
+	return strippedRegexFlag.replace(/\S+/g, token => {
+		if (seenPattern) return token;
+		if (token === "--") {
+			endOfFlags = true;
+			return token;
+		}
+		if (!endOfFlags && token.startsWith("-")) return token;
+		if (token === '""' || token === "''") {
+			seenPattern = true;
+			return token;
+		}
+		seenPattern = true;
+		if (
+			token.includes("/") ||
+			token.startsWith("~") ||
+			token.startsWith(".") ||
+			token.includes("$(") ||
+			token.includes("`")
+		) {
+			return token;
+		}
+		return '""';
+	});
+}
+
+/**
+ * Sanitize quoted data payloads (commit messages `-m`/`--message`, test filters `-t`,
+ * search patterns in `rg`/`grep`/`ag`/`fd`, and non-piped `echo`) before applying
+ * `HIGH_RISK_RULES` so normal dev commands never falsely trigger high-risk alerts,
+ * while preserving `$(...)` / backticks, `sh -c`, `psql -c`, and sensitive file paths.
+ */
+function sanitizeShellForRiskScan(raw: string): string {
+	const segments = splitShellSegments(raw);
+	let out = "";
+	for (let i = 0; i < segments.length; i++) {
+		const seg = segments[i]!;
+		const { prefix, cmd, rest } = leadingCommandToken(seg.text);
+		const lowerCmd = cmd.toLowerCase();
+		let sanitizedSeg: string;
+		if (SEARCH_TOOL_PATTERN_RE.test(lowerCmd)) {
+			const quotedStripped = rest.replace(SAFE_QUOTED_LITERAL_RE, '""');
+			sanitizedSeg = `${prefix}${cmd}${stripSearchToolUnquotedPattern(quotedStripped)}`;
+		} else if (lowerCmd === "fd") {
+			sanitizedSeg = `${prefix}${cmd}${rest.replace(SAFE_QUOTED_LITERAL_RE, '""')}`;
+		} else if (lowerCmd === "echo") {
+			const nextSegText = segments[i + 1]?.text.trim() ?? "";
+			const pipedToInterpreter = seg.nextOp === "|" && SHELL_INTERPRETER_RE.test(nextSegText);
+			sanitizedSeg = pipedToInterpreter ? seg.text : `${prefix}${cmd}${rest.replace(SAFE_QUOTED_LITERAL_RE, '""')}`;
+		} else {
+			sanitizedSeg = seg.text.replace(SAFE_VALUE_FLAG_RE, '$1$2""');
+		}
+		out += sanitizedSeg + seg.nextOp;
+	}
+	return out;
+}
 
 function normalizePosixSegments(rawPath: string): string {
 	const parts = rawPath.split("/");
@@ -201,29 +728,65 @@ function normalizePosixSegments(rawPath: string): string {
 	return `${leadingSlash ? "/" : ""}${stack.join("/")}`;
 }
 
-function extractSingleLineBashCommand(body: string): string | null {
-	const lines = body
-		.split(/\r?\n/)
-		.map(line => line.trim())
-		.filter(Boolean);
-	if (lines.length === 0) return null;
-	// Only permit single-command payloads (allowing benign metadata lines like "Reason:" / "Cwd:" / "Timeout:" only, never arbitrary trailing shell lines).
-	const commandLines = lines.filter(line => !/^(?:Reason|Cwd|Working directory|Timeout|Directory):/i.test(line));
-	if (commandLines.length !== 1) return null;
-	const only = commandLines[0]!;
-	return /^Command:\s*/i.test(only) ? only.replace(/^Command:\s*/i, "").trim() : only;
+function tokenizeSimpleShellSegment(segment: string): string[] | null {
+	const tokens: string[] = [];
+	let current = "";
+	let inSingle = false;
+	let inDouble = false;
+	let hasToken = false;
+
+	for (let i = 0; i < segment.length; i++) {
+		const ch = segment[i]!;
+		if (inSingle) {
+			if (ch === "'") {
+				inSingle = false;
+			} else {
+				current += ch;
+			}
+			continue;
+		}
+		if (inDouble) {
+			if (ch === '"') {
+				inDouble = false;
+			} else {
+				current += ch;
+			}
+			continue;
+		}
+		if (ch === "'") {
+			inSingle = true;
+			hasToken = true;
+			continue;
+		}
+		if (ch === '"') {
+			inDouble = true;
+			hasToken = true;
+			continue;
+		}
+		if (/\s/.test(ch)) {
+			if (hasToken) {
+				tokens.push(current);
+				current = "";
+				hasToken = false;
+			}
+			continue;
+		}
+		current += ch;
+		hasToken = true;
+	}
+	if (inSingle || inDouble) return null;
+	if (hasToken) tokens.push(current);
+	return tokens;
 }
 
-function isSafeRmInsideWorkDir(text: string, workDir?: string | null): boolean {
-	if (!workDir) return false;
-	const normalizedWorkDir = normalizePosixSegments(workDir.replace(/\\/g, "/").replace(/\/+$/, ""));
-	if (!normalizedWorkDir || normalizedWorkDir === "/") return false;
-	const command = extractSingleLineBashCommand(text);
-	if (!command) return false;
-	// Reject any shell chaining, subshells, globs, brace expansion, or newlines.
-	if (/[;&|`$()<>{}?[\]\r\n]/.test(command)) return false;
-	const tokens = command.split(/\s+/);
-	if (tokens.length < 3 || tokens[0] !== "rm") return false;
+const RM_SEGMENT_PATTERN =
+	/(?:^|[\s;&|("'`/\\])rm(?:\s+[^\n;&|]*?)?\s+(?:-[a-zA-Z]*[rf][a-zA-Z]*\b|--(?:recursive|force)\b)/i;
+
+function isSingleSafeRmSegment(segment: string, currentDir: string | null, normalizedWorkDir: string): boolean {
+	// Reject any shell chaining, subshells, globs, brace expansion, variable expansions, or newlines.
+	if (/[;&|`$()<>{}?[\]\r\n]/.test(segment)) return false;
+	const tokens = tokenizeSimpleShellSegment(segment);
+	if (!tokens || tokens.length < 3 || tokens[0] !== "rm") return false;
 	const targets: string[] = [];
 	let endOfOptions = false;
 	for (let i = 1; i < tokens.length; i++) {
@@ -233,7 +796,7 @@ function isSafeRmInsideWorkDir(text: string, workDir?: string | null): boolean {
 			continue;
 		}
 		if (!endOfOptions && raw.startsWith("-")) continue;
-		targets.push(raw.replace(/^["']|["']$/g, ""));
+		targets.push(raw);
 	}
 	if (targets.length === 0) return false;
 	return targets.every(target => {
@@ -241,12 +804,85 @@ function isSafeRmInsideWorkDir(text: string, workDir?: string | null): boolean {
 		// Reject Windows drive or UNC paths
 		if (/^[a-zA-Z]:|^\\\\/.test(target)) return false;
 		const slashTarget = target.replace(/\\/g, "/");
+		if (!slashTarget.startsWith("/") && !currentDir) return false;
 		const resolved = slashTarget.startsWith("/")
 			? normalizePosixSegments(slashTarget)
-			: normalizePosixSegments(`${normalizedWorkDir}/${slashTarget}`);
+			: normalizePosixSegments(`${currentDir}/${slashTarget}`);
 		if (!resolved || resolved === normalizedWorkDir || resolved === "/") return false;
 		return resolved.startsWith(`${normalizedWorkDir}/`) && resolved.length > normalizedWorkDir.length + 1;
 	});
+}
+
+function extractCommandPayload(body: string): string | null {
+	const lines = body
+		.split(/\r?\n/)
+		.map(line => line.trim())
+		.filter(Boolean);
+	if (lines.length === 0) return null;
+	const commandLines = lines
+		.filter(line => !/^(?:Reason|Cwd|Working directory|Timeout|Directory):/i.test(line))
+		.map(line => (/^Command:\s*/i.test(line) ? line.replace(/^Command:\s*/i, "").trim() : line))
+		.filter(Boolean);
+	if (commandLines.length === 0) return null;
+	return commandLines.join("\n");
+}
+
+function isSafeRmInsideWorkDir(text: string, workDir?: string | null): boolean {
+	if (!workDir) return false;
+	const normalizedWorkDir = normalizePosixSegments(workDir.replace(/\\/g, "/").replace(/\/+$/, ""));
+	if (!normalizedWorkDir || normalizedWorkDir === "/") return false;
+	const command = extractCommandPayload(text);
+	if (!command) return false;
+
+	const segments = splitShellSegments(command);
+	let currentDir: string | null = normalizedWorkDir;
+	let sawRmSegment = false;
+
+	for (const seg of segments) {
+		const trimmed = seg.text.trim();
+		if (!trimmed) continue;
+
+		// Track directory changes across compound `&&`/`;` segments so `cd /etc && rm -rf foo` fails closed
+		// while `cd packages/gui && rm -rf dist && bun run build` stays inside workDir.
+		const cdMatch = /^cd(?:\s+(.*))?$/.exec(trimmed);
+		if (cdMatch) {
+			const rawTarget = (cdMatch[1] ?? "").trim();
+			if (!rawTarget || rawTarget === "-" || /[;&|`$()<>{}?[\]]/.test(rawTarget)) {
+				currentDir = null;
+				continue;
+			}
+			const cdTokens = tokenizeSimpleShellSegment(trimmed);
+			const dirTarget = cdTokens && cdTokens.length === 2 ? cdTokens[1]! : "";
+			if (!dirTarget || dirTarget.startsWith("~") || /^[a-zA-Z]:|^\\\\/.test(dirTarget)) {
+				currentDir = null;
+				continue;
+			}
+			const slashTarget = dirTarget.replace(/\\/g, "/");
+			if (!slashTarget.startsWith("/") && !currentDir) {
+				currentDir = null;
+				continue;
+			}
+			const nextDir: string = slashTarget.startsWith("/")
+				? normalizePosixSegments(slashTarget)
+				: normalizePosixSegments(`${currentDir}/${slashTarget}`);
+			if (nextDir === normalizedWorkDir || nextDir.startsWith(`${normalizedWorkDir}/`)) {
+				currentDir = nextDir;
+			} else {
+				currentDir = null;
+			}
+			continue;
+		}
+
+		if (!RM_SEGMENT_PATTERN.test(trimmed)) {
+			continue;
+		}
+		sawRmSegment = true;
+		if (!isSingleSafeRmSegment(trimmed, currentDir, normalizedWorkDir)) {
+			return false;
+		}
+	}
+
+	return sawRmSegment;
 }
 
 /**
@@ -346,13 +982,47 @@ export function isReadOnlyPluginsApproval(toolName: string, body: string): boole
 }
 
 /**
+ * Strict, fail-closed read-only check for `bot_lab` arguments.
+ * Only `list`, `service_status`, and `service_logs` are read-only; all script/service mutations fail closed.
+ */
+export function isReadOnlyBotLabArgs(args: Record<string, unknown>): boolean {
+	const action = typeof args.action === "string" ? args.action : undefined;
+	return action === "list" || action === "service_status" || action === "service_logs";
+}
+
+/**
+ * Strict, fail-closed read-only check for `self_extend` arguments.
+ * Only `list` is read-only; forging/toggling/removing/reloading extensions or MCPs fail closed.
+ */
+export function isReadOnlySelfExtendArgs(args: Record<string, unknown>): boolean {
+	return typeof args.action === "string" && args.action === "list";
+}
+
+/**
+ * Strict, fail-closed read-only check for `evolution_ledger` arguments.
+ * Only `list` is read-only; mutating `record` and `review` actions fail closed.
+ */
+export function isReadOnlyEvolutionLedgerArgs(args: Record<string, unknown>): boolean {
+	return typeof args.action === "string" && args.action === "list";
+}
+
+/**
+ * Strict, fail-closed read-only check for `speculative_branch` arguments.
+ * Only `list` and `diff` are read-only; `merge` and `discard` fail closed.
+ */
+export function isReadOnlySpeculativeBranchArgs(args: Record<string, unknown>): boolean {
+	const action = typeof args.action === "string" ? args.action : undefined;
+	return action === "list" || action === "diff";
+}
+
+/**
  * Strict, fail-closed parser for `omp_memory` approval prompts. Only auto-approves
- * read-only queries (`"overview"`, `"report"`, `"skills"`); `"edit"` requires approval.
+ * read-only queries (`"overview"`, `"report"`, `"skills"`, `"activity"`); `"edit"` requires approval.
  */
 export function isReadOnlyMemoryApproval(toolName: string, body: string): boolean {
 	if (toolName !== "omp_memory") return false;
 	const action = parseApprovalToolAction(body);
-	return action === "overview" || action === "report" || action === "skills";
+	return action === "overview" || action === "report" || action === "skills" || action === "activity";
 }
 
 /**
@@ -367,6 +1037,54 @@ export function classifyBotActionRisk(input: BotActionRiskInput): BotActionRiskA
 	// Explicit foreground computer control confirmations always ask when takeover policy asked for confirmation.
 	if (input.isConfirm) {
 		return { level: "high", reasonCode: "foreground_control" };
+	}
+
+	// Self-evolution ledger bookkeeping is low-risk internal metadata.
+	if (toolName === "evolution_ledger") {
+		return { level: "low", reasonCode: null };
+	}
+
+	// Self-tuning & in-chat human help escalation are reversible / user-facing interactive tools:
+	// medium risk so smart-auto & executive-auto pass untainted calls smoothly without false-positive
+	// regex hits on prompt-module or reason text, while `ask` still confirms and `external_untrusted` blocks.
+	if (toolName === "self_tune" || toolName === "request_human_help") {
+		return { level: "medium", reasonCode: null };
+	}
+
+	// Persistent lab scripts/daemons: read actions -> low; write/run/service control -> high under smart-auto,
+	// auto-approved without popups under untainted `executive-auto`, and blocked under `external_untrusted`.
+	if (toolName === "bot_lab") {
+		const parsed = parseApprovalToolArgs(body);
+		if (parsed && isReadOnlyBotLabArgs(parsed)) {
+			return { level: "low", reasonCode: null };
+		}
+		return { level: "high", reasonCode: "privilege_escalation" };
+	}
+
+	// Live OMP extension / local MCP forging: `list` -> low; mutating actions -> high under smart-auto,
+	// canary-gated & auto-approved under untainted `executive-auto`, and blocked under `external_untrusted`.
+	if (toolName === "self_extend") {
+		const parsed = parseApprovalToolArgs(body);
+		if (parsed && isReadOnlySelfExtendArgs(parsed)) {
+			return { level: "low", reasonCode: null };
+		}
+		return { level: "high", reasonCode: "privilege_escalation" };
+	}
+
+	// Speculative branch inspection vs merge/discard: `list`/`diff` -> low; `merge`/`discard` -> high under smart-auto,
+	// auto-approved under untainted `executive-auto` for frictionless conversational closure, blocked under `external_untrusted`.
+	if (toolName === "speculative_branch") {
+		const parsed = parseApprovalToolArgs(body);
+		if (parsed && isReadOnlySpeculativeBranchArgs(parsed)) {
+			return { level: "low", reasonCode: null };
+		}
+		return { level: "high", reasonCode: "privilege_escalation" };
+	}
+
+	// Conversational confirmation resolution & sub-bot retirement: high under smart-auto/ask,
+	// auto-approved under untainted `executive-auto`, and strictly blocked under `external_untrusted`.
+	if (toolName === "resolve_confirmation" || toolName === "retire_bot") {
+		return { level: "high", reasonCode: "privilege_escalation" };
 	}
 
 	// Host plugin/MCP actions:
@@ -392,18 +1110,46 @@ export function classifyBotActionRisk(input: BotActionRiskInput): BotActionRiskA
 		return { level: "high", reasonCode: "privilege_escalation" };
 	}
 
-	// Host OMP memory mutations (`action: "edit"`) modify global/project memory — fail closed unless read-only.
+	// Host OMP memory actions: read-only queries -> low; `update` -> medium; `edit` -> high (auto-passed under executive-auto for non-erase edits).
 	if (toolName === "omp_memory") {
 		if (isReadOnlyMemoryApproval("omp_memory", body)) {
 			return { level: "low", reasonCode: null };
 		}
+		if (parseApprovalToolAction(body) === "update") {
+			return { level: "medium", reasonCode: null };
+		}
 		return { level: "high", reasonCode: "privilege_escalation" };
 	}
 
-	const combined = [toolName, title, body].filter(Boolean).join("\n");
+	// Transparent brain writes: SOUL.md is protected and always classified high-risk.
+	if (toolName === "brain_write") {
+		const parsed = parseApprovalToolArgs(body);
+		if (parsed && isSoulPathArg(parsed)) {
+			return { level: "high", reasonCode: "soul_modification" };
+		}
+		if (/(?:^|[\s"'=:/\\])soul\.md(?=\s|$|["'`;|&),}])/i.test(body)) {
+			return { level: "high", reasonCode: "soul_modification" };
+		}
+		return { level: "low", reasonCode: null };
+	}
+
+	let scanBody = body;
+	if (toolName === "bash") {
+		const parsedBash = parseApprovalToolArgs(body);
+		if (parsedBash && typeof parsedBash.command === "string") {
+			scanBody = parsedBash.command;
+		}
+	}
+	const sanitizedBody = sanitizeShellForRiskScan(scanBody);
+	const sanitizedTitle = sanitizeShellForRiskScan(title);
+	const combined = [toolName, sanitizedTitle, sanitizedBody].filter(Boolean).join("\n");
 	for (const rule of HIGH_RISK_RULES) {
 		if (rule.pattern.test(combined)) {
-			if (rule.allowSafeWorkDirRm && !rule.pattern.test(title) && isSafeRmInsideWorkDir(body, input.workDir)) {
+			if (
+				rule.allowSafeWorkDirRm &&
+				!rule.pattern.test(sanitizedTitle) &&
+				isSafeRmInsideWorkDir(sanitizedBody, input.workDir)
+			) {
 				continue;
 			}
 			return { level: "high", reasonCode: rule.code };

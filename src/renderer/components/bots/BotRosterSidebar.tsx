@@ -17,10 +17,13 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { type BotPreviewInput, summarizeBotMessagePreview } from "../../../shared/bot-message-preview";
 import type {
 	BotApproval,
+	BotBriefing,
 	BotComputer,
+	BotDeferredApproval,
 	BotGroup,
 	BotGroupMessage,
 	BotHostMode,
+	BotHumanRequest,
 	BotMessage,
 	BotMessageSearchHit,
 	BotProfile,
@@ -59,6 +62,9 @@ const EMPTY_GROUPS: BotGroup[] = [];
 const EMPTY_RUNS: BotRun[] = [];
 const EMPTY_APPROVALS: BotApproval[] = [];
 const EMPTY_PROPOSALS: BotRoutineProposal[] = [];
+const EMPTY_BRIEFINGS: BotBriefing[] = [];
+const EMPTY_DEFERRED_APPROVALS: BotDeferredApproval[] = [];
+const EMPTY_HUMAN_REQUESTS: BotHumanRequest[] = [];
 const EMPTY_NUMBER_MAP: Record<string, number> = {};
 const EMPTY_COMPUTERS: Record<string, BotComputer> = {};
 const EMPTY_MESSAGES_MAP: Record<string, BotMessage[]> = {};
@@ -110,6 +116,7 @@ interface BotRosterRowProps {
 	unread: number;
 	pendingCount: number;
 	pendingProposals: number;
+	hasPendingExecutiveAttention: boolean;
 	logErrors: number;
 	working: boolean;
 	tier: AttentionTier;
@@ -136,6 +143,7 @@ const BotRosterRow = memo(function BotRosterRow({
 	unread,
 	pendingCount,
 	pendingProposals,
+	hasPendingExecutiveAttention,
 	logErrors,
 	working,
 	tier,
@@ -150,7 +158,7 @@ const BotRosterRow = memo(function BotRosterRow({
 }: BotRosterRowProps) {
 	const t = useT();
 	const attentionTotal = pendingCount + pendingProposals;
-	const hasAnyAlert = attentionTotal > 0 || unread > 0 || logErrors > 0 || tier <= 3;
+	const hasAnyAlert = attentionTotal > 0 || hasPendingExecutiveAttention || unread > 0 || logErrors > 0 || tier <= 3;
 
 	if (collapsed) {
 		return (
@@ -176,11 +184,12 @@ const BotRosterRow = memo(function BotRosterRow({
 				/>
 				{hasAnyAlert && (
 					<span
+						data-bot-attention-dot={hasPendingExecutiveAttention ? bot.id : undefined}
 						className={cx(
 							"absolute top-1.5 right-1.5 size-2 rounded-full ring-2 ring-(--omp-sidebar-bg)",
 							tier === 1 || tier === 3 || logErrors > 0
 								? "bg-(--omp-error)"
-								: tier === 2 || attentionTotal > 0
+								: tier === 2 || attentionTotal > 0 || hasPendingExecutiveAttention
 									? "bg-(--omp-warning)"
 									: "bg-(--omp-accent)",
 						)}
@@ -257,24 +266,37 @@ const BotRosterRow = memo(function BotRosterRow({
 								{subtitle}
 							</span>
 						</div>
-						{tier === 1 || tier === 3 ? (
-							<AlertTriangle size={12} className="shrink-0 text-(--omp-error)" />
-						) : attentionTotal > 0 ? (
-							<span className="shrink-0 rounded-full bg-(--omp-warning-dim) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-warning)">
-								{attentionTotal}
-							</span>
-						) : unread > 0 ? (
-							<span className="shrink-0 rounded-full bg-(--omp-accent) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-bg-primary)">
-								{unread}
-							</span>
-						) : logErrors > 0 ? (
-							<span
-								title={t("bots.logs")}
-								className="shrink-0 rounded-full bg-(--omp-error-dim) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-error)"
-							>
-								{logErrors > 99 ? "99+" : logErrors}
-							</span>
-						) : null}
+						<div className="flex shrink-0 items-center gap-1.5">
+							{hasPendingExecutiveAttention && (
+								<span
+									data-bot-attention-dot={bot.id}
+									title={t("bots.approvalNeeded")}
+									aria-label={t("bots.approvalNeeded")}
+									className="size-2 shrink-0 rounded-full bg-(--omp-warning)"
+								/>
+							)}
+							{tier === 1 || tier === 3 ? (
+								<AlertTriangle size={12} className="shrink-0 text-(--omp-error)" />
+							) : attentionTotal > 0 ? (
+								<span className="shrink-0 rounded-full bg-(--omp-warning-dim) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-warning)">
+									{attentionTotal}
+								</span>
+							) : unread > 0 ? (
+								<span
+									data-bot-unread-badge={bot.id}
+									className="shrink-0 rounded-full bg-(--omp-accent) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-bg-primary)"
+								>
+									{unread}
+								</span>
+							) : logErrors > 0 ? (
+								<span
+									title={t("bots.logs")}
+									className="shrink-0 rounded-full bg-(--omp-error-dim) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-error)"
+								>
+									{logErrors > 99 ? "99+" : logErrors}
+								</span>
+							) : null}
+						</div>
 					</div>
 				</div>
 			</button>
@@ -316,6 +338,9 @@ export function BotRosterSidebar({
 	const runs = useBotHostStore(s => (workspaceActive ? s.runs : EMPTY_RUNS));
 	const approvals = useBotHostStore(s => (workspaceActive ? s.approvals : EMPTY_APPROVALS));
 	const routineProposals = useBotHostStore(s => (workspaceActive ? s.routineProposals : EMPTY_PROPOSALS));
+	const briefings = useBotHostStore(s => (workspaceActive ? s.briefings : EMPTY_BRIEFINGS));
+	const deferredApprovals = useBotHostStore(s => (workspaceActive ? s.deferredApprovals : EMPTY_DEFERRED_APPROVALS));
+	const humanRequests = useBotHostStore(s => (workspaceActive ? s.humanRequests : EMPTY_HUMAN_REQUESTS));
 	const unreadLogErrorsByBot = useBotHostStore(s => (workspaceActive ? s.unreadLogErrorsByBot : EMPTY_NUMBER_MAP));
 	const computers = useBotHostStore(s => (workspaceActive ? s.computers : EMPTY_COMPUTERS));
 	const messagesByBot = useBotHostStore(s => (workspaceActive ? s.messages : EMPTY_MESSAGES_MAP));
@@ -454,6 +479,31 @@ export function BotRosterSidebar({
 		}
 		return counts;
 	}, [routineProposals]);
+
+	const unreadBriefingsByBot = useMemo(() => {
+		const counts = new Map<string, number>();
+		for (const item of briefings) {
+			if (item.tier !== "silent_log" && item.readAt === null) {
+				counts.set(item.botId, (counts.get(item.botId) ?? 0) + 1);
+			}
+		}
+		return counts;
+	}, [briefings]);
+
+	const pendingExecutiveByBot = useMemo(() => {
+		const counts = new Map<string, number>();
+		for (const item of deferredApprovals) {
+			if (item.status === "pending") {
+				counts.set(item.botId, (counts.get(item.botId) ?? 0) + 1);
+			}
+		}
+		for (const item of humanRequests) {
+			if (item.status === "pending") {
+				counts.set(item.botId, (counts.get(item.botId) ?? 0) + 1);
+			}
+		}
+		return counts;
+	}, [deferredApprovals, humanRequests]);
 
 	const pendingApprovalsByGroup = useMemo(() => {
 		const counts = new Map<string, number>();
@@ -614,10 +664,16 @@ export function BotRosterSidebar({
 			? rest
 			: rest.filter(b => b.name.toLowerCase().includes(needle) || (b.role ?? "").toLowerCase().includes(needle));
 		return [...filtered].sort((a, b) => {
-			const aPending = (pendingApprovalsByBot.get(a.id) ?? 0) + (pendingProposalsByBot.get(a.id) ?? 0);
-			const bPending = (pendingApprovalsByBot.get(b.id) ?? 0) + (pendingProposalsByBot.get(b.id) ?? 0);
-			const aUnread = unreadCounts[`bot:${a.id}`] ?? 0;
-			const bUnread = unreadCounts[`bot:${b.id}`] ?? 0;
+			const aPending =
+				(pendingApprovalsByBot.get(a.id) ?? 0) +
+				(pendingProposalsByBot.get(a.id) ?? 0) +
+				(pendingExecutiveByBot.get(a.id) ?? 0);
+			const bPending =
+				(pendingApprovalsByBot.get(b.id) ?? 0) +
+				(pendingProposalsByBot.get(b.id) ?? 0) +
+				(pendingExecutiveByBot.get(b.id) ?? 0);
+			const aUnread = Math.max(unreadCounts[`bot:${a.id}`] ?? 0, unreadBriefingsByBot.get(a.id) ?? 0);
+			const bUnread = Math.max(unreadCounts[`bot:${b.id}`] ?? 0, unreadBriefingsByBot.get(b.id) ?? 0);
 			const aWorking = activeRunBotIds.has(a.id) || a.status === "provisioning";
 			const bWorking = activeRunBotIds.has(b.id) || b.status === "provisioning";
 			const aFailed = Boolean(failedRunByBot.get(a.id) || failedAttention[`bot:${a.id}`]);
@@ -646,6 +702,8 @@ export function BotRosterSidebar({
 		activeQuery,
 		pendingApprovalsByBot,
 		pendingProposalsByBot,
+		pendingExecutiveByBot,
+		unreadBriefingsByBot,
 		unreadCounts,
 		activeRunBotIds,
 		failedRunByBot,
@@ -725,9 +783,11 @@ export function BotRosterSidebar({
 	const renderBotRow = (bot: BotProfile, tierKind: "chief" | "sub") => {
 		const selected = effectiveTarget?.kind === "bot" && effectiveTarget.id === bot.id;
 		const targetKey = `bot:${bot.id}`;
-		const unread = unreadCounts[targetKey] ?? 0;
+		const unread = Math.max(unreadCounts[targetKey] ?? 0, unreadBriefingsByBot.get(bot.id) ?? 0);
 		const pendingCount = pendingApprovalsByBot.get(bot.id) ?? 0;
 		const pendingProposals = pendingProposalsByBot.get(bot.id) ?? 0;
+		const pendingExecutive = pendingExecutiveByBot.get(bot.id) ?? 0;
+		const hasPendingExecutiveAttention = pendingExecutive > 0;
 		const logErrors = unreadLogErrorsByBot[bot.id] ?? 0;
 		const working = activeRunBotIds.has(bot.id) || bot.status === "provisioning";
 		const failedRun = failedRunByBot.get(bot.id);
@@ -735,7 +795,7 @@ export function BotRosterSidebar({
 		const { tier, avatarState } = computeBotAttention(
 			bot,
 			computers[bot.id],
-			pendingCount + pendingProposals,
+			pendingCount + pendingProposals + pendingExecutive,
 			unread,
 			working,
 			hasFailed,
@@ -743,13 +803,14 @@ export function BotRosterSidebar({
 		const phrase = workingPhrases[bot.id];
 		const botMsgs = messagesByBot[bot.id];
 		const summary = targetSummaries[targetKey];
-		const lastSnippet = latestPreviewText(botMsgs) ?? summary?.lastPreview ?? null;
-		const lastMsgAt =
-			Math.max(
-				botMsgs && botMsgs.length > 0 ? (botMsgs[botMsgs.length - 1]?.createdAt ?? 0) : 0,
-				summary?.lastMessageAt ?? 0,
-				latestRunAtByBot.get(bot.id) ?? 0,
-			) || undefined;
+		const lastBotMsgAt = botMsgs && botMsgs.length > 0 ? (botMsgs[botMsgs.length - 1]?.createdAt ?? 0) : 0;
+		const summaryAt = summary?.lastMessageAt ?? 0;
+		const msgSnippet = latestPreviewText(botMsgs);
+		const lastSnippet =
+			summary?.lastPreview && summaryAt > lastBotMsgAt
+				? summary.lastPreview
+				: (msgSnippet ?? summary?.lastPreview ?? null);
+		const lastMsgAt = Math.max(lastBotMsgAt, summaryAt, latestRunAtByBot.get(bot.id) ?? 0) || undefined;
 		const errorSubtitle = !working ? failedRun?.error || failedAttention[targetKey] || null : null;
 		const subtitle = working
 			? (displayPrefs.showToolSteps ? phrase : undefined) || t("bots.thinking")
@@ -765,6 +826,7 @@ export function BotRosterSidebar({
 				unread={unread}
 				pendingCount={pendingCount}
 				pendingProposals={pendingProposals}
+				hasPendingExecutiveAttention={hasPendingExecutiveAttention}
 				logErrors={logErrors}
 				working={working}
 				tier={tier}

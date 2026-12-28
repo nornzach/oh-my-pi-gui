@@ -30,8 +30,10 @@ if (role === "supervisor") {
 		fs.mkdirSync(nativeDataDir, { recursive: true, mode: 0o700 });
 	}
 	const defaultDbPath = hostBackend === "native" ? path.join(nativeDataDir, "bot-host.db") : "/data/bot-host.db";
-	const store = new BotStore(process.env.OMP_BOT_DB?.trim() || defaultDbPath);
-	store.ensureChiefBot();
+	const dbPath = process.env.OMP_BOT_DB?.trim() || defaultDbPath;
+	const store = new BotStore(dbPath);
+	const chief = store.ensureChiefBot();
+	store.syncChiefExecutiveRoutines(chief.id, store.getExecutiveSettings());
 	const nativeSupervisor =
 		hostBackend === "native"
 			? new NativeHostSupervisor({
@@ -52,6 +54,8 @@ if (role === "supervisor") {
 		hostBackend,
 		hostPlatform: process.platform,
 		forkOmpRpcSupported: hostBackend !== "native",
+		dataDir: hostBackend === "native" ? nativeDataDir : path.dirname(dbPath),
+		...(nativeSupervisor ? { agentDir: nativeSupervisor.agentDir } : {}),
 	});
 	const scheduler = new RoutineScheduler(
 		store,
@@ -67,12 +71,14 @@ if (role === "supervisor") {
 				events.emit({ type: "log", botId: checkBack.botId, level: "error", message: String(error) });
 			});
 		},
+		() => runtime.runPeriodicMaintenance(),
 	);
 	const server = new BotHostServer(store, runtime);
 	const port = parsePort(process.env.OMP_BOT_PORT, hostBackend === "native" ? 18780 : 8080);
 	// Native host defaults to loopback (127.0.0.1) unless OMP_BOT_HOST explicitly binds an interface (e.g. 0.0.0.0 in direct mode).
 	const hostname = process.env.OMP_BOT_HOST?.trim() || (hostBackend === "native" ? "127.0.0.1" : "0.0.0.0");
 	const botsToDrain = runtime.reconcileState();
+	void runtime.ensureBrainReady().catch(() => undefined);
 	server.start(port, hostname);
 	scheduler.start();
 	console.log(

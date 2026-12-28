@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import { isValidVaultKeyName } from "../../shared/bot-core/secret-vault";
 import type { RpcChunkFrame } from "../../shared/rpc-types";
 import { ChunkReassembler } from "../rpc-bridge";
 import type {
@@ -20,7 +21,10 @@ export interface ExecInitMessage {
 	computerEnabled?: boolean;
 	computerTakeover?: BotComputerTakeover;
 	crossInstance?: boolean;
+	extraEnv?: Record<string, string>;
 }
+
+const MAX_EXEC_EXTRA_ENV_ENTRIES = 64;
 
 export const MAX_JSON_BODY_BYTES = 1024 * 1024;
 export const MAX_MESSAGE_JSON_BODY_BYTES = 16 * 1024 * 1024;
@@ -42,7 +46,21 @@ export const BOT_EVENT_FILTER_TYPES = [
 	"auto_compaction_start",
 	"auto_compaction_end",
 	"todo_reminder",
+	"goal_updated",
+	"loop_updated",
+	"loop_mode_update",
+	"advisor_catchup_start",
+	"advisor_catchup_end",
+	"advisor_yielded",
+	"subagent_lifecycle",
+	"subagent_progress",
+	"todo_updated",
+	"notice",
 ] as const;
+
+export function isSessionSettledFrame(frame: unknown): frame is { type: "session_settled" } {
+	return typeof frame === "object" && frame !== null && "type" in frame && frame.type === "session_settled";
+}
 
 export function timingSafeTokenEqual(a: string, b: string): boolean {
 	if (!a || !b) return false;
@@ -167,6 +185,7 @@ export interface BotHostSupervisor {
 		routineToken: string,
 		onMessage: (frame: unknown) => void,
 		onClose: () => void,
+		extraEnv?: Record<string, string>,
 	): Promise<ExecSession>;
 	resetSessions?(botId: string): Promise<void>;
 	extractWorkspaceArchive?(botId: string, tarGzBase64: string): Promise<void>;
@@ -418,9 +437,23 @@ export class SupervisorClient implements BotHostSupervisor {
 		routineToken: string,
 		onMessage: (frame: unknown) => void,
 		onClose: () => void,
+		extraEnv?: Record<string, string>,
 	): Promise<ExecSession> {
 		const url = new URL(`${this.#baseUrl.replace(/^http/, "ws")}/exec`);
 		url.searchParams.set("container", `omp-bot-${bot.id}`);
+		let safeExtraEnv: Record<string, string> | undefined;
+		if (extraEnv) {
+			const filtered: Record<string, string> = {};
+			let count = 0;
+			for (const [key, val] of Object.entries(extraEnv)) {
+				if (count >= MAX_EXEC_EXTRA_ENV_ENTRIES) break;
+				if (isValidVaultKeyName(key) && typeof val === "string" && !val.includes("\0")) {
+					filtered[key] = val;
+					count += 1;
+				}
+			}
+			if (count > 0) safeExtraEnv = filtered;
+		}
 		const initMessage: ExecInitMessage = {
 			type: "exec_init",
 			...(bot.model ? { model: bot.model } : {}),
@@ -430,6 +463,7 @@ export class SupervisorClient implements BotHostSupervisor {
 			...(bot.computerEnabled !== undefined ? { computerEnabled: bot.computerEnabled } : {}),
 			...(bot.computerTakeover ? { computerTakeover: bot.computerTakeover } : {}),
 			...(bot.crossInstance !== undefined ? { crossInstance: bot.crossInstance } : {}),
+			...(safeExtraEnv ? { extraEnv: safeExtraEnv } : {}),
 		};
 		const BunWebSocket = WebSocket as unknown as new (
 			url: string | URL,
@@ -465,6 +499,12 @@ export class SupervisorClient implements BotHostSupervisor {
 				captureErrorLog(frame);
 				// Always forward log frames immediately (even pre-negotiation) so boot crash stderr is never dropped.
 				onMessage(frame);
+				return;
+			}
+			if (isSessionSettledFrame(frame)) {
+				// Always surface session_settled cleanly so multi-turn goal/loop/advisor runs settle deterministically.
+				if (negotiated) onMessage(frame);
+				else pending.push(frame);
 				return;
 			}
 			if (typeof frame === "object" && frame !== null && "type" in frame && frame.type === "ready" && !readySeen) {

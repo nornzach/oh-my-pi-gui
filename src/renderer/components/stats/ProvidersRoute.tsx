@@ -7,6 +7,8 @@ import { useCallback, useEffect, useMemo } from "react";
 import { Bar, Pie } from "react-chartjs-2";
 import { baseChartOptions, formatUsd, getChartColors, useThemeRevision } from "../../lib/chart";
 import "../../lib/chart";
+import type { BotUsageRunRecord } from "../../../shared/bot-protocol";
+import { mergeProvidersData, type StatsSourceScope } from "../../../shared/bot-stats-merge";
 import type { ProviderRow, ProvidersData, ProviderWindowsData, WindowInsight } from "../../../shared/stats-types";
 import { useStats } from "../../hooks/use-stats";
 import { useT } from "../../lib/i18n";
@@ -22,7 +24,27 @@ import {
 	safeTps,
 } from "./shared";
 
-export function ProvidersRoute({ range, refreshKey }: { range: StatsRange; refreshKey: number }) {
+const EMPTY_BOT_RUNS: readonly BotUsageRunRecord[] = [];
+
+export function ProvidersRoute({
+	range,
+	refreshKey,
+	scope = "all",
+	botRuns = EMPTY_BOT_RUNS,
+	botLoading = false,
+	remoteReachable = true,
+	hasRemoteConfigured = false,
+	onRefetchBots,
+}: {
+	range: StatsRange;
+	refreshKey: number;
+	scope?: StatsSourceScope;
+	botRuns?: readonly BotUsageRunRecord[];
+	botLoading?: boolean;
+	remoteReachable?: boolean;
+	hasRemoteConfigured?: boolean;
+	onRefetchBots?: () => void;
+}) {
 	const t = useT();
 	const themeRevision = useThemeRevision();
 	const params = useMemo(() => ({ range }), [range]);
@@ -38,8 +60,9 @@ export function ProvidersRoute({ range, refreshKey }: { range: StatsRange; refre
 		if (refreshKey > 0) refetchAll();
 	}, [refreshKey, refetchAll]);
 
-	const stats = data;
-	const windowInsights = windows.data?.windowInsights ?? [];
+	const botOnly = scope === "local-bots" || scope === "remote-bots";
+	const stats = useMemo(() => mergeProvidersData(data, botRuns, range, scope), [botRuns, data, range, scope]);
+	const windowInsights = botOnly ? [] : (windows.data?.windowInsights ?? []);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: themeRevision triggers re-reading root CSS vars on theme change
 	const colors = useMemo(() => getChartColors(), [themeRevision]);
 
@@ -177,13 +200,32 @@ export function ProvidersRoute({ range, refreshKey }: { range: StatsRange; refre
 		};
 	}, [themeRevision]);
 
+	const hasMatchingRows = providers.length > 0;
+	const routeError = botOnly
+		? scope === "remote-bots" && !botLoading && hasRemoteConfigured && !remoteReachable && !hasMatchingRows
+			? t("stats.remoteUnreachable")
+			: null
+		: error;
+	const routeLoading = botOnly
+		? botLoading && botRuns.length === 0
+		: isLoading && data === null && (botLoading || botRuns.length === 0);
+	const handleRetry = () => {
+		if (botOnly) {
+			if (onRefetchBots) onRefetchBots();
+			else refetchAll();
+			return;
+		}
+		refetchAll();
+		if (scope === "all") onRefetchBots?.();
+	};
+
 	return (
 		<RouteFrame
-			hasData={data !== null}
-			empty={providers.length === 0}
-			error={error}
-			loading={isLoading}
-			onRetry={refetchAll}
+			hasData={botOnly ? hasMatchingRows : stats !== null}
+			empty={!hasMatchingRows}
+			error={routeError}
+			loading={routeLoading}
+			onRetry={handleRetry}
 		>
 			<div className="grid gap-3 xl:grid-cols-2">
 				<div>

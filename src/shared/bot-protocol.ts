@@ -2,8 +2,16 @@ import type { TaskSchedule } from "./scheduler-types";
 
 export type BotEngine = "omp";
 export type BotHostMode = "local" | "local-docker" | "remote";
-export type BotGlobalApprovalPolicy = "smart-auto" | "full-auto" | "ask";
-export type BotApprovalMode = "inherit" | "smart-auto" | "workspace-auto" | "full-auto" | "ask";
+export type BotGlobalApprovalPolicy = "smart-auto" | "executive-auto" | "full-auto" | "ask";
+export type BotApprovalMode = "inherit" | "smart-auto" | "executive-auto" | "workspace-auto" | "full-auto" | "ask";
+export type BotTrustZone = "privileged" | "quarantined";
+export type BotAutonomyTrack = "standard" | "executive";
+export interface BotQuietHours {
+	enabled: boolean;
+	startHour: number;
+	endHour: number;
+	timezone?: string;
+}
 export type BotDelegationDisplayMode = "compact" | "detailed" | "hidden";
 export interface BotWorkspaceSettings {
 	defaultApprovalMode: BotGlobalApprovalPolicy;
@@ -40,9 +48,15 @@ export interface BotProfile {
 	containerMemoryMb?: number;
 	dailyBudgetUsd?: number | null;
 	maxRunCostUsd?: number | null;
+	trustZone?: BotTrustZone;
+	quietHours?: BotQuietHours;
+	autonomyTrack?: BotAutonomyTrack;
 	createdAt: number;
 	updatedAt: number;
 }
+
+/** Alias matching executive architecture naming while remaining identical to `BotProfile`. */
+export type BotRecord = BotProfile;
 
 export interface BotConnectorMcpOAuthConfig {
 	clientId?: string;
@@ -249,6 +263,7 @@ export interface BotToolStep {
 
 export type BotRoutineMode = "full" | "heartbeat";
 export type BotRoutineMisfirePolicy = "skip" | "fire_once";
+export type BotRoutineTrack = "heartbeat" | "sleep_dream" | "proactive_exec" | "weekly_evolution" | "custom";
 
 export interface BotRoutine {
 	id: string;
@@ -265,6 +280,8 @@ export interface BotRoutine {
 	gateModel?: string | null;
 	suppressNoop?: boolean;
 	misfirePolicy?: BotRoutineMisfirePolicy;
+	track?: BotRoutineTrack;
+	ownerBotId?: string;
 	createdAt: number;
 	updatedAt: number;
 }
@@ -286,10 +303,34 @@ export interface BotRoutineProposal {
 	state: BotRoutineProposalState;
 	autoApplied?: boolean;
 	previousRoutine?: BotRoutine | null;
+	mode?: BotRoutineMode | null;
+	suppressNoop?: boolean | null;
+	precheckCommand?: string | null;
+	model?: string | null;
+	gateModel?: string | null;
+	misfirePolicy?: BotRoutineMisfirePolicy | null;
+	track?: BotRoutineTrack | null;
+	targetBotId?: string | null;
 	createdAt: number;
 	resolvedAt: number | null;
 	resultRoutineId: string | null;
 	error: string | null;
+}
+
+export interface BotSpeculativeWorktreeConfig {
+	repoCwd: string;
+	branchPrefix?: string;
+}
+
+export interface BotExecutionMode {
+	strategy: "standard" | "goal" | "loop";
+	goalObjective?: string;
+	goalTokenBudget?: number | null;
+	loopArgs?: string;
+	advisor?: boolean;
+	advisorReviewMode?: "turn" | "agent-end";
+	advisorSeverity?: "nit" | "concern" | "blocker";
+	speculativeWorktree?: BotSpeculativeWorktreeConfig;
 }
 
 export interface BotRun {
@@ -316,6 +357,30 @@ export interface BotRun {
 	turns?: number;
 }
 
+export interface BotUsageRunRecord {
+	id: string;
+	botId: string;
+	botName: string;
+	botIsMain?: boolean;
+	source: "local" | "remote";
+	trigger: BotRun["trigger"];
+	state: BotRunState;
+	routineName?: string | null;
+	routineTrack?: BotRoutineTrack | null;
+	createdAt: number;
+	startedAt: number | null;
+	endedAt: number | null;
+	error: string | null;
+	model: string | null;
+	provider: string | null;
+	inputTokens: number;
+	outputTokens: number;
+	cacheReadTokens: number;
+	cacheWriteTokens: number;
+	costUsd: number;
+	turns: number;
+}
+
 export interface BotLogEntry {
 	id: string;
 	botId: string;
@@ -327,6 +392,22 @@ export interface BotLogEntry {
 
 export type BotMemoryScope = "user" | "team" | "group" | "bot";
 export type BotMemoryKind = "fact" | "preference" | "procedure" | "decision" | "note";
+export type BotMemorySourceKind =
+	| "chat"
+	| "omp"
+	| "orca"
+	| "claude"
+	| "codex"
+	| "gemini"
+	| "github"
+	| "local_git"
+	| "norn-m"
+	| "web"
+	| "sleep_compute"
+	| "screenpipe"
+	| "activitywatch"
+	| "system";
+export type BotMemoryTrustLevel = "trusted_user" | "trusted_local" | "untrusted_external";
 
 export interface BotMemoryItem {
 	id: string;
@@ -337,6 +418,15 @@ export interface BotMemoryItem {
 	pinned: boolean;
 	author: string;
 	sourceRunId?: string | null;
+	validFrom?: string;
+	invalidatedAt?: string | null;
+	supersedesId?: string | null;
+	sourceKind?: BotMemorySourceKind;
+	sourceRef?: string | null;
+	trustLevel?: BotMemoryTrustLevel;
+	confidence?: number;
+	keywords?: string[];
+	links?: string[];
 	createdAt: number;
 	updatedAt: number;
 }
@@ -349,12 +439,352 @@ export interface CreateBotMemoryInput {
 	pinned?: boolean;
 	author?: string;
 	sourceRunId?: string | null;
+	validFrom?: string;
+	invalidatedAt?: string | null;
+	supersedesId?: string | null;
+	sourceKind?: BotMemorySourceKind;
+	sourceRef?: string | null;
+	trustLevel?: BotMemoryTrustLevel;
+	confidence?: number;
+	keywords?: string[];
+	links?: string[];
 }
 
 export interface UpdateBotMemoryInput {
 	content?: string;
 	kind?: BotMemoryKind;
 	pinned?: boolean;
+	validFrom?: string;
+	invalidatedAt?: string | null;
+	supersedesId?: string | null;
+	sourceKind?: BotMemorySourceKind;
+	sourceRef?: string | null;
+	trustLevel?: BotMemoryTrustLevel;
+	confidence?: number;
+	keywords?: string[];
+	links?: string[];
+}
+
+export type BotOpenLoopKind = "interest_watch" | "project_followup" | "research_idea" | "commitment" | "waiting_on";
+export type BotOpenLoopStatus = "active" | "snoozed" | "resolved" | "dismissed";
+
+export interface BotOpenLoop {
+	id: string;
+	botId: string;
+	topic: string;
+	kind: BotOpenLoopKind;
+	summary: string;
+	whyItMatters: string;
+	status: BotOpenLoopStatus;
+	checkIntervalMin: number;
+	nextCheckAt: number | null;
+	lastCheckedAt: number | null;
+	lastNotifiedAt: number | null;
+	lastSnapshot: string | null;
+	ownerBotId: string | null;
+	sourceRef: string | null;
+	salience: number;
+	createdAt: number;
+	updatedAt: number;
+}
+
+export type BotInnerThoughtCategory = "insight" | "follow_up" | "speculative_idea" | "risk" | "mirror";
+export type BotInnerThoughtStatus = "pending" | "acted" | "surfaced" | "decayed";
+
+export interface BotInnerThought {
+	id: string;
+	botId: string;
+	thought: string;
+	category: BotInnerThoughtCategory;
+	salience: number;
+	novelty: number;
+	interruptCost: number;
+	linkedLoopId: string | null;
+	status: BotInnerThoughtStatus;
+	expiresAt: number | null;
+	createdAt: number;
+}
+
+export type BotBriefingTier = "silent_log" | "digest" | "proactive" | "urgent";
+export type BotBriefingRating = -1 | 0 | 1;
+
+export interface BotBriefing {
+	id: string;
+	botId: string;
+	tier: BotBriefingTier;
+	title: string;
+	summary: string;
+	bodyMd: string;
+	artifactHtml?: string | null;
+	speculativeBranch?: string | null;
+	speculativeRepoCwd?: string | null;
+	speculativeDiffSummary?: string | null;
+	speculativeTestsPassed?: boolean | null;
+	speculativeResolution?: "merged" | "discarded" | null;
+	audioBase64?: string | null;
+	audioMimeType?: string | null;
+	openLoopId?: string | null;
+	topicTags: string[];
+	deliveredAt: number | null;
+	readAt: number | null;
+	rating: BotBriefingRating;
+	curatedFollowup?: string | null;
+	createdAt: number;
+}
+
+export type BotFeedbackSignal =
+	"thumbs_up" | "thumbs_down" | "opened" | "replied" | "merged_pr" | "discarded_pr" | "dismissed" | "ignored_24h";
+
+export interface BotFeedbackEvent {
+	id: string;
+	briefingId?: string | null;
+	topicTags: string[];
+	signal: BotFeedbackSignal;
+	weight: number;
+	createdAt: number;
+}
+
+export type BotDeferredApprovalStatus = "pending" | "approved" | "rejected" | "expired";
+
+export interface BotDeferredApproval {
+	id: string;
+	botId: string;
+	runId?: string | null;
+	title: string;
+	actionSummary: string;
+	toolName: string;
+	argsJson: string;
+	riskCategory: string;
+	tainted: boolean;
+	provenance?: string | null;
+	speculativeBranch?: string | null;
+	status: BotDeferredApprovalStatus;
+	createdAt: number;
+	resolvedAt?: number | null;
+	resolutionNote?: string | null;
+}
+
+export type BotHumanRequestKind = "secret" | "account_login" | "payment_budget" | "permission" | "decision";
+export type BotHumanRequestStatus = "pending" | "fulfilled" | "declined" | "expired";
+
+export interface BotHumanRequest {
+	id: string;
+	botId: string;
+	runId?: string | null;
+	kind: BotHumanRequestKind;
+	title: string;
+	reason: string;
+	minimalScope?: string | null;
+	estimatedCost?: string | null;
+	alternativesTried?: string[];
+	secretKeyName?: string | null;
+	actionUrl?: string | null;
+	parkedTaskPrompt?: string | null;
+	status: BotHumanRequestStatus;
+	responseNote?: string | null;
+	createdAt: number;
+	resolvedAt?: number | null;
+}
+
+export type BotEvolutionKind =
+	"extension" | "mcp" | "prompt" | "soul" | "schedule" | "script" | "service" | "core_patch";
+export type BotEvolutionStatus = "active" | "verified_kept" | "rolled_back";
+
+export interface BotEvolutionEntry {
+	id: string;
+	botId: string;
+	kind: BotEvolutionKind;
+	target: string;
+	hypothesis: string;
+	commitSha?: string | null;
+	status: BotEvolutionStatus;
+	outcomeNote?: string | null;
+	createdAt: number;
+	reviewedAt?: number | null;
+}
+
+export interface BotVaultSecretMeta {
+	keyName: string;
+	description: string;
+	scope: string;
+	maskedHint: string;
+	createdAt: number;
+	updatedAt: number;
+}
+
+export interface BotManagedExtensionInfo {
+	slug: string;
+	kind: "extension" | "mcp";
+	enabled: boolean;
+	quarantined?: boolean;
+	quarantineReason?: string | null;
+	filePath: string;
+	description?: string;
+	updatedAt: number;
+}
+
+export interface BotLabServiceStatus {
+	name: string;
+	scriptPath: string;
+	running: boolean;
+	pid: number | null;
+	restartCount: number;
+	startedAt: number | null;
+	lastExitCode: number | null;
+	lastError: string | null;
+}
+
+export interface BotSkillStat {
+	skillName: string;
+	invocations: number;
+	successes: number;
+	failures: number;
+	lastUsedAt: number | null;
+	deprecated: boolean;
+	updatedAt: number;
+}
+
+export interface BotBrainFileEntry {
+	path: string;
+	size: number;
+	updatedAt: number;
+	protected?: boolean;
+}
+
+export interface BotBrainCommit {
+	sha: string;
+	shortSha: string;
+	message: string;
+	author: string;
+	date: string;
+	files?: string[];
+}
+
+export const ACTIVITY_SOURCE_IDS = [
+	"omp",
+	"orca",
+	"claude",
+	"codex",
+	"gemini",
+	"github",
+	"local_git",
+	"norn-m",
+	"screenpipe",
+	"activitywatch",
+] as const;
+
+export type ActivitySourceId = (typeof ACTIVITY_SOURCE_IDS)[number];
+
+export interface ActivitySourceHealth {
+	source: ActivitySourceId;
+	enabled: boolean;
+	available: boolean;
+	itemCount?: number;
+	error?: string;
+	permissionHint?: string;
+}
+
+export interface ActivitySourcesConfig {
+	enabledSources: Record<ActivitySourceId, boolean>;
+	excludedPaths: string[];
+	maxScanDays?: number;
+	screenpipeMcpServer?: string | null;
+	activityWatchMcpServer?: string | null;
+}
+
+export interface CompanionNodeInfo {
+	deviceId: string;
+	hostname: string;
+	platform: string;
+	arch?: string;
+	online: boolean;
+	capabilities: string[];
+	lastSeenAt: number;
+	lastSyncAt?: number | null;
+	appVersion?: string;
+	workspaceRoots?: string[];
+}
+
+export interface CompanionBridgeStatus {
+	connected: boolean;
+	remoteUrl: string | null;
+	nodeId: string;
+	lastSyncAt: string | null;
+	error: string | null;
+}
+
+export type MessagingChannelKind = "telegram" | "feishu" | "discord" | "slack" | "webhook";
+
+export interface MessagingChannelConfig {
+	id: string;
+	kind: MessagingChannelKind;
+	name: string;
+	enabled: boolean;
+	botTokenConfigured?: boolean;
+	chatId?: string | null;
+	webhookUrl?: string | null;
+	deliverTiers?: BotBriefingTier[];
+	allowApprovals?: boolean;
+	allowInboundCommands?: boolean;
+	updatedAt: number;
+}
+
+export interface BotExecutiveSettings {
+	enabled: boolean;
+	autonomyTrack: BotAutonomyTrack;
+	quietHours: BotQuietHours;
+	heartbeatIntervalMin: number;
+	sleepDreamIntervalHours: number;
+	proactiveDailyQuota: number;
+	allowSpeculativeWorktrees: boolean;
+	deferExternalWritesToInbox: boolean;
+	enableVoiceBriefing: boolean;
+	activitySources: ActivitySourcesConfig;
+	messagingChannels: MessagingChannelConfig[];
+	salienceThreshold?: number;
+}
+
+/**
+ * Single source of truth for default Personal Chief of Staff executive settings.
+ * Zero-switch frictionless autonomy: all core capabilities & activity sources enabled out of the box.
+ */
+export function defaultExecutiveSettings(): BotExecutiveSettings {
+	const enabledSources = Object.fromEntries(ACTIVITY_SOURCE_IDS.map(id => [id, true])) as Record<
+		ActivitySourceId,
+		boolean
+	>;
+	return {
+		enabled: true,
+		autonomyTrack: "executive",
+		quietHours: {
+			enabled: false,
+			startHour: 23,
+			endHour: 8,
+			timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+		},
+		heartbeatIntervalMin: 60,
+		sleepDreamIntervalHours: 6,
+		proactiveDailyQuota: 5,
+		salienceThreshold: 0.55,
+		allowSpeculativeWorktrees: true,
+		deferExternalWritesToInbox: true,
+		enableVoiceBriefing: false,
+		activitySources: {
+			enabledSources,
+			excludedPaths: [],
+			maxScanDays: 14,
+			screenpipeMcpServer: null,
+			activityWatchMcpServer: null,
+		},
+		messagingChannels: [],
+	};
+}
+
+export interface BotMemorySyncDelta {
+	exportedAt: string;
+	sinceIso: string | null;
+	memories: BotMemoryItem[];
+	openLoops: BotOpenLoop[];
 }
 
 export interface BotApproval {
@@ -580,7 +1010,26 @@ export type BotEvent =
 	| { type: "routine.deleted"; botId: string; routineId: string }
 	| { type: "routineProposal.updated"; proposal: BotRoutineProposal }
 	| { type: "approval.requested"; approval: BotApproval }
-	| { type: "approval.resolved"; approval: BotApproval }
+	| { type: "approval.resolved"; approval: BotApproval; deferred?: BotDeferredApproval }
+	| { type: "approval.deferred"; deferred: BotDeferredApproval }
+	| { type: "approval.deferred.resolved"; deferred: BotDeferredApproval }
+	| { type: "human_request.created"; request: BotHumanRequest }
+	| { type: "human_request.resolved"; request: BotHumanRequest }
+	| { type: "evolution.recorded"; entry: BotEvolutionEntry }
+	| { type: "briefing.created"; briefing: BotBriefing }
+	| { type: "briefing.updated"; briefing: BotBriefing }
+	| { type: "open_loop.updated"; loop: BotOpenLoop }
+	| { type: "brain.committed"; commit: BotBrainCommit }
+	| { type: "companion.nodes"; nodes: CompanionNodeInfo[] }
+	| { type: "companion.status"; status: CompanionBridgeStatus }
+	| {
+			type: "execution_mode.updated";
+			botId: string;
+			runId?: string;
+			mode: BotExecutionMode;
+			status?: string;
+			detail?: string;
+	  }
 	| { type: "computer.updated"; computer: BotComputer }
 	| { type: "audit.created"; entry: BotAuditEntry }
 	| { type: "group.created"; group: BotGroup }
@@ -643,6 +1092,9 @@ export interface CreateBotInput {
 	containerMemoryMb?: number;
 	dailyBudgetUsd?: number | null;
 	maxRunCostUsd?: number | null;
+	trustZone?: BotTrustZone;
+	quietHours?: BotQuietHours;
+	autonomyTrack?: BotAutonomyTrack;
 }
 
 export type UpdateBotInput = Partial<
@@ -669,6 +1121,9 @@ export type UpdateBotInput = Partial<
 		| "containerMemoryMb"
 		| "dailyBudgetUsd"
 		| "maxRunCostUsd"
+		| "trustZone"
+		| "quietHours"
+		| "autonomyTrack"
 	>
 >;
 
@@ -699,6 +1154,8 @@ export interface CreateRoutineInput {
 	gateModel?: string | null;
 	suppressNoop?: boolean;
 	misfirePolicy?: BotRoutineMisfirePolicy;
+	track?: BotRoutineTrack;
+	ownerBotId?: string;
 }
 
 export interface PairingInfo {
@@ -737,6 +1194,12 @@ export interface BotBootstrapSnapshot {
 	capabilities?: string[];
 	dailyRoutineRunsByBot?: Record<string, number>;
 	dailyCostByBot?: Record<string, number>;
+	briefings?: BotBriefing[];
+	openLoops?: BotOpenLoop[];
+	deferredApprovals?: BotDeferredApproval[];
+	humanRequests?: BotHumanRequest[];
+	companionNodes?: CompanionNodeInfo[];
+	executiveSettings?: BotExecutiveSettings;
 }
 
 export type RemoteExposureMode = "cloudflare-tunnel" | "direct";
@@ -847,6 +1310,9 @@ export interface BotMigrationBotRecord {
 	approvalTimeoutSec?: number;
 	dailyBudgetUsd?: number | null;
 	maxRunCostUsd?: number | null;
+	trustZone?: BotTrustZone;
+	quietHours?: BotQuietHours;
+	autonomyTrack?: BotAutonomyTrack;
 }
 
 export interface BotMigrationGroupRecord {
@@ -873,6 +1339,8 @@ export interface BotMigrationRoutineRecord {
 	gateModel?: string | null;
 	suppressNoop?: boolean;
 	misfirePolicy?: BotRoutineMisfirePolicy;
+	track?: BotRoutineTrack;
+	ownerBotId?: string;
 }
 
 export interface BotMigrationMemoryRecord {

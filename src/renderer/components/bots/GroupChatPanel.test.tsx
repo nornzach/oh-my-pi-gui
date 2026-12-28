@@ -882,4 +882,37 @@ describe("GroupChatPanel audit & regression fixes", () => {
 		expect(textarea.value).toBe("Second group ping + follow-up");
 		expect(el.querySelector("[data-bot-action-error]")).toBeNull();
 	});
+
+	it("sends /memory prompt directly in group chat instead of opening a drawer (P0-7a)", async () => {
+		const sendGroupMessage = vi.fn(async () => {});
+		const onOpenDrawer = vi.fn();
+		useBotHostStore.setState({
+			bots: [chief, ops],
+			groups: [baseGroup],
+			groupMessagesLoaded: { [baseGroup.id]: true },
+			groupMessages: { [baseGroup.id]: [] },
+			listSkills: vi.fn(async () => []),
+			sendGroupMessage,
+		});
+
+		const el = mount(<GroupChatPanel group={baseGroup} onOpenDrawer={onOpenDrawer} />);
+		const textarea = el.querySelector("textarea") as HTMLTextAreaElement;
+		setTextareaValue(textarea, "/mem");
+
+		const memoryOpt = Array.from(el.querySelectorAll<HTMLButtonElement>('[role="option"]')).find(opt =>
+			opt.textContent?.includes("/memory"),
+		);
+		expect(memoryOpt).toBeDefined();
+
+		await act(async () => {
+			memoryOpt?.click();
+			await Promise.resolve();
+		});
+
+		expect(onOpenDrawer).not.toHaveBeenCalled();
+		expect(sendGroupMessage).toHaveBeenCalledWith(
+			baseGroup.id,
+			"What do you currently remember about me and my preferences?",
+		);
+	});
 });

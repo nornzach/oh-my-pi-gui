@@ -24,6 +24,8 @@ Source-verified against omp codebase (2026-08-01 audit).
 | 22 | [Felt Quality](./22-felt-quality.md) | 对话流畅、session 切换、色彩合同、动效尺、Chrome 去重 |
 | 23 | [Scheduled Tasks](./23-scheduled-tasks.md) | Tasks from agent conversations: scheduler in main, headless run sidecars, structured reports, verification, review queue, insights; §14 as built |
 | 24 | [Agents View](./24-agents-view.md) | Issue #23: a docked Agents drawer tab, working-first roster that keeps the spawn tree, rich subagent transcripts reusing the main renderers, frame coalescing; a layered visual contract with a light/dark prototype in `mockups/` |
+| 25 | [Chief of Staff Bot](./25-chief-of-staff-bot.md) | 双轨自进化超级主 Bot：Git 透明大脑 (`SOUL.md`/`USER.md`/`MEMORY.md`)、Sleep-Time 预推演、双时间轴+A-MEM 融合记忆、全源感知 (OMP/Orca/Claude/Codex/GitHub/norn-m)、Goal/Loop/Advisor 编排与影子分支预执行、CaMeL 防注入隔离、远程↔本地多机伴侣桥、Pulse 晨报与全渠道触达 |
+| 26 | [Self-Evolving Autonomous Bot](./26-self-evolving-bot.md) | 六层真正自进化自治 Bot（L1–L6）：动态自写 Prompt 模块 (`prompts/*.md`)、BotLab 脚本与托管常驻服务空间、Canary 沙箱门禁 `self_extend` 热扩展与自愈 Watchdog、自组织 Swarm/调度拓扑、`request_human_help` + 加密 Secret Vault + 挂起自动续跑、投机式核心自修补 + Evolution Ledger 演化账本 |
 
 ## Key Decisions
 

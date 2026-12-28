@@ -6,6 +6,8 @@ import { useEffect, useMemo } from "react";
 import { Bar, Line } from "react-chartjs-2";
 import { baseChartOptions, bucketLabels, formatMs, formatUsd, getChartColors, useThemeRevision } from "../../lib/chart";
 import "../../lib/chart";
+import type { BotUsageRunRecord } from "../../../shared/bot-protocol";
+import { mergeModelsData, type StatsSourceScope } from "../../../shared/bot-stats-merge";
 import type { ModelRow, ModelsData } from "../../../shared/stats-types";
 import { useStats } from "../../hooks/use-stats";
 import { formatPercent } from "../../lib/format";
@@ -33,7 +35,27 @@ function modelSeriesLabel(row: ModelRow, rows: readonly ModelRow[]): string {
 	return duplicate ? `${row.model} (${row.provider})` : row.model;
 }
 
-export function ModelsRoute({ range, refreshKey }: { range: StatsRange; refreshKey: number }) {
+const EMPTY_BOT_RUNS: readonly BotUsageRunRecord[] = [];
+
+export function ModelsRoute({
+	range,
+	refreshKey,
+	scope = "all",
+	botRuns = EMPTY_BOT_RUNS,
+	botLoading = false,
+	remoteReachable = true,
+	hasRemoteConfigured = false,
+	onRefetchBots,
+}: {
+	range: StatsRange;
+	refreshKey: number;
+	scope?: StatsSourceScope;
+	botRuns?: readonly BotUsageRunRecord[];
+	botLoading?: boolean;
+	remoteReachable?: boolean;
+	hasRemoteConfigured?: boolean;
+	onRefetchBots?: () => void;
+}) {
 	const t = useT();
 	const themeRevision = useThemeRevision();
 	const params = useMemo(() => ({ range }), [range]);
@@ -43,7 +65,8 @@ export function ModelsRoute({ range, refreshKey }: { range: StatsRange; refreshK
 		if (refreshKey > 0) refetch();
 	}, [refreshKey, refetch]);
 
-	const stats = data;
+	const botOnly = scope === "local-bots" || scope === "remote-bots";
+	const stats = useMemo(() => mergeModelsData(data, botRuns, range, scope), [botRuns, data, range, scope]);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: themeRevision triggers re-reading root CSS vars on theme change
 	const colors = useMemo(() => getChartColors(), [themeRevision]);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: themeRevision triggers re-reading root CSS vars on theme change
@@ -177,27 +200,49 @@ export function ModelsRoute({ range, refreshKey }: { range: StatsRange; refreshK
 		};
 	}, [byModel, colors, stats]);
 
+	const hasMatchingRows = byModel.length > 0;
+	const showThroughputChart = !botOnly || (stats?.modelPerformanceSeries.length ?? 0) > 0;
+	const routeError = botOnly
+		? scope === "remote-bots" && !botLoading && hasRemoteConfigured && !remoteReachable && !hasMatchingRows
+			? t("stats.remoteUnreachable")
+			: null
+		: error;
+	const routeLoading = botOnly
+		? botLoading && botRuns.length === 0
+		: isLoading && data === null && (botLoading || botRuns.length === 0);
+	const handleRetry = () => {
+		if (botOnly) {
+			if (onRefetchBots) onRefetchBots();
+			else refetch();
+			return;
+		}
+		refetch();
+		if (scope === "all") onRefetchBots?.();
+	};
+
 	return (
 		<RouteFrame
-			hasData={data !== null}
-			empty={byModel.length === 0}
-			error={error}
-			loading={isLoading}
-			onRetry={refetch}
+			hasData={botOnly ? hasMatchingRows : stats !== null}
+			empty={!hasMatchingRows}
+			error={routeError}
+			loading={routeLoading}
+			onRetry={handleRetry}
 		>
-			<div className="grid gap-3 xl:grid-cols-2">
+			<div className={showThroughputChart ? "grid gap-3 xl:grid-cols-2" : "grid gap-3"}>
 				<div>
 					<SectionTitle>{t("stats.models.requestsByModel")}</SectionTitle>
 					<ChartBox height={230}>
 						<Bar data={usageChart} options={barOptions} />
 					</ChartBox>
 				</div>
-				<div>
-					<SectionTitle>{t("stats.models.throughput")}</SectionTitle>
-					<ChartBox height={230}>
-						<Line data={perfChart} options={lineOptions} />
-					</ChartBox>
-				</div>
+				{showThroughputChart && (
+					<div>
+						<SectionTitle>{t("stats.models.throughput")}</SectionTitle>
+						<ChartBox height={230}>
+							<Line data={perfChart} options={lineOptions} />
+						</ChartBox>
+					</div>
+				)}
 			</div>
 			<SectionTitle>{t("stats.models.allModels")}</SectionTitle>
 			<StatTable columns={columns} keyFor={row => `${row.provider}/${row.model}`} rows={byModel} />

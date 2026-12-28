@@ -1,7 +1,6 @@
 import {
 	Activity,
 	ArrowLeft,
-	Brain,
 	CalendarClock,
 	FolderOpen,
 	Monitor,
@@ -32,7 +31,6 @@ import { BotActivityPanel } from "./BotActivityPanel";
 import { BotChatPanel, type BotDrawerTab } from "./BotChatPanel";
 import { BotComputerPanel } from "./BotComputerPanel";
 import { BotConnectionBadge, BotConnectionBanner, botErrorMessage } from "./BotFeedback";
-import { BotMemoryPanel } from "./BotMemoryPanel";
 import { BotRosterSidebar } from "./BotRosterSidebar";
 import { BotSettingsPanel } from "./BotSettingsPanel";
 import type { BotDrawerFocus } from "./bot-chat-helpers";
@@ -56,6 +54,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 	const closeBots = useUiStore(s => s.closeBots);
 
 	const hostMode = useBotHostStore(s => s.hostMode);
+	const connection = useBotHostStore(s => s.connection);
 	const connectionState = useBotHostStore(s => s.connectionState);
 	const connected = useBotHostStore(s => s.connected);
 	const connecting = useBotHostStore(s => s.connecting);
@@ -69,6 +68,9 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 	const activeTarget = useBotHostStore(s => s.activeTarget);
 	const dismissedFailedRunIds = useBotHostStore(s => (active ? s.dismissedFailedRunIds : EMPTY_TRUE_MAP));
 	const restoreConnection = useBotHostStore(s => s.restoreConnection);
+	const loadBriefings = useBotHostStore(s => s.loadBriefings);
+	const loadDeferredApprovals = useBotHostStore(s => s.loadDeferredApprovals);
+	const loadHumanRequests = useBotHostStore(s => s.loadHumanRequests);
 	const clearActiveUnread = useBotHostStore(s => s.clearActiveUnread);
 	const resetBotSession = useBotHostStore(s => s.resetBotSession);
 	const cancelRun = useBotHostStore(s => s.cancelRun);
@@ -108,10 +110,9 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 
 	const openDrawer = useCallback(
 		(tab: BotDrawerTab | null, focus?: BotDrawerFocus) => {
-			const resolvedTab: BotDrawerTab | null = focus === "memory" ? "memory" : tab;
 			const apply = () => {
-				setDrawerTab(resolvedTab);
-				if (resolvedTab === "activity") {
+				setDrawerTab(tab);
+				if (tab === "activity") {
 					if (focus === "logs") {
 						setActivityInitialTab("logs");
 						setActivityLogsNonce(n => n + 1);
@@ -120,10 +121,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 					}
 				}
 			};
-			if (
-				(resolvedTab !== "settings" && settingsDirtyRef.current) ||
-				(resolvedTab !== "computer" && computerDirtyRef.current)
-			) {
+			if ((tab !== "settings" && settingsDirtyRef.current) || (tab !== "computer" && computerDirtyRef.current)) {
 				runWithUnsavedGuard(apply);
 				return;
 			}
@@ -133,11 +131,47 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 	);
 
 	const initialRestoreRanRef = useRef(false);
+	const executiveHydratedKeyRef = useRef<string | null>(null);
+	const executiveConnectionKey = `${hostMode}:${connection?.baseUrl ?? "local"}`;
+
+	useEffect(() => {
+		const unsubscribe = window.omp?.bots?.onOpenTarget?.(target => {
+			const state = useBotHostStore.getState();
+			const alreadySameTarget = state.activeTarget?.kind === target.kind && state.activeTarget?.id === target.id;
+			const apply = () => {
+				if (!alreadySameTarget) {
+					setActiveTarget({ kind: target.kind, id: target.id });
+				}
+				setDrawerTab(null);
+			};
+			if (settingsDirtyRef.current || computerDirtyRef.current) {
+				runWithUnsavedGuard(apply);
+				return;
+			}
+			apply();
+		});
+		return () => {
+			unsubscribe?.();
+		};
+	}, [setActiveTarget, runWithUnsavedGuard]);
 
 	useEffect(() => {
 		setAvatarClockPaused(!active);
 		return () => setAvatarClockPaused(false);
 	}, [active]);
+
+	useEffect(() => {
+		if (!connected) {
+			executiveHydratedKeyRef.current = null;
+			return;
+		}
+		if (!active) return;
+		if (executiveHydratedKeyRef.current === executiveConnectionKey) return;
+		executiveHydratedKeyRef.current = executiveConnectionKey;
+		void loadBriefings().catch(() => undefined);
+		void loadDeferredApprovals().catch(() => undefined);
+		void loadHumanRequests().catch(() => undefined);
+	}, [active, connected, executiveConnectionKey, loadBriefings, loadDeferredApprovals, loadHumanRequests]);
 
 	useEffect(() => {
 		if (!active || typeof window === "undefined") return;
@@ -280,7 +314,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 		icon: typeof Monitor;
 		requiresBot?: boolean;
 		badge?: number;
-		badgeTone?: "warning" | "error";
+		badgeTone?: "accent" | "warning" | "error";
 	}> = [
 		{
 			id: "computer",
@@ -295,11 +329,6 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 			requiresBot: true,
 			badge: pendingRoutineProposalCount > 0 ? pendingRoutineProposalCount : undefined,
 			badgeTone: "warning",
-		},
-		{
-			id: "memory",
-			label: t("bots.memory.tabLabel"),
-			icon: Brain,
 		},
 		{
 			id: "activity",
@@ -556,14 +585,16 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 											)}
 										>
 											<Icon size={12} className="shrink-0" />
-											<span className={active ? "hidden lg:inline" : "hidden xl:inline"}>{tab.label}</span>
+											<span className={active ? "hidden lg:inline" : "hidden 2xl:inline"}>{tab.label}</span>
 											{tab.badge !== undefined && (
 												<span
 													className={cx(
 														"ml-0.5 rounded-full px-1 text-omp-xxs font-semibold tabular-nums",
 														tab.badgeTone === "error"
 															? "bg-(--omp-btn-danger-bg) text-(--omp-btn-danger-text)"
-															: "bg-(--omp-warning-dim) text-(--omp-warning)",
+															: tab.badgeTone === "accent"
+																? "bg-(--omp-accent-dim) text-(--omp-accent)"
+																: "bg-(--omp-warning-dim) text-(--omp-warning)",
 													)}
 												>
 													{tab.badge > 99 ? "99+" : tab.badge}
@@ -761,11 +792,9 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 													: t("bots.computer")
 												: renderedDrawerTab === "routines"
 													? t("bots.routines")
-													: renderedDrawerTab === "memory"
-														? t("bots.memory.title")
-														: renderedDrawerTab === "activity"
-															? t("bots.activity")
-															: t("bots.settings")}
+													: renderedDrawerTab === "activity"
+														? t("bots.activity")
+														: t("bots.settings")}
 										</span>
 										<button
 											type="button"
@@ -789,14 +818,6 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 											/>
 										) : renderedDrawerTab === "routines" && activeBot ? (
 											<RoutinesPanel key={activeBot.id} bot={activeBot} onClose={() => openDrawer(null)} />
-										) : renderedDrawerTab === "memory" ? (
-											<div className="flex h-full min-h-0 flex-col p-3">
-												<BotMemoryPanel
-													key={activeGroup?.id ?? activeBot?.id ?? "memory"}
-													botId={activeBot?.id ?? null}
-													groupId={activeGroup?.id ?? null}
-												/>
-											</div>
 										) : renderedDrawerTab === "activity" ? (
 											<BotActivityPanel
 												key={activeGroup?.id ?? activeBot?.id ?? "all"}

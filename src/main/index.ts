@@ -13,16 +13,20 @@ import {
 	globalShortcut,
 	Notification,
 	nativeImage,
+	net,
 	powerMonitor,
 	protocol,
+	safeStorage,
 	session,
 	shell,
 	webContents,
 } from "electron";
 import type { BotEvent } from "../shared/bot-protocol";
-import { IPC_EVENTS, type SessionKind } from "../shared/ipc-types";
+import { type BotOpenTarget, IPC_EVENTS, type SessionKind } from "../shared/ipc-types";
 import { ELECTRON_LOCAL_PROXY_BYPASS, proxyRulesFromSystemPac } from "../shared/proxy";
+import { agentDir as resolveAgentDir } from "./agent-paths";
 import { approveSystemShutdown, installQuitGuard, isQuitting } from "./app-quit";
+import { createFileBackedEncryption } from "./bot-credentials";
 import { BrowserHost } from "./browser-host";
 import { bundledOmpFilename, isUsableBundledOmp, resolveOmpCandidate } from "./bundled-omp-path";
 import { isWindowShown, shouldQuitWhenAllWindowsClosed } from "./close-to-tray";
@@ -169,8 +173,94 @@ function resolveSourceCli(): string | null {
 	return null;
 }
 
+function isOmpSourceRepoRoot(dir: string): boolean {
+	try {
+		return (
+			existsSync(join(dir, ".git")) &&
+			existsSync(join(dir, "packages", "coding-agent")) &&
+			existsSync(join(dir, "packages", "gui"))
+		);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Pure read-only probe for an enclosing or registered `oh-my-pi` source checkout
+ * so bots can inspect/patch host source only when a local dev checkout exists.
+ */
+function detectHostSourceRepo(workspaces: readonly string[]): string | null {
+	try {
+		const seen = new Set<string>();
+		const checkWithAncestors = (start: string | null | undefined, maxUp: number): string | null => {
+			if (!start) return null;
+			let dir = resolve(start);
+			for (let i = 0; i <= maxUp; i++) {
+				const key = process.platform === "win32" ? dir.toLowerCase() : dir;
+				if (!seen.has(key)) {
+					seen.add(key);
+					if (isOmpSourceRepoRoot(dir)) return dir;
+				}
+				const parent = resolve(dir, "..");
+				if (parent === dir) break;
+				dir = parent;
+			}
+			return null;
+		};
+
+		const appPath = app.getAppPath();
+		const fromApp =
+			checkWithAncestors(resolve(appPath, "../.."), 1) ??
+			checkWithAncestors(appPath, 4) ??
+			checkWithAncestors(process.cwd(), 4);
+		if (fromApp) return fromApp;
+
+		for (const workspace of workspaces) {
+			const hit = checkWithAncestors(workspace, 2);
+			if (hit) return hit;
+		}
+		return null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Resolve byte-level encryption hooks for the Bot Secret Vault.
+ * On macOS (`--use-mock-keychain`), uses an owner-only 0600 AES-256-GCM key file
+ * matching `BotHostCredentialStore` to avoid Keychain prompts and mock-key fallback.
+ * On Windows/Linux, delegates to Electron `safeStorage` when backed by a real OS keyring.
+ */
+function resolveVaultCrypto(
+	userDataDir: string,
+): { encryptBytes: (buf: Buffer) => Buffer; decryptBytes: (buf: Buffer) => Buffer } | undefined {
+	try {
+		if (process.platform === "darwin") {
+			const fileEncryption = createFileBackedEncryption(join(userDataDir, ".bot-vault.key"));
+			return {
+				encryptBytes: buf => fileEncryption.encryptString(buf.toString("base64")),
+				decryptBytes: buf => Buffer.from(fileEncryption.decryptString(buf), "base64"),
+			};
+		}
+		if (!safeStorage.isEncryptionAvailable()) return undefined;
+		if (process.platform === "linux" && safeStorage.getSelectedStorageBackend() === "basic_text") {
+			return undefined;
+		}
+		return {
+			encryptBytes: buf => safeStorage.encryptString(buf.toString("base64")),
+			decryptBytes: buf => Buffer.from(safeStorage.decryptString(buf), "base64"),
+		};
+	} catch {
+		return undefined;
+	}
+}
+
 interface MainPrefs {
 	lastProject?: string;
+	sidebar?: {
+		registeredWorkspaces?: unknown;
+		[key: string]: unknown;
+	};
 	proxyUrl?: string;
 	/** Opt out of every proxy source, the system proxy included. */
 	proxyDirect?: boolean;
@@ -379,9 +469,15 @@ function installMainRuntimeLogging(): void {
 	});
 	powerMonitor.on("resume", () => {
 		localBotRuntime?.tickScheduler();
+		if (localBotRuntime?.getCompanionStatus().connected) {
+			void localBotRuntime.syncCompanionNow().catch(() => {});
+		}
 	});
 	powerMonitor.on("unlock-screen", () => {
 		localBotRuntime?.tickScheduler();
+		if (localBotRuntime?.getCompanionStatus().connected) {
+			void localBotRuntime.syncCompanionNow().catch(() => {});
+		}
 	});
 }
 
@@ -691,12 +787,31 @@ if (gotLock) {
 			if (windows.length === 0 && Notification.isSupported()) {
 				let title: string | null = null;
 				let body = "";
-				let route: { kind: "bot" | "group"; id: string } | null = null;
+				let route: BotOpenTarget | null = null;
 				if (event.type === "approval.requested") {
 					const bot = localBotStore?.getBot(event.approval.botId);
 					title = bot ? `${bot.name} · Approval required` : "Bot approval required";
 					body = event.approval.title || event.approval.body;
 					route = { kind: "bot", id: event.approval.botId };
+				} else if (event.type === "approval.deferred") {
+					const bot = localBotStore?.getBot(event.deferred.botId);
+					title = bot ? `${bot.name} · Needs your approval` : "Deferred approval waiting";
+					body = event.deferred.title || event.deferred.actionSummary;
+					route = { kind: "bot", id: event.deferred.botId };
+				} else if (event.type === "human_request.created") {
+					const bot = localBotStore?.getBot(event.request.botId);
+					const botName = bot?.name ?? "Bot";
+					title = `${botName} 需要你协助`;
+					body = event.request.title;
+					route = { kind: "bot", id: event.request.botId };
+				} else if (
+					event.type === "briefing.created" &&
+					(event.briefing.tier === "proactive" || event.briefing.tier === "urgent")
+				) {
+					const bot = localBotStore?.getBot(event.briefing.botId);
+					title = bot ? `${bot.name} · ${event.briefing.title}` : event.briefing.title;
+					body = event.briefing.summary.slice(0, 180);
+					route = { kind: "bot", id: event.briefing.botId };
 				} else if (event.type === "run.updated" && event.run.state === "failed") {
 					const bot = localBotStore?.getBot(event.run.botId);
 					title = bot ? `${bot.name} · Run failed` : "Bot run failed";
@@ -770,11 +885,60 @@ if (gotLock) {
 								.some(win => !win.isDestroyed() && !win.webContents.isDestroyed() && isWindowShown(win)),
 					});
 					botEventCoalescer = coalescer;
+					const collectRegisteredWorkspaces = (): string[] => {
+						const seen = new Set<string>();
+						const workspaces: string[] = [];
+						const pushWorkspace = (candidate: unknown): void => {
+							if (typeof candidate !== "string") return;
+							const trimmed = candidate.trim();
+							if (!trimmed) return;
+							const normalized = resolve(trimmed);
+							const key = process.platform === "win32" ? normalized.toLowerCase() : normalized;
+							if (seen.has(key)) return;
+							seen.add(key);
+							workspaces.push(normalized);
+						};
+						const sidebar = prefsStore().get("sidebar");
+						if (sidebar && typeof sidebar === "object" && !Array.isArray(sidebar)) {
+							const registered = (sidebar as { registeredWorkspaces?: unknown }).registeredWorkspaces;
+							if (Array.isArray(registered)) {
+								for (const item of registered) pushWorkspace(item);
+							}
+						}
+						const legacyRegistered = prefsStore().get("registeredWorkspaces");
+						if (Array.isArray(legacyRegistered)) {
+							for (const item of legacyRegistered) pushWorkspace(item);
+						}
+						pushWorkspace(prefsStore().get("lastProject"));
+						if (windowManager && sidecarPool) {
+							for (const win of windowManager.getAllWindows()) {
+								if (win.isDestroyed()) continue;
+								for (const tab of sidecarPool.tabsForWindow(win)) {
+									pushWorkspace(tab.cwd);
+								}
+								const activeSidecar = sidecarPool.sidecarForWindow(win);
+								if (activeSidecar) pushWorkspace(activeSidecar.cwd);
+							}
+						}
+						return workspaces;
+					};
+					const ompAgentDir = resolveAgentDir();
 					const runtime = new LocalBotRuntime({
 						store: localBotStore,
 						workRoot: join(userData, "bot-workspaces"),
 						sessionRoot: join(userData, "bot-sessions"),
 						memoryRoot: join(userData, "bot-memory"),
+						brainRoot: join(userData, "brain"),
+						labRoot: join(userData, "bot-lab"),
+						vaultRoot: join(userData, "bot-vault"),
+						agentDir: ompAgentDir,
+						vaultCrypto: resolveVaultCrypto(userData),
+						hostSourceRepo: detectHostSourceRepo(collectRegisteredWorkspaces()),
+						appVersion: app.getVersion(),
+						registeredWorkspaces: collectRegisteredWorkspaces,
+						fetchImpl: (input: string | URL | Request, init?: RequestInit) =>
+							net.fetch(input instanceof URL ? input.toString() : input, init),
+						proxyEnv: () => resolveProxyEnvForSpawn(),
 						createSidecar: spec =>
 							new SidecarManager({
 								binaryPath: bundledOmp ?? "",
@@ -810,6 +974,7 @@ if (gotLock) {
 								proxyEnv: resolveProxyEnvForSpawn,
 								shellEnv: shellSpawnEnv,
 								reportFailure: reportSidecarFailure,
+								...(spec.extraEnv ? { extraEnv: spec.extraEnv } : {}),
 							}),
 						emit: event => coalescer.push(event),
 						getProcessMetrics: pid => {
@@ -906,6 +1071,10 @@ if (gotLock) {
 					});
 					runtime.init();
 					localBotRuntime = runtime;
+					const savedCompanionConfig = localBotStore.getCompanionBridgeConfig();
+					if (savedCompanionConfig) {
+						void runtime.connectCompanionBridge(savedCompanionConfig).catch(() => {});
+					}
 					const composeCandidate = [
 						join(process.resourcesPath, "bot-host", "compose.yml"),
 						join(app.getAppPath(), "src", "main", "bot-host", "compose.yml"),

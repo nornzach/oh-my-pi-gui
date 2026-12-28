@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as posixPath from "node:path/posix";
 import type { Subprocess } from "bun";
+import { isValidVaultKeyName } from "../../shared/bot-core/secret-vault";
 import { BOT_SIDECAR_RETRY_YAML } from "../../shared/bot-retry";
 import type { RpcChunkFrame } from "../../shared/rpc-types";
 import { ChunkReassembler } from "../rpc-bridge";
@@ -39,6 +40,20 @@ export { ensureAgentDbSchemaVersion, mergeAgentDbCredentials, mergeModelsYamlStr
 
 const COMMAND_TIMEOUT_MS = 120_000;
 const MAX_COMMAND_OUTPUT_BYTES = 12 * 1024 * 1024;
+const MAX_EXEC_EXTRA_ENV_ENTRIES = 64;
+const RESERVED_EXEC_ENV_KEYS = new Set([
+	"PATH",
+	"HOME",
+	"OMP_BOT_ID",
+	"PI_CODING_AGENT_DIR",
+	"OMP_CODING_AGENT_DIR",
+	"SUPERVISOR_TOKEN",
+	"LD_PRELOAD",
+	"LD_LIBRARY_PATH",
+	"DYLD_INSERT_LIBRARIES",
+	"DYLD_LIBRARY_PATH",
+	"NODE_OPTIONS",
+]);
 const ALLOWED_ACT_MODES = new Set<BotActMode>(["auto", "on", "off"]);
 const ALLOWED_TAKEOVER_POLICIES = new Set<BotComputerTakeover>(["fallback", "foreground", "always", "refuse"]);
 const FORBIDDEN_WORKDIR_PREFIXES = [
@@ -466,6 +481,10 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 
 	get ompBin(): string {
 		return this.#ompBin;
+	}
+
+	get agentDir(): string {
+		return this.#agentDir;
 	}
 
 	setOmpBin(nextBin: string): void {
@@ -1082,6 +1101,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		_routineToken: string,
 		onMessage: (frame: unknown) => void,
 		onClose: () => void,
+		extraEnv?: Record<string, string>,
 	): Promise<ExecSession> {
 		const { workspaceDir, sessionDir, runtimeDir } = await this.#ensureDirs(bot.id);
 		this.#botStates.set(bot.id, {
@@ -1139,6 +1159,23 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		if (bot.model?.trim()) args.push(`--model=${bot.model.trim()}`);
 		if (instructions) args.push("--append-system-prompt", promptPath);
 
+		const validatedExtraEnv: Record<string, string> = {};
+		if (extraEnv) {
+			let count = 0;
+			for (const [key, val] of Object.entries(extraEnv)) {
+				if (count >= MAX_EXEC_EXTRA_ENV_ENTRIES) break;
+				if (
+					isValidVaultKeyName(key) &&
+					!RESERVED_EXEC_ENV_KEYS.has(key) &&
+					typeof val === "string" &&
+					!val.includes("\0")
+				) {
+					validatedExtraEnv[key] = val;
+					count += 1;
+				}
+			}
+		}
+
 		const locale = process.env.LC_ALL || process.env.LANG || "C.UTF-8";
 		const child = Bun.spawn(args, {
 			cwd: workspaceDir,
@@ -1148,6 +1185,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			detached: process.platform !== "win32",
 			env: {
 				...process.env,
+				...validatedExtraEnv,
 				LANG: process.env.LANG || locale,
 				LC_ALL: locale,
 				OMP_BOT_ID: bot.id,
