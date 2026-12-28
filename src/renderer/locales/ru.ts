@@ -6165,6 +6165,12 @@ export const ru: Record<string, string> = {
 	"bots.hostUpgrade.upgrading": "Обновление…",
 	"bots.hostUpgrade.done": "Удалённый хост обновлён и переподключён.",
 	"bots.hostUpgrade.needsSsh": "Укажите SSH-адрес один раз для обновления этого хоста.",
+	"bots.hostUpgrade.updateAvailable": "Доступно обновление",
+	"bots.hostUpgrade.upgradeTo": "Обновить до v{version}",
+	"bots.hostUpgrade.upToDateTitle": "Актуальная версия (v{version}) — нажмите, чтобы обновить вручную",
+	"bots.hostUpgrade.reinstall": "Проверить и обновить вручную",
+	"bots.hostUpgrade.versionUnknown": "Старая сборка (версия не передаётся) — обновите до v{version}",
+	"bots.hostUpgrade.aheadOfDesktop": "Удалённый хост v{remote} новее клиента v{desktop}",
 	"bots.migration.button": "Синхр. локальных ботов",
 	"bots.migration.title": "Копировать локальных ботов на удалённый хост",
 	"bots.migration.desc":

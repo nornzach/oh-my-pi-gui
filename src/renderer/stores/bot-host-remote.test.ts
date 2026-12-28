@@ -933,4 +933,154 @@ describe("bot-host store remote upgrade & migration flows", () => {
 			globalThis.WebSocket = origWebSocket;
 		}
 	});
+
+	it("hydrates hostAppVersion & hostGitCommit on sync() and upgrades online non-active saved hosts in-place without disconnecting active host", async () => {
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		vi.useFakeTimers();
+		const updateSavedHost = vi.fn(async (id: string, patch: Record<string, unknown>) => {
+			return useBotHostStore.getState().savedRemoteHosts.map(h => (h.id === id ? { ...h, ...patch } : h));
+		});
+		const selectSavedHost = vi.fn(async (id: string, opts?: { commit?: boolean }) => {
+			if (id === "h-secondary" && opts?.commit === false) {
+				return {
+					baseUrl: "http://100.109.33.119:18780",
+					token: "tok-secondary",
+					host: {
+						id: "h-secondary",
+						name: "100.109.33.119",
+						baseUrl: "http://100.109.33.119:18780",
+						lastConnectedAt: 1,
+					},
+				};
+			}
+			return null;
+		});
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				botHost: {
+					updateSavedHost,
+					selectSavedHost,
+				},
+			},
+		};
+
+		try {
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connectionState: "connected",
+				connected: true,
+				connection: { baseUrl: "http://100.90.162.47:18780", token: "tok-primary" },
+				savedRemoteHosts: [
+					{
+						id: "h-primary",
+						name: "100.90.162.47",
+						baseUrl: "http://100.90.162.47:18780",
+						backend: "native",
+						hostVersion: "2",
+						appVersion: "1.10.0",
+						lastConnectedAt: 2,
+					},
+					{
+						id: "h-secondary",
+						name: "100.109.33.119",
+						baseUrl: "http://100.109.33.119:18780",
+						backend: "native",
+						hostVersion: "2",
+						lastConnectedAt: 1,
+					},
+				],
+			});
+
+			// 1. sync() hydrates hostAppVersion & hostGitCommit and persists them to the matched saved host.
+			globalThis.fetch = vi.fn(async () => {
+				return new Response(
+					JSON.stringify({
+						bots: [],
+						routines: [],
+						runs: [],
+						approvals: [],
+						audit: [],
+						hostVersion: "2",
+						appVersion: "1.10.1",
+						gitCommit: "2b22cd3",
+						hostBackend: "native",
+						capabilities: ["smart-auto", "host-upgrade"],
+					}),
+					{ status: 200 },
+				);
+			}) as unknown as typeof fetch;
+
+			await useBotHostStore.getState().sync();
+			expect(useBotHostStore.getState().hostAppVersion).toBe("1.10.1");
+			expect(useBotHostStore.getState().hostGitCommit).toBe("2b22cd3");
+			expect(updateSavedHost).toHaveBeenCalledWith("h-primary", {
+				appVersion: "1.10.1",
+				gitCommit: "2b22cd3",
+			});
+
+			// 2. Upgrading the online NON-ACTIVE saved host (h-secondary) uses in-place POST /api/host/upgrade
+			//    via selectSavedHost({ commit: false }) without disconnecting h-primary!
+			let secondaryHealthCalls = 0;
+			globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				const url = String(input);
+				if (url === "http://100.109.33.119:18780/health") {
+					secondaryHealthCalls += 1;
+					if (secondaryHealthCalls === 1) {
+						return new Response(
+							JSON.stringify({
+								ok: true,
+								bootId: "sec-boot-1",
+								hostBackend: "native",
+								hostVersion: "2",
+								capabilities: ["smart-auto", "host-upgrade"],
+							}),
+							{ status: 200 },
+						);
+					}
+					return new Response(
+						JSON.stringify({
+							ok: true,
+							bootId: "sec-boot-2",
+							hostBackend: "native",
+							hostVersion: "2",
+							appVersion: "1.10.1",
+							gitCommit: "2b22cd3",
+							capabilities: ["smart-auto", "host-upgrade"],
+						}),
+						{ status: 200 },
+					);
+				}
+				if (url === "http://100.109.33.119:18780/api/host/upgrade") {
+					expect(init?.headers).toEqual({ authorization: "Bearer tok-secondary" });
+					return new Response(JSON.stringify({ ok: true, status: "restarting", message: "Restarting" }), {
+						status: 200,
+					});
+				}
+				throw new Error(`unexpected fetch ${url}`);
+			}) as unknown as typeof fetch;
+
+			const upgradePromise = useBotHostStore.getState().upgradeRemoteHost("h-secondary");
+			await vi.advanceTimersByTimeAsync(5_000);
+			const res = await upgradePromise;
+
+			expect(res.ok).toBe(true);
+			expect(res.status).toBe("upgraded");
+			expect(selectSavedHost).toHaveBeenCalledWith("h-secondary", { commit: false });
+			// Primary active connection MUST remain untouched!
+			expect(useBotHostStore.getState().connection?.baseUrl).toBe("http://100.90.162.47:18780");
+			expect(useBotHostStore.getState().connectionState).toBe("connected");
+			expect(updateSavedHost).toHaveBeenCalledWith(
+				"h-secondary",
+				expect.objectContaining({
+					backend: "native",
+					hostVersion: "2",
+					appVersion: "1.10.1",
+					gitCommit: "2b22cd3",
+				}),
+			);
+		} finally {
+			vi.useRealTimers();
+			(globalThis as Record<string, unknown>).window = origWindow;
+		}
+	});
 });

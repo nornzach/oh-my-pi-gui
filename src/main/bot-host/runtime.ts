@@ -104,6 +104,7 @@ import {
 	wrapRoutinePrompt,
 } from "../../shared/bot-core/team-tools";
 import { BotRunUsageAccumulator, extractSessionStatsSample, isHeartbeatNoopReply } from "../../shared/bot-core/usage";
+import { HOST_CAPABILITIES, HOST_PROTOCOL_VERSION } from "../../shared/bot-host-version";
 import { parseGroupMentions } from "../../shared/bot-mentions";
 import { type BotPresetId, getPresetById } from "../../shared/bot-presets";
 import {
@@ -214,6 +215,7 @@ import {
 	WORKSPACE_BG_TOOL_NAMES,
 	workspaceBgHostToolDefinitions,
 } from "./computer-tools";
+import { getBotHostBuildInfo } from "./host-build-info";
 import type {
 	BotActMode,
 	BotApproval,
@@ -12599,26 +12601,17 @@ export class BotRuntime {
 			: this.#hostBackend === "docker"
 				? "Docker hosts upgrade via your saved SSH profile (or by running ~/.omp-bot-host/upgrade.sh on the server)."
 				: "This host does not have an in-place upgrade script configured yet. Re-deploy once via SSH to enable one-click upgrades.";
+		const buildInfo = getBotHostBuildInfo();
 		return {
-			hostVersion: "2",
+			hostVersion: HOST_PROTOCOL_VERSION,
+			appVersion: buildInfo.appVersion,
+			...(buildInfo.gitCommit ? { gitCommit: buildInfo.gitCommit } : {}),
 			hostBackend: this.#hostBackend,
 			hostPlatform: this.#hostPlatform,
 			arch: process.arch,
 			uptimeSec: Math.round(process.uptime()),
 			capabilities: [
-				"smart-auto",
-				"memory-fts",
-				"logs",
-				"skills",
-				"view-card-persist",
-				"message-pagination",
-				"oauth-url",
-				"self-config",
-				"ask-back-answer",
-				"message-search",
-				"migration-import",
-				"seed-merge-v2",
-				"migration-ecosystem-v2",
+				...HOST_CAPABILITIES,
 				...(this.#forkOmpRpcSupported ? ["fork-omp-rpc"] : []),
 				...(canSelfUpgrade ? ["host-upgrade"] : []),
 				...(this.#hostBackend === "native" ? ["native-host"] : []),

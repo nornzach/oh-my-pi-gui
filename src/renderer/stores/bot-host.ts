@@ -8,6 +8,7 @@ import {
 	matchesSavedRemoteHost,
 	normalizeHostUrl,
 } from "../../shared/bot-host-url";
+import { BOT_HOST_APP_VERSION } from "../../shared/bot-host-version";
 import { isHiddenBotStubMessage, summarizeBotMessagePreview } from "../../shared/bot-message-preview";
 import type {
 	ActivitySourceId,
@@ -547,6 +548,8 @@ type LocalBotsBridgeWithExecutive = LocalBotsBridge & {
 interface BotHostState {
 	hostMode: BotHostMode;
 	hostVersion: string | null;
+	hostAppVersion: string | null;
+	hostGitCommit: string | null;
 	hostBackend: RemoteHostBackend | "local" | null;
 	hostPlatform: string | null;
 	hostCapabilities: string[];
@@ -659,6 +662,8 @@ interface BotHostState {
 			publicUrl?: string | null;
 			backend?: RemoteHostBackend | null;
 			hostVersion?: string | null;
+			appVersion?: string | null;
+			gitCommit?: string | null;
 			replaceSavedHostId?: string;
 		},
 	) => Promise<void>;
@@ -1028,6 +1033,8 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
 function emptyTransientHostState() {
 	return {
 		hostVersion: null as string | null,
+		hostAppVersion: null as string | null,
+		hostGitCommit: null as string | null,
 		hostBackend: null as RemoteHostBackend | "local" | null,
 		hostPlatform: null as string | null,
 		hostCapabilities: [] as string[],
@@ -1398,6 +1405,8 @@ async function writeSecureConnection(
 		publicUrl?: string | null;
 		backend?: RemoteHostBackend | null;
 		hostVersion?: string | null;
+		appVersion?: string | null;
+		gitCommit?: string | null;
 		saveToSavedHosts?: boolean;
 		replaceSavedHostId?: string;
 	},
@@ -2348,6 +2357,18 @@ function applyBootstrapSnapshot(
 	return {
 		...(modeOverride ? { hostMode: modeOverride } : {}),
 		hostVersion: effectiveMode === "local" ? "local" : (data.hostVersion ?? null),
+		hostAppVersion:
+			effectiveMode === "local"
+				? BOT_HOST_APP_VERSION
+				: typeof data.appVersion === "string" && data.appVersion.trim()
+					? data.appVersion.trim()
+					: null,
+		hostGitCommit:
+			effectiveMode === "local"
+				? null
+				: typeof data.gitCommit === "string" && data.gitCommit.trim()
+					? data.gitCommit.trim()
+					: null,
 		hostBackend: effectiveMode === "local" ? "local" : (data.hostBackend ?? "docker"),
 		hostPlatform: effectiveMode === "local" ? null : (data.hostPlatform ?? null),
 		hostCapabilities,
@@ -4117,6 +4138,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 	return {
 		hostMode: defaultHostMode(),
 		hostVersion: null,
+		hostAppVersion: null,
+		hostGitCommit: null,
 		hostBackend: null,
 		hostPlatform: null,
 		hostCapabilities: [],
@@ -4850,17 +4873,27 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						const matched = findMatchingSavedRemoteHost(get().savedRemoteHosts, connection.baseUrl);
 						const detectedBackend = data.hostBackend ?? null;
 						const detectedVersion = data.hostVersion ?? null;
-						if (
-							matched &&
-							((detectedBackend && matched.backend !== detectedBackend) ||
-								(detectedVersion && matched.hostVersion !== detectedVersion))
-						) {
-							void get()
-								.updateSavedRemoteHost(matched.id, {
-									...(detectedBackend ? { backend: detectedBackend } : {}),
-									...(detectedVersion ? { hostVersion: detectedVersion } : {}),
-								})
-								.catch(() => undefined);
+						const detectedAppVersion =
+							typeof data.appVersion === "string" && data.appVersion.trim() ? data.appVersion.trim() : null;
+						const detectedGitCommit =
+							typeof data.gitCommit === "string" && data.gitCommit.trim() ? data.gitCommit.trim() : null;
+						if (matched) {
+							const metaPatch: UpdateSavedRemoteHostPatch = {};
+							if (detectedBackend && matched.backend !== detectedBackend) metaPatch.backend = detectedBackend;
+							if (detectedVersion && matched.hostVersion !== detectedVersion) {
+								metaPatch.hostVersion = detectedVersion;
+							}
+							if (detectedAppVersion !== (matched.appVersion ?? null)) {
+								metaPatch.appVersion = detectedAppVersion;
+							}
+							if (detectedGitCommit !== (matched.gitCommit ?? null)) {
+								metaPatch.gitCommit = detectedGitCommit;
+							}
+							if (Object.keys(metaPatch).length > 0) {
+								void get()
+									.updateSavedRemoteHost(matched.id, metaPatch)
+									.catch(() => undefined);
+							}
 						}
 					}
 					const target = patch.activeTarget ?? get().activeTarget;
@@ -7390,132 +7423,248 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 
 			set({ remoteUpgradingHostId: targetId, error: null });
 			try {
-				if (isConnectedTarget && state.connection && state.hasHostCapability("host-upgrade")) {
-					const baseUrl = state.connection.baseUrl;
-					let previousBootId: string | null = null;
-					try {
-						const preSignal = combineAbortSignals(10_000, upgradeSignal, getConnectionAbortSignal());
-						const preHealth = await fetch(`${baseUrl}/health`, preSignal ? { signal: preSignal } : undefined);
-						if (preHealth.ok) {
-							const preData = (await preHealth.json()) as { bootId?: string };
-							if (typeof preData.bootId === "string" && preData.bootId) previousBootId = preData.bootId;
+				const attemptInPlaceUpgrade = async (
+					baseUrl: string,
+					token: string,
+					options: {
+						isActive: boolean;
+						initialBootId?: string | null;
+						savedHostId?: string;
+					},
+				): Promise<
+					| {
+							outcome: "done";
+							result: {
+								ok: boolean;
+								status: "restarting" | "upgraded" | "needs_ssh" | "cancelled" | "failed";
+								message: string;
+							};
+					  }
+					| { outcome: "fallthrough" }
+				> => {
+					const connSignal = options.isActive ? getConnectionAbortSignal() : undefined;
+					let previousBootId: string | null = options.initialBootId ?? null;
+					if (!previousBootId) {
+						try {
+							const preSignal = combineAbortSignals(10_000, upgradeSignal, connSignal);
+							const preHealth = await fetch(`${baseUrl}/health`, preSignal ? { signal: preSignal } : undefined);
+							if (preHealth.ok) {
+								const preData = (await preHealth.json()) as { bootId?: string };
+								if (typeof preData.bootId === "string" && preData.bootId) previousBootId = preData.bootId;
+							}
+						} catch {
+							// proceed without pre-bootId; require observing drop->up
 						}
-					} catch {
-						// proceed without pre-bootId; require observing drop->up
 					}
 					if (gen !== modeSwitchGeneration || upgradeSignal?.aborted) {
-						return { ok: false, status: "cancelled", message: translate("common.cancel") };
+						return {
+							outcome: "done",
+							result: { ok: false, status: "cancelled", message: translate("common.cancel") },
+						};
 					}
 
-					let fallThroughToSsh = false;
 					try {
-						const postSignal = combineAbortSignals(30_000, upgradeSignal, getConnectionAbortSignal());
+						const postSignal = combineAbortSignals(30_000, upgradeSignal, connSignal);
 						const res = await fetch(`${baseUrl}/api/host/upgrade`, {
 							method: "POST",
-							headers: { authorization: `Bearer ${state.connection.token}` },
+							headers: { authorization: `Bearer ${token}` },
 							...(postSignal ? { signal: postSignal } : {}),
 						});
-						if (res.status === 404 || res.status === 501) {
-							fallThroughToSsh = true;
-						} else if (res.ok) {
-							const data = (await res.json()) as RemoteHostUpgradeResult;
-							if (data.ok && data.status === "up-to-date") {
-								return { ok: true, status: "upgraded", message: data.message };
+						if (res.status === 404 || res.status === 501 || (!options.isActive && res.status === 401)) {
+							return { outcome: "fallthrough" };
+						}
+						if (!res.ok) {
+							const errMsg = errorMessageFromBody(res.status, await res.text());
+							set({ error: errMsg });
+							return { outcome: "done", result: { ok: false, status: "failed", message: errMsg } };
+						}
+						const data = (await res.json()) as RemoteHostUpgradeResult;
+						if (data.ok && data.status === "up-to-date") {
+							return { outcome: "done", result: { ok: true, status: "upgraded", message: data.message } };
+						}
+						if (!data.ok && data.status === "unsupported") {
+							return { outcome: "fallthrough" };
+						}
+						if (!data.ok) {
+							const errMsg = data.error || data.message || "Host upgrade failed.";
+							set({ error: errMsg });
+							return { outcome: "done", result: { ok: false, status: "failed", message: errMsg } };
+						}
+						if (data.ok && data.status === "restarting") {
+							// Wait until the upgraded process actually restarts (new bootId or observed down -> up).
+							// Require 2 consecutive unreachable polls before setting sawDown so a single
+							// high-latency tunnel blip never falsely marks the host as restarted.
+							let sawDown = false;
+							let consecutiveUnreachable = 0;
+							const waited = await abortableSleep(2500, upgradeSignal);
+							if (!waited || gen !== modeSwitchGeneration || upgradeSignal?.aborted) {
+								return {
+									outcome: "done",
+									result: { ok: false, status: "cancelled", message: translate("common.cancel") },
+								};
 							}
-							if (!data.ok && data.status === "unsupported") {
-								fallThroughToSsh = true;
-							} else if (!data.ok) {
-								const errMsg = data.error || data.message || "Host upgrade failed.";
-								set({ error: errMsg });
-								return { ok: false, status: "failed", message: errMsg };
-							} else if (data.ok && data.status === "restarting") {
-								// Wait until the upgraded process actually restarts (new bootId or observed down -> up).
-								// Require 2 consecutive unreachable polls before setting sawDown so a single
-								// high-latency tunnel blip never falsely marks the host as restarted.
-								let sawDown = false;
-								let consecutiveUnreachable = 0;
-								const waited = await abortableSleep(2500, upgradeSignal);
-								if (!waited || gen !== modeSwitchGeneration || upgradeSignal?.aborted) {
-									return { ok: false, status: "cancelled", message: translate("common.cancel") };
+							const deadline = Date.now() + 180_000;
+							while (Date.now() < deadline) {
+								if (gen !== modeSwitchGeneration || upgradeSignal?.aborted) {
+									return {
+										outcome: "done",
+										result: { ok: false, status: "cancelled", message: translate("common.cancel") },
+									};
 								}
-								const deadline = Date.now() + 180_000;
-								while (Date.now() < deadline) {
-									if (gen !== modeSwitchGeneration || upgradeSignal?.aborted) {
-										return { ok: false, status: "cancelled", message: translate("common.cancel") };
-									}
-									try {
-										const healthSignal = combineAbortSignals(
-											10_000,
-											upgradeSignal,
-											getConnectionAbortSignal(),
-										);
-										const health = await fetch(
-											`${baseUrl}/health`,
-											healthSignal ? { signal: healthSignal } : undefined,
-										);
-										if (health.ok) {
-											consecutiveUnreachable = 0;
-											const hData = (await health.json().catch(() => ({}))) as { bootId?: string };
-											const bootChanged =
-												Boolean(previousBootId) && Boolean(hData.bootId) && hData.bootId !== previousBootId;
-											if (bootChanged || sawDown) {
+								try {
+									const healthSignal = combineAbortSignals(10_000, upgradeSignal, connSignal);
+									const health = await fetch(
+										`${baseUrl}/health`,
+										healthSignal ? { signal: healthSignal } : undefined,
+									);
+									if (health.ok) {
+										consecutiveUnreachable = 0;
+										const hData = (await health.json().catch(() => ({}))) as {
+											bootId?: string;
+											hostBackend?: unknown;
+											hostVersion?: unknown;
+											appVersion?: unknown;
+											gitCommit?: unknown;
+										};
+										const bootChanged =
+											Boolean(previousBootId) && Boolean(hData.bootId) && hData.bootId !== previousBootId;
+										if (bootChanged || sawDown) {
+											if (options.isActive) {
 												if (gen === modeSwitchGeneration && !upgradeSignal?.aborted) {
 													await get().reconnectNow();
 												}
-												return {
+											} else if (options.savedHostId) {
+												const metaPatch: UpdateSavedRemoteHostPatch = {};
+												if (hData.hostBackend === "native" || hData.hostBackend === "docker") {
+													metaPatch.backend = hData.hostBackend;
+												}
+												if (typeof hData.hostVersion === "string" && hData.hostVersion.trim()) {
+													metaPatch.hostVersion = hData.hostVersion.trim();
+												}
+												if (typeof hData.appVersion === "string" && hData.appVersion.trim()) {
+													metaPatch.appVersion = hData.appVersion.trim();
+												}
+												if (typeof hData.gitCommit === "string" && hData.gitCommit.trim()) {
+													metaPatch.gitCommit = hData.gitCommit.trim();
+												}
+												if (Object.keys(metaPatch).length > 0) {
+													void get()
+														.updateSavedRemoteHost(options.savedHostId, metaPatch)
+														.catch(() => undefined);
+												}
+											}
+											return {
+												outcome: "done",
+												result: {
 													ok: true,
 													status: "upgraded",
 													message: translate("bots.hostUpgrade.done"),
-												};
-											}
-										} else {
-											consecutiveUnreachable += 1;
-											if (consecutiveUnreachable >= 2) sawDown = true;
+												},
+											};
 										}
-									} catch {
-										if (upgradeSignal?.aborted || gen !== modeSwitchGeneration) {
-											return { ok: false, status: "cancelled", message: translate("common.cancel") };
-										}
+									} else {
 										consecutiveUnreachable += 1;
 										if (consecutiveUnreachable >= 2) sawDown = true;
 									}
-									const slept = await abortableSleep(2000, upgradeSignal);
-									if (!slept) {
-										return { ok: false, status: "cancelled", message: translate("common.cancel") };
+								} catch {
+									if (upgradeSignal?.aborted || gen !== modeSwitchGeneration) {
+										return {
+											outcome: "done",
+											result: { ok: false, status: "cancelled", message: translate("common.cancel") },
+										};
 									}
+									consecutiveUnreachable += 1;
+									if (consecutiveUnreachable >= 2) sawDown = true;
 								}
-								// Timed out without observing a restart; fall back to SSH if saved creds exist, else fail clearly.
-								if (
-									targetSaved?.sshHost &&
-									targetSaved.sshUser &&
-									gen === modeSwitchGeneration &&
-									!upgradeSignal?.aborted
-								) {
-									fallThroughToSsh = true;
-								} else {
-									if (gen === modeSwitchGeneration && !upgradeSignal?.aborted) {
-										void get()
-											.reconnectNow()
-											.catch(() => undefined);
-									}
-									const timeoutMsg = translate("bots.hostUpgrade.timedOut");
-									set({ error: timeoutMsg });
-									return { ok: false, status: "failed", message: timeoutMsg };
+								const slept = await abortableSleep(2000, upgradeSignal);
+								if (!slept) {
+									return {
+										outcome: "done",
+										result: { ok: false, status: "cancelled", message: translate("common.cancel") },
+									};
 								}
 							}
-						} else {
-							const errMsg = errorMessageFromBody(res.status, await res.text());
-							set({ error: errMsg });
-							return { ok: false, status: "failed", message: errMsg };
+							// Timed out without observing a restart; fall back to SSH if saved creds exist, else fail clearly.
+							if (
+								targetSaved?.sshHost &&
+								targetSaved.sshUser &&
+								gen === modeSwitchGeneration &&
+								!upgradeSignal?.aborted
+							) {
+								return { outcome: "fallthrough" };
+							}
+							if (options.isActive && gen === modeSwitchGeneration && !upgradeSignal?.aborted) {
+								void get()
+									.reconnectNow()
+									.catch(() => undefined);
+							}
+							const timeoutMsg = translate("bots.hostUpgrade.timedOut");
+							set({ error: timeoutMsg });
+							return { outcome: "done", result: { ok: false, status: "failed", message: timeoutMsg } };
 						}
+						return {
+							outcome: "done",
+							result: { ok: false, status: "failed", message: "Unexpected upgrade response." },
+						};
 					} catch {
 						if (upgradeSignal?.aborted || gen !== modeSwitchGeneration) {
-							return { ok: false, status: "cancelled", message: translate("common.cancel") };
+							return {
+								outcome: "done",
+								result: { ok: false, status: "cancelled", message: translate("common.cancel") },
+							};
 						}
-						fallThroughToSsh = true;
+						return { outcome: "fallthrough" };
 					}
-					if (!fallThroughToSsh) {
-						return { ok: false, status: "failed", message: "Unexpected upgrade response." };
+				};
+
+				if (isConnectedTarget && state.connection && state.hasHostCapability("host-upgrade")) {
+					const attempt = await attemptInPlaceUpgrade(state.connection.baseUrl, state.connection.token, {
+						isActive: true,
+						savedHostId: targetSaved?.id,
+					});
+					if (attempt.outcome === "done") return attempt.result;
+				} else if (!isConnectedTarget && targetSaved && !targetSaved.needsRepair) {
+					// Support one-click in-place HTTP upgrade for online non-active saved hosts without disrupting the active host.
+					const botHostBridge = typeof window !== "undefined" ? window.omp?.botHost : undefined;
+					const peeked = await botHostBridge
+						?.selectSavedHost?.(targetSaved.id, { commit: false })
+						.catch(() => null);
+					if (peeked?.token && !upgradeSignal?.aborted && gen === modeSwitchGeneration) {
+						const candidateUrls = Array.from(
+							new Set([normalizeBaseUrl(peeked.baseUrl), ...getSavedHostCandidateUrls(targetSaved)]),
+						);
+						for (const candidateUrl of candidateUrls) {
+							if (upgradeSignal?.aborted || gen !== modeSwitchGeneration) {
+								return { ok: false, status: "cancelled", message: translate("common.cancel") };
+							}
+							try {
+								const probeSignal = combineAbortSignals(6_000, upgradeSignal);
+								const probeRes = await fetch(
+									`${candidateUrl}/health`,
+									probeSignal ? { signal: probeSignal } : undefined,
+								);
+								if (!probeRes.ok) continue;
+								const probeData = (await probeRes.json().catch(() => ({}))) as {
+									ok?: unknown;
+									bootId?: unknown;
+									capabilities?: unknown;
+								};
+								if (probeData.ok === false) continue;
+								const caps = Array.isArray(probeData.capabilities)
+									? probeData.capabilities.filter((c): c is string => typeof c === "string")
+									: [];
+								if (!caps.includes("host-upgrade")) break;
+								const attempt = await attemptInPlaceUpgrade(candidateUrl, peeked.token, {
+									isActive: false,
+									initialBootId: typeof probeData.bootId === "string" ? probeData.bootId : null,
+									savedHostId: targetSaved.id,
+								});
+								if (attempt.outcome === "done") return attempt.result;
+								break;
+							} catch {
+								// try next candidate URL
+							}
+						}
 					}
 				}
 

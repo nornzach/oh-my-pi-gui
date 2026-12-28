@@ -205,6 +205,8 @@ describe("BotHostCredentialStore", () => {
 			publicUrl: "https://mac-mini.example.com",
 			backend: "native",
 			hostVersion: "2",
+			appVersion: "1.10.0",
+			gitCommit: "abc1234",
 			exposureMode: "cloudflare-tunnel",
 		});
 
@@ -220,15 +222,21 @@ describe("BotHostCredentialStore", () => {
 			remoteDir: "~/.omp-bot-host",
 			backend: "native",
 			hostVersion: "2",
+			appVersion: "1.10.0",
+			gitCommit: "abc1234",
 		});
 
 		const updated = current.store.updateSavedHost(hosts[0]!.id, {
 			name: "Office Mac Studio",
 			backend: "native",
 			sshPort: 22,
+			appVersion: "1.10.1",
+			gitCommit: "2b22cd3",
 		});
 		expect(updated[0]?.name).toBe("Office Mac Studio");
 		expect(updated[0]?.sshPort).toBe(22);
+		expect(updated[0]?.appVersion).toBe("1.10.1");
+		expect(updated[0]?.gitCommit).toBe("2b22cd3");
 		expect(current.store.selectSavedHost(hosts[0]!.id)?.token).toBe("tok-native-1");
 
 		// saveToSavedHosts: false keeps local-docker out of Saved Remote Hosts.

@@ -30,6 +30,13 @@ import {
 	getSavedHostCandidateUrls,
 	matchesSavedRemoteHost,
 } from "../../../shared/bot-host-url";
+import {
+	BOT_HOST_APP_VERSION,
+	evaluateHostUpgradeStatus,
+	formatHostVersionLabel,
+	type HostUpgradeEvaluation,
+	normalizeSemverString,
+} from "../../../shared/bot-host-version";
 import type {
 	BotGlobalApprovalPolicy,
 	BotMigrationResult,
@@ -90,26 +97,10 @@ interface SavedHostHealthProbe {
 	latencyMs?: number;
 	backend?: RemoteHostBackend;
 	hostVersion?: string;
+	appVersion?: string;
+	gitCommit?: string;
 	capabilities?: string[];
 	viaFallback?: boolean;
-}
-
-function hostNeedsUpgrade(hostVersion: string | null | undefined, capabilities: string[] | undefined): boolean {
-	if (Array.isArray(capabilities)) {
-		return (
-			!capabilities.includes("smart-auto") ||
-			!capabilities.includes("migration-import") ||
-			!capabilities.includes("seed-merge-v2") ||
-			!capabilities.includes("migration-ecosystem-v2") ||
-			!capabilities.includes("fork-omp-rpc") ||
-			!capabilities.includes("executive-chief")
-		);
-	}
-	if (hostVersion) {
-		const parsed = Number.parseInt(hostVersion, 10);
-		if (Number.isFinite(parsed) && parsed < 2) return true;
-	}
-	return false;
 }
 
 async function probeHostHealth(item: SavedRemoteHost, signal: AbortSignal): Promise<SavedHostHealthProbe> {
@@ -131,16 +122,31 @@ async function probeHostHealth(item: SavedRemoteHost, signal: AbortSignal): Prom
 					ok?: unknown;
 					hostBackend?: unknown;
 					hostVersion?: unknown;
+					appVersion?: unknown;
+					gitCommit?: unknown;
 					capabilities?: unknown;
 				};
 				if (data.ok === false) continue;
 				const backend =
 					data.hostBackend === "native" || data.hostBackend === "docker" ? data.hostBackend : undefined;
 				const hostVersion = typeof data.hostVersion === "string" ? data.hostVersion : undefined;
+				const appVersion =
+					typeof data.appVersion === "string" && data.appVersion.trim() ? data.appVersion.trim() : undefined;
+				const gitCommit =
+					typeof data.gitCommit === "string" && data.gitCommit.trim() ? data.gitCommit.trim() : undefined;
 				const capabilities = Array.isArray(data.capabilities)
 					? data.capabilities.filter((c): c is string => typeof c === "string")
 					: undefined;
-				return { state: "online", latencyMs, backend, hostVersion, capabilities, viaFallback: i > 0 };
+				return {
+					state: "online",
+					latencyMs,
+					backend,
+					hostVersion,
+					appVersion,
+					gitCommit,
+					capabilities,
+					viaFallback: i > 0,
+				};
 			}
 		} catch {
 			// try next candidate URL
@@ -164,6 +170,8 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 	const hostBackend = useBotHostStore(s => s.hostBackend);
 	const connection = useBotHostStore(s => s.connection);
 	const hostVersion = useBotHostStore(s => s.hostVersion);
+	const hostAppVersion = useBotHostStore(s => s.hostAppVersion);
+	const hostGitCommit = useBotHostStore(s => s.hostGitCommit);
 	const hostBootstrapLoaded = useBotHostStore(s => s.hostBootstrapLoaded);
 	const hostCapabilities = useBotHostStore(s => s.hostCapabilities);
 	const hasHostCapability = (cap: string) => hostMode === "local" || hostCapabilities.includes(cap);
@@ -227,6 +235,7 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 	const [showFallbackLogs, setShowFallbackLogs] = useState(false);
 	const [hostHealthById, setHostHealthById] = useState<Record<string, SavedHostHealthProbe>>({});
 	const [probingHosts, setProbingHosts] = useState(false);
+	const [desktopAppVersion, setDesktopAppVersion] = useState<string>(BOT_HOST_APP_VERSION);
 
 	// Compact companion bridge quick-link state (Local mode with saved remote hosts)
 	const [selectedCompanionHostId, setSelectedCompanionHostId] = useState("");
@@ -374,6 +383,16 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 			if (sessionId !== modalSessionRef.current) return;
 			runHostHealthProbes(hosts);
 		});
+		const versionFn = typeof window !== "undefined" ? window.omp?.updater?.version : undefined;
+		if (typeof versionFn === "function") {
+			void versionFn()
+				.then(ver => {
+					if (sessionId !== modalSessionRef.current) return;
+					const normalized = normalizeSemverString(ver);
+					if (normalized) setDesktopAppVersion(normalized);
+				})
+				.catch(() => undefined);
+		}
 	}, [open, loadSavedRemoteHosts, runHostHealthProbes]);
 
 	useEffect(() => {
@@ -454,6 +473,7 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 		if (sessionId !== modalSessionRef.current) return;
 		if (res.ok) {
 			setNotice(res.message);
+			runHostHealthProbes(useBotHostStore.getState().savedRemoteHosts);
 			return;
 		}
 		if (res.status === "cancelled" || upgradeCancelledRef.current) {
@@ -530,16 +550,15 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 	const isRemoteSelected = hostMode === "remote" && connection !== null;
 	const isRemoteConnected = isRemoteSelected && connectionState === "connected";
 	const canSyncMigration = hasHostCapability("migration-import");
+	const activeUpgradeEval = evaluateHostUpgradeStatus({
+		targetAppVersion: desktopAppVersion,
+		remoteAppVersion: hostAppVersion,
+		hostVersion,
+		capabilities: hostBootstrapLoaded ? hostCapabilities : undefined,
+		isLive: hostMode !== "local" && connectionState === "connected" && hostBootstrapLoaded,
+	});
 	const activeHostNeedsUpgrade =
-		hostMode !== "local" &&
-		connectionState === "connected" &&
-		hostBootstrapLoaded &&
-		(!hasHostCapability("smart-auto") ||
-			!hasHostCapability("migration-import") ||
-			!hasHostCapability("seed-merge-v2") ||
-			!hasHostCapability("migration-ecosystem-v2") ||
-			!hasHostCapability("fork-omp-rpc") ||
-			!hasHostCapability("executive-chief"));
+		hostMode !== "local" && connectionState === "connected" && hostBootstrapLoaded && activeUpgradeEval.needsUpgrade;
 	const remoteActionBusy = migratingToRemote || remoteDeploying || remoteUpgradingHostId !== null;
 	const dockerBusy = dockerStarting || dockerStopping;
 	const showLegacyHostBanner =
@@ -547,6 +566,51 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 		connectionState === "connected" &&
 		hostBootstrapLoaded &&
 		!hasHostCapability("smart-auto");
+
+	const renderVersionBadge = (
+		evalResult: HostUpgradeEvaluation,
+		gitCommit: string | null | undefined,
+		isLive: boolean,
+	) => {
+		const formattedVersion = formatHostVersionLabel(evalResult.remoteAppVersion);
+		const commitSuffix = gitCommit ? ` (${gitCommit})` : "";
+		if (formattedVersion) {
+			const title = evalResult.needsUpgrade
+				? `${t("bots.hostUpgrade.upgradeTo", { version: evalResult.targetAppVersion })}${commitSuffix}`
+				: evalResult.isAheadOfDesktop
+					? `${t("bots.hostUpgrade.aheadOfDesktop", {
+							remote: evalResult.remoteAppVersion ?? "",
+							desktop: evalResult.targetAppVersion,
+						})}${commitSuffix}`
+					: `${t("bots.hostUpgrade.upToDateTitle", { version: evalResult.remoteAppVersion ?? "" })}${commitSuffix}`;
+			return (
+				<span
+					data-host-version-badge=""
+					title={title}
+					className={cx(
+						"shrink-0 rounded px-1.5 py-0.5 font-mono text-omp-xxs font-medium",
+						evalResult.needsUpgrade
+							? "bg-(--omp-warning-dim) text-(--omp-warning)"
+							: "bg-(--omp-surface-subtle) text-(--omp-muted)",
+					)}
+				>
+					{formattedVersion}
+				</span>
+			);
+		}
+		if (isLive && evalResult.needsUpgrade) {
+			return (
+				<span
+					data-host-version-badge=""
+					title={t("bots.hostUpgrade.versionUnknown", { version: evalResult.targetAppVersion })}
+					className="shrink-0 rounded bg-(--omp-warning-dim) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-warning)"
+				>
+					{t("bots.hostUpgrade.updateAvailable")}
+				</span>
+			);
+		}
+		return null;
+	};
 
 	const configuredChannels = executiveSettings?.messagingChannels ?? [];
 	const statusByChannelId = useMemo(() => {
@@ -1136,6 +1200,8 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 														: t("bots.hostSwitcher.backendDocker")}
 												</span>
 											)}
+											{isRemoteConnected &&
+												renderVersionBadge(activeUpgradeEval, hostGitCommit, hostBootstrapLoaded)}
 											{!isRemoteConnected && (
 												<span className="inline-flex items-center gap-1 text-omp-xxs text-(--omp-warning)">
 													{connectionState === "connecting" && <Spinner size="sm" />}
@@ -1165,12 +1231,13 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 												{t("bots.migration.button")}
 											</Button>
 										)}
-										{isRemoteConnected && (activeHostNeedsUpgrade || remoteUpgradingHostId === "active") && (
+										{isRemoteConnected && (activeHostNeedsUpgrade || remoteUpgradingHostId === "active") ? (
 											<Button
 												type="button"
 												size="sm"
 												variant="secondary"
 												disabled={remoteActionBusy}
+												title={t("bots.hostUpgrade.upgradeTo", { version: desktopAppVersion })}
 												onClick={() => void handleUpgradeHost()}
 											>
 												{remoteUpgradingHostId === "active" ? (
@@ -1182,6 +1249,27 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 													? t("bots.hostUpgrade.upgrading")
 													: t("bots.hostUpgrade.action")}
 											</Button>
+										) : (
+											isRemoteConnected &&
+											hasHostCapability("host-upgrade") && (
+												<button
+													type="button"
+													data-manual-upgrade-btn=""
+													aria-label={t("bots.hostUpgrade.reinstall")}
+													title={
+														activeUpgradeEval.remoteAppVersion
+															? t("bots.hostUpgrade.upToDateTitle", {
+																	version: activeUpgradeEval.remoteAppVersion,
+																})
+															: t("bots.hostUpgrade.reinstall")
+													}
+													disabled={remoteActionBusy}
+													onClick={() => void handleUpgradeHost()}
+													className="rounded-md p-1 text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-50"
+												>
+													<ArrowUpCircle size={12} />
+												</button>
+											)
 										)}
 									</div>
 								</div>
@@ -1262,11 +1350,44 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 											: (probe?.backend ?? item.backend);
 									const isUpgradingThis = remoteUpgradingHostId === item.id;
 									const isConnectingThis = connectingHostId === item.id || switchingHostId === item.id;
-									const itemNeedsUpgrade = isActive
-										? activeHostNeedsUpgrade
+									const itemIsLive = isActive ? hostBootstrapLoaded : probe?.state === "online";
+									const itemAppVersion = isActive
+										? hostAppVersion
 										: probe?.state === "online"
-											? hostNeedsUpgrade(probe.hostVersion ?? item.hostVersion, probe.capabilities)
-											: hostNeedsUpgrade(item.hostVersion, undefined);
+											? (probe.appVersion ?? null)
+											: (item.appVersion ?? null);
+									const itemGitCommit = isActive
+										? hostGitCommit
+										: probe?.state === "online"
+											? (probe.gitCommit ?? null)
+											: (item.gitCommit ?? null);
+									const itemUpgradeEval = isActive
+										? activeUpgradeEval
+										: evaluateHostUpgradeStatus({
+												targetAppVersion: desktopAppVersion,
+												remoteAppVersion: itemAppVersion,
+												hostVersion:
+													probe?.state === "online"
+														? (probe.hostVersion ?? item.hostVersion)
+														: item.hostVersion,
+												capabilities: probe?.state === "online" ? probe.capabilities : undefined,
+												isLive: probe?.state === "online",
+											});
+									const itemNeedsUpgrade = isActive ? activeHostNeedsUpgrade : itemUpgradeEval.needsUpgrade;
+									const canInPlaceUpgrade = isActive
+										? hasHostCapability("host-upgrade")
+										: Boolean(
+												probe?.state === "online" &&
+													probe.capabilities?.includes("host-upgrade") &&
+													!item.needsRepair,
+											);
+									const canSshUpgrade = Boolean(item.sshHost && item.sshUser);
+									const canManualUpgrade = canInPlaceUpgrade || canSshUpgrade;
+									const manualUpgradeTitle = itemUpgradeEval.remoteAppVersion
+										? t("bots.hostUpgrade.upToDateTitle", {
+												version: itemUpgradeEval.remoteAppVersion,
+											})
+										: t("bots.hostUpgrade.reinstall");
 									return (
 										<div
 											key={item.id}
@@ -1299,6 +1420,7 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 																	: t("bots.hostSwitcher.backendDocker")}
 															</span>
 														)}
+														{renderVersionBadge(itemUpgradeEval, itemGitCommit, itemIsLive)}
 														{probe?.state === "online" && typeof probe.latencyMs === "number" && (
 															<span className="shrink-0 font-mono text-omp-xxs text-(--omp-muted)">
 																{probe.latencyMs}ms
@@ -1341,12 +1463,15 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 																	{t("bots.migration.button")}
 																</Button>
 															)}
-															{(itemNeedsUpgrade || isUpgradingThis) && (
+															{itemNeedsUpgrade || isUpgradingThis ? (
 																<Button
 																	type="button"
 																	size="sm"
 																	variant="secondary"
 																	disabled={remoteActionBusy}
+																	title={t("bots.hostUpgrade.upgradeTo", {
+																		version: desktopAppVersion,
+																	})}
 																	onClick={() => void handleUpgradeHost(item)}
 																>
 																	{isUpgradingThis ? (
@@ -1358,6 +1483,20 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 																		? t("bots.hostUpgrade.upgrading")
 																		: t("bots.hostUpgrade.action")}
 																</Button>
+															) : (
+																canManualUpgrade && (
+																	<button
+																		type="button"
+																		data-manual-upgrade-btn=""
+																		aria-label={t("bots.hostUpgrade.reinstall")}
+																		title={manualUpgradeTitle}
+																		disabled={remoteActionBusy}
+																		onClick={() => void handleUpgradeHost(item)}
+																		className="rounded-md p-1 text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-50"
+																	>
+																		<ArrowUpCircle size={12} />
+																	</button>
+																)
 															)}
 														</>
 													) : (
@@ -1420,15 +1559,18 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 																		{item.needsRepair ? t("bots.savedHostRepair") : t("bots.connect")}
 																	</Button>
 																))}
-															{item.sshHost && item.sshUser && (itemNeedsUpgrade || isUpgradingThis) && (
+															{isUpgradingThis ||
+															(itemNeedsUpgrade && (canManualUpgrade || probe?.state === "online")) ? (
 																<Button
 																	type="button"
 																	size="sm"
-																	variant="ghost"
+																	variant="secondary"
 																	disabled={remoteActionBusy}
 																	onClick={() => void handleUpgradeHost(item)}
 																	aria-label={t("bots.hostUpgrade.action")}
-																	title={t("bots.hostUpgrade.action")}
+																	title={t("bots.hostUpgrade.upgradeTo", {
+																		version: desktopAppVersion,
+																	})}
 																>
 																	{isUpgradingThis ? (
 																		<Spinner size="sm" />
@@ -1436,6 +1578,20 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 																		<ArrowUpCircle size={12} />
 																	)}
 																</Button>
+															) : (
+																canManualUpgrade && (
+																	<button
+																		type="button"
+																		data-manual-upgrade-btn=""
+																		aria-label={t("bots.hostUpgrade.reinstall")}
+																		title={manualUpgradeTitle}
+																		disabled={remoteActionBusy}
+																		onClick={() => void handleUpgradeHost(item)}
+																		className="rounded-md p-1 text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-50"
+																	>
+																		<ArrowUpCircle size={12} />
+																	</button>
+																)
 															)}
 														</>
 													)}

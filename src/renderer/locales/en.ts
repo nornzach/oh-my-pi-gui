@@ -6319,6 +6319,12 @@ export const en: Record<string, string> = {
 	"bots.hostUpgrade.upgrading": "Upgrading…",
 	"bots.hostUpgrade.done": "Remote host upgraded and reconnected.",
 	"bots.hostUpgrade.needsSsh": "Enter SSH target once to upgrade this host.",
+	"bots.hostUpgrade.updateAvailable": "Update available",
+	"bots.hostUpgrade.upgradeTo": "Upgrade to v{version}",
+	"bots.hostUpgrade.upToDateTitle": "Up to date (v{version}) — click to pull latest",
+	"bots.hostUpgrade.reinstall": "Pull latest update",
+	"bots.hostUpgrade.versionUnknown": "Older build (version unreported) — upgrade to v{version}",
+	"bots.hostUpgrade.aheadOfDesktop": "Host v{remote} is newer than desktop v{desktop}",
 	"bots.migration.button": "Sync Local Bots",
 	"bots.migration.title": "Copy Local Bots to Remote Host",
 	"bots.migration.desc":

@@ -654,6 +654,8 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			backend:
 				rec.backend === null || rec.backend === "native" || rec.backend === "docker" ? rec.backend : undefined,
 			hostVersion: rec.hostVersion === null || typeof rec.hostVersion === "string" ? rec.hostVersion : undefined,
+			appVersion: rec.appVersion === null || typeof rec.appVersion === "string" ? rec.appVersion : undefined,
+			gitCommit: rec.gitCommit === null || typeof rec.gitCommit === "string" ? rec.gitCommit : undefined,
 			exposureMode:
 				rec.exposureMode === null || rec.exposureMode === "cloudflare-tunnel" || rec.exposureMode === "direct"
 					? rec.exposureMode
@@ -704,6 +706,8 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 				? { backend: rec.backend }
 				: {}),
 			...(rec.hostVersion === null || typeof rec.hostVersion === "string" ? { hostVersion: rec.hostVersion } : {}),
+			...(rec.appVersion === null || typeof rec.appVersion === "string" ? { appVersion: rec.appVersion } : {}),
+			...(rec.gitCommit === null || typeof rec.gitCommit === "string" ? { gitCommit: rec.gitCommit } : {}),
 			...(rec.exposureMode === null || rec.exposureMode === "cloudflare-tunnel" || rec.exposureMode === "direct"
 				? { exposureMode: rec.exposureMode }
 				: {}),

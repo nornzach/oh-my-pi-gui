@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+## [1.10.2] - 2026-12-28
+
+### Fixed
+
+- **Accurate Remote Bot Host Version Tracking & Always-Accessible Upgrades**: Added single-source `BOT_HOST_APP_VERSION` (drift-checked against `package.json`) and optional short `gitCommit` reporting on `/health`, `/api/bootstrap`, and `/api/host/info`; replaced the capability-only upgrade check with real semver comparison (`evaluateHostUpgradeStatus`) that also flags live hosts predating `appVersion` reporting; displayed the remote host's live version pill on every host card; kept a quiet manual upgrade action always available even when up to date; enabled in-place HTTP upgrades for online non-active saved hosts without disrupting the active connection; and immediately re-probed host health after upgrade completes.
+
 ## [1.10.1] - 2026-12-28
 
 ### Changed

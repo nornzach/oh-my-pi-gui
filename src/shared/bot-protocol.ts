@@ -1242,6 +1242,10 @@ export interface BotBootstrapSnapshot {
 	pairingCode?: string;
 	latestSeq?: number;
 	hostVersion?: string;
+	/** Semantic application version reported by the Bot Host (e.g. "1.10.1"). */
+	appVersion?: string;
+	/** Optional short git commit SHA running on the Bot Host (e.g. "2b22cd3"). */
+	gitCommit?: string | null;
 	/** Execution backend of the Bot Host: "native" (runs directly on host OS) or "docker" (container sandbox). */
 	hostBackend?: RemoteHostBackend;
 	/** Host OS platform reported by the Bot Host (e.g. "darwin", "linux"). */
@@ -1305,6 +1309,10 @@ export interface SavedRemoteHost {
 	publicUrl?: string | null;
 	backend?: RemoteHostBackend | null;
 	hostVersion?: string | null;
+	/** Last observed semantic application version of this remote host (e.g. "1.10.1"). */
+	appVersion?: string | null;
+	/** Last observed short git commit SHA of this remote host (e.g. "2b22cd3"). */
+	gitCommit?: string | null;
 	exposureMode?: RemoteExposureMode | null;
 	lastConnectedAt: number;
 	/** True when stored credentials were encrypted by an older/unavailable backend and must be re-paired once. */
@@ -1322,11 +1330,15 @@ export interface UpdateSavedRemoteHostPatch {
 	publicUrl?: string | null;
 	backend?: RemoteHostBackend | null;
 	hostVersion?: string | null;
+	appVersion?: string | null;
+	gitCommit?: string | null;
 	exposureMode?: RemoteExposureMode | null;
 }
 
 export interface RemoteHostInfo {
 	hostVersion: string;
+	appVersion?: string;
+	gitCommit?: string | null;
 	bootId?: string;
 	hostBackend: RemoteHostBackend;
 	hostPlatform: string;

@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import type { Server, ServerWebSocket } from "bun";
 import { startOfTodayMs } from "../../shared/bot-core/message-utils";
 import { RfbReadOnlyFilter } from "../../shared/bot-core/rfb-filter";
+import { HOST_CAPABILITIES, HOST_PROTOCOL_VERSION } from "../../shared/bot-host-version";
 import type {
 	ActivitySourceId,
 	BotAutonomyTrack,
@@ -22,6 +23,7 @@ import type {
 } from "../../shared/bot-protocol";
 import { nextFireAfter, validateRoutineSchedule } from "../../shared/schedule";
 import type { ChannelConfig } from "./channels/types";
+import { getBotHostBuildInfo } from "./host-build-info";
 import type {
 	BotActMode,
 	BotApprovalMode,
@@ -128,25 +130,8 @@ const ALLOWED_BACKGROUND_TRACKS = new Set<Exclude<BotRoutineTrack, "custom">>([
 const MAX_APPROVAL_TIMEOUT_SEC = 86_400;
 const MIN_APPROVAL_TIMEOUT_SEC = 30;
 const DEFAULT_APPROVAL_TIMEOUT_SEC = 600;
-export const HOST_PROTOCOL_VERSION = "2";
-export const HOST_CAPABILITIES = [
-	"smart-auto",
-	"memory-fts",
-	"logs",
-	"skills",
-	"view-card-persist",
-	"message-pagination",
-	"oauth-url",
-	"self-config",
-	"ask-back-answer",
-	"message-search",
-	"migration-import",
-	"seed-merge-v2",
-	"migration-ecosystem-v2",
-	"executive-chief",
-	"companion-bridge",
-	"channels",
-] as const;
+
+export { HOST_CAPABILITIES, HOST_PROTOCOL_VERSION };
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -765,11 +750,14 @@ export class BotHostServer {
 				if (url.pathname === "/health") {
 					const hostBackend = this.#runtime.hostBackend ?? "docker";
 					const hostPlatform = this.#runtime.hostPlatform ?? process.platform;
+					const buildInfo = getBotHostBuildInfo();
 					return respond(
 						json({
 							ok: true,
 							bootId: this.#bootId,
 							hostVersion: HOST_PROTOCOL_VERSION,
+							appVersion: buildInfo.appVersion,
+							...(buildInfo.gitCommit ? { gitCommit: buildInfo.gitCommit } : {}),
 							hostBackend,
 							hostPlatform,
 							capabilities: this.#runtimeCapabilities(),
@@ -1381,6 +1369,8 @@ export class BotHostServer {
 						typeof this.#runtime.listCompanionNodes === "function" ? this.#runtime.listCompanionNodes() : [],
 					executiveSettings: this.#store.getExecutiveSettings(),
 					hostVersion: HOST_PROTOCOL_VERSION,
+					appVersion: getBotHostBuildInfo().appVersion,
+					...(getBotHostBuildInfo().gitCommit ? { gitCommit: getBotHostBuildInfo().gitCommit } : {}),
 					hostBackend: this.#runtime.hostBackend ?? "docker",
 					hostPlatform: this.#runtime.hostPlatform ?? process.platform,
 					capabilities: this.#runtimeCapabilities(),

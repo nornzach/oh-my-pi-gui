@@ -1,7 +1,16 @@
 import * as path from "node:path";
 import { $, Glob } from "bun";
 import { POST_PATHS, VALID_PATHS } from "../src/main/stats-client";
+import { BOT_HOST_APP_VERSION } from "../src/shared/bot-host-version";
 import { checkStatsRoutes, isStatsConsumer, parseStatsRoutes, rendererStatsPaths } from "./protocol/stats-routes";
+
+const guiPkg = (await Bun.file(path.join(import.meta.dir, "../package.json")).json()) as { version: string };
+if (BOT_HOST_APP_VERSION !== guiPkg.version) {
+	console.error(
+		`bot-host version drift: src/shared/bot-host-version.ts (${BOT_HOST_APP_VERSION}) !== package.json (${guiPkg.version})`,
+	);
+	process.exit(1);
+}
 
 const root = path.resolve(import.meta.dir, "../../..");
 if (!(await Bun.file(path.join(root, "packages/coding-agent/src/modes/rpc/rpc-types.ts")).exists())) {

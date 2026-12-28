@@ -3,9 +3,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { BOT_HOST_APP_VERSION } from "../../shared/bot-host-version";
 import type { BotMigrationBundle } from "../../shared/bot-protocol";
 import { packEntriesTarGz } from "../local-bot/migration-export";
 import { type ComputerCommandRunner, ComputerToolExecutor } from "./computer-tools";
+import { readBotHostBuildInfo } from "./host-build-info";
 import { NativeHostSupervisor, rewriteVirtualPathsInShellScript, validateNativeWorkDir } from "./native-supervisor";
 import { BotEventBus, BotRuntime } from "./runtime";
 import { buildSafeTarGz, parseSafeTarGz } from "./safe-tar";
@@ -345,23 +347,62 @@ describe("Remote Host Info, In-Place Upgrade & Idempotent Migration Import API",
 		const healthRes = await fetch(`${baseUrl}/health`);
 		const health = (await healthRes.json()) as {
 			bootId: string;
+			hostVersion: string;
+			appVersion?: string;
+			gitCommit?: string;
 			hostBackend: string;
 			hostPlatform: string;
 			capabilities: string[];
 		};
 		expect(health.bootId).toBe(server.bootId);
+		expect(health.hostVersion).toBe("2");
+		expect(health.appVersion).toBe(BOT_HOST_APP_VERSION);
 		expect(health.hostBackend).toBe("native");
 		expect(health.hostPlatform).toBe("darwin");
 		expect(health.capabilities).toContain("host-upgrade");
 		expect(health.capabilities).toContain("migration-import");
 		expect(health.capabilities).toContain("native-host");
 		expect(health.capabilities).toContain("fork-omp-rpc");
+		expect(health.capabilities).toContain("executive-chief");
+		expect(health.capabilities).toContain("companion-bridge");
+		expect(health.capabilities).toContain("channels");
 
-		// Bootstrap exposes real native workDir on BotComputer.
+		// Bootstrap exposes real native workDir, appVersion, and full capabilities.
 		const bootRes = await fetch(`${baseUrl}/api/bootstrap`, { headers: authHeaders });
 		expect(bootRes.status).toBe(200);
-		const bootSnap = (await bootRes.json()) as { computers: Record<string, { workDir?: string }> };
+		const bootSnap = (await bootRes.json()) as {
+			appVersion?: string;
+			gitCommit?: string;
+			capabilities?: string[];
+			computers: Record<string, { workDir?: string }>;
+		};
+		expect(bootSnap.appVersion).toBe(BOT_HOST_APP_VERSION);
+		expect(bootSnap.capabilities).toContain("executive-chief");
 		expect(bootSnap.computers[chief.id]?.workDir).toBe(supervisor.workspaceDirFor(chief.id));
+
+		// /api/host/info exposes matching appVersion and full HOST_CAPABILITIES (no drift from /health).
+		const infoRes = await fetch(`${baseUrl}/api/host/info`, { headers: authHeaders });
+		expect(infoRes.status).toBe(200);
+		const hostInfo = (await infoRes.json()) as {
+			appVersion?: string;
+			capabilities: string[];
+			canSelfUpgrade: boolean;
+		};
+		expect(hostInfo.appVersion).toBe(BOT_HOST_APP_VERSION);
+		expect(hostInfo.canSelfUpgrade).toBe(true);
+		expect(hostInfo.capabilities).toContain("executive-chief");
+		expect(hostInfo.capabilities).toContain("companion-bridge");
+		expect(hostInfo.capabilities).toContain("channels");
+
+		// readBotHostBuildInfo normalizes env commit and resolves packed/direct git HEAD cleanly.
+		const fromEnv = readBotHostBuildInfo({ envCommit: "ABCDEF1234567890" });
+		expect(fromEnv.appVersion).toBe(BOT_HOST_APP_VERSION);
+		expect(fromEnv.gitCommit).toBe("abcdef1");
+		const fromRepo = readBotHostBuildInfo({ envCommit: "" });
+		expect(fromRepo.appVersion).toBe(BOT_HOST_APP_VERSION);
+		if (fromRepo.gitCommit) {
+			expect(fromRepo.gitCommit).toMatch(/^[0-9a-f]{7}$/);
+		}
 
 		// 2. Native mode rejects container VNC ticket requests cleanly with 409.
 		const vncTicketRes = await fetch(`${baseUrl}/api/bots/${chief.id}/computer/vnc/ticket`, {

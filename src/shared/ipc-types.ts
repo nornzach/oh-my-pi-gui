@@ -1646,6 +1646,8 @@ export interface BotHostCredential {
 	publicUrl?: string | null;
 	backend?: RemoteHostBackend | null;
 	hostVersion?: string | null;
+	appVersion?: string | null;
+	gitCommit?: string | null;
 	exposureMode?: RemoteExposureMode | null;
 	/** Set to false for loopback local-docker credentials so they never pollute Saved Remote Hosts. */
 	saveToSavedHosts?: boolean;

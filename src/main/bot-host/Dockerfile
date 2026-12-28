@@ -11,5 +11,7 @@ COPY src/shared ./src/shared
 COPY src/main/rpc-bridge.ts ./src/main/rpc-bridge.ts
 COPY src/main/bot-host ./src/main/bot-host
 
+ARG OMP_BOT_GIT_COMMIT=""
+ENV OMP_BOT_GIT_COMMIT=$OMP_BOT_GIT_COMMIT
 ENV OMP_BOT_ROLE=host
 CMD ["bun", "run", "src/main/bot-host/index.ts"]

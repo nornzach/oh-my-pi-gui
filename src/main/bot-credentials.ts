@@ -23,6 +23,8 @@ export interface BotHostCredential {
 	publicUrl?: string | null;
 	backend?: RemoteHostBackend | null;
 	hostVersion?: string | null;
+	appVersion?: string | null;
+	gitCommit?: string | null;
 	exposureMode?: RemoteExposureMode | null;
 	saveToSavedHosts?: boolean;
 	replaceSavedHostId?: string;
@@ -90,6 +92,8 @@ export interface StoredSavedRemoteHost {
 	publicUrl?: string | null;
 	backend?: RemoteHostBackend | null;
 	hostVersion?: string | null;
+	appVersion?: string | null;
+	gitCommit?: string | null;
 	exposureMode?: RemoteExposureMode | null;
 	lastConnectedAt: number;
 }
@@ -132,6 +136,8 @@ function toPublicSavedHost(entry: StoredSavedRemoteHost, needsRepair = false): S
 		publicUrl: entry.publicUrl ?? null,
 		backend: entry.backend ?? null,
 		hostVersion: entry.hostVersion ?? null,
+		appVersion: entry.appVersion ?? null,
+		gitCommit: entry.gitCommit ?? null,
 		exposureMode: entry.exposureMode ?? null,
 		lastConnectedAt: entry.lastConnectedAt,
 		...(needsRepair ? { needsRepair: true } : {}),
@@ -237,6 +243,8 @@ export class BotHostCredentialStore {
 		const safeRemoteDir = sanitizeOptionalShortText(credential.remoteDir, 256);
 		const safePublicUrl = sanitizeOptionalHttpUrl(credential.publicUrl);
 		const safeHostVersion = sanitizeOptionalShortText(credential.hostVersion, 64);
+		const safeAppVersion = sanitizeOptionalShortText(credential.appVersion, 64);
+		const safeGitCommit = sanitizeOptionalShortText(credential.gitCommit, 40);
 
 		const nextEntry: StoredSavedRemoteHost = {
 			id: prev?.id ?? randomUUID(),
@@ -257,6 +265,8 @@ export class BotHostCredentialStore {
 			publicUrl: safePublicUrl !== undefined ? safePublicUrl : (prev?.publicUrl ?? null),
 			backend: credential.backend !== undefined ? credential.backend : (prev?.backend ?? null),
 			hostVersion: safeHostVersion !== undefined ? safeHostVersion : (prev?.hostVersion ?? null),
+			appVersion: safeAppVersion !== undefined ? safeAppVersion : (prev?.appVersion ?? null),
+			gitCommit: safeGitCommit !== undefined ? safeGitCommit : (prev?.gitCommit ?? null),
 			exposureMode: credential.exposureMode !== undefined ? credential.exposureMode : (prev?.exposureMode ?? null),
 			lastConnectedAt: now,
 		};
@@ -341,6 +351,8 @@ export class BotHostCredentialStore {
 		const safeRemoteDir = sanitizeOptionalShortText(patch.remoteDir, 256);
 		const safePublicUrl = sanitizeOptionalHttpUrl(patch.publicUrl);
 		const safeHostVersion = sanitizeOptionalShortText(patch.hostVersion, 64);
+		const safeAppVersion = sanitizeOptionalShortText(patch.appVersion, 64);
+		const safeGitCommit = sanitizeOptionalShortText(patch.gitCommit, 40);
 
 		const next = saved.map(entry => {
 			if (entry.id !== id) return entry;
@@ -356,6 +368,8 @@ export class BotHostCredentialStore {
 				...(safePublicUrl !== undefined ? { publicUrl: safePublicUrl } : {}),
 				...(patch.backend !== undefined ? { backend: patch.backend } : {}),
 				...(safeHostVersion !== undefined ? { hostVersion: safeHostVersion } : {}),
+				...(safeAppVersion !== undefined ? { appVersion: safeAppVersion } : {}),
+				...(safeGitCommit !== undefined ? { gitCommit: safeGitCommit } : {}),
 				...(patch.exposureMode !== undefined ? { exposureMode: patch.exposureMode } : {}),
 			};
 		});

@@ -2,6 +2,7 @@ import { parseHTML } from "linkedom";
 import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { BOT_HOST_APP_VERSION } from "../../../shared/bot-host-version";
 import { I18nProvider } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
 import { BotConnectionBadge, BotConnectionBanner, BotStateLabel } from "./BotFeedback";
@@ -132,9 +133,10 @@ describe("HostSettingsModal", () => {
 			Array.from(document.querySelectorAll("button")).find(btn => btn.textContent?.trim() === "Upgrade"),
 		).toBeDefined();
 
-		// Once upgraded to current capabilities (including executive-chief), Upgrade button hides cleanly.
+		// Live host with all capabilities but missing appVersion (pre-semver build) MUST still show Upgrade button!
 		await act(async () => {
 			useBotHostStore.setState({
+				hostAppVersion: null,
 				hostCapabilities: [
 					"smart-auto",
 					"host-upgrade",
@@ -143,13 +145,46 @@ describe("HostSettingsModal", () => {
 					"migration-ecosystem-v2",
 					"fork-omp-rpc",
 					"executive-chief",
+					"companion-bridge",
+					"channels",
 					"native-host",
 				],
 			});
 		});
 		expect(
 			Array.from(document.querySelectorAll("button")).find(btn => btn.textContent?.trim() === "Upgrade"),
+		).toBeDefined();
+		expect(document.body.textContent).toContain("Update available");
+
+		// Live host reporting an older semver appVersion (1.10.0 < current) MUST show version badge AND Upgrade button!
+		await act(async () => {
+			useBotHostStore.setState({
+				hostAppVersion: "1.10.0",
+			});
+		});
+		expect(document.body.textContent).toContain("v1.10.0");
+		expect(
+			Array.from(document.querySelectorAll("button")).find(btn => btn.textContent?.trim() === "Upgrade"),
+		).toBeDefined();
+
+		// Once upgraded to current appVersion + full capabilities, prominent Upgrade button hides,
+		// real version badge displays, and quiet manual upgrade icon remains available!
+		await act(async () => {
+			useBotHostStore.setState({
+				hostAppVersion: BOT_HOST_APP_VERSION,
+				hostGitCommit: "2b22cd3",
+			});
+		});
+		expect(
+			Array.from(document.querySelectorAll("button")).find(btn => btn.textContent?.trim() === "Upgrade"),
 		).toBeUndefined();
+		expect(document.body.textContent).toContain(`v${BOT_HOST_APP_VERSION}`);
+		const manualUpgradeBtn = document.querySelector<HTMLButtonElement>("[data-manual-upgrade-btn]");
+		expect(manualUpgradeBtn).not.toBeNull();
+		await act(async () => {
+			manualUpgradeBtn?.click();
+		});
+		expect(upgradeRemoteHost).toHaveBeenCalledTimes(2);
 
 		// Open Sync Local Bots sheet and verify summary + messages count + warnings rendering.
 		const syncBtn = Array.from(document.querySelectorAll("button")).find(btn =>
@@ -881,5 +916,94 @@ describe("HostSettingsModal", () => {
 			setVal(chatIdsInput, "987654321");
 		});
 		expect(submitAddBtn?.disabled).toBe(false);
+	});
+
+	it("shows Upgrade for online non-active hosts omitting appVersion without SSH and immediately re-probes health after upgrade", async () => {
+		const originalFetch = globalThis.fetch;
+		let upgradedOnServer = false;
+		let probeCalls = 0;
+
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url === "http://100.109.33.119:18780/health") {
+				probeCalls += 1;
+				return new Response(
+					JSON.stringify({
+						ok: true,
+						hostBackend: "native",
+						hostVersion: "2",
+						...(upgradedOnServer ? { appVersion: BOT_HOST_APP_VERSION, gitCommit: "2b22cd3" } : {}),
+						capabilities: [
+							"smart-auto",
+							"migration-import",
+							"seed-merge-v2",
+							"migration-ecosystem-v2",
+							"fork-omp-rpc",
+							"executive-chief",
+							"companion-bridge",
+							"channels",
+							"host-upgrade",
+							"native-host",
+						],
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}
+			throw new Error(`unexpected url ${url}`);
+		}) as unknown as typeof fetch;
+
+		const upgradeRemoteHost = vi.fn(async () => {
+			upgradedOnServer = true;
+			return {
+				ok: true,
+				status: "upgraded" as const,
+				message: "Remote host upgraded and reconnected.",
+			};
+		});
+
+		try {
+			useBotHostStore.setState({
+				hostMode: "local",
+				connected: true,
+				connectionState: "connected",
+				savedRemoteHosts: [
+					{
+						id: "host-no-ssh",
+						name: "100.109.33.119",
+						baseUrl: "http://100.109.33.119:18780",
+						backend: "native",
+						hostVersion: "2",
+						lastConnectedAt: Date.now(),
+					},
+				],
+				loadSavedRemoteHosts: vi.fn(async () => useBotHostStore.getState().savedRemoteHosts),
+				upgradeRemoteHost,
+			});
+
+			await mount(<HostSettingsModal open onClose={vi.fn()} />);
+
+			// Online non-active host without SSH and without appVersion MUST still show Update available + Upgrade button.
+			await vi.waitFor(() => {
+				expect(document.body.textContent).toContain("Update available");
+				expect(document.querySelector('button[aria-label="Upgrade"]')).not.toBeNull();
+			});
+			const callsBeforeUpgrade = probeCalls;
+
+			const upgradeBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Upgrade"]');
+			await act(async () => {
+				upgradeBtn?.click();
+			});
+			expect(upgradeRemoteHost).toHaveBeenCalledWith("host-no-ssh");
+
+			// Modal MUST re-probe /health immediately after upgrade so the card switches to vX.Y.Z + quiet manual upgrade icon.
+			await vi.waitFor(() => {
+				expect(probeCalls).toBeGreaterThan(callsBeforeUpgrade);
+				expect(document.body.textContent).toContain(`v${BOT_HOST_APP_VERSION}`);
+				expect(document.querySelector('button[aria-label="Upgrade"]')).toBeNull();
+				expect(document.querySelector("[data-manual-upgrade-btn]")).not.toBeNull();
+			});
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
 	});
 });
