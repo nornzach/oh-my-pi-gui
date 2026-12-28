@@ -4230,7 +4230,8 @@ export class LocalBotRuntime {
 			if (skipped) this.#emit({ type: "run.updated", run: skipped });
 			return { run: skipped ?? run, promise: Promise.resolve("") };
 		}
-		if (!meta.groupId && meta.source !== "handoff" && !meta.suppressNoop) {
+		// Only real human chat turns render a user bubble; scheduled routines, file watches, check-backs, and handoffs run silently.
+		if (!meta.groupId && meta.source === "chat") {
 			const message = this.#store.addMessage(botId, "user", meta.displayContent ?? prompt, run.id, {
 				source: meta.source,
 				routineName: meta.routineName,

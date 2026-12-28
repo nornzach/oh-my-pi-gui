@@ -182,10 +182,8 @@ describe("Bot overlays & panels", () => {
 
 		await mount(<BotWindow />);
 
-		const settingsBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find(
-			btn => btn.textContent?.trim() === "Settings",
-		);
-		expect(settingsBtn).toBeDefined();
+		const settingsBtn = document.querySelector<HTMLButtonElement>("button[data-bot-drawer-toggle]");
+		expect(settingsBtn).not.toBeNull();
 		settingsBtn?.focus();
 
 		await act(async () => {

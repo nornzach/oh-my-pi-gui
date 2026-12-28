@@ -569,6 +569,32 @@ describe("conversation navigation anchors", () => {
 		expect(anchor?.preview.length).toBeLessThanOrEqual(180);
 		expect(anchor?.preview.endsWith("…")).toBe(true);
 	});
+
+	it("hides external scheduled-task harness prompts from transcript rows and navigation anchors while preserving assistant work and user follow-ups", () => {
+		const scheduledPrompt =
+			"This is a scheduled run of an omp task. Nobody is watching it: do not ask questions.\n\n# Task: Hourly ClickHouse patrol\n\nInspect logs.\n\n## Finishing a round\nEnd each round by calling the `task_report` tool";
+		const round2Prompt =
+			"Round 2 of this scheduled run.\n\nGo deeper.\n\nEnd the round by calling `task_report`; it replaces your last report, so cover the whole run so far.";
+		const rows = buildHistoryRows(
+			[
+				{ role: "user", content: [{ type: "text", text: scheduledPrompt }], timestamp: 100 },
+				assistant([{ type: "text", text: "Round 1 report: 0 anomalies." }]),
+				{ role: "user", content: [{ type: "text", text: round2Prompt }], timestamp: 200 },
+				assistant([{ type: "text", text: "Round 2 report: verified cleanly." }]),
+				{ role: "user", content: [{ type: "text", text: "Thanks, check channel 2692 too" }], timestamp: 300 },
+			],
+			"full",
+		);
+		expect(rows).toHaveLength(3);
+		expect(rows.map(r => (r.kind === "message" ? r.message.role : r.kind))).toEqual([
+			"assistant",
+			"assistant",
+			"user",
+		]);
+		const anchors = buildConversationAnchors(rows, buildHistoryRowKeys(rows));
+		expect(anchors).toHaveLength(1);
+		expect(anchors[0]?.preview).toBe("Thanks, check channel 2692 too");
+	});
 });
 
 describe("conversation activity projection", () => {

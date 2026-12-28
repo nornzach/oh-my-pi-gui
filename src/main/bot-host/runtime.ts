@@ -3467,7 +3467,8 @@ export class BotRuntime {
 			resolve?.("");
 			return skipped ?? run;
 		}
-		if (!groupId && source !== "handoff" && !extra?.suppressNoop) {
+		// Only real human chat turns render a user bubble; scheduled routines, webhooks, check-backs, and handoffs run silently.
+		if (!groupId && source === "chat") {
 			const message = this.#store.addMessage(botId, "user", extra?.displayContent ?? prompt, run.id, {
 				source,
 				routineName,

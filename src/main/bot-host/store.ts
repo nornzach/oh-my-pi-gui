@@ -30,7 +30,11 @@ import {
 	type UpdateBotOpenLoopInput,
 } from "../../shared/bot-core/memory-db";
 import { redactBotSecrets } from "../../shared/bot-core/secrets";
-import { isHiddenBotStubMessage, summarizeBotMessagePreview } from "../../shared/bot-message-preview";
+import {
+	isHiddenBotStubMessage,
+	isInternalScheduledPromptMessage,
+	summarizeBotMessagePreview,
+} from "../../shared/bot-message-preview";
 import { defaultChiefInstructions, isLegacyDefaultChiefInstructions } from "../../shared/bot-presets";
 import {
 	type ActivitySourceId,
@@ -691,6 +695,7 @@ function truncateToolArgs(args: Record<string, unknown>): Record<string, unknown
 interface LightweightPreviewRow {
 	role?: BotMessage["role"];
 	sender_kind?: BotGroupMessage["senderKind"];
+	source?: BotMessage["source"] | null;
 	content: string;
 	view_card_json: string | null;
 	attachments_json: string | null;
@@ -702,7 +707,7 @@ function resolveLatestSummaryFromLightRows(rows: LightweightPreviewRow[]): {
 	lastPreview: string | null;
 } {
 	for (const row of rows) {
-		const contentOnly = { role: row.role, senderKind: row.sender_kind, content: row.content };
+		const contentOnly = { role: row.role, senderKind: row.sender_kind, source: row.source, content: row.content };
 		const quickPreview = summarizeBotMessagePreview(contentOnly, 120);
 		if (quickPreview !== null) {
 			return { lastMessageAt: row.created_at, lastPreview: quickPreview };
@@ -717,7 +722,14 @@ function resolveLatestSummaryFromLightRows(rows: LightweightPreviewRow[]): {
 				})()
 			: null;
 		const attachments = parseAttachmentsJson(row.attachments_json);
-		const fullInput = { role: row.role, senderKind: row.sender_kind, content: row.content, viewCard, attachments };
+		const fullInput = {
+			role: row.role,
+			senderKind: row.sender_kind,
+			source: row.source,
+			content: row.content,
+			viewCard,
+			attachments,
+		};
 		if (!isHiddenBotStubMessage(fullInput)) {
 			return { lastMessageAt: row.created_at, lastPreview: summarizeBotMessagePreview(fullInput, 120) };
 		}
@@ -2598,13 +2610,13 @@ export class BotStore {
 
 		const summaries: Record<string, BotTargetSummary> = {};
 		const botPreviewStmt = this.#db.query(
-			"SELECT role, content, view_card_json, attachments_json, created_at FROM messages WHERE bot_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 5",
+			"SELECT role, source, content, view_card_json, attachments_json, created_at FROM messages WHERE bot_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 5",
 		);
 		const botPreviewFallbackStmt = this.#db.query(
-			"SELECT role, content, view_card_json, attachments_json, created_at FROM messages WHERE bot_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 80",
+			"SELECT role, source, content, view_card_json, attachments_json, created_at FROM messages WHERE bot_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 80",
 		);
 		const botLatestUserAtStmt = this.#db.query(
-			"SELECT COALESCE(MAX(created_at), 0) AS ts FROM messages WHERE bot_id = ? AND role = 'user'",
+			"SELECT COALESCE(MAX(created_at), 0) AS ts FROM messages WHERE bot_id = ? AND role = 'user' AND COALESCE(source, 'chat') = 'chat'",
 		);
 		const botUnreadWithCursorStmt = this.#db.query(
 			`SELECT COUNT(*) AS cnt FROM messages
@@ -4290,7 +4302,7 @@ export class BotStore {
 		};
 		const dmRows = this.#db
 			.query(
-				`SELECT id, bot_id, run_id, role, sender_bot_id, content, created_at
+				`SELECT id, bot_id, run_id, role, source, sender_bot_id, content, created_at
 				FROM messages
 				WHERE content LIKE ? ESCAPE '\\' AND role IN ('user', 'assistant')
 				ORDER BY created_at DESC LIMIT ?`,
@@ -4300,6 +4312,7 @@ export class BotStore {
 			bot_id: string;
 			run_id: string | null;
 			role: string;
+			source: string | null;
 			sender_bot_id: string | null;
 			content: string;
 			created_at: number;
@@ -4322,16 +4335,25 @@ export class BotStore {
 			created_at: number;
 		}>;
 		const hits: BotMessageSearchHit[] = [
-			...dmRows.map(row => ({
-				targetKind: "bot" as const,
-				targetId: row.bot_id,
-				messageId: row.id,
-				runId: row.run_id,
-				senderName: row.role === "user" ? "You" : (botMap.get(row.sender_bot_id ?? row.bot_id) ?? "Bot"),
-				senderBotId: row.role === "user" ? null : (row.sender_bot_id ?? row.bot_id),
-				snippet: makeSnippet(row.content),
-				createdAt: row.created_at,
-			})),
+			...dmRows
+				.filter(
+					row =>
+						!isInternalScheduledPromptMessage({
+							role: row.role as BotMessage["role"],
+							source: (row.source ?? undefined) as BotMessage["source"],
+							content: row.content,
+						}),
+				)
+				.map(row => ({
+					targetKind: "bot" as const,
+					targetId: row.bot_id,
+					messageId: row.id,
+					runId: row.run_id,
+					senderName: row.role === "user" ? "You" : (botMap.get(row.sender_bot_id ?? row.bot_id) ?? "Bot"),
+					senderBotId: row.role === "user" ? null : (row.sender_bot_id ?? row.bot_id),
+					snippet: makeSnippet(row.content),
+					createdAt: row.created_at,
+				})),
 			...grpRows.map(row => ({
 				targetKind: "group" as const,
 				targetId: row.group_id,

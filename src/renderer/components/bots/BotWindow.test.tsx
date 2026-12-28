@@ -157,6 +157,18 @@ function button(label: string): HTMLButtonElement | null {
 	);
 }
 
+async function openDrawerTab(label: string): Promise<void> {
+	const drawer = document.querySelector("aside[data-bot-inspector-drawer]");
+	if (drawer?.getAttribute("data-open") !== "true") {
+		await click(document.querySelector("button[data-bot-drawer-toggle]"));
+	}
+	const tabBtn =
+		[...document.querySelectorAll<HTMLButtonElement>("aside[data-bot-inspector-drawer] button")].find(
+			item => item.getAttribute("aria-label") === label,
+		) ?? null;
+	await click(tabBtn);
+}
+
 async function typeInto(element: Element | null, value: string): Promise<void> {
 	if (!element) throw new Error("Expected editable element");
 	const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), "value");
@@ -240,7 +252,7 @@ describe("BotWindow", () => {
 		useBotHostStore.setState({ routines: [routine], deleteRoutine });
 		await mount();
 
-		await click(button("Routines"));
+		await openDrawerTab("Routines");
 		await click(button("Delete"));
 		const dialog = document.querySelector('[role="dialog"]');
 		expect(dialog?.textContent).toContain("Delete routine");
@@ -280,7 +292,7 @@ describe("BotWindow", () => {
 		useBotHostStore.setState({ sendMessage });
 		await mount();
 
-		await click(button("Routines"));
+		await openDrawerTab("Routines");
 		const request = "Every weekday at 9am, summarize my unread messages.";
 		const composer = document.querySelector(
 			'textarea[aria-label="e.g. Every weekday at 9am, summarize my unread messages."]',
@@ -848,7 +860,7 @@ describe("BotWindow", () => {
 		expect(restoredComposer?.value || restoredComposer?.defaultValue).toContain("> ");
 
 		// 4. Open Routines drawer, verify manual routine run is counted, open Edit modal, and Escape closes drawer
-		await click(button("Routines"));
+		await openDrawerTab("Routines");
 		expect(document.body.textContent).toContain("1 runs");
 		const editBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Edit routine"]');
 		expect(editBtn).not.toBeNull();
@@ -943,7 +955,7 @@ describe("BotWindow", () => {
 		});
 
 		await mount(<BotWindow />);
-		await click(button("Routines"));
+		await openDrawerTab("Routines");
 
 		// Routines sort by soonest nextRunAt: editBtns[0] is "5m Pulse" (+5m), editBtns[1] is "Midnight Audit" (+1h).
 		const editBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('button[aria-label="Edit routine"]'));
@@ -1145,22 +1157,80 @@ describe("BotWindow", () => {
 		);
 		expect(document.querySelector("aside[data-bot-inspector-drawer]")?.textContent).toContain("No runtime logs yet.");
 
-		// Close Activity drawer, wait for exit unmount, then re-open Activity normally from header.
-		await click(button("Activity"));
+		// Close Activity drawer, wait for exit unmount, then open drawer via Settings icon and switch to Activity -> Runs tab (not stuck on Logs).
+		await click(button("Close"));
 		await act(async () => {
 			await new Promise(resolve => setTimeout(resolve, 220));
 		});
-		await click(button("Activity"));
+		await click(document.querySelector("button[data-bot-drawer-toggle]"));
+		await click(
+			[...document.querySelectorAll<HTMLButtonElement>("aside[data-bot-inspector-drawer] button")].find(
+				item => item.getAttribute("aria-label") === "Routines" || item.getAttribute("aria-label") === "Activity",
+			)
+				? ([...document.querySelectorAll<HTMLButtonElement>("aside[data-bot-inspector-drawer] button")].find(
+						item => item.getAttribute("aria-label") === "Activity",
+					) ?? null)
+				: null,
+		);
 		expect(document.querySelector("aside[data-bot-inspector-drawer]")?.textContent).toContain("No runs yet.");
 	});
 
-	it("prompts before discarding unsaved workspace file edits when closing the drawer or switching bots", async () => {
+	it("keeps top bar minimal with a single Settings toggle, hides Computer on local/native hosts, and exposes Computer only on Docker hosts", async () => {
+		const bot = makeBot({ id: "bot-opt-a", name: "Chief", isMain: true });
+		seedBot(bot);
+		useBotHostStore.setState({
+			hostMode: "local",
+			connectionState: "connected",
+			connected: true,
+			activeBotId: bot.id,
+			activeTarget: { kind: "bot", id: bot.id },
+			restoreConnection: vi.fn(async () => {}),
+			loadMessages: vi.fn(async () => {}),
+		});
+
+		await mount();
+
+		// Header has ONLY the single Settings icon toggle — no top-bar segmented Computer/Routines/Activity buttons.
+		const header = document.querySelector("header");
+		expect(header?.querySelector("button[data-bot-drawer-toggle]")).not.toBeNull();
+		expect(header?.querySelector('button[aria-label="Routines"]')).toBeNull();
+		expect(header?.querySelector('button[aria-label="Activity"]')).toBeNull();
+		expect(header?.querySelector('button[aria-label="Computer"]')).toBeNull();
+		expect(header?.querySelector('button[aria-label="Workspace"]')).toBeNull();
+
+		// Opening the drawer on local mode shows Settings, Routines, Activity — and NO Computer/Workspace tab.
+		await click(header?.querySelector("button[data-bot-drawer-toggle]") ?? null);
+		let drawer = document.querySelector("aside[data-bot-inspector-drawer]");
+		expect(drawer?.querySelector('button[aria-label="Settings"]')).not.toBeNull();
+		expect(drawer?.querySelector('button[aria-label="Routines"]')).not.toBeNull();
+		expect(drawer?.querySelector('button[aria-label="Activity"]')).not.toBeNull();
+		expect(drawer?.querySelector('button[aria-label="Computer"]')).toBeNull();
+		expect(drawer?.querySelector('button[aria-label="Workspace"]')).toBeNull();
+
+		// Switching to remote Native Host also hides Computer.
+		await act(async () => {
+			useBotHostStore.setState({ hostMode: "remote", hostBackend: "native", hostCapabilities: ["native-host"] });
+		});
+		drawer = document.querySelector("aside[data-bot-inspector-drawer]");
+		expect(drawer?.querySelector('button[aria-label="Computer"]')).toBeNull();
+
+		// Switching to Docker host exposes Computer inside the drawer (never in the main header).
+		await act(async () => {
+			useBotHostStore.setState({ hostMode: "local-docker", hostBackend: "docker", hostCapabilities: [] });
+		});
+		drawer = document.querySelector("aside[data-bot-inspector-drawer]");
+		expect(drawer?.querySelector('button[aria-label="Computer"]')).not.toBeNull();
+		expect(header?.querySelector('button[aria-label="Computer"]')).toBeNull();
+	});
+
+	it("prompts before discarding unsaved Docker computer file edits when closing the drawer or switching bots", async () => {
 		const botA = makeBot({ id: "bot-a", name: "Chief", isMain: true });
 		const botB = makeBot({ id: "bot-b", name: "Helper" });
 		useUiStore.setState({ botsOpen: true });
 		useBotHostStore.setState({
 			...initialBotState,
-			hostMode: "local",
+			hostMode: "local-docker",
+			hostBackend: "docker",
 			connection: null,
 			connectionState: "connected",
 			connected: true,
@@ -1181,8 +1251,13 @@ describe("BotWindow", () => {
 
 		await mount();
 
-		// Open Workspace drawer, open readme.md, and make an unsaved edit.
-		await click(button("Workspace"));
+		// Open inspector drawer, switch to Computer tab (Docker host), open readme.md, and make an unsaved edit.
+		await click(document.querySelector("button[data-bot-drawer-toggle]"));
+		await click(
+			[...document.querySelectorAll<HTMLButtonElement>("aside[data-bot-inspector-drawer] button")].find(
+				item => item.getAttribute("aria-label") === "Computer",
+			) ?? null,
+		);
 		const fileBtn = [...document.querySelectorAll<HTMLButtonElement>("aside[data-bot-inspector-drawer] button")].find(
 			b => b.textContent?.includes("readme.md"),
 		);
@@ -1564,6 +1639,7 @@ describe("BotWindow", () => {
 
 		seedBot(chief);
 		useBotHostStore.setState({
+			hostMode: "local",
 			bots: [chief],
 			activeBotId: chief.id,
 			activeTarget: { kind: "bot", id: chief.id },
@@ -1630,17 +1706,25 @@ describe("BotWindow", () => {
 		expect(loadDeferredApprovals).toHaveBeenCalledTimes(1);
 		expect(loadHumanRequests).toHaveBeenCalledTimes(1);
 
-		// Header shows ONLY the 4 clean tabs — Pulse Briefings, Needs You, Brain, and Memory drawers are completely gone!
-		const drawerTabButtons = [...document.querySelectorAll<HTMLButtonElement>("header .omp-segmented button")];
-		expect(drawerTabButtons).toHaveLength(4);
-		expect(button("Workspace") ?? button("Computer")).not.toBeNull();
-		expect(button("Routines")).not.toBeNull();
-		expect(button("Activity")).not.toBeNull();
-		expect(button("Settings")).not.toBeNull();
+		// Header stays ultra-minimal with a single Settings icon toggle — no segmented Computer/Routines/Activity bar or legacy executive drawers!
+		expect(document.querySelectorAll("header .omp-segmented button")).toHaveLength(0);
+		expect(document.querySelector("header button[data-bot-drawer-toggle]")).not.toBeNull();
 		expect(button("Pulse Briefings")).toBeNull();
 		expect(button("Needs You")).toBeNull();
 		expect(button("Brain")).toBeNull();
 		expect(button("Memory")).toBeNull();
+		await click(document.querySelector("header button[data-bot-drawer-toggle]"));
+		const drawerTabButtons = [
+			...document.querySelectorAll<HTMLButtonElement>(
+				"aside[data-bot-inspector-drawer] [data-bot-drawer-tabs] button",
+			),
+		];
+		expect(drawerTabButtons).toHaveLength(3);
+		expect(button("Settings")).not.toBeNull();
+		expect(button("Routines")).not.toBeNull();
+		expect(button("Activity")).not.toBeNull();
+		expect(button("Workspace")).toBeNull();
+		expect(button("Computer")).toBeNull();
 
 		// Proactive briefing, pending deferred approval, and pending human request render natively inline inside the chat stream.
 		const mainChat = document.querySelector("main");

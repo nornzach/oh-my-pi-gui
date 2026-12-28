@@ -1,5 +1,6 @@
 /** ChatStream row construction and timeline marker derivation. */
 
+import { isScheduledTaskHarnessPrompt } from "../../../shared/bot-message-preview";
 import type { AgentMessage, MessageContent, RpcQueuedMessage } from "../../../shared/rpc-types";
 import { messageIdentity, messageTimestampMs } from "../../lib/message-identity";
 import {
@@ -283,12 +284,12 @@ export function buildTranscriptRowKeys(rows: readonly Row[]): string[] {
 	});
 }
 
-/** True for plain user messages and user-invoked `/skill:` custom turns. */
+/** True for plain user messages (excluding internal scheduled-task harness prompts) and user-invoked `/skill:` custom turns. */
 export function isUserTurnMessage(message: AgentMessage): boolean {
-	return (
-		message.role === "user" ||
-		(message.role === "custom" && message.customType === "skill-prompt" && message.attribution === "user")
-	);
+	if (message.role === "user") {
+		return !isScheduledTaskHarnessPrompt(messageText(message));
+	}
+	return message.role === "custom" && message.customType === "skill-prompt" && message.attribution === "user";
 }
 
 function userTurnPreviewText(message: AgentMessage): string {
@@ -434,8 +435,10 @@ export function isSilentAbort(message: AgentMessage): boolean {
 export function isVisibleTranscriptMessage(message: AgentMessage, hideTodoCalls = false): boolean {
 	if (message.role === "toolResult") return false;
 	if ((message.role === "custom" || message.role === "hookMessage") && message.display === false) return false;
+	if (message.role === "user") {
+		return !isScheduledTaskHarnessPrompt(messageText(message));
+	}
 	if (
-		message.role === "user" ||
 		message.role === "bashExecution" ||
 		message.role === "pythonExecution" ||
 		message.role === "branchSummary" ||

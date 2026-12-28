@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.10.1] - 2026-12-28
+
+### Changed
+
+- **Streamlined Bot Header & Context-Aware Inspector Drawer**: Replaced the 4-tab top-right segmented bar (`Computer | Routines | Activity | Settings`) in `BotWindow` with a single minimal Settings icon toggle (showing a subtle dot only on unread error logs or pending routine proposals), tucked `Settings | Routines | Activity` neatly inside the inspector drawer header, and removed the unused legacy `Computer` panel (UUID workspace path, empty file uploader, clipboard, and single-line shell box) on Local and Native Remote hosts while keeping container/VNC desktop controls available in Docker isolation mode.
+
+### Fixed
+
+- **Silent Scheduled Task Execution Without Preset Prompt Bubbles**: Stopped persisting internal wrapper prompts (`[Scheduled Routine: ...]`, `[Inbound Webhook: ...]`, `[File Watch Trigger: ...]`, `[Check-back Reminder]`) as fake `role: "user"` chat bubbles across both Local and Remote Bot runtimes so scheduled tasks run quietly and deliver only the bot's real output; automatically filtered legacy stored routine prompt rows from Bot transcripts, queued follow-up bubbles, sidebar previews, and cross-bot search, and hid external Scheduled Tasks harness prompts (`run.md` / `run-round.md`) when opening scheduled task sessions in `ChatStream`.
+
 ## [1.10.0] - 2026-12-28
 
 ### Added

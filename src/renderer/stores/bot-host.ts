@@ -6140,6 +6140,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				for (const [botId, list] of Object.entries(state.messages)) {
 					for (const msg of list) {
 						if (msg.role !== "user" && msg.role !== "assistant") continue;
+						if (isHiddenBotStubMessage(msg)) continue;
 						if (!msg.content.toLowerCase().includes(needle)) continue;
 						hits.push({
 							targetKind: "bot",
@@ -6163,7 +6164,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							messageId: msg.id,
 							runId: msg.runId,
 							senderName:
-								msg.senderKind === "user" ? "You" : (msg.senderBotId && botNames.get(msg.senderBotId)) || "Bot",
+								msg.senderKind === "user"
+									? "You"
+									: (msg.senderBotId && botNames.get(msg.senderBotId)) || msg.companionLabel?.trim() || "Bot",
 							senderBotId: msg.senderBotId,
 							snippet: msg.content.replace(/\s+/g, " ").trim().slice(0, 140),
 							createdAt: msg.createdAt,

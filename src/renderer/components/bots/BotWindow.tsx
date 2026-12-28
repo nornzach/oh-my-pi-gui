@@ -1,15 +1,4 @@
-import {
-	Activity,
-	ArrowLeft,
-	CalendarClock,
-	FolderOpen,
-	Monitor,
-	Plus,
-	RotateCcw,
-	Settings,
-	Users,
-	X,
-} from "lucide-react";
+import { Activity, ArrowLeft, CalendarClock, Monitor, Plus, RotateCcw, Settings, Users, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { BotMessage, BotRun } from "../../../shared/bot-protocol";
@@ -54,6 +43,11 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 	const closeBots = useUiStore(s => s.closeBots);
 
 	const hostMode = useBotHostStore(s => s.hostMode);
+	const hostBackend = useBotHostStore(s => s.hostBackend);
+	const hostCapabilities = useBotHostStore(s => s.hostCapabilities);
+	const isNativeRemote =
+		hostMode === "remote" && (hostBackend === "native" || hostCapabilities.includes("native-host"));
+	const isDockerHost = hostMode === "local-docker" || (hostMode === "remote" && !isNativeRemote);
 	const connection = useBotHostStore(s => s.connection);
 	const connectionState = useBotHostStore(s => s.connectionState);
 	const connected = useBotHostStore(s => s.connected);
@@ -111,9 +105,10 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 
 	const openDrawer = useCallback(
 		(tab: BotDrawerTab | null, focus?: BotDrawerFocus) => {
+			const normalizedTab: BotDrawerTab | null = tab === "computer" && !isDockerHost ? "settings" : tab;
 			const apply = () => {
-				setDrawerTab(tab);
-				if (tab === "activity") {
+				setDrawerTab(normalizedTab);
+				if (normalizedTab === "activity") {
 					if (focus === "logs") {
 						setActivityInitialTab("logs");
 						setActivityLogsNonce(n => n + 1);
@@ -122,13 +117,16 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 					}
 				}
 			};
-			if ((tab !== "settings" && settingsDirtyRef.current) || (tab !== "computer" && computerDirtyRef.current)) {
+			if (
+				(normalizedTab !== "settings" && settingsDirtyRef.current) ||
+				(normalizedTab !== "computer" && computerDirtyRef.current)
+			) {
 				runWithUnsavedGuard(apply);
 				return;
 			}
 			apply();
 		},
-		[runWithUnsavedGuard],
+		[isDockerHost, runWithUnsavedGuard],
 	);
 
 	const initialRestoreRanRef = useRef(false);
@@ -317,12 +315,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 		badge?: number;
 		badgeTone?: "accent" | "warning" | "error";
 	}> = [
-		{
-			id: "computer",
-			label: hostMode === "local" ? t("bots.workspace") : t("bots.computer"),
-			icon: hostMode === "local" ? FolderOpen : Monitor,
-			requiresBot: true,
-		},
+		{ id: "settings", label: t("bots.settings"), icon: Settings },
 		{
 			id: "routines",
 			label: t("bots.routines"),
@@ -338,7 +331,16 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 			badge: activeLogErrorCount > 0 ? activeLogErrorCount : undefined,
 			badgeTone: "error",
 		},
-		{ id: "settings", label: t("bots.settings"), icon: Settings },
+		...(isDockerHost
+			? [
+					{
+						id: "computer" as const,
+						label: t("bots.computer"),
+						icon: Monitor,
+						requiresBot: true,
+					},
+				]
+			: []),
 	];
 	const visibleDrawerTabs = activeGroup ? drawerTabs.filter(tab => !tab.requiresBot) : drawerTabs;
 
@@ -347,8 +349,11 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 		if (!activeBot && (drawerTab === "computer" || drawerTab === "routines")) {
 			return "settings";
 		}
+		if (drawerTab === "computer" && !isDockerHost) {
+			return "settings";
+		}
 		return drawerTab;
-	}, [drawerTab, activeBot]);
+	}, [drawerTab, activeBot, isDockerHost]);
 
 	const drawerOpen = Boolean(effectiveDrawerTab);
 	const { mounted: drawerMounted } = useOverlayPresence(drawerOpen);
@@ -573,47 +578,31 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 								</button>
 							)}
 
-							<div className="omp-segmented relative flex min-w-0 max-w-full items-center gap-0.5 overflow-x-auto p-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-								<Glide activeKey={effectiveDrawerTab} selector='[aria-pressed="true"]' variant="thumb" />
-								{visibleDrawerTabs.map(tab => {
-									const Icon = tab.icon;
-									const disabled = Boolean(tab.requiresBot && !activeBot);
-									const active = effectiveDrawerTab === tab.id;
-									return (
-										<button
-											key={tab.id}
-											type="button"
-											aria-label={tab.label}
-											title={tab.label}
-											disabled={disabled}
-											aria-pressed={active}
-											onClick={() => openDrawer(effectiveDrawerTab === tab.id ? null : tab.id)}
-											className={cx(
-												"relative z-1 inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-[8px] px-2 py-1 text-omp-xxs font-medium transition-colors duration-150 ease-out xl:px-2.5",
-												active ? "text-(--omp-text)" : "text-(--omp-muted) hover:text-(--omp-text)",
-												disabled && "cursor-not-allowed opacity-40",
-											)}
-										>
-											<Icon size={12} className="shrink-0" />
-											<span className={active ? "hidden lg:inline" : "hidden 2xl:inline"}>{tab.label}</span>
-											{tab.badge !== undefined && (
-												<span
-													className={cx(
-														"ml-0.5 rounded-full px-1 text-omp-xxs font-semibold tabular-nums",
-														tab.badgeTone === "error"
-															? "bg-(--omp-btn-danger-bg) text-(--omp-btn-danger-text)"
-															: tab.badgeTone === "accent"
-																? "bg-(--omp-accent-dim) text-(--omp-accent)"
-																: "bg-(--omp-warning-dim) text-(--omp-warning)",
-													)}
-												>
-													{tab.badge > 99 ? "99+" : tab.badge}
-												</span>
-											)}
-										</button>
-									);
-								})}
-							</div>
+							<button
+								type="button"
+								data-bot-drawer-toggle=""
+								aria-label={t("bots.settings")}
+								title={t("bots.settings")}
+								aria-pressed={drawerOpen}
+								onClick={() => openDrawer(drawerOpen ? null : "settings")}
+								className={cx(
+									"omp-bot-row omp-pressable relative flex size-7 items-center justify-center transition-colors",
+									drawerOpen
+										? "bg-(--omp-selected-bg) text-(--omp-text)"
+										: "text-(--omp-muted) hover:text-(--omp-text)",
+								)}
+							>
+								<Settings size={14} />
+								{!drawerOpen && (activeLogErrorCount > 0 || pendingRoutineProposalCount > 0) && (
+									<span
+										aria-hidden="true"
+										className={cx(
+											"absolute top-1 right-1 size-1.5 rounded-full ring-2 ring-(--omp-bg)",
+											activeLogErrorCount > 0 ? "bg-(--omp-error)" : "bg-(--omp-warning)",
+										)}
+									/>
+								)}
+							</button>
 						</div>
 					</header>
 
@@ -797,30 +786,69 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 						>
 							{drawerMounted && (
 								<div className="omp-bot-drawer flex h-full w-[min(360px,100vw)] min-w-0 flex-col xl:w-[400px]">
-									<div className="flex items-center justify-between border-b border-(--omp-border-muted) px-4 py-2.5">
-										<span className="text-omp-xs font-semibold text-(--omp-text)">
-											{renderedDrawerTab === "computer"
-												? hostMode === "local"
-													? t("bots.workspace")
-													: t("bots.computer")
-												: renderedDrawerTab === "routines"
-													? t("bots.routines")
-													: renderedDrawerTab === "activity"
-														? t("bots.activity")
-														: t("bots.settings")}
-										</span>
+									<div className="flex items-center justify-between gap-2 border-b border-(--omp-border-muted) px-3 py-2">
+										<div
+											data-bot-drawer-tabs=""
+											className="omp-segmented relative flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto p-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+										>
+											<Glide
+												activeKey={renderedDrawerTab}
+												selector='[aria-pressed="true"]'
+												variant="thumb"
+											/>
+											{visibleDrawerTabs.map(tab => {
+												const Icon = tab.icon;
+												const disabled = Boolean(tab.requiresBot && !activeBot);
+												const isCurrent = renderedDrawerTab === tab.id;
+												return (
+													<button
+														key={tab.id}
+														type="button"
+														aria-label={tab.label}
+														title={tab.label}
+														disabled={disabled}
+														aria-pressed={isCurrent}
+														onClick={() => openDrawer(tab.id)}
+														className={cx(
+															"relative z-1 inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-[8px] px-2 py-1 text-omp-xxs font-medium transition-colors duration-150 ease-out",
+															isCurrent
+																? "text-(--omp-text)"
+																: "text-(--omp-muted) hover:text-(--omp-text)",
+															disabled && "cursor-not-allowed opacity-40",
+														)}
+													>
+														<Icon size={12} className="shrink-0" />
+														<span>{tab.label}</span>
+														{tab.badge !== undefined && (
+															<span
+																className={cx(
+																	"ml-0.5 rounded-full px-1 text-omp-xxs font-semibold tabular-nums",
+																	tab.badgeTone === "error"
+																		? "bg-(--omp-btn-danger-bg) text-(--omp-btn-danger-text)"
+																		: tab.badgeTone === "accent"
+																			? "bg-(--omp-accent-dim) text-(--omp-accent)"
+																			: "bg-(--omp-warning-dim) text-(--omp-warning)",
+																)}
+															>
+																{tab.badge > 99 ? "99+" : tab.badge}
+															</span>
+														)}
+													</button>
+												);
+											})}
+										</div>
 										<button
 											type="button"
 											aria-label={t("common.close")}
 											onClick={() => openDrawer(null)}
-											className="omp-bot-row omp-pressable p-1 text-(--omp-muted) hover:text-(--omp-text)"
+											className="omp-bot-row omp-pressable shrink-0 p-1 text-(--omp-muted) hover:text-(--omp-text)"
 										>
 											<X size={14} />
 										</button>
 									</div>
 
 									<div key={renderedDrawerTab} className="flex min-h-0 flex-1 flex-col overflow-hidden">
-										{renderedDrawerTab === "computer" && activeBot ? (
+										{renderedDrawerTab === "computer" && activeBot && isDockerHost ? (
 											<BotComputerPanel
 												key={`${activeBot.id}:${discardNonce}`}
 												bot={activeBot}

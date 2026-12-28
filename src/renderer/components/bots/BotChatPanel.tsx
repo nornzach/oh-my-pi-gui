@@ -1129,6 +1129,11 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot, onSelectGroup }: 
 	);
 	const computer = useBotHostStore(s => s.computers[bot.id]);
 	const hostMode = useBotHostStore(s => s.hostMode);
+	const hostBackend = useBotHostStore(s => s.hostBackend);
+	const hostCapabilities = useBotHostStore(s => s.hostCapabilities);
+	const isNativeRemote =
+		hostMode === "remote" && (hostBackend === "native" || hostCapabilities.includes("native-host"));
+	const isDockerHost = hostMode === "local-docker" || (hostMode === "remote" && !isNativeRemote);
 	const connected = useBotHostStore(s => s.connected);
 	const connecting = useBotHostStore(s => s.connecting);
 	const connectionState = useBotHostStore(s => s.connectionState);
@@ -1274,11 +1279,13 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot, onSelectGroup }: 
 	);
 	const queuedUserMessages = useMemo(
 		() => [
-			...queuedRuns.map(run => ({
-				key: `queued-${run.id}`,
-				run,
-				message: cleanedMessages.find(m => m.role === "user" && m.runId === run.id) ?? null,
-			})),
+			...queuedRuns
+				.filter(run => run.trigger === "message" && !run.routineId)
+				.map(run => ({
+					key: `queued-${run.id}`,
+					run,
+					message: cleanedMessages.find(m => m.role === "user" && m.runId === run.id) ?? null,
+				})),
 			...optimisticQueuedMessages.map(message => ({
 				key: `queued-opt-${message.id}`,
 				run: null as BotRun | null,
@@ -1700,10 +1707,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot, onSelectGroup }: 
 		rawShowLiveTurn &&
 		(transcriptFilter === "all" || (transcriptFilter === "routines" ? activeRunIsRoutine : !activeRunIsRoutine));
 	const visibleQueuedUserMessages = useMemo(
-		() =>
-			transcriptFilter === "routines"
-				? queuedUserMessages.filter(item => Boolean(item.run?.routineId))
-				: queuedUserMessages,
+		() => (transcriptFilter === "routines" ? [] : queuedUserMessages),
 		[queuedUserMessages, transcriptFilter],
 	);
 	const visibleFailedRun =
@@ -2840,7 +2844,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot, onSelectGroup }: 
 						)}
 					</div>
 					<div className="flex shrink-0 items-center gap-1.5">
-						{onOpenDrawer && (
+						{onOpenDrawer && isDockerHost && (
 							<Button size="sm" variant="secondary" onClick={() => onOpenDrawer("computer")}>
 								<Monitor size={12} className="mr-1" />
 								{t("bots.computer")}

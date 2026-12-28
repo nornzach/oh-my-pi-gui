@@ -7696,5 +7696,36 @@ describe("LocalBotRuntime", () => {
 		const silentHbRun = await runtime.runManualRoutine(silentDmRoutine.id);
 		await vi.waitFor(() => expect(store.getRun(silentHbRun.id)?.state).toBe("succeeded"), { timeout: 10_000 });
 		expect(store.listMessages(chief.id, 100)).toHaveLength(dmCountBeforeHb);
+
+		// 10. Normal full scheduled routine (`mode: "full"`, `suppressNoop: false`) MUST run silently without persisting any `role: "user"` preset prompt bubble,
+		//     and legacy routine user prompts must be excluded from listTargetSummaries() & searchMessages().
+		const fullRoutine = store.createRoutine(
+			{
+				botId: chief.id,
+				name: "ClickHouse Hourly Patrol",
+				prompt: "scenario:full-routine-silent-trigger",
+				schedule: { kind: "interval", everyMs: 3_600_000, anchor: Date.now() },
+				mode: "full",
+				suppressNoop: false,
+			},
+			Date.now() + 3_600_000,
+		);
+		const fullRoutineRun = await runtime.runRoutine(fullRoutine);
+		await vi.waitFor(() => expect(store.getRun(fullRoutineRun.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		const fullRoutineMsgs = store.listMessages(chief.id, 100).filter(m => m.runId === fullRoutineRun.id);
+		expect(fullRoutineMsgs.some(m => m.role === "user")).toBe(false);
+		expect(fullRoutineMsgs.some(m => m.role === "assistant" && m.source === "routine")).toBe(true);
+
+		// Legacy user-role routine prompt already in SQLite must not pollute sidebar summary or search
+		const legacyRun = store.createRun(chief.id, "routine", fullRoutine.id);
+		store.addMessage(
+			chief.id,
+			"user",
+			"[Scheduled Routine: ClickHouse Hourly Patrol]\nOne of your scheduled routines is firing right now.\nUniqueLegacyRoutineMarker991",
+			legacyRun.id,
+			{ source: "routine", routineName: fullRoutine.name },
+		);
+		expect(store.listTargetSummaries()[`bot:${chief.id}`]?.lastPreview).not.toContain("Scheduled Routine");
+		expect(store.searchMessages("UniqueLegacyRoutineMarker991")).toEqual([]);
 	});
 });

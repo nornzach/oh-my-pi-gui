@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
+import { isScheduledTaskHarnessPrompt } from "../../../shared/bot-message-preview";
 import type { RpcQueuedMessage } from "../../../shared/rpc-types";
 import { useDisplayPreference } from "../../lib/display-preferences";
 import { buildEditCandidates } from "../../lib/edit-candidates";
@@ -207,7 +208,7 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 	const settledSplitIndex = useMemo(() => {
 		if (transcriptDetail === "compact" || !autoCollapseProcess) return foldedMessages.length;
 		const boundary = foldedMessages.findLastIndex(message => {
-			if (message.role === "user") return true;
+			if (message.role === "user") return !isScheduledTaskHarnessPrompt(messageText(message));
 			if (message.role !== "assistant") return false;
 			if (Array.isArray(message.content) && message.content.some(block => block.type === "toolCall")) return false;
 			return isRenderableMessageText(messageText(message));

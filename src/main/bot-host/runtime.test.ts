@@ -3106,4 +3106,49 @@ describe("BotRuntime", () => {
 		expect(supervisor.sent.filter(s => s.frame.type === "new_session")).toHaveLength(newSessionCountBefore);
 		expect(store.getSetting(`session_file:${bot.id}:chat`)).toBe(persistedDmFile);
 	});
+
+	test("scheduled routines and webhooks run silently without persisting preset user bubbles and hide legacy routine prompts from summaries and search", async () => {
+		const { store, runtime } = await fixture();
+		const bot = store.createBot({ name: "Watchtower" });
+		const routine = store.createRoutine(
+			{
+				botId: bot.id,
+				name: "ClickHouse Hourly Patrol",
+				prompt: "Inspect ClickHouse default.logs for the last hour.",
+				schedule: { kind: "interval", everyMs: 3_600_000, anchor: Date.now() },
+				mode: "full",
+				suppressNoop: false,
+			},
+			Date.now() + 3_600_000,
+		);
+		const run = await runtime.runRoutine(routine);
+		await waitFor(() => store.getRun(run.id)?.state === "succeeded");
+
+		const runMsgs = store.listMessages(bot.id, 50).filter(m => m.runId === run.id);
+		expect(runMsgs.some(m => m.role === "user")).toBe(false);
+		expect(runMsgs.some(m => m.role === "assistant" && m.source === "routine")).toBe(true);
+
+		const webhook = store.createWebhook({
+			botId: bot.id,
+			name: "GitHub Hook",
+			promptTemplate: "Summarize push event",
+		});
+		const hookRun = await runtime.triggerWebhook(webhook.webhook, '{"ref":"refs/heads/main"}');
+		await waitFor(() => store.getRun(hookRun.id)?.state === "succeeded");
+		const hookMsgs = store.listMessages(bot.id, 50).filter(m => m.runId === hookRun.id);
+		expect(hookMsgs.some(m => m.role === "user")).toBe(false);
+		expect(hookMsgs.some(m => m.role === "assistant" && m.source === "routine")).toBe(true);
+
+		// Legacy user-role routine prompts in SQLite must stay hidden from summaries and search
+		const legacyRun = store.createRun(bot.id, "routine", routine.id);
+		store.addMessage(
+			bot.id,
+			"user",
+			"[Scheduled Routine: ClickHouse Hourly Patrol]\nOne of your scheduled routines is firing right now.\nRemoteLegacyMarker882",
+			legacyRun.id,
+			{ source: "routine", routineName: routine.name },
+		);
+		expect(store.listTargetSummaries()[`bot:${bot.id}`]?.lastPreview).not.toContain("Scheduled Routine");
+		expect(store.searchMessages("RemoteLegacyMarker882")).toEqual([]);
+	});
 });
