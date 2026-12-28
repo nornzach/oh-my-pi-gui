@@ -256,10 +256,21 @@ export type RpcCommand =
 	| { id?: string; type: "get_scheduled_prompts" }
 	| { id?: string; type: "schedule_prompt"; text: string; when?: string; dueAt?: number }
 	| { id?: string; type: "cancel_scheduled_prompt"; promptId?: number; all?: boolean }
-	| { id?: string; type: "btw"; question: string; recordId?: string; inject?: boolean; images?: ImageContent[] }
+	| {
+			id?: string;
+			type: "btw";
+			question: string;
+			recordId?: string;
+			inject?: boolean;
+			images?: ImageContent[];
+			/** Skip disk history persistence and `<btw>` user-prompt wrapping (headless side-channel). */
+			ephemeral?: boolean;
+			/** Optional cap on read-only tool rounds (`read`/`grep`/`glob`); `0` disables read tools. */
+			maxReadRounds?: number;
+	  }
 	| { id?: string; type: "btw_aside"; question: string; images?: ImageContent[] }
 	| { id?: string; type: "btw_branch" }
-	| { id?: string; type: "btw_cancel"; recordId: string }
+	| { id?: string; type: "btw_cancel"; recordId?: string }
 	| { id?: string; type: "btw_inject"; recordId: string }
 	| { id?: string; type: "btw_steer"; recordId: string }
 	| { id?: string; type: "get_btw_history" }

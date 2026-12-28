@@ -23,6 +23,7 @@ import type {
 	BotFileWatch,
 	BotGroup,
 	BotGroupMessage,
+	BotGroupSession,
 	BotHumanRequest,
 	BotHumanRequestStatus,
 	BotLogEntry,
@@ -495,6 +496,9 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_DELETE_GROUP: "bots:local-delete-group",
 	BOTS_LOCAL_SEND_GROUP_MESSAGE: "bots:local-send-group-message",
 	BOTS_LOCAL_LOAD_GROUP_MESSAGES: "bots:local-load-group-messages",
+	BOTS_LOCAL_LIST_GROUP_SESSIONS: "bots:local-list-group-sessions",
+	BOTS_LOCAL_CANCEL_GROUP_SESSION: "bots:local-cancel-group-session",
+	BOTS_LOCAL_ARCHIVE_GROUP: "bots:local-archive-group",
 	BOTS_LOCAL_MARK_READ: "bots:local-mark-read",
 	BOTS_LOCAL_GET_COMPUTER: "bots:local-get-computer",
 	BOTS_LOCAL_GET_STATS: "bots:local-get-stats",
@@ -1869,6 +1873,9 @@ export interface OmpApi {
 			groupId: string,
 			options?: { limit?: number; beforeCreatedAt?: number },
 		): Promise<BotGroupMessage[]>;
+		listGroupSessions?(options?: { groupId?: string; limit?: number }): Promise<BotGroupSession[]>;
+		cancelGroupSession?(sessionId: string): Promise<BotGroupSession | null>;
+		archiveGroup?(groupId: string, archived: boolean): Promise<BotGroup>;
 		markRead(targetKey: string, readAt?: number): Promise<void>;
 		getComputer?(botId: string): Promise<BotComputer>;
 		getStats?(botId: string): Promise<BotContainerStats>;

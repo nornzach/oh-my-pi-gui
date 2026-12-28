@@ -87,28 +87,51 @@ export class BotRunUsageAccumulator {
 		}
 	}
 
-	applySessionStatsDelta(before: SessionStatsSample | null, after: SessionStatsSample | null): void {
+	applySessionStatsDelta(
+		before: SessionStatsSample | null,
+		after: SessionStatsSample | null,
+		options?: { takeMax?: boolean },
+	): void {
 		if (!after) return;
+		// Never apply lifetime session totals when `before` is missing under takeMax (prevents
+		// billing an entire persistent --continue session's cumulative spend to a single run).
+		if (options?.takeMax && !before) return;
+		const deltaInput = Math.max(0, Math.round(finiteNonNeg(after.inputTokens) - finiteNonNeg(before?.inputTokens)));
+		const deltaOutput = Math.max(
+			0,
+			Math.round(finiteNonNeg(after.outputTokens) - finiteNonNeg(before?.outputTokens)),
+		);
+		const deltaCacheRead = Math.max(
+			0,
+			Math.round(finiteNonNeg(after.cacheReadTokens) - finiteNonNeg(before?.cacheReadTokens)),
+		);
+		const deltaCacheWrite = Math.max(
+			0,
+			Math.round(finiteNonNeg(after.cacheWriteTokens) - finiteNonNeg(before?.cacheWriteTokens)),
+		);
+		const deltaCost = Math.max(0, finiteNonNeg(after.costUsd) - finiteNonNeg(before?.costUsd));
+
+		if (options?.takeMax) {
+			if (deltaInput + deltaOutput > this.#inputTokens + this.#outputTokens) {
+				this.#inputTokens = deltaInput;
+				this.#outputTokens = deltaOutput;
+			}
+			// Always reconcile cache tokens & USD cost independently so mid-run compaction never drops btw cache stats.
+			this.#cacheReadTokens = Math.max(this.#cacheReadTokens, deltaCacheRead);
+			this.#cacheWriteTokens = Math.max(this.#cacheWriteTokens, deltaCacheWrite);
+			if (deltaCost > this.#costUsd) {
+				this.#costUsd = deltaCost;
+			}
+			return;
+		}
 		if (this.#inputTokens + this.#outputTokens === 0) {
-			this.#inputTokens = Math.max(
-				0,
-				Math.round(finiteNonNeg(after.inputTokens) - finiteNonNeg(before?.inputTokens)),
-			);
-			this.#outputTokens = Math.max(
-				0,
-				Math.round(finiteNonNeg(after.outputTokens) - finiteNonNeg(before?.outputTokens)),
-			);
-			this.#cacheReadTokens = Math.max(
-				0,
-				Math.round(finiteNonNeg(after.cacheReadTokens) - finiteNonNeg(before?.cacheReadTokens)),
-			);
-			this.#cacheWriteTokens = Math.max(
-				0,
-				Math.round(finiteNonNeg(after.cacheWriteTokens) - finiteNonNeg(before?.cacheWriteTokens)),
-			);
+			this.#inputTokens = deltaInput;
+			this.#outputTokens = deltaOutput;
+			this.#cacheReadTokens = deltaCacheRead;
+			this.#cacheWriteTokens = deltaCacheWrite;
 		}
 		if (this.#costUsd === 0) {
-			this.#costUsd = Math.max(0, finiteNonNeg(after.costUsd) - finiteNonNeg(before?.costUsd));
+			this.#costUsd = deltaCost;
 		}
 	}
 

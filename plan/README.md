@@ -26,6 +26,8 @@ Source-verified against omp codebase (2026-08-01 audit).
 | 24 | [Agents View](./24-agents-view.md) | Issue #23: a docked Agents drawer tab, working-first roster that keeps the spawn tree, rich subagent transcripts reusing the main renderers, frame coalescing; a layered visual contract with a light/dark prototype in `mockups/` |
 | 25 | [Chief of Staff Bot](./25-chief-of-staff-bot.md) | 双轨自进化超级主 Bot：Git 透明大脑 (`SOUL.md`/`USER.md`/`MEMORY.md`)、Sleep-Time 预推演、双时间轴+A-MEM 融合记忆、全源感知 (OMP/Orca/Claude/Codex/GitHub/norn-m)、Goal/Loop/Advisor 编排与影子分支预执行、CaMeL 防注入隔离、远程↔本地多机伴侣桥、Pulse 晨报与全渠道触达 |
 | 26 | [Self-Evolving Autonomous Bot](./26-self-evolving-bot.md) | 六层真正自进化自治 Bot（L1–L6）：动态自写 Prompt 模块 (`prompts/*.md`)、BotLab 脚本与托管常驻服务空间、Canary 沙箱门禁 `self_extend` 热扩展与自愈 Watchdog、自组织 Swarm/调度拓扑、`request_human_help` + 加密 Secret Vault + 挂起自动续跑、投机式核心自修补 + Evolution Ledger 演化账本 |
+| 27 | [Shadow Divergent Advisor](./27-shadow-divergent-advisor.md) | 默认幕后思维扩散与元认知顾问（Option A）：复用 Core `btw` 零进程副作用只读旁路，静默优先自主决策是否介入，四维评估（发散扩展 / 边界校准 / 行为纠偏 / 有界 Loop 升级），Git 自进化 `ADVISOR.md` + CaMeL 污点防护 + 本地/远程全端对等 |
+| 28 | [Autonomous Group War-Room](./28-autonomous-group-war-room.md) | 主 Bot 自主调度协作群聊全链路方案：`group_convene` 有界多轮专家圆桌（盲评→交叉质询→收敛/提前 `[PASS]`）、人类中途插话接管、`read_group`/`manage_group`/`post_to_group` 完整工具链、`<situational-brief>` 群感知与主/专才宪法、主对话内嵌作战室卡片 + 群内圆桌进度条/轮次分隔/静默芯片 + GPU 合成器微动效 + 防轰炸分级合并通知 |
 
 ## Key Decisions
 

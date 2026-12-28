@@ -92,6 +92,7 @@ export interface CompanionBridgeDeps {
 		applySyncDelta: (delta: BotMemorySyncDelta, options?: { chiefBotId?: string | null }) => ApplySyncDeltaResult;
 	};
 	invokeLocalBot: (params: CompanionBotInvokeParams) => Promise<CompanionBotInvokeResult>;
+	cancelLocalBotInvoke?: (invokeKey: string) => Promise<boolean> | boolean;
 	refreshWorkspaces?: () => Promise<void> | void;
 	queryOmpMemory?: (params: CompanionOmpMemoryQueryParams) => Promise<CompanionOmpMemoryQueryResult>;
 	getChiefBotId?: () => string | null | undefined;
@@ -140,12 +141,23 @@ function buildBridgeWsUrl(remoteUrl: string, token: string): { displayUrl: strin
 	return { displayUrl, connectUrl: authUrl.toString() };
 }
 
-function isProtectedSoulPath(relPath: string): boolean {
-	const normalized = relPath
+export function isProtectedSoulPath(relPath: string): boolean {
+	const cleaned = relPath
 		.trim()
 		.replace(/\\/g, "/")
 		.replace(/^\.\/+/, "");
-	return normalized.toLowerCase() === "soul.md" || /(?:^|\/)soul\.md$/i.test(normalized);
+	if (!cleaned || cleaned.includes("\0") || /[\r\n]/.test(cleaned)) return true;
+	if (cleaned.startsWith("/") || /^[a-zA-Z]:/.test(cleaned)) return true;
+	const segments = cleaned.split("/");
+	if (segments.some(seg => seg === "" || seg === "." || seg === ".." || seg.toLowerCase() === ".git")) {
+		return true;
+	}
+	const normalized = path.posix.normalize(cleaned).replace(/^\.\/+/, "");
+	if (!normalized || normalized === "." || normalized === ".." || normalized.startsWith("../")) {
+		return true;
+	}
+	const lower = normalized.toLowerCase();
+	return lower === "soul.md" || lower === "advisor.md" || /(?:^|\/)(?:soul|advisor)\.md$/.test(lower);
 }
 
 function filterValidHubSources(raw: unknown): ActivitySourceId[] | undefined {
@@ -175,12 +187,21 @@ function extractFileMtimes(payload: unknown): Record<string, number> {
 			? (rec.mtimes as Record<string, unknown>)
 			: rec.fileMtimes && typeof rec.fileMtimes === "object" && !Array.isArray(rec.fileMtimes)
 				? (rec.fileMtimes as Record<string, unknown>)
-				: null;
+				: rec.fileMeta && typeof rec.fileMeta === "object" && !Array.isArray(rec.fileMeta)
+					? (rec.fileMeta as Record<string, unknown>)
+					: rec.updatedAtByFile && typeof rec.updatedAtByFile === "object" && !Array.isArray(rec.updatedAtByFile)
+						? (rec.updatedAtByFile as Record<string, unknown>)
+						: null;
 	if (!raw) return {};
 	const out: Record<string, number> = {};
-	for (const [relPath, mtime] of Object.entries(raw)) {
-		if (typeof mtime === "number" && Number.isFinite(mtime) && mtime > 0) {
-			out[relPath] = mtime;
+	for (const [relPath, entry] of Object.entries(raw)) {
+		if (typeof entry === "number" && Number.isFinite(entry) && entry > 0) {
+			out[relPath] = entry;
+		} else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+			const updatedAt = (entry as Record<string, unknown>).updatedAt;
+			if (typeof updatedAt === "number" && Number.isFinite(updatedAt) && updatedAt > 0) {
+				out[relPath] = updatedAt;
+			}
 		}
 	}
 	return out;
@@ -1282,6 +1303,13 @@ export class CompanionBridgeClient {
 				throw new CompanionRpcError("prompt is required for bot.invoke.", "INVALID_PARAMS");
 			}
 			return await this.#deps.invokeLocalBot(params);
+		});
+
+		peer.registerHandler("bot.cancel", async params => {
+			const invokeKey = typeof params.invokeKey === "string" ? params.invokeKey.trim() : "";
+			if (!invokeKey || !this.#deps.cancelLocalBotInvoke) return { cancelled: false };
+			const cancelled = await this.#deps.cancelLocalBotInvoke(invokeKey);
+			return { cancelled: Boolean(cancelled) };
 		});
 
 		peer.registerHandler("memory.sync_pull", params => {

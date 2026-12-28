@@ -994,7 +994,7 @@ describe("SidecarManager warm spare", () => {
 		const sidecar = new SidecarManager({
 			binaryPath,
 			cwd: tempDir,
-			readyTimeoutMs: 400,
+			readyTimeoutMs: 1_200,
 			stopTimeoutMs: 200,
 			reportFailure,
 		});

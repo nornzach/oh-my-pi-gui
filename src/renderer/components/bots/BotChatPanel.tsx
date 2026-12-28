@@ -35,6 +35,7 @@ import {
 } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { partitionApprovalOptions } from "../../../shared/approval-prompt";
+import { SHADOW_ADVISOR_TOOL_NAME } from "../../../shared/bot-core/shadow-advisor";
 import { isHiddenBotStubMessage } from "../../../shared/bot-message-preview";
 import type {
 	BotApproval,
@@ -42,6 +43,8 @@ import type {
 	BotBriefing,
 	BotDeferredApproval,
 	BotDelegation,
+	BotGroupMessage,
+	BotGroupSession,
 	BotHumanRequest,
 	BotMessage,
 	BotProfile,
@@ -79,6 +82,7 @@ import { BotConnectorOAuthBar } from "./BotConnectorCard";
 import { BotConnectorPopover } from "./BotConnectorPopover";
 import { DelegationChainCard } from "./BotDelegationTopology";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
+import { BotGroupSessionCard } from "./BotGroupSessionCard";
 import {
 	BotInlineBriefingMessage,
 	BotInlineDeferredApprovalCard,
@@ -118,6 +122,7 @@ export interface BotChatPanelProps {
 	bot: BotProfile;
 	onOpenDrawer?: (tab: BotDrawerTab, focus?: BotDrawerFocus) => void;
 	onSelectBot?: (botId: string) => void;
+	onSelectGroup?: (groupId: string) => void;
 }
 
 const SCROLL_BOTTOM_THRESHOLD = 24;
@@ -139,6 +144,8 @@ const EMPTY_DELEGATIONS: BotDelegation[] = [];
 const EMPTY_BRIEFINGS: BotBriefing[] = [];
 const EMPTY_DEFERRED_APPROVALS: BotDeferredApproval[] = [];
 const EMPTY_HUMAN_REQUESTS: BotHumanRequest[] = [];
+const EMPTY_GROUP_SESSIONS: BotGroupSession[] = [];
+const EMPTY_GROUP_MESSAGES_BY_ID: Record<string, BotGroupMessage[]> = {};
 const EMPTY_TOOL_STEPS_MAP: Record<string, BotToolStep[]> = {};
 const EMPTY_PHRASES_MAP: Record<string, string> = {};
 const FILTER_KEYS = ["all", "chat", "routines"] as const;
@@ -302,6 +309,13 @@ const BotLiveTurn = memo(function BotLiveTurn({
 		[isWorking, runningToolName, hasPendingApproval, hasError, justFinished],
 	);
 	const isRetryingRun = Boolean(activeRun && typeof activeRun.retryAttempt === "number" && activeRun.retryAttempt > 0);
+	const visibleActiveSteps = useMemo(
+		() =>
+			showToolSteps ? activeRunSteps : activeRunSteps.filter(step => step.toolName === SHADOW_ADVISOR_TOOL_NAME),
+		[activeRunSteps, showToolSteps],
+	);
+	const hasRunningVisibleStep = visibleActiveSteps.some(step => step.state === "running");
+
 	const liveProgressText = useMemo(() => {
 		if (activeRun && typeof activeRun.retryAttempt === "number" && activeRun.retryAttempt > 0) {
 			return t("bots.retrying", {
@@ -310,12 +324,12 @@ const BotLiveTurn = memo(function BotLiveTurn({
 			});
 		}
 		if (showToolSteps) {
-			return workingPhrase || t("bots.thinking");
+			return visibleActiveSteps.length > 0 ? t("bots.thinking") : workingPhrase || t("bots.thinking");
 		}
 		return friendlyToolProgressLabel(runningStep, botsById, t) || t("bots.thinking");
-	}, [activeRun, showToolSteps, workingPhrase, runningStep, botsById, t]);
+	}, [activeRun, showToolSteps, visibleActiveSteps.length, workingPhrase, runningStep, botsById, t]);
 
-	if (!isWorking && !streamingText && activeRunSteps.length === 0) return null;
+	if (!isWorking && !streamingText && visibleActiveSteps.length === 0) return null;
 
 	return (
 		<div className="omp-msg-enter flex items-start gap-3">
@@ -333,12 +347,12 @@ const BotLiveTurn = memo(function BotLiveTurn({
 				<div className="flex items-center gap-2">
 					<span className="text-omp-sm font-semibold text-(--omp-text)">{bot.name}</span>
 				</div>
-				{showToolSteps && activeRunSteps.length > 0 && <ToolRunGroup steps={activeRunSteps} />}
+				{visibleActiveSteps.length > 0 && <ToolRunGroup steps={visibleActiveSteps} />}
 				{streamingText ? (
 					<div className="omp-streaming omp-bot-prose text-omp-md text-(--omp-text)">
 						<StreamingMarkdown content={streamingText} />
 					</div>
-				) : isRetryingRun || !(showToolSteps && activeRunSteps.length > 0) ? (
+				) : isRetryingRun || !hasRunningVisibleStep ? (
 					<div>
 						<div
 							data-bot-thinking=""
@@ -574,17 +588,18 @@ const BotMessageRow = memo(function BotMessageRow({
 			<div className="flex min-w-0 flex-1 flex-col gap-1.5">
 				<div className="flex items-center gap-2">
 					<span className="text-omp-sm font-semibold text-(--omp-text)">{bot.name}</span>
-					{msg.source === "routine" && (
-						<button
-							type="button"
-							onClick={onOpenRoutines}
-							title={t("bots.routines")}
-							className="omp-bot-surface-subtle inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-omp-xxs text-(--omp-muted) transition-colors hover:border-(--omp-border) hover:text-(--omp-text)"
-						>
-							<CalendarClock size={11} className="text-(--omp-accent)" />
-							{msg.routineName || t("bots.routines")}
-						</button>
-					)}
+					{msg.source === "routine" &&
+						!(msg.routineName && /^(?:T[1-4]\b|Executive Track\b)/i.test(msg.routineName.trim())) && (
+							<button
+								type="button"
+								onClick={onOpenRoutines}
+								title={t("bots.routines")}
+								className="omp-bot-surface-subtle inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-omp-xxs text-(--omp-muted) transition-colors hover:border-(--omp-border) hover:text-(--omp-text)"
+							>
+								<CalendarClock size={11} className="text-(--omp-accent)" />
+								{msg.routineName || t("bots.routines")}
+							</button>
+						)}
 					{msg.workRef && (
 						<span className="omp-bot-surface-subtle inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-omp-xxs text-(--omp-muted)">
 							<GitBranch size={11} className="text-(--omp-accent)" />
@@ -1014,7 +1029,7 @@ const BotComposerInput = memo(function BotComposerInput({
 	);
 });
 
-export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelProps) {
+export function BotChatPanel({ bot, onOpenDrawer, onSelectBot, onSelectGroup }: BotChatPanelProps) {
 	const t = useT();
 	const workspaceActive = useBotWorkspaceActive();
 	const workspaceActiveRef = useRef(workspaceActive);
@@ -1072,6 +1087,25 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 				: EMPTY_HUMAN_REQUESTS,
 		),
 	);
+	const botGroupSessions = useBotHostStore(
+		useShallow(s =>
+			workspaceActive
+				? s.groupSessions.filter((gs: BotGroupSession) => gs.initiatedByBotId === bot.id && Boolean(gs.originRunId))
+				: EMPTY_GROUP_SESSIONS,
+		),
+	);
+	const sessionGroupIds = useMemo(() => [...new Set(botGroupSessions.map(gs => gs.groupId))], [botGroupSessions]);
+	const sessionGroupMessagesById = useBotHostStore(
+		useShallow(s => {
+			if (!workspaceActive || sessionGroupIds.length === 0) return EMPTY_GROUP_MESSAGES_BY_ID;
+			const picked: Record<string, BotGroupMessage[]> = {};
+			for (const gid of sessionGroupIds) {
+				const list = s.groupMessages[gid];
+				if (list && list.length > 0) picked[gid] = list;
+			}
+			return picked;
+		}),
+	);
 	const bots = useBotHostStore(s => s.bots);
 	const displayPrefs = useBotHostStore(s => s.displayPrefs);
 	const rawDelegations = useBotHostStore(s =>
@@ -1116,12 +1150,15 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const jumpToRunRequest = useBotHostStore(s => s.jumpToRunRequest);
 	const sendMessage = useBotHostStore(s => s.sendMessage);
 	const loadOlderMessages = useBotHostStore(s => s.loadOlderMessages);
+	const loadGroupMessages = useBotHostStore(s => s.loadGroupMessages);
 	const answerViewCard = useBotHostStore(s => s.answerViewCard);
 	const runRoutine = useBotHostStore(s => s.runRoutine);
 	const cancelRun = useBotHostStore(s => s.cancelRun);
 	const resolveApproval = useBotHostStore(s => s.resolveApproval);
 	const answerDelegation = useBotHostStore(s => s.answerDelegation);
+	const cancelGroupSession = useBotHostStore(s => s.cancelGroupSession);
 	const setActiveBotId = useBotHostStore(s => s.setActiveBotId);
+	const setActiveTarget = useBotHostStore(s => s.setActiveTarget);
 	const setTargetDraft = useBotHostStore(s => s.setTargetDraft);
 	const clearTargetDraft = useBotHostStore(s => s.clearTargetDraft);
 	const lateConfirmedSend = useBotHostStore(s => s.lateConfirmedSendsByTarget[targetKey]);
@@ -1208,14 +1245,20 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const activeRunId = activeRun?.id ?? null;
 	const toolSteps = useBotHostStore(
 		useShallow(s => {
-			if (!workspaceActive || !s.displayPrefs.showToolSteps) return EMPTY_TOOL_STEPS_MAP;
+			if (!workspaceActive) return EMPTY_TOOL_STEPS_MAP;
+			const showAll = s.displayPrefs.showToolSteps;
+			let hasAny = false;
 			const picked: Record<string, BotToolStep[]> = {};
 			for (const [runId, steps] of Object.entries(s.toolSteps)) {
 				if (runId === activeRunId || steps.length === 0) continue;
 				const first = steps[0]!;
-				if (first.botId === bot.id && !first.groupId) picked[runId] = steps;
+				if (first.botId !== bot.id || first.groupId) continue;
+				if (showAll || steps.some(step => step.toolName === SHADOW_ADVISOR_TOOL_NAME)) {
+					picked[runId] = steps;
+					hasAny = true;
+				}
 			}
-			return picked;
+			return hasAny ? picked : EMPTY_TOOL_STEPS_MAP;
 		}),
 	);
 	const queuedRuns = useMemo(
@@ -1353,23 +1396,81 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 	const hasActiveRunSteps = useBotHostStore(s =>
 		Boolean(workspaceActive && activeRun && (s.toolSteps[activeRun.id]?.length ?? 0) > 0),
 	);
-	const firstAssistantMsgIdByRun = useMemo(() => {
-		const map = new Map<string, string>();
+	const { firstAssistantMsgIdByRun, lastAssistantMsgIdByRun } = useMemo(() => {
+		const first = new Map<string, string>();
+		const last = new Map<string, string>();
 		for (const msg of visibleMessages) {
-			if (msg.role !== "user" && msg.runId && !map.has(msg.runId)) {
-				map.set(msg.runId, msg.id);
+			if (msg.role === "assistant" && msg.runId) {
+				if (!first.has(msg.runId)) first.set(msg.runId, msg.id);
+				last.set(msg.runId, msg.id);
 			}
 		}
-		return map;
+		return { firstAssistantMsgIdByRun: first, lastAssistantMsgIdByRun: last };
 	}, [visibleMessages]);
+	const visibleStepsByRun = useMemo(() => {
+		if (displayPrefs.showToolSteps) return toolSteps;
+		const filtered: Record<string, BotToolStep[]> = {};
+		for (const [runId, steps] of Object.entries(toolSteps)) {
+			const advisorOnly = steps.filter(step => step.toolName === SHADOW_ADVISOR_TOOL_NAME);
+			if (advisorOnly.length > 0) filtered[runId] = advisorOnly;
+		}
+		return filtered;
+	}, [toolSteps, displayPrefs.showToolSteps]);
+	const visibleBotGroupSessions = useMemo(() => {
+		if (botGroupSessions.length === 0) return EMPTY_GROUP_SESSIONS;
+		const loadedMessageRunIds = new Set<string>();
+		const routineMsgRunIds = new Set<string>();
+		let oldestLoadedMsgTs: number | null = null;
+		for (const msg of nonQueuedMessages) {
+			if (msg.runId) {
+				loadedMessageRunIds.add(msg.runId);
+				if (msg.source === "routine") routineMsgRunIds.add(msg.runId);
+			}
+			if (!msg.id.startsWith("optimistic:") && (oldestLoadedMsgTs === null || msg.createdAt < oldestLoadedMsgTs)) {
+				oldestLoadedMsgTs = msg.createdAt;
+			}
+		}
+		const botRunById = new Map<string, BotRun>();
+		for (const run of botRuns) botRunById.set(run.id, run);
+
+		const filtered: BotGroupSession[] = [];
+		for (const gs of botGroupSessions) {
+			const isRunning = gs.status === "running";
+			if (!isRunning) {
+				// Prevent stale historical sessions from resurfacing as ghost cards after /reset.
+				if (nonQueuedMessages.length === 0) continue;
+				const matchesLoadedMessage = Boolean(gs.originRunId && loadedMessageRunIds.has(gs.originRunId));
+				const withinLoadedWindow = oldestLoadedMsgTs !== null && gs.startedAt >= oldestLoadedMsgTs;
+				if (!matchesLoadedMessage && !withinLoadedWindow) continue;
+			}
+			const isRoutineSession = Boolean(
+				gs.originRunId && (botRunById.get(gs.originRunId)?.routineId || routineMsgRunIds.has(gs.originRunId)),
+			);
+			if (transcriptFilter === "routines" && !isRoutineSession) continue;
+			if (transcriptFilter === "chat" && isRoutineSession) continue;
+			filtered.push(gs);
+		}
+		filtered.sort((a, b) => (a.startedAt !== b.startedAt ? a.startedAt - b.startedAt : a.id.localeCompare(b.id)));
+		return filtered;
+	}, [botGroupSessions, nonQueuedMessages, botRuns, transcriptFilter]);
+
 	const timelineItems = useMemo(() => {
 		type RawTimelineItem =
 			| { kind: "message"; id: string; message: BotMessage }
 			| { kind: "delegation"; id: string; delegation: BotDelegation }
-			| { kind: "briefing"; id: string; createdAt: number; briefing: BotBriefing };
+			| { kind: "briefing"; id: string; createdAt: number; briefing: BotBriefing }
+			| { kind: "group-session"; id: string; session: BotGroupSession };
 		type TimelineItem = RawTimelineItem | { kind: "delegation-chain"; id: string; delegations: BotDelegation[] };
+		const itemTimestamp = (item: RawTimelineItem): number =>
+			item.kind === "message"
+				? item.message.createdAt
+				: item.kind === "delegation"
+					? item.delegation.createdAt
+					: item.kind === "group-session"
+						? item.session.startedAt
+						: item.createdAt;
 		// Preserve backend run-grouped message ordering as the timeline spine,
-		// interleaving delegations and proactive briefings chronologically without re-sorting messages.
+		// interleaving delegations, proactive briefings, and war-room sessions chronologically.
 		const raw: RawTimelineItem[] = visibleMessages.map(message => ({
 			kind: "message",
 			id: `msg:${message.id}`,
@@ -1407,13 +1508,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 						const existing = raw[i];
 						if (!existing) continue;
 						if (existing.kind === "message" && existing.message.id.startsWith("optimistic:")) continue;
-						const existingTs =
-							existing.kind === "message"
-								? existing.message.createdAt
-								: existing.kind === "delegation"
-									? existing.delegation.createdAt
-									: existing.createdAt;
-						if (existingTs <= delegation.createdAt) {
+						if (itemTimestamp(existing) <= delegation.createdAt) {
 							insertAt = i + 1;
 							break;
 						}
@@ -1442,13 +1537,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 					const existing = raw[i];
 					if (!existing) continue;
 					if (existing.kind === "message" && existing.message.id.startsWith("optimistic:")) continue;
-					const existingTs =
-						existing.kind === "message"
-							? existing.message.createdAt
-							: existing.kind === "delegation"
-								? existing.delegation.createdAt
-								: existing.createdAt;
-					if (existingTs <= briefing.createdAt) {
+					if (itemTimestamp(existing) <= briefing.createdAt) {
 						insertAt = i + 1;
 						break;
 					}
@@ -1458,6 +1547,74 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 						existing => existing.kind === "message" && !existing.message.id.startsWith("optimistic:"),
 					);
 					insertAt = firstNonOptimistic === -1 ? 0 : firstNonOptimistic;
+				}
+				raw.splice(insertAt, 0, entry);
+			}
+		}
+		if (visibleBotGroupSessions.length > 0) {
+			for (const session of visibleBotGroupSessions) {
+				const entry: RawTimelineItem = {
+					kind: "group-session",
+					id: `gs:${session.id}`,
+					session,
+				};
+				let insertAt = -1;
+				if (session.originRunId) {
+					// Anchor before the FIRST assistant message for originRunId, keeping chronological order
+					// relative to delegations and earlier sessions of the same run.
+					let firstAssistantIdx = -1;
+					let userIdx = -1;
+					for (let i = 0; i < raw.length; i += 1) {
+						const existing = raw[i];
+						if (existing?.kind !== "message" || existing.message.runId !== session.originRunId) continue;
+						if (existing.message.role === "user") {
+							userIdx = i;
+						} else if (existing.message.role === "assistant" && firstAssistantIdx === -1) {
+							firstAssistantIdx = i;
+						}
+					}
+					if (firstAssistantIdx !== -1) {
+						const floorIdx = userIdx !== -1 && userIdx < firstAssistantIdx ? userIdx + 1 : 0;
+						insertAt = firstAssistantIdx;
+						while (insertAt > floorIdx) {
+							const prev = raw[insertAt - 1];
+							if (!prev || (prev.kind !== "delegation" && prev.kind !== "group-session")) break;
+							if (itemTimestamp(prev) > session.startedAt) {
+								insertAt -= 1;
+							} else {
+								break;
+							}
+						}
+					} else if (userIdx !== -1) {
+						// Active run or failed run with no assistant message: preserve chronological order after user msg.
+						insertAt = userIdx + 1;
+						while (insertAt < raw.length) {
+							const next = raw[insertAt];
+							if (!next || next.kind === "message") break;
+							if (itemTimestamp(next) <= session.startedAt) {
+								insertAt += 1;
+							} else {
+								break;
+							}
+						}
+					}
+				}
+				if (insertAt === -1) {
+					for (let i = raw.length - 1; i >= 0; i -= 1) {
+						const existing = raw[i];
+						if (!existing) continue;
+						if (existing.kind === "message" && existing.message.id.startsWith("optimistic:")) continue;
+						if (itemTimestamp(existing) <= session.startedAt) {
+							insertAt = i + 1;
+							break;
+						}
+					}
+				}
+				if (insertAt === -1) {
+					const firstNonOptimistic = raw.findIndex(
+						existing => existing.kind === "message" && !existing.message.id.startsWith("optimistic:"),
+					);
+					insertAt = firstNonOptimistic === -1 ? raw.length : firstNonOptimistic;
 				}
 				raw.splice(insertAt, 0, entry);
 			}
@@ -1498,7 +1655,14 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 			idx = j;
 		}
 		return items;
-	}, [visibleMessages, botDelegations, botBriefings, displayPrefs.delegationDisplay, transcriptFilter]);
+	}, [
+		visibleMessages,
+		botDelegations,
+		botBriefings,
+		visibleBotGroupSessions,
+		displayPrefs.delegationDisplay,
+		transcriptFilter,
+	]);
 	const timelineEntries = useMemo(() => {
 		let maxTimelineTs = 0;
 		return timelineItems.map((item, index) => {
@@ -1510,7 +1674,9 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 						? (item.delegations[0]?.createdAt ?? maxTimelineTs)
 						: item.kind === "briefing"
 							? item.createdAt
-							: item.message.createdAt;
+							: item.kind === "group-session"
+								? item.session.startedAt
+								: item.message.createdAt;
 			const effectiveTs = Math.max(rawTs, maxTimelineTs);
 			const prevEffectiveTs = index > 0 ? maxTimelineTs : undefined;
 			const sameRunAsPrev =
@@ -2003,6 +2169,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		const contentChanged =
 			visibleMessages.length > 0 ||
 			botBriefings.length > 0 ||
+			visibleBotGroupSessions.length > 0 ||
 			pendingDeferredApprovals.length > 0 ||
 			pendingHumanRequests.length > 0 ||
 			showLiveTurn ||
@@ -2043,6 +2210,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		workspaceActive,
 		visibleMessages,
 		botBriefings.length,
+		visibleBotGroupSessions.length,
 		pendingDeferredApprovals.length,
 		pendingHumanRequests.length,
 		showLiveTurn,
@@ -2061,11 +2229,22 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		}
 		if (
 			!hydratedRef.current &&
-			(messagesLoaded || messages.length > 0 || botDelegations.length > 0 || botBriefings.length > 0)
+			(messagesLoaded ||
+				messages.length > 0 ||
+				botDelegations.length > 0 ||
+				visibleBotGroupSessions.length > 0 ||
+				botBriefings.length > 0)
 		) {
 			hydratedRef.current = true;
 		}
-	}, [timelineItems, messagesLoaded, messages.length, botDelegations.length, botBriefings.length]);
+	}, [
+		timelineItems,
+		messagesLoaded,
+		messages.length,
+		botDelegations.length,
+		visibleBotGroupSessions.length,
+		botBriefings.length,
+	]);
 
 	useEffect(() => {
 		if (!workspaceActive || typeof window === "undefined" || typeof document === "undefined") return;
@@ -2152,6 +2331,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		messages.length > 0 ||
 		showLiveTurn ||
 		botDelegations.length > 0 ||
+		visibleBotGroupSessions.length > 0 ||
 		botBriefings.length > 0 ||
 		pendingDeferredApprovals.length > 0 ||
 		pendingHumanRequests.length > 0;
@@ -2469,6 +2649,32 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		},
 		[onSelectBot, setActiveBotId],
 	);
+	const handleSelectGroup = useCallback(
+		(groupId: string) => {
+			if (onSelectGroup) onSelectGroup(groupId);
+			else setActiveTarget({ kind: "group", id: groupId });
+		},
+		[onSelectGroup, setActiveTarget],
+	);
+	const handleCancelGroupSession = useCallback(
+		async (sessionId: string) => {
+			try {
+				await cancelGroupSession(sessionId);
+			} catch (err) {
+				if (mountedRef.current) setActionError(botErrorMessage(err));
+				throw err;
+			}
+		},
+		[cancelGroupSession],
+	);
+	const handleExpandGroupSession = useCallback(
+		(groupId: string) => {
+			if (!useBotHostStore.getState().groupMessagesLoaded[groupId]) {
+				void loadGroupMessages(groupId).catch(() => undefined);
+			}
+		},
+		[loadGroupMessages],
+	);
 
 	const handleOpenRoutines = useCallback(() => onOpenDrawer?.("routines"), [onOpenDrawer]);
 	const handleToggleHandoff = useCallback((messageId: string) => {
@@ -2571,6 +2777,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 		!visibleFailedRun &&
 		!visibleCancelledRun &&
 		botDelegations.length === 0 &&
+		visibleBotGroupSessions.length === 0 &&
 		botBriefings.length === 0 &&
 		pendingDeferredApprovals.length === 0 &&
 		pendingHumanRequests.length === 0 &&
@@ -2692,6 +2899,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 					{nonQueuedMessages.length === 0 &&
 					!showLiveTurn &&
 					botDelegations.length === 0 &&
+					visibleBotGroupSessions.length === 0 &&
 					botBriefings.length === 0 &&
 					pendingDeferredApprovals.length === 0 &&
 					pendingHumanRequests.length === 0 &&
@@ -2903,6 +3111,29 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 											</Fragment>
 										);
 									}
+									if (item.kind === "group-session") {
+										return (
+											<Fragment key={item.id}>
+												{timeSeparator}
+												<div
+													className={
+														isFresh
+															? "omp-msg-enter pl-[var(--omp-bot-gutter)]"
+															: "pl-[var(--omp-bot-gutter)]"
+													}
+												>
+													<BotGroupSessionCard
+														session={item.session}
+														botsById={botsById}
+														groupMessages={sessionGroupMessagesById[item.session.groupId]}
+														onOpenGroup={handleSelectGroup}
+														onCancel={handleCancelGroupSession}
+														onExpand={handleExpandGroupSession}
+													/>
+												</div>
+											</Fragment>
+										);
+									}
 									const msg = item.message;
 									const isUnreadMarker = unreadDividerMessageId === msg.id;
 									const unreadSeparator = isUnreadMarker ? (
@@ -2925,14 +3156,15 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 									const settledFromLive =
 										!isUser && Boolean(msg.runId && recentLiveRunIdsRef.current.has(msg.runId));
 									const animateItem = isFresh && !settledFromLive;
-									const runSteps = msg.runId ? (toolSteps[msg.runId] ?? EMPTY_STEPS) : EMPTY_STEPS;
-									const isPrimaryForRun = !msg.runId || firstAssistantMsgIdByRun.get(msg.runId) === msg.id;
+									const visibleRunSteps = msg.runId
+										? (visibleStepsByRun[msg.runId] ?? EMPTY_STEPS)
+										: EMPTY_STEPS;
+									const targetMsgIdForRun = displayPrefs.showToolSteps
+										? firstAssistantMsgIdByRun.get(msg.runId ?? "")
+										: lastAssistantMsgIdByRun.get(msg.runId ?? "");
+									const isPrimaryForRun = !msg.runId || targetMsgIdForRun === msg.id;
 									const showStepsAbove =
-										displayPrefs.showToolSteps &&
-										!isUser &&
-										isPrimaryForRun &&
-										runSteps.length > 0 &&
-										msg.runId !== activeRun?.id;
+										!isUser && isPrimaryForRun && visibleRunSteps.length > 0 && msg.runId !== activeRun?.id;
 									const isGroupedContinuation =
 										windowIdx > 0 &&
 										!isUser &&
@@ -2962,7 +3194,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot }: BotChatPanelPro
 												animateItem={animateItem}
 												isHighlighted={isHighlighted}
 												showStepsAbove={showStepsAbove}
-												runSteps={runSteps}
+												runSteps={visibleRunSteps}
 												regeneratePrompt={promptByMessageId.get(msg.id) ?? null}
 												handoffExpanded={Boolean(expandedHandoffs[msg.id]) || activeFindMsgId === msg.id}
 												sending={sending}

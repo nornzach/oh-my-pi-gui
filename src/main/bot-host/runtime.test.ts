@@ -168,6 +168,18 @@ class FakeSupervisor {
 					this.aborts.push(prompt.id ?? "");
 					return;
 				}
+				if (prompt.type === "btw" && prompt.id) {
+					queueMicrotask(() =>
+						onMessage({
+							type: "response",
+							id: prompt.id,
+							command: "btw",
+							success: false,
+							error: "btw not mocked in test",
+						}),
+					);
+					return;
+				}
 				if (
 					(prompt.type === "get_session_stats" ||
 						prompt.type === "get_state" ||

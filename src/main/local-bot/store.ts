@@ -54,7 +54,11 @@ import {
 	type BotFeedbackEvent,
 	type BotFileWatch,
 	type BotGroup,
+	type BotGroupKind,
 	type BotGroupMessage,
+	type BotGroupMessageStance,
+	type BotGroupSession,
+	type BotGroupSessionStatus,
 	type BotHumanRequest,
 	type BotHumanRequestStatus,
 	type BotInnerThought,
@@ -176,6 +180,7 @@ interface RoutineRow {
 	misfire_policy: BotRoutineMisfirePolicy | null;
 	track?: BotRoutineTrack | null;
 	owner_bot_id?: string | null;
+	target_group_id?: string | null;
 	created_at: number;
 	updated_at: number;
 }
@@ -202,6 +207,7 @@ interface RoutineProposalRow {
 	misfire_policy?: BotRoutineMisfirePolicy | null;
 	track?: BotRoutineTrack | null;
 	target_bot_id?: string | null;
+	target_group_id?: string | null;
 	created_at: number;
 	resolved_at: number | null;
 	result_routine_id: string | null;
@@ -271,6 +277,10 @@ interface GroupRow {
 	admin_bot_id: string | null;
 	mode: BotGroup["mode"];
 	work_dir: string | null;
+	kind?: BotGroupKind | null;
+	origin_bot_id?: string | null;
+	origin_run_id?: string | null;
+	archived?: number | null;
 	section: string | null;
 	pinned: number;
 	created_at: number;
@@ -283,13 +293,38 @@ interface GroupMessageRow {
 	run_id: string | null;
 	sender_kind: BotGroupMessage["senderKind"];
 	sender_bot_id: string | null;
+	companion_label?: string | null;
 	content: string;
 	mentions: string;
 	intent: BotGroupMessage["intent"];
+	session_id?: string | null;
+	round?: number | null;
+	stance?: BotGroupMessageStance | null;
 	view_card_json?: string | null;
 	attachments_json: string | null;
 	client_message_id?: string | null;
 	created_at: number;
+}
+
+interface GroupSessionRow {
+	id: string;
+	group_id: string;
+	group_name: string;
+	initiated_by_bot_id: string | null;
+	origin_run_id: string | null;
+	topic: string;
+	status: BotGroupSessionStatus;
+	current_round: number;
+	max_rounds: number;
+	participant_ids: string;
+	participant_labels?: string | null;
+	active_speaker_ids: string;
+	passed_by_round: string;
+	conclusion_summary: string | null;
+	human_intervened: number;
+	sync_with_origin: number;
+	started_at: number;
+	ended_at: number | null;
 }
 
 interface DelegationRow {
@@ -627,10 +662,11 @@ const routineFromRow = (row: RoutineRow): BotRoutine => ({
 	...(row.model != null ? { model: row.model } : {}),
 	...(row.precheck_command != null ? { precheckCommand: row.precheck_command } : {}),
 	...(row.gate_model != null ? { gateModel: row.gate_model } : {}),
-	...(row.suppress_noop === 1 ? { suppressNoop: true } : {}),
+	...(row.suppress_noop === 1 ? { suppressNoop: true } : row.suppress_noop === 0 ? { suppressNoop: false } : {}),
 	...(row.misfire_policy ? { misfirePolicy: row.misfire_policy } : {}),
 	...(row.track ? { track: row.track } : {}),
 	...(row.owner_bot_id ? { ownerBotId: row.owner_bot_id } : {}),
+	...(row.target_group_id ? { targetGroupId: row.target_group_id } : {}),
 	createdAt: row.created_at,
 	updatedAt: row.updated_at,
 });
@@ -670,6 +706,11 @@ const routineProposalFromRow = (row: RoutineProposalRow): BotRoutineProposal => 
 		...(row.misfire_policy != null ? { misfirePolicy: row.misfire_policy } : {}),
 		...(row.track != null ? { track: row.track } : {}),
 		...(row.target_bot_id != null ? { targetBotId: row.target_bot_id } : {}),
+		...(row.target_group_id === ""
+			? { targetGroupId: null }
+			: row.target_group_id !== undefined && row.target_group_id !== null
+				? { targetGroupId: row.target_group_id }
+				: {}),
 		createdAt: row.created_at,
 		resolvedAt: row.resolved_at,
 		resultRoutineId: row.result_routine_id,
@@ -731,6 +772,10 @@ const groupFromRow = (row: GroupRow): BotGroup => ({
 	adminBotId: row.admin_bot_id,
 	mode: row.mode,
 	workDir: row.work_dir,
+	kind: row.kind === "mission" ? "mission" : "persistent",
+	originBotId: row.origin_bot_id ?? null,
+	originRunId: row.origin_run_id ?? null,
+	archived: row.archived === 1,
 	section: row.section,
 	pinned: row.pinned === 1,
 	createdAt: row.created_at,
@@ -740,19 +785,93 @@ const groupFromRow = (row: GroupRow): BotGroup => ({
 const groupMessageFromRow = (row: GroupMessageRow): BotGroupMessage => {
 	const attachments = parseAttachmentsJson(row.attachments_json);
 	const viewCard = row.view_card_json ? (JSON.parse(row.view_card_json) as BotGroupMessage["viewCard"]) : null;
+	const stance: BotGroupMessageStance | null =
+		row.stance === "opening" || row.stance === "input" || row.stance === "critique" || row.stance === "synthesis"
+			? row.stance
+			: null;
 	return {
 		id: row.id,
 		groupId: row.group_id,
 		runId: row.run_id,
 		senderKind: row.sender_kind,
 		senderBotId: row.sender_bot_id,
+		...(row.companion_label ? { companionLabel: row.companion_label } : {}),
 		content: row.content,
 		mentions: JSON.parse(row.mentions) as string[],
 		intent: row.intent,
+		...(row.session_id ? { sessionId: row.session_id } : {}),
+		...(typeof row.round === "number" && Number.isFinite(row.round) ? { round: row.round } : {}),
+		...(stance ? { stance } : {}),
 		...(viewCard ? { viewCard } : {}),
 		...(attachments ? { attachments } : {}),
 		...(row.client_message_id ? { clientMessageId: row.client_message_id } : {}),
 		createdAt: row.created_at,
+	};
+};
+
+function parseStringArrayJson(raw: string | null | undefined): string[] {
+	if (!raw) return [];
+	try {
+		const parsed = JSON.parse(raw);
+		return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+	} catch {
+		return [];
+	}
+}
+
+function parsePassedByRoundJson(raw: string | null | undefined): Record<number, string[]> {
+	if (!raw) return {};
+	try {
+		const parsed = JSON.parse(raw);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+		const out: Record<number, string[]> = {};
+		for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+			const roundNum = Number(key);
+			if (!Number.isFinite(roundNum) || !Array.isArray(value)) continue;
+			out[roundNum] = value.filter((item): item is string => typeof item === "string");
+		}
+		return out;
+	} catch {
+		return {};
+	}
+}
+
+function parseStringRecordJson(raw: string | null | undefined): Record<string, string> {
+	if (!raw) return {};
+	try {
+		const parsed = JSON.parse(raw);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+		const out: Record<string, string> = {};
+		for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+			if (typeof v === "string" && v.trim()) out[k] = v.trim();
+		}
+		return out;
+	} catch {
+		return {};
+	}
+}
+
+const groupSessionFromRow = (row: GroupSessionRow): BotGroupSession => {
+	const participantLabels = parseStringRecordJson(row.participant_labels);
+	return {
+		id: row.id,
+		groupId: row.group_id,
+		groupName: row.group_name,
+		initiatedByBotId: row.initiated_by_bot_id,
+		originRunId: row.origin_run_id,
+		topic: row.topic,
+		status: row.status,
+		currentRound: row.current_round,
+		maxRounds: row.max_rounds,
+		participantIds: parseStringArrayJson(row.participant_ids),
+		...(Object.keys(participantLabels).length > 0 ? { participantLabels } : {}),
+		activeSpeakerIds: parseStringArrayJson(row.active_speaker_ids),
+		passedByRound: parsePassedByRoundJson(row.passed_by_round),
+		conclusionSummary: row.conclusion_summary,
+		humanIntervened: row.human_intervened === 1,
+		syncWithOrigin: row.sync_with_origin === 1,
+		startedAt: row.started_at,
+		endedAt: row.ended_at,
 	};
 };
 
@@ -1019,6 +1138,28 @@ export class LocalBotStore {
 				updated_at INTEGER NOT NULL
 			);
 			CREATE INDEX IF NOT EXISTS bot_file_watches_bot_idx ON bot_file_watches(bot_id, created_at DESC);
+			CREATE TABLE IF NOT EXISTS bot_group_sessions (
+				id TEXT PRIMARY KEY,
+				group_id TEXT NOT NULL,
+				group_name TEXT NOT NULL,
+				initiated_by_bot_id TEXT,
+				origin_run_id TEXT,
+				topic TEXT NOT NULL,
+				status TEXT NOT NULL,
+				current_round INTEGER NOT NULL,
+				max_rounds INTEGER NOT NULL,
+				participant_ids TEXT NOT NULL,
+				participant_labels TEXT NOT NULL DEFAULT '{}',
+				active_speaker_ids TEXT NOT NULL,
+				passed_by_round TEXT NOT NULL,
+				conclusion_summary TEXT,
+				human_intervened INTEGER NOT NULL DEFAULT 0,
+				sync_with_origin INTEGER NOT NULL DEFAULT 0,
+				started_at INTEGER NOT NULL,
+				ended_at INTEGER
+			);
+			CREATE INDEX IF NOT EXISTS bot_group_sessions_group_idx ON bot_group_sessions(group_id, started_at DESC);
+			CREATE INDEX IF NOT EXISTS bot_group_sessions_origin_run_idx ON bot_group_sessions(origin_run_id);
 		`);
 		this.#ensureColumn("bots", "act_mode", "TEXT");
 		this.#ensureColumn("bots", "computer_enabled", "INTEGER NOT NULL DEFAULT 0");
@@ -1048,6 +1189,7 @@ export class LocalBotStore {
 		this.#ensureColumn("routines", "consecutive_failures", "INTEGER NOT NULL DEFAULT 0");
 		this.#ensureColumn("routines", "track", "TEXT");
 		this.#ensureColumn("routines", "owner_bot_id", "TEXT");
+		this.#ensureColumn("routines", "target_group_id", "TEXT");
 		this.#ensureColumn("queued_runs", "attachments_json", "TEXT");
 		this.#ensureColumn("approvals", "expires_at", "INTEGER");
 		this.#ensureColumn("approvals", "group_id", "TEXT");
@@ -1062,6 +1204,7 @@ export class LocalBotStore {
 		this.#ensureColumn("routine_proposals", "misfire_policy", "TEXT");
 		this.#ensureColumn("routine_proposals", "track", "TEXT");
 		this.#ensureColumn("routine_proposals", "target_bot_id", "TEXT");
+		this.#ensureColumn("routine_proposals", "target_group_id", "TEXT");
 		this.#ensureColumn("check_backs", "suppress_noop", "INTEGER NOT NULL DEFAULT 1");
 		this.#ensureColumn("delegations", "summary", "TEXT");
 		this.#ensureColumn("delegations", "group_id", "TEXT");
@@ -1069,9 +1212,28 @@ export class LocalBotStore {
 		this.#ensureColumn("delegations", "parent_work_ref", "TEXT");
 		this.#ensureColumn("messages", "attachments_json", "TEXT");
 		this.#ensureColumn("messages", "client_message_id", "TEXT");
+		this.#ensureColumn("groups", "kind", "TEXT NOT NULL DEFAULT 'persistent'");
+		this.#ensureColumn("groups", "origin_bot_id", "TEXT");
+		this.#ensureColumn("groups", "origin_run_id", "TEXT");
+		this.#ensureColumn("groups", "archived", "INTEGER NOT NULL DEFAULT 0");
 		this.#ensureColumn("group_messages", "view_card_json", "TEXT");
 		this.#ensureColumn("group_messages", "attachments_json", "TEXT");
 		this.#ensureColumn("group_messages", "client_message_id", "TEXT");
+		this.#ensureColumn("group_messages", "session_id", "TEXT");
+		this.#ensureColumn("group_messages", "round", "INTEGER");
+		this.#ensureColumn("group_messages", "stance", "TEXT");
+		this.#ensureColumn("group_messages", "companion_label", "TEXT");
+		this.#ensureColumn("bot_group_sessions", "participant_labels", "TEXT NOT NULL DEFAULT '{}'");
+		this.#db.exec(
+			"CREATE INDEX IF NOT EXISTS local_group_messages_session_idx ON group_messages(session_id, created_at);",
+		);
+		this.#db.exec("CREATE INDEX IF NOT EXISTS local_group_messages_run_idx ON group_messages(group_id, run_id);");
+		// Startup recovery: mark any stale running roundtable sessions as interrupted so crashes never leave stuck banners.
+		this.#db
+			.prepare(
+				"UPDATE bot_group_sessions SET status = 'interrupted', active_speaker_ids = '[]', ended_at = COALESCE(ended_at, ?) WHERE status = 'running'",
+			)
+			.run(Date.now());
 		if (!this.getSetting("migration.routine_failures_col_v1")) {
 			// Backfill consecutive_failures onto routines table so pruneOldData(30) cannot wipe failure counters (#14).
 			const rows = this.#db
@@ -1320,6 +1482,14 @@ export class LocalBotStore {
 				...(typeof parsed.salienceThreshold === "number" && Number.isFinite(parsed.salienceThreshold)
 					? { salienceThreshold: Math.max(0, Math.min(1, parsed.salienceThreshold)) }
 					: { salienceThreshold: defaults.salienceThreshold }),
+				shadowAdvisorEnabled:
+					typeof parsed.shadowAdvisorEnabled === "boolean"
+						? parsed.shadowAdvisorEnabled
+						: (defaults.shadowAdvisorEnabled ?? true),
+				shadowAdvisorMaxRounds:
+					typeof parsed.shadowAdvisorMaxRounds === "number" && Number.isFinite(parsed.shadowAdvisorMaxRounds)
+						? Math.max(0, Math.min(3, Math.floor(parsed.shadowAdvisorMaxRounds)))
+						: (defaults.shadowAdvisorMaxRounds ?? 2),
 			};
 		} catch {
 			return defaults;
@@ -1458,6 +1628,12 @@ export class LocalBotStore {
 			messagingChannels: sanitizedChannels,
 			...(typeof patch.salienceThreshold === "number" && Number.isFinite(patch.salienceThreshold)
 				? { salienceThreshold: Math.max(0, Math.min(1, patch.salienceThreshold)) }
+				: {}),
+			...(typeof patch.shadowAdvisorEnabled === "boolean"
+				? { shadowAdvisorEnabled: patch.shadowAdvisorEnabled }
+				: {}),
+			...(typeof patch.shadowAdvisorMaxRounds === "number" && Number.isFinite(patch.shadowAdvisorMaxRounds)
+				? { shadowAdvisorMaxRounds: Math.max(0, Math.min(3, Math.floor(patch.shadowAdvisorMaxRounds))) }
 				: {}),
 		};
 		this.setSetting("executive_settings", JSON.stringify(next));
@@ -2284,6 +2460,11 @@ export class LocalBotStore {
 		const mode: BotRoutineMode = input.mode === "heartbeat" ? "heartbeat" : "full";
 		const misfirePolicy: BotRoutineMisfirePolicy =
 			input.misfirePolicy === "fire_once" || input.schedule.kind === "once" ? "fire_once" : "skip";
+		const targetGroupId = input.targetGroupId?.trim() || undefined;
+		const suppressNoop =
+			typeof input.suppressNoop === "boolean"
+				? input.suppressNoop
+				: mode === "heartbeat" || input.track === "heartbeat" || Boolean(targetGroupId);
 		const routine: BotRoutine = {
 			id: randomUUID(),
 			botId: input.botId,
@@ -2296,10 +2477,11 @@ export class LocalBotStore {
 			...(input.model?.trim() ? { model: input.model.trim() } : {}),
 			...(input.precheckCommand?.trim() ? { precheckCommand: input.precheckCommand.trim() } : {}),
 			...(input.gateModel?.trim() ? { gateModel: input.gateModel.trim() } : {}),
-			...(input.suppressNoop || mode === "heartbeat" ? { suppressNoop: true } : {}),
+			suppressNoop,
 			misfirePolicy,
 			...(input.track ? { track: input.track } : {}),
 			...(input.ownerBotId ? { ownerBotId: input.ownerBotId } : {}),
+			...(targetGroupId ? { targetGroupId } : {}),
 			createdAt: now,
 			updatedAt: now,
 		};
@@ -2308,10 +2490,10 @@ export class LocalBotStore {
 				`INSERT INTO routines(
 					id, bot_id, name, prompt, schedule, enabled, next_run_at,
 					mode, model, precheck_command, gate_model, suppress_noop, misfire_policy,
-					track, owner_bot_id,
+					track, owner_bot_id, target_group_id,
 					created_at, updated_at
 				)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				routine.id,
@@ -2329,6 +2511,7 @@ export class LocalBotStore {
 				routine.misfirePolicy ?? "skip",
 				routine.track ?? null,
 				routine.ownerBotId ?? null,
+				routine.targetGroupId ?? null,
 				routine.createdAt,
 				routine.updatedAt,
 			);
@@ -2365,6 +2548,7 @@ export class LocalBotStore {
 				| "misfirePolicy"
 				| "track"
 				| "ownerBotId"
+				| "targetGroupId"
 			>
 		>,
 	): BotRoutine | null {
@@ -2376,7 +2560,7 @@ export class LocalBotStore {
 				`UPDATE routines SET
 					name = ?, prompt = ?, schedule = ?, enabled = ?, next_run_at = ?,
 					mode = ?, model = ?, precheck_command = ?, gate_model = ?, suppress_noop = ?, misfire_policy = ?,
-					track = ?, owner_bot_id = ?,
+					track = ?, owner_bot_id = ?, target_group_id = ?,
 					updated_at = ?
 				WHERE id = ?`,
 			)
@@ -2394,6 +2578,7 @@ export class LocalBotStore {
 				next.misfirePolicy ?? "skip",
 				next.track ?? null,
 				next.ownerBotId ?? null,
+				next.targetGroupId ?? null,
 				next.updatedAt,
 				next.id,
 			);
@@ -2412,10 +2597,10 @@ export class LocalBotStore {
 				`INSERT OR REPLACE INTO routines(
 					id, bot_id, name, prompt, schedule, enabled, next_run_at,
 					mode, model, precheck_command, gate_model, suppress_noop, misfire_policy,
-					track, owner_bot_id,
+					track, owner_bot_id, target_group_id,
 					created_at, updated_at
 				)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				restored.id,
@@ -2433,6 +2618,7 @@ export class LocalBotStore {
 				restored.misfirePolicy ?? "skip",
 				restored.track ?? null,
 				restored.ownerBotId ?? null,
+				restored.targetGroupId ?? null,
 				restored.createdAt,
 				restored.updatedAt,
 			);
@@ -2465,9 +2651,9 @@ export class LocalBotStore {
 				`INSERT INTO routine_proposals(
 					id, bot_id, run_id, action, routine_id, name, prompt, schedule, enabled,
 					expected_updated_at, state, auto_applied, previous_routine_json,
-					mode, suppress_noop, precheck_command, model, gate_model, misfire_policy, track, target_bot_id,
+					mode, suppress_noop, precheck_command, model, gate_model, misfire_policy, track, target_bot_id, target_group_id,
 					created_at, resolved_at, result_routine_id, error
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				proposal.id,
@@ -2491,6 +2677,7 @@ export class LocalBotStore {
 				proposal.misfirePolicy ?? null,
 				proposal.track ?? null,
 				proposal.targetBotId ?? null,
+				proposal.targetGroupId === null ? "" : (proposal.targetGroupId ?? null),
 				proposal.createdAt,
 				proposal.resolvedAt,
 				proposal.resultRoutineId,
@@ -2852,6 +3039,11 @@ export class LocalBotStore {
 				"UPDATE delegations SET state = 'failed', result = COALESCE(result, 'App restarted'), updated_at = ? WHERE state IN ('queued', 'running', 'waiting')",
 			)
 			.run(now);
+		this.#db
+			.prepare(
+				"UPDATE bot_group_sessions SET status = 'interrupted', active_speaker_ids = '[]', ended_at = COALESCE(ended_at, ?) WHERE status = 'running'",
+			)
+			.run(now);
 	}
 
 	createApproval(
@@ -2989,6 +3181,7 @@ export class LocalBotStore {
 	createGroup(input: CreateGroupInput): BotGroup {
 		const now = Date.now();
 		const memberIds = [...new Set(input.memberIds)].filter(Boolean);
+		const kind: BotGroupKind = input.kind === "mission" ? "mission" : "persistent";
 		const group: BotGroup = {
 			id: randomUUID(),
 			name: input.name.trim() || "Team Chat",
@@ -2997,6 +3190,10 @@ export class LocalBotStore {
 			adminBotId: input.adminBotId ?? memberIds[0] ?? null,
 			mode: input.mode ?? "admin",
 			workDir: input.workDir ?? null,
+			kind,
+			originBotId: input.originBotId ?? null,
+			originRunId: input.originRunId ?? null,
+			archived: input.archived === true,
 			section: input.section ?? null,
 			pinned: input.pinned === true,
 			createdAt: now,
@@ -3004,8 +3201,12 @@ export class LocalBotStore {
 		};
 		this.#db
 			.prepare(
-				`INSERT INTO groups(id, name, notice, member_ids, admin_bot_id, mode, work_dir, section, pinned, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT INTO groups(
+					id, name, notice, member_ids, admin_bot_id, mode, work_dir,
+					kind, origin_bot_id, origin_run_id, archived,
+					section, pinned, created_at, updated_at
+				)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				group.id,
@@ -3015,6 +3216,10 @@ export class LocalBotStore {
 				group.adminBotId,
 				group.mode,
 				group.workDir,
+				kind,
+				group.originBotId ?? null,
+				group.originRunId ?? null,
+				group.archived ? 1 : 0,
 				group.section ?? null,
 				group.pinned ? 1 : 0,
 				group.createdAt,
@@ -3042,6 +3247,9 @@ export class LocalBotStore {
 		if (adminBotId !== null && !memberIds.includes(adminBotId)) {
 			adminBotId = nextMode === "admin" ? (memberIds[0] ?? null) : null;
 		}
+		const nextKind: BotGroupKind =
+			patch.kind === "mission" || patch.kind === "persistent" ? patch.kind : (current.kind ?? "persistent");
+		const nextArchived = typeof patch.archived === "boolean" ? patch.archived : Boolean(current.archived);
 		const next: BotGroup = {
 			...current,
 			...patch,
@@ -3051,11 +3259,13 @@ export class LocalBotStore {
 			memberIds,
 			adminBotId,
 			mode: nextMode,
+			kind: nextKind,
+			archived: nextArchived,
 			updatedAt: Date.now(),
 		};
 		this.#db
 			.prepare(
-				"UPDATE groups SET name = ?, notice = ?, member_ids = ?, admin_bot_id = ?, mode = ?, work_dir = ?, section = ?, pinned = ?, updated_at = ? WHERE id = ?",
+				"UPDATE groups SET name = ?, notice = ?, member_ids = ?, admin_bot_id = ?, mode = ?, work_dir = ?, kind = ?, archived = ?, section = ?, pinned = ?, updated_at = ? WHERE id = ?",
 			)
 			.run(
 				next.name,
@@ -3064,6 +3274,8 @@ export class LocalBotStore {
 				next.adminBotId,
 				next.mode,
 				next.workDir,
+				nextKind,
+				nextArchived ? 1 : 0,
 				next.section ?? null,
 				next.pinned ? 1 : 0,
 				next.updatedAt,
@@ -3074,12 +3286,17 @@ export class LocalBotStore {
 
 	deleteGroup(id: string): void {
 		this.#tx(() => {
+			this.#stmt("DELETE FROM bot_group_sessions WHERE group_id = ?").run(id);
 			this.#stmt("DELETE FROM group_messages WHERE group_id = ?").run(id);
 			this.#stmt("DELETE FROM tool_steps WHERE group_id = ?").run(id);
 			this.#stmt("DELETE FROM approvals WHERE group_id = ?").run(id);
 			this.#stmt("DELETE FROM delegations WHERE group_id = ?").run(id);
 			this.#stmt("DELETE FROM queued_runs WHERE group_id = ?").run(id);
 			this.#stmt("DELETE FROM runs WHERE group_id = ?").run(id);
+			this.#stmt("UPDATE routines SET target_group_id = NULL WHERE target_group_id = ?").run(id);
+			this.#stmt(
+				"UPDATE routine_proposals SET target_group_id = NULL WHERE target_group_id = ? AND state = 'pending'",
+			).run(id);
 			this.#memory.deleteScope("group", id);
 			this.#stmt("DELETE FROM settings WHERE key LIKE ? ESCAPE '\\'").run(
 				`session_file:%:group:${escapeLikePattern(id)}`,
@@ -3098,37 +3315,66 @@ export class LocalBotStore {
 		intent: BotGroupMessage["intent"] = "visible",
 		runId: string | null = null,
 		attachments?: BotAttachment[],
-		meta?: { viewCard?: BotGroupMessage["viewCard"]; clientMessageId?: string | null },
+		meta?: {
+			viewCard?: BotGroupMessage["viewCard"];
+			clientMessageId?: string | null;
+			sessionId?: string | null;
+			round?: number | null;
+			stance?: BotGroupMessageStance | null;
+			companionLabel?: string | null;
+		},
 	): BotGroupMessage {
 		const cleanAttachments = attachments && attachments.length > 0 ? attachments : undefined;
 		const viewCard = meta?.viewCard ?? null;
 		const clientMessageId = meta?.clientMessageId?.trim() || null;
+		const sessionId = meta?.sessionId?.trim() || null;
+		const round = typeof meta?.round === "number" && Number.isFinite(meta.round) ? Math.floor(meta.round) : null;
+		const stance: BotGroupMessageStance | null =
+			meta?.stance === "opening" ||
+			meta?.stance === "input" ||
+			meta?.stance === "critique" ||
+			meta?.stance === "synthesis"
+				? meta.stance
+				: null;
+		const companionLabel = meta?.companionLabel?.trim() || null;
 		const message: BotGroupMessage = {
 			id: randomUUID(),
 			groupId,
 			runId,
 			senderKind,
 			senderBotId,
+			...(companionLabel ? { companionLabel } : {}),
 			content,
 			mentions,
 			intent,
+			...(sessionId ? { sessionId } : {}),
+			...(round !== null ? { round } : {}),
+			...(stance ? { stance } : {}),
 			...(viewCard ? { viewCard } : {}),
 			...(cleanAttachments ? { attachments: cleanAttachments } : {}),
 			...(clientMessageId ? { clientMessageId } : {}),
 			createdAt: Date.now(),
 		};
 		this.#stmt(
-			`INSERT INTO group_messages(id, group_id, run_id, sender_kind, sender_bot_id, content, mentions, intent, view_card_json, attachments_json, client_message_id, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO group_messages(
+				id, group_id, run_id, sender_kind, sender_bot_id, companion_label, content, mentions, intent,
+				session_id, round, stance,
+				view_card_json, attachments_json, client_message_id, created_at
+			)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		).run(
 			message.id,
 			message.groupId,
 			message.runId,
 			message.senderKind,
 			message.senderBotId,
+			companionLabel,
 			message.content,
 			JSON.stringify(message.mentions),
 			message.intent,
+			sessionId,
+			round,
+			stance,
 			viewCard ? JSON.stringify(viewCard) : null,
 			cleanAttachments ? JSON.stringify(cleanAttachments) : null,
 			clientMessageId,
@@ -3138,6 +3384,196 @@ export class LocalBotStore {
 			this.markTargetRead(`group:${groupId}`, message.createdAt);
 		}
 		return message;
+	}
+
+	createGroupSession(input: {
+		groupId: string;
+		groupName: string;
+		initiatedByBotId?: string | null;
+		originRunId?: string | null;
+		topic: string;
+		status?: BotGroupSessionStatus;
+		currentRound?: number;
+		maxRounds: number;
+		participantIds: string[];
+		participantLabels?: Record<string, string>;
+		activeSpeakerIds?: string[];
+		passedByRound?: Record<number, string[]>;
+		conclusionSummary?: string | null;
+		humanIntervened?: boolean;
+		syncWithOrigin?: boolean;
+		startedAt?: number;
+		endedAt?: number | null;
+	}): BotGroupSession {
+		const cleanLabels = input.participantLabels
+			? Object.fromEntries(
+					Object.entries(input.participantLabels)
+						.filter(([, v]) => typeof v === "string" && v.trim().length > 0)
+						.map(([k, v]) => [k, v.trim()]),
+				)
+			: {};
+		const session: BotGroupSession = {
+			id: randomUUID(),
+			groupId: input.groupId,
+			groupName: input.groupName,
+			initiatedByBotId: input.initiatedByBotId ?? null,
+			originRunId: input.originRunId ?? null,
+			topic: input.topic.trim(),
+			status: input.status ?? "running",
+			currentRound: Math.max(1, Math.floor(input.currentRound ?? 1)),
+			maxRounds: Math.max(1, Math.floor(input.maxRounds)),
+			participantIds: [...new Set(input.participantIds)].filter(Boolean),
+			...(Object.keys(cleanLabels).length > 0 ? { participantLabels: cleanLabels } : {}),
+			activeSpeakerIds: [...new Set(input.activeSpeakerIds ?? [])].filter(Boolean),
+			passedByRound: input.passedByRound ?? {},
+			conclusionSummary: input.conclusionSummary ?? null,
+			humanIntervened: input.humanIntervened === true,
+			syncWithOrigin: input.syncWithOrigin === true,
+			startedAt: input.startedAt ?? Date.now(),
+			endedAt: input.endedAt ?? null,
+		};
+		this.#stmt(
+			`INSERT INTO bot_group_sessions(
+				id, group_id, group_name, initiated_by_bot_id, origin_run_id, topic,
+				status, current_round, max_rounds, participant_ids, participant_labels, active_speaker_ids,
+				passed_by_round, conclusion_summary, human_intervened, sync_with_origin,
+				started_at, ended_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		).run(
+			session.id,
+			session.groupId,
+			session.groupName,
+			session.initiatedByBotId,
+			session.originRunId,
+			session.topic,
+			session.status,
+			session.currentRound,
+			session.maxRounds,
+			JSON.stringify(session.participantIds),
+			JSON.stringify(cleanLabels),
+			JSON.stringify(session.activeSpeakerIds),
+			JSON.stringify(session.passedByRound),
+			session.conclusionSummary,
+			session.humanIntervened ? 1 : 0,
+			session.syncWithOrigin ? 1 : 0,
+			session.startedAt,
+			session.endedAt,
+		);
+		return session;
+	}
+
+	updateGroupSession(
+		id: string,
+		patch: Partial<
+			Pick<
+				BotGroupSession,
+				| "groupName"
+				| "topic"
+				| "status"
+				| "currentRound"
+				| "maxRounds"
+				| "participantIds"
+				| "participantLabels"
+				| "activeSpeakerIds"
+				| "passedByRound"
+				| "conclusionSummary"
+				| "humanIntervened"
+				| "syncWithOrigin"
+				| "endedAt"
+			>
+		>,
+	): BotGroupSession | null {
+		const current = this.getGroupSession(id);
+		if (!current) return null;
+		const mergedLabels = patch.participantLabels
+			? Object.fromEntries(
+					Object.entries(patch.participantLabels)
+						.filter(([, v]) => typeof v === "string" && v.trim().length > 0)
+						.map(([k, v]) => [k, v.trim()]),
+				)
+			: (current.participantLabels ?? {});
+		const next: BotGroupSession = {
+			...current,
+			...patch,
+			id: current.id,
+			participantIds: patch.participantIds
+				? [...new Set(patch.participantIds)].filter(Boolean)
+				: current.participantIds,
+			...(Object.keys(mergedLabels).length > 0 ? { participantLabels: mergedLabels } : {}),
+			activeSpeakerIds: patch.activeSpeakerIds
+				? [...new Set(patch.activeSpeakerIds)].filter(Boolean)
+				: current.activeSpeakerIds,
+			passedByRound: patch.passedByRound ?? current.passedByRound,
+		};
+		if (Object.keys(mergedLabels).length === 0) {
+			delete next.participantLabels;
+		}
+		this.#stmt(
+			`UPDATE bot_group_sessions SET
+				group_name = ?, topic = ?, status = ?, current_round = ?, max_rounds = ?,
+				participant_ids = ?, participant_labels = ?, active_speaker_ids = ?, passed_by_round = ?,
+				conclusion_summary = ?, human_intervened = ?, sync_with_origin = ?, ended_at = ?
+			WHERE id = ?`,
+		).run(
+			next.groupName,
+			next.topic,
+			next.status,
+			next.currentRound,
+			next.maxRounds,
+			JSON.stringify(next.participantIds),
+			JSON.stringify(mergedLabels),
+			JSON.stringify(next.activeSpeakerIds),
+			JSON.stringify(next.passedByRound),
+			next.conclusionSummary,
+			next.humanIntervened ? 1 : 0,
+			next.syncWithOrigin ? 1 : 0,
+			next.endedAt,
+			next.id,
+		);
+		return next;
+	}
+
+	getGroupSession(id: string): BotGroupSession | null {
+		const row = this.#stmt("SELECT * FROM bot_group_sessions WHERE id = ?").get(id) as unknown as
+			| GroupSessionRow
+			| undefined;
+		return row ? groupSessionFromRow(row) : null;
+	}
+
+	getActiveGroupSession(groupId: string): BotGroupSession | null {
+		const row = this.#stmt(
+			"SELECT * FROM bot_group_sessions WHERE group_id = ? AND status = 'running' ORDER BY started_at DESC, rowid DESC LIMIT 1",
+		).get(groupId) as unknown as GroupSessionRow | undefined;
+		return row ? groupSessionFromRow(row) : null;
+	}
+
+	listGroupSessions(options?: { groupId?: string; limit?: number }): BotGroupSession[] {
+		const safeLimit = clampStoreLimit(options?.limit ?? 30, 30, 200);
+		const rows = (options?.groupId
+			? this.#stmt(
+					"SELECT * FROM bot_group_sessions WHERE group_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ?",
+				).all(options.groupId, safeLimit)
+			: this.#stmt("SELECT * FROM bot_group_sessions ORDER BY started_at DESC, rowid DESC LIMIT ?").all(
+					safeLimit,
+				)) as unknown as GroupSessionRow[];
+		return rows.map(groupSessionFromRow);
+	}
+
+	listGroupMessagesForSession(sessionId: string, limit = 250): BotGroupMessage[] {
+		const safeLimit = clampStoreLimit(limit, 250, 2000);
+		const rows = this.#stmt(
+			`SELECT * FROM (
+				SELECT *, rowid AS _ord_row FROM group_messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+			) ORDER BY created_at ASC, _ord_row ASC`,
+		).all(sessionId, safeLimit) as unknown as GroupMessageRow[];
+		return rows.map(groupMessageFromRow);
+	}
+
+	hasNonOpeningBotGroupMessageForRun(groupId: string, runId: string): boolean {
+		const row = this.#stmt(
+			"SELECT 1 AS hit FROM group_messages WHERE group_id = ? AND run_id = ? AND sender_kind = 'bot' AND COALESCE(stance, '') != 'opening' LIMIT 1",
+		).get(groupId, runId) as { hit: number } | undefined;
+		return Boolean(row);
 	}
 
 	updateGroupMessageViewCard(
@@ -3298,7 +3734,7 @@ export class LocalBotStore {
 			created_at: number;
 		}>;
 		const grpRows = this.#stmt(
-			`SELECT id, group_id, run_id, sender_kind, sender_bot_id, content, created_at
+			`SELECT id, group_id, run_id, sender_kind, sender_bot_id, companion_label, content, created_at
 			FROM group_messages
 			WHERE content LIKE ? ESCAPE '\\' AND sender_kind IN ('user', 'bot')
 			ORDER BY created_at DESC LIMIT ?`,
@@ -3308,6 +3744,7 @@ export class LocalBotStore {
 			run_id: string | null;
 			sender_kind: string;
 			sender_bot_id: string | null;
+			companion_label: string | null;
 			content: string;
 			created_at: number;
 		}>;
@@ -3328,7 +3765,9 @@ export class LocalBotStore {
 				messageId: row.id,
 				runId: row.run_id,
 				senderName:
-					row.sender_kind === "user" ? "You" : (row.sender_bot_id && botMap.get(row.sender_bot_id)) || "Bot",
+					row.sender_kind === "user"
+						? "You"
+						: (row.sender_bot_id && botMap.get(row.sender_bot_id)) || row.companion_label?.trim() || "Bot",
 				senderBotId: row.sender_bot_id,
 				snippet: makeSnippet(row.content),
 				createdAt: row.created_at,
@@ -4104,6 +4543,7 @@ export class LocalBotStore {
 		routineProposals: number;
 		delegations: number;
 		checkBacks: number;
+		groupSessions: number;
 	} {
 		const cutoff = now - Math.max(1, retainDays) * 24 * 60 * 60_000;
 		const runs = Number(
@@ -4142,7 +4582,23 @@ export class LocalBotStore {
 				cutoff,
 			).changes,
 		);
-		return { runs, toolSteps, audit, routineExecutions, logs, approvals, routineProposals, delegations, checkBacks };
+		const groupSessions = Number(
+			this.#stmt(
+				"DELETE FROM bot_group_sessions WHERE status != 'running' AND COALESCE(ended_at, started_at) < ?",
+			).run(cutoff).changes,
+		);
+		return {
+			runs,
+			toolSteps,
+			audit,
+			routineExecutions,
+			logs,
+			approvals,
+			routineProposals,
+			delegations,
+			checkBacks,
+			groupSessions,
+		};
 	}
 
 	recordRoutineOutcome(

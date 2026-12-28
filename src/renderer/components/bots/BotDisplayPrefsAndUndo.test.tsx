@@ -482,4 +482,76 @@ describe("BotChatPanel display preferences, auto-applied routine undo, and high-
 		expect(el.textContent).toContain("Created Ticker (sub-bot) cleanly.");
 		expect(el.textContent).not.toContain("**Ticker**");
 	});
+
+	it("renders a subtle collapsed Shadow Advisor pill even when showToolSteps is false, while keeping regular tools hidden", () => {
+		const msg: BotMessage = {
+			id: "m-adv",
+			botId: chief.id,
+			runId: "run-adv",
+			role: "assistant",
+			content: "Refined architecture recommendation with concurrency safeguards.",
+			createdAt: 200,
+		};
+		const steps: BotToolStep[] = [
+			{
+				id: "s-read",
+				botId: chief.id,
+				runId: "run-adv",
+				toolName: "read",
+				args: { path: "store.ts" },
+				state: "succeeded",
+				outputPreview: "ok",
+				startedAt: 150,
+				endedAt: 160,
+			},
+			{
+				id: "s-adv",
+				botId: chief.id,
+				runId: "run-adv",
+				toolName: "shadow_advisor",
+				args: {
+					action: "critique_refine",
+					scopeAssessment: "unverified_assumptions",
+					summary: "Checked concurrency lock assumptions",
+					round: 1,
+				},
+				state: "succeeded",
+				outputPreview: "Verify the write lock path in store.ts before recommending batching.",
+				startedAt: 170,
+				endedAt: 175,
+			},
+		];
+		useBotHostStore.setState({
+			...initialBotState,
+			bots: [chief, ticker],
+			messages: { [chief.id]: [msg] },
+			toolSteps: { "run-adv": steps },
+			displayPrefs: { showToolSteps: false, delegationDisplay: "compact" },
+		});
+
+		const el = mount(<BotChatPanel bot={chief} />);
+		expect(el.textContent).toContain("Refined architecture recommendation with concurrency safeguards.");
+		expect(el.textContent).toContain("Advisor intervened · Checked concurrency lock assumptions");
+		// Option A collapsed pill must NOT expose tool plumbing ("1 steps") or regular tools.
+		expect(el.textContent).not.toContain("1 steps");
+		expect(el.textContent).not.toContain("Completed 2 tool calls");
+
+		// Expanding the subtle advisor pill reveals its localized action label, scope badge, and prose guidance.
+		const toggleBtn = el.querySelector('button[aria-expanded="false"]') as HTMLButtonElement | null;
+		expect(toggleBtn).toBeTruthy();
+		act(() => {
+			toggleBtn?.click();
+		});
+		expect(el.textContent).toContain("Advisor · Refined & verified");
+		expect(el.textContent).toContain("Unverified assumptions");
+		expect(el.textContent).toContain("Verify the write lock path in store.ts");
+		expect(el.textContent).not.toContain('store.ts"');
+
+		// When showToolSteps is enabled, mixed runs count only real tools (1) while keeping an Advisor tag.
+		act(() => {
+			useBotHostStore.getState().setDisplayPrefs({ showToolSteps: true });
+		});
+		expect(el.textContent).toContain("Completed 1 tool calls");
+		expect(el.textContent).toContain("Advisor");
+	});
 });

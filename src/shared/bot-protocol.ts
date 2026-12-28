@@ -282,6 +282,8 @@ export interface BotRoutine {
 	misfirePolicy?: BotRoutineMisfirePolicy;
 	track?: BotRoutineTrack;
 	ownerBotId?: string;
+	/** Optional target group ID when this routine triggers a standing group check-in or roundtable. */
+	targetGroupId?: string | null;
 	createdAt: number;
 	updatedAt: number;
 }
@@ -311,6 +313,7 @@ export interface BotRoutineProposal {
 	misfirePolicy?: BotRoutineMisfirePolicy | null;
 	track?: BotRoutineTrack | null;
 	targetBotId?: string | null;
+	targetGroupId?: string | null;
 	createdAt: number;
 	resolvedAt: number | null;
 	resultRoutineId: string | null;
@@ -742,6 +745,10 @@ export interface BotExecutiveSettings {
 	activitySources: ActivitySourcesConfig;
 	messagingChannels: MessagingChannelConfig[];
 	salienceThreshold?: number;
+	/** Default-on behind-the-scenes Shadow Divergent & Metacognitive Advisor (Plan 27). */
+	shadowAdvisorEnabled?: boolean;
+	/** Maximum behind-the-scenes advisor interventions per user turn (default 2, hard cap 3). */
+	shadowAdvisorMaxRounds?: number;
 }
 
 /**
@@ -766,6 +773,8 @@ export function defaultExecutiveSettings(): BotExecutiveSettings {
 		sleepDreamIntervalHours: 6,
 		proactiveDailyQuota: 5,
 		salienceThreshold: 0.55,
+		shadowAdvisorEnabled: true,
+		shadowAdvisorMaxRounds: 2,
 		allowSpeculativeWorktrees: true,
 		deferExternalWritesToInbox: true,
 		enableVoiceBriefing: false,
@@ -844,6 +853,10 @@ export interface BotContainerStats {
 	collectedAt: number;
 }
 
+export type BotGroupKind = "persistent" | "mission";
+export type BotGroupMessageStance = "opening" | "input" | "critique" | "synthesis";
+export type BotGroupSessionStatus = "running" | "concluded" | "interrupted" | "cancelled" | "failed";
+
 export interface BotGroup {
 	id: string;
 	name: string;
@@ -852,10 +865,37 @@ export interface BotGroup {
 	adminBotId: string | null;
 	mode: "admin" | "everyone";
 	workDir: string | null;
+	kind?: BotGroupKind;
+	originBotId?: string | null;
+	originRunId?: string | null;
+	archived?: boolean;
 	section?: string | null;
 	pinned?: boolean;
 	createdAt: number;
 	updatedAt: number;
+}
+
+export interface BotGroupSession {
+	id: string;
+	groupId: string;
+	groupName: string;
+	initiatedByBotId: string | null;
+	originRunId: string | null;
+	topic: string;
+	status: BotGroupSessionStatus;
+	currentRound: number;
+	maxRounds: number;
+	participantIds: string[];
+	/** Optional display names for cross-machine companion participants (e.g. `"companion:<node>:<bot>" -> "MacBook · Chief"`). */
+	participantLabels?: Record<string, string>;
+	activeSpeakerIds: string[];
+	passedByRound: Record<number, string[]>;
+	conclusionSummary: string | null;
+	humanIntervened: boolean;
+	/** True when Chief is actively awaiting this session synchronously in a DM turn. */
+	syncWithOrigin?: boolean;
+	startedAt: number;
+	endedAt: number | null;
 }
 
 export interface BotGroupMessage {
@@ -864,9 +904,14 @@ export interface BotGroupMessage {
 	runId: string | null;
 	senderKind: "user" | "bot" | "system";
 	senderBotId: string | null;
+	/** Optional display label when a remote group message was authored by a paired local companion bot. */
+	companionLabel?: string | null;
 	content: string;
 	mentions: string[];
 	intent: "visible" | "invite" | "call" | "result";
+	sessionId?: string | null;
+	round?: number | null;
+	stance?: BotGroupMessageStance | null;
 	viewCard?: BotViewCard | null;
 	attachments?: BotAttachment[];
 	clientMessageId?: string | null;
@@ -985,7 +1030,7 @@ export type BotEvent =
 	| { type: "bot.deleted"; botId: string }
 	| { type: "message.created"; message: BotMessage }
 	| { type: "message.updated"; message: BotMessage }
-	| { type: "message.delta"; botId: string; runId: string; delta: string }
+	| { type: "message.delta"; botId: string; runId: string; delta: string; replace?: boolean }
 	| {
 			type: "tool.started";
 			botId: string;
@@ -1037,7 +1082,8 @@ export type BotEvent =
 	| { type: "group.deleted"; groupId: string }
 	| { type: "group.message.created"; message: BotGroupMessage }
 	| { type: "group.message.updated"; message: BotGroupMessage }
-	| { type: "group.delta"; groupId: string; botId: string; runId: string; delta: string }
+	| { type: "group.delta"; groupId: string; botId: string; runId: string; delta: string; replace?: boolean }
+	| { type: "group.session.updated"; session: BotGroupSession }
 	| { type: "delegation.updated"; delegation: BotDelegation }
 	| {
 			type: "memory.updated";
@@ -1134,12 +1180,19 @@ export interface CreateGroupInput {
 	adminBotId?: string | null;
 	mode?: "admin" | "everyone";
 	workDir?: string | null;
+	kind?: BotGroupKind;
+	originBotId?: string | null;
+	originRunId?: string | null;
+	archived?: boolean;
 	section?: string | null;
 	pinned?: boolean;
 }
 
 export type UpdateGroupInput = Partial<
-	Pick<BotGroup, "name" | "notice" | "memberIds" | "adminBotId" | "mode" | "workDir" | "section" | "pinned">
+	Pick<
+		BotGroup,
+		"name" | "notice" | "memberIds" | "adminBotId" | "mode" | "workDir" | "kind" | "archived" | "section" | "pinned"
+	>
 >;
 
 export interface CreateRoutineInput {
@@ -1156,6 +1209,7 @@ export interface CreateRoutineInput {
 	misfirePolicy?: BotRoutineMisfirePolicy;
 	track?: BotRoutineTrack;
 	ownerBotId?: string;
+	targetGroupId?: string | null;
 }
 
 export interface PairingInfo {
@@ -1179,6 +1233,7 @@ export interface BotBootstrapSnapshot {
 	audit: BotAuditEntry[];
 	groups?: BotGroup[];
 	groupMessages?: BotGroupMessage[];
+	groupSessions?: BotGroupSession[];
 	toolSteps?: BotToolStep[];
 	delegations?: BotDelegation[];
 	computers?: Record<string, BotComputer>;

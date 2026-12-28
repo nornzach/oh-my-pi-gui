@@ -1,4 +1,6 @@
 import { create } from "zustand";
+import { formatConcludedSessionSummary, isMidSessionGroupMessage } from "../../shared/bot-core/group-war-room";
+import { SHADOW_ADVISOR_TOOL_NAME } from "../../shared/bot-core/shadow-advisor";
 import {
 	findMatchingSavedRemoteHost,
 	getSavedHostCandidateUrls,
@@ -40,6 +42,7 @@ import type {
 	BotFileWatch,
 	BotGroup,
 	BotGroupMessage,
+	BotGroupSession,
 	BotHostMode,
 	BotHumanRequest,
 	BotHumanRequestStatus,
@@ -109,6 +112,9 @@ const WORKING_PHRASE_HOLD_MS = 5000;
 const DELTA_FLUSH_MIN_INTERVAL_MS = 32;
 const MESSAGE_PAGE_SIZE = 200;
 const GROUP_MESSAGE_PAGE_SIZE = 250;
+const MAX_GROUP_SESSIONS = 50;
+const MAX_NOTIFIED_CONCLUDED_SESSIONS = 200;
+const GROUP_NOTIFY_COALESCE_MS = 5_000;
 const ALL_LOCAL_HOST_CAPABILITIES = [
 	"smart-auto",
 	"memory-fts",
@@ -567,6 +573,7 @@ interface BotHostState {
 	remoteModelsLoaded: boolean;
 	remoteModelsError: string | null;
 	groups: BotGroup[];
+	groupSessions: BotGroupSession[];
 	delegations: BotDelegation[];
 	toolSteps: Record<string, BotToolStep[]>;
 	messages: Record<string, BotMessage[]>;
@@ -694,6 +701,8 @@ interface BotHostState {
 	createGroup: (input: CreateGroupInput) => Promise<BotGroup>;
 	updateGroup: (groupId: string, patch: UpdateGroupInput) => Promise<BotGroup>;
 	deleteGroup: (groupId: string) => Promise<void>;
+	cancelGroupSession: (sessionId: string) => Promise<void>;
+	archiveGroup: (groupId: string, archived: boolean) => Promise<void>;
 	loadGroupMessages: (groupId: string) => Promise<void>;
 	loadOlderGroupMessages: (groupId: string) => Promise<void>;
 	sendGroupMessage: (groupId: string, content: string, attachments?: BotAttachment[]) => Promise<void>;
@@ -871,13 +880,52 @@ let syncPromiseGen = -1;
 let localUnsubscribe: (() => void) | null = null;
 let deltaRafId: number | null = null;
 let lastDeltaFlushAt = 0;
-const pendingDmDeltas = new Map<string, string>();
-const pendingGroupDeltas = new Map<string, Map<string, string>>();
+interface PendingDeltaEntry {
+	delta: string;
+	replace: boolean;
+}
+const pendingDmDeltas = new Map<string, PendingDeltaEntry>();
+const pendingGroupDeltas = new Map<string, Map<string, PendingDeltaEntry>>();
 const phraseHoldTimers = new Map<string, NodeJS.Timeout>();
 const pendingUnreadDividerByTarget = new Map<string, { lastReadAt: number | null; unreadCount: number }>();
+const groupNotifyCooldownByGroup = new Map<string, number>();
+const notifiedConcludedSessionIds = new Set<string>();
+interface PendingGroupNotifyEntry {
+	timer: NodeJS.Timeout;
+	count: number;
+	title: string;
+	body: string;
+	groupId: string;
+	lastMsgId: string;
+}
+const pendingGroupNotifyTimers = new Map<string, PendingGroupNotifyEntry>();
 const failedMessageLoadTargets = new Set<string>();
 const loadMessagesGenByBot = new Map<string, number>();
 const loadGroupMessagesGenByGroup = new Map<string, number>();
+
+function markNotifiedConcludedSession(sessionId: string): void {
+	if (notifiedConcludedSessionIds.has(sessionId)) return;
+	notifiedConcludedSessionIds.add(sessionId);
+	while (notifiedConcludedSessionIds.size > MAX_NOTIFIED_CONCLUDED_SESSIONS) {
+		const oldest = notifiedConcludedSessionIds.values().next().value;
+		if (oldest === undefined) break;
+		notifiedConcludedSessionIds.delete(oldest);
+	}
+}
+
+function clearPendingGroupNotifyTimer(groupId: string): void {
+	const pending = pendingGroupNotifyTimers.get(groupId);
+	if (!pending) return;
+	clearTimeout(pending.timer);
+	pendingGroupNotifyTimers.delete(groupId);
+}
+
+function clearAllPendingGroupNotifyTimers(): void {
+	for (const pending of pendingGroupNotifyTimers.values()) {
+		clearTimeout(pending.timer);
+	}
+	pendingGroupNotifyTimers.clear();
+}
 
 function abortPendingHostSwitch(): void {
 	pendingSwitchGeneration += 1;
@@ -986,6 +1034,7 @@ function emptyTransientHostState() {
 		hostBootstrapLoaded: false,
 		bots: [] as BotProfile[],
 		groups: [] as BotGroup[],
+		groupSessions: [] as BotGroupSession[],
 		routines: [] as BotRoutine[],
 		routineProposals: [] as BotRoutineProposal[],
 		runs: [] as BotRun[],
@@ -1120,6 +1169,20 @@ function prependOrUpsertById<T extends { id: string }>(items: T[], item: T, maxL
 	const next = [...items];
 	next[idx] = item;
 	return next;
+}
+
+function sortAndCapGroupSessions(sessions: readonly BotGroupSession[], maxLen = MAX_GROUP_SESSIONS): BotGroupSession[] {
+	return [...sessions].sort((a, b) => b.startedAt - a.startedAt).slice(0, maxLen);
+}
+
+function upsertGroupSession(
+	sessions: readonly BotGroupSession[],
+	incoming: BotGroupSession,
+	maxLen = MAX_GROUP_SESSIONS,
+): BotGroupSession[] {
+	const idx = sessions.findIndex(existing => existing.id === incoming.id);
+	const next = idx === -1 ? [...sessions, incoming] : sessions.map((s, i) => (i === idx ? incoming : s));
+	return sortAndCapGroupSessions(next, maxLen);
 }
 
 function mergeScopedByBotId<T extends { id: string; botId: string }>(
@@ -2032,12 +2095,17 @@ export function computeBotTotalAttention(
 		BotHostState,
 		"unreadCounts" | "approvals" | "routineProposals" | "computers" | "failedAttention" | "bots"
 	> & {
+		groups?: BotGroup[];
 		deferredApprovals?: BotDeferredApproval[];
 		briefings?: BotBriefing[];
 		humanRequests?: BotHumanRequest[];
 	},
 ): number {
 	let total = 0;
+	const archivedGroupIds = new Set<string>();
+	for (const group of state.groups ?? []) {
+		if (group.archived) archivedGroupIds.add(group.id);
+	}
 	const unreadBriefingsByBot = new Map<string, number>();
 	for (const briefing of state.briefings ?? []) {
 		if (briefing.readAt === null && briefing.tier !== "silent_log") {
@@ -2050,6 +2118,7 @@ export function computeBotTotalAttention(
 			const botId = key.slice(4);
 			accountedBotIds.add(botId);
 			total += Math.max(count, unreadBriefingsByBot.get(botId) ?? 0);
+		} else if (key.startsWith("group:") && archivedGroupIds.has(key.slice(6))) {
 		} else {
 			total += count;
 		}
@@ -2058,7 +2127,9 @@ export function computeBotTotalAttention(
 		if (!accountedBotIds.has(botId)) total += count;
 	}
 	for (const approval of state.approvals) {
-		if (approval.state === "pending") total += 1;
+		if (approval.state === "pending" && !(approval.groupId && archivedGroupIds.has(approval.groupId))) {
+			total += 1;
+		}
 	}
 	for (const deferred of state.deferredApprovals ?? []) {
 		if (deferred.status === "pending") total += 1;
@@ -2077,6 +2148,7 @@ export function computeBotTotalAttention(
 		}
 	}
 	for (const key of Object.keys(state.failedAttention)) {
+		if (key.startsWith("group:") && archivedGroupIds.has(key.slice(6))) continue;
 		total += 1;
 		if (key.startsWith("bot:")) alertedBots.add(key.slice(4));
 	}
@@ -2163,6 +2235,8 @@ function applyBootstrapSnapshot(
 	}
 	const botIdSet = new Set(bots.map(b => b.id));
 	const groupIdSet = new Set(groups.map(g => g.id));
+	const archivedGroupIds = new Set(groups.filter(g => g.archived).map(g => g.id));
+	const isArchivedGroupKey = (key: string) => key.startsWith("group:") && archivedGroupIds.has(key.slice(6));
 	const isValidKey = (key: string) =>
 		(key.startsWith("bot:") && botIdSet.has(key.slice(4))) ||
 		(key.startsWith("group:") && groupIdSet.has(key.slice(6)));
@@ -2174,20 +2248,31 @@ function applyBootstrapSnapshot(
 	const nextUnread: Record<string, number> = {};
 	if (!hasServerSummaries) {
 		for (const [key, count] of Object.entries(state.unreadCounts)) {
-			if (count > 0 && isValidKey(key) && !isTargetActivelyViewed(nextActiveTarget, key)) {
+			if (
+				count > 0 &&
+				isValidKey(key) &&
+				!isArchivedGroupKey(key) &&
+				!isTargetActivelyViewed(nextActiveTarget, key)
+			) {
 				nextUnread[key] = count;
 			}
 		}
 	} else {
 		for (const [key, summary] of Object.entries(nextSummaries)) {
-			if (summary.unreadCount > 0 && !isTargetActivelyViewed(nextActiveTarget, key)) {
+			if (summary.unreadCount > 0 && !isArchivedGroupKey(key) && !isTargetActivelyViewed(nextActiveTarget, key)) {
 				nextUnread[key] = summary.unreadCount;
 			}
 		}
 	}
 	const nextFailedAttention: Record<string, string> = {};
 	for (const [key, runId] of Object.entries(state.failedAttention)) {
-		if (isValidKey(key)) nextFailedAttention[key] = runId;
+		if (isValidKey(key) && !isArchivedGroupKey(key)) nextFailedAttention[key] = runId;
+	}
+	const nextGroupSessions = sortAndCapGroupSessions(data.groupSessions ?? []);
+	for (const session of nextGroupSessions) {
+		if (session.status === "concluded") {
+			markNotifiedConcludedSession(session.id);
+		}
 	}
 	const nextRuns = data.runs ?? [];
 	const runningDmBots = new Set(nextRuns.filter(r => r.state === "running" && !r.groupId).map(r => r.botId));
@@ -2274,6 +2359,7 @@ function applyBootstrapSnapshot(
 		approvals: data.approvals ?? [],
 		audit: data.audit ?? [],
 		groups,
+		groupSessions: nextGroupSessions,
 		delegations: data.delegations ?? [],
 		toolSteps: nextToolSteps,
 		groupMessages: Object.keys(incomingGroupMessages).length > 0 ? mergedGroupMessages : state.groupMessages,
@@ -2438,8 +2524,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			let nextStreaming = state.streaming;
 			if (dmBatch.length > 0) {
 				nextStreaming = { ...state.streaming };
-				for (const [botId, delta] of dmBatch) {
-					nextStreaming[botId] = `${nextStreaming[botId] ?? ""}${delta}`;
+				for (const [botId, entry] of dmBatch) {
+					nextStreaming[botId] = entry.replace ? entry.delta : `${nextStreaming[botId] ?? ""}${entry.delta}`;
 				}
 			}
 			let nextGroupStreaming = state.groupStreaming;
@@ -2447,8 +2533,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				nextGroupStreaming = { ...state.groupStreaming };
 				for (const [groupId, botsMap] of groupBatch) {
 					const existing = { ...(nextGroupStreaming[groupId] ?? {}) };
-					for (const [botId, delta] of botsMap) {
-						existing[botId] = `${existing[botId] ?? ""}${delta}`;
+					for (const [botId, entry] of botsMap) {
+						existing[botId] = entry.replace ? entry.delta : `${existing[botId] ?? ""}${entry.delta}`;
 					}
 					nextGroupStreaming[groupId] = existing;
 				}
@@ -2729,6 +2815,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					phraseHoldTimers.delete(event.botId);
 				}
 				pendingDmDeltas.delete(event.botId);
+				for (const [groupId, byBot] of pendingGroupDeltas.entries()) {
+					byBot.delete(event.botId);
+					if (byBot.size === 0) pendingGroupDeltas.delete(groupId);
+				}
 				pendingUnreadDividerByTarget.delete(`bot:${event.botId}`);
 				loadMessagesGenByBot.set(event.botId, (loadMessagesGenByBot.get(event.botId) ?? 0) + 1);
 				let fallbackBotId: string | null = null;
@@ -3005,7 +3095,15 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				break;
 			}
 			case "message.delta": {
-				pendingDmDeltas.set(event.botId, `${pendingDmDeltas.get(event.botId) ?? ""}${event.delta}`);
+				if (event.replace) {
+					pendingDmDeltas.set(event.botId, { delta: event.delta, replace: true });
+				} else {
+					const prev = pendingDmDeltas.get(event.botId);
+					pendingDmDeltas.set(event.botId, {
+						delta: `${prev?.delta ?? ""}${event.delta}`,
+						replace: prev?.replace ?? false,
+					});
+				}
 				scheduleDeltaFlush();
 				break;
 			}
@@ -3022,10 +3120,27 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					startedAt: Date.now(),
 					endedAt: null,
 				};
-				const argHint = summarizeToolArgs(event.args);
-				const phrase = argHint
-					? `${event.toolName}: ${argHint}`
-					: translate("bots.runningTool", { tool: event.toolName });
+				const isShadowAdvisor = event.toolName === SHADOW_ADVISOR_TOOL_NAME;
+				let phrase: string;
+				if (isShadowAdvisor) {
+					const advSummary = event.args && typeof event.args.summary === "string" ? event.args.summary.trim() : "";
+					phrase = advSummary
+						? translate("bots.advisor.headline", { summary: advSummary })
+						: translate("bots.advisor.headlineSimple");
+					// Clear any buffered Pass 1 draft delta so Pass 2 starts with a clean live indicator.
+					if (event.groupId) {
+						const grp = pendingGroupDeltas.get(event.groupId);
+						grp?.delete(event.botId);
+						if (grp && grp.size === 0) pendingGroupDeltas.delete(event.groupId);
+					} else {
+						pendingDmDeltas.delete(event.botId);
+					}
+				} else {
+					const argHint = summarizeToolArgs(event.args);
+					phrase = argHint
+						? `${event.toolName}: ${argHint}`
+						: translate("bots.runningTool", { tool: event.toolName });
+				}
 				clearWorkingPhraseHoldTimer(event.botId);
 				set(state => {
 					const existing = state.toolSteps[event.runId] ?? [];
@@ -3035,10 +3150,25 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							? existing.map((item, idx) => (idx === dupIdx ? { ...item, ...step } : item))
 							: [...existing, step];
 					let nextStreaming = state.streaming;
-					const liveText = state.streaming[event.botId];
-					if (liveText && /^[\s.。,，:：;；\-–—•·…!?！？]+$/.test(liveText)) {
-						nextStreaming = { ...state.streaming };
-						delete nextStreaming[event.botId];
+					let nextGroupStreaming = state.groupStreaming;
+					if (isShadowAdvisor) {
+						if (event.groupId) {
+							const groupMap = state.groupStreaming[event.groupId];
+							if (groupMap && event.botId in groupMap) {
+								const copy = { ...groupMap };
+								delete copy[event.botId];
+								nextGroupStreaming = { ...state.groupStreaming, [event.groupId]: copy };
+							}
+						} else if (event.botId in state.streaming) {
+							nextStreaming = { ...state.streaming };
+							delete nextStreaming[event.botId];
+						}
+					} else {
+						const liveText = state.streaming[event.botId];
+						if (liveText && /^[\s.。,，:：;；\-–—•·…!?！？]+$/.test(liveText)) {
+							nextStreaming = { ...state.streaming };
+							delete nextStreaming[event.botId];
+						}
 					}
 					const nextWorkingPhrases =
 						state.workingPhrases[event.botId] === phrase
@@ -3047,6 +3177,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					return {
 						toolSteps: { ...state.toolSteps, [event.runId]: nextSteps },
 						streaming: nextStreaming,
+						...(nextGroupStreaming !== state.groupStreaming ? { groupStreaming: nextGroupStreaming } : {}),
 						workingPhrases: nextWorkingPhrases,
 					};
 				});
@@ -3461,28 +3592,65 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			}
 			case "group.created":
 			case "group.updated": {
-				set(state => ({
-					groups: upsertById(state.groups, event.group),
-					...(event.type === "group.created" && !(event.group.id in state.groupMessagesLoaded)
-						? {
-								groupMessages: {
-									...state.groupMessages,
-									[event.group.id]: state.groupMessages[event.group.id] ?? [],
-								},
-								groupMessagesLoaded: { ...state.groupMessagesLoaded, [event.group.id]: true },
-								hasMoreGroupMessages: { ...state.hasMoreGroupMessages, [event.group.id]: false },
-							}
-						: {}),
-				}));
+				const archivedKey = `group:${event.group.id}`;
+				const isArchived = Boolean(event.group.archived);
+				if (isArchived) clearPendingGroupNotifyTimer(event.group.id);
+				let shouldPersistArchiveRead = false;
+				set(state => {
+					const nextGroups = upsertById(state.groups, event.group);
+					const basePatch: Partial<BotHostState> = {
+						groups: nextGroups,
+						...(event.type === "group.created" && !(event.group.id in state.groupMessagesLoaded)
+							? {
+									groupMessages: {
+										...state.groupMessages,
+										[event.group.id]: state.groupMessages[event.group.id] ?? [],
+									},
+									groupMessagesLoaded: { ...state.groupMessagesLoaded, [event.group.id]: true },
+									hasMoreGroupMessages: { ...state.hasMoreGroupMessages, [event.group.id]: false },
+								}
+							: {}),
+					};
+					if (!isArchived) return basePatch;
+					const hadUnread = archivedKey in state.unreadCounts;
+					const hadFailed = archivedKey in state.failedAttention;
+					const prevSummary = state.targetSummaries[archivedKey];
+					if (hadUnread || (prevSummary?.unreadCount ?? 0) > 0) {
+						shouldPersistArchiveRead = true;
+					}
+					const nextUnread = hadUnread ? { ...state.unreadCounts } : state.unreadCounts;
+					if (hadUnread) delete nextUnread[archivedKey];
+					const nextFailed = hadFailed ? { ...state.failedAttention } : state.failedAttention;
+					if (hadFailed) delete nextFailed[archivedKey];
+					const nextSummaries =
+						prevSummary && prevSummary.unreadCount > 0
+							? {
+									...state.targetSummaries,
+									[archivedKey]: { ...prevSummary, unreadCount: 0, lastReadAt: Date.now() },
+								}
+							: state.targetSummaries;
+					return {
+						...basePatch,
+						unreadCounts: nextUnread,
+						failedAttention: nextFailed,
+						targetSummaries: nextSummaries,
+					};
+				});
+				if (isArchived && shouldPersistArchiveRead) {
+					persistMarkRead(archivedKey);
+				}
 				break;
 			}
 			case "group.deleted": {
 				const prevTarget = get().activeTarget;
 				pendingUnreadDividerByTarget.delete(`group:${event.groupId}`);
+				groupNotifyCooldownByGroup.delete(event.groupId);
+				clearPendingGroupNotifyTimer(event.groupId);
 				loadGroupMessagesGenByGroup.set(event.groupId, (loadGroupMessagesGenByGroup.get(event.groupId) ?? 0) + 1);
 				let fallbackBotId: string | null = null;
 				set(state => {
 					const groups = state.groups.filter(g => g.id !== event.groupId);
+					const groupSessions = state.groupSessions.filter(s => s.groupId !== event.groupId);
 					for (const msg of state.groupMessages[event.groupId] ?? []) {
 						revokeBlobUrls(msg.attachments);
 					}
@@ -3530,6 +3698,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							: state.activeTarget;
 					return {
 						groups,
+						groupSessions,
 						groupMessages: nextGroupMessages,
 						groupStreaming: nextGroupStreaming,
 						runs: state.runs.filter(r => r.groupId !== event.groupId),
@@ -3557,10 +3726,64 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				}
 				break;
 			}
+			case "group.session.updated": {
+				const prevSession = get().groupSessions.find(s => s.id === event.session.id);
+				const transitionedFromRunning =
+					event.session.status === "concluded" &&
+					prevSession?.status === "running" &&
+					!notifiedConcludedSessionIds.has(event.session.id);
+				let shouldNotifyConcluded = false;
+				let shouldPersistRead = false;
+				const groupKey = `group:${event.session.groupId}`;
+				const originKey = event.session.initiatedByBotId ? `bot:${event.session.initiatedByBotId}` : null;
+				set(state => {
+					const nextGroupSessions = upsertGroupSession(state.groupSessions, event.session);
+					const viewingGroup = isTargetActivelyViewed(state.activeTarget, groupKey);
+					const viewingOrigin = Boolean(originKey && isTargetActivelyViewed(state.activeTarget, originKey));
+					const group = state.groups.find(g => g.id === event.session.groupId);
+					const nextUnread = { ...state.unreadCounts };
+					if (event.session.status === "concluded") {
+						if (event.session.syncWithOrigin) {
+							if (group?.kind === "mission" && viewingOrigin) {
+								delete nextUnread[groupKey];
+								shouldPersistRead = true;
+							}
+						} else if (transitionedFromRunning && !viewingGroup && !viewingOrigin) {
+							nextUnread[groupKey] = (nextUnread[groupKey] ?? 0) + 1;
+							shouldNotifyConcluded = true;
+						}
+					}
+					return {
+						groupSessions: nextGroupSessions,
+						unreadCounts: nextUnread,
+					};
+				});
+				if (event.session.status === "concluded") {
+					markNotifiedConcludedSession(event.session.id);
+				}
+				if (shouldNotifyConcluded) {
+					groupNotifyCooldownByGroup.set(event.session.groupId, Date.now());
+					clearPendingGroupNotifyTimer(event.session.groupId);
+					const botById = new Map(get().bots.map(b => [b.id, b]));
+					notifyIncomingBotActivity({
+						title: translate("bots.groupSession.notifyConcludedTitle", { group: event.session.groupName }),
+						body: formatConcludedSessionSummary(event.session, botById),
+						activelyViewing: false,
+						target: { kind: "group", id: event.session.groupId },
+						dedupeKey: `group-session:${event.session.id}`,
+					});
+				} else if (shouldPersistRead) {
+					persistMarkRead(groupKey, event.session.endedAt ?? Date.now());
+				}
+				break;
+			}
 			case "group.message.created": {
 				let shouldNotify = false;
 				const preview = summarizeBotMessagePreview(event.message);
 				const hiddenStub = isHiddenBotStubMessage(event.message);
+				const alreadyNotifiedSynthesis =
+					event.message.stance === "synthesis" &&
+					Boolean(event.message.sessionId && notifiedConcludedSessionIds.has(event.message.sessionId));
 				set(state => {
 					const current = state.groupMessages[event.message.groupId] ?? [];
 					const alreadyExists = current.some(msg => msg.id === event.message.id);
@@ -3604,6 +3827,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					}
 					const key = `group:${event.message.groupId}`;
 					const activelyViewed = isTargetActivelyViewed(state.activeTarget, key);
+					const midSession = isMidSessionGroupMessage(event.message, state.groupSessions);
 					const nextUnread = { ...state.unreadCounts };
 					const nextFailedAttention = { ...state.failedAttention };
 					const nextSummaries = { ...state.targetSummaries };
@@ -3618,7 +3842,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					}
 					if (event.message.senderKind === "bot" && !alreadyExists && !hiddenStub) {
 						delete nextFailedAttention[key];
-						if (!activelyViewed) {
+						if (!midSession && !alreadyNotifiedSynthesis && !activelyViewed) {
 							nextUnread[key] = (nextUnread[key] ?? 0) + 1;
 							shouldNotify = true;
 						}
@@ -3642,17 +3866,65 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					};
 				});
 				if (shouldNotify && preview) {
-					const groupName = get().groups.find(g => g.id === event.message.groupId)?.name ?? "Group";
+					const groupId = event.message.groupId;
+					const groupName = get().groups.find(g => g.id === groupId)?.name ?? "Group";
 					const senderName = event.message.senderBotId
 						? get().bots.find(b => b.id === event.message.senderBotId)?.name
-						: undefined;
-					notifyIncomingBotActivity({
-						title: senderName ? `${groupName} · ${senderName}` : groupName,
-						body: preview,
-						activelyViewing: false,
-						target: { kind: "group", id: event.message.groupId },
-						dedupeKey: `group-msg:${event.message.id}`,
-					});
+						: event.message.companionLabel?.trim() || undefined;
+					const title = senderName ? `${groupName} · ${senderName}` : groupName;
+					const nowMs = Date.now();
+					const lastNotifiedAt = groupNotifyCooldownByGroup.get(groupId) ?? 0;
+					const elapsed = nowMs - lastNotifiedAt;
+					if (elapsed < 0 || elapsed >= GROUP_NOTIFY_COALESCE_MS) {
+						clearPendingGroupNotifyTimer(groupId);
+						groupNotifyCooldownByGroup.set(groupId, nowMs);
+						notifyIncomingBotActivity({
+							title,
+							body: preview,
+							activelyViewing: false,
+							target: { kind: "group", id: groupId },
+							dedupeKey: `group-msg:${event.message.id}`,
+						});
+					} else {
+						const existing = pendingGroupNotifyTimers.get(groupId);
+						if (existing) {
+							existing.count += 1;
+							existing.title = title;
+							existing.body = preview;
+							existing.lastMsgId = event.message.id;
+						} else {
+							const delayMs = Math.max(50, GROUP_NOTIFY_COALESCE_MS - elapsed);
+							const notifyGen = modeSwitchGeneration;
+							const entry: PendingGroupNotifyEntry = {
+								timer: setTimeout(() => {
+									const current = pendingGroupNotifyTimers.get(groupId);
+									if (!current) return;
+									pendingGroupNotifyTimers.delete(groupId);
+									if (notifyGen !== modeSwitchGeneration) return;
+									const st = get();
+									const group = st.groups.find(g => g.id === groupId);
+									if (!group || group.archived) return;
+									if (isTargetActivelyViewed(st.activeTarget, `group:${groupId}`)) return;
+									groupNotifyCooldownByGroup.set(groupId, Date.now());
+									const coalescedTitle =
+										current.count > 1 ? `${group.name} (${current.count})` : current.title;
+									notifyIncomingBotActivity({
+										title: coalescedTitle,
+										body: current.body,
+										activelyViewing: false,
+										target: { kind: "group", id: groupId },
+										dedupeKey: `group-msg:${current.lastMsgId}`,
+									});
+								}, delayMs),
+								count: 1,
+								title,
+								body: preview,
+								groupId,
+								lastMsgId: event.message.id,
+							};
+							pendingGroupNotifyTimers.set(groupId, entry);
+						}
+					}
 				} else if (
 					event.message.senderKind === "bot" &&
 					!hiddenStub &&
@@ -3758,7 +4030,15 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					grp = new Map();
 					pendingGroupDeltas.set(event.groupId, grp);
 				}
-				grp.set(event.botId, `${grp.get(event.botId) ?? ""}${event.delta}`);
+				if (event.replace) {
+					grp.set(event.botId, { delta: event.delta, replace: true });
+				} else {
+					const prev = grp.get(event.botId);
+					grp.set(event.botId, {
+						delta: `${prev?.delta ?? ""}${event.delta}`,
+						replace: prev?.replace ?? false,
+					});
+				}
 				scheduleDeltaFlush();
 				break;
 			}
@@ -3863,6 +4143,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		remoteModelsLoaded: false,
 		remoteModelsError: null,
 		groups: [],
+		groupSessions: [],
 		delegations: [],
 		toolSteps: {},
 		messages: {},
@@ -4048,6 +4329,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			writePreferredMode(mode);
 			clearPhraseTimers();
 			pendingUnreadDividerByTarget.clear();
+			groupNotifyCooldownByGroup.clear();
+			notifiedConcludedSessionIds.clear();
+			clearAllPendingGroupNotifyTimers();
 			failedMessageLoadTargets.clear();
 			revokeAllSessionBlobUrls(get());
 			const emptyTransient = emptyTransientHostState();
@@ -4219,6 +4503,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				teardownLocalSubscription();
 				clearPhraseTimers();
 				pendingUnreadDividerByTarget.clear();
+				groupNotifyCooldownByGroup.clear();
+				notifiedConcludedSessionIds.clear();
+				clearAllPendingGroupNotifyTimers();
 				revokeAllSessionBlobUrls(get());
 				const connection: BotHostConnection = { baseUrl: normalizedUrl, token: data.token };
 				await writeSecureConnection({
@@ -4352,6 +4639,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				teardownLocalSubscription();
 				clearPhraseTimers();
 				pendingUnreadDividerByTarget.clear();
+				groupNotifyCooldownByGroup.clear();
+				notifiedConcludedSessionIds.clear();
+				clearAllPendingGroupNotifyTimers();
 				revokeAllSessionBlobUrls(get());
 				const committedSelected = await store.selectSavedHost(id, { commit: true });
 				if (gen !== modeSwitchGeneration) return;
@@ -4467,6 +4757,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			teardownLocalSubscription();
 			clearPhraseTimers();
 			pendingUnreadDividerByTarget.clear();
+			groupNotifyCooldownByGroup.clear();
+			notifiedConcludedSessionIds.clear();
+			clearAllPendingGroupNotifyTimers();
 			failedMessageLoadTargets.clear();
 			revokeAllSessionBlobUrls(get());
 			void clearSecureConnection();
@@ -4623,6 +4916,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		setActiveTarget: target => {
 			const normalizedTarget: BotTarget | null = target ? { kind: target.kind, id: target.id } : null;
 			const key = targetKey(normalizedTarget);
+			if (normalizedTarget?.kind === "group") {
+				clearPendingGroupNotifyTimer(normalizedTarget.id);
+			}
 			set(state => {
 				const nextUnread = { ...state.unreadCounts };
 				const nextFailed = { ...state.failedAttention };
@@ -4703,8 +4999,12 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		},
 
 		clearActiveUnread: () => {
-			const key = targetKey(get().activeTarget);
+			const activeTarget = get().activeTarget;
+			const key = targetKey(activeTarget);
 			if (!key) return;
+			if (activeTarget?.kind === "group") {
+				clearPendingGroupNotifyTimer(activeTarget.id);
+			}
 			persistMarkRead(key);
 			set(state => {
 				const summary = state.targetSummaries[key];
@@ -5358,6 +5658,84 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			await apiRequest(connection, `/api/groups/${groupId}`, { method: "DELETE" });
 			if (gen !== modeSwitchGeneration || get().connection !== connection) return;
 			applyEvent({ type: "group.deleted", groupId });
+		},
+
+		cancelGroupSession: async sessionId => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			if (!isRemoteTransport(get()) && bridge) {
+				const raw = await bridge.cancelGroupSession?.(sessionId);
+				if (gen !== modeSwitchGeneration) return;
+				const session = unwrapObjectPayload<BotGroupSession>(raw, ["session"]);
+				if (session?.id) {
+					set(state => ({ groupSessions: upsertGroupSession(state.groupSessions, session) }));
+				}
+				return;
+			}
+			const connection = get().connection;
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
+			const raw = await apiRequest<BotGroupSession | { session?: BotGroupSession | null }>(
+				connection,
+				`/api/groups/sessions/${encodeURIComponent(sessionId)}/cancel`,
+				{ method: "POST" },
+			);
+			if (gen !== modeSwitchGeneration || get().connection !== connection) return;
+			const session = unwrapObjectPayload<BotGroupSession>(raw, ["session"]);
+			if (session?.id) {
+				set(state => ({ groupSessions: upsertGroupSession(state.groupSessions, session) }));
+			}
+		},
+
+		archiveGroup: async (groupId, archived) => {
+			const gen = modeSwitchGeneration;
+			const applyArchivedState = (group: BotGroup | null) => {
+				const archivedKey = `group:${groupId}`;
+				if (archived) clearPendingGroupNotifyTimer(groupId);
+				set(state => {
+					const nextGroups = group?.id ? upsertById(state.groups, group) : state.groups;
+					if (!archived) return { groups: nextGroups };
+					const nextUnread = { ...state.unreadCounts };
+					delete nextUnread[archivedKey];
+					const nextFailed = { ...state.failedAttention };
+					delete nextFailed[archivedKey];
+					const prevSummary = state.targetSummaries[archivedKey];
+					const nextSummaries =
+						prevSummary && prevSummary.unreadCount > 0
+							? {
+									...state.targetSummaries,
+									[archivedKey]: { ...prevSummary, unreadCount: 0, lastReadAt: Date.now() },
+								}
+							: state.targetSummaries;
+					return {
+						groups: nextGroups,
+						unreadCounts: nextUnread,
+						failedAttention: nextFailed,
+						targetSummaries: nextSummaries,
+					};
+				});
+				if (archived) persistMarkRead(archivedKey);
+			};
+			const bridge = getLocalBotsBridge();
+			if (!isRemoteTransport(get()) && bridge) {
+				const raw = bridge.archiveGroup
+					? await bridge.archiveGroup(groupId, archived)
+					: await bridge.updateGroup(groupId, { archived });
+				if (gen !== modeSwitchGeneration) return;
+				applyArchivedState(unwrapObjectPayload<BotGroup>(raw, ["group"]));
+				return;
+			}
+			const connection = get().connection;
+			if (!connection) throw new Error(translate("bots.error.notConnected"));
+			const raw = await apiRequest<BotGroup | { group?: BotGroup }>(
+				connection,
+				`/api/groups/${encodeURIComponent(groupId)}/archive`,
+				{
+					method: "POST",
+					body: JSON.stringify({ archived }),
+				},
+			);
+			if (gen !== modeSwitchGeneration || get().connection !== connection) return;
+			applyArchivedState(unwrapObjectPayload<BotGroup>(raw, ["group"]));
 		},
 
 		loadGroupMessages: async groupId => {

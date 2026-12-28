@@ -482,7 +482,9 @@ export class BotEventCoalescer {
 		if (event.type === "message.delta") {
 			const key = `m:${event.botId}:${event.runId}`;
 			const prev = this.#pending.get(key);
-			if (prev && prev.type === "message.delta") {
+			if (event.replace) {
+				this.#pending.set(key, event);
+			} else if (prev && prev.type === "message.delta") {
 				this.#pending.set(key, { ...prev, delta: prev.delta + event.delta });
 			} else {
 				this.#pending.set(key, event);
@@ -493,7 +495,9 @@ export class BotEventCoalescer {
 		if (event.type === "group.delta") {
 			const key = `g:${event.groupId}:${event.botId}:${event.runId}`;
 			const prev = this.#pending.get(key);
-			if (prev && prev.type === "group.delta") {
+			if (event.replace) {
+				this.#pending.set(key, event);
+			} else if (prev && prev.type === "group.delta") {
 				this.#pending.set(key, { ...prev, delta: prev.delta + event.delta });
 			} else {
 				this.#pending.set(key, event);

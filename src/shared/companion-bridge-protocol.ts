@@ -49,6 +49,7 @@ export const COMPANION_BRIDGE_METHODS = [
 	"activity.read",
 	"activity.health",
 	"bot.invoke",
+	"bot.cancel",
 	"memory.sync_pull",
 	"memory.sync_push",
 	"omp_memory.query",
@@ -103,12 +104,26 @@ export type CompanionBotInvokeParams = {
 	prompt: string;
 	timeoutMs?: number;
 	executionMode?: unknown;
+	/** Optional correlation key allowing remote host to cancel an in-flight local invoke cleanly. */
+	invokeKey?: string;
 };
 
 export type CompanionBotInvokeResult = {
 	reply: string;
 	botId: string;
 	runId?: string;
+	/** True when the local bot run inherited or produced external_untrusted CaMeL taint. */
+	tainted?: boolean;
+	/** Trust zone of the executed local bot so remote callers preserve CaMeL boundaries. */
+	trustZone?: "privileged" | "quarantined";
+};
+
+export type CompanionBotCancelParams = {
+	invokeKey: string;
+};
+
+export type CompanionBotCancelResult = {
+	cancelled: boolean;
 };
 
 export type CompanionMemorySyncPullParams = {
@@ -160,6 +175,7 @@ export interface CompanionBridgeParamsMap {
 	"activity.read": CompanionActivityReadParams;
 	"activity.health": CompanionActivityHealthParams;
 	"bot.invoke": CompanionBotInvokeParams;
+	"bot.cancel": CompanionBotCancelParams;
 	"memory.sync_pull": CompanionMemorySyncPullParams;
 	"memory.sync_push": CompanionMemorySyncPushParams;
 	"omp_memory.query": CompanionOmpMemoryQueryParams;
@@ -173,6 +189,7 @@ export interface CompanionBridgeResultMap {
 	"activity.read": CompanionActivityReadResult;
 	"activity.health": CompanionActivityHealthResult;
 	"bot.invoke": CompanionBotInvokeResult;
+	"bot.cancel": CompanionBotCancelResult;
 	"memory.sync_pull": CompanionMemorySyncPullResult;
 	"memory.sync_push": CompanionMemorySyncPushResult;
 	"omp_memory.query": CompanionOmpMemoryQueryResult;
@@ -526,6 +543,7 @@ export class CompanionRpcPeer {
 				new CompanionRpcError(`Companion RPC "${method}" timed out after ${effectiveTimeout}ms`, "TIMEOUT"),
 			);
 		}, effectiveTimeout);
+		timer.unref?.();
 
 		this.#pending.set(id, {
 			resolve: value => deferred.resolve(value as CompanionBridgeResultMap[M]),
@@ -662,6 +680,7 @@ export function selectBestNode(
 	nodes: ReadonlyArray<CompanionNodeDescriptor>,
 	requiredCapability?: CompanionNodeCapability,
 	preferredNodeId?: string,
+	options?: { strictNodeId?: boolean },
 ): CompanionNodeDescriptor | null {
 	const eligible = nodes.filter(node => {
 		if (!node.online) return false;
@@ -672,8 +691,11 @@ export function selectBestNode(
 	if (eligible.length === 0) return null;
 
 	if (preferredNodeId) {
-		const preferred = eligible.find(node => node.nodeId === preferredNodeId);
+		const preferred =
+			eligible.find(node => node.nodeId === preferredNodeId) ??
+			eligible.find(node => node.hostname === preferredNodeId);
 		if (preferred) return preferred;
+		if (options?.strictNodeId) return null;
 	}
 
 	eligible.sort((a, b) => {

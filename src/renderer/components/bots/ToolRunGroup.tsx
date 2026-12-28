@@ -5,6 +5,7 @@ import {
 	CheckCircle2,
 	ChevronRight,
 	Code2,
+	Compass,
 	FileText,
 	GitBranch,
 	Globe,
@@ -16,6 +17,7 @@ import {
 	Wrench,
 } from "lucide-react";
 import { memo, useState } from "react";
+import { SHADOW_ADVISOR_TOOL_NAME } from "../../../shared/bot-core/shadow-advisor";
 import type { BotToolStep } from "../../../shared/bot-protocol";
 import { OutputText } from "../../lib/ansi";
 import { cx, sanitizeToolText } from "../../lib/format";
@@ -61,6 +63,9 @@ function formatDurationMs(startedAt: number, endedAt: number | null, now?: numbe
 function ToolGlyph({ toolName, args }: { toolName: string; args?: Record<string, unknown> }) {
 	const name = (toolName ?? "").toLowerCase();
 	const safeArgs = args && typeof args === "object" ? args : undefined;
+	if (name === SHADOW_ADVISOR_TOOL_NAME) {
+		return <Compass size={12} className="shrink-0 text-(--omp-accent)" />;
+	}
 	if (name.includes("agent://") || name.includes("peer") || name.includes("mesh")) {
 		return <Network size={12} className="shrink-0 text-(--omp-accent)" />;
 	}
@@ -102,9 +107,13 @@ function ToolGlyph({ toolName, args }: { toolName: string; args?: Record<string,
 	return <Wrench size={12} className="shrink-0 text-(--omp-muted)" />;
 }
 
-function summarizeArgs(args: Record<string, unknown> | null | undefined): string {
+function summarizeArgs(args: Record<string, unknown> | null | undefined, options?: { fullSummary?: boolean }): string {
 	if (!args || typeof args !== "object") return "";
+	if (options?.fullSummary && typeof args.summary === "string" && args.summary.trim()) {
+		return sanitizeToolText(args.summary).trim().replace(/\s+/g, " ");
+	}
 	for (const key of [
+		"summary",
 		"intent",
 		"condition",
 		"path",
@@ -122,7 +131,7 @@ function summarizeArgs(args: Record<string, unknown> | null | undefined): string
 		const val = args[key];
 		if (typeof val === "string" && val.trim()) {
 			const clean = sanitizeToolText(val).trim().replace(/\s+/g, " ");
-			return clean.length > 52 ? `${clean.slice(0, 49)}…` : clean;
+			return clean.length > 52 ? `${Array.from(clean).slice(0, 49).join("")}…` : clean;
 		}
 	}
 	return Object.keys(args).slice(0, 3).join(", ");
@@ -141,14 +150,50 @@ export const ToolRunGroup = memo(function ToolRunGroup({
 
 	if (steps.length === 0) return null;
 
-	const failedCount = steps.filter(step => step.state === "failed").length;
-	const doneCount = steps.filter(step => step.state === "succeeded").length;
+	const advisorSteps = steps.filter(step => step.toolName === SHADOW_ADVISOR_TOOL_NAME);
+	const regularSteps = steps.filter(step => step.toolName !== SHADOW_ADVISOR_TOOL_NAME);
+	const advisorOnly = regularSteps.length === 0;
+	const hasMixedAdvisor = !advisorOnly && advisorSteps.length > 0;
+	const failedCount = regularSteps.filter(step => step.state === "failed").length;
+	const doneCount = regularSteps.filter(step => step.state === "succeeded").length;
+	const latestAdvisorSummary =
+		advisorOnly && advisorSteps.length > 0
+			? summarizeArgs(advisorSteps[advisorSteps.length - 1]?.args, { fullSummary: true })
+			: "";
+
+	const formatStepName = (step: BotToolStep): string => {
+		if (step.toolName !== SHADOW_ADVISOR_TOOL_NAME) return step.toolName;
+		const action = typeof step.args?.action === "string" ? step.args.action : "";
+		const actionLabel =
+			action === "expand"
+				? t("bots.advisor.action.expand")
+				: action === "critique_refine"
+					? t("bots.advisor.action.critique_refine")
+					: action === "escalate_loop"
+						? t("bots.advisor.action.escalate_loop")
+						: "";
+		return actionLabel ? `${t("bots.advisor.label")} · ${actionLabel}` : t("bots.advisor.label");
+	};
+
+	const formatScopeBadge = (step: BotToolStep): string | null => {
+		if (step.toolName !== SHADOW_ADVISOR_TOOL_NAME) return null;
+		const scope = typeof step.args?.scopeAssessment === "string" ? step.args.scopeAssessment : "";
+		if (scope === "too_narrow") return t("bots.advisor.scope.too_narrow");
+		if (scope === "too_broad") return t("bots.advisor.scope.too_broad");
+		if (scope === "unverified_assumptions") return t("bots.advisor.scope.unverified_assumptions");
+		if (scope === "well_scoped") return t("bots.advisor.scope.well_scoped");
+		return null;
+	};
 
 	const headline = runningStep
-		? `${runningStep.toolName}${summarizeArgs(runningStep.args) ? ` · ${summarizeArgs(runningStep.args)}` : ""}`
-		: failedCount > 0
-			? t("bots.toolsFailed", { count: failedCount })
-			: t("bots.toolsCompleted", { count: doneCount });
+		? `${formatStepName(runningStep)}${summarizeArgs(runningStep.args) ? ` · ${summarizeArgs(runningStep.args)}` : ""}`
+		: advisorOnly
+			? latestAdvisorSummary
+				? t("bots.advisor.headline", { summary: latestAdvisorSummary })
+				: t("bots.advisor.headlineSimple")
+			: failedCount > 0
+				? t("bots.toolsFailed", { count: failedCount })
+				: t("bots.toolsCompleted", { count: doneCount });
 	const runningElapsed = runningStep ? formatDurationMs(runningStep.startedAt, null, liveNow) : null;
 
 	const stepList =
@@ -161,48 +206,75 @@ export const ToolRunGroup = memo(function ToolRunGroup({
 				)}
 			>
 				{steps.map(step => {
+					const isAdvisor = step.toolName === SHADOW_ADVISOR_TOOL_NAME;
 					const duration = formatDurationMs(
 						step.startedAt,
 						step.endedAt,
 						step.state === "running" ? liveNow : undefined,
 					);
-					const argSummary = summarizeArgs(step.args);
+					const argSummary = summarizeArgs(step.args, { fullSummary: isAdvisor });
+					const scopeBadge = formatScopeBadge(step);
 					return (
 						<div key={step.id} className="py-1.5 first:pt-0.5 last:pb-0.5">
 							<div className="flex items-center justify-between gap-2">
 								<div className="flex min-w-0 items-center gap-1.5">
-									{step.state === "running" ? (
-										<WorkingDots />
-									) : step.state === "failed" ? (
-										<AlertCircle size={12} className="shrink-0 text-(--omp-error)" />
-									) : (
-										<CheckCircle2 size={12} className="shrink-0 text-(--omp-success)" />
-									)}
+									{!isAdvisor &&
+										(step.state === "running" ? (
+											<WorkingDots />
+										) : step.state === "failed" ? (
+											<AlertCircle size={12} className="shrink-0 text-(--omp-error)" />
+										) : (
+											<CheckCircle2 size={12} className="shrink-0 text-(--omp-success)" />
+										))}
 									<ToolGlyph toolName={step.toolName} args={step.args} />
-									<span className="font-mono text-omp-xxs font-medium text-(--omp-text)">{step.toolName}</span>
+									<span
+										className={cx(
+											"shrink-0 text-omp-xxs font-medium text-(--omp-text)",
+											isAdvisor ? "font-sans" : "font-mono",
+										)}
+									>
+										{formatStepName(step)}
+									</span>
+									{scopeBadge && (
+										<span className="shrink-0 rounded-full border border-(--omp-border-muted) px-1.5 py-px text-omp-xxs text-(--omp-muted)">
+											{scopeBadge}
+										</span>
+									)}
 									{argSummary && (
-										<span className="truncate text-omp-xxs text-(--omp-muted)">{argSummary}</span>
+										<span title={argSummary} className="truncate text-omp-xxs text-(--omp-muted)">
+											{argSummary}
+										</span>
 									)}
 								</div>
 								<div className="flex shrink-0 items-center gap-1.5">
 									{step.outputPreview && <CopyButton text={sanitizeToolText(step.outputPreview)} />}
-									{duration && (
+									{!isAdvisor && duration && (
 										<span className="shrink-0 font-mono tabular-nums text-omp-xxs text-(--omp-dim)">
 											{duration}
 										</span>
 									)}
 								</div>
 							</div>
-							{step.outputPreview && (
-								<pre
-									className={cx(
-										"mt-1 whitespace-pre-wrap rounded-lg border border-(--omp-border-muted)/70 bg-(--omp-code-bg) px-2 py-1 font-mono text-omp-xxs text-(--omp-text-secondary)",
-										PREVIEW_SCROLL_SM,
-									)}
-								>
-									<OutputText text={step.outputPreview} />
-								</pre>
-							)}
+							{step.outputPreview &&
+								(isAdvisor ? (
+									<div
+										className={cx(
+											"mt-1 whitespace-pre-wrap break-words rounded-lg border border-(--omp-border-muted)/70 bg-(--omp-surface-subtle,var(--omp-code-bg)) px-2.5 py-1.5 font-sans text-omp-xs leading-relaxed text-(--omp-text-secondary)",
+											PREVIEW_SCROLL_SM,
+										)}
+									>
+										{sanitizeToolText(step.outputPreview)}
+									</div>
+								) : (
+									<pre
+										className={cx(
+											"mt-1 whitespace-pre-wrap rounded-lg border border-(--omp-border-muted)/70 bg-(--omp-code-bg) px-2 py-1 font-mono text-omp-xxs text-(--omp-text-secondary)",
+											PREVIEW_SCROLL_SM,
+										)}
+									>
+										<OutputText text={step.outputPreview} />
+									</pre>
+								))}
 						</div>
 					);
 				})}
@@ -223,6 +295,7 @@ export const ToolRunGroup = memo(function ToolRunGroup({
 			<button
 				type="button"
 				aria-expanded={expanded}
+				title={headline}
 				onClick={() => setExpanded(prev => !prev)}
 				className={cx(
 					"inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-1 text-left transition-colors duration-150",
@@ -237,20 +310,35 @@ export const ToolRunGroup = memo(function ToolRunGroup({
 					<WorkingDots />
 				) : failedCount > 0 ? (
 					<AlertCircle size={12} className="shrink-0 text-(--omp-error)" />
+				) : advisorOnly ? (
+					<Compass size={12} className="shrink-0 text-(--omp-accent)" />
 				) : (
 					<CheckCircle2 size={12} className="shrink-0 text-(--omp-success)" />
 				)}
-				{!runningStep && (
-					<ToolGlyph toolName={steps[steps.length - 1]?.toolName ?? ""} args={steps[steps.length - 1]?.args} />
+				{!runningStep && !advisorOnly && (
+					<ToolGlyph
+						toolName={regularSteps[regularSteps.length - 1]?.toolName ?? ""}
+						args={regularSteps[regularSteps.length - 1]?.args}
+					/>
 				)}
 				<span className="min-w-0 truncate font-medium">{headline}</span>
+				{hasMixedAdvisor && !runningStep && (
+					<span className="inline-flex shrink-0 items-center gap-1 text-omp-xxs text-(--omp-accent)">
+						<Compass size={11} className="shrink-0" />
+						{t("bots.advisor.label")}
+					</span>
+				)}
 				{runningElapsed ? (
 					<span className="shrink-0 font-mono tabular-nums text-omp-xxs text-(--omp-accent)">
 						{runningElapsed}
 					</span>
+				) : advisorOnly ? (
+					advisorSteps.length > 1 ? (
+						<span className="shrink-0 tabular-nums text-omp-xxs text-(--omp-dim)">×{advisorSteps.length}</span>
+					) : null
 				) : (
 					<span className="shrink-0 tabular-nums text-omp-xxs text-(--omp-dim)">
-						{t("bots.toolStepsCount", { count: steps.length })}
+						{t("bots.toolStepsCount", { count: regularSteps.length })}
 					</span>
 				)}
 				<ChevronRight

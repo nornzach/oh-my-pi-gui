@@ -20,6 +20,7 @@ export const READONLY_HOST_TOOLS: ReadonlySet<string> = new Set([
 	"mesh_list_nodes",
 	"local_activity_query",
 	"executive_telemetry",
+	"read_group",
 ]);
 
 /**
@@ -47,6 +48,9 @@ export const AUTO_APPROVE_HOST_TOOLS: ReadonlySet<string> = new Set([
 	"omp_sessions",
 	"create_group",
 	"post_to_group",
+	"group_convene",
+	"read_group",
+	"manage_group",
 	"configure_self",
 	"update_bot",
 	"open_loop",
@@ -393,10 +397,10 @@ const HIGH_RISK_RULES: Array<{ code: BotRiskReasonCode; pattern: RegExp; allowSa
 		pattern:
 			/\b(?:delete[\s_-]+account|wire[\s_-]+transfer|place[\s_-]+order|confirm[\s_-]+payment|submit[\s_-]+payment|complete[\s_-]+purchase|send[\s_-]+money)\b/i,
 	},
-	// Protected SOUL.md persona file writes inside a brain directory
+	// Protected SOUL.md & ADVISOR.md persona/constitution file writes inside a brain directory
 	{
 		code: "soul_modification",
-		pattern: /(?:^|[\s"'=:/\\])(?:bot-brain|brain)[/\\]SOUL\.md(?=\s|$|["'`;|&)])/i,
+		pattern: /(?:^|[\s"'=:/\\])(?:bot-brain|brain)[/\\](?:SOUL|ADVISOR)\.md(?=\s|$|["'`;|&)])/i,
 	},
 ];
 
@@ -421,7 +425,6 @@ const TAINTED_SAFE_INTERNAL_TOOLS = new Set([
 	"wait_work",
 	"answer_work",
 	"cancel_work",
-	"bot_routine",
 	"check_back",
 	"bot_save_skill",
 	"local_memory_sync",
@@ -437,7 +440,8 @@ function isSoulPathArg(args: Record<string, unknown>): boolean {
 		const val = args[key];
 		if (typeof val !== "string") continue;
 		const normalized = normalizePosixSegments(val.trim().replace(/\\/g, "/"));
-		if (normalized.toLowerCase() === "soul.md" || /(?:^|\/)soul\.md$/i.test(normalized)) {
+		const lower = normalized.toLowerCase();
+		if (lower === "soul.md" || lower === "advisor.md" || /(?:^|\/)(?:soul|advisor)\.md$/i.test(normalized)) {
 			return true;
 		}
 	}
@@ -513,12 +517,22 @@ export function isTaintedActionBlocked(
 		return args.approvalMode === "full-auto" || args.trustZone === "privileged" || args.computerEnabled === true;
 	}
 
+	// Routine scheduling: allow read-only `list` under external taint; block creating/modifying/triggering
+	// routines (especially `target_group_id` + `run_now`) which would launder taint into a fresh untainted run.
+	if (tool === "bot_routine") {
+		const action = typeof args.action === "string" ? args.action.trim().toLowerCase() : "";
+		return action !== "list";
+	}
+
 	// Self-config, remote host invocation, group broadcasts, and self-evolution/human-escalation/closure mutations
 	// are strictly blocked when carrying external untrusted taint to prevent prompt-injection hijacking or phishing.
 	if (
 		tool === "configure_self" ||
 		tool === "local_bot_invoke" ||
+		tool === "create_group" ||
 		tool === "post_to_group" ||
+		tool === "group_convene" ||
+		tool === "manage_group" ||
 		tool === "self_tune" ||
 		tool === "request_human_help" ||
 		tool === "resolve_confirmation" ||
@@ -1121,13 +1135,13 @@ export function classifyBotActionRisk(input: BotActionRiskInput): BotActionRiskA
 		return { level: "high", reasonCode: "privilege_escalation" };
 	}
 
-	// Transparent brain writes: SOUL.md is protected and always classified high-risk.
+	// Transparent brain writes: SOUL.md & ADVISOR.md are protected constitutions and always classified high-risk.
 	if (toolName === "brain_write") {
 		const parsed = parseApprovalToolArgs(body);
 		if (parsed && isSoulPathArg(parsed)) {
 			return { level: "high", reasonCode: "soul_modification" };
 		}
-		if (/(?:^|[\s"'=:/\\])soul\.md(?=\s|$|["'`;|&),}])/i.test(body)) {
+		if (/(?:^|[\s"'=:/\\])(?:soul|advisor)\.md(?=\s|$|["'`;|&),}])/i.test(body)) {
 			return { level: "high", reasonCode: "soul_modification" };
 		}
 		return { level: "low", reasonCode: null };

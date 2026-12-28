@@ -11,6 +11,7 @@ import {
 	BrowserWindow,
 	desktopCapturer,
 	globalShortcut,
+	ipcMain,
 	Notification,
 	nativeImage,
 	net,
@@ -21,8 +22,9 @@ import {
 	shell,
 	webContents,
 } from "electron";
+import { formatConcludedSessionSummary, isMidSessionGroupMessage } from "../shared/bot-core/group-war-room";
 import type { BotEvent } from "../shared/bot-protocol";
-import { type BotOpenTarget, IPC_EVENTS, type SessionKind } from "../shared/ipc-types";
+import { type BotOpenTarget, IPC_COMMANDS, IPC_EVENTS, type SessionKind } from "../shared/ipc-types";
 import { ELECTRON_LOCAL_PROXY_BYPASS, proxyRulesFromSystemPac } from "../shared/proxy";
 import { agentDir as resolveAgentDir } from "./agent-paths";
 import { approveSystemShutdown, installQuitGuard, isQuitting } from "./app-quit";
@@ -774,6 +776,7 @@ if (gotLock) {
 			return conversationIndexPromise;
 		};
 
+		const notifiedConcludedSessionIds = new Set<string>();
 		const deliverBotEvent = (event: BotEvent): void => {
 			const windows = windowManager
 				.getAllWindows()
@@ -792,7 +795,9 @@ if (gotLock) {
 					const bot = localBotStore?.getBot(event.approval.botId);
 					title = bot ? `${bot.name} · Approval required` : "Bot approval required";
 					body = event.approval.title || event.approval.body;
-					route = { kind: "bot", id: event.approval.botId };
+					route = event.approval.groupId
+						? { kind: "group", id: event.approval.groupId }
+						: { kind: "bot", id: event.approval.botId };
 				} else if (event.type === "approval.deferred") {
 					const bot = localBotStore?.getBot(event.deferred.botId);
 					title = bot ? `${bot.name} · Needs your approval` : "Deferred approval waiting";
@@ -828,15 +833,35 @@ if (gotLock) {
 						route = { kind: "bot", id: event.message.botId };
 					}
 				} else if (event.type === "group.message.created" && event.message.senderKind === "bot") {
-					const group = localBotStore?.getGroup(event.message.groupId);
-					const senderBot = event.message.senderBotId ? localBotStore?.getBot(event.message.senderBotId) : null;
-					const senderLabel = senderBot?.name ?? "Bot";
-					const preview = (event.message.content || event.message.viewCard?.title || "").trim();
-					if (preview) {
-						title = group ? `${group.name} · ${senderLabel}` : senderLabel;
-						body = preview.slice(0, 180);
-						route = { kind: "group", id: event.message.groupId };
+					const alreadyNotifiedSynthesis =
+						event.message.stance === "synthesis" &&
+						Boolean(event.message.sessionId && notifiedConcludedSessionIds.has(event.message.sessionId));
+					if (!isMidSessionGroupMessage(event.message) && !alreadyNotifiedSynthesis) {
+						const group = localBotStore?.getGroup(event.message.groupId);
+						const senderBot = event.message.senderBotId ? localBotStore?.getBot(event.message.senderBotId) : null;
+						const senderLabel = senderBot?.name ?? event.message.companionLabel?.trim() ?? "Bot";
+						const preview = (event.message.content || event.message.viewCard?.title || "").trim();
+						if (preview) {
+							title = group ? `${group.name} · ${senderLabel}` : senderLabel;
+							body = preview.slice(0, 180);
+							route = { kind: "group", id: event.message.groupId };
+						}
 					}
+				} else if (
+					event.type === "group.session.updated" &&
+					event.session.status === "concluded" &&
+					!event.session.syncWithOrigin &&
+					!notifiedConcludedSessionIds.has(event.session.id)
+				) {
+					notifiedConcludedSessionIds.add(event.session.id);
+					if (notifiedConcludedSessionIds.size > 200) {
+						const oldest = notifiedConcludedSessionIds.values().next().value;
+						if (oldest) notifiedConcludedSessionIds.delete(oldest);
+					}
+					const botById = new Map((localBotStore?.listBots() ?? []).map(bot => [bot.id, bot]));
+					title = `${event.session.groupName} · Roundtable concluded`;
+					body = formatConcludedSessionSummary(event.session, botById);
+					route = { kind: "group", id: event.session.groupId };
 				}
 				if (title) {
 					const notification = new Notification({ title, body });
@@ -1170,6 +1195,24 @@ if (gotLock) {
 			remoteDeployer: null,
 			getRemoteDeployer: () => remoteDeployer,
 			ensurePrivateProxyBypass: ensureSessionBypassesPrivateNetworks,
+		});
+		ipcMain.handle(
+			IPC_COMMANDS.BOTS_LOCAL_LIST_GROUP_SESSIONS,
+			async (_event, options?: { groupId?: string; limit?: number }) => {
+				const runtime = await ensureBotsReady();
+				if (!runtime) throw new Error("Local bot runtime is unavailable.");
+				return runtime.listGroupSessions(options);
+			},
+		);
+		ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CANCEL_GROUP_SESSION, async (_event, sessionId: string) => {
+			const runtime = await ensureBotsReady();
+			if (!runtime) throw new Error("Local bot runtime is unavailable.");
+			return runtime.cancelGroupSession(sessionId);
+		});
+		ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_ARCHIVE_GROUP, async (_event, groupId: string, archived: boolean) => {
+			const runtime = await ensureBotsReady();
+			if (!runtime) throw new Error("Local bot runtime is unavailable.");
+			return runtime.archiveGroup(groupId, archived);
 		});
 
 		// /record: renderer getDisplayMedia resolves to the window that asked, so a

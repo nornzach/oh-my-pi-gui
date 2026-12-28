@@ -1,5 +1,8 @@
 import {
 	AlertTriangle,
+	Archive,
+	ArchiveRestore,
+	ChevronDown,
 	ChevronLeft,
 	ChevronRight,
 	Cloud,
@@ -22,6 +25,7 @@ import type {
 	BotDeferredApproval,
 	BotGroup,
 	BotGroupMessage,
+	BotGroupSession,
 	BotHostMode,
 	BotHumanRequest,
 	BotMessage,
@@ -36,8 +40,10 @@ import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { useMinuteTick } from "../../lib/now-tick";
 import { useBotHostStore } from "../../stores/bot-host";
+import { toast } from "../../stores/toast";
 import { Button } from "../common";
 import { BotAvatar, type BotAvatarState, RoomAvatar } from "./avatar/BotAvatar";
+import { botErrorMessage } from "./BotFeedback";
 import { formatBotExactDateTime, formatBotRosterTime } from "./bot-time";
 import { useBotWorkspaceActive } from "./bot-workspace-context";
 import { WorkingDots } from "./ToolRunGroup";
@@ -59,6 +65,7 @@ type AttentionTier = 1 | 2 | 3 | 4 | 5 | 6;
 
 const EMPTY_BOTS: BotProfile[] = [];
 const EMPTY_GROUPS: BotGroup[] = [];
+const EMPTY_GROUP_SESSIONS: BotGroupSession[] = [];
 const EMPTY_RUNS: BotRun[] = [];
 const EMPTY_APPROVALS: BotApproval[] = [];
 const EMPTY_PROPOSALS: BotRoutineProposal[] = [];
@@ -335,6 +342,7 @@ export function BotRosterSidebar({
 	const connectionError = useBotHostStore(s => (workspaceActive ? s.error : null));
 	const bots = useBotHostStore(s => (workspaceActive ? s.bots : EMPTY_BOTS));
 	const groups = useBotHostStore(s => (workspaceActive ? s.groups : EMPTY_GROUPS));
+	const groupSessions = useBotHostStore(s => (workspaceActive ? s.groupSessions : EMPTY_GROUP_SESSIONS));
 	const runs = useBotHostStore(s => (workspaceActive ? s.runs : EMPTY_RUNS));
 	const approvals = useBotHostStore(s => (workspaceActive ? s.approvals : EMPTY_APPROVALS));
 	const routineProposals = useBotHostStore(s => (workspaceActive ? s.routineProposals : EMPTY_PROPOSALS));
@@ -354,6 +362,7 @@ export function BotRosterSidebar({
 	const activeBotId = useBotHostStore(s => (workspaceActive ? s.activeBotId : null));
 	const activeTarget = useBotHostStore(s => (workspaceActive ? s.activeTarget : null));
 	const setActiveTarget = useBotHostStore(s => s.setActiveTarget);
+	const archiveGroup = useBotHostStore(s => s.archiveGroup);
 	const requestJumpToRun = useBotHostStore(s => s.requestJumpToRun);
 	const searchMessages = useBotHostStore(s => s.searchMessages);
 
@@ -369,6 +378,7 @@ export function BotRosterSidebar({
 					: "bg-(--omp-border-strong)";
 
 	const [collapsed, setCollapsed] = useState(() => (typeof window !== "undefined" ? window.innerWidth < 900 : false));
+	const [archivedDrawerOpen, setArchivedDrawerOpen] = useState(false);
 	const userToggledCollapseRef = useRef(false);
 	const [query, setQuery] = useState("");
 	const [messageHits, setMessageHits] = useState<BotMessageSearchHit[]>([]);
@@ -714,12 +724,39 @@ export function BotRosterSidebar({
 		latestRunAtByBot,
 	]);
 
-	const filteredGroups = useMemo(() => {
+	const activeSessionByGroup = useMemo(() => {
+		const map = new Map<string, BotGroupSession>();
+		for (const session of groupSessions) {
+			if (session.status === "running" && !map.has(session.groupId)) {
+				map.set(session.groupId, session);
+			}
+		}
+		return map;
+	}, [groupSessions]);
+
+	const { activeGroupsList, archivedGroupsList } = useMemo(() => {
 		const needle = activeQuery.toLowerCase();
 		const filtered = !needle
 			? groups
 			: groups.filter(g => g.name.toLowerCase().includes(needle) || g.notice.toLowerCase().includes(needle));
-		return [...filtered].sort((a, b) => {
+		const active: BotGroup[] = [];
+		const archived: BotGroup[] = [];
+		for (const g of filtered) {
+			if (g.archived) archived.push(g);
+			else active.push(g);
+		}
+		const groupActivityAt = (g: BotGroup) => {
+			const msgs = groupMessagesById[g.id];
+			return Math.max(
+				msgs && msgs.length > 0 ? (msgs[msgs.length - 1]?.createdAt ?? 0) : 0,
+				targetSummaries[`group:${g.id}`]?.lastMessageAt ?? 0,
+				latestRunAtByGroup.get(g.id) ?? 0,
+			);
+		};
+		active.sort((a, b) => {
+			const aLiveSession = activeSessionByGroup.has(a.id);
+			const bLiveSession = activeSessionByGroup.has(b.id);
+			if (aLiveSession !== bLiveSession) return aLiveSession ? -1 : 1;
 			const aPending = pendingApprovalsByGroup.get(a.id) ?? 0;
 			const bPending = pendingApprovalsByGroup.get(b.id) ?? 0;
 			if (aPending > 0 !== bPending > 0) return aPending > 0 ? -1 : 1;
@@ -732,24 +769,22 @@ export function BotRosterSidebar({
 			const aUnread = unreadCounts[`group:${a.id}`] ?? 0;
 			const bUnread = unreadCounts[`group:${b.id}`] ?? 0;
 			if (aUnread > 0 !== bUnread > 0) return aUnread > 0 ? -1 : 1;
-			const aMsgs = groupMessagesById[a.id];
-			const bMsgs = groupMessagesById[b.id];
-			const aActivity = Math.max(
-				aMsgs && aMsgs.length > 0 ? (aMsgs[aMsgs.length - 1]?.createdAt ?? 0) : 0,
-				targetSummaries[`group:${a.id}`]?.lastMessageAt ?? 0,
-				latestRunAtByGroup.get(a.id) ?? 0,
-			);
-			const bActivity = Math.max(
-				bMsgs && bMsgs.length > 0 ? (bMsgs[bMsgs.length - 1]?.createdAt ?? 0) : 0,
-				targetSummaries[`group:${b.id}`]?.lastMessageAt ?? 0,
-				latestRunAtByGroup.get(b.id) ?? 0,
-			);
+			const aActivity = groupActivityAt(a);
+			const bActivity = groupActivityAt(b);
 			if (aActivity !== bActivity) return bActivity - aActivity;
 			return b.updatedAt - a.updatedAt;
 		});
+		archived.sort((a, b) => {
+			const aActivity = groupActivityAt(a);
+			const bActivity = groupActivityAt(b);
+			if (aActivity !== bActivity) return bActivity - aActivity;
+			return b.updatedAt - a.updatedAt;
+		});
+		return { activeGroupsList: active, archivedGroupsList: archived };
 	}, [
 		groups,
 		activeQuery,
+		activeSessionByGroup,
 		pendingApprovalsByGroup,
 		failedRunByGroup,
 		failedAttention,
@@ -843,13 +878,15 @@ export function BotRosterSidebar({
 	};
 
 	const hasSearchQuery = activeQuery.length > 0;
+	const archivedExpanded = archivedDrawerOpen || (hasSearchQuery && archivedGroupsList.length > 0);
 	const searchEmpty =
 		hasSearchQuery &&
 		!searchingMessages &&
 		!searchError &&
 		!chiefBot &&
 		subBots.length === 0 &&
-		filteredGroups.length === 0 &&
+		activeGroupsList.length === 0 &&
+		archivedGroupsList.length === 0 &&
 		messageHits.length === 0;
 
 	return (
@@ -968,7 +1005,7 @@ export function BotRosterSidebar({
 							</div>
 						)}
 						{renderBotRow(chiefBot, "chief")}
-						{collapsed && (subBots.length > 0 || filteredGroups.length > 0) && (
+						{collapsed && (subBots.length > 0 || activeGroupsList.length > 0) && (
 							<div className="mx-auto mt-3 h-px w-6 bg-(--omp-border-muted)/80" />
 						)}
 					</div>
@@ -1040,10 +1077,12 @@ export function BotRosterSidebar({
 						</div>
 					)}
 					<div className="flex flex-col gap-0.5">
-						{filteredGroups.map(group => {
+						{activeGroupsList.map(group => {
 							const selected = effectiveTarget?.kind === "group" && effectiveTarget.id === group.id;
 							const targetKey = `group:${group.id}`;
 							const unread = unreadCounts[targetKey] ?? 0;
+							const liveSession = activeSessionByGroup.get(group.id) ?? null;
+							const isMission = group.kind === "mission";
 							const memberBots = group.memberIds
 								.map(id => botsById.get(id))
 								.filter((b): b is BotProfile => Boolean(b));
@@ -1055,20 +1094,26 @@ export function BotRosterSidebar({
 									lastGroupMsg?.createdAt ?? 0,
 									summary?.lastMessageAt ?? 0,
 									latestRunAtByGroup.get(group.id) ?? 0,
+									liveSession?.startedAt ?? 0,
 								) || undefined;
 							const groupPending = pendingApprovalsByGroup.get(group.id) ?? 0;
-							const groupWorking = activeRunGroupIds.has(group.id);
+							const groupWorking = Boolean(liveSession) || activeRunGroupIds.has(group.id);
 							const groupFailedRun = failedRunByGroup.get(group.id);
 							const groupErrorText = !groupWorking
 								? groupFailedRun?.error || failedAttention[targetKey] || null
 								: null;
 							const hasGroupFailed = Boolean(groupFailedRun || failedAttention[targetKey]);
 							const groupSnippet = latestPreviewText(gMsgs) ?? summary?.lastPreview ?? null;
-							const groupSubtitle = groupWorking
-								? t("bots.thinking")
-								: groupErrorText ||
-									groupSnippet ||
-									t("bots.groupMemberCount", { count: group.memberIds.length });
+							const groupSubtitle = liveSession
+								? t("bots.groupSession.sidebarLive", {
+										current: Math.max(1, liveSession.currentRound),
+										max: Math.max(1, liveSession.maxRounds),
+									})
+								: groupWorking
+									? t("bots.thinking")
+									: groupErrorText ||
+										groupSnippet ||
+										t("bots.groupMemberCount", { count: group.memberIds.length });
 							if (collapsed) {
 								return (
 									<button
@@ -1084,21 +1129,25 @@ export function BotRosterSidebar({
 										)}
 									>
 										<RoomAvatar members={memberBots} size={32} />
-										{(hasGroupFailed || groupPending > 0 || unread > 0) && (
+										{(liveSession || hasGroupFailed || groupPending > 0 || unread > 0) && (
 											<span
 												className={cx(
 													"absolute top-1.5 right-1.5 size-2 rounded-full ring-2 ring-(--omp-sidebar-bg)",
-													hasGroupFailed
-														? "bg-(--omp-error)"
-														: groupPending > 0
-															? "bg-(--omp-warning)"
-															: "bg-(--omp-accent)",
+													liveSession
+														? "omp-bot-node-live bg-(--omp-accent)"
+														: hasGroupFailed
+															? "bg-(--omp-error)"
+															: groupPending > 0
+																? "bg-(--omp-warning)"
+																: "bg-(--omp-accent)",
 												)}
 											/>
 										)}
 									</button>
 								);
 							}
+							const canQuickArchive = isMission && !liveSession;
+							const hasTwoHoverActions = canQuickArchive && Boolean(onEditTarget);
 							return (
 								<div key={group.id} className="group/row relative">
 									<button
@@ -1107,16 +1156,26 @@ export function BotRosterSidebar({
 										onClick={() => selectTarget({ kind: "group", id: group.id })}
 										className={cx(
 											"omp-bot-row flex w-full items-center gap-3 px-2.5 py-2.5 text-left",
-											onEditTarget && "pr-7",
+											hasTwoHoverActions ? "pr-13" : (onEditTarget || canQuickArchive) && "pr-7",
 											selected ? "omp-bot-row-active text-(--omp-text)" : "text-(--omp-text-secondary)",
 										)}
 									>
 										<RoomAvatar members={memberBots} size={34} />
 										<div className="min-w-0 flex-1">
 											<div className="flex items-center justify-between gap-1.5">
-												<span className="truncate text-omp-sm font-medium text-(--omp-text)">
-													{group.name}
-												</span>
+												<div className="flex min-w-0 items-center gap-1.5">
+													<span className="truncate text-omp-sm font-medium text-(--omp-text)">
+														{group.name}
+													</span>
+													{isMission && (
+														<span
+															title={t("bots.groupSession.missionBadge")}
+															className="shrink-0 rounded-md bg-(--omp-accent-dim) px-1.5 py-px text-omp-xxs font-medium text-(--omp-accent)"
+														>
+															{t("bots.groupSession.missionBadge")}
+														</span>
+													)}
+												</div>
 												{lastGroupAt ? (
 													<span
 														title={formatBotExactDateTime(lastGroupAt)}
@@ -1131,13 +1190,22 @@ export function BotRosterSidebar({
 											</div>
 											<div className="mt-0.5 flex items-center justify-between gap-1.5 text-omp-xxs text-(--omp-muted)">
 												<div className="flex min-w-0 items-center gap-1.5">
-													{groupWorking && <WorkingDots />}
+													{liveSession ? (
+														<span
+															data-group-live-pulse={group.id}
+															className="omp-bot-node-live ml-0.5 size-1.5 shrink-0 rounded-full bg-(--omp-accent)"
+														/>
+													) : (
+														groupWorking && <WorkingDots />
+													)}
 													<span
 														className={cx(
 															"truncate",
-															groupErrorText
-																? "font-medium text-(--omp-error)"
-																: unread > 0 && "font-medium text-(--omp-text)",
+															liveSession
+																? "font-medium text-(--omp-accent)"
+																: groupErrorText
+																	? "font-medium text-(--omp-error)"
+																	: unread > 0 && "font-medium text-(--omp-text)",
 														)}
 													>
 														{groupSubtitle}
@@ -1157,23 +1225,116 @@ export function BotRosterSidebar({
 											</div>
 										</div>
 									</button>
-									{onEditTarget && (
-										<button
-											type="button"
-											aria-label={t("bots.groupSettings")}
-											title={t("bots.groupSettings")}
-											onClick={event => {
-												event.stopPropagation();
-												onEditTarget({ kind: "group", id: group.id });
-											}}
-											className="absolute top-1/2 right-1.5 flex size-6 -translate-y-1/2 items-center justify-center rounded-md text-(--omp-dim) opacity-0 transition-opacity hover:bg-(--omp-bg-elevated) hover:text-(--omp-text) group-hover/row:opacity-100 focus-visible:opacity-100"
-										>
-											<Settings2 size={12} />
-										</button>
-									)}
+									<div className="absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-hover/row:opacity-100 focus-within:opacity-100">
+										{canQuickArchive && (
+											<button
+												type="button"
+												aria-label={t("bots.groupSession.archive")}
+												title={t("bots.groupSession.archive")}
+												onClick={event => {
+													event.stopPropagation();
+													void archiveGroup(group.id, true).catch(err => {
+														toast({
+															variant: "error",
+															title: t("bots.actionFailed"),
+															message: botErrorMessage(err),
+														});
+													});
+												}}
+												className="flex size-6 items-center justify-center rounded-md text-(--omp-dim) hover:bg-(--omp-bg-elevated) hover:text-(--omp-text)"
+											>
+												<Archive size={12} />
+											</button>
+										)}
+										{onEditTarget && (
+											<button
+												type="button"
+												aria-label={t("bots.groupSettings")}
+												title={t("bots.groupSettings")}
+												onClick={event => {
+													event.stopPropagation();
+													onEditTarget({ kind: "group", id: group.id });
+												}}
+												className="flex size-6 items-center justify-center rounded-md text-(--omp-dim) hover:bg-(--omp-bg-elevated) hover:text-(--omp-text)"
+											>
+												<Settings2 size={12} />
+											</button>
+										)}
+									</div>
 								</div>
 							);
 						})}
+
+						{/* Collapsed disclosure drawer for archived war-rooms */}
+						{!collapsed && archivedGroupsList.length > 0 && (
+							<div className="mt-1">
+								<button
+									type="button"
+									aria-expanded={archivedExpanded}
+									data-archived-groups-toggle=""
+									onClick={() => setArchivedDrawerOpen(prev => !prev)}
+									className="omp-bot-row flex w-full items-center gap-1.5 px-2 py-1.5 text-omp-xxs font-medium text-(--omp-dim) hover:text-(--omp-text)"
+								>
+									{archivedExpanded ? (
+										<ChevronDown size={12} className="shrink-0" />
+									) : (
+										<ChevronRight size={12} className="shrink-0" />
+									)}
+									<Archive size={11} className="shrink-0" />
+									<span className="truncate">
+										{t("bots.groupSession.archivedDrawer", { count: archivedGroupsList.length })}
+									</span>
+								</button>
+								{archivedExpanded && (
+									<div className="mt-0.5 flex flex-col gap-0.5 pl-1">
+										{archivedGroupsList.map(group => {
+											const selected = effectiveTarget?.kind === "group" && effectiveTarget.id === group.id;
+											const memberBots = group.memberIds
+												.map(id => botsById.get(id))
+												.filter((b): b is BotProfile => Boolean(b));
+											return (
+												<div key={group.id} className="group/row relative">
+													<button
+														type="button"
+														aria-current={selected ? "page" : undefined}
+														onClick={() => selectTarget({ kind: "group", id: group.id })}
+														className={cx(
+															"omp-bot-row flex w-full items-center gap-2.5 px-2 py-1.5 pr-8 text-left opacity-75 hover:opacity-100",
+															selected
+																? "omp-bot-row-active text-(--omp-text) opacity-100"
+																: "text-(--omp-muted)",
+														)}
+													>
+														<RoomAvatar members={memberBots} size={24} />
+														<span className="min-w-0 flex-1 truncate text-omp-xs font-medium">
+															{group.name}
+														</span>
+													</button>
+													<button
+														type="button"
+														aria-label={t("bots.groupSession.unarchive")}
+														title={t("bots.groupSession.unarchive")}
+														onClick={event => {
+															event.stopPropagation();
+															void archiveGroup(group.id, false).catch(err => {
+																toast({
+																	variant: "error",
+																	title: t("bots.actionFailed"),
+																	message: botErrorMessage(err),
+																});
+															});
+														}}
+														className="absolute top-1/2 right-1.5 flex size-6 -translate-y-1/2 items-center justify-center rounded-md text-(--omp-dim) opacity-0 transition-opacity hover:bg-(--omp-bg-elevated) hover:text-(--omp-text) group-hover/row:opacity-100 focus-visible:opacity-100"
+													>
+														<ArchiveRestore size={12} />
+													</button>
+												</div>
+											);
+										})}
+									</div>
+								)}
+							</div>
+						)}
 					</div>
 				</div>
 

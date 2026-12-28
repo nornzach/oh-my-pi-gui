@@ -55,6 +55,7 @@ export const BOT_EVENT_FILTER_TYPES = [
 	"subagent_lifecycle",
 	"subagent_progress",
 	"todo_updated",
+	"btw_record",
 	"notice",
 ] as const;
 

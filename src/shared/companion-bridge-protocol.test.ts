@@ -186,7 +186,8 @@ describe("companion-bridge-protocol frame parsing", () => {
 		for (const sample of invalid) {
 			expect(parseCompanionBridgeFrame(sample)).toBeNull();
 		}
-		expect(COMPANION_BRIDGE_METHODS).toHaveLength(10);
+		expect(COMPANION_BRIDGE_METHODS).toHaveLength(11);
+		expect(COMPANION_BRIDGE_METHODS).toContain("bot.cancel");
 	});
 });
 
@@ -418,8 +419,15 @@ describe("selectBestNode multi-computer routing", () => {
 		// Preferred node is online but lacks required capability -> routes to capable node.
 		expect(selectBestNode([macNode, winNode], "orca_sessions", "win-desktop")?.nodeId).toBe("macbook-pro");
 
-		// Preferred node is offline -> falls back to freshest online capable node.
+		// Preferred node is offline -> falls back to freshest online capable node unless strictNodeId is enabled.
 		expect(selectBestNode([macNode, winNode, offlineMac], "omp_sessions", "mac-studio")?.nodeId).toBe("win-desktop");
+		expect(
+			selectBestNode([macNode, winNode, offlineMac], "omp_sessions", "mac-studio", { strictNodeId: true }),
+		).toBeNull();
+
+		// Hostname matching selects the targeted node directly even when another node is fresher.
+		const namedMac = makeNode({ ...macNode, hostname: "zach-mbp.local" });
+		expect(selectBestNode([namedMac, winNode], "local_git", "zach-mbp.local")?.nodeId).toBe("macbook-pro");
 	});
 
 	it("breaks ties by freshest lastSeenAt, then capability count, then nodeId", () => {

@@ -2869,6 +2869,21 @@
 		}
 	}
 
+	@keyframes omp-group-costeer-pulse {
+		0% {
+			opacity: 0;
+			transform: scale(0.992);
+		}
+		28% {
+			opacity: 0.72;
+			transform: scale(1);
+		}
+		100% {
+			opacity: 0;
+			transform: scale(1.006);
+		}
+	}
+
 	.omp-bot-flow-edge-live {
 		stroke-dasharray: 5 3;
 		animation: omp-bot-edge-flow 1.1s linear infinite;
@@ -2893,6 +2908,28 @@
 		animation: omp-bot-svg-halo-pulse 1.8s ease-in-out infinite;
 	}
 
+	.omp-group-round-bar {
+		transform-origin: left center;
+		transition: transform var(--omp-motion-med) var(--omp-ease-enter);
+		will-change: transform;
+	}
+
+	.omp-group-costeer-flash {
+		position: relative;
+	}
+
+	.omp-group-costeer-flash::after {
+		content: "";
+		position: absolute;
+		inset: 0;
+		border-radius: inherit;
+		border: 1.5px solid var(--omp-accent);
+		pointer-events: none;
+		opacity: 0;
+		will-change: transform, opacity;
+		animation: omp-group-costeer-pulse var(--omp-motion-spring) var(--omp-ease-enter) 1;
+	}
+
 	.omp-bot-details > summary::-webkit-details-marker {
 		display: none;
 	}
@@ -2908,7 +2945,8 @@
 
 	:root[data-window-hidden="true"] .omp-bot-flow-edge-live,
 	:root[data-window-hidden="true"] .omp-bot-node-live::after,
-	:root[data-window-hidden="true"] .omp-bot-svg-halo-live {
+	:root[data-window-hidden="true"] .omp-bot-svg-halo-live,
+	:root[data-window-hidden="true"] .omp-group-costeer-flash::after {
 		animation-play-state: paused;
 	}
 
@@ -2920,6 +2958,13 @@
 		.omp-bot-svg-halo-live {
 			animation: none;
 			opacity: 0.45;
+		}
+		.omp-group-costeer-flash::after {
+			animation: none;
+			opacity: 0;
+		}
+		.omp-group-round-bar {
+			transition: none;
 		}
 	}
 

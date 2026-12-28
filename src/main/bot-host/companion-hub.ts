@@ -76,6 +76,8 @@ export interface CompanionMeshHubOptions {
 export interface CompanionCallNodeOptions {
 	requiredCapability?: CompanionNodeCapability;
 	preferredNodeId?: string;
+	/** When true and `preferredNodeId` is set, fail offline instead of falling back to another machine. */
+	strictNodeId?: boolean;
 	timeoutMs?: number;
 }
 
@@ -208,7 +210,7 @@ function normalizeRelPath(relPath: string): string {
 
 function isSoulRelPath(relPath: string): boolean {
 	const normalized = normalizeRelPath(relPath).toLowerCase();
-	return normalized === "soul.md" || /(?:^|\/)soul\.md$/.test(normalized);
+	return normalized === "soul.md" || normalized === "advisor.md" || /(?:^|\/)(?:soul|advisor)\.md$/.test(normalized);
 }
 
 function isAllowedSyncBrainPath(relPath: string): boolean {
@@ -281,6 +283,11 @@ function parseIncomingBrainFileMeta(raw: unknown): Record<string, Partial<BrainF
 	const out: Record<string, Partial<BrainFileMeta>> = {};
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
 	for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+		if (typeof value === "number" || typeof value === "string") {
+			const updatedAt = parseTimestampValue(value);
+			if (updatedAt !== null) out[normalizeRelPath(key)] = { updatedAt };
+			continue;
+		}
 		if (!value || typeof value !== "object" || Array.isArray(value)) continue;
 		const rec = value as Record<string, unknown>;
 		const updatedAt = parseTimestampValue(rec.updatedAt);
@@ -655,8 +662,9 @@ export class CompanionMeshHub {
 				};
 			});
 			peer.registerHandler("brain.push", async params => {
+				const paramsRec = params as Record<string, unknown>;
 				const incomingMeta = parseIncomingBrainFileMeta(
-					(params as Record<string, unknown>).fileMeta ?? (params as Record<string, unknown>).updatedAtByFile,
+					paramsRec.fileMeta ?? paramsRec.updatedAtByFile ?? paramsRec.mtimes ?? paramsRec.fileMtimes,
 				);
 				const localMeta = await this.#buildLocalBrainMetaMap(brainFs);
 				let appliedAny = false;
@@ -937,7 +945,9 @@ export class CompanionMeshHub {
 		params: CompanionBridgeParamsMap[M],
 		options?: CompanionCallNodeOptions,
 	): Promise<CompanionCallNodeResult<M>> {
-		const selected = selectBestNode(this.listDescriptors(), options?.requiredCapability, options?.preferredNodeId);
+		const selected = selectBestNode(this.listDescriptors(), options?.requiredCapability, options?.preferredNodeId, {
+			strictNodeId: options?.strictNodeId,
+		});
 		if (!selected) {
 			const fallbackKnown = this.#pickFallbackKnownNode(options?.preferredNodeId);
 			const cachedSnapshot = this.getCachedSnapshot(options?.preferredNodeId ?? fallbackKnown?.descriptor.nodeId);
@@ -1324,9 +1334,12 @@ export class CompanionMeshHub {
 					if (pulledBrain?.online && pulledBrain.result.files) {
 						pulledBrainFiles = pulledBrain.result.files;
 						pulledHeadSha = typeof pulledBrain.result.headSha === "string" ? pulledBrain.result.headSha : null;
+						const pulledResRec = pulledBrain.result as Record<string, unknown>;
 						pulledBrainMeta = parseIncomingBrainFileMeta(
-							(pulledBrain.result as Record<string, unknown>).fileMeta ??
-								(pulledBrain.result as Record<string, unknown>).updatedAtByFile,
+							pulledResRec.fileMeta ??
+								pulledResRec.updatedAtByFile ??
+								pulledResRec.mtimes ??
+								pulledResRec.fileMtimes,
 						);
 						const sameRemoteHead =
 							pulledHeadSha !== null &&

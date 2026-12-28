@@ -22,6 +22,11 @@ export const BOT_ROUTINE_HOST_TOOL: HostToolDefinition = {
 				description:
 					"Optional sub-bot ID (Chief only) to list or manage routines belonging to a specialist sub-bot.",
 			},
+			target_group_id: {
+				type: "string",
+				description:
+					"Optional group name or ID (Chief only) so this routine runs as a standing low-noise group check-in or roundtable (use suppress_noop=true so quiet ticks emit [HEARTBEAT_OK] without spamming the group).",
+			},
 			name: { type: "string" },
 			instructions: { type: "string" },
 			schedule_type: { type: "string", enum: ["once", "interval", "cron", "weekly", "daily"] },

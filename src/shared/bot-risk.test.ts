@@ -780,8 +780,16 @@ describe("bot-risk policy & automatic classifier", () => {
 		expect(
 			isTaintedActionBlocked("delegate_work", { to: "Scout", goal: "check gh pr merge docs" }, "external_untrusted"),
 		).toBe(false);
-		expect(isTaintedActionBlocked("bot_routine", { action: "create", name: "Patrol" }, "external_untrusted")).toBe(
-			false,
+		expect(isTaintedActionBlocked("bot_routine", { action: "list" }, "external_untrusted")).toBe(false);
+		expect(
+			isTaintedActionBlocked(
+				"bot_routine",
+				{ action: "create", name: "Patrol", target_group_id: "g1" },
+				"external_untrusted",
+			),
+		).toBe(true);
+		expect(isTaintedActionBlocked("bot_routine", { action: "run_now", routine_id: "r1" }, "external_untrusted")).toBe(
+			true,
 		);
 		expect(isTaintedActionBlocked("create_bot", { name: "Spark", instructions: "Build" }, "external_untrusted")).toBe(
 			false,

@@ -570,6 +570,9 @@ const api: OmpApi = {
 			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEND_GROUP_MESSAGE, groupId, content, attachments, clientMessageId),
 		loadGroupMessages: (groupId, options) =>
 			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LOAD_GROUP_MESSAGES, groupId, options),
+		listGroupSessions: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_GROUP_SESSIONS, options),
+		cancelGroupSession: sessionId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CANCEL_GROUP_SESSION, sessionId),
+		archiveGroup: (groupId, archived) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_ARCHIVE_GROUP, groupId, archived),
 		markRead: (targetKey, readAt) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MARK_READ, targetKey, readAt),
 		getComputer: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_COMPUTER, botId),
 		getStats: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_STATS, botId),

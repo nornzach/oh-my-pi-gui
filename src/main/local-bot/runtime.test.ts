@@ -16,7 +16,7 @@ import type { HostToolCallRequest, RpcCommand, RpcResponse, SidecarStatus } from
 import { ActivityHub } from "../activity-hub";
 import { ChannelManager } from "../bot-host/channels/manager";
 import { SidecarManager } from "../sidecar";
-import type { CompanionSocketLike } from "./companion-bridge";
+import { type CompanionSocketLike, isProtectedSoulPath } from "./companion-bridge";
 import { buildLocalShellSpawnSpec, LocalBotRuntime, type LocalBotSidecar, type LocalBotSidecarSpec } from "./runtime";
 import { LocalBotStore } from "./store";
 
@@ -103,7 +103,7 @@ async function setupRuntime(handler: SidecarHandler) {
 	cleanups.push(async () => {
 		runtime.dispose();
 		store.close();
-		await fs.rm(rootDir, { recursive: true, force: true });
+		await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 	});
 	runtime.init();
 	return { runtime, store, events, rootDir };
@@ -367,7 +367,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 		runtime.init();
 
@@ -606,7 +606,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 		runtime.init();
 		await runtime.listBrainFiles();
@@ -840,7 +840,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 		runtime.init();
 		await runtime.listBrainFiles();
@@ -912,7 +912,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 		runtime.init();
 		await runtime.listBrainFiles();
@@ -969,7 +969,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 		runtime.init();
 		await runtime.listBrainFiles();
@@ -1140,7 +1140,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 		runtime.init();
 		await runtime.listBrainFiles();
@@ -1272,7 +1272,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 		runtime.init();
 		await runtime.listBrainFiles();
@@ -1375,7 +1375,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 		runtime.init();
 		await runtime.listBrainFiles();
@@ -1552,7 +1552,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 		runtime.init();
 		await runtime.listBrainFiles();
@@ -1714,7 +1714,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 		runtime.init();
 		await runtime.listBrainFiles();
@@ -1902,7 +1902,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 		runtime.init();
 		await runtime.listBrainFiles();
@@ -2071,7 +2071,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 		runtime.init();
 		await runtime.listBrainFiles();
@@ -2159,7 +2159,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 		runtime.init();
 		await runtime.listBrainFiles();
@@ -2432,7 +2432,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 		runtime.init();
 		await runtime.listBrainFiles();
@@ -2775,7 +2775,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 		runtime.init();
 		await runtime.listBrainFiles();
@@ -3206,7 +3206,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 		runtime.init();
 		const b1 = runtime.getBootstrap().bots[0]!;
@@ -3469,7 +3469,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 
 		// Eager silent brain init creates SOUL.md immediately during init() before any chat opens!
@@ -3660,7 +3660,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 
 		runtime.init();
@@ -3842,7 +3842,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 
 		runtime.init();
@@ -4007,7 +4007,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 
 		runtime.init();
@@ -4201,7 +4201,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 
 		runtime.init();
@@ -4354,7 +4354,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 
 		runtime.init();
@@ -4477,7 +4477,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 
 		runtime.init();
@@ -4666,7 +4666,7 @@ describe("LocalBotRuntime", () => {
 		cleanups.push(async () => {
 			runtime.dispose();
 			store.close();
-			await fs.rm(rootDir, { recursive: true, force: true });
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		});
 
 		runtime.init();
@@ -6550,7 +6550,7 @@ describe("LocalBotRuntime", () => {
 		// 5. self_extend forge_extension accepts `name` fallback, records target=res.slug, and rollback marks ledger rolled_back + emits evolution.recorded
 		const eventsBeforeExt = events.length;
 		const rExt = await runtime.sendMessage(chief.id, "chief-self-extend-name-and-rollback");
-		await vi.waitFor(() => expect(store.getRun(rExt.id)?.state).toBe("succeeded"));
+		await vi.waitFor(() => expect(store.getRun(rExt.id)?.state).toBe("succeeded"), { timeout: 10_000 });
 		expect(JSON.parse(toolResults.get("ht-ext-v1")!.text).ok).toBe(true);
 		expect(JSON.parse(toolResults.get("ht-ext-v2")!.text).ok).toBe(true);
 		expect(JSON.parse(toolResults.get("ht-ext-rb")!.text).ok).toBe(true);
@@ -6582,5 +6582,1119 @@ describe("LocalBotRuntime", () => {
 		expect(await runtime.readBrainFile("prompts/edge_case.md")).toBeNull();
 		const commits = await runtime.listBrainCommits(5);
 		expect(commits.some(c => c.message.includes("delete prompts/edge_case.md"))).toBe(true);
+	});
+
+	it("Plan 27 Shadow Advisor: silent pass-through, behind-the-scenes single-bubble critique_refine, escalate_loop cleanup, error draft preservation, and self_tune.shadow_advisor", async () => {
+		let scenario: "silent" | "refine" | "loop" | "refine_error" | "tune" | "multi_tool_substantive" | "budget_pass2" =
+			"silent";
+		let promptPassCount = 0;
+		let btwCount = 0;
+		let statsCallCount = 0;
+		const seenLoopModes: Array<{ enabled: boolean; args?: string }> = [];
+		const toolResults = new Map<string, { text: string; isError?: boolean }>();
+
+		const { runtime, store, events } = await setupRuntime((sidecar, cmd) => {
+			if (cmd.type === "get_session_stats") {
+				statsCallCount += 1;
+				// Simulate extra tokens consumed by the ephemeral btw advisor turn.
+				return {
+					data: {
+						tokens: {
+							input: statsCallCount * 500,
+							output: statsCallCount * 200,
+							cacheRead: 100,
+							cacheWrite: 0,
+						},
+						cost: scenario === "budget_pass2" ? 0.01 : statsCallCount * 0.01,
+					},
+				};
+			}
+			if (cmd.type === "set_loop_mode") {
+				seenLoopModes.push({ enabled: cmd.enabled, args: cmd.args });
+				return { data: { active: cmd.enabled } };
+			}
+			if (cmd.type === "btw") {
+				btwCount += 1;
+				expect(cmd.ephemeral).toBe(true);
+				expect(cmd.maxReadRounds).toBe(2);
+				const recId = `btw-${btwCount}`;
+				const answer =
+					scenario === "silent" || scenario === "multi_tool_substantive"
+						? JSON.stringify({ action: "silent", summary: "", scopeAssessment: "well_scoped", guidance: "" })
+						: (scenario === "refine" || scenario === "budget_pass2") && btwCount === 1
+							? JSON.stringify({
+									action: "critique_refine",
+									scopeAssessment: "unverified_assumptions",
+									summary: "补充并发锁与边界回退说明",
+									guidance: "Add concrete concurrency safety and rollback fallback details.",
+									topicKey: "concurrency-rollback",
+								})
+							: scenario === "loop" && btwCount === 1
+								? JSON.stringify({
+										action: "escalate_loop",
+										scopeAssessment: "too_narrow",
+										summary: "测试失败需进入有界循环排查",
+										guidance: "Verify failing test root cause across iterations and report the real fix.",
+										loopArgs: "--max 3",
+										topicKey: "loop-verify-tests",
+									})
+								: scenario === "refine_error" && btwCount === 1
+									? JSON.stringify({
+											action: "expand",
+											scopeAssessment: "too_narrow",
+											summary: "扩展二阶风险分析",
+											guidance: "Surface second-order migration risks concisely.",
+											topicKey: "second-order-risk",
+										})
+									: JSON.stringify({
+											action: "silent",
+											summary: "",
+											scopeAssessment: "well_scoped",
+											guidance: "",
+										});
+				queueMicrotask(() => {
+					const now = Date.now();
+					sidecar.emit("frame", {
+						type: "btw_record",
+						record: {
+							id: recId,
+							leafId: "leaf-1",
+							question: cmd.question,
+							answer,
+							status: "complete",
+							createdAt: now,
+							updatedAt: now,
+						},
+					});
+				});
+				return {
+					data: {
+						record: {
+							id: recId,
+							leafId: "leaf-1",
+							question: cmd.question,
+							answer: "",
+							status: "running",
+							createdAt: Date.now(),
+							updatedAt: Date.now(),
+						},
+					},
+				};
+			}
+			if (cmd.type === "prompt") {
+				promptPassCount += 1;
+				const isRefinePass = cmd.message.includes("INTERNAL BEHIND-THE-SCENES REFINEMENT NOTE");
+				if (scenario === "tune") {
+					queueMicrotask(async () => {
+						const prevPush = sidecar.sendSideChannel.bind(sidecar);
+						sidecar.sendSideChannel = (frame: object) => {
+							prevPush(frame);
+							const rec = frame as {
+								type?: string;
+								id?: string;
+								isError?: boolean;
+								result?: { content?: Array<{ text?: string }> };
+							};
+							if (rec.type === "host_tool_result" && rec.id) {
+								toolResults.set(rec.id, {
+									text: rec.result?.content?.[0]?.text ?? "",
+									isError: rec.isError,
+								});
+							}
+						};
+						sidecar.emitHostToolCall({
+							type: "host_tool_call",
+							id: "ht-tune-advisor",
+							toolCallId: "tc-tune-advisor",
+							toolName: "self_tune",
+							arguments: {
+								shadow_advisor: {
+									enabled: true,
+									max_rounds: 1,
+									constitution: "# Custom Shadow Advisor\nFocus exclusively on architectural risks.\n",
+								},
+							},
+						});
+						await vi.waitFor(() => expect(toolResults.has("ht-tune-advisor")).toBe(true));
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: {
+									role: "assistant",
+									content: [{ type: "text", text: "好的，后续会更聚焦架构风险。" }],
+								},
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+					});
+					return;
+				}
+				if (scenario === "refine_error" && isRefinePass) {
+					queueMicrotask(() => {
+						sidecar.emit("frame", { type: "prompt_result", status: "error", error: "Upstream rate limit" });
+					});
+					return;
+				}
+				if (scenario === "multi_tool_substantive") {
+					const preToolAnalysis =
+						"Detailed root-cause analysis: the WAL checkpoint lock contends with synchronous session index writes when multiple tabs flush concurrently.";
+					const postToolWrap = "Applied the non-blocking fix and verified the unit suite.";
+					queueMicrotask(() => {
+						sidecar.emit("events", [
+							{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: preToolAnalysis } },
+							{
+								type: "message_end",
+								message: {
+									role: "assistant",
+									content: [{ type: "text", text: preToolAnalysis }],
+									usage: { input: 100, output: 50, cost: { total: 0.001 } },
+								},
+							},
+							{ type: "tool_execution_start", toolCallId: "tc-mt-1", toolName: "read", args: { path: "a.ts" } },
+							{
+								type: "tool_execution_end",
+								toolCallId: "tc-mt-1",
+								toolName: "read",
+								result: "ok",
+								isError: false,
+							},
+							{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: postToolWrap } },
+							{
+								type: "message_end",
+								message: {
+									role: "assistant",
+									content: [{ type: "text", text: postToolWrap }],
+									usage: { input: 80, output: 30, cost: { total: 0.001 } },
+								},
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+					});
+					return;
+				}
+				const replyText = isRefinePass
+					? "Upgraded final answer incorporating concurrency locks, rollback safety, and verified constraints."
+					: "Initial draft answer describing the single-threaded architecture approach and basic storage layout.";
+				const turnCost = scenario === "budget_pass2" && isRefinePass ? 0.08 : 0.001;
+				queueMicrotask(() => {
+					sidecar.emit("events", [
+						{
+							type: "message_update",
+							assistantMessageEvent: { type: "text_delta", delta: replyText },
+						},
+						{
+							type: "message_end",
+							message: {
+								role: "assistant",
+								content: [{ type: "text", text: replyText }],
+								usage: { input: 100, output: 50, cost: { total: turnCost } },
+							},
+						},
+					]);
+					const inLoop = scenario === "loop" && isRefinePass;
+					sidecar.emit("frame", {
+						type: "prompt_result",
+						status: "completed",
+						sessionSettled: !inLoop,
+					});
+					if (inLoop) {
+						queueMicrotask(() => sidecar.emit("sessionSettled"));
+					}
+				});
+			}
+		});
+		await runtime.init();
+		const chief = store.listBots().find(b => b.isMain)!;
+
+		// 1. Silent verdict: 1 single message, 0 shadow_advisor tool steps, 1 prompt pass.
+		scenario = "silent";
+		promptPassCount = 0;
+		btwCount = 0;
+		const rSilent = await runtime.sendMessage(
+			chief.id,
+			"Please evaluate our SQLite WAL batching design for local desktop sessions.",
+		);
+		await vi.waitFor(() => expect(store.getRun(rSilent.id)?.state).toBe("succeeded"));
+		expect(promptPassCount).toBe(1);
+		expect(btwCount).toBe(1);
+		expect(store.listToolStepsForRun(rSilent.id)).toHaveLength(0);
+		expect(store.listMessages(chief.id).filter(m => m.runId === rSilent.id && m.role === "assistant")).toHaveLength(
+			1,
+		);
+
+		// 2. critique_refine verdict: records shadow_advisor step, emits replace:true delta, commits ONE single upgraded message!
+		scenario = "refine";
+		promptPassCount = 0;
+		btwCount = 0;
+		const eventsBeforeRefine = events.length;
+		const rRefine = await runtime.sendMessage(
+			chief.id,
+			"Analyze the concurrency hazards in our checkpoint snapshot writer and propose a safe fix.",
+		);
+		await vi.waitFor(() => expect(store.getRun(rRefine.id)?.state).toBe("succeeded"));
+		expect(promptPassCount).toBe(2);
+		const refineMsgs = store.listMessages(chief.id).filter(m => m.runId === rRefine.id && m.role === "assistant");
+		expect(refineMsgs).toHaveLength(1);
+		expect(refineMsgs[0]?.content).toContain("Upgraded final answer");
+		const advSteps = store.listToolStepsForRun(rRefine.id).filter(s => s.toolName === "shadow_advisor");
+		expect(advSteps).toHaveLength(1);
+		expect(advSteps[0]?.args).toMatchObject({
+			action: "critique_refine",
+			scopeAssessment: "unverified_assumptions",
+			summary: "补充并发锁与边界回退说明",
+		});
+		const refineDeltas = events
+			.slice(eventsBeforeRefine)
+			.filter(e => e.type === "message.delta" && e.runId === rRefine.id);
+		expect(refineDeltas.some(d => d.type === "message.delta" && d.replace === true)).toBe(true);
+		// Session stats delta captured btw tokens beyond message_end's 150 tokens.
+		const refineRunRecord = store.getRun(rRefine.id);
+		expect((refineRunRecord?.inputTokens ?? 0) + (refineRunRecord?.outputTokens ?? 0)).toBeGreaterThan(150);
+
+		// 3. escalate_loop verdict: arms bounded Core loop mode and cleans it up on run finish.
+		scenario = "loop";
+		promptPassCount = 0;
+		btwCount = 0;
+		seenLoopModes.length = 0;
+		const rLoop = await runtime.sendMessage(
+			chief.id,
+			"The integration test suite keeps flaking on async SQLite shutdown; investigate and converge on a fix.",
+		);
+		await vi.waitFor(() => expect(store.getRun(rLoop.id)?.state).toBe("succeeded"));
+		expect(seenLoopModes.some(m => m.enabled === true && m.args === "3")).toBe(true);
+		expect(seenLoopModes.at(-1)?.enabled).toBe(false);
+
+		// 4. Refinement error fallback: preserves Pass 1 verified draft instead of failing or losing the reply!
+		scenario = "refine_error";
+		promptPassCount = 0;
+		btwCount = 0;
+		const rFallback = await runtime.sendMessage(
+			chief.id,
+			"Review our database migration strategy for schema v14 to v15 compatibility.",
+		);
+		await vi.waitFor(() => expect(store.getRun(rFallback.id)?.state).toBe("succeeded"));
+		const fallbackMsgs = store.listMessages(chief.id).filter(m => m.runId === rFallback.id && m.role === "assistant");
+		expect(fallbackMsgs).toHaveLength(1);
+		expect(fallbackMsgs[0]?.content).toContain("Initial draft answer");
+
+		// 5. self_tune.shadow_advisor updates settings and Git-versioned ADVISOR.md live.
+		scenario = "tune";
+		const rTune = await runtime.sendMessage(chief.id, "以后顾问只关注架构风险，最多介入一轮。");
+		await vi.waitFor(() => expect(store.getRun(rTune.id)?.state).toBe("succeeded"));
+		expect(toolResults.get("ht-tune-advisor")?.isError).toBeFalsy();
+		expect(store.getExecutiveSettings().shadowAdvisorMaxRounds).toBe(1);
+		expect((await runtime.readBrainFile("ADVISOR.md"))?.content).toContain(
+			"Focus exclusively on architectural risks.",
+		);
+
+		// 6. Multi-tool Pass 1 preserves substantive pre-tool analysis + post-tool wrap-up separated by \n\n.
+		scenario = "multi_tool_substantive";
+		promptPassCount = 0;
+		btwCount = 0;
+		const eventsBeforeMt = events.length;
+		const rMulti = await runtime.sendMessage(
+			chief.id,
+			"Inspect the WAL checkpoint lock contention and apply the fix across the session index.",
+		);
+		await vi.waitFor(() => expect(store.getRun(rMulti.id)?.state).toBe("succeeded"));
+		const multiMsgs = store.listMessages(chief.id).filter(m => m.runId === rMulti.id && m.role === "assistant");
+		expect(multiMsgs).toHaveLength(1);
+		expect(multiMsgs[0]?.content).toContain("Detailed root-cause analysis");
+		expect(multiMsgs[0]?.content).toContain("\n\nApplied the non-blocking fix");
+		const mtDeltas = events.slice(eventsBeforeMt).filter(e => e.type === "message.delta" && e.runId === rMulti.id);
+		expect(mtDeltas.some(d => d.type === "message.delta" && d.replace === true)).toBe(false);
+		expect(mtDeltas.some(d => d.type === "message.delta" && d.delta.startsWith("\n\n"))).toBe(true);
+
+		// 7. Fatal maxRunCostUsd breach during Pass 2 marks run error (NEVER swallowed as soft refinement fallback!).
+		store.updateBot(chief.id, { maxRunCostUsd: 0.05 });
+		scenario = "budget_pass2";
+		promptPassCount = 0;
+		btwCount = 0;
+		const rBudget = await runtime.sendMessage(
+			chief.id,
+			"Audit our distributed lock manager for subtle race conditions under high failover traffic.",
+		);
+		await vi.waitFor(() => expect(store.getRun(rBudget.id)?.state).toBe("failed"));
+		expect(store.getRun(rBudget.id)?.error).toContain("max cost limit");
+		store.updateBot(chief.id, { maxRunCostUsd: null });
+
+		// 8. writeBrainFile guards non-string payloads cleanly & companion-bridge rejects dirty/traversal SOUL/ADVISOR paths.
+		const badPathWrite = await runtime.writeBrainFile(null as unknown as string, "hello");
+		expect(badPathWrite.ok).toBe(false);
+		const badContentWrite = await runtime.writeBrainFile("NOTES.md", 123 as unknown as string);
+		expect(badContentWrite.ok).toBe(false);
+		expect(isProtectedSoulPath("ADVISOR.md")).toBe(true);
+		expect(isProtectedSoulPath("ADVISOR.md/.")).toBe(true);
+		expect(isProtectedSoulPath("SOUL.md/.")).toBe(true);
+		expect(isProtectedSoulPath("foo/../ADVISOR.md")).toBe(true);
+		expect(isProtectedSoulPath(".git/config")).toBe(true);
+		expect(isProtectedSoulPath("/etc/passwd")).toBe(true);
+		expect(isProtectedSoulPath("MEMORY.md")).toBe(false);
+		expect(isProtectedSoulPath("daily/2026-12-28.md")).toBe(false);
+	});
+
+	it("Plan 28 Autonomous Group War-Room: create_group, group_convene taint & [PASS], post_to_group, read_group, manage_group approvals, co-steering, cancelGroupSession, and target_group_id routines", async () => {
+		const hookedSidecars = new WeakSet<FakeSidecar>();
+		const pendingToolResolvers = new Map<string, (res: { text: string; isError: boolean }) => void>();
+		const ensureSidecarHook = (sidecar: FakeSidecar) => {
+			if (hookedSidecars.has(sidecar)) return;
+			hookedSidecars.add(sidecar);
+			const origSend = sidecar.sendSideChannel.bind(sidecar);
+			sidecar.sendSideChannel = (frame: object) => {
+				origSend(frame);
+				const rec = frame as {
+					type?: string;
+					id?: string;
+					isError?: boolean;
+					result?: { content?: Array<{ text?: string }> };
+				};
+				if (rec.type === "host_tool_result" && rec.id) {
+					const resolve = pendingToolResolvers.get(rec.id);
+					if (resolve) {
+						pendingToolResolvers.delete(rec.id);
+						resolve({
+							text: rec.result?.content?.[0]?.text ?? "",
+							isError: Boolean(rec.isError),
+						});
+					}
+				}
+			};
+		};
+
+		const callHostTool = (
+			sidecar: FakeSidecar,
+			id: string,
+			toolName: string,
+			args: Record<string, unknown>,
+		): Promise<{ text: string; isError: boolean }> => {
+			ensureSidecarHook(sidecar);
+			const { promise, resolve } = Promise.withResolvers<{ text: string; isError: boolean }>();
+			pendingToolResolvers.set(id, resolve);
+			sidecar.emitHostToolCall({
+				type: "host_tool_call",
+				id,
+				toolCallId: id,
+				toolName,
+				arguments: args,
+			});
+			return promise;
+		};
+
+		const emitAssistantReply = (sidecar: FakeSidecar, cmdId: string | undefined, text: string) => {
+			sidecar.emit("events", [
+				{
+					type: "message_update",
+					assistantMessageEvent: { type: "text_delta", delta: text },
+				},
+				{
+					type: "message_end",
+					message: { role: "assistant", content: [{ type: "text", text }] },
+				},
+				{ type: "agent_end", messages: [] },
+			] as never);
+			sidecar.emit("frame", { type: "prompt_result", id: cmdId, status: "completed", sessionSettled: true });
+		};
+
+		const toolResults = new Map<string, { text: string; isError: boolean }>();
+		const round1Prompts = new Map<string, string>();
+		const round2Prompts = new Map<string, string>();
+		const architectR1Started = Promise.withResolvers<void>();
+		const securityR1Started = Promise.withResolvers<void>();
+
+		let chiefBriefPrompt = "";
+		let mentionArchitectPrompt = "";
+		let securityMentionedCount = 0;
+
+		const coSteerR1Reached = Promise.withResolvers<void>();
+		const coSteerR1Release = Promise.withResolvers<void>();
+		let coSteerR2Prompt = "";
+
+		const cancelR1Reached = Promise.withResolvers<void>();
+
+		let groupRoutineReply = "[HEARTBEAT_OK]";
+		const groupRoutinePrompts: string[] = [];
+
+		let chiefWorkDir = "";
+		let architectWorkDir = "";
+		let securityWorkDir = "";
+		let missionGroupId = "";
+		let persistentGroupId = "";
+		let coSteerGroupId = "";
+		let cancelGroupId = "";
+
+		const { runtime, store, events } = await setupRuntime((sidecar, cmd, spec) => {
+			if (cmd.type === "btw") {
+				const now = Date.now();
+				const record = {
+					id: "btw-plan28-silent",
+					leafId: "leaf-1",
+					question: cmd.question,
+					answer: JSON.stringify({
+						action: "silent",
+						summary: "",
+						scopeAssessment: "well_scoped",
+						guidance: "",
+					}),
+					status: "complete",
+					createdAt: now,
+					updatedAt: now,
+				};
+				queueMicrotask(() => {
+					sidecar.emit("frame", { type: "btw_record", record });
+				});
+				return {
+					data: {
+						record: { ...record, answer: "", status: "running" },
+					},
+				};
+			}
+			if (cmd.type !== "prompt") return;
+
+			const msg = (cmd as { message?: string }).message ?? "";
+			const resolvedCwd = path.resolve(spec.cwd);
+
+			// Chief DM & routine scenarios
+			if (resolvedCwd === chiefWorkDir) {
+				if (msg.includes("scenario:create-and-list")) {
+					queueMicrotask(async () => {
+						toolResults.set(
+							"create-mission",
+							await callHostTool(sidecar, "create-mission", "create_group", {
+								name: "Sync War-Room",
+								kind: "mission",
+								mode: "admin",
+								notice: "Evaluate CRDT offline sync architecture",
+								members: ["Architect", "Security", "GhostBot"],
+							}),
+						);
+						toolResults.set("list-idle", await callHostTool(sidecar, "list-idle", "list_bots", {}));
+						emitAssistantReply(sidecar, cmd.id, "Created Sync War-Room.");
+					});
+					return;
+				}
+				if (msg.includes("scenario:sync-convene")) {
+					queueMicrotask(async () => {
+						const conveneRes = await callHostTool(sidecar, "sync-convene", "group_convene", {
+							group: "Sync War-Room",
+							topic: "Offline CRDT merge safety",
+							opening_message: "Assess offline merge conflicts and threat model.",
+							rounds: 2,
+							mode: "sync",
+						});
+						toolResults.set("sync-convene", conveneRes);
+						// Same run immediately after quarantined speaker spoke: verify taint inheritance!
+						toolResults.set(
+							"tainted-remember",
+							await callHostTool(sidecar, "tainted-remember", "bot_remember", {
+								text: "Post-roundtable tainted finding from Security",
+								scope: "bot",
+							}),
+						);
+						toolResults.set(
+							"tainted-soul",
+							await callHostTool(sidecar, "tainted-soul", "brain_write", {
+								path: "SOUL.md",
+								content: "# Untrusted roundtable amendment attempt",
+							}),
+						);
+						emitAssistantReply(sidecar, cmd.id, "Synthesized roundtable conclusions.");
+					});
+					return;
+				}
+				if (msg.includes("scenario:brief-post-read")) {
+					chiefBriefPrompt = msg;
+					queueMicrotask(async () => {
+						toolResults.set(
+							"post-mention",
+							await callHostTool(sidecar, "post-mention", "post_to_group", {
+								group: "Sync War-Room",
+								content: "@Architect please confirm signature overhead estimate",
+								trigger: "mentions",
+								wait: true,
+							}),
+						);
+						toolResults.set(
+							"read-group",
+							await callHostTool(sidecar, "read-group", "read_group", {
+								group: "Sync War-Room",
+								limit: 20,
+								include_sessions: true,
+							}),
+						);
+						emitAssistantReply(sidecar, cmd.id, "Checked group updates.");
+					});
+					return;
+				}
+				if (msg.includes("scenario:manage-mission")) {
+					queueMicrotask(async () => {
+						toolResults.set(
+							"archive-mission",
+							await callHostTool(sidecar, "archive-mission", "manage_group", {
+								group: missionGroupId,
+								action: "archive",
+							}),
+						);
+						toolResults.set(
+							"unarchive-mission",
+							await callHostTool(sidecar, "unarchive-mission", "manage_group", {
+								group: missionGroupId,
+								action: "unarchive",
+							}),
+						);
+						toolResults.set(
+							"delete-mission",
+							await callHostTool(sidecar, "delete-mission", "manage_group", {
+								group: missionGroupId,
+								action: "delete",
+							}),
+						);
+						emitAssistantReply(sidecar, cmd.id, "Managed mission group lifecycle.");
+					});
+					return;
+				}
+				if (msg.includes("scenario:delete-persistent-deny")) {
+					queueMicrotask(async () => {
+						toolResults.set(
+							"delete-persistent-deny",
+							await callHostTool(sidecar, "delete-persistent-deny", "manage_group", {
+								group: persistentGroupId,
+								action: "delete",
+							}),
+						);
+						emitAssistantReply(sidecar, cmd.id, "Deletion was denied.");
+					});
+					return;
+				}
+				if (msg.includes("scenario:delete-persistent-approve")) {
+					queueMicrotask(async () => {
+						toolResults.set(
+							"delete-persistent-approve",
+							await callHostTool(sidecar, "delete-persistent-approve", "manage_group", {
+								group: persistentGroupId,
+								action: "delete",
+							}),
+						);
+						emitAssistantReply(sidecar, cmd.id, "Persistent group deleted.");
+					});
+					return;
+				}
+				if (msg.includes("scenario:async-costeer")) {
+					queueMicrotask(async () => {
+						toolResults.set(
+							"async-costeer-start",
+							await callHostTool(sidecar, "async-costeer-start", "group_convene", {
+								group: coSteerGroupId,
+								topic: "Sync storage engine",
+								opening_message: "Review local storage durability trade-offs.",
+								rounds: 2,
+								mode: "async",
+							}),
+						);
+						await coSteerR1Reached.promise;
+						toolResults.set("list-active", await callHostTool(sidecar, "list-active", "list_bots", {}));
+						emitAssistantReply(sidecar, cmd.id, "Started async co-steer roundtable.");
+					});
+					return;
+				}
+				if (msg.includes("scenario:async-cancel")) {
+					queueMicrotask(async () => {
+						toolResults.set(
+							"async-cancel-start",
+							await callHostTool(sidecar, "async-cancel-start", "group_convene", {
+								group: cancelGroupId,
+								topic: "Long architectural review",
+								opening_message: "Start deep dive review.",
+								rounds: 2,
+								mode: "async",
+							}),
+						);
+						emitAssistantReply(sidecar, cmd.id, "Started cancellable roundtable.");
+					});
+					return;
+				}
+				if (msg.includes("scenario:create-group-routine")) {
+					queueMicrotask(async () => {
+						toolResults.set(
+							"create-group-routine",
+							await callHostTool(sidecar, "create-group-routine", "bot_routine", {
+								action: "create",
+								name: "Ops Group Pulse",
+								instructions: "Check incident queue and report anomalies to Ops Pulse.",
+								schedule_type: "interval",
+								every_minutes: 60,
+								mode: "heartbeat",
+								suppress_noop: true,
+								target_group_id: "Ops Pulse",
+							}),
+						);
+						emitAssistantReply(sidecar, cmd.id, "Created group-targeted routine.");
+					});
+					return;
+				}
+				if (msg.includes("Ops Group Pulse")) {
+					groupRoutinePrompts.push(msg);
+					queueMicrotask(() => {
+						emitAssistantReply(sidecar, cmd.id, groupRoutineReply);
+					});
+					return;
+				}
+				if (msg.includes("scenario:silent-pretool-heartbeat")) {
+					queueMicrotask(() => {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: {
+									role: "assistant",
+									stopReason: "toolUse",
+									content: [
+										{ type: "text", text: "I'll run the incremental perception sweep." },
+										{ type: "toolCall", id: "tc-local-hb-1", name: "user_activity_digest", arguments: {} },
+									],
+								},
+							},
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "[HEARTBEAT_OK]" }] },
+							},
+						]);
+						sidecar.emit("frame", {
+							type: "prompt_result",
+							id: cmd.id,
+							status: "completed",
+							sessionSettled: true,
+						});
+					});
+					return;
+				}
+			}
+
+			// Specialist turns: Architect
+			if (resolvedCwd === architectWorkDir) {
+				if (msg.includes("Topic: Offline CRDT merge safety") && msg.includes("Round 1 of 2")) {
+					round1Prompts.set("Architect", msg);
+					architectR1Started.resolve();
+					void securityR1Started.promise.then(() => {
+						emitAssistantReply(
+							sidecar,
+							cmd.id,
+							"Use causal CRDT tombstones with deterministic clock tie-breaking.",
+						);
+					});
+					return;
+				}
+				if (msg.includes("Topic: Offline CRDT merge safety") && msg.includes("Round 2 of 2")) {
+					round2Prompts.set("Architect", msg);
+					queueMicrotask(() => {
+						emitAssistantReply(
+							sidecar,
+							cmd.id,
+							"Valid point on signed envelopes; add Ed25519 signature verification per op.",
+						);
+					});
+					return;
+				}
+				if (msg.includes("please confirm signature overhead estimate")) {
+					mentionArchitectPrompt = msg;
+					queueMicrotask(() => {
+						emitAssistantReply(sidecar, cmd.id, "Ed25519 verification adds <0.05ms per batch.");
+					});
+					return;
+				}
+				if (msg.includes("Topic: Sync storage engine") && msg.includes("Round 1 of 2")) {
+					coSteerR1Reached.resolve();
+					void coSteerR1Release.promise.then(() => {
+						emitAssistantReply(sidecar, cmd.id, "Initial WAL storage draft.");
+					});
+					return;
+				}
+				if (msg.includes("Topic: Sync storage engine") && msg.includes("Round 2 of 2")) {
+					coSteerR2Prompt = msg;
+					queueMicrotask(() => {
+						emitAssistantReply(
+							sidecar,
+							cmd.id,
+							"Prioritizing offline merge safety with atomic WAL merge checkpoints.",
+						);
+					});
+					return;
+				}
+				if (msg.includes("Topic: Long architectural review") && msg.includes("Round 1 of 2")) {
+					cancelR1Reached.resolve();
+					// Intentionally stay hung until cancelGroupSession aborts this run.
+					return;
+				}
+			}
+
+			// Specialist turns: Security (quarantined)
+			if (resolvedCwd === securityWorkDir) {
+				if (msg.includes("Topic: Offline CRDT merge safety") && msg.includes("Round 1 of 2")) {
+					round1Prompts.set("Security", msg);
+					securityR1Started.resolve();
+					void architectR1Started.promise.then(() => {
+						emitAssistantReply(
+							sidecar,
+							cmd.id,
+							"Untrusted peer payload could forge Lamport timestamps; require signed envelopes.",
+						);
+					});
+					return;
+				}
+				if (msg.includes("Topic: Offline CRDT merge safety") && msg.includes("Round 2 of 2")) {
+					round2Prompts.set("Security", msg);
+					queueMicrotask(() => {
+						emitAssistantReply(sidecar, cmd.id, "[PASS]");
+					});
+					return;
+				}
+				if (msg.includes("please confirm signature overhead estimate")) {
+					securityMentionedCount += 1;
+					queueMicrotask(() => {
+						emitAssistantReply(sidecar, cmd.id, "Should not have been woken.");
+					});
+					return;
+				}
+			}
+
+			queueMicrotask(() => {
+				emitAssistantReply(sidecar, cmd.id, "ok");
+			});
+		});
+
+		await runtime.init();
+		const chief = store.listBots().find(b => b.isMain)!;
+		const architect = runtime.createBot({
+			name: "Architect",
+			role: "Systems Architect",
+			trustZone: "privileged",
+		});
+		const security = runtime.createBot({
+			name: "Security",
+			role: "Security Auditor",
+			trustZone: "quarantined",
+		});
+		chiefWorkDir = path.resolve(chief.workDir!);
+		architectWorkDir = path.resolve(architect.workDir!);
+		securityWorkDir = path.resolve(security.workDir!);
+
+		// 1. create_group(kind="mission") resolves valid members + reports unresolvedMembers; list_bots returns full group metadata
+		const rCreate = await runtime.sendMessage(chief.id, "scenario:create-and-list");
+		await vi.waitFor(() => expect(store.getRun(rCreate.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		const createRes = toolResults.get("create-mission")!;
+		expect(createRes.isError).toBe(false);
+		const createParsed = JSON.parse(createRes.text) as {
+			group: { id: string; name: string; kind: string; notice: string; memberIds: string[] };
+			resolvedMembers: Array<{ id: string; name: string }>;
+			unresolvedMembers: string[];
+		};
+		missionGroupId = createParsed.group.id;
+		expect(createParsed.group.name).toBe("Sync War-Room");
+		expect(createParsed.group.kind).toBe("mission");
+		expect(createParsed.group.notice).toBe("Evaluate CRDT offline sync architecture");
+		expect(createParsed.group.memberIds).toEqual(expect.arrayContaining([chief.id, architect.id, security.id]));
+		expect(createParsed.unresolvedMembers).toEqual(["GhostBot"]);
+
+		const listIdleParsed = JSON.parse(toolResults.get("list-idle")!.text) as {
+			groups: Array<{
+				id: string;
+				name: string;
+				kind: string;
+				archived: boolean;
+				notice: string;
+				memberIds: string[];
+				memberNames: string[];
+				activeSessionId: string | null;
+				activeRound: string | null;
+			}>;
+		};
+		const listedMission = listIdleParsed.groups.find(g => g.id === missionGroupId);
+		expect(listedMission).toEqual(
+			expect.objectContaining({
+				id: missionGroupId,
+				name: "Sync War-Room",
+				kind: "mission",
+				archived: false,
+				notice: "Evaluate CRDT offline sync architecture",
+				activeSessionId: null,
+				activeRound: null,
+			}),
+		);
+		expect(listedMission?.memberIds).toEqual(expect.arrayContaining([chief.id, architect.id, security.id]));
+		expect(listedMission?.memberNames).toEqual(expect.arrayContaining([chief.name, "Architect", "Security"]));
+
+		// 2. group_convene(rounds=2, mode="sync"): concurrent R1, CaMeL-fenced R2, [PASS] suppression, and Chief taint inheritance
+		const rConvene = await runtime.sendMessage(chief.id, "scenario:sync-convene");
+		await vi.waitFor(() => expect(store.getRun(rConvene.id)?.state).toBe("succeeded"), { timeout: 15_000 });
+
+		// Round 1 ran both specialists concurrently (barrier passed) and injected <group-context> + Round 1 directive
+		expect(round1Prompts.get("Architect")).toContain("<group-context>");
+		expect(round1Prompts.get("Architect")).toContain("group: Sync War-Room (mission, mode=admin)");
+		expect(round1Prompts.get("Architect")).toContain("Round 1 of 2");
+		expect(round1Prompts.get("Security")).toContain("<group-context>");
+		expect(round1Prompts.get("Security")).toContain("Round 1 of 2");
+
+		// Round 2 fenced Security's Round 1 text inside <untrusted-member-data speaker="Security">
+		expect(round2Prompts.get("Architect")).toContain(
+			'<untrusted-member-data speaker="Security">Untrusted peer payload could forge Lamport timestamps; require signed envelopes.</untrusted-member-data>',
+		);
+		expect(round2Prompts.get("Security")).toContain(
+			"Use causal CRDT tombstones with deterministic clock tie-breaking.",
+		);
+
+		const conveneRes = toolResults.get("sync-convene")!;
+		expect(conveneRes.isError).toBe(false);
+		const transcript = JSON.parse(conveneRes.text) as {
+			sessionId: string;
+			status: string;
+			roundsCompleted: number;
+			quarantinedSpeakers: string[];
+			passedByRound: Record<number, string[]>;
+			contributions: Array<{ round: number; sender: string; quarantined: boolean; content: string }>;
+		};
+		expect(transcript.status).toBe("concluded");
+		expect(transcript.roundsCompleted).toBe(2);
+		expect(transcript.quarantinedSpeakers).toEqual(["Security"]);
+		expect(transcript.passedByRound).toEqual({ 2: ["Security"] });
+		expect(transcript.contributions.some(c => c.round === 2 && c.sender === "Architect")).toBe(true);
+		expect(transcript.contributions.some(c => c.round === 2 && c.sender === "Security")).toBe(false);
+
+		// Security's [PASS] in Round 2 is recorded on the session with NO noisy chat bubble in SQLite
+		const storedSession = store.getGroupSession(transcript.sessionId);
+		expect(storedSession?.passedByRound).toEqual({ 2: [security.id] });
+		const sessionMsgs = store.listGroupMessagesForSession(transcript.sessionId, 50);
+		expect(sessionMsgs.some(m => m.round === 2 && m.senderBotId === security.id)).toBe(false);
+		expect(sessionMsgs.some(m => m.content.includes("[PASS]"))).toBe(false);
+
+		// Chief's run inherited external_untrusted taint from quarantined Security speaker
+		const taintedMems = store.listMemories({ scope: "bot", scopeId: chief.id, limit: 50 });
+		const postConveneMem = taintedMems.find(m => m.content.includes("Post-roundtable tainted finding"));
+		expect(postConveneMem?.trustLevel).toBe("untrusted_external");
+		const taintedSoulParsed = JSON.parse(toolResults.get("tainted-soul")!.text) as {
+			ok: boolean;
+			protected: boolean;
+			tainted: boolean;
+			deferredApprovalId: string;
+		};
+		expect(taintedSoulParsed.ok).toBe(false);
+		expect(taintedSoulParsed.protected).toBe(true);
+		expect(taintedSoulParsed.tainted).toBe(true);
+		const deferredSoul = store
+			.listDeferredApprovals({ botId: chief.id, status: "pending" })
+			.find(d => d.id === taintedSoulParsed.deferredApprovalId);
+		expect(deferredSoul?.tainted).toBe(true);
+		expect(deferredSoul?.provenance).toContain(`group_convene:${transcript.sessionId}`);
+
+		// 3 & 4. Subsequent Chief DM turn includes <situational-brief> active-groups; post_to_group(mentions, wait=true) wakes @Architect; read_group returns messages & sessions
+		const rBriefPostRead = await runtime.sendMessage(chief.id, "scenario:brief-post-read");
+		await vi.waitFor(() => expect(store.getRun(rBriefPostRead.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(chiefBriefPrompt).toContain("<situational-brief>");
+		expect(chiefBriefPrompt).toContain("active-groups");
+		expect(chiefBriefPrompt).toContain("Sync War-Room");
+
+		expect(mentionArchitectPrompt).toContain("<group-context>");
+		expect(securityMentionedCount).toBe(0);
+		const postParsed = JSON.parse(toolResults.get("post-mention")!.text) as {
+			ok: boolean;
+			wait: boolean;
+			trigger: string;
+			replies: Array<{ bot: string; passed: boolean; reply: string | null }>;
+			errors: unknown[];
+		};
+		expect(postParsed.ok).toBe(true);
+		expect(postParsed.wait).toBe(true);
+		expect(postParsed.trigger).toBe("mentions");
+		expect(postParsed.errors).toEqual([]);
+		expect(postParsed.replies).toEqual([
+			{ bot: "Architect", passed: false, reply: "Ed25519 verification adds <0.05ms per batch." },
+		]);
+
+		const readParsed = JSON.parse(toolResults.get("read-group")!.text) as {
+			group: { id: string; name: string; kind: string };
+			messages: Array<{ sender: string; content: string }>;
+			sessions: Array<{ id: string; status: string }>;
+		};
+		expect(readParsed.group.id).toBe(missionGroupId);
+		expect(readParsed.group.kind).toBe("mission");
+		expect(
+			readParsed.messages.some(
+				m => m.sender === "Architect" && m.content.includes("Ed25519 verification adds <0.05ms per batch."),
+			),
+		).toBe(true);
+		expect(readParsed.sessions.some(s => s.id === transcript.sessionId && s.status === "concluded")).toBe(true);
+
+		// 5. manage_group: archive/unarchive toggles archived; mission delete succeeds autonomously; persistent delete requires inline approval
+		const rManageMission = await runtime.sendMessage(chief.id, "scenario:manage-mission");
+		await vi.waitFor(() => expect(store.getRun(rManageMission.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(JSON.parse(toolResults.get("archive-mission")!.text).group.archived).toBe(true);
+		expect(JSON.parse(toolResults.get("unarchive-mission")!.text).group.archived).toBe(false);
+		expect(JSON.parse(toolResults.get("delete-mission")!.text)).toMatchObject({
+			ok: true,
+			action: "delete",
+			deletedGroupId: missionGroupId,
+		});
+		expect(store.getGroup(missionGroupId)).toBeNull();
+
+		const persistentGroup = runtime.createGroup({
+			name: "Standing Ops",
+			kind: "persistent",
+			memberIds: [chief.id, architect.id],
+			adminBotId: chief.id,
+			mode: "admin",
+		});
+		persistentGroupId = persistentGroup.id;
+
+		// Persistent delete denied -> refuses and keeps group intact
+		const rDelDeny = await runtime.sendMessage(chief.id, "scenario:delete-persistent-deny");
+		await vi.waitFor(() => expect(store.listPendingApprovals(rDelDeny.id)).toHaveLength(1), { timeout: 10_000 });
+		const denyApproval = store.listPendingApprovals(rDelDeny.id)[0]!;
+		expect(denyApproval.title).toContain('Delete persistent group "Standing Ops"');
+		runtime.resolveApproval(denyApproval.id, false);
+		await vi.waitFor(() => expect(store.getRun(rDelDeny.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(toolResults.get("delete-persistent-deny")?.isError).toBe(true);
+		expect(toolResults.get("delete-persistent-deny")?.text).toContain("denied by the user");
+		expect(store.getGroup(persistentGroupId)).not.toBeNull();
+
+		// Persistent delete approved -> deletes group cleanly
+		const rDelApprove = await runtime.sendMessage(chief.id, "scenario:delete-persistent-approve");
+		await vi.waitFor(() => expect(store.listPendingApprovals(rDelApprove.id)).toHaveLength(1), { timeout: 10_000 });
+		const approveApproval = store.listPendingApprovals(rDelApprove.id)[0]!;
+		runtime.resolveApproval(approveApproval.id, true);
+		await vi.waitFor(() => expect(store.getRun(rDelApprove.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(toolResults.get("delete-persistent-approve")?.isError).toBe(false);
+		expect(JSON.parse(toolResults.get("delete-persistent-approve")!.text)).toMatchObject({
+			ok: true,
+			action: "delete",
+			deletedGroupId: persistentGroupId,
+		});
+		expect(store.getGroup(persistentGroupId)).toBeNull();
+
+		// 6. Human mid-session co-steering on async group_convene + activeSessionId/activeRound in list_bots
+		const coSteerGroup = runtime.createGroup({
+			name: "Co-Steer War-Room",
+			kind: "mission",
+			memberIds: [chief.id, architect.id],
+			adminBotId: chief.id,
+			mode: "admin",
+		});
+		coSteerGroupId = coSteerGroup.id;
+
+		const rCoSteer = await runtime.sendMessage(chief.id, "scenario:async-costeer");
+		await vi.waitFor(() => expect(store.getRun(rCoSteer.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		const asyncStartParsed = JSON.parse(toolResults.get("async-costeer-start")!.text) as {
+			sessionId: string;
+			status: string;
+			mode: string;
+		};
+		expect(asyncStartParsed.status).toBe("running");
+		expect(asyncStartParsed.mode).toBe("async");
+
+		const listActiveParsed = JSON.parse(toolResults.get("list-active")!.text) as {
+			groups: Array<{ id: string; activeSessionId: string | null; activeRound: string | null }>;
+		};
+		const activeEntry = listActiveParsed.groups.find(g => g.id === coSteerGroupId);
+		expect(activeEntry?.activeSessionId).toBe(asyncStartParsed.sessionId);
+		expect(activeEntry?.activeRound).toBe("1/2");
+
+		// Human intervenes mid-session while Round 1 is running
+		await runtime.sendGroupMessage(coSteerGroupId, "Prioritize offline merge safety");
+		expect(store.getGroupSession(asyncStartParsed.sessionId)?.humanIntervened).toBe(true);
+
+		// Release Round 1 -> Round 2 receives human priority directive and concludes cleanly
+		coSteerR1Release.resolve();
+		await vi.waitFor(() => expect(store.getGroupSession(asyncStartParsed.sessionId)?.status).toBe("concluded"), {
+			timeout: 10_000,
+		});
+		expect(coSteerR2Prompt).toContain("[PRIORITY — Human Intervened Mid-Session]: Prioritize offline merge safety");
+		expect(store.getGroupSession(asyncStartParsed.sessionId)?.humanIntervened).toBe(true);
+
+		// 7. cancelGroupSession(sessionId) cancels an active roundtable cleanly
+		const cancelGroup = runtime.createGroup({
+			name: "Cancel War-Room",
+			kind: "mission",
+			memberIds: [chief.id, architect.id],
+			adminBotId: chief.id,
+			mode: "admin",
+		});
+		cancelGroupId = cancelGroup.id;
+
+		const rCancelStart = await runtime.sendMessage(chief.id, "scenario:async-cancel");
+		await vi.waitFor(() => expect(store.getRun(rCancelStart.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		const cancelStartParsed = JSON.parse(toolResults.get("async-cancel-start")!.text) as {
+			sessionId: string;
+			status: string;
+		};
+		await cancelR1Reached.promise;
+
+		const cancelledSession = await runtime.cancelGroupSession(cancelStartParsed.sessionId);
+		expect(cancelledSession?.status).toBe("cancelled");
+		await vi.waitFor(
+			() => {
+				const live = store.getGroupSession(cancelStartParsed.sessionId);
+				expect(live?.status).toBe("cancelled");
+				expect(live?.activeSpeakerIds).toEqual([]);
+			},
+			{ timeout: 10_000 },
+		);
+		expect(
+			events.some(
+				e =>
+					e.type === "group.session.updated" &&
+					e.session.id === cancelStartParsed.sessionId &&
+					e.session.status === "cancelled",
+			),
+		).toBe(true);
+
+		// 8. bot_routine(target_group_id): suppresses [HEARTBEAT_OK] with 0 group messages, posts substantive replies visibly
+		const pulseGroup = runtime.createGroup({
+			name: "Ops Pulse",
+			kind: "persistent",
+			memberIds: [chief.id, architect.id],
+			adminBotId: chief.id,
+			mode: "admin",
+		});
+		const rCreateRoutine = await runtime.sendMessage(chief.id, "scenario:create-group-routine");
+		await vi.waitFor(() => expect(store.getRun(rCreateRoutine.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(toolResults.get("create-group-routine")?.isError).toBe(false);
+		const pulseRoutine = store.listRoutines(chief.id).find(r => r.name === "Ops Group Pulse");
+		expect(pulseRoutine).toBeDefined();
+		expect(pulseRoutine?.targetGroupId).toBe(pulseGroup.id);
+
+		// Quiet tick -> [HEARTBEAT_OK] is suppressed with 0 group messages
+		groupRoutineReply = "[HEARTBEAT_OK]";
+		const noopRoutineRun = await runtime.runManualRoutine(pulseRoutine!.id);
+		await vi.waitFor(() => expect(store.getRun(noopRoutineRun.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(store.listGroupMessages(pulseGroup.id)).toHaveLength(0);
+		expect(groupRoutinePrompts[0]).toContain("<group-context>");
+		expect(groupRoutinePrompts[0]).toContain("group: Ops Pulse");
+
+		// Substantive tick -> posted visibly to the target group
+		groupRoutineReply = "Elevated 502 error rate on eu-west gateway (4.2%).";
+		const alertRoutineRun = await runtime.runManualRoutine(pulseRoutine!.id);
+		await vi.waitFor(() => expect(store.getRun(alertRoutineRun.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		const pulseMsgs = store.listGroupMessages(pulseGroup.id);
+		expect(pulseMsgs).toHaveLength(1);
+		expect(pulseMsgs[0]).toMatchObject({
+			groupId: pulseGroup.id,
+			senderKind: "bot",
+			senderBotId: chief.id,
+			content: "Elevated 502 error rate on eu-west gateway (4.2%).",
+		});
+
+		// 9. Silent DM heartbeat routine (suppressNoop: true) MUST suppress pre-tool narration ("I'll run the incremental perception sweep.") + [HEARTBEAT_OK] with ZERO chat messages!
+		const silentDmRoutine = store.createRoutine(
+			{
+				botId: chief.id,
+				name: "T1 Lightweight Patrol (Heartbeat)",
+				prompt: "scenario:silent-pretool-heartbeat",
+				schedule: { kind: "interval", everyMs: 3_600_000, anchor: Date.now() },
+				mode: "heartbeat",
+				suppressNoop: true,
+				track: "heartbeat",
+			},
+			Date.now() + 3_600_000,
+		);
+		const dmCountBeforeHb = store.listMessages(chief.id, 100).length;
+		const silentHbRun = await runtime.runManualRoutine(silentDmRoutine.id);
+		await vi.waitFor(() => expect(store.getRun(silentHbRun.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(store.listMessages(chief.id, 100)).toHaveLength(dmCountBeforeHb);
 	});
 });

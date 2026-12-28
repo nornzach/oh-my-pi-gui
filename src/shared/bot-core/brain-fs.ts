@@ -5,6 +5,7 @@ import * as path from "node:path";
 import type { BotBrainCommit, BotBrainFileEntry, BotOpenLoop, BotTrustZone } from "../bot-protocol";
 import type { BotTaintLevel } from "../bot-risk";
 import { redactBotSecrets } from "./secrets";
+import { DEFAULT_ADVISOR_MD } from "./shadow-advisor";
 
 const DAILY_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const GIT_SHA_RE = /^[0-9a-fA-F]{4,40}$/;
@@ -234,6 +235,10 @@ function normalizeBrainRelPath(rawPath: string): string {
 
 function isSoulPath(normalizedRelPath: string): boolean {
 	return normalizedRelPath.toLowerCase() === "soul.md";
+}
+
+function isAdvisorPath(normalizedRelPath: string): boolean {
+	return normalizedRelPath.toLowerCase() === "advisor.md";
 }
 
 function runGit(cwd: string, args: string[]): Promise<GitExecResult> {
@@ -513,6 +518,7 @@ export class BotBrainFs {
 				this.#seedFileIfMissing("MEMORY.md", DEFAULT_MEMORY_MD),
 				this.#seedFileIfMissing("OPEN_LOOPS.md", DEFAULT_OPEN_LOOPS_MD),
 				this.#seedFileIfMissing("SLEEP_PRECOMPUTE.md", DEFAULT_SLEEP_PRECOMPUTE_MD),
+				this.#seedFileIfMissing("ADVISOR.md", DEFAULT_ADVISOR_MD),
 			]);
 
 			await this.#ensureGitRepo();
@@ -585,6 +591,7 @@ export class BotBrainFs {
 		const { normalized, absPath } = await this.#resolveSafePath(relPath);
 		const callerTrustZone = options.callerTrustZone ?? "privileged";
 		const soulFile = isSoulPath(normalized);
+		const advisorFile = isAdvisorPath(normalized);
 
 		if (callerTrustZone === "quarantined") {
 			throw new Error(
@@ -596,6 +603,9 @@ export class BotBrainFs {
 
 		if (soulFile && options.taintLevel === "external_untrusted") {
 			throw new Error("SOUL.md cannot be modified while carrying external_untrusted taint.");
+		}
+		if (advisorFile && options.taintLevel === "external_untrusted") {
+			throw new Error("ADVISOR.md cannot be modified while carrying external_untrusted taint.");
 		}
 
 		const protectedSoul = options.protectedSoulWrite ?? true;
@@ -640,16 +650,22 @@ export class BotBrainFs {
 		const { normalized, absPath } = await this.#resolveSafePath(relPath);
 		const callerTrustZone = options?.callerTrustZone ?? "privileged";
 		const soulFile = isSoulPath(normalized);
+		const advisorFile = isAdvisorPath(normalized);
 
 		if (callerTrustZone === "quarantined") {
 			throw new Error(
 				soulFile
 					? "Quarantined bots cannot delete SOUL.md."
-					: `Quarantined bots cannot delete brain file "${normalized}".`,
+					: advisorFile
+						? "Quarantined bots cannot delete ADVISOR.md."
+						: `Quarantined bots cannot delete brain file "${normalized}".`,
 			);
 		}
 		if (soulFile) {
 			throw new Error("SOUL.md is protected and cannot be deleted.");
+		}
+		if (advisorFile) {
+			throw new Error("ADVISOR.md is protected and cannot be deleted.");
 		}
 
 		return this.#enqueue(async () => {

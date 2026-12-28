@@ -1,13 +1,18 @@
 import {
 	AlertTriangle,
+	Archive,
+	ArchiveRestore,
 	ArrowDown,
 	ArrowUp,
 	Check,
 	ChevronDown,
 	ChevronRight,
 	GitBranch,
+	Hand,
+	Laptop,
 	Mic,
 	Paperclip,
+	Pause,
 	Plug,
 	RotateCw,
 	ShieldAlert,
@@ -30,6 +35,8 @@ import {
 } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { partitionApprovalOptions } from "../../../shared/approval-prompt";
+import { isCompanionParticipantId } from "../../../shared/bot-core/group-war-room";
+import { SHADOW_ADVISOR_TOOL_NAME } from "../../../shared/bot-core/shadow-advisor";
 import { isHiddenBotStubMessage } from "../../../shared/bot-message-preview";
 import type {
 	BotApproval,
@@ -37,6 +44,7 @@ import type {
 	BotDelegation,
 	BotGroup,
 	BotGroupMessage,
+	BotGroupSession,
 	BotProfile,
 	BotRun,
 	BotToolStep,
@@ -116,6 +124,7 @@ const EMPTY_STEPS: BotToolStep[] = [];
 const EMPTY_RUNS: BotRun[] = [];
 const EMPTY_APPROVALS: BotApproval[] = [];
 const EMPTY_DELEGATIONS: BotDelegation[] = [];
+const EMPTY_GROUP_SESSIONS: BotGroupSession[] = [];
 const EMPTY_TOOL_STEPS_MAP: Record<string, BotToolStep[]> = {};
 const EMPTY_PHRASES_MAP: Record<string, string> = {};
 
@@ -300,8 +309,15 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 							)}
 						</div>
 						<div className="flex min-w-0 flex-1 flex-col gap-1.5">
-							<div className="flex items-center gap-2">
-								<span className="text-omp-sm font-semibold text-(--omp-text)">{member?.name ?? botId}</span>
+							<div className="flex min-w-0 items-center gap-2">
+								<span className="truncate text-omp-sm font-semibold text-(--omp-text)">
+									{member?.name ?? botId}
+								</span>
+								{member?.role?.trim() && (
+									<span className="max-w-[140px] shrink-0 truncate rounded-md bg-(--omp-selected-bg) px-1.5 py-px text-omp-xxs font-normal text-(--omp-muted)">
+										{member.role.trim()}
+									</span>
+								)}
 								<button
 									type="button"
 									disabled={isCancelling}
@@ -313,25 +329,41 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 									<span>{t("bots.stopRun")}</span>
 								</button>
 							</div>
-							{showToolSteps && activeSteps.length > 0 && <ToolRunGroup steps={activeSteps} />}
-							{(isRetrying || !(showToolSteps && activeSteps.length > 0)) && (
-								<div>
-									<div
-										data-bot-thinking=""
-										className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-omp-xs ${
-											isRetrying
-												? "border-(--omp-warning)/30 bg-(--omp-warning-dim) text-(--omp-warning)"
-												: "border-(--omp-border-muted) bg-transparent text-(--omp-muted)"
-										}`}
-									>
-										{isRetrying ? <RotateCw size={12} className="animate-spin shrink-0" /> : <WorkingDots />}
-										<span>{progressLabel}</span>
-										{isRetrying && activeRun.retryReason && (
-											<span className="truncate text-omp-xxs opacity-80">· {activeRun.retryReason}</span>
+							{(() => {
+								const visibleActiveSteps = showToolSteps
+									? activeSteps
+									: activeSteps.filter(step => step.toolName === SHADOW_ADVISOR_TOOL_NAME);
+								const hasRunningVisible = visibleActiveSteps.some(step => step.state === "running");
+								return (
+									<>
+										{visibleActiveSteps.length > 0 && <ToolRunGroup steps={visibleActiveSteps} />}
+										{(isRetrying || !hasRunningVisible) && (
+											<div>
+												<div
+													data-bot-thinking=""
+													className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-omp-xs ${
+														isRetrying
+															? "border-(--omp-warning)/30 bg-(--omp-warning-dim) text-(--omp-warning)"
+															: "border-(--omp-border-muted) bg-transparent text-(--omp-muted)"
+													}`}
+												>
+													{isRetrying ? (
+														<RotateCw size={12} className="animate-spin shrink-0" />
+													) : (
+														<WorkingDots />
+													)}
+													<span>{progressLabel}</span>
+													{isRetrying && activeRun.retryReason && (
+														<span className="truncate text-omp-xxs opacity-80">
+															· {activeRun.retryReason}
+														</span>
+													)}
+												</div>
+											</div>
 										)}
-									</div>
-								</div>
-							)}
+									</>
+								);
+							})()}
 						</div>
 					</div>
 				);
@@ -341,6 +373,9 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 				const senderBot = botById.get(botId);
 				const activeRunId = activeRunByBotId.get(botId)?.id;
 				const activeSteps = activeRunId ? (groupStepsByRun.get(activeRunId) ?? EMPTY_STEPS) : EMPTY_STEPS;
+				const visibleStreamSteps = showToolSteps
+					? activeSteps
+					: activeSteps.filter(step => step.toolName === SHADOW_ADVISOR_TOOL_NAME);
 				const isCancelling = Boolean(activeRunId && cancellingRunIds.has(activeRunId));
 				return (
 					<div key={`stream-${botId}`} className="flex items-start gap-3">
@@ -359,8 +394,15 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 							)}
 						</div>
 						<div className="flex min-w-0 flex-1 flex-col gap-1.5">
-							<div className="flex items-center gap-2">
-								<span className="text-omp-sm font-semibold text-(--omp-text)">{senderBot?.name ?? botId}</span>
+							<div className="flex min-w-0 items-center gap-2">
+								<span className="truncate text-omp-sm font-semibold text-(--omp-text)">
+									{senderBot?.name ?? botId}
+								</span>
+								{senderBot?.role?.trim() && (
+									<span className="max-w-[140px] shrink-0 truncate rounded-md bg-(--omp-selected-bg) px-1.5 py-px text-omp-xxs font-normal text-(--omp-muted)">
+										{senderBot.role.trim()}
+									</span>
+								)}
 								{activeRunId && (
 									<button
 										type="button"
@@ -374,7 +416,7 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 									</button>
 								)}
 							</div>
-							{showToolSteps && activeSteps.length > 0 && <ToolRunGroup steps={activeSteps} />}
+							{visibleStreamSteps.length > 0 && <ToolRunGroup steps={visibleStreamSteps} />}
 							<div className="omp-streaming omp-bot-prose min-w-0 break-words text-omp-md text-(--omp-text)">
 								<StreamingMarkdown content={text} />
 							</div>
@@ -421,7 +463,9 @@ const GroupMessageRow = memo(function GroupMessageRow({
 	onRetryBotMessage,
 	onViewCardAction,
 }: GroupMessageRowProps) {
+	const t = useT();
 	const settledClass = !animateItem && !isHighlighted ? "omp-bot-settled-row" : "";
+	const companionLabel = msg.companionLabel?.trim() || null;
 	const handleUserQuote = useCallback(() => onQuote(toBlockquote(msg.content)), [msg.content, onQuote]);
 	const handleBotQuote = useCallback(
 		() => onQuote(toBlockquote(msg.content), senderBot?.name),
@@ -553,15 +597,29 @@ const GroupMessageRow = memo(function GroupMessageRow({
 						size={34}
 						still
 					/>
+				) : companionLabel ? (
+					<div className="flex size-[34px] items-center justify-center rounded-full bg-(--omp-accent-dim) text-(--omp-accent)">
+						<Laptop size={16} />
+					</div>
 				) : (
 					<div className="size-[34px] rounded-full bg-(--omp-selected-bg)" />
 				)}
 			</div>
 			<div className="flex min-w-0 flex-1 flex-col gap-1.5">
-				<div className="flex items-center gap-2">
-					<span className="text-omp-sm font-semibold text-(--omp-text)">
-						{senderBot?.name ?? msg.senderBotId ?? "Bot"}
+				<div className="flex min-w-0 items-center gap-2">
+					<span className="truncate text-omp-sm font-semibold text-(--omp-text)">
+						{senderBot?.name ?? companionLabel ?? msg.senderBotId ?? "Bot"}
 					</span>
+					{senderBot?.role?.trim() ? (
+						<span className="max-w-[140px] shrink-0 truncate rounded-md bg-(--omp-selected-bg) px-1.5 py-px text-omp-xxs font-normal text-(--omp-muted)">
+							{senderBot.role.trim()}
+						</span>
+					) : companionLabel ? (
+						<span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-(--omp-accent-dim) px-1.5 py-px text-omp-xxs font-medium text-(--omp-accent)">
+							<Laptop size={10} className="shrink-0" />
+							<span>{t("bots.groupSession.localCompanionBadge")}</span>
+						</span>
+					) : null}
 					{!showTimeGap && (
 						<GroupRelativeTime ts={msg.createdAt} className="text-omp-xxs tabular-nums text-(--omp-dim)" />
 					)}
@@ -1255,6 +1313,19 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const groupRuns = useBotHostStore(
 		useShallow(s => (workspaceActive ? s.runs.filter(r => r.groupId === group.id) : EMPTY_RUNS)),
 	);
+	const groupSessions = useBotHostStore(
+		useShallow(s =>
+			workspaceActive
+				? s.groupSessions.filter((gs: BotGroupSession) => gs.groupId === group.id)
+				: EMPTY_GROUP_SESSIONS,
+		),
+	);
+	const activeSession = useMemo(() => groupSessions.find(gs => gs.status === "running") ?? null, [groupSessions]);
+	const sessionsById = useMemo(() => {
+		const map = new Map<string, BotGroupSession>();
+		for (const gs of groupSessions) map.set(gs.id, gs);
+		return map;
+	}, [groupSessions]);
 	const displayPrefs = useBotHostStore(s => s.displayPrefs);
 	const rawDelegations = useBotHostStore(s =>
 		workspaceActive && s.displayPrefs.delegationDisplay !== "hidden" ? s.delegations : EMPTY_DELEGATIONS,
@@ -1319,6 +1390,8 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const loadOlderGroupMessages = useBotHostStore(s => s.loadOlderGroupMessages);
 	const answerViewCard = useBotHostStore(s => s.answerViewCard);
 	const cancelRun = useBotHostStore(s => s.cancelRun);
+	const cancelGroupSession = useBotHostStore(s => s.cancelGroupSession);
+	const archiveGroup = useBotHostStore(s => s.archiveGroup);
 	const setTargetDraft = useBotHostStore(s => s.setTargetDraft);
 	const clearTargetDraft = useBotHostStore(s => s.clearTargetDraft);
 	const lateConfirmedSend = useBotHostStore(s => s.lateConfirmedSendsByTarget[targetKey]);
@@ -1350,10 +1423,14 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const [dragActive, setDragActive] = useState(false);
 	const [sending, setSending] = useState(false);
 	const [stopping, setStopping] = useState(false);
+	const [stoppingSession, setStoppingSession] = useState(false);
+	const [restoringArchive, setRestoringArchive] = useState(false);
 	const [cancellingRunIds, setCancellingRunIds] = useState<Set<string>>(() => new Set());
 	const sendingCountRef = useRef(0);
 	const composerSendingRef = useRef(false);
 	const stoppingRef = useRef(false);
+	const stoppingSessionRef = useRef(false);
+	const restoringArchiveRef = useRef(false);
 	const cancellingRunIdsRef = useRef<Set<string>>(new Set());
 	const mountedRef = useRef(true);
 	const dragDepthRef = useRef(0);
@@ -1386,6 +1463,17 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
 	const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
 
+	const scrollContainerRef = useRef<HTMLDivElement>(null);
+	const savedScrollTopRef = useRef<number | null>(null);
+	const prevWorkspaceActiveRef = useRef(workspaceActive);
+	const transcriptContentRef = useRef<HTMLDivElement>(null);
+	const pinnedToBottomRef = useRef(true);
+	const textareaRef = useRef<HTMLTextAreaElement>(null);
+	const seenMessageIdsRef = useRef<Set<string>>(new Set());
+	const hydratedRef = useRef(false);
+	const recentLiveRunIdsRef = useRef<Set<string>>(new Set());
+	const scrolledUnreadIdRef = useRef<string | null>(null);
+
 	useEffect(() => {
 		mountedRef.current = true;
 		return () => {
@@ -1408,6 +1496,17 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		savedScrollTopRef.current = null;
 		dragDepthRef.current = 0;
 		setDragActive(false);
+		stoppingSessionRef.current = false;
+		setStoppingSession(false);
+		restoringArchiveRef.current = false;
+		setRestoringArchive(false);
+		stoppingRef.current = false;
+		setStopping(false);
+		seenMessageIdsRef.current.clear();
+		hydratedRef.current = false;
+		recentLiveRunIdsRef.current.clear();
+		pinnedToBottomRef.current = true;
+		scrolledUnreadIdRef.current = null;
 	}, [group.id, hostMode]);
 
 	// Reconcile false-timeout sends: if WS group.message.created later confirms an uncertain send,
@@ -1458,16 +1557,6 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		return () => useInputHistoryStore.getState().resetNav();
 	}, [targetKey]);
 
-	const scrollContainerRef = useRef<HTMLDivElement>(null);
-	const savedScrollTopRef = useRef<number | null>(null);
-	const prevWorkspaceActiveRef = useRef(workspaceActive);
-	const transcriptContentRef = useRef<HTMLDivElement>(null);
-	const pinnedToBottomRef = useRef(true);
-	const textareaRef = useRef<HTMLTextAreaElement>(null);
-	const seenMessageIdsRef = useRef<Set<string>>(new Set());
-	const hydratedRef = useRef(false);
-	const recentLiveRunIdsRef = useRef<Set<string>>(new Set());
-
 	const visibleGroupMsgs = useMemo(() => messages.filter(msg => !isHiddenBotStubMessage(msg)), [messages]);
 
 	const memberBots = useMemo(() => bots.filter(b => group.memberIds.includes(b.id)), [bots, group.memberIds]);
@@ -1484,15 +1573,20 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const activeRunIds = useMemo(() => new Set([...activeRunByBotId.values()].map(r => r.id)), [activeRunByBotId]);
 	const settledGroupToolSteps = useBotHostStore(
 		useShallow(s => {
-			if (!workspaceActive || !s.displayPrefs.showToolSteps) return EMPTY_TOOL_STEPS_MAP;
+			if (!workspaceActive) return EMPTY_TOOL_STEPS_MAP;
+			const showAll = s.displayPrefs.showToolSteps;
+			let hasAny = false;
 			const picked: Record<string, BotToolStep[]> = {};
 			for (const [runId, steps] of Object.entries(s.toolSteps)) {
 				if (steps.length === 0 || activeRunIds.has(runId)) continue;
 				if (steps[0]?.groupId === group.id || steps.some(step => step.groupId === group.id)) {
-					picked[runId] = steps;
+					if (showAll || steps.some(step => step.toolName === SHADOW_ADVISOR_TOOL_NAME)) {
+						picked[runId] = steps;
+						hasAny = true;
+					}
 				}
 			}
-			return picked;
+			return hasAny ? picked : EMPTY_TOOL_STEPS_MAP;
 		}),
 	);
 	const groupStepsByRun = useMemo(() => {
@@ -1507,15 +1601,27 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		return map;
 	}, [settledGroupToolSteps, group.id]);
 
-	const firstBotMsgIdByRun = useMemo(() => {
-		const map = new Map<string, string>();
-		for (const msg of messages) {
-			if (msg.senderKind === "bot" && msg.runId && !map.has(msg.runId)) {
-				map.set(msg.runId, msg.id);
-			}
+	const visibleGroupStepsByRun = useMemo(() => {
+		if (displayPrefs.showToolSteps) return groupStepsByRun;
+		const map = new Map<string, BotToolStep[]>();
+		for (const [runId, steps] of groupStepsByRun.entries()) {
+			const advisorOnly = steps.filter(step => step.toolName === SHADOW_ADVISOR_TOOL_NAME);
+			if (advisorOnly.length > 0) map.set(runId, advisorOnly);
 		}
 		return map;
-	}, [messages]);
+	}, [groupStepsByRun, displayPrefs.showToolSteps]);
+
+	const { firstBotMsgIdByRun, lastBotMsgIdByRun } = useMemo(() => {
+		const first = new Map<string, string>();
+		const last = new Map<string, string>();
+		for (const msg of visibleGroupMsgs) {
+			if (msg.senderKind === "bot" && msg.runId) {
+				if (!first.has(msg.runId)) first.set(msg.runId, msg.id);
+				last.set(msg.runId, msg.id);
+			}
+		}
+		return { firstBotMsgIdByRun: first, lastBotMsgIdByRun: last };
+	}, [visibleGroupMsgs]);
 
 	const queuedGroupRuns = useMemo(
 		() => groupRuns.filter(run => run.state === "queued").sort((a, b) => a.createdAt - b.createdAt),
@@ -1656,6 +1762,183 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		});
 	}, [visibleGroupMsgs, groupDelegations]);
 
+	const specialistFallback = t("bots.groupSession.specialistFallback");
+	const roundAnnotationsByMsgId = useMemo(() => {
+		type PassedBlock = { round: number; names: string[]; needsDivider: boolean };
+		const map = new Map<
+			string,
+			{
+				beforeBlocks: PassedBlock[];
+				dividerRound: number | null;
+				afterBlocks: PassedBlock[];
+			}
+		>();
+		const msgItems: BotGroupMessage[] = [];
+		for (const entry of mergedGroupTimeline) {
+			if (entry.item.kind === "message") msgItems.push(entry.item.message);
+		}
+		// Pass 1: global indices per session across the entire timeline so interleaved non-session
+		// messages (sessionId: null) never split a session or duplicate [PASS] chips.
+		const lastNonSynthesisIdxBySessionAndRound = new Map<string, number>();
+		const lastNonSynthesisIdxBySession = new Map<string, number>();
+		const firstSynthesisIdxBySession = new Map<string, number>();
+		for (let i = 0; i < msgItems.length; i += 1) {
+			const msg = msgItems[i]!;
+			if (!msg.sessionId) continue;
+			if (msg.stance === "synthesis") {
+				if (!firstSynthesisIdxBySession.has(msg.sessionId)) {
+					firstSynthesisIdxBySession.set(msg.sessionId, i);
+				}
+			} else if (typeof msg.round === "number") {
+				lastNonSynthesisIdxBySessionAndRound.set(`${msg.sessionId}:${msg.round}`, i);
+				lastNonSynthesisIdxBySession.set(msg.sessionId, i);
+			}
+		}
+
+		// Pass 2: walk chronologically tracking last seen round & emitted [PASS] rounds per session.
+		const lastSeenRoundBySession = new Map<string, number>();
+		const emittedPassedBySession = new Map<string, Set<number>>();
+		const getEmittedSet = (sessionId: string): Set<number> => {
+			let set = emittedPassedBySession.get(sessionId);
+			if (!set) {
+				set = new Set<number>();
+				emittedPassedBySession.set(sessionId, set);
+			}
+			return set;
+		};
+		const resolvePassedNames = (ids: readonly string[], session?: BotGroupSession) =>
+			ids.map(id => botById.get(id)?.name ?? session?.participantLabels?.[id] ?? specialistFallback);
+
+		for (let i = 0; i < msgItems.length; i += 1) {
+			const msg = msgItems[i]!;
+			if (!msg.sessionId) continue;
+			const session = sessionsById.get(msg.sessionId);
+			const emitted = getEmittedSet(msg.sessionId);
+			const beforeBlocks: PassedBlock[] = [];
+			let dividerRound: number | null = null;
+			const afterBlocks: PassedBlock[] = [];
+
+			if (msg.stance === "synthesis") {
+				// Flush any pending passedByRound chips BEFORE the synthesis message,
+				// and never give synthesis a critique round divider.
+				if (session) {
+					const lastSeenRound = lastSeenRoundBySession.get(msg.sessionId) ?? 0;
+					const pendingRounds = Object.entries(session.passedByRound)
+						.map(([key, ids]) => ({ round: Number(key), ids }))
+						.filter(entry => Number.isFinite(entry.round) && entry.ids.length > 0 && !emitted.has(entry.round))
+						.sort((a, b) => a.round - b.round);
+					for (const pending of pendingRounds) {
+						const hasSpokenInRound = lastNonSynthesisIdxBySessionAndRound.has(
+							`${msg.sessionId}:${pending.round}`,
+						);
+						beforeBlocks.push({
+							round: pending.round,
+							names: resolvePassedNames(pending.ids, session),
+							needsDivider: !hasSpokenInRound || pending.round > lastSeenRound,
+						});
+						emitted.add(pending.round);
+					}
+				}
+			} else if (typeof msg.round === "number") {
+				const prevRound = lastSeenRoundBySession.get(msg.sessionId) ?? null;
+				// Emit any 100%-[PASS] gap rounds strictly between prevRound and msg.round.
+				if (session && prevRound !== null && msg.round > prevRound + 1) {
+					const gapRounds = Object.entries(session.passedByRound)
+						.map(([key, ids]) => ({ round: Number(key), ids }))
+						.filter(
+							entry =>
+								Number.isFinite(entry.round) &&
+								entry.round > prevRound &&
+								entry.round < msg.round! &&
+								entry.ids.length > 0 &&
+								!emitted.has(entry.round),
+						)
+						.sort((a, b) => a.round - b.round);
+					for (const gap of gapRounds) {
+						beforeBlocks.push({
+							round: gap.round,
+							names: resolvePassedNames(gap.ids, session),
+							needsDivider: true,
+						});
+						emitted.add(gap.round);
+					}
+				}
+
+				if (prevRound === null || prevRound !== msg.round) {
+					dividerRound = msg.round;
+				}
+				lastSeenRoundBySession.set(msg.sessionId, msg.round);
+
+				if (session && lastNonSynthesisIdxBySessionAndRound.get(`${msg.sessionId}:${msg.round}`) === i) {
+					const passedIds = session.passedByRound[msg.round] ?? [];
+					if (passedIds.length > 0 && !emitted.has(msg.round)) {
+						afterBlocks.push({
+							round: msg.round,
+							names: resolvePassedNames(passedIds, session),
+							needsDivider: false,
+						});
+						emitted.add(msg.round);
+					}
+				}
+
+				const firstSynthIdx = firstSynthesisIdxBySession.get(msg.sessionId);
+				const hasLaterSynthesis = firstSynthIdx !== undefined && firstSynthIdx > i;
+				if (session && !hasLaterSynthesis && lastNonSynthesisIdxBySession.get(msg.sessionId) === i) {
+					const extraRounds = Object.entries(session.passedByRound)
+						.map(([key, ids]) => ({ round: Number(key), ids }))
+						.filter(
+							entry =>
+								Number.isFinite(entry.round) &&
+								entry.round > msg.round! &&
+								entry.ids.length > 0 &&
+								!emitted.has(entry.round),
+						)
+						.sort((a, b) => a.round - b.round);
+					for (const extra of extraRounds) {
+						afterBlocks.push({
+							round: extra.round,
+							names: resolvePassedNames(extra.ids, session),
+							needsDivider: true,
+						});
+						emitted.add(extra.round);
+					}
+				}
+			}
+
+			if (beforeBlocks.length > 0 || dividerRound !== null || afterBlocks.length > 0) {
+				map.set(msg.id, { beforeBlocks, dividerRound, afterBlocks });
+			}
+		}
+		return map;
+	}, [mergedGroupTimeline, sessionsById, botById, specialistFallback]);
+
+	const activeSessionSpokenIds = useMemo(() => {
+		const set = new Set<string>();
+		if (!activeSession) return set;
+		const labelToCompanionId = new Map<string, string>();
+		if (activeSession.participantLabels) {
+			for (const [pid, label] of Object.entries(activeSession.participantLabels)) {
+				if (label.trim()) labelToCompanionId.set(label.trim(), pid);
+			}
+		}
+		for (const msg of visibleGroupMsgs) {
+			if (
+				msg.sessionId === activeSession.id &&
+				msg.round === activeSession.currentRound &&
+				msg.senderKind === "bot" &&
+				msg.stance !== "opening"
+			) {
+				if (msg.senderBotId) {
+					set.add(msg.senderBotId);
+				} else if (msg.companionLabel?.trim()) {
+					const matchedPid = labelToCompanionId.get(msg.companionLabel.trim());
+					if (matchedPid) set.add(matchedPid);
+				}
+			}
+		}
+		return set;
+	}, [activeSession, visibleGroupMsgs]);
+
 	const failedGroupRuns = useMemo(() => {
 		const nonSkipped = groupRuns.filter(run => run.state !== "skipped_overlap");
 		if (nonSkipped.length === 0) return [];
@@ -1753,7 +2036,6 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		visibleGroupMsgs.length > 0 ? visibleGroupMsgs[visibleGroupMsgs.length - 1]!.createdAt : 0,
 	);
 	const scrollRafRef = useRef(0);
-	const scrolledUnreadIdRef = useRef<string | null>(null);
 	const scrollToBottom = useCallback(() => {
 		if (!workspaceActiveRef.current) return;
 		const run = () => {
@@ -2456,18 +2738,48 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	};
 
 	const handleStopGroupRuns = useCallback(async () => {
-		if (activeGroupRuns.length === 0 || stoppingRef.current) return;
+		if ((activeGroupRuns.length === 0 && !activeSession) || stoppingRef.current) return;
 		stoppingRef.current = true;
 		setStopping(true);
 		try {
-			const results = await Promise.allSettled(activeGroupRuns.map(run => cancelRun(run.id)));
+			const tasks: Promise<unknown>[] = activeGroupRuns.map(run => cancelRun(run.id));
+			if (activeSession) tasks.push(cancelGroupSession(activeSession.id));
+			const results = await Promise.allSettled(tasks);
 			const rejected = results.find((res): res is PromiseRejectedResult => res.status === "rejected");
 			if (rejected && mountedRef.current) setActionError(botErrorMessage(rejected.reason));
 		} finally {
 			stoppingRef.current = false;
 			if (mountedRef.current) setStopping(false);
 		}
-	}, [activeGroupRuns, cancelRun]);
+	}, [activeGroupRuns, activeSession, cancelRun, cancelGroupSession]);
+
+	const handlePauseGroupSession = useCallback(async () => {
+		if (!activeSession || stoppingSessionRef.current) return;
+		stoppingSessionRef.current = true;
+		setStoppingSession(true);
+		try {
+			await cancelGroupSession(activeSession.id);
+		} catch (err) {
+			if (mountedRef.current) setActionError(botErrorMessage(err));
+		} finally {
+			stoppingSessionRef.current = false;
+			if (mountedRef.current) setStoppingSession(false);
+		}
+	}, [activeSession, cancelGroupSession]);
+
+	const handleRestoreArchive = useCallback(async () => {
+		if (restoringArchiveRef.current) return;
+		restoringArchiveRef.current = true;
+		setRestoringArchive(true);
+		try {
+			await archiveGroup(group.id, false);
+		} catch (err) {
+			if (mountedRef.current) setActionError(botErrorMessage(err));
+		} finally {
+			restoringArchiveRef.current = false;
+			if (mountedRef.current) setRestoringArchive(false);
+		}
+	}, [archiveGroup, group.id]);
 
 	const hasActiveGroupSteps = useBotHostStore(s => {
 		if (!workspaceActive || activeRunByBotId.size === 0) return false;
@@ -2480,6 +2792,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const hasTranscript =
 		messages.length > 0 ||
 		groupDelegations.length > 0 ||
+		Boolean(activeSession) ||
 		hasGroupStreaming ||
 		hasActiveMemberRun ||
 		hasActiveGroupSteps ||
@@ -2525,6 +2838,172 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 					<div className="flex items-center gap-2 rounded-full border border-(--omp-accent)/30 bg-(--omp-bg-elevated) px-4 py-2 text-omp-sm font-medium text-(--omp-accent) shadow-(--omp-shadow-md)">
 						<Paperclip size={15} />
 						<span>{t("bots.dropFilesHint")}</span>
+					</div>
+				</div>
+			)}
+
+			{/* Archived war-room notice banner */}
+			{group.archived && (
+				<div
+					data-group-archived-banner=""
+					className="omp-bot-surface-subtle flex shrink-0 items-center justify-between gap-3 rounded-none border-x-0 border-t-0 border-b border-(--omp-border-muted) px-5 py-2 text-omp-xs text-(--omp-muted)"
+				>
+					<div className="flex min-w-0 items-center gap-2">
+						<Archive size={13} className="shrink-0 text-(--omp-dim)" />
+						<span className="truncate">{t("bots.groupSession.archivedBanner")}</span>
+					</div>
+					<Button
+						size="sm"
+						variant="secondary"
+						disabled={restoringArchive}
+						onClick={() => void handleRestoreArchive()}
+						className="shrink-0"
+					>
+						<ArchiveRestore size={12} className="mr-1" />
+						{t("bots.groupSession.unarchive")}
+					</Button>
+				</div>
+			)}
+
+			{/* Sticky live roundtable banner — mounted strictly while a session is running (0px when idle) */}
+			{activeSession && (
+				<div
+					data-group-roundtable-banner={activeSession.id}
+					className={cx(
+						"omp-bot-surface-subtle shrink-0 rounded-none border-x-0 border-t-0 border-b border-(--omp-accent)/25 px-5 py-2.5 text-omp-xs",
+						activeSession.humanIntervened && "omp-group-costeer-flash",
+					)}
+				>
+					<div className={`mx-auto flex w-full ${colWidthClass} flex-col gap-2`}>
+						<div className="flex flex-wrap items-center justify-between gap-2">
+							<div className="flex min-w-0 flex-1 items-center gap-2">
+								<span className="truncate font-semibold text-(--omp-text)" title={activeSession.topic}>
+									{activeSession.topic}
+								</span>
+								<div className="hidden shrink-0 items-center gap-1 sm:inline-flex">
+									{Array.from({ length: Math.max(1, activeSession.maxRounds) }, (_, idx) => {
+										const r = idx + 1;
+										const isCurrent = r === Math.max(1, activeSession.currentRound);
+										const isDone = r < Math.max(1, activeSession.currentRound);
+										return (
+											<span
+												key={r}
+												className={cx(
+													"inline-flex items-center gap-0.5 rounded-full px-1.5 py-px text-omp-xxs font-medium tabular-nums",
+													isCurrent
+														? "bg-(--omp-accent-dim) text-(--omp-accent)"
+														: isDone
+															? "bg-(--omp-selected-bg) text-(--omp-text-secondary)"
+															: "text-(--omp-dim)",
+												)}
+											>
+												{isDone && <Check size={9} className="shrink-0 text-(--omp-success)" />}
+												{t("bots.groupSession.roundShort", { round: r })}
+											</span>
+										);
+									})}
+								</div>
+								<span className="shrink-0 rounded-full bg-(--omp-accent-dim) px-2 py-0.5 text-omp-xxs font-medium tabular-nums text-(--omp-accent) sm:hidden">
+									{t("bots.groupSession.roundProgress", {
+										current: Math.max(1, activeSession.currentRound),
+										max: Math.max(1, activeSession.maxRounds),
+									})}
+								</span>
+							</div>
+
+							<button
+								type="button"
+								disabled={stoppingSession}
+								onClick={() => void handlePauseGroupSession()}
+								className="omp-bot-row inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-(--omp-border) bg-(--omp-bg-elevated) px-2.5 py-1 text-omp-xxs font-medium text-(--omp-text) hover:border-(--omp-error)/40 hover:text-(--omp-error) disabled:cursor-not-allowed disabled:opacity-45"
+							>
+								<Pause size={11} className="shrink-0" />
+								<span>{t("bots.groupSession.pauseTakeOver")}</span>
+							</button>
+						</div>
+
+						{/* Thin GPU-compositor scaleX round progress rail */}
+						<div className="h-[3px] w-full overflow-hidden rounded-full bg-(--omp-selected-bg)">
+							<div
+								className="omp-group-round-bar h-full w-full rounded-full bg-(--omp-accent)"
+								style={{
+									transform: `scaleX(${Math.max(0.14, Math.min(1, Math.max(1, activeSession.currentRound) / Math.max(1, activeSession.maxRounds)))})`,
+								}}
+							/>
+						</div>
+
+						<div className="flex flex-wrap items-center justify-between gap-2">
+							<div className="flex flex-wrap items-center gap-2">
+								{(activeSession.participantIds.length > 0
+									? activeSession.participantIds
+									: memberBots.map(b => b.id)
+								).map(pid => {
+									const participant = botById.get(pid);
+									const isCompanion = !participant && isCompanionParticipantId(pid);
+									const displayName =
+										participant?.name ?? activeSession.participantLabels?.[pid] ?? specialistFallback;
+									const isSpeaking = activeSession.activeSpeakerIds.includes(pid) || activeRunByBotId.has(pid);
+									const isPassed = (activeSession.passedByRound[activeSession.currentRound] ?? []).includes(
+										pid,
+									);
+									const hasSpoken = activeSessionSpokenIds.has(pid);
+									return (
+										<div
+											key={pid}
+											title={`${displayName}${participant?.role ? ` · ${participant.role}` : isCompanion ? ` · ${t("bots.groupSession.localCompanionBadge")}` : ""}`}
+											className={cx(
+												"inline-flex items-center gap-1.5 rounded-full bg-(--omp-bg-elevated)/80 pr-2 pl-1 py-0.5 text-omp-xxs",
+												isPassed && "opacity-55",
+											)}
+										>
+											<span
+												className={cx(
+													"relative inline-flex shrink-0 rounded-full",
+													isSpeaking && "omp-bot-node-live",
+												)}
+											>
+												{isCompanion ? (
+													<span className="flex size-[18px] items-center justify-center rounded-full bg-(--omp-accent-dim) text-(--omp-accent)">
+														<Laptop size={10} />
+													</span>
+												) : (
+													<BotAvatar
+														botId={participant?.id ?? pid}
+														color={participant?.avatarColor}
+														interactive={false}
+														shape={participant?.avatarShape}
+														size={18}
+														state={isSpeaking ? "working" : "idle"}
+														still={!isSpeaking}
+													/>
+												)}
+												{(isPassed || hasSpoken) && !isSpeaking && (
+													<span className="absolute -right-0.5 -bottom-0.5 flex size-3 items-center justify-center rounded-full bg-(--omp-bg-elevated) ring-1 ring-(--omp-border-muted)">
+														<Check
+															size={8}
+															className={isPassed ? "text-(--omp-dim)" : "text-(--omp-success)"}
+														/>
+													</span>
+												)}
+											</span>
+											<span className="max-w-[120px] truncate font-medium text-(--omp-text-secondary)">
+												{displayName}
+											</span>
+										</div>
+									);
+								})}
+							</div>
+
+							{activeSession.humanIntervened && (
+								<span
+									data-group-human-steered=""
+									className="inline-flex shrink-0 items-center gap-1 rounded-full bg-(--omp-accent-dim) px-2.5 py-0.5 text-omp-xxs font-medium text-(--omp-accent)"
+								>
+									<Hand size={11} className="shrink-0" />
+									<span>{t("bots.groupSession.humanSteered")}</span>
+								</span>
+							)}
+						</div>
 					</div>
 				</div>
 			)}
@@ -2698,26 +3177,63 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 											<span className="h-px flex-1 bg-(--omp-accent)/40" />
 										</div>
 									) : null;
-									const msgSteps = msg.runId ? (groupStepsByRun.get(msg.runId) ?? EMPTY_STEPS) : EMPTY_STEPS;
+									const visibleMsgSteps = msg.runId
+										? (visibleGroupStepsByRun.get(msg.runId) ?? EMPTY_STEPS)
+										: EMPTY_STEPS;
 									const activeBotRunId = msg.senderBotId
 										? activeRunByBotId.get(msg.senderBotId)?.id
 										: undefined;
-									const isPrimaryForRun = !msg.runId || firstBotMsgIdByRun.get(msg.runId) === msg.id;
+									const targetBotMsgId = displayPrefs.showToolSteps
+										? firstBotMsgIdByRun.get(msg.runId ?? "")
+										: lastBotMsgIdByRun.get(msg.runId ?? "");
+									const isPrimaryForRun = !msg.runId || targetBotMsgId === msg.id;
 									const showMsgSteps =
 										msg.senderKind === "bot" &&
-										displayPrefs.showToolSteps &&
 										isPrimaryForRun &&
-										msgSteps.length > 0 &&
+										visibleMsgSteps.length > 0 &&
 										msg.runId !== activeBotRunId;
+									const roundAnnotation = roundAnnotationsByMsgId.get(msg.id);
+									const effectiveDividerRound =
+										roundAnnotation?.dividerRound ??
+										(windowIdx === 0 &&
+										hiddenEarlierCount > 0 &&
+										msg.sessionId &&
+										typeof msg.round === "number" &&
+										msg.stance !== "synthesis"
+											? msg.round
+											: null);
+									const renderRoundDivider = (sessionId: string, round: number) => (
+										<div
+											data-group-round-divider={`${sessionId}:${round}`}
+											className="-my-0.5 flex items-center gap-3 text-omp-xxs font-medium text-(--omp-muted)"
+										>
+											<span className="h-px flex-1 bg-(--omp-border-muted)/70" />
+											<span className="omp-bot-surface-subtle rounded-full px-2.5 py-0.5">
+												{round <= 1
+													? t("bots.groupSession.round1Label")
+													: round === 2
+														? t("bots.groupSession.round2Label")
+														: t("bots.groupSession.roundNLabel", { round })}
+											</span>
+											<span className="h-px flex-1 bg-(--omp-border-muted)/70" />
+										</div>
+									);
+									const roundDivider =
+										msg.sessionId && effectiveDividerRound !== null
+											? renderRoundDivider(msg.sessionId, effectiveDividerRound)
+											: null;
 									const isGroupedContinuation =
 										windowIdx > 0 &&
 										msg.senderKind === "bot" &&
 										!effectiveShowDateDivider &&
 										!effectiveShowTimeGap &&
 										!isUnreadMarker &&
+										!roundDivider &&
+										!(roundAnnotation && roundAnnotation.beforeBlocks.length > 0) &&
 										!showMsgSteps &&
 										prevMsg?.senderKind === "bot" &&
 										prevMsg.senderBotId === msg.senderBotId &&
+										(prevMsg.companionLabel ?? null) === (msg.companionLabel ?? null) &&
 										(!msg.runId || !prevMsg.runId || prevMsg.runId === msg.runId) &&
 										!shouldBreakMessageGroup(prevMsg.createdAt, msg.createdAt);
 
@@ -2734,6 +3250,26 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 										<Fragment key={msg.id}>
 											{timeSeparator}
 											{unreadSeparator}
+											{msg.sessionId &&
+												roundAnnotation?.beforeBlocks.map(chip => (
+													<Fragment key={`before-passed-${msg.sessionId}-${chip.round}`}>
+														{chip.needsDivider && renderRoundDivider(msg.sessionId!, chip.round)}
+														<div
+															data-group-passed-chip={`${msg.sessionId}:${chip.round}`}
+															className="flex items-center pl-[var(--omp-bot-gutter)] text-omp-xxs text-(--omp-dim)"
+														>
+															<span className="omp-bot-surface-subtle inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5">
+																<Check size={11} className="shrink-0 text-(--omp-success)" />
+																<span>
+																	{t("bots.groupSession.passedQuietly", {
+																		names: chip.names.join(", "),
+																	})}
+																</span>
+															</span>
+														</div>
+													</Fragment>
+												))}
+											{roundDivider}
 											<GroupMessageRow
 												msg={msg}
 												senderBot={senderBot}
@@ -2743,7 +3279,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 												animateItem={animateItem}
 												isHighlighted={isHighlighted}
 												showMsgSteps={showMsgSteps}
-												msgSteps={msgSteps}
+												msgSteps={visibleMsgSteps}
 												retryPrompt={promptByGroupMsgId.get(msg.id) ?? null}
 												sending={sending}
 												onQuote={handleQuoteInsert}
@@ -2751,6 +3287,25 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 												onRetryBotMessage={handleRetryBotMessage}
 												onViewCardAction={handleViewCardAction}
 											/>
+											{msg.sessionId &&
+												roundAnnotation?.afterBlocks.map(chip => (
+													<Fragment key={`passed-${msg.sessionId}-${chip.round}`}>
+														{chip.needsDivider && renderRoundDivider(msg.sessionId!, chip.round)}
+														<div
+															data-group-passed-chip={`${msg.sessionId}:${chip.round}`}
+															className="flex items-center pl-[var(--omp-bot-gutter)] text-omp-xxs text-(--omp-dim)"
+														>
+															<span className="omp-bot-surface-subtle inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5">
+																<Check size={11} className="shrink-0 text-(--omp-success)" />
+																<span>
+																	{t("bots.groupSession.passedQuietly", {
+																		names: chip.names.join(", "),
+																	})}
+																</span>
+															</span>
+														</div>
+													</Fragment>
+												))}
 										</Fragment>
 									);
 								},
@@ -3039,7 +3594,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 						memberBots={memberBots}
 						textareaRef={textareaRef}
 						composerHandleRef={composerHandleRef}
-						hasActiveGroupRuns={activeGroupRuns.length > 0}
+						hasActiveGroupRuns={activeGroupRuns.length > 0 || Boolean(activeSession)}
 						sending={sending}
 						stopping={stopping}
 						shiftEnterToSend={shiftEnterToSend}

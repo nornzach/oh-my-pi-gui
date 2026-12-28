@@ -74,6 +74,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 	const clearActiveUnread = useBotHostStore(s => s.clearActiveUnread);
 	const resetBotSession = useBotHostStore(s => s.resetBotSession);
 	const cancelRun = useBotHostStore(s => s.cancelRun);
+	const cancelGroupSession = useBotHostStore(s => s.cancelGroupSession);
 	const setActiveTarget = useBotHostStore(s => s.setActiveTarget);
 
 	const [drawerTab, setDrawerTab] = useState<BotDrawerTab | null>(null);
@@ -395,7 +396,11 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 				openDrawer(null);
 				return;
 			}
-			const latestRuns = useBotHostStore.getState().runs;
+			const latestState = useBotHostStore.getState();
+			const latestRuns = latestState.runs;
+			const runningSession = activeGroup
+				? (latestState.groupSessions.find(s => s.groupId === activeGroup.id && s.status === "running") ?? null)
+				: null;
 			const runningForTarget = activeGroup
 				? latestRuns.filter(r => r.groupId === activeGroup.id && (r.state === "running" || r.state === "queued"))
 				: activeBot
@@ -407,8 +412,13 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 							return latestRuns.filter(r => r.botId === activeBot.id && !r.groupId && r.state === "queued");
 						})()
 					: [];
-			if (runningForTarget.length > 0) {
+			if (runningSession || runningForTarget.length > 0) {
 				event.preventDefault();
+				if (runningSession) {
+					void cancelGroupSession(runningSession.id).catch(err => {
+						toast({ variant: "error", title: t("bots.actionFailed"), message: botErrorMessage(err) });
+					});
+				}
 				for (const run of runningForTarget) {
 					void cancelRun(run.id).catch(err => {
 						toast({ variant: "error", title: t("bots.actionFailed"), message: botErrorMessage(err) });
@@ -418,7 +428,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 		};
 		window.addEventListener("keydown", onKeyDown);
 		return () => window.removeEventListener("keydown", onKeyDown);
-	}, [active, effectiveDrawerTab, activeGroup, activeBot, cancelRun, openDrawer, t]);
+	}, [active, effectiveDrawerTab, activeGroup, activeBot, cancelRun, cancelGroupSession, openDrawer, t]);
 
 	const overlayActive = active && drawerOpen && isNarrowOverlay;
 	useEffect(() => {
@@ -720,6 +730,9 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 											return;
 										}
 										runWithUnsavedGuard(() => setActiveTarget({ kind: "bot", id }));
+									}}
+									onSelectGroup={id => {
+										runWithUnsavedGuard(() => setActiveTarget({ kind: "group", id }));
 									}}
 								/>
 							) : (

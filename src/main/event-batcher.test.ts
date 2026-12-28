@@ -196,4 +196,24 @@ describe("BotEventCoalescer", () => {
 		expect(emitted[2]).toEqual({ type: "message.delta", botId: "b1", runId: "r3", delta: "D" });
 		coalescer.dispose();
 	});
+
+	it("preserves replace: true when a shadow advisor refinement pass replaces a buffered delta", () => {
+		vi.useFakeTimers();
+		const emitted: BotEvent[] = [];
+		const coalescer = new BotEventCoalescer(event => emitted.push(event), 16);
+
+		coalescer.push({ type: "message.delta", botId: "b1", runId: "r1", delta: "Draft 1 " });
+		coalescer.push({ type: "message.delta", botId: "b1", runId: "r1", delta: "Refined ", replace: true });
+		coalescer.push({ type: "message.delta", botId: "b1", runId: "r1", delta: "answer." });
+		coalescer.push({ type: "group.delta", groupId: "g1", botId: "b1", runId: "r2", delta: "Old" });
+		coalescer.push({ type: "group.delta", groupId: "g1", botId: "b1", runId: "r2", delta: "New", replace: true });
+		coalescer.push({ type: "group.delta", groupId: "g1", botId: "b1", runId: "r2", delta: "!" });
+
+		vi.advanceTimersByTime(16);
+		expect(emitted).toEqual([
+			{ type: "message.delta", botId: "b1", runId: "r1", delta: "Refined answer.", replace: true },
+			{ type: "group.delta", groupId: "g1", botId: "b1", runId: "r2", delta: "New!", replace: true },
+		]);
+		coalescer.dispose();
+	});
 });

@@ -1185,6 +1185,8 @@ export class BotHostServer {
 			}
 			if (this.#eventSockets.size === 0) return;
 			const isDelta = event.type === "message.delta" || event.type === "group.delta";
+			const isReplaceDelta = isDelta && event.replace === true;
+			const isProtectedControlEvent = event.type === "group.session.updated";
 			const serialized = JSON.stringify({ ...event, seq });
 			for (const socket of this.#eventSockets) {
 				try {
@@ -1193,7 +1195,12 @@ export class BotHostServer {
 						socket.close(1008, "Slow consumer backpressure limit exceeded");
 						continue;
 					}
-					if (isDelta && buffered > WS_BACKPRESSURE_DROP_DELTA_BYTES) {
+					if (
+						!isProtectedControlEvent &&
+						isDelta &&
+						!isReplaceDelta &&
+						buffered > WS_BACKPRESSURE_DROP_DELTA_BYTES
+					) {
 						continue;
 					}
 					socket.send(serialized);
@@ -1351,6 +1358,10 @@ export class BotHostServer {
 					audit: this.#store.listAudit(),
 					groups: this.#store.listGroups(),
 					groupMessages: this.#store.listGroupMessages(),
+					groupSessions:
+						typeof this.#runtime.listGroupSessions === "function"
+							? this.#runtime.listGroupSessions({ limit: 30 })
+							: this.#store.listGroupSessions({ limit: 30 }),
 					toolSteps: this.#store.listToolSteps(),
 					delegations: this.#store.listDelegations(),
 					computers,
@@ -1642,6 +1653,11 @@ export class BotHostServer {
 							...(typeof body.ownerBotId === "string" && body.ownerBotId.trim()
 								? { ownerBotId: body.ownerBotId.trim() }
 								: {}),
+							...(typeof body.targetGroupId === "string"
+								? { targetGroupId: body.targetGroupId.trim() || null }
+								: body.targetGroupId === null
+									? { targetGroupId: null }
+									: {}),
 						};
 						const routine = this.#store.createRoutine(routineInput, check.nextRunAt);
 						this.#runtime.events.emit({ type: "routine.updated", routine });
@@ -1764,6 +1780,11 @@ export class BotHostServer {
 						...(typeof body.ownerBotId === "string" && body.ownerBotId.trim()
 							? { ownerBotId: body.ownerBotId.trim() }
 							: {}),
+						...(typeof body.targetGroupId === "string"
+							? { targetGroupId: body.targetGroupId.trim() || null }
+							: body.targetGroupId === null
+								? { targetGroupId: null }
+								: {}),
 						...(shouldRecomputeNext ? { nextRunAt } : {}),
 					});
 					if (updated) {
@@ -1783,14 +1804,18 @@ export class BotHostServer {
 					return json({ ok: true });
 				}
 				if (route.length === 3 && route[2] === "run" && request.method === "POST") {
-					const suppressNoop = routine.mode === "heartbeat" || routine.suppressNoop === true;
+					const targetGroupId = routine.targetGroupId?.trim() || null;
+					const suppressNoop =
+						routine.mode === "heartbeat" ||
+						routine.track === "heartbeat" ||
+						(targetGroupId ? (routine.suppressNoop ?? true) : routine.suppressNoop === true);
 					const modelOverride = routine.gateModel?.trim() || routine.model?.trim() || null;
 					const run = await this.#runtime.runManual(
 						routine.botId,
 						wrapRoutinePrompt(routine),
 						routine.id,
 						routine.name,
-						{ suppressNoop, modelOverride },
+						{ suppressNoop, modelOverride, ...(targetGroupId ? { groupId: targetGroupId } : {}) },
 					);
 					this.#audit(routine.botId, "routine.run", routine.name, run.id);
 					return json({ run }, 201);
@@ -1914,12 +1939,38 @@ export class BotHostServer {
 								? { adminBotId: body.adminBotId }
 								: {}),
 							...(body.mode === "admin" || body.mode === "everyone" ? { mode: body.mode } : {}),
+							...(body.kind === "persistent" || body.kind === "mission" ? { kind: body.kind } : {}),
+							...(typeof body.originBotId === "string" || body.originBotId === null
+								? { originBotId: body.originBotId }
+								: {}),
+							...(typeof body.originRunId === "string" || body.originRunId === null
+								? { originRunId: body.originRunId }
+								: {}),
+							...(typeof body.archived === "boolean" ? { archived: body.archived } : {}),
 							...(typeof body.workDir === "string" || body.workDir === null ? { workDir: body.workDir } : {}),
 							...(typeof body.section === "string" || body.section === null ? { section: body.section } : {}),
 							...(typeof body.pinned === "boolean" ? { pinned: body.pinned } : {}),
 						};
 						return json({ group: this.#runtime.createGroup(input) }, 201);
 					}
+				}
+				if (route[1] === "sessions") {
+					if (route.length === 2 && request.method === "GET") {
+						const groupIdParam = url.searchParams.get("groupId")?.trim() || undefined;
+						const rawLimit = Number(url.searchParams.get("limit") ?? 30);
+						const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.round(rawLimit))) : 30;
+						const sessions =
+							typeof this.#runtime.listGroupSessions === "function"
+								? this.#runtime.listGroupSessions({ ...(groupIdParam ? { groupId: groupIdParam } : {}), limit })
+								: this.#store.listGroupSessions({ ...(groupIdParam ? { groupId: groupIdParam } : {}), limit });
+						return json({ sessions });
+					}
+					if (route.length === 4 && route[2] && route[3] === "cancel" && request.method === "POST") {
+						const session = await this.#runtime.cancelGroupSession(route[2]);
+						if (!session) return error("Group session not found.", 404);
+						return json({ ok: true, session });
+					}
+					return error("Not found.", 404);
 				}
 				if (route[1]) {
 					const groupId = route[1];
@@ -1945,6 +1996,8 @@ export class BotHostServer {
 									? { adminBotId: raw.adminBotId }
 									: {}),
 								...(raw.mode === "admin" || raw.mode === "everyone" ? { mode: raw.mode } : {}),
+								...(raw.kind === "persistent" || raw.kind === "mission" ? { kind: raw.kind } : {}),
+								...(typeof raw.archived === "boolean" ? { archived: raw.archived } : {}),
 								...(typeof raw.workDir === "string" || raw.workDir === null ? { workDir: raw.workDir } : {}),
 								...(typeof raw.section === "string" || raw.section === null ? { section: raw.section } : {}),
 								...(typeof raw.pinned === "boolean" ? { pinned: raw.pinned } : {}),
@@ -1955,6 +2008,13 @@ export class BotHostServer {
 							this.#runtime.deleteGroup(groupId);
 							return json({ ok: true });
 						}
+					}
+					if (route.length === 3 && route[2] === "archive" && request.method === "POST") {
+						const body = await readOptionalJsonRecord(request);
+						const archived = typeof body.archived === "boolean" ? body.archived : true;
+						const updated = this.#runtime.archiveGroup(groupId, archived);
+						if (!updated) return error("Group not found.", 404);
+						return json({ ok: true, group: updated });
 					}
 					if (route[2] === "messages") {
 						if (route.length === 5 && route[4] === "view-card" && request.method === "PATCH") {

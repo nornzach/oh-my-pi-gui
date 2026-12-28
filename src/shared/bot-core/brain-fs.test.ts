@@ -31,6 +31,7 @@ describe("BotBrainFs (Git-backed transparent brain repository)", () => {
 
 		const files = await brain.listFiles();
 		expect(files.map(f => f.path)).toEqual([
+			"ADVISOR.md",
 			"MEMORY.md",
 			"OPEN_LOOPS.md",
 			"SLEEP_PRECOMPUTE.md",
@@ -38,6 +39,7 @@ describe("BotBrainFs (Git-backed transparent brain repository)", () => {
 			"USER.md",
 		]);
 		expect(files.find(f => f.path === "SOUL.md")?.protected).toBe(true);
+		expect(await brain.readFile("ADVISOR.md")).toContain("Shadow Divergent & Metacognitive Peer");
 
 		const soul = await brain.readFile("SOUL.md");
 		expect(soul).toContain("Personal Chief of Staff");
@@ -63,6 +65,19 @@ describe("BotBrainFs (Git-backed transparent brain repository)", () => {
 		await expect(brain.writeFile("SOUL.md", "# Hacked", { actor: "dream" })).rejects.toThrow(/protected/i);
 		// Case-insensitive soul.md check must also reject.
 		await expect(brain.writeFile("soul.md", "# Hacked", { actor: "dream" })).rejects.toThrow(/protected/i);
+		// External untrusted taint must not modify ADVISOR.md either, while clean privileged edits succeed.
+		await expect(
+			brain.writeFile("ADVISOR.md", "# Poisoned advisor", {
+				actor: "chief",
+				taintLevel: "external_untrusted",
+			}),
+		).rejects.toThrow(/taint/i);
+		const advWrite = await brain.writeFile("ADVISOR.md", "# Custom Advisor\nBe extra concise.\n", {
+			actor: "chief",
+			commitMessage: "brain(chief): tighten shadow advisor",
+		});
+		expect(advWrite.commitSha).toBeTruthy();
+		expect(await brain.readFile("ADVISOR.md")).toContain("Be extra concise");
 		// Quarantined caller cannot write SOUL.md even if allowProtectedSoul is passed.
 		await expect(
 			brain.writeFile("SOUL.md", "# Hacked", {
