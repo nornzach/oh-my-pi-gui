@@ -1,4 +1,4 @@
-import { Activity, ArrowLeft, CalendarClock, Monitor, Plus, RotateCcw, Settings, Users, X } from "lucide-react";
+import { Activity, ArrowLeft, CalendarClock, Cpu, Monitor, Plus, RotateCcw, Settings, Users, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { BotMessage, BotRun } from "../../../shared/bot-protocol";
@@ -17,6 +17,7 @@ import { BotAvatar, RoomAvatar } from "./avatar/BotAvatar";
 import { BotBrandLogo } from "./avatar/BotBrandLogo";
 import { setAvatarClockPaused } from "./avatar/engine/dom/clock";
 import { BotActivityPanel } from "./BotActivityPanel";
+import { BotAutonomyMonitor } from "./BotAutonomyMonitor";
 import { BotChatPanel, type BotDrawerTab } from "./BotChatPanel";
 import { BotComputerPanel } from "./BotComputerPanel";
 import { BotConnectionBadge, BotConnectionBanner, botErrorMessage } from "./BotFeedback";
@@ -255,6 +256,29 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 		}
 		return 0;
 	});
+	const autonomyAlertCount = useBotHostStore(s => {
+		if (!active) return 0;
+		const circuitBroken = s.routines.filter(
+			r => r.track && r.track !== "custom" && (r.consecutiveFailures ?? 0) >= 3,
+		).length;
+		const quarantined = (s.autonomySnapshot?.extensions ?? []).filter(ext => ext.quarantined).length;
+		return circuitBroken + quarantined;
+	});
+	const autonomyRunningCount = useBotHostStore(s => {
+		if (!active) return 0;
+		const execRoutineIds = new Set<string>();
+		for (const r of s.routines) {
+			if (r.track && r.track !== "custom") execRoutineIds.add(r.id);
+		}
+		let count = 0;
+		for (const run of s.runs) {
+			if (run.state !== "running" && run.state !== "queued") continue;
+			if (run.routineId && (run.routineId.startsWith("track:") || execRoutineIds.has(run.routineId))) {
+				count += 1;
+			}
+		}
+		return count;
+	});
 
 	const activeBotWorking = useMemo(() => {
 		if (!activeBot) return false;
@@ -330,6 +354,14 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 			icon: Activity,
 			badge: activeLogErrorCount > 0 ? activeLogErrorCount : undefined,
 			badgeTone: "error",
+		},
+		{
+			id: "autonomy",
+			label: t("bots.autonomy.tab"),
+			icon: Cpu,
+			badge:
+				autonomyAlertCount > 0 ? autonomyAlertCount : autonomyRunningCount > 0 ? autonomyRunningCount : undefined,
+			badgeTone: autonomyAlertCount > 0 ? "error" : "accent",
 		},
 		...(isDockerHost
 			? [
@@ -593,15 +625,23 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 								)}
 							>
 								<Settings size={14} />
-								{!drawerOpen && (activeLogErrorCount > 0 || pendingRoutineProposalCount > 0) && (
-									<span
-										aria-hidden="true"
-										className={cx(
-											"absolute top-1 right-1 size-1.5 rounded-full ring-2 ring-(--omp-bg)",
-											activeLogErrorCount > 0 ? "bg-(--omp-error)" : "bg-(--omp-warning)",
-										)}
-									/>
-								)}
+								{!drawerOpen &&
+									(activeLogErrorCount > 0 ||
+										pendingRoutineProposalCount > 0 ||
+										autonomyAlertCount > 0 ||
+										autonomyRunningCount > 0) && (
+										<span
+											aria-hidden="true"
+											className={cx(
+												"absolute top-1 right-1 size-1.5 rounded-full ring-2 ring-(--omp-bg)",
+												activeLogErrorCount > 0 || autonomyAlertCount > 0
+													? "bg-(--omp-error)"
+													: pendingRoutineProposalCount > 0
+														? "bg-(--omp-warning)"
+														: "bg-(--omp-accent)",
+											)}
+										/>
+									)}
 							</button>
 						</div>
 					</header>
@@ -869,6 +909,10 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 												initialTabNonce={activityLogsNonce}
 												onClose={() => openDrawer(null)}
 											/>
+										) : renderedDrawerTab === "autonomy" ? (
+											<div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-3">
+												<BotAutonomyMonitor botId={activeBot?.id} onClose={() => openDrawer(null)} />
+											</div>
 										) : (
 											<BotSettingsPanel
 												key={`${activeGroup?.id ?? activeBot?.id ?? "settings"}:${discardNonce}`}

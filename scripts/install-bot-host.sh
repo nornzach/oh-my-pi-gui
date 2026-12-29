@@ -999,7 +999,13 @@ EOF
   # In-place self-upgrade script (used by POST /api/host/upgrade) — zero bun install!
   cat > "$INSTALL_DIR/upgrade.sh" <<EOF
 #!/usr/bin/env bash
+# omp-upgrade-v2
 set -euo pipefail
+UPGRADE_LOG_FILE="\${OMP_UPGRADE_LOG_FILE:-$INSTALL_DIR/logs/upgrade.log}"
+if [ -n "\${OMP_UPGRADE_LOG_FILE:-}" ] || [ ! -t 1 ]; then
+  mkdir -p "\$(dirname "\$UPGRADE_LOG_FILE")" 2>/dev/null || true
+  exec >> "\$UPGRADE_LOG_FILE" 2>&1
+fi
 export PATH="$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH"
 GIT_TERMINAL_PROMPT=0 git -C "$APP_DIR" sparse-checkout set src/main src/shared >/dev/null 2>&1 || true
 GIT_TERMINAL_PROMPT=0 git -C "$APP_DIR" fetch -q --depth=1 origin main && GIT_TERMINAL_PROMPT=0 git -C "$APP_DIR" reset -q --hard origin/main
@@ -1055,7 +1061,25 @@ if [ "\$(uname -s)" = "Darwin" ] && [ -f "$HOME/Library/LaunchAgents/sh.omp.bot-
     launchctl bootstrap "gui/\$(id -u)" "$HOME/Library/LaunchAgents/sh.omp.bot-host.plist" 2>/dev/null || launchctl load -w "$HOME/Library/LaunchAgents/sh.omp.bot-host.plist"
   }
 elif [ -f "$HOME/.config/systemd/user/omp-bot-host.service" ] && has_systemd_user_upgrade; then
-  systemctl --user restart omp-bot-host.service
+  SERVICE_UNIT="$HOME/.config/systemd/user/omp-bot-host.service"
+  if ! grep -Eq '^[[:space:]]*KillMode=process([[:space:]]|$)' "\$SERVICE_UNIT" 2>/dev/null; then
+    TMP_UNIT="\${SERVICE_UNIT}.tmp.\$\$"
+    if awk '
+      BEGIN { inserted = 0 }
+      /^[[:space:]]*KillMode=/ { next }
+      { print }
+      !inserted && /^\[Service\][[:space:]]*\$/ {
+        print "KillMode=process"
+        inserted = 1
+      }
+    ' "\$SERVICE_UNIT" > "\$TMP_UNIT" && [ -s "\$TMP_UNIT" ]; then
+      mv -f "\$TMP_UNIT" "\$SERVICE_UNIT"
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+    else
+      rm -f "\$TMP_UNIT"
+    fi
+  fi
+  systemctl --user restart --no-block omp-bot-host.service
 else
   OLD_PID=""
   if [ -f "$INSTALL_DIR/bot-host.pid" ]; then
@@ -1146,6 +1170,7 @@ After=network-online.target
 
 [Service]
 Type=simple
+KillMode=process
 Environment="OMP_BOT_LOG_FILE=$LOG_FILE"
 ExecStart=/usr/bin/env bash "$INSTALL_DIR/run.sh"
 Restart=always
@@ -2010,19 +2035,17 @@ if [ "${TUNNEL_SERVICE:-}" = "cloudflared" ]; then
   docker compose up -d supervisor host
 elif [ -n "${TUNNEL_PROFILE:-}" ]; then
   docker compose --profile "$TUNNEL_PROFILE" pull supervisor host "$TUNNEL_SERVICE"
-  if [ "$TUNNEL_SERVICE" = "cloudflared" ] && [ "$PREV_CF_RUNNING" = "1" ]; then
-    docker compose --profile tunnel-named stop cloudflared-named >/dev/null 2>&1 || true
-    docker compose --profile tunnel-named rm -f cloudflared-named >/dev/null 2>&1 || true
-    docker compose up -d supervisor host
-  else
-    docker compose --profile "$TUNNEL_PROFILE" up -d supervisor host "$TUNNEL_SERVICE"
-  fi
+  docker compose --profile "$TUNNEL_PROFILE" up -d supervisor host "$TUNNEL_SERVICE"
 else
   docker compose pull supervisor host
   docker compose up -d supervisor host
 fi
-docker pull "$DESKTOP_IMAGE" >/dev/null 2>&1 || true
-docker pull "$HEADLESS_IMAGE" >/dev/null 2>&1 || true
+if ! docker pull "$DESKTOP_IMAGE"; then
+  echo "[omp-bot-host] Warning: failed to pull desktop image ($DESKTOP_IMAGE); continuing host upgrade." >&2
+fi
+if ! docker pull "$HEADLESS_IMAGE"; then
+  echo "[omp-bot-host] Warning: failed to pull headless image ($HEADLESS_IMAGE); continuing host upgrade." >&2
+fi
 EOF
 chmod +x "$INSTALL_DIR/upgrade.sh"
 

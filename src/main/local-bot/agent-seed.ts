@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { isSensitiveSecretKey, redactBotSecrets } from "../../shared/bot-core/secrets";
+import type { LocalModelAuthSeedSnapshot } from "../../shared/bot-protocol";
 import { agentDir as resolveAgentDir } from "../agent-paths";
 import { buildSafeTarGz, buildSafeTarGzAsync, type SafeTarEntry } from "../bot-host/safe-tar";
 
@@ -512,15 +514,25 @@ export function ensureAgentDbSchemaVersion(db: SqliteSchemaDb): number {
  * active, unsealed `auth_credentials` (and auth metadata + `schema_version`) using in-process
  * `node:sqlite` (zero external `sqlite3` CLI dependency across macOS/Windows/Linux).
  */
-export async function exportPrunedAuthDbDetailed(
-	sourceDbPath: string,
-): Promise<{ bytes: Buffer | null; skippedSealedProviders: string[] }> {
+export async function exportPrunedAuthDbDetailed(sourceDbPath: string): Promise<{
+	bytes: Buffer | null;
+	skippedSealedProviders: string[];
+	credentialProviders?: string[];
+	canonicalFingerprint: string;
+}> {
 	let tempDir: string | null = null;
 	let sourceDb: DatabaseSync | null = null;
 	let snapshotDb: DatabaseSync | null = null;
 	const skippedSealedProviders: string[] = [];
 	try {
-		await fs.access(sourceDbPath);
+		try {
+			await fs.access(sourceDbPath);
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+				return { bytes: null, skippedSealedProviders, credentialProviders: [], canonicalFingerprint: "" };
+			}
+			return { bytes: null, skippedSealedProviders, canonicalFingerprint: "" };
+		}
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-agent-seed-"));
 		const snapshotPath = path.join(tempDir, "agent.db");
 
@@ -541,7 +553,9 @@ export async function exportPrunedAuthDbDetailed(
 		const hasAuthCreds = snapshotDb
 			.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='auth_credentials';")
 			.get() as { name: string } | undefined;
-		if (!hasAuthCreds) return { bytes: null, skippedSealedProviders };
+		if (!hasAuthCreds) {
+			return { bytes: null, skippedSealedProviders, credentialProviders: [], canonicalFingerprint: "" };
+		}
 
 		const authCols = getTableColumns(snapshotDb, "auth_credentials");
 		if (authCols.has("salt")) {
@@ -571,6 +585,31 @@ export async function exportPrunedAuthDbDetailed(
 		ensureAgentDbSchemaVersion(snapshotDb);
 		snapshotDb.exec("VACUUM;");
 
+		const activeProviderRows = authCols.has("provider")
+			? (snapshotDb
+					.prepare("SELECT DISTINCT provider FROM auth_credentials WHERE provider IS NOT NULL;")
+					.all() as Array<{ provider?: string }>)
+			: [];
+		const credentialProviders = [
+			...new Set(
+				activeProviderRows
+					.map(row => (typeof row.provider === "string" ? row.provider.trim() : ""))
+					.filter(Boolean),
+			),
+		].sort();
+
+		const fpCols = ["provider", "credential_type", "identity_key", "data", "updated_at"].filter(c => authCols.has(c));
+		const orderByCols = fpCols.map(c => `COALESCE("${escapeSqlIdent(c)}", '')`).join(", ");
+		const fpRows =
+			fpCols.length > 0
+				? (snapshotDb
+						.prepare(
+							`SELECT ${fpCols.map(c => `"${escapeSqlIdent(c)}"`).join(", ")} FROM auth_credentials ORDER BY ${orderByCols};`,
+						)
+						.all() as Array<Record<string, unknown>>)
+				: [];
+		const canonicalFingerprint = JSON.stringify(fpRows);
+
 		const countRow = snapshotDb.prepare("SELECT COUNT(*) AS cnt FROM auth_credentials;").get() as
 			| { cnt?: number }
 			| undefined;
@@ -579,16 +618,16 @@ export async function exportPrunedAuthDbDetailed(
 		snapshotDb = null;
 
 		if (!Number.isFinite(activeCount) || activeCount <= 0) {
-			return { bytes: null, skippedSealedProviders };
+			return { bytes: null, skippedSealedProviders, credentialProviders: [], canonicalFingerprint: "" };
 		}
 
 		const content = await fs.readFile(snapshotPath);
 		if (content.byteLength === 0 || content.byteLength > MAX_AGENT_DB_BYTES) {
-			return { bytes: null, skippedSealedProviders };
+			return { bytes: null, skippedSealedProviders, canonicalFingerprint: "" };
 		}
-		return { bytes: content, skippedSealedProviders };
+		return { bytes: content, skippedSealedProviders, credentialProviders, canonicalFingerprint };
 	} catch {
-		return { bytes: null, skippedSealedProviders };
+		return { bytes: null, skippedSealedProviders, canonicalFingerprint: "" };
 	} finally {
 		try {
 			sourceDb?.close();
@@ -734,6 +773,150 @@ export async function buildLocalAgentSeedTarGzBase64(
 	options?: LocalAgentSeedOptions,
 ): Promise<string | null> {
 	return (await buildLocalAgentSeedDetailed(agentDir, options)).base64;
+}
+
+/**
+ * Build a compact, deterministic model + credential seed (`agent.db` + `models.yml` + `auth.json`)
+ * for fast automatic & manual sync to remote Bot Hosts without bundling skills/plugins/workspaces.
+ */
+export async function buildLocalModelAuthSeed(agentDir = resolveAgentDir()): Promise<LocalModelAuthSeedSnapshot> {
+	const files: AgentSeedFile[] = [];
+	const warnings: string[] = [];
+	const hasher = createHash("sha256");
+
+	const {
+		bytes: prunedDb,
+		skippedSealedProviders,
+		credentialProviders,
+		canonicalFingerprint,
+	} = await exportPrunedAuthDbDetailed(path.join(agentDir, "agent.db"));
+	if (prunedDb) {
+		files.push({ name: "agent.db", content: prunedDb });
+	}
+	hasher.update("agent.db\0");
+	hasher.update(canonicalFingerprint);
+	if (skippedSealedProviders.length > 0) {
+		warnings.push(
+			`Machine-sealed credentials were not copied for provider(s): ${skippedSealedProviders.join(", ")}. Re-authenticate them on the remote host if needed.`,
+		);
+	}
+
+	let modelsRaw: Buffer | null = null;
+	let customProviders: string[] | undefined;
+	let foundModelsFile = false;
+	let modelsReadFailed = false;
+	for (const filename of ["models.yml", "models.yaml"] as const) {
+		let buf: Buffer;
+		try {
+			buf = await fs.readFile(path.join(agentDir, filename));
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+				continue;
+			}
+			modelsReadFailed = true;
+			break;
+		}
+		foundModelsFile = true;
+		if (buf.byteLength === 0 || buf.byteLength > MAX_MODELS_YML_BYTES) {
+			// Treat 0-byte transient non-atomic writes or oversized files as unreadable (`undefined`), never confirmed-empty (`[]`).
+			customProviders = undefined;
+			break;
+		}
+		modelsRaw = buf;
+		files.push({ name: "models.yml", content: modelsRaw });
+		try {
+			const parsed = parseYaml(modelsRaw.toString("utf8")) as unknown;
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				const providers = (parsed as { providers?: unknown }).providers;
+				if (providers === undefined || providers === null) {
+					customProviders = [];
+				} else if (typeof providers === "object" && !Array.isArray(providers)) {
+					customProviders = [
+						...new Set(
+							Object.keys(providers as Record<string, unknown>)
+								.map(k => k.trim())
+								.filter(Boolean),
+						),
+					].sort();
+				} else {
+					customProviders = undefined;
+				}
+			} else {
+				customProviders = undefined;
+			}
+		} catch {
+			// YAML parse error -> unreadable (`undefined`), never confirmed-empty (`[]`).
+			customProviders = undefined;
+		}
+		break;
+	}
+	if (!foundModelsFile && !modelsReadFailed) {
+		customProviders = [];
+	}
+	hasher.update("\0models.yml\0");
+	if (modelsRaw) hasher.update(modelsRaw);
+
+	let authRaw: Buffer | null = null;
+	let authJsonProviders: string[] | undefined;
+	try {
+		const buf = await fs.readFile(path.join(agentDir, "auth.json"));
+		if (buf.byteLength > 0 && buf.byteLength <= MAX_AUTH_JSON_BYTES) {
+			authRaw = buf;
+			files.push({ name: "auth.json", content: buf });
+			try {
+				const parsed = JSON.parse(buf.toString("utf8")) as unknown;
+				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+					authJsonProviders = [
+						...new Set(
+							Object.keys(parsed as Record<string, unknown>)
+								.map(k => k.trim())
+								.filter(Boolean),
+						),
+					].sort();
+				} else {
+					authJsonProviders = undefined;
+				}
+			} catch {
+				// JSON parse error -> unreadable (`undefined`), never confirmed-empty (`[]`).
+				authJsonProviders = undefined;
+			}
+		} else {
+			// 0-byte transient non-atomic write or oversized auth.json -> unreadable (`undefined`).
+			authJsonProviders = undefined;
+		}
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+			authJsonProviders = [];
+		} else {
+			authJsonProviders = undefined;
+		}
+	}
+	hasher.update("\0auth.json\0");
+	if (authRaw) hasher.update(authRaw);
+
+	const hash = hasher.digest("hex");
+	const providerSnapshot = {
+		...(customProviders !== undefined ? { customProviders } : {}),
+		...(credentialProviders !== undefined ? { credentialProviders } : {}),
+		...(authJsonProviders !== undefined ? { authJsonProviders } : {}),
+	};
+	if (files.length === 0) {
+		return {
+			base64: null,
+			hash,
+			warnings,
+			skippedSealedProviders,
+			...providerSnapshot,
+		};
+	}
+	const base64 = (await packSeedTarGzAsync(files)).toString("base64");
+	return {
+		base64,
+		hash,
+		warnings,
+		skippedSealedProviders,
+		...providerSnapshot,
+	};
 }
 
 export async function materializeLocalAgentSeedDir(

@@ -34,7 +34,7 @@ import {
 	serializeCompanionBridgeFrame,
 } from "../../shared/companion-bridge-protocol";
 import { isUnsupportedProxyUrl, LOCAL_NO_PROXY, mergeNoProxy } from "../../shared/proxy";
-import { type ActivityHub, type ActivitySourceId, ALL_ACTIVITY_SOURCES } from "../activity-hub";
+import { type ActivityDigest, type ActivityHub, type ActivitySourceId, ALL_ACTIVITY_SOURCES } from "../activity-hub";
 import type { LocalBotStore } from "./store";
 
 const DEFAULT_PING_INTERVAL_MS = 25_000;
@@ -47,7 +47,13 @@ const MAX_SYNC_BRAIN_FILE_BYTES = 256 * 1024;
 const MAX_WS_HEADER_BYTES = 32 * 1024;
 const MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const WS_CLOSE_AUTH_REJECTED = 4001;
+const WS_CLOSE_AUTH_FORBIDDEN = 4003;
+const WS_CLOSE_TIMEOUT = 4008;
 const AUTH_REJECTED_ERROR = "Authentication rejected by remote host (token revoked or invalid).";
+const HANDSHAKE_TIMEOUT_ERROR = "Companion handshake timed out.";
+const HTTP_AUTH_REJECTION_RE =
+	/(?:unexpected server response:\s*(?:401|403)\b|\bhttp(?:\/\d(?:\.\d)?)?\s+(?:401|403)\b|\bstatus(?:[\s_-]?code)?\s*(?::|=)?\s*(?:401|403)\b|\b(?:401\s+unauthorized|403\s+forbidden)\b)/i;
 
 export interface CompanionBridgeStatus {
 	connected: boolean;
@@ -98,6 +104,7 @@ export interface CompanionBridgeDeps {
 	getChiefBotId?: () => string | null | undefined;
 	proxyEnv?: () => Promise<Record<string, string>>;
 	onStatusChange?: (status: CompanionBridgeStatus) => void;
+	onBrainUpdated?: (paths: string[]) => void;
 	onWarn?: (message: string, details?: Record<string, unknown>) => void;
 	webSocketFactory?: CompanionSocketFactory;
 	pingIntervalMs?: number;
@@ -141,11 +148,15 @@ function buildBridgeWsUrl(remoteUrl: string, token: string): { displayUrl: strin
 	return { displayUrl, connectUrl: authUrl.toString() };
 }
 
-export function isProtectedSoulPath(relPath: string): boolean {
-	const cleaned = relPath
+function normalizeBrainSyncPath(relPath: string): string {
+	return relPath
 		.trim()
 		.replace(/\\/g, "/")
 		.replace(/^\.\/+/, "");
+}
+
+export function isProtectedSoulPath(relPath: string): boolean {
+	const cleaned = normalizeBrainSyncPath(relPath);
 	if (!cleaned || cleaned.includes("\0") || /[\r\n]/.test(cleaned)) return true;
 	if (cleaned.startsWith("/") || /^[a-zA-Z]:/.test(cleaned)) return true;
 	const segments = cleaned.split("/");
@@ -160,23 +171,61 @@ export function isProtectedSoulPath(relPath: string): boolean {
 	return lower === "soul.md" || lower === "advisor.md" || /(?:^|\/)(?:soul|advisor)\.md$/.test(lower);
 }
 
+export function isAllowedSyncBrainPath(relPath: string): boolean {
+	if (isProtectedSoulPath(relPath)) return false;
+	const normalized = normalizeBrainSyncPath(relPath);
+	const segments = normalized.split("/");
+	if (segments.length === 1) return true;
+	const topDir = segments[0]?.toLowerCase() ?? "";
+	if (topDir === "prompts") {
+		if (segments.some(seg => seg.startsWith("."))) return false;
+		const base = segments[segments.length - 1]?.toLowerCase() ?? "";
+		return base.endsWith(".md") && base.length > 3;
+	}
+	return topDir === "daily" || topDir === "skills" || topDir === "reflections";
+}
+
 function filterValidHubSources(raw: unknown): ActivitySourceId[] | undefined {
-	if (!Array.isArray(raw)) return undefined;
+	if (!Array.isArray(raw) || raw.length === 0) return undefined;
 	const valid: ActivitySourceId[] = [];
+	const seen = new Set<string>();
 	for (const item of raw) {
-		if (typeof item === "string" && VALID_HUB_SOURCES.has(item)) {
+		if (typeof item === "string" && VALID_HUB_SOURCES.has(item) && !seen.has(item)) {
+			seen.add(item);
 			valid.push(item as ActivitySourceId);
 		}
 	}
-	return valid.length > 0 ? valid : undefined;
+	return valid;
 }
 
 function extractErrorText(err: unknown): string {
-	if (err instanceof Error) return err.message;
-	if (typeof err === "object" && err !== null && "message" in err && typeof err.message === "string") {
-		return err.message;
+	if (err instanceof Error) {
+		if (err.message) return err.message;
+		const cause = (err as { cause?: unknown }).cause;
+		if (cause !== undefined) return extractErrorText(cause);
+		return err.name || String(err);
+	}
+	if (typeof err === "object" && err !== null) {
+		const rec = err as { message?: unknown; error?: unknown; cause?: unknown };
+		const parts: string[] = [];
+		if (typeof rec.message === "string" && rec.message.trim()) {
+			parts.push(rec.message.trim());
+		}
+		if (rec.error !== undefined) {
+			const nested = extractErrorText(rec.error).trim();
+			if (nested && !parts.includes(nested)) parts.push(nested);
+		}
+		if (rec.cause !== undefined) {
+			const nested = extractErrorText(rec.cause).trim();
+			if (nested && !parts.includes(nested)) parts.push(nested);
+		}
+		if (parts.length > 0) return parts.join(": ");
 	}
 	return String(err);
+}
+
+function isHttpAuthRejectionText(text: string): boolean {
+	return Boolean(text && HTTP_AUTH_REJECTION_RE.test(text));
 }
 
 function extractFileMtimes(payload: unknown): Record<string, number> {
@@ -812,6 +861,9 @@ export class CompanionBridgeClient {
 	#lastPongAt = 0;
 	#reconnectAttempt = 0;
 	#reconnectTimer: NodeJS.Timeout | null = null;
+	#handshakeTimer: NodeJS.Timeout | null = null;
+	#abortPendingHandshake: ((reason: string) => void) | null = null;
+	#handshakeStartedAt = 0;
 	#pingTimer: NodeJS.Timeout | null = null;
 	#snapshotTimer: NodeJS.Timeout | null = null;
 	#connectGen = 0;
@@ -843,17 +895,33 @@ export class CompanionBridgeClient {
 	}
 
 	async connect(config: { remoteUrl: string; token: string }): Promise<{ ok: boolean; error?: string }> {
-		const token = config.token?.trim() ?? "";
+		const rawRemoteUrl = typeof config?.remoteUrl === "string" ? config.remoteUrl.trim() : "";
+		const token = typeof config?.token === "string" ? config.token.trim() : "";
+		if (!rawRemoteUrl) {
+			const error = "Companion remote URL is required.";
+			if (!this.#connected) {
+				this.#lastError = error;
+				this.#emitStatus();
+			}
+			return { ok: false, error };
+		}
 		if (!token) {
-			return { ok: false, error: "Companion bridge token is required." };
+			const error = "Companion bridge token is required.";
+			if (!this.#connected) {
+				this.#lastError = error;
+				this.#emitStatus();
+			}
+			return { ok: false, error };
 		}
 		let urls: { displayUrl: string; connectUrl: string };
 		try {
-			urls = buildBridgeWsUrl(config.remoteUrl, token);
+			urls = buildBridgeWsUrl(rawRemoteUrl, token);
 		} catch (err) {
 			const message = extractErrorText(err);
-			this.#lastError = message;
-			this.#emitStatus();
+			if (!this.#connected) {
+				this.#lastError = message;
+				this.#emitStatus();
+			}
 			return { ok: false, error: message };
 		}
 
@@ -863,13 +931,71 @@ export class CompanionBridgeClient {
 		this.#reconnectAttempt = 0;
 		this.#lastError = null;
 		this.#targetConfig = {
-			remoteUrl: config.remoteUrl.trim(),
+			remoteUrl: rawRemoteUrl,
 			displayUrl: urls.displayUrl,
 			token,
 		};
 		this.#emitStatus();
 
 		return await this.#openSocket(urls.connectUrl, token, true);
+	}
+
+	/**
+	 * Immediately reset reconnect backoff and open a fresh WebSocket connection
+	 * when a bridge target is configured and not manually disconnected.
+	 */
+	async reconnectNow(): Promise<{ ok: boolean; error?: string }> {
+		if (!this.#targetConfig) {
+			return { ok: false, error: "Companion bridge is not configured." };
+		}
+		if (this.#manuallyDisconnected) {
+			return { ok: false, error: "Companion bridge is disconnected." };
+		}
+		const target = this.#targetConfig;
+		let urls: { displayUrl: string; connectUrl: string };
+		try {
+			urls = buildBridgeWsUrl(target.remoteUrl, target.token);
+		} catch (err) {
+			const message = extractErrorText(err);
+			this.#lastError = message;
+			this.#emitStatus();
+			return { ok: false, error: message };
+		}
+
+		this.#clearReconnectTimer();
+		this.#reconnectAttempt = 0;
+		this.#lastError = null;
+		this.#teardownActiveSocket(WS_CLOSE_TIMEOUT, "Client reconnect requested");
+		this.#emitStatus();
+
+		return await this.#openSocket(urls.connectUrl, target.token, true);
+	}
+
+	/**
+	 * Hook for OS sleep/wake (`powerMonitor.on("resume")` / `"unlock-screen"`):
+	 * immediately reconnects when disconnected or when the socket went stale
+	 * across laptop sleep; otherwise sends a liveness ping probe.
+	 */
+	resumeFromWake(): void {
+		if (!this.#targetConfig || this.#manuallyDisconnected) return;
+		const isSocketOpen = this.#connected && this.#socket?.readyState === 1;
+		const isStale = this.#lastPongAt > 0 && Date.now() - this.#lastPongAt > this.#pingIntervalMs;
+		if (!isSocketOpen || isStale) {
+			// Guard against back-to-back OS wake events (e.g. macOS `resume` + `unlock-screen`
+			// firing ~200ms apart) tearing down a healthy in-flight wake handshake.
+			const isHandshakeInFlight =
+				!this.#connected &&
+				this.#abortPendingHandshake !== null &&
+				this.#handshakeStartedAt > 0 &&
+				Date.now() - this.#handshakeStartedAt < 5_000 &&
+				(this.#socket === null || this.#socket.readyState === 0 || this.#socket.readyState === 1);
+			if (isHandshakeInFlight) {
+				return;
+			}
+			void this.reconnectNow().catch(() => {});
+			return;
+		}
+		this.#sendFrame({ type: "ping", ts: Date.now() });
 	}
 
 	disconnect(): void {
@@ -945,10 +1071,19 @@ export class CompanionBridgeClient {
 				try {
 					const remoteBrain = await peer.call("brain.pull", {});
 					if (remoteBrain.files && typeof remoteBrain.files === "object") {
-						remoteFiles = remoteBrain.files;
-						remoteMtimes = extractFileMtimes(remoteBrain);
-						for (const [relPath, content] of Object.entries(remoteBrain.files)) {
-							if (typeof content !== "string" || isProtectedSoulPath(relPath)) continue;
+						remoteFiles = {};
+						for (const [rawKey, rawVal] of Object.entries(remoteBrain.files)) {
+							if (typeof rawVal === "string") {
+								remoteFiles[normalizeBrainSyncPath(rawKey)] = rawVal;
+							}
+						}
+						const rawMtimes = extractFileMtimes(remoteBrain);
+						remoteMtimes = {};
+						for (const [rawKey, rawTs] of Object.entries(rawMtimes)) {
+							remoteMtimes[normalizeBrainSyncPath(rawKey)] = rawTs;
+						}
+						for (const [relPath, content] of Object.entries(remoteFiles)) {
+							if (!isAllowedSyncBrainPath(relPath)) continue;
 							const localContent = localSnapshot.files[relPath];
 							if (localContent === content) continue;
 							const localMtime = localSnapshot.mtimes[relPath];
@@ -976,6 +1111,13 @@ export class CompanionBridgeClient {
 								brainFilesSynced += 1;
 							}
 						}
+						if (pulledOverLocal.size > 0) {
+							try {
+								this.#deps.onBrainUpdated?.([...pulledOverLocal]);
+							} catch {
+								// Callback errors must never disrupt companion sync
+							}
+						}
 					}
 				} catch {
 					// Best-effort remote brain pull.
@@ -985,7 +1127,7 @@ export class CompanionBridgeClient {
 				const filesToPush: Record<string, string> = {};
 				const mtimesToPush: Record<string, number> = {};
 				for (const [relPath, content] of Object.entries(localSnapshot.files)) {
-					if (isProtectedSoulPath(relPath) || pulledOverLocal.has(relPath)) continue;
+					if (!isAllowedSyncBrainPath(relPath) || pulledOverLocal.has(relPath)) continue;
 					if (remoteFiles && remoteFiles[relPath] === content) continue;
 					const localMtime = localSnapshot.mtimes[relPath];
 					const remoteMtime = remoteMtimes[relPath];
@@ -1071,15 +1213,28 @@ export class CompanionBridgeClient {
 		const files: Record<string, string> = {};
 		const mtimes: Record<string, number> = {};
 		const entries = await this.#deps.brainFs.listFiles().catch(() => []);
-		for (const entry of entries) {
+		const rankTier = (rawPath: string): number => {
+			const rel = normalizeBrainSyncPath(rawPath);
+			if (!rel.includes("/")) return 0;
+			if (rel.toLowerCase().startsWith("prompts/")) return 1;
+			return 2;
+		};
+		const eligible = entries
+			.filter(entry => isAllowedSyncBrainPath(entry.path) && entry.size <= MAX_SYNC_BRAIN_FILE_BYTES)
+			.sort((a, b) => {
+				const tierDiff = rankTier(a.path) - rankTier(b.path);
+				if (tierDiff !== 0) return tierDiff;
+				if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
+				return a.path.localeCompare(b.path);
+			});
+		for (const entry of eligible) {
 			if (Object.keys(files).length >= MAX_SYNC_BRAIN_FILES) break;
-			if (isProtectedSoulPath(entry.path)) continue;
-			if (entry.size > MAX_SYNC_BRAIN_FILE_BYTES) continue;
-			const content = await this.#deps.brainFs.readFile(entry.path).catch(() => null);
+			const relPath = normalizeBrainSyncPath(entry.path);
+			const content = await this.#deps.brainFs.readFile(relPath).catch(() => null);
 			if (content !== null) {
-				files[entry.path] = content;
+				files[relPath] = content;
 				if (Number.isFinite(entry.updatedAt) && entry.updatedAt > 0) {
-					mtimes[entry.path] = entry.updatedAt;
+					mtimes[relPath] = entry.updatedAt;
 				}
 			}
 		}
@@ -1099,22 +1254,47 @@ export class CompanionBridgeClient {
 		const gen = ++this.#connectGen;
 		const handshake = Promise.withResolvers<{ ok: boolean; error?: string }>();
 		let handshakeSettled = false;
+		let sawAuthError = false;
+		let handshakeTimer: NodeJS.Timeout | null = null;
+		const clearThisHandshakeTimer = (): void => {
+			if (handshakeTimer) {
+				clearTimeout(handshakeTimer);
+				if (this.#handshakeTimer === handshakeTimer) {
+					this.#handshakeTimer = null;
+				}
+				handshakeTimer = null;
+			}
+		};
+		const abortThisHandshake = (reason: string): void => {
+			settleHandshake({ ok: false, error: reason });
+		};
 		const settleHandshake = (res: { ok: boolean; error?: string }): void => {
 			if (handshakeSettled) return;
 			handshakeSettled = true;
-			clearTimeout(handshakeTimer);
+			clearThisHandshakeTimer();
+			if (this.#abortPendingHandshake === abortThisHandshake) {
+				this.#abortPendingHandshake = null;
+			}
+			if (gen === this.#connectGen) {
+				this.#handshakeStartedAt = 0;
+			}
 			handshake.resolve(res);
 		};
-		const handshakeTimer = setTimeout(() => {
-			settleHandshake({ ok: false, error: "Companion bridge handshake timed out." });
-			if (gen === this.#connectGen && !this.#connected) {
-				this.#lastError = "Companion bridge handshake timed out.";
-				this.#teardownActiveSocket();
+		this.#handshakeStartedAt = Date.now();
+		this.#abortPendingHandshake = abortThisHandshake;
+		this.#clearHandshakeTimer();
+		handshakeTimer = setTimeout(() => {
+			clearThisHandshakeTimer();
+			settleHandshake({ ok: false, error: HANDSHAKE_TIMEOUT_ERROR });
+			if (gen === this.#connectGen && !this.#connected && !this.#manuallyDisconnected) {
+				this.#lastError = HANDSHAKE_TIMEOUT_ERROR;
+				this.#teardownActiveSocket(WS_CLOSE_TIMEOUT, HANDSHAKE_TIMEOUT_ERROR);
 				this.#emitStatus();
 				this.#scheduleReconnect();
 			}
 		}, this.#connectTimeoutMs);
 		handshakeTimer.unref?.();
+		this.#handshakeTimer = handshakeTimer;
 
 		const proxyUrl = await this.#resolveProxyUrl(connectUrl);
 		if (gen !== this.#connectGen || this.#manuallyDisconnected) {
@@ -1171,9 +1351,9 @@ export class CompanionBridgeClient {
 					this.#connected = false;
 					this.#lastError = errMsg;
 					this.#manuallyDisconnected = true; // Do not spin-reconnect on auth rejection.
+					settleHandshake({ ok: false, error: errMsg });
 					this.#teardownActiveSocket();
 					this.#emitStatus();
-					settleHandshake({ ok: false, error: errMsg });
 					return;
 				}
 				this.#connected = true;
@@ -1201,13 +1381,19 @@ export class CompanionBridgeClient {
 		socket.addEventListener("error", event => {
 			if (gen !== this.#connectGen || this.#socket !== socket) return;
 			const msg = extractErrorText(event) || "Companion bridge WebSocket error.";
-			this.#lastError = msg;
+			if (!this.#connected && isHttpAuthRejectionText(msg)) {
+				sawAuthError = true;
+				this.#lastError = AUTH_REJECTED_ERROR;
+			} else {
+				this.#lastError = msg;
+			}
 			this.#emitStatus();
 		});
 
 		socket.addEventListener("close", event => {
 			if (gen !== this.#connectGen || this.#socket !== socket) return;
 			const wasConnected = this.#connected;
+			clearThisHandshakeTimer();
 			this.#stopTimers();
 			this.#peer?.rejectAll("Companion bridge socket closed");
 			this.#peer = null;
@@ -1215,7 +1401,12 @@ export class CompanionBridgeClient {
 			this.#connected = false;
 
 			const closeCode = typeof event?.code === "number" ? event.code : undefined;
-			if (closeCode === 4001 || closeCode === 4003) {
+			const rawReason = event?.reason?.trim() ?? "";
+			const isAuthRejection =
+				closeCode === WS_CLOSE_AUTH_REJECTED ||
+				closeCode === WS_CLOSE_AUTH_FORBIDDEN ||
+				(!wasConnected && (sawAuthError || isHttpAuthRejectionText(rawReason)));
+			if (isAuthRejection) {
 				this.#lastError = AUTH_REJECTED_ERROR;
 				this.#manuallyDisconnected = true;
 				this.#clearReconnectTimer();
@@ -1224,7 +1415,7 @@ export class CompanionBridgeClient {
 				return;
 			}
 
-			const closeReason = event?.reason?.trim() || (wasConnected ? "Connection lost." : "Unable to connect.");
+			const closeReason = rawReason || (wasConnected ? "Connection lost." : "Unable to connect.");
 			if (!this.#manuallyDisconnected) {
 				this.#lastError = this.#lastError || closeReason;
 			}
@@ -1236,7 +1427,7 @@ export class CompanionBridgeClient {
 		});
 
 		if (!waitForAck) {
-			clearTimeout(handshakeTimer);
+			// Keep handshakeTimer alive so stalled auto-reconnect sockets still time out, close, and retry.
 			return { ok: true };
 		}
 		return handshake.promise;
@@ -1253,10 +1444,24 @@ export class CompanionBridgeClient {
 		});
 
 		peer.registerHandler("activity.digest", async params => {
+			const filteredSources = filterValidHubSources(params.sources);
+			const since = typeof params.since === "string" && params.since.trim() ? params.since.trim() : undefined;
+			if (filteredSources !== undefined && filteredSources.length === 0) {
+				const emptyDigest: ActivityDigest = {
+					generatedAt: new Date().toISOString(),
+					...(since ? { since } : {}),
+					items: [],
+					bySource: {},
+					succeededSources: [],
+					failedSources: [],
+					warnings: [],
+				};
+				return { digest: emptyDigest };
+			}
 			await this.#deps.refreshWorkspaces?.();
 			const digest = await this.#deps.activityHub.digest({
-				...(typeof params.since === "string" && params.since.trim() ? { since: params.since.trim() } : {}),
-				sources: filterValidHubSources(params.sources),
+				...(since ? { since } : {}),
+				sources: filteredSources,
 				...(typeof params.limitPerSource === "number" && Number.isFinite(params.limitPerSource)
 					? { limitPerSource: Math.max(1, Math.min(100, Math.floor(params.limitPerSource))) }
 					: {}),
@@ -1283,9 +1488,12 @@ export class CompanionBridgeClient {
 		});
 
 		peer.registerHandler("activity.health", async params => {
+			const requestedSources = filterValidHubSources(params?.sources);
+			if (requestedSources !== undefined && requestedSources.length === 0) {
+				return [];
+			}
 			await this.#deps.refreshWorkspaces?.();
 			const health = await this.#deps.activityHub.healthCheck();
-			const requestedSources = filterValidHubSources(params?.sources);
 			if (!requestedSources) return health;
 			const requestedSet = new Set<ActivitySourceId>(requestedSources);
 			return health.filter(entry => requestedSet.has(entry.source));
@@ -1361,14 +1569,18 @@ export class CompanionBridgeClient {
 					: "brain(companion-sync): merge remote updates";
 			const remoteMtimes = extractFileMtimes(params);
 			const localEntries = await this.#deps.brainFs.listFiles().catch(() => []);
-			const localMtimeByPath = new Map(localEntries.map(entry => [entry.path, entry.updatedAt]));
+			const localMtimeByPath = new Map(
+				localEntries.map(entry => [normalizeBrainSyncPath(entry.path), entry.updatedAt]),
+			);
 			let applied = false;
 			let headSha: string | null = null;
+			const writtenPaths: string[] = [];
 			if (params.files && typeof params.files === "object") {
-				for (const [relPath, content] of Object.entries(params.files)) {
-					if (typeof content !== "string" || isProtectedSoulPath(relPath)) continue;
+				for (const [rawRelPath, content] of Object.entries(params.files)) {
+					if (typeof content !== "string" || !isAllowedSyncBrainPath(rawRelPath)) continue;
+					const relPath = normalizeBrainSyncPath(rawRelPath);
 					const localMtime = localMtimeByPath.get(relPath);
-					const remoteMtime = remoteMtimes[relPath];
+					const remoteMtime = remoteMtimes[relPath] ?? remoteMtimes[rawRelPath];
 					if (localMtime !== undefined && remoteMtime !== undefined && remoteMtime <= localMtime) {
 						continue;
 					}
@@ -1381,7 +1593,15 @@ export class CompanionBridgeClient {
 						allowProtectedSoul: false,
 					});
 					applied = true;
+					writtenPaths.push(relPath);
 					if (result.commitSha) headSha = result.commitSha;
+				}
+			}
+			if (applied && writtenPaths.length > 0) {
+				try {
+					this.#deps.onBrainUpdated?.(writtenPaths);
+				} catch {
+					// Callback errors must never disrupt companion sync
 				}
 			}
 			return { applied, headSha };
@@ -1473,6 +1693,13 @@ export class CompanionBridgeClient {
 		}
 	}
 
+	#clearHandshakeTimer(): void {
+		if (this.#handshakeTimer) {
+			clearTimeout(this.#handshakeTimer);
+			this.#handshakeTimer = null;
+		}
+	}
+
 	#scheduleReconnect(overrideDelayMs?: number): void {
 		if (this.#manuallyDisconnected || !this.#targetConfig || this.#reconnectTimer) return;
 		let delayMs: number;
@@ -1499,7 +1726,12 @@ export class CompanionBridgeClient {
 	}
 
 	#teardownActiveSocket(closeCode = 1000, closeReason = "Client disconnect"): void {
+		const abort = this.#abortPendingHandshake;
+		this.#abortPendingHandshake = null;
+		this.#handshakeStartedAt = 0;
+		abort?.("Companion bridge socket torn down.");
 		this.#connectGen += 1;
+		this.#clearHandshakeTimer();
 		this.#stopTimers();
 		const peer = this.#peer;
 		const socket = this.#socket;

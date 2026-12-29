@@ -11,7 +11,10 @@ on:
     branches: [main]
     paths:
       - "src/main/bot-host/**"
+      - "src/main/activity-hub/**"
       - "src/main/rpc-bridge.ts"
+      - "src/main/workspace-paths.ts"
+      - "src/main/shell-env.ts"
       - "src/shared/**"
       - "sidecar-source.json"
       - ".github/workflows/bot-host-images.yml"

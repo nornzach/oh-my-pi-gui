@@ -28,12 +28,18 @@ import type {
 import { extractSafeTarEntries, isAllowedAgentSeedPath, parseSafeTarGzBase64 } from "./safe-tar";
 import { mergeMcpJsonStrings } from "./supervisor";
 import {
+	type ApplyAgentSeedOptions,
+	type ApplyAgentSeedResult,
 	BOT_EVENT_FILTER_TYPES,
+	type BotCommandOptions,
+	type BotCommandResult,
 	type BotHostSupervisor,
 	type ExecSession,
 	MAX_FILE_BODY_BYTES,
+	normalizeCommandCallArgs,
 	RequestBodyError,
 	type SupervisorContainer,
+	validateCommandEnv,
 } from "./supervisor-client";
 
 export { ensureAgentDbSchemaVersion, mergeAgentDbCredentials, mergeModelsYamlStrings } from "./agent-seed";
@@ -760,9 +766,24 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 	 * - Merges & sanitizes `mcp.json` using `mergeMcpJsonStrings`.
 	 * - Extracts skills/managed-skills safely with 0600/0700 permissions and zero world-readable temp files.
 	 */
-	async applyAgentSeed(tarGzBase64: string): Promise<void> {
-		const entries = await parseSafeTarGzBase64(tarGzBase64, { allowPath: isAllowedAgentSeedPath });
-		if (entries.length === 0) return;
+	async applyAgentSeed(
+		tarGzBase64: string,
+		_botIds?: readonly string[],
+		options?: ApplyAgentSeedOptions,
+	): Promise<ApplyAgentSeedResult> {
+		const preferSeed = options?.preferSeed === true;
+		const removedProviders = (options?.removedProviders ?? []).map(p => p.trim()).filter(Boolean);
+		const removedCredentialProviders = (options?.removedCredentialProviders ?? []).map(p => p.trim()).filter(Boolean);
+		const removedAuthJsonProviders = (options?.removedAuthJsonProviders ?? []).map(p => p.trim()).filter(Boolean);
+		const entries = tarGzBase64 ? await parseSafeTarGzBase64(tarGzBase64, { allowPath: isAllowedAgentSeedPath }) : [];
+		if (
+			entries.length === 0 &&
+			removedProviders.length === 0 &&
+			removedCredentialProviders.length === 0 &&
+			removedAuthJsonProviders.length === 0
+		) {
+			return { ok: true, seedDirUpdated: false, warnings: [] };
+		}
 		await fs.mkdir(this.#agentDir, { recursive: true, mode: 0o700 });
 		const ompRoot = this.#explicitAgentDir
 			? path.dirname(path.resolve(this.#agentDir))
@@ -783,10 +804,13 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		if (directEntries.length > 0) {
 			await extractSafeTarEntries(directEntries, this.#agentDir, { privateMode: true });
 		}
-		if (agentDbEntry) {
+		if (agentDbEntry || removedCredentialProviders.length > 0) {
 			const dbPath = path.join(this.#agentDir, "agent.db");
 			const existingStat = await fs.lstat(dbPath).catch(() => null);
-			if (!existingStat || (existingStat.isFile() && !existingStat.isSymbolicLink() && existingStat.size === 0)) {
+			if (
+				agentDbEntry &&
+				(!existingStat || (existingStat.isFile() && !existingStat.isSymbolicLink() && existingStat.size === 0))
+			) {
 				await writePrivateFileNoFollow(dbPath, agentDbEntry.content);
 				let seededDb: Database | null = null;
 				try {
@@ -802,21 +826,36 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 						// ignore
 					}
 				}
-			} else if (existingStat.isFile() && !existingStat.isSymbolicLink()) {
-				await mergeAgentDbCredentials(dbPath, agentDbEntry.content);
+			} else if (existingStat?.isFile() && !existingStat.isSymbolicLink() && existingStat.size > 0) {
+				await mergeAgentDbCredentials(dbPath, agentDbEntry ? agentDbEntry.content : null, {
+					preferSeedApiKey: preferSeed,
+					removedCredentialProviders,
+				});
 			}
 		}
-		if (modelsEntry) {
+		if (modelsEntry || removedProviders.length > 0) {
 			const modelsPath = path.join(this.#agentDir, "models.yml");
 			const existingModels = await fs.readFile(modelsPath, "utf8").catch(() => null);
-			const merged = mergeModelsYamlStrings(existingModels, new TextDecoder().decode(modelsEntry.content));
-			await writePrivateFileNoFollow(modelsPath, merged);
+			const seedModelsText = modelsEntry ? new TextDecoder().decode(modelsEntry.content) : "";
+			if (existingModels !== null || seedModelsText.trim()) {
+				const merged = mergeModelsYamlStrings(existingModels, seedModelsText, {
+					preferSeed,
+					removedProviders,
+				});
+				await writePrivateFileNoFollow(modelsPath, merged);
+			}
 		}
-		if (authEntry) {
+		if (authEntry || removedAuthJsonProviders.length > 0) {
 			const authPath = path.join(this.#agentDir, "auth.json");
 			const existingAuth = await fs.readFile(authPath, "utf8").catch(() => null);
-			const merged = mergeAuthJsonStrings(existingAuth, new TextDecoder().decode(authEntry.content));
-			await writePrivateFileNoFollow(authPath, merged);
+			const seedAuthText = authEntry ? new TextDecoder().decode(authEntry.content) : "";
+			if (existingAuth !== null || seedAuthText.trim()) {
+				const merged = mergeAuthJsonStrings(existingAuth, seedAuthText, {
+					preferSeed,
+					removedProviders: removedAuthJsonProviders,
+				});
+				await writePrivateFileNoFollow(authPath, merged);
+			}
 		}
 		if (mcpEntry) {
 			const mcpPath = path.join(this.#agentDir, "mcp.json");
@@ -863,17 +902,21 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 				await writePrivateFileNoFollow(marketplacesPath, merged);
 			}
 		}
+		return { ok: true, seedDirUpdated: true, warnings: [] };
 	}
 
 	async command(
 		botId: string,
 		args: string[],
-		stdin?: string,
-		options?: { timeoutMs?: number },
-	): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+		stdinOrOptions?: string | BotCommandOptions,
+		options?: { timeoutMs?: number; env?: Record<string, string> },
+	): Promise<BotCommandResult> {
 		if (!Array.isArray(args) || args.length === 0) {
 			throw new RequestBodyError("Command args must be a non-empty array.", 400);
 		}
+		const normalized = normalizeCommandCallArgs(stdinOrOptions, options);
+		const validatedEnv = validateCommandEnv(normalized.env);
+		const stdin = normalized.stdin;
 		const { workspaceDir, sessionDir } = await this.#ensureDirs(botId);
 		const isShellWrapper =
 			(args[0] === "sh" || args[0] === "bash" || args[0] === "/bin/sh" || args[0] === "/bin/bash") &&
@@ -911,6 +954,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			detached: process.platform !== "win32",
 			env: {
 				...process.env,
+				...(validatedEnv ?? {}),
 				LANG: process.env.LANG || locale,
 				LC_ALL: locale,
 				OMP_BOT_ID: botId,
@@ -930,7 +974,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			child.stdin.end();
 		}
 
-		const timeoutMs = Math.max(1_000, options?.timeoutMs ?? COMMAND_TIMEOUT_MS);
+		const timeoutMs = Math.max(1_000, normalized.timeoutMs ?? COMMAND_TIMEOUT_MS);
 		const abort = new AbortController();
 		let timedOut = false;
 		const timer = setTimeout(() => {

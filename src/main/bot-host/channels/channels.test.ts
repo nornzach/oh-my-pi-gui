@@ -1483,3 +1483,458 @@ describe("ChannelManager policies, persistence, quiet-hours flush & bounded time
 		expect(seenUrls.some(u => u === "https://proxy.example.local/hook")).toBe(true);
 	});
 });
+
+describe("TelegramChannelAdapter non-blocking dispatch & immediate offset persistence", () => {
+	test("commits offset via onOffsetChange IMMEDIATELY before a slow async onMessage handler finishes", async () => {
+		const events: string[] = [];
+		const offsetPersisted = Promise.withResolvers<number>();
+		const releaseSlowTurn = Promise.withResolvers<void>();
+		const messageStarted = Promise.withResolvers<void>();
+		let pollBatch = 0;
+
+		const { fetchImpl } = createMockFetch(req => {
+			if (req.url.endsWith("/getUpdates")) {
+				pollBatch += 1;
+				if (pollBatch === 1) {
+					return new Response(
+						JSON.stringify({
+							ok: true,
+							result: [
+								{
+									update_id: 900,
+									message: { message_id: 1, chat: { id: 10001 }, from: { id: 500 }, text: "long llm turn" },
+								},
+							],
+						}),
+						{ status: 200 },
+					);
+				}
+				return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
+			}
+			return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+		});
+
+		const adapter = new TelegramChannelAdapter(
+			{
+				id: "tg-immediate-offset",
+				name: "Immediate Offset",
+				kind: "telegram",
+				enabled: true,
+				botToken: "101:TOK",
+				allowedChatIds: ["10001"],
+			},
+			{
+				fetchImpl,
+				stopDrainTimeoutMs: 50,
+				onOffsetChange: offset => {
+					events.push(`offset:${offset}`);
+					offsetPersisted.resolve(offset);
+				},
+				callbacks: {
+					onMessage: async () => {
+						events.push("onMessage:start");
+						messageStarted.resolve();
+						await releaseSlowTurn.promise;
+						events.push("onMessage:end");
+					},
+				},
+			},
+		);
+		cleanups.push(async () => {
+			releaseSlowTurn.resolve();
+			await adapter.stop();
+		});
+
+		await adapter.start();
+		const committedOffset = await offsetPersisted.promise;
+		await messageStarted.promise;
+
+		// Offset MUST already be persisted before onMessage completes (crash mid-turn never replays update 900).
+		expect(committedOffset).toBe(901);
+		expect(adapter.offset).toBe(901);
+		expect(events).toEqual(["offset:901", "onMessage:start"]);
+
+		releaseSlowTurn.resolve();
+		await adapter.stop();
+		expect(events).toEqual(["offset:901", "onMessage:start", "onMessage:end"]);
+	});
+
+	test("runs callback_query approval immediately in parallel without waiting for a slow 500ms onMessage turn", async () => {
+		const messageStarted = Promise.withResolvers<void>();
+		const callbackAnswered = Promise.withResolvers<number>();
+		const slowTurnFinished = Promise.withResolvers<void>();
+		let pollBatch = 0;
+		let callbackPollSentAt = 0;
+		const receivedActions: InboundChannelAction[] = [];
+
+		const { fetchImpl } = createMockFetch(async req => {
+			if (req.url.endsWith("/getUpdates")) {
+				pollBatch += 1;
+				if (pollBatch === 1) {
+					return new Response(
+						JSON.stringify({
+							ok: true,
+							result: [
+								{
+									update_id: 1001,
+									message: {
+										message_id: 1,
+										chat: { id: 10001 },
+										from: { id: 500 },
+										text: "run deep analysis",
+									},
+								},
+							],
+						}),
+						{ status: 200 },
+					);
+				}
+				if (pollBatch === 2) {
+					await messageStarted.promise;
+					callbackPollSentAt = Date.now();
+					return new Response(
+						JSON.stringify({
+							ok: true,
+							result: [
+								{
+									update_id: 1002,
+									callback_query: {
+										id: "cb-live-approve",
+										from: { id: 500 },
+										message: { message_id: 2, chat: { id: 10001 } },
+										data: "approve:live:tool-42",
+									},
+								},
+							],
+						}),
+						{ status: 200 },
+					);
+				}
+				return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
+			}
+			if (req.url.endsWith("/answerCallbackQuery")) {
+				callbackAnswered.resolve(Date.now());
+				return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+			}
+			return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+		});
+
+		let slowMessageDone = false;
+		const adapter = new TelegramChannelAdapter(
+			{
+				id: "tg-nonblocking",
+				name: "Non-Blocking",
+				kind: "telegram",
+				enabled: true,
+				botToken: "202:TOK",
+				allowedChatIds: ["10001"],
+			},
+			{
+				fetchImpl,
+				callbacks: {
+					onMessage: async () => {
+						messageStarted.resolve();
+						await Bun.sleep(500);
+						slowMessageDone = true;
+						slowTurnFinished.resolve();
+					},
+					onAction: action => {
+						receivedActions.push(action);
+						return { ok: true, message: "Live approval granted" };
+					},
+				},
+			},
+		);
+		cleanups.push(() => adapter.stop());
+
+		await adapter.start();
+		const answeredAt = await callbackAnswered.promise;
+		const callbackLatencyMs = answeredAt - callbackPollSentAt;
+
+		// Callback executed and answered immediately while the 500ms onMessage turn is STILL running!
+		expect(slowMessageDone).toBe(false);
+		expect(callbackLatencyMs).toBeLessThan(100);
+		expect(receivedActions).toEqual([
+			{
+				channelId: "tg-nonblocking",
+				kind: "telegram",
+				senderId: "500",
+				chatId: "10001",
+				action: "approve",
+				targetId: "live:tool-42",
+			},
+		]);
+
+		await slowTurnFinished.promise;
+		await adapter.stop();
+	});
+
+	test("serializes messages from the same chatId in strict FIFO order without blocking other chats", async () => {
+		const order: string[] = [];
+		const allDone = Promise.withResolvers<void>();
+		const firstMsgStarted = Promise.withResolvers<void>();
+		const releaseFirstMsg = Promise.withResolvers<void>();
+		const otherChatDone = Promise.withResolvers<void>();
+		let pollBatch = 0;
+
+		const { fetchImpl } = createMockFetch(req => {
+			if (req.url.endsWith("/getUpdates")) {
+				pollBatch += 1;
+				if (pollBatch === 1) {
+					return new Response(
+						JSON.stringify({
+							ok: true,
+							result: [
+								{
+									update_id: 2001,
+									message: { message_id: 1, chat: { id: 10001 }, from: { id: 500 }, text: "chat1-first" },
+								},
+								{
+									update_id: 2002,
+									message: { message_id: 2, chat: { id: 10001 }, from: { id: 500 }, text: "chat1-second" },
+								},
+								{
+									update_id: 2003,
+									message: { message_id: 3, chat: { id: 20002 }, from: { id: 600 }, text: "chat2-parallel" },
+								},
+							],
+						}),
+						{ status: 200 },
+					);
+				}
+				return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
+			}
+			return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+		});
+
+		const adapter = new TelegramChannelAdapter(
+			{
+				id: "tg-fifo",
+				name: "FIFO Per Chat",
+				kind: "telegram",
+				enabled: true,
+				botToken: "303:TOK",
+				allowedChatIds: ["10001", "20002"],
+			},
+			{
+				fetchImpl,
+				callbacks: {
+					onMessage: async msg => {
+						order.push(`start:${msg.text}`);
+						if (msg.text === "chat1-first") {
+							firstMsgStarted.resolve();
+							await releaseFirstMsg.promise;
+						}
+						order.push(`end:${msg.text}`);
+						if (msg.text === "chat2-parallel") {
+							otherChatDone.resolve();
+						}
+						if (msg.text === "chat1-second") {
+							allDone.resolve();
+						}
+					},
+				},
+			},
+		);
+		cleanups.push(async () => {
+			releaseFirstMsg.resolve();
+			await adapter.stop();
+		});
+
+		await adapter.start();
+		await firstMsgStarted.promise;
+		await otherChatDone.promise;
+
+		// Chat 2 finished in parallel while chat 1's second message waited strictly behind chat 1's first message.
+		expect(order).toContain("end:chat2-parallel");
+		expect(order).not.toContain("start:chat1-second");
+
+		releaseFirstMsg.resolve();
+		await allDone.promise;
+		await adapter.stop();
+
+		// Same chatId executed strictly FIFO: first started & ended before second started & ended.
+		expect(order.indexOf("start:chat1-first")).toBeLessThan(order.indexOf("end:chat1-first"));
+		expect(order.indexOf("end:chat1-first")).toBeLessThan(order.indexOf("start:chat1-second"));
+		expect(order.indexOf("start:chat1-second")).toBeLessThan(order.indexOf("end:chat1-second"));
+	});
+
+	test("parses both compact (ap:ok:/ap:no:) and explicit (approve:/reject:) callback payloads including live approval IDs", () => {
+		expect(parseTelegramCallbackData("ap:ok:live:abc-123")).toEqual({
+			action: "approve",
+			targetId: "live:abc-123",
+		});
+		expect(parseTelegramCallbackData("ap:no:live:abc-123")).toEqual({
+			action: "reject",
+			targetId: "live:abc-123",
+		});
+		expect(parseTelegramCallbackData("approve:live:req-999")).toEqual({
+			action: "approve",
+			targetId: "live:req-999",
+		});
+		expect(parseTelegramCallbackData("reject:req-999")).toEqual({
+			action: "reject",
+			targetId: "req-999",
+		});
+		expect(parseTelegramCallbackData("approve:")).toBeNull();
+		expect(parseTelegramCallbackData("reject:   ")).toBeNull();
+	});
+
+	test("sendApproval with explicit chatId sends ONLY to that specific allowed chat and rejects unauthorized chats (P1-4)", async () => {
+		const { fetchImpl, requests } = createMockFetch(
+			() => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 }),
+		);
+
+		const adapter = new TelegramChannelAdapter(
+			{
+				id: "tg-multi",
+				name: "Multi Chat Telegram",
+				kind: "telegram",
+				enabled: true,
+				botToken: "555:TOK",
+				allowedChatIds: ["10001", "20002"],
+			},
+			{ fetchImpl },
+		);
+
+		// 1) Targeted chatId sends ONLY to 20002 (NOT 10001).
+		const targeted = await adapter.sendApproval(makeApproval({ approvalId: "ap-chat-scoped" }), "20002");
+		expect(targeted.ok).toBe(true);
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.json.chat_id).toBe("20002");
+
+		// 2) Unauthorized chatId is rejected without calling Telegram API.
+		const rejected = await adapter.sendApproval(makeApproval({ approvalId: "ap-unauth" }), "99999");
+		expect(rejected.ok).toBe(false);
+		expect(rejected.error).toContain("allowedChatIds");
+		expect(requests).toHaveLength(1);
+
+		// 3) Omitted chatId broadcasts to all allowedChatIds.
+		const broadcast = await adapter.sendApproval(makeApproval({ approvalId: "ap-broadcast" }));
+		expect(broadcast.ok).toBe(true);
+		expect(requests.slice(1).map(r => r.json.chat_id)).toEqual(["10001", "20002"]);
+
+		// 4) ChannelManager forwards chatId on direct dispatch AND preserves chatId across Quiet Hours queue + flush.
+		let currentTime = new Date("2026-12-27T15:30:00.000Z"); // 23:30 Asia/Shanghai (inside Quiet Hours)
+		const savedStates: ChannelManagerPersistedState[] = [];
+		requests.length = 0;
+
+		const manager = new ChannelManager({
+			fetchImpl,
+			now: () => currentTime,
+			statePersistence: {
+				load: () => savedStates.at(-1) ?? null,
+				save: state => {
+					savedStates.push(state);
+				},
+			},
+		});
+		cleanups.push(() => manager.dispose());
+
+		await manager.configure([
+			{
+				id: "tg-multi",
+				name: "Multi Chat Telegram",
+				kind: "telegram",
+				enabled: true,
+				botToken: "555:TOK",
+				allowedChatIds: ["10001", "20002"],
+				quietHours: { start: "23:00", end: "08:00", timeZone: "Asia/Shanghai" },
+			},
+		]);
+
+		// Interactive approval bypasses Quiet Hours and targets only chatId 10001.
+		const directRes = await manager.dispatchApproval(makeApproval({ approvalId: "ap-mgr-direct" }), {
+			channelId: "tg-multi",
+			chatId: "10001",
+		});
+		expect(directRes[0]?.ok).toBe(true);
+		expect(requests.filter(r => r.url.endsWith("/sendMessage")).map(r => r.json.chat_id)).toEqual(["10001"]);
+
+		// Background approval during Quiet Hours queues with chatId 20002 persisted.
+		const queuedRes = await manager.dispatchApproval(makeApproval({ approvalId: "ap-mgr-queued" }), {
+			channelId: "tg-multi",
+			chatId: "20002",
+			isBackground: true,
+		});
+		expect(queuedRes[0]?.suppressed).toBe("quiet_hours");
+		expect(savedStates.at(-1)?.queuedApprovals[0]?.chatId).toBe("20002");
+
+		// After Quiet Hours end, flushing delivers ONLY to chatId 20002.
+		requests.length = 0;
+		currentTime = new Date("2026-12-28T00:30:00.000Z"); // 08:30 Asia/Shanghai
+		const flushed = await manager.flushQueuedBriefings();
+		expect(flushed).toHaveLength(1);
+		expect(flushed[0]?.ok).toBe(true);
+		expect(requests.filter(r => r.url.endsWith("/sendMessage")).map(r => r.json.chat_id)).toEqual(["20002"]);
+	});
+
+	test("bails out of queued #chatQueues messages immediately on stop() without invoking onMessage (P1-4)", async () => {
+		const firstStarted = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const handledTexts: string[] = [];
+		let pollCount = 0;
+
+		const { fetchImpl } = createMockFetch(req => {
+			if (req.url.endsWith("/getUpdates")) {
+				pollCount += 1;
+				if (pollCount === 1) {
+					return new Response(
+						JSON.stringify({
+							ok: true,
+							result: [
+								{
+									update_id: 901,
+									message: { message_id: 1, chat: { id: 10001 }, from: { id: 1 }, text: "msg-1" },
+								},
+								{
+									update_id: 902,
+									message: { message_id: 2, chat: { id: 10001 }, from: { id: 1 }, text: "msg-2-should-skip" },
+								},
+							],
+						}),
+						{ status: 200 },
+					);
+				}
+				return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
+			}
+			return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+		});
+
+		const adapter = new TelegramChannelAdapter(
+			{
+				id: "tg-stop-guard",
+				name: "Stop Guard",
+				kind: "telegram",
+				enabled: true,
+				botToken: "666:TOK",
+				allowedChatIds: ["10001"],
+			},
+			{
+				fetchImpl,
+				callbacks: {
+					onMessage: async msg => {
+						handledTexts.push(msg.text);
+						if (msg.text === "msg-1") {
+							firstStarted.resolve();
+							await releaseFirst.promise;
+						}
+					},
+				},
+			},
+		);
+		cleanups.push(async () => {
+			releaseFirst.resolve();
+			await adapter.stop();
+		});
+
+		await adapter.start();
+		await firstStarted.promise;
+
+		const stopPromise = adapter.stop();
+		releaseFirst.resolve();
+		await stopPromise;
+
+		expect(handledTexts).toEqual(["msg-1"]);
+	});
+});

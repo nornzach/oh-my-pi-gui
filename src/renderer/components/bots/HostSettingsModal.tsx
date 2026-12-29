@@ -44,6 +44,7 @@ import type {
 	MessagingChannelKind,
 	RemoteHostBackend,
 	SavedRemoteHost,
+	UpdateSavedRemoteHostPatch,
 } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -129,7 +130,8 @@ async function probeHostHealth(item: SavedRemoteHost, signal: AbortSignal): Prom
 				if (data.ok === false) continue;
 				const backend =
 					data.hostBackend === "native" || data.hostBackend === "docker" ? data.hostBackend : undefined;
-				const hostVersion = typeof data.hostVersion === "string" ? data.hostVersion : undefined;
+				const hostVersion =
+					typeof data.hostVersion === "string" && data.hostVersion.trim() ? data.hostVersion.trim() : undefined;
 				const appVersion =
 					typeof data.appVersion === "string" && data.appVersion.trim() ? data.appVersion.trim() : undefined;
 				const gitCommit =
@@ -189,8 +191,9 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 	const loadChannelStatuses = useBotHostStore(s => s.loadChannelStatuses);
 	const testMessagingChannel = useBotHostStore(s => s.testMessagingChannel);
 	const loadCompanionNodes = useBotHostStore(s => s.loadCompanionNodes);
+	const refreshCompanionLocalStatus = useBotHostStore(s => s.refreshCompanionLocalStatus);
 	const linkCompanionToSavedHost = useBotHostStore(s => s.linkCompanionToSavedHost);
-	const connectCompanionBridge = useBotHostStore(s => s.connectCompanionBridge);
+	const disconnectCompanionBridge = useBotHostStore(s => s.disconnectCompanionBridge);
 	const dockerStatus = useBotHostStore(s => s.dockerStatus);
 	const dockerStarting = useBotHostStore(s => s.dockerStarting);
 	const remoteDeploying = useBotHostStore(s => s.remoteDeploying);
@@ -199,15 +202,18 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 	const remoteUpgradingHostId = useBotHostStore(s => s.remoteUpgradingHostId);
 	const switchingHostId = useBotHostStore(s => s.switchingHostId);
 	const migratingToRemote = useBotHostStore(s => s.migratingToRemote);
+	const syncingModelCatalog = useBotHostStore(s => s.syncingModelCatalog);
 	const switchHostMode = useBotHostStore(s => s.switchHostMode);
 	const connect = useBotHostStore(s => s.connect);
 	const loadSavedRemoteHosts = useBotHostStore(s => s.loadSavedRemoteHosts);
+	const updateSavedRemoteHost = useBotHostStore(s => s.updateSavedRemoteHost);
 	const connectSavedRemoteHost = useBotHostStore(s => s.connectSavedRemoteHost);
 	const cancelHostSwitch = useBotHostStore(s => s.cancelHostSwitch);
 	const removeSavedRemoteHost = useBotHostStore(s => s.removeSavedRemoteHost);
 	const upgradeRemoteHost = useBotHostStore(s => s.upgradeRemoteHost);
 	const cancelRemoteUpgrade = useBotHostStore(s => s.cancelRemoteUpgrade);
 	const syncLocalBotsToRemote = useBotHostStore(s => s.syncLocalBotsToRemote);
+	const syncModelCatalogToRemote = useBotHostStore(s => s.syncModelCatalogToRemote);
 	const disconnect = useBotHostStore(s => s.disconnect);
 	const reconnectNow = useBotHostStore(s => s.reconnectNow);
 	const refreshDockerStatus = useBotHostStore(s => s.refreshDockerStatus);
@@ -227,7 +233,7 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 	const [removeHostTarget, setRemoveHostTarget] = useState<{ id: string; name: string } | null>(null);
 	const [removingHost, setRemovingHost] = useState(false);
 	const [error, setError] = useState<string | null>(null);
-	const [notice, setNotice] = useState<string | null>(null);
+	const [notice, setNotice] = useState<{ message: string; warnings?: string[] } | null>(null);
 	const [dockerPanelOpen, setDockerPanelOpen] = useState(false);
 	const [dockerChecking, setDockerChecking] = useState(false);
 	const [dockerStopping, setDockerStopping] = useState(false);
@@ -277,37 +283,68 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 	const modalSessionRef = useRef(0);
 	const upgradeCancelledRef = useRef(false);
 	const healthProbeAbortRef = useRef<AbortController | null>(null);
+	const lastPersistedProbeSigRef = useRef<Record<string, string>>({});
 	const prevConnUrlRef = useRef<string | null>(connection?.baseUrl ?? null);
 
-	const runHostHealthProbes = useCallback((hosts: SavedRemoteHost[]) => {
-		healthProbeAbortRef.current?.abort();
-		if (hosts.length === 0 || typeof fetch !== "function" || typeof AbortController === "undefined") {
-			setHostHealthById({});
-			setProbingHosts(false);
-			return;
-		}
-		const controller = new AbortController();
-		healthProbeAbortRef.current = controller;
-		setProbingHosts(true);
-		setHostHealthById(prev => {
-			const next: Record<string, SavedHostHealthProbe> = {};
-			for (const h of hosts) {
-				next[h.id] = prev[h.id] ?? { state: "checking" };
-			}
-			return next;
-		});
-		void Promise.all(
-			hosts.map(async h => {
-				const result = await probeHostHealth(h, controller.signal);
-				if (controller.signal.aborted) return;
-				setHostHealthById(prev => ({ ...prev, [h.id]: result }));
-			}),
-		).finally(() => {
-			if (healthProbeAbortRef.current === controller) {
+	const runHostHealthProbes = useCallback(
+		(hosts: SavedRemoteHost[]) => {
+			healthProbeAbortRef.current?.abort();
+			if (hosts.length === 0 || typeof fetch !== "function" || typeof AbortController === "undefined") {
+				setHostHealthById({});
 				setProbingHosts(false);
+				return;
 			}
-		});
-	}, []);
+			const controller = new AbortController();
+			healthProbeAbortRef.current = controller;
+			setProbingHosts(true);
+			setHostHealthById(prev => {
+				const next: Record<string, SavedHostHealthProbe> = {};
+				for (const h of hosts) {
+					next[h.id] = prev[h.id] ?? { state: "checking" };
+				}
+				return next;
+			});
+			void Promise.all(
+				hosts.map(async h => {
+					const result = await probeHostHealth(h, controller.signal);
+					if (controller.signal.aborted) return;
+					setHostHealthById(prev => ({ ...prev, [h.id]: result }));
+					if (result.state === "online") {
+						const latest = useBotHostStore.getState().savedRemoteHosts.find(entry => entry.id === h.id) ?? h;
+						const patch: UpdateSavedRemoteHostPatch = {};
+						if (result.backend && latest.backend !== result.backend) {
+							patch.backend = result.backend;
+						}
+						if (result.hostVersion && latest.hostVersion !== result.hostVersion) {
+							patch.hostVersion = result.hostVersion;
+						}
+						if (result.appVersion && latest.appVersion !== result.appVersion) {
+							patch.appVersion = result.appVersion;
+						}
+						if (result.gitCommit && latest.gitCommit !== result.gitCommit) {
+							patch.gitCommit = result.gitCommit;
+						}
+						if (Object.keys(patch).length > 0) {
+							const sig = JSON.stringify(patch);
+							if (lastPersistedProbeSigRef.current[h.id] !== sig) {
+								lastPersistedProbeSigRef.current[h.id] = sig;
+								void updateSavedRemoteHost(h.id, patch).catch(() => {
+									if (lastPersistedProbeSigRef.current[h.id] === sig) {
+										delete lastPersistedProbeSigRef.current[h.id];
+									}
+								});
+							}
+						}
+					}
+				}),
+			).finally(() => {
+				if (healthProbeAbortRef.current === controller) {
+					setProbingHosts(false);
+				}
+			});
+		},
+		[updateSavedRemoteHost],
+	);
 
 	useEffect(() => {
 		return () => {
@@ -354,6 +391,7 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 			upgradeCancelledRef.current = false;
 			healthProbeAbortRef.current?.abort();
 			healthProbeAbortRef.current = null;
+			lastPersistedProbeSigRef.current = {};
 			setProbingHosts(false);
 			setPairingBusy(false);
 			setConnectingHostId(null);
@@ -396,9 +434,13 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 	}, [open, loadSavedRemoteHosts, runHostHealthProbes]);
 
 	useEffect(() => {
-		if (!open || hostMode !== "local" || savedRemoteHosts.length === 0) return;
-		void loadCompanionNodes().catch(() => undefined);
-	}, [open, hostMode, savedRemoteHosts.length, loadCompanionNodes]);
+		if (!open) return;
+		if (hostMode === "local") {
+			void loadCompanionNodes().catch(() => undefined);
+		} else {
+			void refreshCompanionLocalStatus().catch(() => undefined);
+		}
+	}, [open, hostMode, loadCompanionNodes, refreshCompanionLocalStatus]);
 
 	useEffect(() => {
 		if (savedRemoteHosts.length === 0) {
@@ -472,7 +514,7 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 		const res = await upgradeRemoteHost(resolved?.id);
 		if (sessionId !== modalSessionRef.current) return;
 		if (res.ok) {
-			setNotice(res.message);
+			setNotice({ message: res.message });
 			runHostHealthProbes(useBotHostStore.getState().savedRemoteHosts);
 			return;
 		}
@@ -529,6 +571,26 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 		}
 	};
 
+	const handleSyncModelCatalog = async () => {
+		const sessionId = modalSessionRef.current;
+		setError(null);
+		setNotice(null);
+		try {
+			const res = await syncModelCatalogToRemote({ force: true });
+			if (sessionId !== modalSessionRef.current) return;
+			if (res) {
+				const summary = res.modelsDeferred
+					? t("bots.modelSync.syncedDeferred")
+					: t("bots.modelSync.done", { count: String(res.modelsCount) });
+				const warnings = (res.warnings ?? []).map(w => w.trim()).filter(Boolean);
+				setNotice({ message: summary, ...(warnings.length > 0 ? { warnings } : {}) });
+			}
+		} catch (err) {
+			if (sessionId !== modalSessionRef.current) return;
+			setError(botErrorMessage(err));
+		}
+	};
+
 	const handleCopyPairing = () => {
 		if (!activePairingCode) return;
 		if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
@@ -550,6 +612,7 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 	const isRemoteSelected = hostMode === "remote" && connection !== null;
 	const isRemoteConnected = isRemoteSelected && connectionState === "connected";
 	const canSyncMigration = hasHostCapability("migration-import");
+	const canSyncModelCatalog = hasHostCapability("model-catalog-sync");
 	const activeUpgradeEval = evaluateHostUpgradeStatus({
 		targetAppVersion: desktopAppVersion,
 		remoteAppVersion: hostAppVersion,
@@ -676,14 +739,11 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 		setCompanionFeedback(null);
 		setError(null);
 		try {
-			await connectCompanionBridge({
-				disconnect: true,
-				enabled: false,
-				remoteUrl: null,
-				token: null,
-			});
+			await disconnectCompanionBridge();
 			if (sessionId !== modalSessionRef.current) return;
-			await loadCompanionNodes().catch(() => undefined);
+			if (hostMode === "local") {
+				await loadCompanionNodes().catch(() => undefined);
+			}
 		} catch (err) {
 			if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
 		} finally {
@@ -992,13 +1052,33 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 				<div className="flex flex-col gap-3">
 					{error && <BotActionError message={error} onDismiss={() => setError(null)} />}
 					{notice && (
-						<div className="flex items-center justify-between gap-2 rounded-xl border border-(--omp-success)/40 bg-(--omp-success-dim) px-3 py-2 text-omp-xxs text-(--omp-text)">
-							<span>{notice}</span>
+						<div
+							data-host-settings-notice=""
+							className={cx(
+								"flex items-start justify-between gap-2 rounded-xl border px-3 py-2 text-omp-xxs text-(--omp-text)",
+								notice.warnings && notice.warnings.length > 0
+									? "border-(--omp-warning)/40 bg-(--omp-warning-dim)"
+									: "border-(--omp-success)/40 bg-(--omp-success-dim)",
+							)}
+						>
+							<div className="min-w-0 flex-1 space-y-1">
+								<div>{notice.message}</div>
+								{notice.warnings && notice.warnings.length > 0 && (
+									<ul
+										data-host-settings-notice-warnings=""
+										className="list-disc space-y-0.5 pl-4 text-(--omp-text-secondary)"
+									>
+										{notice.warnings.map((w, idx) => (
+											<li key={`${idx}-${w}`}>{w}</li>
+										))}
+									</ul>
+								)}
+							</div>
 							<button
 								type="button"
 								aria-label={t("common.close")}
 								onClick={() => setNotice(null)}
-								className="text-(--omp-muted) hover:text-(--omp-text)"
+								className="shrink-0 text-(--omp-muted) hover:text-(--omp-text)"
 							>
 								×
 							</button>
@@ -1303,6 +1383,18 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 										</span>
 									)}
 									<div className="flex items-center gap-2.5">
+										{isRemoteConnected && canSyncModelCatalog && (
+											<button
+												type="button"
+												data-sync-models-btn=""
+												disabled={syncingModelCatalog || remoteActionBusy}
+												onClick={() => void handleSyncModelCatalog()}
+												className="inline-flex items-center gap-1 text-(--omp-text-secondary) hover:text-(--omp-text) disabled:opacity-50"
+											>
+												<RefreshCw size={11} className={syncingModelCatalog ? "animate-spin" : undefined} />
+												{syncingModelCatalog ? t("bots.modelSync.syncing") : t("bots.modelSync.action")}
+											</button>
+										)}
 										{!isRemoteConnected && connectionState !== "connecting" && (
 											<button
 												type="button"
@@ -1653,6 +1745,23 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 														</span>
 													)}
 													<div className="flex items-center gap-2.5">
+														{isActive && canSyncModelCatalog && (
+															<button
+																type="button"
+																data-sync-models-btn=""
+																disabled={syncingModelCatalog || remoteActionBusy}
+																onClick={() => void handleSyncModelCatalog()}
+																className="inline-flex items-center gap-1 text-(--omp-text-secondary) hover:text-(--omp-text) disabled:opacity-50"
+															>
+																<RefreshCw
+																	size={11}
+																	className={syncingModelCatalog ? "animate-spin" : undefined}
+																/>
+																{syncingModelCatalog
+																	? t("bots.modelSync.syncing")
+																	: t("bots.modelSync.action")}
+															</button>
+														)}
 														{!isActive && connectionState !== "connecting" && (
 															<button
 																type="button"
@@ -1961,93 +2070,153 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 						<p className="leading-snug text-(--omp-muted)">{t("bots.executive.autonomyModeHint")}</p>
 					</div>
 
-					{/* 5. Compact 1-line Companion Bridge row (Local mode when saved remote hosts exist) */}
-					{hostMode === "local" && savedRemoteHosts.length > 0 && (
-						<div
-							data-host-companion-bridge=""
-							className="flex flex-col gap-1.5 rounded-xl border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-2 text-omp-xxs"
-						>
-							<div className="flex flex-wrap items-center justify-between gap-2">
-								<div className="flex min-w-0 flex-1 items-center gap-1.5">
-									<span
-										aria-hidden="true"
-										className={cx(
-											"size-1.5 shrink-0 rounded-full",
-											companionLocalStatus?.connected ? "bg-(--omp-success)" : "bg-(--omp-dim)",
-										)}
-									/>
-									<span className="truncate text-(--omp-text-secondary)">
-										{companionLocalStatus?.connected
-											? t("bots.executive.companion.linked", {
-													url: companionLocalStatus.remoteUrl || "",
-												})
-											: t("bots.hostSettings.companionBridgeHint")}
-									</span>
-								</div>
-								<div className="flex shrink-0 items-center gap-1.5">
-									{savedRemoteHosts.length > 1 && (
-										<select
-											aria-label={t("bots.executive.companion.selectHost")}
-											data-companion-saved-host-select=""
-											disabled={linkingCompanion}
-											value={selectedCompanionHostId}
-											onChange={event => setSelectedCompanionHostId(event.target.value)}
-											className="h-7 max-w-[150px] rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-1.5 text-omp-xxs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none"
+					{/* 5. Compact Companion Bridge row (always visible whenever configured/connected/reconnecting/error, or in Local mode with saved hosts) */}
+					{(() => {
+						const companionRemoteUrl = companionLocalStatus?.remoteUrl?.trim() || null;
+						const hasConfiguredCompanion = Boolean(companionRemoteUrl);
+						const showLocalLinkControls = hostMode === "local" && savedRemoteHosts.length > 0;
+						if (!hasConfiguredCompanion && !showLocalLinkControls) return null;
+						const companionState: "connected" | "reconnecting" | "error" | "idle" = !hasConfiguredCompanion
+							? "idle"
+							: companionLocalStatus?.connected
+								? "connected"
+								: companionLocalStatus?.error?.trim()
+									? "error"
+									: "reconnecting";
+						const statusBadgeLabel =
+							companionState === "connected"
+								? t("bots.executive.companion.statusConnected")
+								: companionState === "reconnecting"
+									? t("bots.executive.companion.statusReconnecting")
+									: companionState === "error"
+										? t("bots.executive.companion.statusError")
+										: null;
+						return (
+							<div
+								data-host-companion-bridge=""
+								data-companion-state={companionState}
+								className="flex flex-col gap-1.5 rounded-xl border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-2 text-omp-xxs"
+							>
+								<div className="flex flex-wrap items-center justify-between gap-2">
+									<div className="flex min-w-0 flex-1 items-center gap-1.5">
+										<span
+											aria-hidden="true"
+											className={cx(
+												"size-1.5 shrink-0 rounded-full",
+												companionState === "connected"
+													? "bg-(--omp-success)"
+													: companionState === "reconnecting"
+														? "animate-pulse bg-(--omp-warning)"
+														: companionState === "error"
+															? "bg-(--omp-error)"
+															: "bg-(--omp-dim)",
+											)}
+										/>
+										<span
+											title={companionRemoteUrl ?? undefined}
+											className="truncate text-(--omp-text-secondary)"
 										>
-											{savedRemoteHosts.map(host => (
-												<option key={host.id} value={host.id}>
-													{host.name}
-												</option>
-											))}
-										</select>
-									)}
-									<Button
-										type="button"
-										size="sm"
-										variant="secondary"
-										data-companion-link-btn=""
-										disabled={linkingCompanion || !selectedCompanionHostId}
-										onClick={() => void handleLinkCompanion()}
+											{companionState === "connected"
+												? t("bots.executive.companion.linked", {
+														url: companionRemoteUrl || "",
+													})
+												: hasConfiguredCompanion
+													? t("bots.executive.companion.bridgeTarget", {
+															url: companionRemoteUrl || "",
+														})
+													: t("bots.hostSettings.companionBridgeHint")}
+										</span>
+										{statusBadgeLabel && (
+											<span
+												data-companion-status-badge={companionState}
+												className={cx(
+													"shrink-0 rounded-full px-1.5 py-0.5 text-omp-xxs font-medium",
+													companionState === "connected"
+														? "bg-(--omp-success-dim) text-(--omp-success)"
+														: companionState === "reconnecting"
+															? "bg-(--omp-warning-dim) text-(--omp-warning)"
+															: "bg-(--omp-error-dim) text-(--omp-error)",
+												)}
+											>
+												{statusBadgeLabel}
+											</span>
+										)}
+									</div>
+									<div className="flex shrink-0 items-center gap-1.5">
+										{showLocalLinkControls && savedRemoteHosts.length > 1 && (
+											<select
+												aria-label={t("bots.executive.companion.selectHost")}
+												data-companion-saved-host-select=""
+												disabled={linkingCompanion}
+												value={selectedCompanionHostId}
+												onChange={event => setSelectedCompanionHostId(event.target.value)}
+												className="h-7 max-w-[150px] rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-1.5 text-omp-xxs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none"
+											>
+												{savedRemoteHosts.map(host => (
+													<option key={host.id} value={host.id}>
+														{host.name}
+													</option>
+												))}
+											</select>
+										)}
+										{showLocalLinkControls && (
+											<Button
+												type="button"
+												size="sm"
+												variant="secondary"
+												data-companion-link-btn=""
+												disabled={linkingCompanion || !selectedCompanionHostId}
+												onClick={() => void handleLinkCompanion()}
+											>
+												{linkingCompanion ? (
+													<Spinner size="sm" className="mr-1" />
+												) : (
+													<Link2 size={11} className="mr-1" />
+												)}
+												{linkingCompanion
+													? t("bots.executive.companion.linking")
+													: t("bots.executive.companion.linkHost")}
+											</Button>
+										)}
+										{hasConfiguredCompanion && (
+											<Button
+												type="button"
+												size="sm"
+												variant="ghost"
+												data-companion-disconnect-btn=""
+												disabled={disconnectingCompanion}
+												onClick={() => void handleDisconnectCompanion()}
+											>
+												<Unplug size={11} className="mr-1" />
+												{t("bots.executive.companion.disconnect")}
+											</Button>
+										)}
+									</div>
+								</div>
+								{companionState === "error" && companionLocalStatus?.error && (
+									<div
+										data-companion-error=""
+										className="truncate rounded-md bg-(--omp-error-dim) px-2 py-1 text-omp-xxs text-(--omp-error)"
 									>
-										{linkingCompanion ? (
-											<Spinner size="sm" className="mr-1" />
-										) : (
-											<Link2 size={11} className="mr-1" />
+										{companionLocalStatus.error}
+									</div>
+								)}
+								{companionFeedback && (
+									<div
+										data-companion-feedback={companionFeedback.ok ? "ok" : "error"}
+										className={cx(
+											"rounded-md px-2 py-1 text-omp-xxs",
+											companionFeedback.ok
+												? "bg-(--omp-success-dim) text-(--omp-success)"
+												: "bg-(--omp-error-dim) text-(--omp-error)",
 										)}
-										{linkingCompanion
-											? t("bots.executive.companion.linking")
-											: t("bots.executive.companion.linkHost")}
-									</Button>
-									{companionLocalStatus?.connected && (
-										<Button
-											type="button"
-											size="sm"
-											variant="ghost"
-											data-companion-disconnect-btn=""
-											disabled={disconnectingCompanion}
-											onClick={() => void handleDisconnectCompanion()}
-										>
-											<Unplug size={11} className="mr-1" />
-											{t("bots.executive.companion.disconnect")}
-										</Button>
-									)}
-								</div>
+									>
+										{companionFeedback.message}
+									</div>
+								)}
 							</div>
-							{companionFeedback && (
-								<div
-									data-companion-feedback={companionFeedback.ok ? "ok" : "error"}
-									className={cx(
-										"rounded-md px-2 py-1 text-omp-xxs",
-										companionFeedback.ok
-											? "bg-(--omp-success-dim) text-(--omp-success)"
-											: "bg-(--omp-error-dim) text-(--omp-error)",
-									)}
-								>
-									{companionFeedback.message}
-								</div>
-							)}
-						</div>
-					)}
+						);
+					})()}
 
 					{/* 6. Collapsed-by-default Optional External Messaging Channels (Telegram / Feishu / Discord / Slack / Webhook) */}
 					<div

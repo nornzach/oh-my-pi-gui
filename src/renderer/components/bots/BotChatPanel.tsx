@@ -116,7 +116,7 @@ import { formatRiskReasonLabel, friendlyToolProgressLabel } from "./delegation-f
 import { RoutineProposalCard } from "./RoutineProposalCard";
 import { ToolRunGroup, WorkingDots } from "./ToolRunGroup";
 
-export type BotDrawerTab = "computer" | "routines" | "activity" | "settings";
+export type BotDrawerTab = "computer" | "routines" | "activity" | "autonomy" | "settings";
 
 export interface BotChatPanelProps {
 	bot: BotProfile;

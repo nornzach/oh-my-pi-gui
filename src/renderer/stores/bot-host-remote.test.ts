@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { useBotHostStore } from "./bot-host";
+import type { BotGroup, BotGroupMessage, BotGroupSession } from "../../shared/bot-protocol";
+import { countGroupUnreadMessages, shouldCountGroupMessageUnread, useBotHostStore } from "./bot-host";
+import { useUiStore } from "./ui";
 
 const initialState = useBotHostStore.getState();
 const originalFetch = globalThis.fetch;
@@ -102,7 +104,7 @@ describe("bot-host store remote upgrade & migration flows", () => {
 		expect(res.ok).toBe(true);
 		expect(deploySpy).toHaveBeenCalledWith(
 			expect.objectContaining({ host: "203.0.113.10", username: "ubuntu", port: 2222, backend: "docker" }),
-			{ name: "Production VPS", replaceSavedHostId: "h-vps" },
+			{ name: "Production VPS", replaceSavedHostId: "h-vps", connectAfterDeploy: true },
 		);
 	});
 
@@ -1080,6 +1082,1701 @@ describe("bot-host store remote upgrade & migration flows", () => {
 			);
 		} finally {
 			vi.useRealTimers();
+			(globalThis as Record<string, unknown>).window = origWindow;
+		}
+	});
+
+	it("supports loadRemoteModels(refresh), hash-deduped syncModelCatalogToRemote, and models.updated WS invalidation", async () => {
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		const origWebSocket = globalThis.WebSocket;
+		const storage = new Map<string, string>();
+		const origLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+		(globalThis as Record<string, unknown>).localStorage = {
+			getItem: (k: string) => storage.get(k) ?? null,
+			setItem: (k: string, v: string) => storage.set(k, v),
+			removeItem: (k: string) => storage.delete(k),
+		};
+
+		let currentHash = "hash-v1";
+		const exportModelAuthSeed = vi.fn(async () => ({
+			base64: "H4sIAAAAAAAAA0tJTQEAo0F5jAQAAAA=",
+			hash: currentHash,
+			warnings: [],
+			skippedSealedProviders: [],
+		}));
+		const refreshLocalModels = vi.fn(async () => ({ refreshed: 1, deferred: 0 }));
+
+		const wsHandlers: Record<string, Array<(ev: unknown) => void>> = {};
+		class FakeWebSocket {
+			addEventListener(type: string, fn: (ev: unknown) => void) {
+				wsHandlers[type] = wsHandlers[type] ?? [];
+				wsHandlers[type]!.push(fn);
+			}
+			close() {}
+		}
+		(globalThis as Record<string, unknown>).WebSocket = FakeWebSocket;
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					exportModelAuthSeed,
+					refreshLocalModels,
+				},
+			},
+		};
+
+		try {
+			const fetchedUrls: string[] = [];
+			const syncPayloads: Array<Record<string, unknown>> = [];
+			globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				const url = String(input);
+				fetchedUrls.push(url);
+				if (url.endsWith("/api/agent-seed/sync")) {
+					syncPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+					return new Response(
+						JSON.stringify({
+							ok: true,
+							applied: true,
+							modelsCount: 1,
+							models: [{ id: "gpt-5.4", provider: "my-proxy", name: "GPT-5.4" }],
+							warnings: [],
+						}),
+						{ status: 200 },
+					);
+				}
+				if (url.includes("/api/models")) {
+					return new Response(
+						JSON.stringify({
+							models: [{ id: "refreshed-model", provider: "my-proxy", name: "Refreshed" }],
+						}),
+						{ status: 200 },
+					);
+				}
+				if (url.endsWith("/api/events")) {
+					return new Response(JSON.stringify({ ticket: "ws-t1" }), { status: 200 });
+				}
+				return new Response(
+					JSON.stringify({
+						bots: [],
+						routines: [],
+						runs: [],
+						approvals: [],
+						audit: [],
+						capabilities: ["model-catalog-sync"],
+					}),
+					{ status: 200 },
+				);
+			}) as unknown as typeof fetch;
+
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: "http://100.90.162.47:18780", token: "tok" },
+				hostCapabilities: ["smart-auto", "model-catalog-sync"],
+			});
+
+			// 1. loadRemoteModels with refresh: true passes ?botId=...&refresh=1.
+			const refreshed = await useBotHostStore.getState().loadRemoteModels("b1", { refresh: true });
+			expect(fetchedUrls).toContain("http://100.90.162.47:18780/api/models?botId=b1&refresh=1");
+			expect(refreshed.map(m => m.id)).toEqual(["refreshed-model"]);
+
+			// 2. First syncModelCatalogToRemote posts to /api/agent-seed/sync and updates remoteModels.
+			const sync1 = await useBotHostStore.getState().syncModelCatalogToRemote({ silent: true });
+			expect(sync1?.ok).toBe(true);
+			expect(syncPayloads).toHaveLength(1);
+			expect(useBotHostStore.getState().remoteModels.map(m => m.id)).toEqual(["gpt-5.4"]);
+
+			// 3. Second silent call with unchanged hash is a 0-request no-op!
+			const sync2 = await useBotHostStore.getState().syncModelCatalogToRemote({ silent: true });
+			expect(sync2).toBeNull();
+			expect(syncPayloads).toHaveLength(1);
+
+			// 4. notifyLocalModelsChanged after hash change refreshes local bots AND syncs remote with removedProviders!
+			currentHash = "hash-v2";
+			await useBotHostStore.getState().notifyLocalModelsChanged({
+				reason: "provider-deleted",
+				removedProviders: ["old-proxy"],
+			});
+			expect(refreshLocalModels).toHaveBeenCalledTimes(1);
+			expect(syncPayloads).toHaveLength(2);
+			expect(syncPayloads[1]?.removedProviders).toEqual(["old-proxy"]);
+
+			// 5. Self-triggered models.updated (reason: "seed-sync") right after syncModelCatalogToRemote is skipped
+			//    to avoid double-refresh storms, whereas non-self updates still trigger /api/models?refresh=1.
+			await useBotHostStore.getState().reconnectNow();
+			for (const h of wsHandlers.open ?? []) h({});
+			fetchedUrls.length = 0;
+			for (const h of wsHandlers.message ?? []) {
+				h({ data: JSON.stringify({ type: "models.updated", at: Date.now(), reason: "seed-sync", seq: 99 }) });
+			}
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(fetchedUrls.some(u => u.includes("/api/models?refresh=1"))).toBe(false);
+
+			for (const h of wsHandlers.message ?? []) {
+				h({ data: JSON.stringify({ type: "models.updated", at: Date.now(), reason: "manual", seq: 100 }) });
+			}
+			await vi.waitFor(() => {
+				expect(fetchedUrls.some(u => u.includes("/api/models?refresh=1"))).toBe(true);
+			});
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = origWindow;
+			(globalThis as Record<string, unknown>).localStorage = origLocalStorage;
+			globalThis.WebSocket = origWebSocket;
+		}
+	});
+
+	it("tracks manifest diffs & pending removals across offline/multi-host deletions, respects skipLocalRefresh, dedupes in-flight sync, and handles modelsDeferred", async () => {
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		const origWebSocket = globalThis.WebSocket;
+		const origLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+		const storage = new Map<string, string>();
+		(globalThis as Record<string, unknown>).localStorage = {
+			getItem: (k: string) => storage.get(k) ?? null,
+			setItem: (k: string, v: string) => storage.set(k, v),
+			removeItem: (k: string) => storage.delete(k),
+		};
+
+		let seedSnapshot: {
+			base64: string | null;
+			hash: string;
+			warnings: string[];
+			skippedSealedProviders: string[];
+			customProviders: string[];
+			credentialProviders: string[];
+			authJsonProviders: string[];
+		} = {
+			base64: "H4sIAAAAAAAAA0tJTQEAo0F5jAQAAAA=",
+			hash: "manifest-h1",
+			warnings: [],
+			skippedSealedProviders: [],
+			customProviders: ["proxy-a", "proxy-b"],
+			credentialProviders: ["anthropic", "openai"],
+			authJsonProviders: ["google"],
+		};
+		const exportModelAuthSeed = vi.fn(async () => seedSnapshot);
+		const refreshLocalModels = vi.fn(async () => ({ refreshed: 1, deferred: 0 }));
+
+		const wsHandlers: Record<string, Array<(ev: unknown) => void>> = {};
+		class FakeWebSocket {
+			addEventListener(type: string, fn: (ev: unknown) => void) {
+				wsHandlers[type] = wsHandlers[type] ?? [];
+				wsHandlers[type]!.push(fn);
+			}
+			close() {}
+		}
+		(globalThis as Record<string, unknown>).WebSocket = FakeWebSocket;
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					exportModelAuthSeed,
+					refreshLocalModels,
+				},
+			},
+		};
+
+		const syncPayloads: Array<Record<string, unknown>> = [];
+		const fetchedUrls: string[] = [];
+		let returnDeferred = false;
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			fetchedUrls.push(url);
+			if (url.endsWith("/api/agent-seed/sync")) {
+				syncPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+				return new Response(
+					JSON.stringify(
+						returnDeferred
+							? {
+									ok: true,
+									applied: true,
+									modelsCount: 0,
+									modelsDeferred: true,
+									warnings: [],
+								}
+							: {
+									ok: true,
+									applied: true,
+									modelsCount: 2,
+									models: [{ id: "m1", provider: "proxy-b" }],
+									warnings: [],
+								},
+					),
+					{ status: 200 },
+				);
+			}
+			if (url.endsWith("/api/events")) {
+				return new Response(JSON.stringify({ ticket: "t-def" }), { status: 200 });
+			}
+			return new Response(
+				JSON.stringify({
+					bots: [],
+					routines: [],
+					runs: [],
+					approvals: [],
+					audit: [],
+					capabilities: ["model-catalog-sync"],
+				}),
+				{ status: 200 },
+			);
+		}) as unknown as typeof fetch;
+
+		try {
+			const hostUrl = "http://100.88.1.2:18780";
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: hostUrl, token: "tok" },
+				hostCapabilities: ["smart-auto", "model-catalog-sync"],
+				savedRemoteHosts: [
+					{ id: "h-a", name: "Host A", baseUrl: hostUrl, lastConnectedAt: 2 },
+					{ id: "h-b", name: "Host B", baseUrl: "http://100.88.1.3:18780", lastConnectedAt: 1 },
+				],
+			});
+
+			// 1. Initial sync writes per-host manifest.
+			await useBotHostStore.getState().syncModelCatalogToRemote({ silent: true });
+			expect(syncPayloads).toHaveLength(1);
+			expect(storage.get(`omp.botHost.modelSyncManifest.v1:${hostUrl}`)).toContain("proxy-a");
+
+			// 2. While offline in local mode, delete proxy-a and logout anthropic with skipLocalRefresh: true.
+			useBotHostStore.setState({
+				hostMode: "local",
+				connection: null,
+				connected: true,
+				connectionState: "connected",
+			});
+			await useBotHostStore.getState().notifyLocalModelsChanged({
+				reason: "credentials",
+				removedProviders: ["proxy-a"],
+				removedCredentialProviders: ["anthropic"],
+				skipLocalRefresh: true,
+			});
+			expect(refreshLocalModels).not.toHaveBeenCalled();
+			expect(storage.get(`omp.botHost.pendingModelRemovals.v1:${hostUrl}`)).toContain("anthropic");
+			expect(storage.get("omp.botHost.pendingModelRemovals.v1:http://100.88.1.3:18780")).toContain("proxy-a");
+
+			// 3. Reconnect to Host A after auth.json google was also removed offline and base64 is null.
+			seedSnapshot = {
+				base64: null,
+				hash: "manifest-h2",
+				warnings: [],
+				skippedSealedProviders: [],
+				customProviders: ["proxy-b"],
+				credentialProviders: ["openai"],
+				authJsonProviders: [],
+			};
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: hostUrl, token: "tok" },
+				hostCapabilities: ["smart-auto", "model-catalog-sync"],
+			});
+
+			// Cross-window in-flight dedupe skips duplicate POST when same hash is already in flight.
+			storage.set(
+				`omp.botHost.modelSyncInFlight.v1:${hostUrl}`,
+				JSON.stringify({ hash: "manifest-h2", at: Date.now() }),
+			);
+			const skipped = await useBotHostStore.getState().syncModelCatalogToRemote({ silent: true });
+			expect(skipped).toBeNull();
+			expect(syncPayloads).toHaveLength(1);
+			storage.delete(`omp.botHost.modelSyncInFlight.v1:${hostUrl}`);
+
+			// Now sync proceeds even with base64: null and sends all explicit + pending + manifest-diff removals.
+			returnDeferred = true;
+			fetchedUrls.length = 0;
+			const deferredRes = await useBotHostStore.getState().syncModelCatalogToRemote({ silent: true });
+			expect(deferredRes?.modelsDeferred).toBe(true);
+			expect(syncPayloads).toHaveLength(2);
+			expect(syncPayloads[1]?.agentSeedTarGzBase64).toBeNull();
+			expect(syncPayloads[1]?.removedProviders).toEqual(["proxy-a"]);
+			expect(syncPayloads[1]?.removedCredentialProviders).toEqual(["anthropic"]);
+			expect(syncPayloads[1]?.removedAuthJsonProviders).toEqual(["google"]);
+			expect(storage.get(`omp.botHost.pendingModelRemovals.v1:${hostUrl}`)).toBeUndefined();
+			expect(storage.get(`omp.botHost.modelSyncInFlight.v1:${hostUrl}`)).toBeUndefined();
+
+			// modelsDeferred: true keeps remoteModelsLoaded=false and does NOT hammer /api/models?refresh=1.
+			expect(useBotHostStore.getState().remoteModelsLoaded).toBe(false);
+			expect(fetchedUrls.some(u => u.includes("/api/models"))).toBe(false);
+
+			// Self-echoed models.updated (seed-sync) right after deferred sync also does NOT cold-boot /api/models.
+			await useBotHostStore.getState().reconnectNow();
+			for (const h of wsHandlers.open ?? []) h({});
+			fetchedUrls.length = 0;
+			for (const h of wsHandlers.message ?? []) {
+				h({ data: JSON.stringify({ type: "models.updated", at: Date.now(), reason: "seed-sync", seq: 201 }) });
+			}
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(fetchedUrls.some(u => u.includes("/api/models?refresh=1"))).toBe(false);
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = origWindow;
+			(globalThis as Record<string, unknown>).localStorage = origLocalStorage;
+			globalThis.WebSocket = origWebSocket;
+		}
+	});
+
+	it("aborts upgrade polling immediately on upgradeStatus failed (with or without SSH fallback) and keeps active host untouched when SSH-upgrading a non-active host", async () => {
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		vi.useFakeTimers();
+		try {
+			// Case 1: No SSH creds + upgradeStatus.status === "failed" -> fails immediately without waiting 180s.
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: "http://100.77.0.1:18780", token: "tok-1" },
+				hostCapabilities: ["smart-auto", "host-upgrade"],
+				savedRemoteHosts: [
+					{ id: "h-no-ssh", name: "No SSH", baseUrl: "http://100.77.0.1:18780", lastConnectedAt: 2 },
+				],
+			});
+			let healthPolls = 0;
+			globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+				const url = String(input);
+				if (url.endsWith("/health")) {
+					healthPolls += 1;
+					return new Response(
+						JSON.stringify({
+							ok: true,
+							bootId: "boot-same",
+							...(healthPolls >= 2
+								? { upgradeStatus: { status: "failed", error: "git pull failed: network error" } }
+								: { upgradeStatus: { status: "idle" } }),
+						}),
+						{ status: 200 },
+					);
+				}
+				return new Response(JSON.stringify({ ok: true, status: "restarting", message: "Restarting" }), {
+					status: 200,
+				});
+			}) as unknown as typeof fetch;
+
+			const failPromise = useBotHostStore.getState().upgradeRemoteHost("h-no-ssh");
+			await vi.advanceTimersByTimeAsync(3_000);
+			const failRes = await failPromise;
+			expect(failRes).toEqual({
+				ok: false,
+				status: "failed",
+				message: "git pull failed: network error",
+			});
+			expect(healthPolls).toBe(2);
+
+			// Case 2: With saved SSH creds + upgradeStatus.status === "failed" -> immediately falls back to SSH.
+			const deploySpy = vi.fn(async () => ({
+				hostUrl: "http://100.77.0.2:18780",
+				pairingCode: "AA11BB",
+				exposureMode: "direct" as const,
+				backend: "native" as const,
+			}));
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: "http://100.77.0.2:18780", token: "tok-2" },
+				hostCapabilities: ["smart-auto", "host-upgrade"],
+				savedRemoteHosts: [
+					{
+						id: "h-with-ssh",
+						name: "With SSH",
+						baseUrl: "http://100.77.0.2:18780",
+						sshHost: "100.77.0.2",
+						sshUser: "zach",
+						lastConnectedAt: 2,
+					},
+				],
+				deployRemoteHost: deploySpy,
+			});
+			healthPolls = 0;
+			const fallbackPromise = useBotHostStore.getState().upgradeRemoteHost("h-with-ssh");
+			await vi.advanceTimersByTimeAsync(3_000);
+			const fallbackRes = await fallbackPromise;
+			expect(fallbackRes.ok).toBe(true);
+			expect(deploySpy).toHaveBeenCalledWith(
+				expect.objectContaining({ host: "100.77.0.2", username: "zach" }),
+				expect.objectContaining({ replaceSavedHostId: "h-with-ssh", connectAfterDeploy: true }),
+			);
+
+			// Case 3: Non-active saved host SSH upgrade passes connectAfterDeploy: false and deployRemoteHost
+			//         does NOT call connect() or hijack the active local/primary host!
+			const connectSpy = vi.fn(async () => {});
+			const updateSavedHost = vi.fn(async (id: string, patch: Record<string, unknown>) =>
+				useBotHostStore.getState().savedRemoteHosts.map(h => (h.id === id ? { ...h, ...patch } : h)),
+			);
+			const deployRemote = vi.fn(async () => ({
+				hostUrl: "http://100.77.0.9:18780",
+				pairingCode: "ZZ99YY",
+				exposureMode: "direct" as const,
+				backend: "native" as const,
+			}));
+			(globalThis as Record<string, unknown>).window = {
+				omp: {
+					botHost: {
+						updateSavedHost,
+						selectSavedHost: vi.fn(async () => null),
+					},
+					bots: {
+						deployRemote,
+					},
+				},
+			};
+			globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+				const url = String(input);
+				if (url === "http://100.77.0.9:18780/health") {
+					return new Response(
+						JSON.stringify({
+							ok: true,
+							hostBackend: "native",
+							hostVersion: "2",
+							appVersion: "1.11.0",
+							gitCommit: "abc1234",
+						}),
+						{ status: 200 },
+					);
+				}
+				throw new Error(`unexpected fetch ${url}`);
+			}) as unknown as typeof fetch;
+
+			useBotHostStore.setState({
+				hostMode: "local",
+				connected: true,
+				connectionState: "connected",
+				connection: null,
+				savedRemoteHosts: [
+					{
+						id: "h-secondary-ssh",
+						name: "Secondary Box",
+						baseUrl: "http://100.77.0.9:18780",
+						sshHost: "100.77.0.9",
+						sshUser: "zach",
+						sshPort: 22,
+						backend: "native",
+						hostVersion: "2",
+						appVersion: "1.10.0",
+						lastConnectedAt: 1,
+					},
+				],
+				deployRemoteHost: initialState.deployRemoteHost,
+				connect: connectSpy,
+			});
+
+			const nonActiveRes = await useBotHostStore.getState().upgradeRemoteHost("h-secondary-ssh");
+			expect(nonActiveRes.ok).toBe(true);
+			expect(deployRemote).toHaveBeenCalledTimes(1);
+			expect(connectSpy).not.toHaveBeenCalled();
+			expect(useBotHostStore.getState().hostMode).toBe("local");
+			expect(useBotHostStore.getState().connection).toBeNull();
+			expect(updateSavedHost).toHaveBeenCalledWith(
+				"h-secondary-ssh",
+				expect.objectContaining({
+					backend: "native",
+					hostVersion: "2",
+					appVersion: "1.11.0",
+					gitCommit: "abc1234",
+				}),
+			);
+		} finally {
+			vi.useRealTimers();
+			(globalThis as Record<string, unknown>).window = origWindow;
+		}
+	});
+
+	it("keeps group unread counts identical between live group.message.created and post-refresh loadGroupMessages (P1-21)", async () => {
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		const origUiState = useUiStore.getState();
+		const listeners = new Set<(event: unknown) => void>();
+		const emitLocalEvent = (event: unknown) => {
+			for (const listener of listeners) listener(event);
+		};
+		const markRead = vi.fn(async () => {});
+
+		const activeGroup: BotGroup = {
+			id: "grp-parity",
+			name: "Parity Room",
+			notice: "",
+			memberIds: ["b-chief", "b-ops"],
+			adminBotId: "b-chief",
+			mode: "everyone",
+			workDir: null,
+			createdAt: 100,
+			updatedAt: 100,
+		};
+		const archivedGroup: BotGroup = {
+			...activeGroup,
+			id: "grp-archived",
+			name: "Archived Room",
+			archived: true,
+		};
+
+		const makeMsg = (overrides: Partial<BotGroupMessage>): BotGroupMessage => ({
+			id: "gm-default",
+			groupId: activeGroup.id,
+			runId: "run-1",
+			senderKind: "bot",
+			senderBotId: "b-ops",
+			content: "Update ready",
+			mentions: [],
+			intent: "visible",
+			createdAt: 1_500,
+			...overrides,
+		});
+
+		const serverMessages: BotGroupMessage[] = [
+			makeMsg({ id: "gm-old-read", content: "Already read reply", createdAt: 900 }),
+			makeMsg({
+				id: "gm-user",
+				senderKind: "user",
+				senderBotId: null,
+				runId: null,
+				content: "Status?",
+				createdAt: 1_100,
+			}),
+			makeMsg({
+				id: "gm-system",
+				senderKind: "system",
+				senderBotId: null,
+				runId: null,
+				content: "Member joined",
+				createdAt: 1_200,
+			}),
+			makeMsg({ id: "gm-stub", content: "...", createdAt: 1_300 }),
+			makeMsg({ id: "gm-bot-1", content: "First real reply", createdAt: 1_400 }),
+			makeMsg({ id: "gm-bot-2", content: "Second real reply", createdAt: 1_500 }),
+		];
+
+		// 1. Pure helper unit checks.
+		expect(shouldCountGroupMessageUnread(serverMessages[0]!, 1_000)).toBe(false);
+		expect(shouldCountGroupMessageUnread(serverMessages[1]!, 1_000)).toBe(false);
+		expect(shouldCountGroupMessageUnread(serverMessages[2]!, 1_000)).toBe(false);
+		expect(shouldCountGroupMessageUnread(serverMessages[3]!, 1_000)).toBe(false);
+		expect(shouldCountGroupMessageUnread(serverMessages[4]!, 1_000)).toBe(true);
+		expect(countGroupUnreadMessages(serverMessages, 1_000)).toBe(2);
+
+		let remoteMessagesResponse = serverMessages;
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => ({
+						bots: [
+							{
+								id: "b-chief",
+								name: "Chief",
+								avatar: "CH",
+								instructions: "",
+								model: "",
+								engine: "omp",
+								status: "ready",
+								isMain: true,
+								createdAt: 1,
+								updatedAt: 1,
+							},
+							{
+								id: "b-ops",
+								name: "Ops",
+								avatar: "OP",
+								instructions: "",
+								model: "",
+								engine: "omp",
+								status: "ready",
+								createdAt: 1,
+								updatedAt: 1,
+							},
+						],
+						groups: [activeGroup, archivedGroup],
+						routines: [],
+						routineProposals: [],
+						runs: [],
+						approvals: [],
+						audit: [],
+						targetSummaries: {
+							"group:grp-parity": {
+								lastMessageAt: 900,
+								lastPreview: "Already read reply",
+								unreadCount: 0,
+								lastReadAt: 1_000,
+							},
+							"group:grp-archived": {
+								lastMessageAt: 900,
+								lastPreview: "Old",
+								unreadCount: 0,
+								lastReadAt: 1_000,
+							},
+						},
+					})),
+					loadMessages: vi.fn(async () => []),
+					loadGroupMessages: vi.fn(async (gid: string) => (gid === activeGroup.id ? remoteMessagesResponse : [])),
+					markRead,
+					dockerStatus: vi.fn(async () => ({
+						available: false,
+						running: false,
+						runtime: null,
+						hostUrl: null,
+						pairingCode: null,
+						imageReady: false,
+						error: null,
+					})),
+					onEvent: (cb: (event: unknown) => void) => {
+						listeners.add(cb);
+						return () => listeners.delete(cb);
+					},
+				},
+			},
+		};
+
+		try {
+			useUiStore.setState({ botsOpen: false, notifications: false });
+			await useBotHostStore.getState().switchHostMode("local");
+
+			// 2. Emit all live messages while Bots overlay is closed (even if group is activeTarget).
+			useBotHostStore.setState({ activeTarget: { kind: "group", id: activeGroup.id } });
+			for (const msg of serverMessages) {
+				emitLocalEvent({ type: "group.message.created", message: msg });
+			}
+			// Also emit into archived group: must remain unread 0.
+			emitLocalEvent({
+				type: "group.message.created",
+				message: makeMsg({ id: "gm-arch-1", groupId: archivedGroup.id, content: "Ignored", createdAt: 2_000 }),
+			});
+
+			const liveUnread = useBotHostStore.getState().unreadCounts["group:grp-parity"];
+			expect(liveUnread).toBe(2);
+			expect(useBotHostStore.getState().targetSummaries["group:grp-parity"]?.unreadCount).toBe(2);
+			expect(useBotHostStore.getState().unreadCounts["group:grp-archived"]).toBeUndefined();
+
+			// 3. Refresh via loadGroupMessages while still not actively viewed -> exact 100% parity (still 2).
+			await useBotHostStore.getState().loadGroupMessages(activeGroup.id);
+			expect(useBotHostStore.getState().unreadCounts["group:grp-parity"]).toBe(liveUnread);
+			expect(useBotHostStore.getState().targetSummaries["group:grp-parity"]?.unreadCount).toBe(liveUnread);
+
+			// 4. Async roundtable: 2 mid-session inputs + concluded session + synthesis => live unread +1 (total 3),
+			//    and post-refresh loadGroupMessages ALSO computes 3 (not 5!).
+			const session: BotGroupSession = {
+				id: "sess-parity-1",
+				groupId: activeGroup.id,
+				groupName: activeGroup.name,
+				topic: "Failover plan",
+				status: "running",
+				currentRound: 1,
+				maxRounds: 2,
+				participantIds: ["b-chief", "b-ops"],
+				activeSpeakerIds: ["b-ops"],
+				passedByRound: {},
+				humanIntervened: false,
+				syncWithOrigin: false,
+				initiatedByBotId: "b-chief",
+				originRunId: null,
+				conclusionSummary: null,
+				startedAt: 1_600,
+				endedAt: null,
+			};
+			emitLocalEvent({ type: "group.session.updated", session });
+			const r1Msg = makeMsg({
+				id: "gm-rt-1",
+				content: "Round 1 input",
+				sessionId: session.id,
+				round: 1,
+				stance: "input",
+				createdAt: 1_650,
+			});
+			const r2Msg = makeMsg({
+				id: "gm-rt-2",
+				content: "Round 2 critique",
+				sessionId: session.id,
+				round: 2,
+				stance: "critique",
+				createdAt: 1_700,
+			});
+			emitLocalEvent({ type: "group.message.created", message: r1Msg });
+			emitLocalEvent({ type: "group.message.created", message: r2Msg });
+			expect(useBotHostStore.getState().unreadCounts["group:grp-parity"]).toBe(2);
+
+			emitLocalEvent({
+				type: "group.session.updated",
+				session: { ...session, status: "concluded", activeSpeakerIds: [], endedAt: 1_800 },
+			});
+			const synthMsg = makeMsg({
+				id: "gm-rt-synth",
+				senderBotId: "b-chief",
+				content: "Final consensus",
+				sessionId: session.id,
+				round: 2,
+				stance: "synthesis",
+				createdAt: 1_850,
+			});
+			emitLocalEvent({ type: "group.message.created", message: synthMsg });
+			expect(useBotHostStore.getState().unreadCounts["group:grp-parity"]).toBe(3);
+
+			remoteMessagesResponse = [...serverMessages, r1Msg, r2Msg, synthMsg];
+			await useBotHostStore.getState().loadGroupMessages(activeGroup.id);
+			expect(useBotHostStore.getState().unreadCounts["group:grp-parity"]).toBe(3);
+			expect(useBotHostStore.getState().targetSummaries["group:grp-parity"]?.unreadCount).toBe(3);
+
+			// 5. Actively viewing the group clears unread, advances lastReadAt, and persists markRead
+			//    symmetrically on both live messages and loadGroupMessages with remote-clock-ahead timestamps.
+			useUiStore.setState({ botsOpen: true });
+			markRead.mockClear();
+			useBotHostStore.getState().clearActiveUnread();
+			expect(useBotHostStore.getState().unreadCounts["group:grp-parity"]).toBeUndefined();
+			expect(markRead).toHaveBeenCalledWith("group:grp-parity", expect.any(Number));
+
+			const futureTs = Date.now() + 60_000;
+			markRead.mockClear();
+			emitLocalEvent({
+				type: "group.message.created",
+				message: makeMsg({ id: "gm-live-view", content: "Live while viewing", createdAt: futureTs }),
+			});
+			expect(useBotHostStore.getState().unreadCounts["group:grp-parity"]).toBeUndefined();
+			expect(useBotHostStore.getState().targetSummaries["group:grp-parity"]?.lastReadAt).toBe(futureTs);
+			expect(markRead).toHaveBeenCalledWith("group:grp-parity", futureTs);
+
+			const furtherFutureTs = futureTs + 5_000;
+			markRead.mockClear();
+			remoteMessagesResponse = [
+				...remoteMessagesResponse,
+				makeMsg({ id: "gm-live-view", content: "Live while viewing", createdAt: futureTs }),
+				makeMsg({ id: "gm-loaded-ahead", content: "Clock-ahead reply", createdAt: furtherFutureTs }),
+			];
+			await useBotHostStore.getState().loadGroupMessages(activeGroup.id);
+			expect(useBotHostStore.getState().unreadCounts["group:grp-parity"]).toBeUndefined();
+			expect(useBotHostStore.getState().targetSummaries["group:grp-parity"]?.lastReadAt).toBe(furtherFutureTs);
+			expect(markRead).toHaveBeenCalledWith("group:grp-parity", furtherFutureTs);
+		} finally {
+			useBotHostStore.getState().disconnect();
+			useUiStore.setState(origUiState, true);
+			(globalThis as Record<string, unknown>).window = origWindow;
+		}
+	});
+
+	it("disconnects matching companion bridge when deleting a saved remote host or disconnecting (P1-21)", async () => {
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		const connectCompanionBridge = vi.fn(async () => ({
+			connected: false,
+			remoteUrl: null,
+			nodeId: "mac-local",
+			lastSyncAt: null,
+			error: null,
+		}));
+		const getCompanionStatus = vi.fn(async () => ({
+			connected: false,
+			remoteUrl: "wss://reconnecting.example.com/api/companion-bridge",
+			nodeId: "mac-local",
+			lastSyncAt: null,
+			error: "Unable to connect.",
+		}));
+		const removeSavedHost = vi.fn(async (id: string) =>
+			useBotHostStore.getState().savedRemoteHosts.filter(h => h.id !== id),
+		);
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				botHost: {
+					removeSavedHost,
+					clearConnection: vi.fn(async () => {}),
+				},
+				bots: {
+					connectCompanionBridge,
+					getCompanionStatus,
+				},
+			},
+		};
+
+		try {
+			// Case 1: Deleting a non-matching host does NOT disconnect companion bridge.
+			useBotHostStore.setState({
+				hostMode: "local",
+				savedRemoteHosts: [
+					{ id: "h-other", name: "Other Box", baseUrl: "https://other.example.com", lastConnectedAt: 1 },
+					{ id: "h-linked", name: "Linked Box", baseUrl: "https://linked.example.com", lastConnectedAt: 2 },
+					{
+						id: "h-reconnecting",
+						name: "Reconnecting Box",
+						baseUrl: "https://reconnecting.example.com",
+						lastConnectedAt: 3,
+					},
+				],
+				companionLocalStatus: {
+					connected: true,
+					remoteUrl: "https://linked.example.com",
+					nodeId: "mac-local",
+					lastSyncAt: null,
+					error: null,
+				},
+			});
+
+			await useBotHostStore.getState().removeSavedRemoteHost("h-other");
+			expect(connectCompanionBridge).not.toHaveBeenCalled();
+
+			// Case 2: Deleting a host matching companionLocalStatus.remoteUrl disconnects bridge & clears remoteUrl.
+			await useBotHostStore.getState().removeSavedRemoteHost("h-linked");
+			expect(connectCompanionBridge).toHaveBeenCalledTimes(1);
+			expect(connectCompanionBridge).toHaveBeenCalledWith(
+				expect.objectContaining({ disconnect: true, enabled: false, remoteUrl: null }),
+			);
+			expect(useBotHostStore.getState().companionLocalStatus?.remoteUrl).toBeNull();
+
+			// Case 3: Even when companionLocalStatus is null in renderer memory, removeSavedRemoteHost probes
+			//         getCompanionStatus() and disconnects matching wss://.../api/companion-bridge URLs!
+			connectCompanionBridge.mockClear();
+			useBotHostStore.setState({ companionLocalStatus: null });
+			await useBotHostStore.getState().removeSavedRemoteHost("h-reconnecting");
+			expect(getCompanionStatus).toHaveBeenCalledTimes(1);
+			expect(connectCompanionBridge).toHaveBeenCalledTimes(1);
+			expect(connectCompanionBridge).toHaveBeenCalledWith(expect.objectContaining({ disconnect: true }));
+
+			// Case 4: disconnect() on active remote connection matching companionLocalStatus also disconnects bridge.
+			connectCompanionBridge.mockClear();
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connection: { baseUrl: "https://active.example.com", token: "tok" },
+				companionLocalStatus: {
+					connected: true,
+					remoteUrl: "https://active.example.com",
+					nodeId: "mac-local",
+					lastSyncAt: null,
+					error: null,
+				},
+			});
+			useBotHostStore.getState().disconnect();
+			await vi.waitFor(() => {
+				expect(connectCompanionBridge).toHaveBeenCalledWith(expect.objectContaining({ disconnect: true }));
+			});
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = origWindow;
+		}
+	});
+
+	it("never wipes remote credentials for skippedSealedProviders or transient undefined export arrays, and carries them forward in manifest (P0-1)", async () => {
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		const origLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+		const storage = new Map<string, string>();
+		(globalThis as Record<string, unknown>).localStorage = {
+			getItem: (k: string) => storage.get(k) ?? null,
+			setItem: (k: string, v: string) => storage.set(k, v),
+			removeItem: (k: string) => storage.delete(k),
+		};
+
+		let seedSnapshot: {
+			base64: string | null;
+			hash: string;
+			warnings: string[];
+			skippedSealedProviders: string[];
+			customProviders?: string[];
+			credentialProviders?: string[];
+			authJsonProviders?: string[];
+		} = {
+			base64: "H4sIAAAAAAAAA0tJTQEAo0F5jAQAAAA=",
+			hash: "p0-h1",
+			warnings: [],
+			skippedSealedProviders: [],
+			customProviders: ["proxy-a", "proxy-b"],
+			credentialProviders: ["anthropic", "openai"],
+			authJsonProviders: ["google"],
+		};
+		const exportModelAuthSeed = vi.fn(async () => seedSnapshot);
+		const syncPayloads: Array<Record<string, unknown>> = [];
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					exportModelAuthSeed,
+				},
+			},
+		};
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith("/api/agent-seed/sync")) {
+				syncPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+				return new Response(
+					JSON.stringify({
+						ok: true,
+						applied: true,
+						modelsCount: 2,
+						models: [{ id: "m1", provider: "openai" }],
+						warnings: [],
+					}),
+					{ status: 200 },
+				);
+			}
+			throw new Error(`unexpected fetch ${url}`);
+		}) as unknown as typeof fetch;
+
+		try {
+			const hostUrl = "http://100.88.5.1:18780";
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: hostUrl, token: "tok" },
+				hostCapabilities: ["smart-auto", "model-catalog-sync"],
+			});
+
+			// Pass 1: healthy sync establishes baseline manifest.
+			await useBotHostStore.getState().syncModelCatalogToRemote({ silent: true });
+			expect(syncPayloads).toHaveLength(1);
+
+			// Pass 2: anthropic is temporarily sealed AND customProviders/authJsonProviders are undefined (transient read failure).
+			// Also seed a stale pending credential removal for anthropic to verify sealed providers are not wiped unless explicitly requested.
+			storage.set(
+				`omp.botHost.pendingModelRemovals.v1:${hostUrl}`,
+				JSON.stringify({ providers: [], credentialProviders: ["anthropic"] }),
+			);
+			seedSnapshot = {
+				base64: "H4sIAAAAAAAAA0tJTQEAo0F5jAQBBBB=",
+				hash: "p0-h2",
+				warnings: ["Skipped sealed provider: anthropic"],
+				skippedSealedProviders: ["anthropic"],
+				customProviders: undefined,
+				credentialProviders: ["openai"],
+				authJsonProviders: undefined,
+			};
+			const res2 = await useBotHostStore.getState().syncModelCatalogToRemote({ silent: true });
+			expect(res2?.ok).toBe(true);
+			expect(syncPayloads).toHaveLength(2);
+			expect(syncPayloads[1]?.removedProviders).toBeUndefined();
+			expect(syncPayloads[1]?.removedCredentialProviders).toBeUndefined();
+			expect(syncPayloads[1]?.removedAuthJsonProviders).toBeUndefined();
+
+			// Saved manifest MUST carry forward customProviders, authJsonProviders, AND the sealed anthropic credential!
+			const savedManifest2 = JSON.parse(storage.get(`omp.botHost.modelSyncManifest.v1:${hostUrl}`) ?? "{}") as {
+				customProviders: string[];
+				credentialProviders: string[];
+				authJsonProviders: string[];
+			};
+			expect(savedManifest2.customProviders).toEqual(["proxy-a", "proxy-b"]);
+			expect(savedManifest2.credentialProviders).toEqual(["openai", "anthropic"]);
+			expect(savedManifest2.authJsonProviders).toEqual(["google"]);
+
+			// Pass 3: explicit options.removedCredentialProviders STILL removes a sealed provider when explicitly requested.
+			seedSnapshot = {
+				...seedSnapshot,
+				hash: "p0-h3",
+			};
+			await useBotHostStore.getState().syncModelCatalogToRemote({
+				removedCredentialProviders: ["anthropic"],
+				silent: true,
+			});
+			expect(syncPayloads).toHaveLength(3);
+			expect(syncPayloads[2]?.removedCredentialProviders).toEqual(["anthropic"]);
+			const savedManifest3 = JSON.parse(storage.get(`omp.botHost.modelSyncManifest.v1:${hostUrl}`) ?? "{}") as {
+				credentialProviders: string[];
+			};
+			expect(savedManifest3.credentialProviders).toEqual(["openai"]);
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = origWindow;
+			(globalThis as Record<string, unknown>).localStorage = origLocalStorage;
+		}
+	});
+
+	it("coalesces concurrent syncModelCatalogToRemote edits serially and preserves mid-flight pending removals (P1-3)", async () => {
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		const origLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+		const storage = new Map<string, string>();
+		(globalThis as Record<string, unknown>).localStorage = {
+			getItem: (k: string) => storage.get(k) ?? null,
+			setItem: (k: string, v: string) => storage.set(k, v),
+			removeItem: (k: string) => storage.delete(k),
+		};
+
+		let exportCount = 0;
+		const exportModelAuthSeed = vi.fn(async () => {
+			exportCount += 1;
+			return exportCount === 1
+				? {
+						base64: "seed-v1",
+						hash: "coal-h1",
+						warnings: [],
+						skippedSealedProviders: [],
+						customProviders: ["keep-p", "midflight-p"],
+						credentialProviders: ["openai", "cred-3"],
+						authJsonProviders: [],
+					}
+				: {
+						base64: "seed-v2",
+						hash: "coal-h2",
+						warnings: [],
+						skippedSealedProviders: [],
+						customProviders: ["keep-p"],
+						credentialProviders: ["openai"],
+						authJsonProviders: [],
+					};
+		});
+
+		const post1Gate = Promise.withResolvers<Response>();
+		const post2Gate = Promise.withResolvers<Response>();
+		const syncPayloads: Array<Record<string, unknown>> = [];
+		let pendingAfterPost1BeforePost2: string | undefined;
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					exportModelAuthSeed,
+				},
+			},
+		};
+		const hostUrl = "http://100.88.5.2:18780";
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith("/api/agent-seed/sync")) {
+				syncPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+				if (syncPayloads.length === 1) return post1Gate.promise;
+				pendingAfterPost1BeforePost2 = storage.get(`omp.botHost.pendingModelRemovals.v1:${hostUrl}`);
+				return post2Gate.promise;
+			}
+			throw new Error(`unexpected fetch ${url}`);
+		}) as unknown as typeof fetch;
+
+		try {
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: hostUrl, token: "tok" },
+				hostCapabilities: ["smart-auto", "model-catalog-sync"],
+				savedRemoteHosts: [{ id: "h-coal", name: "Coal Host", baseUrl: hostUrl, lastConnectedAt: 1 }],
+			});
+			storage.set(
+				`omp.botHost.pendingModelRemovals.v1:${hostUrl}`,
+				JSON.stringify({ providers: ["old-p1"], credentialProviders: [] }),
+			);
+
+			// Start Pass #1.
+			const p1 = useBotHostStore.getState().syncModelCatalogToRemote({ silent: true });
+			await vi.waitFor(() => {
+				expect(syncPayloads).toHaveLength(1);
+			});
+			expect(useBotHostStore.getState().syncingModelCatalog).toBe(true);
+			expect(syncPayloads[0]?.removedProviders).toEqual(["old-p1"]);
+
+			// While Pass #1 is in flight, two overlapping edits arrive (one via notifyLocalModelsChanged, one direct).
+			const p2 = useBotHostStore.getState().notifyLocalModelsChanged({
+				removedProviders: ["midflight-p"],
+				skipLocalRefresh: true,
+			});
+			const p3 = useBotHostStore.getState().syncModelCatalogToRemote({
+				force: true,
+				removedCredentialProviders: ["cred-3"],
+			});
+
+			// Must NOT fire concurrent POST #2 out of order while POST #1 is still in flight!
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(syncPayloads).toHaveLength(1);
+			expect(useBotHostStore.getState().syncingModelCatalog).toBe(true);
+
+			// Finish Pass #1 -> Pass #2 starts serially, old-p1 was subtracted, midflight-p was preserved!
+			post1Gate.resolve(
+				new Response(JSON.stringify({ ok: true, applied: true, modelsCount: 1, models: [], warnings: [] }), {
+					status: 200,
+				}),
+			);
+			await p1;
+
+			await vi.waitFor(() => {
+				expect(syncPayloads).toHaveLength(2);
+			});
+			expect(useBotHostStore.getState().syncingModelCatalog).toBe(true);
+			expect(pendingAfterPost1BeforePost2).toBeDefined();
+			expect(JSON.parse(pendingAfterPost1BeforePost2!)).toEqual({
+				providers: ["midflight-p"],
+				credentialProviders: [],
+			});
+			expect(syncPayloads[1]?.agentSeedTarGzBase64).toBe("seed-v2");
+			expect(syncPayloads[1]?.removedProviders).toEqual(["midflight-p"]);
+			expect(syncPayloads[1]?.removedCredentialProviders).toEqual(["cred-3"]);
+
+			// Finish Pass #2 -> both coalesced callers resolve, syncingModelCatalog resets to false, pending cleared!
+			post2Gate.resolve(
+				new Response(
+					JSON.stringify({
+						ok: true,
+						applied: true,
+						modelsCount: 3,
+						models: [{ id: "m3", provider: "keep-p" }],
+						warnings: [],
+					}),
+					{ status: 200 },
+				),
+			);
+			const [, res3] = await Promise.all([p2, p3]);
+			expect(res3?.modelsCount).toBe(3);
+			expect(useBotHostStore.getState().syncingModelCatalog).toBe(false);
+			expect(storage.get(`omp.botHost.pendingModelRemovals.v1:${hostUrl}`)).toBeUndefined();
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = origWindow;
+			(globalThis as Record<string, unknown>).localStorage = origLocalStorage;
+		}
+	});
+
+	it("persists rotated baseUrl and re-pairs needsRepair hosts during non-active SSH upgrade without switching active host (P1-5)", async () => {
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		const setCredential = vi.fn(async () => {});
+		const getCredential = vi.fn(async () => ({
+			baseUrl: "http://100.1.1.1:18780",
+			token: "tok-active",
+		}));
+		const selectSavedHost = vi.fn(async () => null);
+		const updateSavedHost = vi.fn(async (id: string, patch: Record<string, unknown>) =>
+			useBotHostStore
+				.getState()
+				.savedRemoteHosts.map(h => (h.id === id ? { ...h, ...patch, needsRepair: undefined } : h)),
+		);
+		const deployRemote = vi.fn(async () => ({
+			hostUrl: "https://new-tunnel.trycloudflare.com",
+			pairingCode: "PAIR-99",
+			exposureMode: "cloudflare-tunnel" as const,
+			backend: "docker" as const,
+		}));
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				botHost: {
+					getCredential,
+					setCredential,
+					selectSavedHost,
+					updateSavedHost,
+				},
+				bots: {
+					deployRemote,
+				},
+			},
+		};
+
+		const pairedUrls: string[] = [];
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url === "https://new-tunnel.trycloudflare.com/health") {
+				return new Response(
+					JSON.stringify({
+						ok: true,
+						hostBackend: "docker",
+						hostVersion: "2",
+						appVersion: "1.12.0",
+						gitCommit: "feed123",
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url === "https://new-tunnel.trycloudflare.com/api/pair") {
+				pairedUrls.push(url);
+				expect(JSON.parse(String(init?.body ?? "{}"))).toEqual({ code: "PAIR-99" });
+				return new Response(JSON.stringify({ token: "fresh-repaired-token" }), { status: 200 });
+			}
+			throw new Error(`unexpected fetch ${url}`);
+		}) as unknown as typeof fetch;
+
+		try {
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: "http://100.1.1.1:18780", token: "tok-active" },
+				savedRemoteHosts: [
+					{
+						id: "h-active",
+						name: "Active Host",
+						baseUrl: "http://100.1.1.1:18780",
+						lastConnectedAt: 2,
+					},
+					{
+						id: "h-broken",
+						name: "Broken Tunnel Host",
+						baseUrl: "https://old-tunnel.trycloudflare.com",
+						sshHost: "203.0.113.10",
+						sshUser: "root",
+						sshPort: 22,
+						exposureMode: "cloudflare-tunnel",
+						backend: "docker",
+						needsRepair: true,
+						lastConnectedAt: 1,
+					},
+				],
+			});
+
+			const res = await useBotHostStore.getState().upgradeRemoteHost("h-broken");
+			expect(res.ok).toBe(true);
+			expect(pairedUrls).toEqual(["https://new-tunnel.trycloudflare.com/api/pair"]);
+			expect(setCredential).toHaveBeenCalledWith(
+				expect.objectContaining({
+					baseUrl: "https://new-tunnel.trycloudflare.com",
+					token: "fresh-repaired-token",
+					replaceSavedHostId: "h-broken",
+					saveToSavedHosts: true,
+				}),
+			);
+			// Restored previously active saved host in credential store without hijacking active connection.
+			expect(selectSavedHost).toHaveBeenCalledWith("h-active", { commit: true });
+			expect(updateSavedHost).toHaveBeenCalledWith(
+				"h-broken",
+				expect.objectContaining({
+					baseUrl: "https://new-tunnel.trycloudflare.com",
+					backend: "docker",
+					appVersion: "1.12.0",
+					gitCommit: "feed123",
+				}),
+			);
+			expect(useBotHostStore.getState().connection?.baseUrl).toBe("http://100.1.1.1:18780");
+			expect(useBotHostStore.getState().connectionState).toBe("connected");
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = origWindow;
+		}
+	});
+
+	it("hydrates savedRemoteHosts in notifyLocalModelsChanged when empty in local mode so offline removals are queued (P1-6)", async () => {
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		const origLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+		const storage = new Map<string, string>();
+		(globalThis as Record<string, unknown>).localStorage = {
+			getItem: (k: string) => storage.get(k) ?? null,
+			setItem: (k: string, v: string) => storage.set(k, v),
+			removeItem: (k: string) => storage.delete(k),
+		};
+
+		const listSavedHosts = vi.fn(async () => [
+			{ id: "h-1", name: "VPS 1", baseUrl: "https://vps1.example.com", lastConnectedAt: 2 },
+			{ id: "h-2", name: "VPS 2", baseUrl: "http://100.99.0.2:18780", lastConnectedAt: 1 },
+		]);
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				botHost: {
+					listSavedHosts,
+				},
+				bots: {},
+			},
+		};
+
+		try {
+			useBotHostStore.setState({
+				hostMode: "local",
+				connected: true,
+				connectionState: "connected",
+				connection: null,
+				savedRemoteHosts: [],
+			});
+
+			await useBotHostStore.getState().notifyLocalModelsChanged({
+				removedProviders: ["offline-del-proxy"],
+				removedCredentialProviders: ["openai"],
+				skipLocalRefresh: true,
+			});
+
+			expect(listSavedHosts).toHaveBeenCalledTimes(1);
+			expect(
+				JSON.parse(storage.get("omp.botHost.pendingModelRemovals.v1:https://vps1.example.com") ?? "{}"),
+			).toEqual({
+				providers: ["offline-del-proxy"],
+				credentialProviders: ["openai"],
+			});
+			expect(JSON.parse(storage.get("omp.botHost.pendingModelRemovals.v1:http://100.99.0.2:18780") ?? "{}")).toEqual(
+				{
+					providers: ["offline-del-proxy"],
+					credentialProviders: ["openai"],
+				},
+			);
+		} finally {
+			(globalThis as Record<string, unknown>).window = origWindow;
+			(globalThis as Record<string, unknown>).localStorage = origLocalStorage;
+		}
+	});
+
+	it("probes getCompanionStatus() in disconnect() when companionLocalStatus is null and disconnects matching bridge (P1-7)", async () => {
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		const connectCompanionBridge = vi.fn(async () => ({
+			connected: false,
+			remoteUrl: null,
+			nodeId: "mac-local",
+			lastSyncAt: null,
+			error: null,
+		}));
+		let liveCompanionUrl: string | null = "wss://tunnel-disc.example.com/api/companion-bridge";
+		const getCompanionStatus = vi.fn(async () => ({
+			connected: true,
+			remoteUrl: liveCompanionUrl,
+			nodeId: "mac-local",
+			lastSyncAt: null,
+			error: null,
+		}));
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				botHost: {
+					clearCredential: vi.fn(async () => {}),
+				},
+				bots: {
+					connectCompanionBridge,
+					getCompanionStatus,
+				},
+			},
+		};
+
+		try {
+			// Active connection is via fallback direct IP while companion bridge points to the saved host's tunnel URL.
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connection: { baseUrl: "http://100.88.9.9:18780", token: "tok" },
+				savedRemoteHosts: [
+					{
+						id: "h-fallback",
+						name: "Fallback Box",
+						baseUrl: "https://tunnel-disc.example.com",
+						sshHost: "100.88.9.9",
+						hostPort: 18780,
+						lastConnectedAt: 1,
+					},
+				],
+				companionLocalStatus: null,
+			});
+
+			useBotHostStore.getState().disconnect();
+			await vi.waitFor(() => {
+				expect(getCompanionStatus).toHaveBeenCalledTimes(1);
+				expect(connectCompanionBridge).toHaveBeenCalledWith(
+					expect.objectContaining({ disconnect: true, enabled: false, remoteUrl: null }),
+				);
+			});
+
+			// Non-matching companion bridge URL must NOT be disconnected.
+			connectCompanionBridge.mockClear();
+			getCompanionStatus.mockClear();
+			liveCompanionUrl = "wss://different-box.example.com/api/companion-bridge";
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connection: { baseUrl: "https://other-active.example.com", token: "tok" },
+				savedRemoteHosts: [],
+				companionLocalStatus: null,
+			});
+			useBotHostStore.getState().disconnect();
+			await vi.waitFor(() => {
+				expect(getCompanionStatus).toHaveBeenCalledTimes(1);
+			});
+			await Promise.resolve();
+			expect(connectCompanionBridge).not.toHaveBeenCalled();
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = origWindow;
+		}
+	});
+
+	it("never counts syncWithOrigin synthesis as unread on refresh and uses perGroupLimit for multi-group bootstrap coversUnreadWindow (P1-8)", async () => {
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		const origUiState = useUiStore.getState();
+
+		const syncSession: BotGroupSession = {
+			id: "sess-sync-origin",
+			groupId: "g1",
+			groupName: "Group 1",
+			topic: "DM synchronous consult",
+			status: "concluded",
+			currentRound: 1,
+			maxRounds: 1,
+			participantIds: ["b1"],
+			activeSpeakerIds: [],
+			passedByRound: {},
+			humanIntervened: false,
+			syncWithOrigin: true,
+			initiatedByBotId: "b1",
+			originRunId: "run-dm-1",
+			conclusionSummary: "Done",
+			startedAt: 1_000,
+			endedAt: 1_100,
+		};
+		const synthesisAfterEnd: BotGroupMessage = {
+			id: "gm-sync-synth",
+			groupId: "g1",
+			runId: "run-synth",
+			senderKind: "bot",
+			senderBotId: "b1",
+			content: "Synthesis emitted right after endedAt",
+			mentions: [],
+			intent: "visible",
+			sessionId: syncSession.id,
+			round: 1,
+			stance: "synthesis",
+			createdAt: 1_150,
+		};
+
+		// 1. Direct rule + count verification for syncWithOrigin: true synthesis message.
+		expect(
+			shouldCountGroupMessageUnread(synthesisAfterEnd, 900, {
+				groupSessions: [syncSession],
+			}),
+		).toBe(false);
+		expect(
+			countGroupUnreadMessages([synthesisAfterEnd], 900, {
+				groupSessions: [syncSession],
+				groupId: "g1",
+			}),
+		).toBe(0);
+
+		// 2. Multi-group bootstrap (5 groups => perGroupLimit = ceil(250 / 5) = 50):
+		//    - g1 receives 50 messages (all newer than lastReadAt=100) with server unreadCount=120 -> MUST stay 120!
+		//    - g2 receives 3 messages (< 50, only 2 valid bot msgs + 1 stub) with stale server unreadCount=99 -> reconciled to 2!
+		const groups: BotGroup[] = ["g1", "g2", "g3", "g4", "g5"].map((id, idx) => ({
+			id,
+			name: `Group ${idx + 1}`,
+			notice: "",
+			memberIds: ["b1"],
+			adminBotId: "b1",
+			mode: "everyone",
+			workDir: null,
+			createdAt: 1,
+			updatedAt: 1,
+		}));
+		const g1Msgs: BotGroupMessage[] = Array.from({ length: 50 }, (_, i) => ({
+			id: `g1-m-${i}`,
+			groupId: "g1",
+			runId: `r-${i}`,
+			senderKind: "bot",
+			senderBotId: "b1",
+			content: `Message ${i}`,
+			mentions: [],
+			intent: "visible",
+			createdAt: 1_000 + i,
+		}));
+		const g2Msgs: BotGroupMessage[] = [
+			{
+				id: "g2-m-1",
+				groupId: "g2",
+				runId: "r2-1",
+				senderKind: "bot",
+				senderBotId: "b1",
+				content: "...",
+				mentions: [],
+				intent: "visible",
+				createdAt: 1_001,
+			},
+			{
+				id: "g2-m-2",
+				groupId: "g2",
+				runId: "r2-2",
+				senderKind: "bot",
+				senderBotId: "b1",
+				content: "Valid reply 1",
+				mentions: [],
+				intent: "visible",
+				createdAt: 1_002,
+			},
+			{
+				id: "g2-m-3",
+				groupId: "g2",
+				runId: "r2-3",
+				senderKind: "bot",
+				senderBotId: "b1",
+				content: "Valid reply 2",
+				mentions: [],
+				intent: "visible",
+				createdAt: 1_003,
+			},
+		];
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => ({
+						bots: [
+							{
+								id: "b1",
+								name: "Chief",
+								avatar: "CH",
+								instructions: "",
+								model: "",
+								engine: "omp",
+								status: "ready",
+								isMain: true,
+								createdAt: 1,
+								updatedAt: 1,
+							},
+						],
+						groups,
+						groupMessages: [...g1Msgs, ...g2Msgs],
+						groupSessions: [syncSession],
+						routines: [],
+						routineProposals: [],
+						runs: [],
+						approvals: [],
+						audit: [],
+						targetSummaries: {
+							"group:g1": { lastMessageAt: 1_049, lastPreview: "Message 49", unreadCount: 120, lastReadAt: 100 },
+							"group:g2": {
+								lastMessageAt: 1_003,
+								lastPreview: "Valid reply 2",
+								unreadCount: 99,
+								lastReadAt: 100,
+							},
+						},
+					})),
+					loadMessages: vi.fn(async () => []),
+					loadGroupMessages: vi.fn(async () => []),
+					onEvent: () => () => {},
+				},
+			},
+		};
+
+		try {
+			useUiStore.setState({ botsOpen: false, notifications: false });
+			await useBotHostStore.getState().switchHostMode("local");
+
+			expect(useBotHostStore.getState().unreadCounts["group:g1"]).toBe(120);
+			expect(useBotHostStore.getState().targetSummaries["group:g1"]?.unreadCount).toBe(120);
+			expect(useBotHostStore.getState().unreadCounts["group:g2"]).toBe(2);
+			expect(useBotHostStore.getState().targetSummaries["group:g2"]?.unreadCount).toBe(2);
+		} finally {
+			useBotHostStore.getState().disconnect();
+			useUiStore.setState(origUiState, true);
+			(globalThis as Record<string, unknown>).window = origWindow;
+		}
+	});
+
+	it("loadAutonomySnapshot fetches /api/autonomy/snapshot on modern remote hosts and gracefully synthesizes a partial snapshot on 404 legacy hosts", async () => {
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		const now = Date.now();
+		let return404 = false;
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					getCompanionStatus: vi.fn(async () => ({
+						connected: true,
+						remoteUrl: "https://remote.example.com",
+						nodeId: "mac-local",
+						lastSyncAt: new Date(now).toISOString(),
+						error: null,
+					})),
+				},
+			},
+		};
+
+		const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.includes("/api/autonomy/snapshot")) {
+				if (return404) {
+					return new Response(JSON.stringify({ error: "Not found" }), { status: 404 });
+				}
+				return new Response(
+					JSON.stringify({
+						snapshot: {
+							collectedAt: now,
+							hostMode: "remote",
+							botId: null,
+							executive: {
+								enabled: true,
+								autonomyTrack: "executive",
+								quietHoursEnabled: false,
+								inQuietHours: false,
+								quietHoursRange: "23:00–08:00 (UTC)",
+								shadowAdvisorEnabled: true,
+								shadowAdvisorMaxRounds: 2,
+								heartbeatIntervalMin: 60,
+								sleepDreamIntervalHours: 6,
+								proactiveDailyQuota: 5,
+							},
+							tracks: [],
+							recentCalls: [],
+							extensions: [],
+							evolutions: [],
+							labServices: [],
+							labScripts: [],
+							activityHealth: [],
+							companionNodes: [],
+							companionLocalStatus: null,
+							subconscious: {
+								activeLoopsCount: 1,
+								overdueLoopsCount: 0,
+								pendingThoughtsCount: 2,
+								pendingDeferredCount: 0,
+								pendingHumanRequestsCount: 0,
+								openLoops: [],
+								innerThoughts: [],
+							},
+						},
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.includes("/api/activity/health")) {
+				return new Response(JSON.stringify({ sources: [{ source: "omp", enabled: true, available: true }] }), {
+					status: 200,
+				});
+			}
+			if (url.includes("/api/companion/nodes")) {
+				return new Response(JSON.stringify({ nodes: [] }), { status: 200 });
+			}
+			if (url.includes("/api/open-loops")) {
+				return new Response(JSON.stringify({ openLoops: [] }), { status: 200 });
+			}
+			return new Response("unexpected", { status: 500 });
+		});
+		globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+		try {
+			useBotHostStore.setState({
+				hostMode: "remote",
+				hostBackend: "docker",
+				hostBootstrapLoaded: true,
+				hostCapabilities: ["autonomy-monitor"],
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: "https://remote.example.com", token: "tok-auto" },
+				bots: [
+					{
+						id: "b-chief",
+						name: "Chief",
+						isMain: true,
+						role: "Chief",
+						avatar: "bot",
+						instructions: "",
+						model: "",
+						engine: "omp",
+						approvalMode: "full-auto",
+						status: "ready",
+						createdAt: now,
+						updatedAt: now,
+					},
+				],
+				audit: [
+					{
+						id: "aud-1",
+						botId: "b-chief",
+						runId: "r-1",
+						action: "self_extend.watchdog_quarantine",
+						decision: "error",
+						detail: "Quarantined bad-ext",
+						createdAt: now - 1000,
+					},
+				],
+			});
+
+			// Modern remote Docker host returns full snapshot preserving hostMode="remote" + hostBackend="docker"
+			const modern = await useBotHostStore.getState().loadAutonomySnapshot();
+			expect(modern?.partial).toBeUndefined();
+			expect(modern?.hostMode).toBe("remote");
+			expect(modern?.hostBackend).toBe("docker");
+			expect(modern?.subconscious.pendingThoughtsCount).toBe(2);
+			expect(modern?.companionLocalStatus?.nodeId).toBe("mac-local");
+
+			// Legacy remote host (404) synthesizes partial snapshot seamlessly without failing,
+			// and remembers 404 so subsequent silent polls don't keep hitting /api/autonomy/snapshot.
+			return404 = true;
+			const fallback = await useBotHostStore.getState().loadAutonomySnapshot();
+			expect(fallback?.partial).toBe(true);
+			expect(fallback?.tracks).toHaveLength(4);
+			expect(fallback?.recentCalls.some(c => c.name === "self_extend.watchdog_quarantine")).toBe(true);
+			expect(fallback?.activityHealth).toEqual([{ source: "omp", enabled: true, available: true }]);
+			expect(useBotHostStore.getState().autonomySnapshotError).toBeNull();
+
+			const callsBeforeSilent = fetchMock.mock.calls.length;
+			const silentFallback = await useBotHostStore.getState().loadAutonomySnapshot({ silent: true });
+			expect(silentFallback?.partial).toBe(true);
+			expect(fetchMock.mock.calls.length).toBe(callsBeforeSilent);
+		} finally {
+			useBotHostStore.getState().disconnect();
 			(globalThis as Record<string, unknown>).window = origWindow;
 		}
 	});

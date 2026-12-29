@@ -12,7 +12,7 @@
  * fail the build immediately if they ever diverge.
  */
 
-export const BOT_HOST_APP_VERSION = "1.10.2";
+export const BOT_HOST_APP_VERSION = "1.11.0";
 
 export const HOST_PROTOCOL_VERSION = "2";
 
@@ -33,6 +33,8 @@ export const HOST_CAPABILITIES = [
 	"executive-chief",
 	"companion-bridge",
 	"channels",
+	"model-catalog-sync",
+	"autonomy-monitor",
 ] as const;
 
 export const REQUIRED_HOST_CAPABILITIES = [

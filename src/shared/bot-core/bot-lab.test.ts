@@ -2,7 +2,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { BotLab, findExecutableOnPath, resolveScriptRunner } from "./bot-lab";
+import {
+	BotLab,
+	findExecutableOnPath,
+	nodeSupportsStripTypes,
+	parseNodeSupportsStripTypes,
+	resolveScriptRunner,
+} from "./bot-lab";
 import { BotSecretVault } from "./secret-vault";
 
 const tmpDirs: string[] = [];
@@ -328,20 +334,58 @@ describe("BotLab (autonomous script workspace & managed daemon supervisor)", () 
 		const nodeTsRunner = await resolveScriptRunner(tsPath, {
 			isBunRuntime: false,
 			findExecutable: async bin => (bin === "node" ? "/usr/local/bin/node" : null),
+			checkNodeVersion: async () => true,
 		});
 		expect(nodeTsRunner).toEqual({
 			command: "/usr/local/bin/node",
 			prefixArgs: ["--experimental-strip-types", tsPath],
 		});
 
+		// System node < 22.6 falls back to Electron's built-in Node (with ELECTRON_RUN_AS_NODE) for .ts scripts.
+		const oldNodeElectronFallback = await resolveScriptRunner(tsPath, {
+			isBunRuntime: false,
+			findExecutable: async bin => (bin === "node" ? "/usr/local/bin/node" : null),
+			checkNodeVersion: async () => false,
+			isElectronRuntime: true,
+		});
+		expect(oldNodeElectronFallback).toEqual({
+			command: process.execPath,
+			prefixArgs: ["--experimental-strip-types", tsPath],
+			extraEnv: { ELECTRON_RUN_AS_NODE: "1" },
+		});
+
+		// System node < 22.6 outside Electron falls back to current Node >= 22.6 process.execPath without ELECTRON_RUN_AS_NODE.
+		const oldNodeCurrentFallback = await resolveScriptRunner(tsPath, {
+			isBunRuntime: false,
+			findExecutable: async bin => (bin === "node" ? "/usr/local/bin/node" : null),
+			checkNodeVersion: async () => false,
+			isElectronRuntime: false,
+			currentNodeVersion: "22.15.0",
+		});
+		expect(oldNodeCurrentFallback).toEqual({
+			command: process.execPath,
+			prefixArgs: ["--experimental-strip-types", tsPath],
+		});
+
+		// Plain .mjs scripts do NOT require strip-types so system node < 22.6 is still used directly.
 		const nodeJsRunner = await resolveScriptRunner(jsPath, {
 			isBunRuntime: false,
 			findExecutable: async bin => (bin === "node" ? "/usr/local/bin/node" : null),
+			checkNodeVersion: async () => false,
 		});
 		expect(nodeJsRunner).toEqual({
 			command: "/usr/local/bin/node",
 			prefixArgs: [jsPath],
 		});
+
+		// Version parsing & non-existent node binary check.
+		expect(parseNodeSupportsStripTypes("v22.6.0")).toBe(true);
+		expect(parseNodeSupportsStripTypes("v22.15.0\n")).toBe(true);
+		expect(parseNodeSupportsStripTypes("v23.0.0")).toBe(true);
+		expect(parseNodeSupportsStripTypes("v22.5.9")).toBe(false);
+		expect(parseNodeSupportsStripTypes("v20.18.1")).toBe(false);
+		expect(parseNodeSupportsStripTypes("invalid")).toBe(false);
+		expect(await nodeSupportsStripTypes("/nonexistent/path/to/node-omp-test")).toBe(false);
 
 		const electronTsRunner = await resolveScriptRunner("/tmp/mod.mts", {
 			isBunRuntime: false,
@@ -395,5 +439,397 @@ describe("BotLab (autonomous script workspace & managed daemon supervisor)", () 
 
 		await expect(lab.runScript("scripts/link.mjs")).rejects.toThrow(/escapes/i);
 		await expect(lab.writeScript("scripts/link.mjs", "x")).rejects.toThrow(/escapes/i);
+	});
+
+	it("releases concurrency slots immediately when service spawn fails with ENOENT or EACCES", async () => {
+		const labDir = await makeTempDir("omp-bot-lab-spawn-err-");
+		const lab = new BotLab(labDir, { maxServices: 1 });
+		labsToDispose.push(lab);
+
+		// 1. Executable file with nonexistent shebang triggers real ENOENT on spawn.
+		await lab.writeScript("services/bad-shebang.bin", "#!/nonexistent/omp-lab-interp\necho hi\n", {
+			executable: true,
+		});
+		await lab.startService("bad-enoent", "services/bad-shebang.bin").catch(() => undefined);
+
+		await waitForCondition(() => {
+			const st = lab.getServiceStatus("bad-enoent");
+			return Boolean(st && !st.running && st.pid === null && st.lastError);
+		});
+		expect(lab.getServiceStatus("bad-enoent")?.running).toBe(false);
+
+		// Concurrency slot (maxServices: 1) MUST be free for a healthy service!
+		await lab.writeScript("services/good.mjs", "setInterval(() => {}, 500);\n");
+		const good = await lab.startService("good-after-enoent", "services/good.mjs");
+		expect(good.running).toBe(true);
+		expect(good.pid).toBeGreaterThan(0);
+		await lab.stopService("good-after-enoent");
+
+		// 2. Non-executable file without known extension triggers real EACCES on POSIX.
+		if (process.platform !== "win32") {
+			await lab.writeScript("services/no-exec.bin", "#!/bin/sh\necho hi\n", { executable: false });
+			await fs.chmod(path.join(labDir, "services", "no-exec.bin"), 0o644);
+			await lab.startService("bad-eacces", "services/no-exec.bin").catch(() => undefined);
+
+			await waitForCondition(() => {
+				const st = lab.getServiceStatus("bad-eacces");
+				return Boolean(st && !st.running && st.pid === null && st.lastError);
+			});
+
+			const good2 = await lab.startService("good-after-eacces", "services/good.mjs");
+			expect(good2.running).toBe(true);
+			await lab.stopService("good-after-eacces");
+		}
+
+		// 3. Invalid envKeys rejection during async spawn setup must NOT leak a slot or trigger unhandled rejection.
+		await expect(lab.startService("bad-env-svc", "services/good.mjs", { envKeys: ["invalid-key"] })).rejects.toThrow(
+			/Invalid vault envKey/i,
+		);
+		const good3 = await lab.startService("good-after-env-err", "services/good.mjs");
+		expect(good3.running).toBe(true);
+	});
+
+	it("prevents orphan spawns when stopService or dispose races with async Vault decryption", async () => {
+		// Case 1: stopService called while getVaultEnv is still awaiting.
+		const labDir1 = await makeTempDir("omp-bot-lab-race-stop-");
+		const marker1 = path.join(labDir1, "spawned-stop-race.txt");
+		const gate1 = Promise.withResolvers<Record<string, string>>();
+		const vaultCalled1 = Promise.withResolvers<void>();
+
+		const lab1 = new BotLab(labDir1, {
+			getVaultEnv: async () => {
+				vaultCalled1.resolve();
+				return gate1.promise;
+			},
+		});
+		labsToDispose.push(lab1);
+
+		await lab1.writeScript(
+			"services/marker.mjs",
+			[
+				'import * as fs from "node:fs";',
+				`fs.writeFileSync(${JSON.stringify(marker1)}, String(process.pid));`,
+				"setInterval(() => {}, 1_000);",
+			].join("\n"),
+		);
+
+		const startPromise1 = lab1.startService("raced-stop", "services/marker.mjs", { envKeys: ["SLOW_SECRET"] });
+		await vaultCalled1.promise;
+		const stopPromise1 = lab1.stopService("raced-stop");
+		gate1.resolve({ SLOW_SECRET: "secret-value-123456" });
+
+		const [startStatus1, stopStatus1] = await Promise.all([startPromise1, stopPromise1]);
+		expect(startStatus1.running).toBe(false);
+		expect(stopStatus1?.running).toBe(false);
+		expect(lab1.getServiceStatus("raced-stop")?.pid).toBeNull();
+		await new Promise(resolve => setTimeout(resolve, 120));
+		await expect(fs.stat(marker1)).rejects.toThrow();
+
+		// Case 2: disposeAndWait called while getVaultEnv is still awaiting.
+		const labDir2 = await makeTempDir("omp-bot-lab-race-dispose-");
+		const marker2 = path.join(labDir2, "spawned-dispose-race.txt");
+		const gate2 = Promise.withResolvers<Record<string, string>>();
+		const vaultCalled2 = Promise.withResolvers<void>();
+
+		const lab2 = new BotLab(labDir2, {
+			getVaultEnv: async () => {
+				vaultCalled2.resolve();
+				return gate2.promise;
+			},
+		});
+		labsToDispose.push(lab2);
+
+		await lab2.writeScript(
+			"services/marker.mjs",
+			[
+				'import * as fs from "node:fs";',
+				`fs.writeFileSync(${JSON.stringify(marker2)}, String(process.pid));`,
+				"setInterval(() => {}, 1_000);",
+			].join("\n"),
+		);
+
+		const startPromise2 = lab2.startService("raced-dispose", "services/marker.mjs", { envKeys: ["SLOW_SECRET"] });
+		await vaultCalled2.promise;
+		let disposeDone = false;
+		const disposePromise2 = lab2.disposeAndWait().then(() => {
+			disposeDone = true;
+		});
+		await new Promise(resolve => setTimeout(resolve, 40));
+		// disposeAndWait must wait for the in-flight spawn to settle before resolving.
+		expect(disposeDone).toBe(false);
+
+		gate2.resolve({ SLOW_SECRET: "secret-value-654321" });
+		await Promise.all([startPromise2, disposePromise2]);
+		expect(disposeDone).toBe(true);
+		expect(lab2.getServiceStatus("raced-dispose")?.running).toBe(false);
+		await new Promise(resolve => setTimeout(resolve, 120));
+		await expect(fs.stat(marker2)).rejects.toThrow();
+	});
+
+	it("persists managed services in services-state.json (without secret values), preserves them across dispose, and restores them cleanly", async () => {
+		const labDir = await makeTempDir("omp-bot-lab-persist-");
+		const vaultDir = await makeTempDir("omp-bot-lab-persist-vault-");
+		const vault = new BotSecretVault(vaultDir);
+		const secretVal = "persistedDaemonSecret_44556677";
+		await vault.setSecret("DAEMON_SECRET", secretVal);
+
+		const lab1 = new BotLab(labDir, {
+			getVaultEnv: () => vault.getSecretValues(),
+			redactOutput: text => vault.redactSecrets(text),
+			restartBackoffMs: [30, 60],
+			crashWindowMs: 10_000,
+			maxCrashesInWindow: 2,
+		});
+		labsToDispose.push(lab1);
+
+		await lab1.writeScript(
+			"services/worker.mjs",
+			[
+				'console.log("READY arg=" + (process.argv[2] ?? "") + " len=" + (process.env.DAEMON_SECRET ?? "").length + " leak=" + (process.env.DAEMON_SECRET ?? ""));',
+				"setInterval(() => {}, 500);",
+			].join("\n"),
+		);
+		await lab1.writeScript("services/ephemeral.mjs", "setInterval(() => {}, 500);\n");
+		await lab1.writeScript("services/crasher.mjs", "process.exit(9);\n");
+
+		await lab1.startService("worker-alpha", "services/worker.mjs", {
+			args: ["--mode=persist"],
+			envKeys: ["DAEMON_SECRET"],
+		});
+		await lab1.startService("worker-ephemeral", "services/ephemeral.mjs");
+		await lab1.startService("worker-crasher", "services/crasher.mjs");
+
+		// Explicit stopService removes worker-ephemeral from services-state.json.
+		await lab1.stopService("worker-ephemeral");
+
+		// Crash circuit breaker also removes worker-crasher from services-state.json.
+		await waitForCondition(() => {
+			const st = lab1.getServiceStatus("worker-crasher");
+			return Boolean(st && !st.running && st.lastError?.includes("Stopped after 2 crashes"));
+		});
+
+		const statePath = path.join(labDir, "services-state.json");
+		await waitForCondition(() => true);
+		// Wait briefly for best-effort crasher state removal to finish.
+		await new Promise(resolve => setTimeout(resolve, 60));
+
+		const rawState = await fs.readFile(statePath, "utf8");
+		// NEVER store decrypted secret values on disk!
+		expect(rawState).not.toContain(secretVal);
+		const parsedState = JSON.parse(rawState) as {
+			version: number;
+			services: Array<{ name: string; scriptPath: string; args: string[]; envKeys?: string[]; cwd: string }>;
+		};
+		expect(parsedState.version).toBe(1);
+		expect(parsedState.services).toHaveLength(1);
+		expect(parsedState.services[0]).toMatchObject({
+			name: "worker-alpha",
+			scriptPath: "services/worker.mjs",
+			args: ["--mode=persist"],
+			envKeys: ["DAEMON_SECRET"],
+		});
+		if (process.platform !== "win32") {
+			const stat = await fs.stat(statePath);
+			expect(stat.mode & 0o777).toBe(0o600);
+		}
+
+		// Disposing lab1 must terminate the process cleanly WITHOUT removing services-state.json entries.
+		await lab1.disposeAndWait();
+		expect(lab1.getServiceStatus("worker-alpha")?.running).toBe(false);
+
+		// Inject a missing-script entry to verify restorePersistedServices skips it cleanly without throwing.
+		parsedState.services.push({
+			name: "missing-svc",
+			scriptPath: "services/does-not-exist.mjs",
+			args: [],
+			cwd: labDir,
+		});
+		await fs.writeFile(statePath, `${JSON.stringify(parsedState, null, 2)}\n`, { mode: 0o600 });
+
+		const lab2 = new BotLab(labDir, {
+			getVaultEnv: () => vault.getSecretValues(),
+			redactOutput: text => vault.redactSecrets(text),
+		});
+		labsToDispose.push(lab2);
+
+		const restored = await lab2.restorePersistedServices();
+		expect(restored).toHaveLength(1);
+		expect(restored[0]?.name).toBe("worker-alpha");
+		expect(restored[0]?.running).toBe(true);
+		expect(restored[0]?.pid).toBeGreaterThan(0);
+
+		await waitForCondition(() => lab2.getServiceLogs("worker-alpha").some(line => line.includes("READY arg=")));
+		const logs = lab2.getServiceLogs("worker-alpha").join("\n");
+		expect(logs).toContain(`READY arg=--mode=persist len=${secretVal.length} leak=[VAULT:DAEMON_SECRET]`);
+		expect(logs).not.toContain(secretVal);
+	});
+
+	it("caches Vault redaction needles in memory across noisy daemon logs without re-reading Vault per line", async () => {
+		const labDir = await makeTempDir("omp-bot-lab-redact-cache-");
+		const vaultDir = await makeTempDir("omp-bot-lab-redact-cache-vault-");
+		const vault = new BotSecretVault(vaultDir);
+		const injectedSecret = "injectedStreamSecret_11112222";
+		const ambientSecret = "ambientVaultSecret_33334444";
+		await vault.setSecret("INJECTED_KEY", injectedSecret);
+		await vault.setSecret("AMBIENT_KEY", ambientSecret);
+
+		let vaultEnvReads = 0;
+		let redactOutputCalls = 0;
+
+		const lab = new BotLab(labDir, {
+			getVaultEnv: async () => {
+				vaultEnvReads += 1;
+				return vault.getSecretValues();
+			},
+			redactOutput: async text => {
+				redactOutputCalls += 1;
+				return vault.redactSecrets(text);
+			},
+			vaultRedactionCacheTtlMs: 30_000,
+		});
+		labsToDispose.push(lab);
+
+		await lab.writeScript(
+			"services/noisy.mjs",
+			[
+				`const ambient = ${JSON.stringify(ambientSecret)};`,
+				"for (let i = 0; i < 25; i++) {",
+				'  console.log("LINE_" + i + " inj=" + (process.env.INJECTED_KEY ?? "") + " amb=" + ambient);',
+				"}",
+				"setInterval(() => {}, 500);",
+			].join("\n"),
+		);
+
+		await lab.startService("noisy", "services/noisy.mjs", { envKeys: ["INJECTED_KEY"] });
+		await waitForCondition(() => lab.getServiceLogs("noisy").length >= 25);
+
+		const logs = lab.getServiceLogs("noisy");
+		expect(logs).toHaveLength(25);
+		for (let i = 0; i < 25; i++) {
+			expect(logs[i]).toBe(`LINE_${i} inj=[VAULT:INJECTED_KEY] amb=[VAULT:AMBIENT_KEY]`);
+		}
+		// Must NEVER invoke disk-reading redactOutput per log line, and must read Vault at most once for all 25 lines!
+		expect(redactOutputCalls).toBe(0);
+		expect(vaultEnvReads).toBe(1);
+
+		// Rotating/adding a new secret + invalidating cache refreshes once and redacts the new secret immediately.
+		const newSecret = "rotatedBrandNewSecret_55556666";
+		await vault.setSecret("NEW_KEY", newSecret);
+		lab.invalidateVaultRedactionCache();
+
+		await lab.writeScript(
+			"services/noisy-after-rotate.mjs",
+			[`console.log("ROTATED=" + ${JSON.stringify(newSecret)});`, "setInterval(() => {}, 500);"].join("\n"),
+		);
+		await lab.startService("noisy-rotated", "services/noisy-after-rotate.mjs");
+		await waitForCondition(() => lab.getServiceLogs("noisy-rotated").some(line => line.includes("ROTATED=")));
+
+		expect(lab.getServiceLogs("noisy-rotated")[0]).toBe("ROTATED=[VAULT:NEW_KEY]");
+		expect(redactOutputCalls).toBe(0);
+		expect(vaultEnvReads).toBe(2);
+	});
+
+	it("serializes concurrent startService and restorePersistedServices per service name without leaving orphan daemons (P1-7)", async () => {
+		const labDir = await makeTempDir("omp-bot-lab-concurrent-start-");
+		const pidLogPath = path.join(labDir, "spawned-pids.log");
+		let vaultReads = 0;
+
+		const isPidAlive = (pid: number): boolean => {
+			try {
+				process.kill(pid, 0);
+				return true;
+			} catch {
+				return false;
+			}
+		};
+
+		const lab1 = new BotLab(labDir, {
+			getVaultEnv: async () => {
+				vaultReads += 1;
+				// Introduce async jitter before spawn to maximize concurrency overlap without locking.
+				await new Promise(resolve => setTimeout(resolve, vaultReads % 2 === 0 ? 35 : 5));
+				return { CONC_KEY: "secret-concurrency-value" };
+			},
+		});
+		labsToDispose.push(lab1);
+
+		await lab1.writeScript(
+			"services/daemon.mjs",
+			[
+				'import * as fs from "node:fs";',
+				`fs.appendFileSync(${JSON.stringify(pidLogPath)}, String(process.pid) + "\\n");`,
+				'console.log("PID=" + process.pid);',
+				"setInterval(() => {}, 1_000);",
+			].join("\n"),
+		);
+
+		// 1. Concurrent startService calls for the same service name must serialize cleanly with zero orphan daemons.
+		const [stA, stB] = await Promise.all([
+			lab1.startService("dup-daemon", "services/daemon.mjs", { envKeys: ["CONC_KEY"] }),
+			lab1.startService("dup-daemon", "services/daemon.mjs", { envKeys: ["CONC_KEY"] }),
+		]);
+		expect(stA.pid).toBeGreaterThan(0);
+		expect(stB.pid).toBeGreaterThan(0);
+		expect(stA.pid).not.toBe(stB.pid);
+		const liveAfterStart = lab1.getServiceStatus("dup-daemon");
+		expect(liveAfterStart?.running).toBe(true);
+		expect(liveAfterStart?.pid).toBe(stB.pid);
+
+		// Wait until the winning daemon finishes booting so any spawned processes would have reported in.
+		await waitForCondition(() => lab1.getServiceLogs("dup-daemon").some(l => l.includes(`PID=${stB.pid}`)));
+		// The first process MUST already have been terminated cleanly before the second started.
+		expect(isPidAlive(stA.pid!)).toBe(false);
+		expect(isPidAlive(stB.pid!)).toBe(true);
+
+		const recordedPids1 = (await fs.readFile(pidLogPath, "utf8"))
+			.trim()
+			.split("\n")
+			.map(line => Number.parseInt(line, 10))
+			.filter(pid => Number.isInteger(pid) && pid > 0);
+		for (const pid of recordedPids1) {
+			if (pid === liveAfterStart?.pid) {
+				expect(isPidAlive(pid)).toBe(true);
+			} else {
+				expect(isPidAlive(pid)).toBe(false);
+			}
+		}
+
+		// Dispose lab1 (preserving services-state.json) and race restorePersistedServices() with startService("dup-daemon").
+		await lab1.disposeAndWait();
+		await fs.writeFile(pidLogPath, "", "utf8");
+
+		const lab2 = new BotLab(labDir, {
+			getVaultEnv: async () => {
+				await new Promise(resolve => setTimeout(resolve, 25));
+				return { CONC_KEY: "secret-concurrency-value" };
+			},
+		});
+		labsToDispose.push(lab2);
+
+		const [restoredList, startedStatus] = await Promise.all([
+			lab2.restorePersistedServices(),
+			lab2.startService("dup-daemon", "services/daemon.mjs", { envKeys: ["CONC_KEY"] }),
+		]);
+
+		const liveAfterRace = lab2.getServiceStatus("dup-daemon");
+		expect(liveAfterRace?.running).toBe(true);
+		expect(liveAfterRace?.pid).toBeGreaterThan(0);
+
+		await waitForCondition(() =>
+			lab2.getServiceLogs("dup-daemon").some(l => l.includes(`PID=${liveAfterRace!.pid}`)),
+		);
+		const seenPids = new Set<number>();
+		for (const st of [...restoredList, startedStatus]) {
+			if (st.pid) seenPids.add(st.pid);
+		}
+		for (const line of (await fs.readFile(pidLogPath, "utf8")).trim().split("\n")) {
+			const parsed = Number.parseInt(line, 10);
+			if (Number.isInteger(parsed) && parsed > 0) seenPids.add(parsed);
+		}
+		const alivePids = [...seenPids].filter(pid => isPidAlive(pid));
+		expect(alivePids).toEqual([liveAfterRace!.pid!]);
+
+		await lab2.stopService("dup-daemon");
+		expect(isPidAlive(liveAfterRace!.pid!)).toBe(false);
 	});
 });

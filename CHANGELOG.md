@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-29
+
+### Added
+
+- **Read-Only Autonomy Monitor Drawer Tab (`BotAutonomyMonitor`, `GET /api/autonomy/snapshot`, `autonomy-monitor` capability)**:
+  - Promoted a first-class **Autonomy** tab into the `BotWindow` right inspector drawer (beside `Settings | Routines | Activity`, available in both Bot DMs and Group chats, keeping `BotActivityPanel` cleanly at 5 tabs) with live Watchdog-quarantine / circuit-breaker alert badges and a top alert banner.
+  - Monitors all background self-running, self-iterating, and self-evolving activity across Local, Native Remote, and Remote/Local Docker hosts: all 4 subconscious tracks (`T1 Heartbeat` / `T2 Sleep-Dream` / `T3 Proactive` / `T4 Weekly Evolution`) with in-place tool-step & full error expansion and safe manual `Run now` trigger, SQL-indexed autonomous call timeline (`listToolStepsByNames` + `listRoutineRuns` immune to chat volume eviction), `Self-Extend` forged extensions/MCPs with Watchdog quarantine reasons, `Evolution Ledger` entries, recent `BrainFS` self-edit commits, `BotLab` managed daemons with expandable redacted logs & scripts, 10-source `ActivityHub` health (60s TTL cached + on-demand force refresh), `Companion Mesh` nodes, and inspectable pending confirmations / `Open Loops` / `Inner Thoughts` — with graceful partial-snapshot synthesis for older remote hosts and full 5-locale localization.
+- **Automatic Live Model & Credential Sync for Local & Remote Bots**:
+  - Added a compact `POST /api/agent-seed/sync` endpoint (`model-catalog-sync` capability) and `buildLocalModelAuthSeed()` deterministic SHA-256 fingerprinting (`agent.db` + `models.yml` + `auth.json` only, rejecting any unauthorized archive entries with HTTP 400) so edits to `models.yml`, external editor changes, API key updates, and OAuth login/logout automatically propagate to running Local Bot sidecars and connected Remote Bot Hosts (plus catch up automatically on connect).
+  - Upgraded `mergeModelsYamlStrings`, `mergeAgentDbCredentials`, and `mergeAuthJsonStrings` with `preferSeed` and `removedProviders` support across both Native and Docker hosts so local edits to `baseUrl`, `apiKey`, headers, and model lists (including deleted models/providers) sync cleanly while preserving unrelated remote-only providers.
+  - Added `GET /api/models?refresh=1` cache-bypass force-refresh (`get_available_models({ forceRefresh: true })`), `models.updated` WebSocket invalidation, automatic `set_model` refresh-on-miss retry on both Local and Remote runtimes, a refresh icon inside `ModelValueSelect`, and a 1-click **Sync models** action in `HostSettingsModal`.
+
+### Fixed
+
+- **End-to-End Autonomous Bot Hardening (3-Round Deep Security, Isolation & Reliability Audit)**:
+  - **Encrypted At-Rest Bot Secrets (`LocalSecretEnvelope`)**: Encrypted messaging channel secrets, companion bridge tokens, and webhook secrets at rest in SQLite with AES-256-GCM (OS keychain or `0600` keyfile) with automatic legacy plaintext migration and zero plaintext leakage in logs or UI.
+  - **Docker Sandbox & Native Upgrade Hardening**: Executed Docker `self_extend` Canary checks and `bot_lab` scripts/daemons strictly inside isolated bot containers (using `docker exec -e` so secrets never leak in `/proc/*/cmdline`, POSIX `dash`-compatible `setsid` process groups, and clean `kill -TERM "-$pgid"` teardown), hardened native `install-bot-host.sh` upgrades (`git fetch` + `git reset --hard`, clean `bun install`, explicit `systemctl`/process restarts, and safe `syncModelAuthSeed` idle session recycling before seed flush).
+  - **Self-Planning, BrainFS, Native `ActivityHub`, CaMeL & Speculative Worktrees**: Added full `ActivityHub` readers on Native remote hosts, enforced strict CaMeL taint propagation across companion/group/sub-agent boundaries, fixed quiet-hours suppression and foreground bypasses, hardened deferred approval resolution & expiry races, and preserved uncommitted edits during speculative worktree merge/discard.
+  - **Self-Evolution Watchdog, Shadow Advisor & Non-Blocking Omnichannel / Companion Mesh**: Prevented stale pre-mutation sidecar boots from disarming the Watchdog, ensured `self_extend` respects `kind` and injects Vault `env_keys` without double MCP reload storms, fixed Shadow Advisor `escalate_loop` draft merging, eliminated Telegram polling head-of-line blocking with immediate offset persistence and `chatId`-scoped live approval callbacks, hardened Companion Bridge reconnect/cancellation propagation, and ensured archiving a group concludes active war-room sessions cleanly.
+
 ## [1.10.2] - 2026-12-28
 
 ### Fixed

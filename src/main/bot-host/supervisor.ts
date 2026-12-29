@@ -35,6 +35,7 @@ import {
 	readLimitedJson,
 	type SupervisorContainer,
 	timingSafeTokenEqual,
+	validateCommandEnv,
 } from "./supervisor-client";
 
 interface ExecSocket {
@@ -488,11 +489,13 @@ async function docker(
 	args: string[],
 	stdin?: string,
 	timeoutMs = DEFAULT_DOCKER_TIMEOUT_MS,
+	extraEnv?: Record<string, string>,
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
 	const child = Bun.spawn(["docker", ...args], {
 		stdin: stdin === undefined ? "ignore" : "pipe",
 		stdout: "pipe",
 		stderr: "pipe",
+		...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
 	});
 	let timedOut = false;
 	const timer =
@@ -589,6 +592,7 @@ export type DockerRunner = (
 	args: string[],
 	stdin?: string,
 	timeoutMs?: number,
+	extraEnv?: Record<string, string>,
 ) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
 
 export type DockerBytesRunner = (
@@ -904,57 +908,104 @@ function repairAndCheckpointAgentDb(dbPath: string): void {
 	}
 }
 
+const SAFE_PROVIDER_NAME_RE = /^[a-zA-Z0-9._-]{1,80}$/;
+
+function parseProviderCsvParam(raw: string | null): string[] {
+	if (!raw) return [];
+	return [
+		...new Set(
+			raw
+				.split(",")
+				.map(p => p.trim())
+				.filter(p => SAFE_PROVIDER_NAME_RE.test(p)),
+		),
+	];
+}
+
 /**
  * Smart-merge extracted seed files into the supervisor's host-level seed directory (`/omp-seed`)
  * so newly created bot containers inherit synced credentials, models, MCP servers, config, and skills
  * even when 0 bot containers exist at migration time.
  */
-export async function applySeedToHostDir(targetSeedDir: string, sourceDir: string): Promise<void> {
+export async function applySeedToHostDir(
+	targetSeedDir: string,
+	sourceDir: string,
+	options?: {
+		preferSeed?: boolean;
+		removedProviders?: readonly string[];
+		removedCredentialProviders?: readonly string[];
+		removedAuthJsonProviders?: readonly string[];
+	},
+): Promise<void> {
+	const preferSeed = options?.preferSeed === true;
+	const removedProviders = (options?.removedProviders ?? []).map(p => p.trim()).filter(Boolean);
+	const removedCredentialProviders = (options?.removedCredentialProviders ?? []).map(p => p.trim()).filter(Boolean);
+	const removedAuthJsonProviders = (options?.removedAuthJsonProviders ?? []).map(p => p.trim()).filter(Boolean);
 	await fs.mkdir(targetSeedDir, { recursive: true, mode: 0o700 });
 
 	const seedAgentDbPath = path.join(sourceDir, "agent.db");
+	let seedDbBytes: Uint8Array | null = null;
 	try {
-		const seedBytes = new Uint8Array(await fs.readFile(seedAgentDbPath));
-		if (seedBytes.byteLength > 0) {
-			const targetDbPath = path.join(targetSeedDir, "agent.db");
-			const existingStat = await fs.stat(targetDbPath).catch(() => null);
-			if (!existingStat || existingStat.size === 0) {
-				await fs.writeFile(targetDbPath, seedBytes, { mode: 0o600 });
-				repairAndCheckpointAgentDb(targetDbPath);
-			} else {
-				await mergeAgentDbCredentials(targetDbPath, seedBytes);
-				repairAndCheckpointAgentDb(targetDbPath);
-			}
-			await fs.chmod(targetDbPath, 0o600).catch(() => undefined);
-		}
+		const bytes = new Uint8Array(await fs.readFile(seedAgentDbPath));
+		if (bytes.byteLength > 0) seedDbBytes = bytes;
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+	}
+	if (seedDbBytes !== null || removedCredentialProviders.length > 0) {
+		const targetDbPath = path.join(targetSeedDir, "agent.db");
+		const existingStat = await fs.stat(targetDbPath).catch(() => null);
+		if ((!existingStat || existingStat.size === 0) && seedDbBytes !== null) {
+			await fs.writeFile(targetDbPath, seedDbBytes, { mode: 0o600 });
+			repairAndCheckpointAgentDb(targetDbPath);
+			await fs.chmod(targetDbPath, 0o600).catch(() => undefined);
+		} else if (existingStat && existingStat.size > 0) {
+			await mergeAgentDbCredentials(targetDbPath, seedDbBytes, {
+				preferSeedApiKey: preferSeed,
+				removedCredentialProviders,
+			});
+			repairAndCheckpointAgentDb(targetDbPath);
+			await fs.chmod(targetDbPath, 0o600).catch(() => undefined);
+		}
 	}
 
 	const seedModelsPath = path.join(sourceDir, "models.yml");
+	let seedModelsText: string | null = null;
 	try {
-		const seedModels = await fs.readFile(seedModelsPath, "utf8");
-		if (seedModels.trim()) {
-			const targetModelsPath = path.join(targetSeedDir, "models.yml");
-			const existingModels = await fs.readFile(targetModelsPath, "utf8").catch(() => null);
-			const merged = mergeModelsYamlStrings(existingModels, seedModels);
-			await fs.writeFile(targetModelsPath, merged, { encoding: "utf8", mode: 0o600 });
-		}
+		const raw = await fs.readFile(seedModelsPath, "utf8");
+		if (raw.trim()) seedModelsText = raw;
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
 	}
+	if (seedModelsText !== null || removedProviders.length > 0) {
+		const targetModelsPath = path.join(targetSeedDir, "models.yml");
+		const existingModels = await fs.readFile(targetModelsPath, "utf8").catch(() => null);
+		if (existingModels !== null || seedModelsText !== null) {
+			const merged = mergeModelsYamlStrings(existingModels, seedModelsText ?? "", {
+				preferSeed,
+				removedProviders,
+			});
+			await fs.writeFile(targetModelsPath, merged, { encoding: "utf8", mode: 0o600 });
+		}
+	}
 
 	const seedAuthPath = path.join(sourceDir, "auth.json");
+	let seedAuthText: string | null = null;
 	try {
-		const seedAuth = await fs.readFile(seedAuthPath, "utf8");
-		if (seedAuth.trim()) {
-			const targetAuthPath = path.join(targetSeedDir, "auth.json");
-			const existingAuth = await fs.readFile(targetAuthPath, "utf8").catch(() => null);
-			const merged = mergeAuthJsonStrings(existingAuth, seedAuth);
-			await fs.writeFile(targetAuthPath, merged, { encoding: "utf8", mode: 0o600 });
-		}
+		const raw = await fs.readFile(seedAuthPath, "utf8");
+		if (raw.trim()) seedAuthText = raw;
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+	}
+	if (seedAuthText !== null || removedAuthJsonProviders.length > 0) {
+		const targetAuthPath = path.join(targetSeedDir, "auth.json");
+		const existingAuth = await fs.readFile(targetAuthPath, "utf8").catch(() => null);
+		if (existingAuth !== null || seedAuthText !== null) {
+			const merged = mergeAuthJsonStrings(existingAuth, seedAuthText ?? "", {
+				preferSeed,
+				removedProviders: removedAuthJsonProviders,
+			});
+			await fs.writeFile(targetAuthPath, merged, { encoding: "utf8", mode: 0o600 });
+		}
 	}
 
 	const seedMcpPath = path.join(sourceDir, "mcp.json");
@@ -1185,26 +1236,40 @@ async function seedContainerAgentFilesFromSupervisor(
 		overwritePortable?: boolean;
 		overwriteAuth?: boolean;
 		skipAuth?: boolean;
+		preferSeed?: boolean;
+		removedProviders?: readonly string[];
+		removedCredentialProviders?: readonly string[];
+		removedAuthJsonProviders?: readonly string[];
 		runDocker?: DockerRunner;
 		runDockerBytes?: DockerBytesRunner;
 	},
-): Promise<void> {
+): Promise<{ authSkipped: boolean }> {
 	const overwrite = options?.overwritePortable === true;
 	const skipAuth = options?.skipAuth === true;
+	const preferSeed = options?.preferSeed === true;
+	const removedProviders = (options?.removedProviders ?? []).map(p => p.trim()).filter(Boolean);
+	const removedCredentialProviders = (options?.removedCredentialProviders ?? []).map(p => p.trim()).filter(Boolean);
+	const removedAuthJsonProviders = (options?.removedAuthJsonProviders ?? []).map(p => p.trim()).filter(Boolean);
 	const runDocker = options?.runDocker ?? docker;
 	const runDockerBytes = options?.runDockerBytes ?? dockerBytes;
 	await runDocker(["exec", containerNameValue, "mkdir", "-p", "/data/.omp/agent"], undefined, 10_000);
 
 	if (!skipAuth) {
-		// Smart-merge agent.db using shared helpers (always non-destructive: preserves remote-only providers/accounts & repairs schema_version).
+		// Smart-merge agent.db using shared helpers (preserves remote-only providers/accounts, prunes removedCredentialProviders & repairs schema_version).
+		let seedDbBytes: Uint8Array | null = null;
 		try {
-			const seedDbBytes = new Uint8Array(await fs.readFile(path.join(seedDir, "agent.db")));
-			if (seedDbBytes.byteLength > 0) {
-				const existingDbBytes = await readContainerFileBytes(
-					containerNameValue,
-					"/data/.omp/agent/agent.db",
-					runDockerBytes,
-				);
+			const bytes = new Uint8Array(await fs.readFile(path.join(seedDir, "agent.db")));
+			if (bytes.byteLength > 0) seedDbBytes = bytes;
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+		}
+		if (seedDbBytes !== null || removedCredentialProviders.length > 0) {
+			const existingDbBytes = await readContainerFileBytes(
+				containerNameValue,
+				"/data/.omp/agent/agent.db",
+				runDockerBytes,
+			);
+			if (seedDbBytes !== null || (existingDbBytes && existingDbBytes.byteLength > 0)) {
 				const mergeDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-container-db-"));
 				try {
 					await fs.chmod(mergeDir, 0o700);
@@ -1222,9 +1287,12 @@ async function seedContainerAgentFilesFromSupervisor(
 								await fs.writeFile(`${targetDbPath}${suffix}`, sidecar, { mode: 0o600 });
 							}
 						}
-						await mergeAgentDbCredentials(targetDbPath, seedDbBytes);
+						await mergeAgentDbCredentials(targetDbPath, seedDbBytes, {
+							preferSeedApiKey: preferSeed,
+							removedCredentialProviders,
+						});
 						repairAndCheckpointAgentDb(targetDbPath);
-					} else {
+					} else if (seedDbBytes !== null) {
 						await fs.writeFile(targetDbPath, seedDbBytes, { mode: 0o600 });
 						repairAndCheckpointAgentDb(targetDbPath);
 					}
@@ -1238,76 +1306,23 @@ async function seedContainerAgentFilesFromSupervisor(
 					await fs.rm(mergeDir, { recursive: true, force: true }).catch(() => undefined);
 				}
 			}
-		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-				// Even when /omp-seed/agent.db is absent, repair any broken schema_version on an existing container agent.db.
-				const existingDbBytes = await readContainerFileBytes(
-					containerNameValue,
-					"/data/.omp/agent/agent.db",
-					runDockerBytes,
-				);
-				if (existingDbBytes && existingDbBytes.byteLength > 0) {
-					const repairDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-db-repair-"));
-					try {
-						const targetDbPath = path.join(repairDir, "agent.db");
-						await fs.writeFile(targetDbPath, existingDbBytes, { mode: 0o600 });
-						for (const suffix of ["-wal", "-shm"] as const) {
-							const sidecar = await readContainerFileBytes(
-								containerNameValue,
-								`/data/.omp/agent/agent.db${suffix}`,
-								runDockerBytes,
-							);
-							if (sidecar && sidecar.byteLength > 0) {
-								await fs.writeFile(`${targetDbPath}${suffix}`, sidecar, { mode: 0o600 });
-							}
-						}
-						repairAndCheckpointAgentDb(targetDbPath);
-						const repairedBytes = new Uint8Array(await fs.readFile(targetDbPath));
-						await writeContainerFileBytes(containerNameValue, "/data/.omp/agent/agent.db", repairedBytes, {
-							onlyIfMissing: false,
-							removeSqliteSidecars: true,
-							runDockerBytes,
-						});
-					} finally {
-						await fs.rm(repairDir, { recursive: true, force: true }).catch(() => undefined);
-					}
-				}
-			} else {
-				throw err;
-			}
 		}
 
-		// Smart-merge models.yml using shared helper (always non-destructive: preserves remote-only providers/models while syncing new ones).
+		// Smart-merge legacy auth.json so remote-only keys survive while syncing new ones and pruning removed ones.
+		let seedAuthText: string | null = null;
 		try {
-			const seedModels = await fs.readFile(path.join(seedDir, "models.yml"), "utf8");
-			if (seedModels.trim()) {
-				const existingModels = await readContainerFileText(
-					containerNameValue,
-					"/data/.omp/agent/models.yml",
-					runDocker,
-				);
-				const merged = mergeModelsYamlStrings(existingModels, seedModels);
-				await writeContainerFileBytes(
-					containerNameValue,
-					"/data/.omp/agent/models.yml",
-					new TextEncoder().encode(merged),
-					{ onlyIfMissing: false, runDockerBytes },
-				);
-			}
+			const raw = await fs.readFile(path.join(seedDir, "auth.json"), "utf8");
+			if (raw.trim()) seedAuthText = raw;
 		} catch (err) {
 			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
 		}
-
-		// Smart-merge legacy auth.json so remote-only keys survive while syncing new ones.
-		try {
-			const seedAuth = await fs.readFile(path.join(seedDir, "auth.json"), "utf8");
-			if (seedAuth.trim()) {
-				const existingAuth = await readContainerFileText(
-					containerNameValue,
-					"/data/.omp/agent/auth.json",
-					runDocker,
-				);
-				const merged = mergeAuthJsonStrings(existingAuth, seedAuth);
+		if (seedAuthText !== null || removedAuthJsonProviders.length > 0) {
+			const existingAuth = await readContainerFileText(containerNameValue, "/data/.omp/agent/auth.json", runDocker);
+			if (existingAuth !== null || seedAuthText !== null) {
+				const merged = mergeAuthJsonStrings(existingAuth, seedAuthText ?? "", {
+					preferSeed,
+					removedProviders: removedAuthJsonProviders,
+				});
 				await writeContainerFileBytes(
 					containerNameValue,
 					"/data/.omp/agent/auth.json",
@@ -1315,8 +1330,30 @@ async function seedContainerAgentFilesFromSupervisor(
 					{ onlyIfMissing: false, runDockerBytes },
 				);
 			}
-		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+		}
+	}
+
+	// Smart-merge models.yml using shared helper (always runs even in auth-gateway mode since custom providers/endpoints are not OAuth tokens).
+	let seedModelsText: string | null = null;
+	try {
+		const raw = await fs.readFile(path.join(seedDir, "models.yml"), "utf8");
+		if (raw.trim()) seedModelsText = raw;
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+	}
+	if (seedModelsText !== null || removedProviders.length > 0) {
+		const existingModels = await readContainerFileText(containerNameValue, "/data/.omp/agent/models.yml", runDocker);
+		if (existingModels !== null || seedModelsText !== null) {
+			const merged = mergeModelsYamlStrings(existingModels, seedModelsText ?? "", {
+				preferSeed,
+				removedProviders,
+			});
+			await writeContainerFileBytes(
+				containerNameValue,
+				"/data/.omp/agent/models.yml",
+				new TextEncoder().encode(merged),
+				{ onlyIfMissing: false, runDockerBytes },
+			);
 		}
 	}
 
@@ -1462,6 +1499,7 @@ async function seedContainerAgentFilesFromSupervisor(
 	} catch {
 		// optional marketplaces.json
 	}
+	return { authSkipped: skipAuth };
 }
 
 async function seedContainerAgentFiles(
@@ -1625,17 +1663,32 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 					return Response.json({ error: "Unauthorized." }, { status: 401 });
 				}
 				if (url.pathname === "/seed/apply" && request.method === "POST") {
+					const preferSeed = url.searchParams.get("preferSeed") === "1";
+					const removedProviders = parseProviderCsvParam(url.searchParams.get("removedProviders"));
+					const removedCredentialProviders = parseProviderCsvParam(
+						url.searchParams.get("removedCredentialProviders"),
+					);
+					const removedAuthJsonProviders = parseProviderCsvParam(url.searchParams.get("removedAuthJsonProviders"));
 					const body = await readLimitedBody(request, MAX_FILE_BODY_BYTES);
-					if (body.byteLength === 0) return Response.json({ ok: true, seedDirUpdated: false });
-					let entries: SafeTarEntry[];
-					try {
-						entries = await parseSafeTarGz(body, {
-							maxCompressedBytes: MAX_FILE_BODY_BYTES,
-							allowPath: isAllowedAgentSeedPath,
-						});
-					} catch (cause) {
-						const msg = cause instanceof Error ? cause.message : String(cause);
-						return Response.json({ error: msg }, { status: /exceeds.*size|limit/i.test(msg) ? 413 : 400 });
+					if (
+						body.byteLength === 0 &&
+						removedProviders.length === 0 &&
+						removedCredentialProviders.length === 0 &&
+						removedAuthJsonProviders.length === 0
+					) {
+						return Response.json({ ok: true, seedDirUpdated: false });
+					}
+					let entries: SafeTarEntry[] = [];
+					if (body.byteLength > 0) {
+						try {
+							entries = await parseSafeTarGz(body, {
+								maxCompressedBytes: MAX_FILE_BODY_BYTES,
+								allowPath: isAllowedAgentSeedPath,
+							});
+						} catch (cause) {
+							const msg = cause instanceof Error ? cause.message : String(cause);
+							return Response.json({ error: msg }, { status: /exceeds.*size|limit/i.test(msg) ? 413 : 400 });
+						}
 					}
 					const hostSeedDir =
 						dependencies.seedDir?.trim() || process.env.OMP_BOT_AGENT_SEED_DIR?.trim() || "/omp-seed";
@@ -1643,9 +1696,16 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-host-seed-"));
 						try {
 							await fs.chmod(tmpDir, 0o700);
-							await extractSafeTarEntries(entries, tmpDir, { privateMode: true });
+							if (entries.length > 0) {
+								await extractSafeTarEntries(entries, tmpDir, { privateMode: true });
+							}
 							try {
-								await applySeedToHostDir(hostSeedDir, tmpDir);
+								await applySeedToHostDir(hostSeedDir, tmpDir, {
+									preferSeed,
+									removedProviders,
+									removedCredentialProviders,
+									removedAuthJsonProviders,
+								});
 								return Response.json({ ok: true, seedDirUpdated: true });
 							} catch (err) {
 								const code = (err as NodeJS.ErrnoException).code;
@@ -1667,7 +1727,8 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 					const container = url.searchParams.get("container");
 					const execRejection = await validateExecContainer(container, dependencies);
 					if (execRejection) return execRejection;
-					const routineToken = request.headers.get("x-omp-bot-routine-token") ?? undefined;
+					const rawRoutineToken = request.headers.get("x-omp-bot-routine-token");
+					const routineToken = rawRoutineToken && rawRoutineToken.length > 0 ? rawRoutineToken : undefined;
 					if (routineToken !== undefined && !/^[A-Za-z0-9_-]{32,128}$/.test(routineToken)) {
 						return Response.json({ error: "Invalid routine callback token." }, { status: 400 });
 					}
@@ -2056,51 +2117,97 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						const container = containerName(id);
 						const rejection = await validateExecContainer(container, dependencies);
 						if (rejection) return rejection;
+						const preferSeed = url.searchParams.get("preferSeed") === "1";
+						const removedProviders = parseProviderCsvParam(url.searchParams.get("removedProviders"));
+						const removedCredentialProviders = parseProviderCsvParam(
+							url.searchParams.get("removedCredentialProviders"),
+						);
+						const removedAuthJsonProviders = parseProviderCsvParam(
+							url.searchParams.get("removedAuthJsonProviders"),
+						);
 						const body = await readLimitedBody(request, MAX_FILE_BODY_BYTES);
-						if (body.byteLength === 0) return Response.json({ ok: true });
-						let entries: SafeTarEntry[];
-						try {
-							entries = await parseSafeTarGz(body, {
-								maxCompressedBytes: MAX_FILE_BODY_BYTES,
-								allowPath: isAllowedAgentSeedPath,
-							});
-						} catch (cause) {
-							const msg = cause instanceof Error ? cause.message : String(cause);
-							return Response.json({ error: msg }, { status: /exceeds.*size|limit/i.test(msg) ? 413 : 400 });
+						if (
+							body.byteLength === 0 &&
+							removedProviders.length === 0 &&
+							removedCredentialProviders.length === 0 &&
+							removedAuthJsonProviders.length === 0
+						) {
+							return Response.json({ ok: true, authSkipped: false });
+						}
+						let entries: SafeTarEntry[] = [];
+						if (body.byteLength > 0) {
+							try {
+								entries = await parseSafeTarGz(body, {
+									maxCompressedBytes: MAX_FILE_BODY_BYTES,
+									allowPath: isAllowedAgentSeedPath,
+								});
+							} catch (cause) {
+								const msg = cause instanceof Error ? cause.message : String(cause);
+								return Response.json({ error: msg }, { status: /exceeds.*size|limit/i.test(msg) ? 413 : 400 });
+							}
 						}
 						return await withContainerLock(id, async () => {
 							const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-seed-"));
+							let authSkipped = false;
 							try {
 								await fs.chmod(tmpDir, 0o700);
-								await extractSafeTarEntries(entries, tmpDir, { privateMode: true });
+								if (entries.length > 0) {
+									await extractSafeTarEntries(entries, tmpDir, { privateMode: true });
+								}
 								const useAuthGateway = Boolean(
 									process.env.OMP_BOT_AUTH_GATEWAY_URL?.trim() &&
 										process.env.OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE?.trim(),
 								);
-								await seedContainerAgentFilesFromSupervisor(container, tmpDir, {
+								const seedRes = await seedContainerAgentFilesFromSupervisor(container, tmpDir, {
 									overwritePortable: true,
 									overwriteAuth: true,
 									skipAuth: useAuthGateway,
+									preferSeed,
+									removedProviders,
+									removedCredentialProviders,
+									removedAuthJsonProviders,
 									runDocker,
 									runDockerBytes,
 								});
+								authSkipped = seedRes.authSkipped;
 							} finally {
 								await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
 							}
-							return Response.json({ ok: true });
+							return Response.json({
+								ok: true,
+								authSkipped,
+								...(authSkipped
+									? {
+											warning:
+												"Container credential sync skipped because OMP_BOT_AUTH_GATEWAY_URL is enabled.",
+										}
+									: {}),
+							});
 						});
 					}
 					if (action === "command" && request.method === "POST") {
 						const container = containerName(id);
 						const rejection = await validateExecContainer(container, dependencies);
 						if (rejection) return rejection;
-						const body = await readLimitedJson<{ args?: unknown; stdin?: unknown; timeoutMs?: unknown }>(request);
+						const body = await readLimitedJson<{
+							args?: unknown;
+							stdin?: unknown;
+							timeoutMs?: unknown;
+							env?: unknown;
+						}>(request);
 						if (
 							!Array.isArray(body.args) ||
 							body.args.length === 0 ||
 							!body.args.every(arg => typeof arg === "string")
 						) {
 							return Response.json({ error: "args must be a non-empty string array." }, { status: 400 });
+						}
+						const validatedEnv = validateCommandEnv(body.env);
+						const envFlags: string[] = [];
+						if (validatedEnv) {
+							for (const key of Object.keys(validatedEnv)) {
+								envFlags.push("-e", key);
+							}
 						}
 						const stdin = typeof body.stdin === "string" ? body.stdin : undefined;
 						const requestedTimeoutMs =
@@ -2126,9 +2233,10 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						}
 						const dockerTimeoutMs = effectiveTimeoutMs + DOCKER_COMMAND_OVERHEAD_MS;
 						const result = await runDocker(
-							["exec", ...(stdin === undefined ? [] : ["-i"]), container, ...guardedArgs],
+							["exec", ...(stdin === undefined ? [] : ["-i"]), ...envFlags, container, ...guardedArgs],
 							stdin,
 							dockerTimeoutMs,
+							validatedEnv,
 						);
 						if (result.exitCode === 124 && !result.stderr.trim()) {
 							const reportedSecs = Math.max(1, Math.ceil(effectiveTimeoutMs / 1000));
@@ -2144,7 +2252,8 @@ export function startSupervisor(port = 7800, dependencies: SupervisorDependencie
 						}
 						const rejection = await validateExecContainer(container, dependencies);
 						if (rejection) return rejection;
-						const routineToken = request.headers.get("x-omp-bot-routine-token") ?? undefined;
+						const rawRoutineToken = request.headers.get("x-omp-bot-routine-token");
+						const routineToken = rawRoutineToken && rawRoutineToken.length > 0 ? rawRoutineToken : undefined;
 						if (routineToken !== undefined && !/^[A-Za-z0-9_-]{32,128}$/.test(routineToken)) {
 							return Response.json({ error: "Invalid routine callback token." }, { status: 400 });
 						}

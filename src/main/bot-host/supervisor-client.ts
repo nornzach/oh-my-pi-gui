@@ -25,6 +25,79 @@ export interface ExecInitMessage {
 }
 
 const MAX_EXEC_EXTRA_ENV_ENTRIES = 64;
+const MAX_COMMAND_ENV_ENTRIES = 128;
+const COMMAND_ENV_KEY_RE = /^[A-Z_][A-Z0-9_]{0,127}$/;
+const RESERVED_COMMAND_ENV_KEYS = new Set([
+	"PATH",
+	"HOME",
+	"DOCKER_HOST",
+	"DOCKER_CONFIG",
+	"DOCKER_TLS_VERIFY",
+	"DOCKER_CERT_PATH",
+	"OMP_BOT_ID",
+	"PI_CODING_AGENT_DIR",
+	"OMP_CODING_AGENT_DIR",
+	"SUPERVISOR_TOKEN",
+	"LD_PRELOAD",
+	"LD_LIBRARY_PATH",
+	"DYLD_INSERT_LIBRARIES",
+	"DYLD_LIBRARY_PATH",
+	"NODE_OPTIONS",
+]);
+
+export interface BotCommandOptions {
+	stdin?: string;
+	timeoutMs?: number;
+	env?: Record<string, string>;
+}
+
+export interface BotCommandResult {
+	stdout: string;
+	stderr: string;
+	exitCode: number;
+}
+
+export function validateCommandEnv(raw: unknown): Record<string, string> | undefined {
+	if (raw === undefined) return undefined;
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		throw new RequestBodyError("env must be a plain object mapping string keys to string values.", 400);
+	}
+	const entries = Object.entries(raw as Record<string, unknown>);
+	if (entries.length > MAX_COMMAND_ENV_ENTRIES) {
+		throw new RequestBodyError(`env exceeds maximum of ${MAX_COMMAND_ENV_ENTRIES} entries.`, 400);
+	}
+	const validated: Record<string, string> = {};
+	let count = 0;
+	for (const [key, val] of entries) {
+		if (!COMMAND_ENV_KEY_RE.test(key) || RESERVED_COMMAND_ENV_KEYS.has(key)) {
+			throw new RequestBodyError(`Invalid env key "${key}".`, 400);
+		}
+		if (typeof val !== "string" || val.includes("\0")) {
+			throw new RequestBodyError(`Invalid env value for "${key}".`, 400);
+		}
+		validated[key] = val;
+		count += 1;
+	}
+	return count > 0 ? validated : undefined;
+}
+
+export function normalizeCommandCallArgs(
+	stdinOrOptions?: string | BotCommandOptions,
+	options?: { timeoutMs?: number; env?: Record<string, string> },
+): BotCommandOptions {
+	if (typeof stdinOrOptions === "object" && stdinOrOptions !== null) {
+		return {
+			stdin: stdinOrOptions.stdin,
+			timeoutMs: stdinOrOptions.timeoutMs ?? options?.timeoutMs,
+			env: stdinOrOptions.env ?? options?.env,
+		};
+	}
+	return {
+		stdin: stdinOrOptions,
+		timeoutMs: options?.timeoutMs,
+		env: options?.env,
+	};
+}
 
 export const MAX_JSON_BODY_BYTES = 1024 * 1024;
 export const MAX_MESSAGE_JSON_BODY_BYTES = 16 * 1024 * 1024;
@@ -157,6 +230,30 @@ export interface ExecSession {
 	close(): void;
 }
 
+const SAFE_PROVIDER_NAME_RE = /^[a-zA-Z0-9._-]{1,80}$/;
+
+function sanitizeProviderNames(list?: readonly string[]): string[] {
+	if (!list || list.length === 0) return [];
+	return [
+		...new Set(list.map(p => (typeof p === "string" ? p.trim() : "")).filter(p => SAFE_PROVIDER_NAME_RE.test(p))),
+	];
+}
+
+export interface ApplyAgentSeedOptions {
+	skipHostSeed?: boolean;
+	preferSeed?: boolean;
+	removedProviders?: readonly string[];
+	removedCredentialProviders?: readonly string[];
+	removedAuthJsonProviders?: readonly string[];
+}
+
+export interface ApplyAgentSeedResult {
+	ok: boolean;
+	seedDirUpdated?: boolean;
+	authSkipped?: boolean;
+	warnings?: string[];
+}
+
 export interface BotHostSupervisor {
 	readonly backend?: RemoteHostBackend;
 	createContainer(bot: BotProfile): Promise<SupervisorContainer>;
@@ -170,9 +267,9 @@ export interface BotHostSupervisor {
 	command(
 		botId: string,
 		args: string[],
-		stdin?: string,
-		options?: { timeoutMs?: number },
-	): Promise<{ stdout: string; stderr: string; exitCode: number }>;
+		stdinOrOptions?: string | BotCommandOptions,
+		options?: { timeoutMs?: number; env?: Record<string, string> },
+	): Promise<BotCommandResult>;
 	listFiles(botId: string, path: string): Promise<BotFileEntry[]>;
 	listSessionFiles?(botId: string): Promise<BotFileEntry[]>;
 	workspaceDirFor?(botId: string): string;
@@ -193,8 +290,8 @@ export interface BotHostSupervisor {
 	applyAgentSeed?(
 		tarGzBase64: string,
 		botIds?: readonly string[],
-		options?: { skipHostSeed?: boolean },
-	): Promise<void>;
+		options?: ApplyAgentSeedOptions,
+	): Promise<ApplyAgentSeedResult>;
 }
 
 export class SupervisorClient implements BotHostSupervisor {
@@ -322,21 +419,24 @@ export class SupervisorClient implements BotHostSupervisor {
 	async command(
 		botId: string,
 		args: string[],
-		stdin?: string,
-		options?: { timeoutMs?: number },
-	): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-		const payload: { args: string[]; stdin?: string; timeoutMs?: number } = { args };
-		if (stdin !== undefined) payload.stdin = stdin;
-		if (options?.timeoutMs !== undefined) payload.timeoutMs = options.timeoutMs;
+		stdinOrOptions?: string | BotCommandOptions,
+		options?: { timeoutMs?: number; env?: Record<string, string> },
+	): Promise<BotCommandResult> {
+		const normalized = normalizeCommandCallArgs(stdinOrOptions, options);
+		const validatedEnv = validateCommandEnv(normalized.env);
+		const payload: { args: string[]; stdin?: string; timeoutMs?: number; env?: Record<string, string> } = { args };
+		if (normalized.stdin !== undefined) payload.stdin = normalized.stdin;
+		if (normalized.timeoutMs !== undefined) payload.timeoutMs = normalized.timeoutMs;
+		if (validatedEnv !== undefined) payload.env = validatedEnv;
 		const response = await this.#request(
 			`/containers/${encodeURIComponent(botId)}/command`,
 			{
 				method: "POST",
 				body: JSON.stringify(payload),
 			},
-			options?.timeoutMs ? Math.max(options.timeoutMs + 15_000, 30_000) : 180_000,
+			normalized.timeoutMs ? Math.max(normalized.timeoutMs + 15_000, 30_000) : 180_000,
 		);
-		return (await response.json()) as { stdout: string; stderr: string; exitCode: number };
+		return (await response.json()) as BotCommandResult;
 	}
 
 	async listFiles(botId: string, path: string): Promise<BotFileEntry[]> {
@@ -381,33 +481,88 @@ export class SupervisorClient implements BotHostSupervisor {
 	async applyAgentSeed(
 		tarGzBase64: string,
 		botIds?: readonly string[],
-		options?: { skipHostSeed?: boolean },
-	): Promise<void> {
-		const raw = Buffer.from(tarGzBase64, "base64");
-		if (raw.byteLength === 0) return;
+		options?: ApplyAgentSeedOptions,
+	): Promise<ApplyAgentSeedResult> {
+		const raw = tarGzBase64 ? Buffer.from(tarGzBase64, "base64") : Buffer.alloc(0);
+		const removedProviders = sanitizeProviderNames(options?.removedProviders);
+		const removedCredentialProviders = sanitizeProviderNames(options?.removedCredentialProviders);
+		const removedAuthJsonProviders = sanitizeProviderNames(options?.removedAuthJsonProviders);
+		if (
+			raw.byteLength === 0 &&
+			removedProviders.length === 0 &&
+			removedCredentialProviders.length === 0 &&
+			removedAuthJsonProviders.length === 0
+		) {
+			return { ok: true, seedDirUpdated: false, authSkipped: false, warnings: [] };
+		}
+		const params = new URLSearchParams();
+		if (options?.preferSeed) params.set("preferSeed", "1");
+		if (removedProviders.length > 0) params.set("removedProviders", removedProviders.join(","));
+		if (removedCredentialProviders.length > 0) {
+			params.set("removedCredentialProviders", removedCredentialProviders.join(","));
+		}
+		if (removedAuthJsonProviders.length > 0) {
+			params.set("removedAuthJsonProviders", removedAuthJsonProviders.join(","));
+		}
+		const qs = params.size > 0 ? `?${params.toString()}` : "";
+		let seedDirUpdated: boolean | undefined;
+		let authSkipped = false;
+		const warningSet = new Set<string>();
+		const collectResponseMeta = (payload: unknown) => {
+			if (!payload || typeof payload !== "object") return;
+			const rec = payload as {
+				seedDirUpdated?: unknown;
+				authSkipped?: unknown;
+				warning?: unknown;
+				warnings?: unknown;
+			};
+			if (typeof rec.seedDirUpdated === "boolean") {
+				seedDirUpdated = rec.seedDirUpdated;
+			}
+			if (rec.authSkipped === true) {
+				authSkipped = true;
+			}
+			if (typeof rec.warning === "string" && rec.warning.trim()) {
+				warningSet.add(rec.warning.trim());
+			}
+			if (Array.isArray(rec.warnings)) {
+				for (const item of rec.warnings) {
+					if (typeof item === "string" && item.trim()) warningSet.add(item.trim());
+				}
+			}
+		};
 		// Always update host-level /omp-seed so future bots receive synced credentials even when 0 bots exist yet.
 		if (!options?.skipHostSeed) {
-			await this.#request("/seed/apply", {
+			const hostRes = await this.#request(`/seed/apply${qs}`, {
 				method: "POST",
 				headers: { "content-type": "application/gzip" },
 				body: new Blob([Uint8Array.from(raw)]),
 			});
+			collectResponseMeta(await hostRes.json().catch(() => null));
 		}
-		if (!botIds || botIds.length === 0) return;
-		for (const botId of botIds) {
-			try {
-				await this.#request(`/containers/${encodeURIComponent(botId)}/apply-seed`, {
-					method: "POST",
-					headers: { "content-type": "application/gzip" },
-					body: new Blob([Uint8Array.from(raw)]),
-				});
-			} catch (err) {
-				if (err instanceof SupervisorHttpError && (err.status === 404 || err.status === 409)) {
-					continue;
+		if (botIds && botIds.length > 0) {
+			for (const botId of botIds) {
+				try {
+					const containerRes = await this.#request(`/containers/${encodeURIComponent(botId)}/apply-seed${qs}`, {
+						method: "POST",
+						headers: { "content-type": "application/gzip" },
+						body: new Blob([Uint8Array.from(raw)]),
+					});
+					collectResponseMeta(await containerRes.json().catch(() => null));
+				} catch (err) {
+					if (err instanceof SupervisorHttpError && (err.status === 404 || err.status === 409)) {
+						continue;
+					}
+					throw err;
 				}
-				throw err;
 			}
 		}
+		return {
+			ok: true,
+			...(seedDirUpdated !== undefined ? { seedDirUpdated } : {}),
+			...(authSkipped ? { authSkipped: true } : {}),
+			warnings: [...warningSet],
+		};
 	}
 
 	async fetchVncAsset(botId: string, assetPath: string): Promise<Response> {
@@ -470,12 +625,13 @@ export class SupervisorClient implements BotHostSupervisor {
 			url: string | URL,
 			options: { headers: Record<string, string> },
 		) => WebSocket;
-		const socket = new BunWebSocket(url, {
-			headers: {
-				authorization: `Bearer ${this.#token}`,
-				"x-omp-bot-routine-token": routineToken,
-			},
-		});
+		const headers: Record<string, string> = {
+			authorization: `Bearer ${this.#token}`,
+		};
+		if (routineToken) {
+			headers["x-omp-bot-routine-token"] = routineToken;
+		}
+		const socket = new BunWebSocket(url, { headers });
 		const opened = Promise.withResolvers<void>();
 		const pending: unknown[] = [];
 		const reassembler = new ChunkReassembler();

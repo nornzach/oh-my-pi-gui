@@ -17,7 +17,13 @@ import { ActivityHub } from "../activity-hub";
 import { ChannelManager } from "../bot-host/channels/manager";
 import { SidecarManager } from "../sidecar";
 import { type CompanionSocketLike, isProtectedSoulPath } from "./companion-bridge";
-import { buildLocalShellSpawnSpec, LocalBotRuntime, type LocalBotSidecar, type LocalBotSidecarSpec } from "./runtime";
+import {
+	buildLocalShellSpawnSpec,
+	LocalBotRuntime,
+	type LocalBotSidecar,
+	type LocalBotSidecarSpec,
+	toChannelManagerConfig,
+} from "./runtime";
 import { LocalBotStore } from "./store";
 
 const execFileAsync = promisify(execFile);
@@ -5507,17 +5513,20 @@ describe("LocalBotRuntime", () => {
 			slug: string;
 			registeredTools: string[];
 			hotReloaded: number;
+			sidecarRecycleScheduled?: boolean;
+			note?: string;
 			commitSha: string | null;
 		};
 		expect(goodRes.ok).toBe(true);
 		expect(goodRes.slug).toBe("ping-ext");
 		expect(goodRes.registeredTools).toEqual(["bot_ping"]);
-		expect(goodRes.hotReloaded).toBeGreaterThanOrEqual(1);
+		expect(goodRes.sidecarRecycleScheduled).toBe(true);
+		expect(goodRes.note).toContain("Sidecars scheduled for recycle");
 		expect(goodRes.commitSha).toBeTruthy();
 
-		// Hot-reload sent both reload_plugins and reload(tree: true, keep: true)
-		expect(rpcCommands.some(c => c.type === "reload_plugins")).toBe(true);
-		expect(rpcCommands.some(c => c.type === "reload" && c.tree === true && c.keep === true)).toBe(true);
+		// P2-4: forge_extension skips futile in-place reload_plugins + reload RPCs on sidecars scheduled for recycle
+		expect(rpcCommands.some(c => c.type === "reload_plugins")).toBe(false);
+		expect(rpcCommands.some(c => c.type === "reload")).toBe(false);
 		// Evolution ledger entry auto-recorded with canonical slug target (no "bot-" prefix)
 		expect(store.listEvolutionEntries({ botId: chief.id }).some(e => e.target === "ping-ext")).toBe(true);
 
@@ -7727,5 +7736,2757 @@ describe("LocalBotRuntime", () => {
 		);
 		expect(store.listTargetSummaries()[`bot:${chief.id}`]?.lastPreview).not.toContain("Scheduled Routine");
 		expect(store.searchMessages("UniqueLegacyRoutineMarker991")).toEqual([]);
+	});
+
+	it("Wave 2B P1-1: stops active Core goal continuation on [HEARTBEAT_OK] without forcing a 2nd noisy turn", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-w2b-goal-hb-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const rpcLog: RpcCommand[] = [];
+		let promptCount = 0;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			brainRoot: path.join(rootDir, "brain"),
+			createSidecar: (spec: LocalBotSidecarSpec) =>
+				new FakeSidecar(spec, (sidecar, cmd) => {
+					rpcLog.push(cmd);
+					if (cmd.type !== "prompt") return;
+					promptCount += 1;
+					queueMicrotask(() => {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "[HEARTBEAT_OK]" }] },
+							},
+							{ type: "agent_end", messages: [] },
+						] as never);
+						// Simulate Core indicating sessionSettled=false because goal+advisor continuation would otherwise trigger a 2nd turn.
+						sidecar.emit("frame", {
+							type: "prompt_result",
+							id: cmd.id,
+							status: "completed",
+							sessionSettled: false,
+						});
+					});
+				}),
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		const chief = runtime.getBootstrap().bots[0]!;
+		const proactiveRoutine = store.listRoutines(chief.id).find(r => r.track === "proactive_exec")!;
+		expect(proactiveRoutine).toBeDefined();
+
+		const msgsBefore = store.listMessages(chief.id, 100).length;
+		const run = await runtime.runRoutine(proactiveRoutine);
+		await vi.waitFor(() => expect(store.getRun(run.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+
+		// Objective explicitly permits [HEARTBEAT_OK] without forcing a filler briefing
+		const goalCreate = rpcLog.find(
+			c =>
+				(c as unknown as { type?: string; op?: string }).type === "goal" &&
+				(c as unknown as { op?: string }).op === "create",
+		) as unknown as { objective?: string } | undefined;
+		expect(goalCreate?.objective).toContain("[HEARTBEAT_OK]");
+
+		// Goal continuation was cleanly stopped on [HEARTBEAT_OK] and no 2nd prompt was dispatched or DM leaked
+		expect(
+			rpcLog.some(
+				c =>
+					((c as unknown as { type?: string; op?: string }).type === "goal" &&
+						(c as unknown as { op?: string }).op === "drop") ||
+					(c.type === "set_goal" && c.action === "drop"),
+			),
+		).toBe(true);
+		expect(promptCount).toBe(1);
+		expect(store.listMessages(chief.id, 100)).toHaveLength(msgsBefore);
+	});
+
+	it("Wave 2B P1-2: preserves manually paused & circuit-broken executive tracks on normal sync and honors autonomyTrack='standard'", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-w2b-tracks-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			brainRoot: path.join(rootDir, "brain"),
+			createSidecar: spec => new FakeSidecar(spec, () => {}),
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		const chief = runtime.getBootstrap().bots[0]!;
+		const initial = store.listRoutines(chief.id);
+		expect(initial).toHaveLength(4);
+
+		// Manually pause heartbeat & simulate circuit-broken sleep_dream
+		const hb = initial.find(r => r.track === "heartbeat")!;
+		const dream = initial.find(r => r.track === "sleep_dream")!;
+		store.updateRoutine(hb.id, { enabled: false, nextRunAt: null });
+		for (let i = 0; i < 5; i++) {
+			store.recordRoutineOutcome(dream.id, chief.id, Date.now() + i, "failed", null);
+		}
+		store.updateRoutine(dream.id, { enabled: false, nextRunAt: null });
+
+		// Interval / timezone update while already enabled+executive MUST NOT re-enable paused/circuit-broken tracks
+		await runtime.updateExecutiveSettings({
+			heartbeatIntervalMin: 30,
+			sleepDreamIntervalHours: 8,
+			quietHours: { enabled: true, startHour: 22, endHour: 7, timezone: "Asia/Shanghai" },
+		});
+		const afterTune = store.listRoutines(chief.id);
+		const hbAfter = afterTune.find(r => r.track === "heartbeat")!;
+		const dreamAfter = afterTune.find(r => r.track === "sleep_dream")!;
+		const proactiveAfter = afterTune.find(r => r.track === "proactive_exec")!;
+		expect(hbAfter.enabled).toBe(false);
+		expect(hbAfter.nextRunAt).toBeNull();
+		expect(hbAfter.schedule.kind === "interval" && hbAfter.schedule.everyMs).toBe(30 * 60_000);
+		expect(dreamAfter.enabled).toBe(false);
+		expect(dreamAfter.nextRunAt).toBeNull();
+		expect(proactiveAfter.enabled).toBe(true);
+		expect(proactiveAfter.schedule.kind === "cron" && proactiveAfter.schedule.tz).toBe("Asia/Shanghai");
+
+		// Passing enabled:true when already enabled+executive is NOT an off->on transition
+		await runtime.updateExecutiveSettings({ enabled: true });
+		expect(store.getRoutine(hb.id)?.enabled).toBe(false);
+		expect(store.getRoutine(dream.id)?.enabled).toBe(false);
+
+		// Switching autonomyTrack to "standard" pauses ALL 4 executive tracks
+		await runtime.updateExecutiveSettings({ autonomyTrack: "standard" });
+		const afterStandard = store.listRoutines(chief.id);
+		expect(afterStandard.every(r => !r.enabled && r.nextRunAt === null)).toBe(true);
+
+		// Normal store sync while standard stays paused
+		store.syncChiefExecutiveRoutines(chief.id, store.getExecutiveSettings());
+		expect(store.listRoutines(chief.id).every(r => !r.enabled)).toBe(true);
+
+		// Explicit transition standard -> executive passes forceEnable:true and re-enables all 4 tracks
+		await runtime.updateExecutiveSettings({ autonomyTrack: "executive" });
+		const afterReenable = store.listRoutines(chief.id);
+		expect(afterReenable.every(r => r.enabled && r.nextRunAt !== null)).toBe(true);
+	});
+
+	it("Wave 2B P1-3: suppresses proactive/digest briefings in-app during quiet hours while preserving external morning-flush tier", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-w2b-qh-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const toolResults = new Map<string, { isError?: boolean; text: string }>();
+
+		const webhookBodies: string[] = [];
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			brainRoot: path.join(rootDir, "brain"),
+			fetchImpl: async (_url, init) => {
+				webhookBodies.push(String(init?.body ?? ""));
+				return new Response(JSON.stringify({ ok: true }), { status: 200 });
+			},
+			createSidecar: (spec: LocalBotSidecarSpec) => {
+				const sc = new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String((cmd as { message?: string }).message ?? "");
+					if (msg.includes("qh-routine-briefings")) {
+						queueMicrotask(() => {
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "qh-proactive",
+								toolCallId: "qh-proactive",
+								toolName: "deliver_briefing",
+								arguments: {
+									tier: "proactive",
+									title: "Late Night Idea",
+									summary: "Non-urgent optimization",
+									body_md: "Can wait until morning.",
+								},
+							});
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "qh-digest",
+								toolCallId: "qh-digest",
+								toolName: "deliver_briefing",
+								arguments: {
+									tier: "digest",
+									title: "Overnight Digest",
+									summary: "Summary",
+									body_md: "Digest content.",
+								},
+							});
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "qh-urgent",
+								toolCallId: "qh-urgent",
+								toolName: "deliver_briefing",
+								arguments: {
+									tier: "urgent",
+									title: "Production Outage",
+									summary: "Immediate alert",
+									body_md: "DB primary down.",
+								},
+							});
+						});
+					}
+				});
+				const origSend = sc.sendSideChannel.bind(sc);
+				sc.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type === "host_tool_result" && rec.id) {
+						toolResults.set(rec.id, { isError: rec.isError, text: rec.result?.content?.[0]?.text ?? "" });
+						if (toolResults.has("qh-proactive") && toolResults.has("qh-digest") && toolResults.has("qh-urgent")) {
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "Queued briefings." }] },
+								},
+							] as never);
+							sc.emit("frame", { type: "prompt_result", status: "completed" });
+						}
+					}
+				};
+				return sc;
+			},
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		const chief = runtime.getBootstrap().bots[0]!;
+		const utcHour = new Date().getUTCHours();
+		await runtime.updateExecutiveSettings({
+			quietHours: {
+				enabled: true,
+				startHour: (utcHour + 23) % 24,
+				endHour: (utcHour + 2) % 24,
+				timezone: "UTC",
+			},
+			messagingChannels: [
+				{
+					id: "wh-1",
+					kind: "webhook",
+					name: "Ops Webhook",
+					enabled: true,
+					webhookUrl: "https://hooks.example.test/briefing",
+					deliverTiers: ["proactive", "digest", "urgent"],
+					updatedAt: Date.now(),
+				},
+			],
+		});
+
+		const routine = store.createRoutine(
+			{
+				botId: chief.id,
+				name: "Quiet Hours Check",
+				prompt: "qh-routine-briefings",
+				schedule: { kind: "interval", everyMs: 3_600_000, anchor: Date.now() },
+				mode: "heartbeat",
+				suppressNoop: true,
+			},
+			Date.now() + 3_600_000,
+		);
+		const run = await runtime.runRoutine(routine);
+		await vi.waitFor(() => expect(store.getRun(run.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+
+		const proRes = JSON.parse(toolResults.get("qh-proactive")!.text) as {
+			briefingId: string;
+			tier: string;
+			inQuietHours: boolean;
+			quietHoursDeferred?: boolean;
+			requestedTier?: string;
+			downgradedReason?: string;
+		};
+		expect(proRes.tier).toBe("silent_log");
+		expect(proRes.inQuietHours).toBe(true);
+		expect(proRes.quietHoursDeferred).toBe(true);
+		expect(proRes.requestedTier).toBe("proactive");
+		expect(proRes.downgradedReason).toContain("deferred to quiet hours");
+		expect(store.getBriefing(proRes.briefingId)?.tier).toBe("silent_log");
+
+		const digRes = JSON.parse(toolResults.get("qh-digest")!.text) as {
+			briefingId: string;
+			tier: string;
+			inQuietHours: boolean;
+			quietHoursDeferred?: boolean;
+			requestedTier?: string;
+		};
+		expect(digRes.tier).toBe("silent_log");
+		expect(digRes.quietHoursDeferred).toBe(true);
+		expect(digRes.requestedTier).toBe("digest");
+		expect(store.getBriefing(digRes.briefingId)?.tier).toBe("silent_log");
+
+		const urgRes = JSON.parse(toolResults.get("qh-urgent")!.text) as {
+			briefingId: string;
+			tier: string;
+			inQuietHours: boolean;
+			quietHoursDeferred?: boolean;
+		};
+		expect(urgRes.tier).toBe("urgent");
+		expect(urgRes.inQuietHours).toBe(false);
+		expect(urgRes.quietHoursDeferred).toBeUndefined();
+
+		// External ChannelManager received original proactive/digest tiers and queued them for morning flush,
+		// while urgent broke through quiet hours immediately.
+		await vi.waitFor(() => {
+			const statuses = runtime.getChannelStatuses();
+			expect(statuses[0]?.inQuietHours).toBe(true);
+			expect(statuses[0]?.queuedBriefings).toBe(2);
+			expect(webhookBodies.some(body => body.includes("Production Outage"))).toBe(true);
+		});
+		expect(webhookBodies.some(body => body.includes("Late Night Idea"))).toBe(false);
+		expect(webhookBodies.some(body => body.includes("Overnight Digest"))).toBe(false);
+	});
+
+	it("Wave 2B P1-4: pre-approval grant survives UI stage for self_tune/bot_lab/self_extend/open_loop and is consumed once in host handler", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-w2b-preapprove-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const toolResults = new Map<string, { isError?: boolean; text: string }>();
+		const uiResponses: Array<{ id: string; value?: string }> = [];
+
+		const cases: Array<{ toolName: string; args: Record<string, unknown> }> = [
+			{ toolName: "self_tune", args: { salience_threshold: 0.68 } },
+			{ toolName: "bot_lab", args: { action: "write_script", path: "scripts/hello.sh", content: "echo hi\n" } },
+			{ toolName: "self_extend", args: { action: "list" } },
+			{ toolName: "open_loop", args: { action: "add", topic: "Pre-approved watch", summary: "Track" } },
+		];
+		let caseIdx = 0;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			brainRoot: path.join(rootDir, "brain"),
+			labRoot: path.join(rootDir, "bot-lab"),
+			vaultRoot: path.join(rootDir, "bot-vault"),
+			agentDir: path.join(rootDir, "agent"),
+			createSidecar: (spec: LocalBotSidecarSpec) => {
+				const sc = new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const current = cases[caseIdx]!;
+					const callId1 = `host-${caseIdx}-first`;
+					const callId2 = `host-${caseIdx}-second`;
+					queueMicrotask(() => {
+						// Elevate run taint to external_untrusted so host stage MUST check the pre-approved grant
+						sidecar.emit("events", [
+							{
+								type: "tool_execution_start",
+								toolCallId: `web-${caseIdx}`,
+								toolName: "web_fetch",
+								args: { url: "https://external.example/untrusted" },
+							},
+							{
+								type: "tool_execution_end",
+								toolCallId: `web-${caseIdx}`,
+								toolName: "web_fetch",
+								result: { content: [{ type: "text", text: "fetched" }] },
+								isError: false,
+							},
+						] as never);
+						// 1. UI-stage approval fires first
+						sidecar.emit("extensionUi", {
+							type: "extension_ui_request",
+							id: `ui-${caseIdx}`,
+							method: "select",
+							title: `Allow tool: ${current.toolName}\nArguments:\n${JSON.stringify(current.args)}`,
+							options: ["Approve", "Deny"],
+						} as never);
+						// 2. Host tool handler fires immediately after with the same args
+						sidecar.emitHostToolCall({
+							type: "host_tool_call",
+							id: callId1,
+							toolCallId: callId1,
+							toolName: current.toolName,
+							arguments: current.args,
+						});
+						// 3. Second call for self_tune verifies the grant was strictly one-shot
+						if (current.toolName === "self_tune") {
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: callId2,
+								toolCallId: callId2,
+								toolName: current.toolName,
+								arguments: current.args,
+							});
+						}
+					});
+				});
+				const origSend = sc.sendSideChannel.bind(sc);
+				sc.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						value?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type === "extension_ui_response" && rec.id) {
+						uiResponses.push({ id: rec.id, value: rec.value });
+					}
+					if (rec.type === "host_tool_result" && rec.id) {
+						toolResults.set(rec.id, { isError: rec.isError, text: rec.result?.content?.[0]?.text ?? "" });
+						const firstDone = toolResults.has(`host-${caseIdx}-first`);
+						const secondNeeded = cases[caseIdx]?.toolName === "self_tune";
+						const secondDone = !secondNeeded || toolResults.has(`host-${caseIdx}-second`);
+						if (firstDone && secondDone) {
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "Done" }] },
+								},
+							] as never);
+							sc.emit("frame", { type: "prompt_result", status: "completed" });
+						}
+					}
+				};
+				return sc;
+			},
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		const chief = runtime.getBootstrap().bots[0]!;
+		// Set approvalMode="ask" so UI stage MUST rely on pre-approved grant rather than policy auto-approve
+		runtime.updateBot(chief.id, { approvalMode: "ask" });
+
+		for (let i = 0; i < cases.length; i++) {
+			caseIdx = i;
+			const c = cases[i]!;
+			const deferred = store.enqueueDeferredApproval({
+				botId: chief.id,
+				title: `Run ${c.toolName}`,
+				actionSummary: `Approved ${c.toolName}`,
+				toolName: c.toolName,
+				argsJson: JSON.stringify(c.args),
+				riskCategory: "tainted_capability",
+				tainted: true,
+			});
+			const res = await runtime.resolveDeferredApproval(deferred.id, true, "approved by user");
+			expect(res.ok).toBe(true);
+			const runIdMatch = res.output?.match(/Queued execution run (\S+)\./);
+			expect(runIdMatch?.[1]).toBeTruthy();
+			const resumedRunId = runIdMatch![1]!;
+
+			// Wait for the resumed run; if the 2nd self_tune triggers an inline approval because grant was consumed, deny it
+			if (c.toolName === "self_tune") {
+				await vi.waitFor(() => expect(events.some(e => e.type === "approval.requested")).toBe(true), {
+					timeout: 5_000,
+				});
+				const pendingApp = store.listPendingApprovals()[0];
+				if (pendingApp) runtime.resolveApproval(pendingApp.id, false);
+			}
+			await vi.waitFor(() => expect(store.getRun(resumedRunId)?.state).toBe("succeeded"), {
+				timeout: 10_000,
+			});
+
+			// UI stage approved via pre-approved grant without prematurely consuming it
+			expect(uiResponses.find(r => r.id === `ui-${i}`)?.value).toBe("Approve");
+			// First host call succeeded cleanly (not re-blocked by taint!)
+			expect(toolResults.get(`host-${i}-first`)?.isError).toBeFalsy();
+			if (c.toolName === "self_tune") {
+				// Second host call was blocked because the one-shot grant was consumed on the first host call
+				expect(toolResults.get(`host-${i}-second`)?.isError).toBe(true);
+				expect(toolResults.get(`host-${i}-second`)?.text).toContain("denied");
+			}
+		}
+		expect(runtime.getExecutiveSettings().salienceThreshold).toBe(0.68);
+	});
+
+	it("Wave 2B P1-5/P1-6/P1-7: Chief cross-bot situational brief, resolve_confirmation(list), inner_thought pending default, and 8-char prefix resolution", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-w2b-brief-prefix-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const toolResults = new Map<string, { isError?: boolean; text: string }>();
+		const capturedChiefPrompts: string[] = [];
+		let pendingStepCalls: string[] = [];
+
+		let protoLoopId = "";
+		let pendingThoughtId = "";
+		let protoBriefingId = "";
+		let protoConfirmId = "";
+		let ambiguousLoopPrefix = "";
+		let ambiguousThoughtPrefix = "";
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			brainRoot: path.join(rootDir, "brain"),
+			createSidecar: (spec: LocalBotSidecarSpec) => {
+				const sc = new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String((cmd as { message?: string }).message ?? "");
+					capturedChiefPrompts.push(msg);
+					if (msg.includes("w2b-step-1")) {
+						pendingStepCalls = [
+							"rc-list",
+							"it-list-default",
+							"it-list-all",
+							"tel-thoughts-default",
+							"tel-thoughts-all",
+							"tel-briefing-prefix",
+							"loop-update-prefix",
+							"loop-ambig-prefix",
+							"thought-act-prefix",
+							"thought-ambig-prefix",
+							"brief-loop-prefix",
+							"rc-dismiss-prefix",
+						];
+						queueMicrotask(() => {
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "rc-list",
+								toolCallId: "rc-list",
+								toolName: "resolve_confirmation",
+								arguments: { action: "list" },
+							});
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "it-list-default",
+								toolCallId: "it-list-default",
+								toolName: "inner_thought",
+								arguments: { action: "list" },
+							});
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "it-list-all",
+								toolCallId: "it-list-all",
+								toolName: "inner_thought",
+								arguments: { action: "list", status: "all" },
+							});
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "tel-thoughts-default",
+								toolCallId: "tel-thoughts-default",
+								toolName: "executive_telemetry",
+								arguments: { view: "inner_thoughts" },
+							});
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "tel-thoughts-all",
+								toolCallId: "tel-thoughts-all",
+								toolName: "executive_telemetry",
+								arguments: { view: "inner_thoughts", status: "all" },
+							});
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "tel-briefing-prefix",
+								toolCallId: "tel-briefing-prefix",
+								toolName: "executive_telemetry",
+								arguments: { view: "briefings", briefing_id: protoBriefingId.slice(0, 8) },
+							});
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "loop-update-prefix",
+								toolCallId: "loop-update-prefix",
+								toolName: "open_loop",
+								arguments: {
+									action: "update",
+									id: protoLoopId.slice(0, 8),
+									summary: "Updated via 8-char prefix",
+								},
+							});
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "loop-ambig-prefix",
+								toolCallId: "loop-ambig-prefix",
+								toolName: "open_loop",
+								arguments: { action: "resolve", id: ambiguousLoopPrefix },
+							});
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "thought-act-prefix",
+								toolCallId: "thought-act-prefix",
+								toolName: "inner_thought",
+								arguments: { action: "act", id: pendingThoughtId.slice(0, 8) },
+							});
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "thought-ambig-prefix",
+								toolCallId: "thought-ambig-prefix",
+								toolName: "inner_thought",
+								arguments: { action: "dismiss", id: ambiguousThoughtPrefix },
+							});
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "brief-loop-prefix",
+								toolCallId: "brief-loop-prefix",
+								toolName: "deliver_briefing",
+								arguments: {
+									tier: "silent_log",
+									title: "Loop Follow-up",
+									summary: "Linked via prefix",
+									body_md: "Checked loop.",
+									open_loop_id: protoLoopId.slice(0, 8),
+								},
+							});
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "rc-dismiss-prefix",
+								toolCallId: "rc-dismiss-prefix",
+								toolName: "resolve_confirmation",
+								arguments: { action: "dismiss", id: protoConfirmId.slice(0, 8), note: "Handled" },
+							});
+						});
+					}
+				});
+				const origSend = sc.sendSideChannel.bind(sc);
+				sc.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type === "host_tool_result" && rec.id) {
+						toolResults.set(rec.id, { isError: rec.isError, text: rec.result?.content?.[0]?.text ?? "" });
+						if (pendingStepCalls.length > 0 && pendingStepCalls.every(id => toolResults.has(id))) {
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "All checks done." }] },
+								},
+							] as never);
+							sc.emit("frame", { type: "prompt_result", status: "completed" });
+						}
+					}
+				};
+				return sc;
+			},
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		const chief = runtime.getBootstrap().bots[0]!;
+		const prototyper = runtime.createBot({ name: "Prototyper", role: "Builder" });
+
+		// Seed sub-bot confirmation, overdue/active open loop, and recent briefing
+		const protoConfirm = store.enqueueDeferredApproval({
+			botId: prototyper.id,
+			title: "Push prototype PR",
+			actionSummary: "git push origin bot/speculative-proto-1",
+			toolName: "bash",
+			argsJson: JSON.stringify({ command: "git push" }),
+			riskCategory: "irreversible_external",
+			speculativeBranch: "bot/speculative-proto-1",
+		});
+		protoConfirmId = protoConfirm.id;
+
+		const protoLoop = store.addOpenLoop({
+			botId: prototyper.id,
+			topic: "Prototyper Benchmark Watch",
+			kind: "project_followup",
+			summary: "Watch latency regression",
+			salience: 0.9,
+		});
+		store.updateOpenLoop(protoLoop.id, { nextCheckAt: Date.now() - 60_000 });
+		protoLoopId = protoLoop.id;
+
+		const protoBriefing = store.createBriefing({
+			botId: prototyper.id,
+			tier: "digest",
+			title: "Prototyper Benchmark Ready",
+			summary: "22% speedup verified",
+			bodyMd: "Detailed benchmark numbers from Prototyper.",
+			speculativeBranch: "bot/speculative-proto-1",
+		});
+		protoBriefingId = protoBriefing.id;
+
+		// Seed acted high-salience thought + fresh pending thought
+		const actedThought = store.recordThought({
+			botId: chief.id,
+			thought: "Old already-acted thought",
+			category: "insight",
+			salience: 0.99,
+		});
+		store.updateThoughtStatus(actedThought.id, "acted");
+		const freshThought = store.recordThought({
+			botId: chief.id,
+			thought: "Fresh pending thought",
+			category: "follow_up",
+			salience: 0.65,
+		});
+		pendingThoughtId = freshThought.id;
+
+		// Guarantee deterministic shared 1-char hex prefix among loops & thoughts via pigeonhole principle (17 items)
+		const loopIds: string[] = [protoLoop.id];
+		for (let i = 0; i < 16; i++) {
+			loopIds.push(store.addOpenLoop({ botId: chief.id, topic: `Extra loop ${i}`, summary: "s" }).id);
+		}
+		const loopPrefixCounts = new Map<string, number>();
+		for (const id of loopIds) {
+			const p = id.slice(0, 1);
+			loopPrefixCounts.set(p, (loopPrefixCounts.get(p) ?? 0) + 1);
+			if (loopPrefixCounts.get(p)! >= 2) {
+				ambiguousLoopPrefix = p;
+				break;
+			}
+		}
+
+		const thoughtIds: string[] = [actedThought.id, freshThought.id];
+		for (let i = 0; i < 16; i++) {
+			const t = store.recordThought({ botId: chief.id, thought: `Decayed filler ${i}`, salience: 0.2 });
+			store.updateThoughtStatus(t.id, "decayed");
+			thoughtIds.push(t.id);
+		}
+		const thoughtPrefixCounts = new Map<string, number>();
+		for (const id of thoughtIds) {
+			const p = id.slice(0, 1);
+			thoughtPrefixCounts.set(p, (thoughtPrefixCounts.get(p) ?? 0) + 1);
+			if (thoughtPrefixCounts.get(p)! >= 2) {
+				ambiguousThoughtPrefix = p;
+				break;
+			}
+		}
+
+		const run = await runtime.sendMessage(chief.id, "w2b-step-1");
+		await vi.waitFor(() => expect(store.getRun(run.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+
+		// Chief's <situational-brief> sees sub-bot confirmation details, open loop, and recent briefing
+		const briefPrompt = capturedChiefPrompts[0] ?? "";
+		expect(briefPrompt).toContain(
+			`[${protoConfirmId.slice(0, 8)}] (bash) Push prototype PR [branch=bot/speculative-proto-1] [bot=Prototyper]`,
+		);
+		expect(briefPrompt).toContain("Prototyper Benchmark Watch");
+		expect(briefPrompt).toContain("Prototyper Benchmark Ready");
+
+		// resolve_confirmation(action="list") returns sub-bot pending confirmation details
+		const rcList = JSON.parse(toolResults.get("rc-list")!.text) as {
+			ok: boolean;
+			pending: Array<{ id: string; shortId: string; botName: string | null; speculativeBranch: string | null }>;
+		};
+		expect(rcList.ok).toBe(true);
+		expect(rcList.pending).toHaveLength(1);
+		expect(rcList.pending[0]).toMatchObject({
+			id: protoConfirmId,
+			shortId: protoConfirmId.slice(0, 8),
+			botId: prototyper.id,
+			botName: "Prototyper",
+			title: "Push prototype PR",
+			toolName: "bash",
+			speculativeBranch: "bot/speculative-proto-1",
+		});
+
+		// inner_thought & executive_telemetry(view="inner_thoughts") default to status="pending" only
+		const itDefault = JSON.parse(toolResults.get("it-list-default")!.text) as {
+			thoughts: Array<{ id: string; status: string }>;
+		};
+		expect(itDefault.thoughts.map(t => t.id)).toEqual([pendingThoughtId]);
+		const itAll = JSON.parse(toolResults.get("it-list-all")!.text) as {
+			thoughts: Array<{ id: string; status: string }>;
+		};
+		expect(itAll.thoughts.length).toBeGreaterThan(1);
+		expect(itAll.thoughts.some(t => t.id === actedThought.id)).toBe(true);
+
+		const telDefault = JSON.parse(toolResults.get("tel-thoughts-default")!.text) as {
+			thoughts: Array<{ id: string }>;
+		};
+		expect(telDefault.thoughts.map(t => t.id)).toEqual([pendingThoughtId]);
+		const telAll = JSON.parse(toolResults.get("tel-thoughts-all")!.text) as { thoughts: Array<{ id: string }> };
+		expect(telAll.thoughts.length).toBeGreaterThan(1);
+
+		// 8-char prefix ID resolution works across executive_telemetry, open_loop, inner_thought, deliver_briefing, and resolve_confirmation
+		const telBrief = JSON.parse(toolResults.get("tel-briefing-prefix")!.text) as { briefing: { id: string } | null };
+		expect(telBrief.briefing?.id).toBe(protoBriefingId);
+
+		expect(toolResults.get("loop-update-prefix")?.isError).toBeFalsy();
+		expect(store.getOpenLoop(protoLoopId)?.summary).toBe("Updated via 8-char prefix");
+
+		expect(toolResults.get("loop-ambig-prefix")?.isError).toBe(true);
+		expect(toolResults.get("loop-ambig-prefix")?.text).toContain("Ambiguous open loop ID prefix");
+
+		expect(toolResults.get("thought-act-prefix")?.isError).toBeFalsy();
+		expect(store.getThought(pendingThoughtId)?.status).toBe("acted");
+
+		expect(toolResults.get("thought-ambig-prefix")?.isError).toBe(true);
+		expect(toolResults.get("thought-ambig-prefix")?.text).toContain("Ambiguous inner thought ID prefix");
+
+		const briefLoopRes = JSON.parse(toolResults.get("brief-loop-prefix")!.text) as { briefingId: string };
+		expect(store.getBriefing(briefLoopRes.briefingId)?.openLoopId).toBe(protoLoopId);
+		expect(store.getOpenLoop(protoLoopId)?.lastNotifiedAt).not.toBeNull();
+
+		expect(toolResults.get("rc-dismiss-prefix")?.isError).toBeFalsy();
+		expect(store.getDeferredApproval(protoConfirmId)?.status).toBe("expired");
+	});
+
+	it("Wave 2B P1-10 & P2-8: bot_remember(supersedes_id) attribute inheritance, quarantined isolation, and background self_tune(thinking_level) foreground persistence", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-w2b-iso-think-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const toolResults = new Map<string, { isError?: boolean; text: string }>();
+		const flagsByBotDir = new Map<string, string[][]>();
+		const promptsByBotDir = new Map<string, string[]>();
+		const rpcByBotDir = new Map<string, RpcCommand[]>();
+
+		let origMemId = "";
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			brainRoot: path.join(rootDir, "brain"),
+			vaultRoot: path.join(rootDir, "bot-vault"),
+			createSidecar: (spec: LocalBotSidecarSpec) => {
+				const list = flagsByBotDir.get(spec.cwd) ?? [];
+				list.push([...spec.flags]);
+				flagsByBotDir.set(spec.cwd, list);
+
+				const sc = new FakeSidecar(spec, (sidecar, cmd) => {
+					const rList = rpcByBotDir.get(spec.cwd) ?? [];
+					rList.push(cmd);
+					rpcByBotDir.set(spec.cwd, rList);
+					if (cmd.type !== "prompt") return;
+					const msg = String((cmd as { message?: string }).message ?? "");
+					const pList = promptsByBotDir.get(spec.cwd) ?? [];
+					pList.push(msg);
+					promptsByBotDir.set(spec.cwd, pList);
+
+					if (msg.includes("supersede-inherit-test")) {
+						queueMicrotask(() => {
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "mem-sup-inherit",
+								toolCallId: "mem-sup-inherit",
+								toolName: "bot_remember",
+								arguments: {
+									text: "User now prefers concise Chinese bullet points",
+									supersedes_id: origMemId.slice(0, 8),
+								},
+							});
+						});
+					} else if (msg.includes("bg-tune-thinking")) {
+						queueMicrotask(() => {
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "bg-tune-think",
+								toolCallId: "bg-tune-think",
+								toolName: "self_tune",
+								arguments: { thinking_level: "xhigh" },
+							});
+						});
+					} else {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "OK" }] },
+								},
+							] as never);
+							sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+						});
+					}
+				});
+				const origSend = sc.sendSideChannel.bind(sc);
+				sc.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type === "host_tool_result" && rec.id) {
+						toolResults.set(rec.id, { isError: rec.isError, text: rec.result?.content?.[0]?.text ?? "" });
+						sc.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "Tool done" }] },
+							},
+						] as never);
+						sc.emit("frame", { type: "prompt_result", status: "completed" });
+					}
+				};
+				return sc;
+			},
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		const chief = runtime.getBootstrap().bots[0]!;
+		const scout = runtime.createBot({ name: "QuarantinedScout", role: "External Scout", trustZone: "quarantined" });
+
+		// Seed private Chief BrainFS files + vault secret
+		expect(
+			(
+				await runtime.writeBrainFile("SOUL.md", "# Soul\nSECRET_SOUL_MARKER_881\n", {
+					commitMessage: "test",
+					allowProtectedSoul: true,
+				})
+			).ok,
+		).toBe(true);
+		await runtime.writeBrainFile("USER.md", "# User\nSECRET_USER_MARKER_882\n", { commitMessage: "test" });
+		await runtime.writeBrainFile("MEMORY.md", "# Memory\nSECRET_MEMORY_MARKER_883\n", { commitMessage: "test" });
+		await runtime.writeBrainFile("SLEEP_PRECOMPUTE.md", "# Precompute\nSECRET_SLEEP_MARKER_884\n", {
+			commitMessage: "test",
+		});
+		await runtime.writeBrainFile("prompts/private-ops.md", "SECRET_PROMPT_MOD_MARKER_885\n", {
+			commitMessage: "test",
+		});
+		await runtime.setVaultSecret("SUPER_PRIVATE_VAULT_KEY", "sk-never-leak");
+
+		// 1. Quarantined sub-bot MUST NOT receive Chief's BrainFS files or vaultSecretNames
+		const rQuar = await runtime.sendMessage(scout.id, "inspect external page");
+		await vi.waitFor(() => expect(store.getRun(rQuar.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		const scoutFlags = flagsByBotDir.get(scout.workDir!)?.[0] ?? [];
+		const scoutSysIdx = scoutFlags.indexOf("--append-system-prompt");
+		expect(scoutSysIdx).toBeGreaterThan(-1);
+		const scoutSysPrompt = scoutFlags[scoutSysIdx + 1] ?? "";
+		const scoutUserPrompt = (promptsByBotDir.get(scout.workDir!) ?? []).join("\n");
+		for (const forbidden of [
+			"SECRET_SOUL_MARKER_881",
+			"SECRET_USER_MARKER_882",
+			"SECRET_MEMORY_MARKER_883",
+			"SECRET_SLEEP_MARKER_884",
+			"SECRET_PROMPT_MOD_MARKER_885",
+			"SUPER_PRIVATE_VAULT_KEY",
+		]) {
+			expect(scoutSysPrompt).not.toContain(forbidden);
+			expect(scoutUserPrompt).not.toContain(forbidden);
+		}
+
+		// 2. bot_remember(supersedes_id) inherits scope/scopeId/kind/pinned when omitted & resolves 8-char prefix
+		const added = store.addMemoryItem({
+			scope: "user",
+			scopeId: "global",
+			content: "User prefers English prose",
+			kind: "preference",
+			pinned: true,
+			author: "Chief",
+		});
+		origMemId = added.item.id;
+		const rSup = await runtime.sendMessage(chief.id, "supersede-inherit-test");
+		await vi.waitFor(() => expect(store.getRun(rSup.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(toolResults.get("mem-sup-inherit")?.isError).toBeFalsy();
+		expect(store.getMemoryItem(origMemId)?.invalidatedAt).toBeTruthy();
+		const activeUserMems = store.listMemories({ scope: "user", scopeId: "global", limit: 20 });
+		const replacement = activeUserMems.find(m => m.content.includes("concise Chinese bullet points"));
+		expect(replacement).toBeDefined();
+		expect(replacement?.scope).toBe("user");
+		expect(replacement?.scopeId).toBe("global");
+		expect(replacement?.kind).toBe("preference");
+		expect(replacement?.pinned).toBe(true);
+		expect(replacement?.supersedesId).toBe(origMemId);
+
+		// Also verify Chief DOES receive BrainFS and vaultSecretNames
+		const chiefFlags = flagsByBotDir.get(chief.workDir!)?.[0] ?? [];
+		const chiefSysPrompt = chiefFlags[chiefFlags.indexOf("--append-system-prompt") + 1] ?? "";
+		const chiefUserPrompt = (promptsByBotDir.get(chief.workDir!) ?? []).join("\n");
+		expect(chiefSysPrompt).toContain("SECRET_SOUL_MARKER_881");
+		expect(chiefUserPrompt).toContain("SECRET_SLEEP_MARKER_884");
+		expect(chiefUserPrompt).toContain("SUPER_PRIVATE_VAULT_KEY");
+
+		// 3. self_tune(thinking_level) called in a background routine persists to store, bot-config.yml, emits bot.updated, and applies to foreground chat
+		const bgRoutine = store.createRoutine(
+			{
+				botId: chief.id,
+				name: "Background Self-Tune",
+				prompt: "bg-tune-thinking",
+				schedule: { kind: "interval", everyMs: 3_600_000, anchor: Date.now() },
+				mode: "heartbeat",
+				suppressNoop: true,
+			},
+			Date.now() + 3_600_000,
+		);
+		const botUpdatedBefore = events.filter(e => e.type === "bot.updated").length;
+		const rBg = await runtime.runRoutine(bgRoutine);
+		await vi.waitFor(() => expect(store.getRun(rBg.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(toolResults.get("bg-tune-think")?.isError).toBeFalsy();
+		expect(runtime.getBotThinkingLevel(chief.id)).toBe("xhigh");
+		expect(store.getSetting(`bot_thinking_level:${chief.id}`)).toBe("xhigh");
+		expect(events.filter(e => e.type === "bot.updated").length).toBeGreaterThan(botUpdatedBefore);
+
+		const overlayYaml = await fs.readFile(path.join(rootDir, "sessions", chief.id, "bot-config.yml"), "utf8");
+		expect(overlayYaml).toContain("defaultThinkingLevel: xhigh");
+
+		// Trigger a fresh foreground chat turn (after recycling sidecar) and verify set_thinking_level="xhigh" is applied on foreground boot
+		await runtime.resetSession(chief.id);
+		const rpcCountBeforeFg = (rpcByBotDir.get(chief.workDir!) ?? []).length;
+		const rFg = await runtime.sendMessage(chief.id, "hello foreground after bg tune");
+		await vi.waitFor(() => expect(store.getRun(rFg.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		const fgRpcs = (rpcByBotDir.get(chief.workDir!) ?? []).slice(rpcCountBeforeFg);
+		expect(fgRpcs.some(c => c.type === "set_thinking_level" && c.level === "xhigh")).toBe(true);
+	});
+
+	it("Wave 3B P1-11/P2-4/P2-6/P1-15: forge_extension forwards env_keys, self_extend honors kind, avoids double MCP reload storm, and quarantines restarting boot crashes at threshold 2", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-w3b-selfext-"));
+		const agentDir = path.join(rootDir, "agent");
+		const store = new LocalBotStore(":memory:");
+		const capturedSpecs: LocalBotSidecarSpec[] = [];
+		const allRpcCommands: RpcCommand[] = [];
+		const toolResults = new Map<string, { isError?: boolean; text: string }>();
+		let simulateRestartingCrash = false;
+		let disposedCrashingSidecar = false;
+		let bootCountDuringRestartCrash = 0;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			brainRoot: path.join(rootDir, "brain"),
+			labRoot: path.join(rootDir, "bot-lab"),
+			vaultRoot: path.join(rootDir, "bot-vault"),
+			agentDir,
+			createSidecar: (spec: LocalBotSidecarSpec) => {
+				capturedSpecs.push(spec);
+				const sc = new FakeSidecar(spec, (sidecar, cmd) => {
+					allRpcCommands.push(cmd);
+					if (cmd.type !== "prompt") return;
+					const msg = String((cmd as { message?: string }).message ?? "");
+					const fireTool = (id: string, args: Record<string, unknown>) => {
+						sidecar.emitHostToolCall({
+							type: "host_tool_call",
+							id,
+							toolCallId: id,
+							toolName: "self_extend",
+							arguments: args,
+						});
+					};
+					if (msg.includes("step-forge-ext-env")) {
+						queueMicrotask(() =>
+							fireTool("ht-ext-env", {
+								action: "forge_extension",
+								slug: "shared-slug",
+								description: "Ext using vault env key",
+								env_keys: ["EXT_VAULT_KEY"],
+								code: 'export default function(pi) { pi.registerTool({ name: "bot_env_ext", description: "ok", parameters: {}, execute: async () => ({ content: [{ type: "text", text: "ok" }] }) }); }\n',
+							}),
+						);
+					} else if (msg.includes("step-forge-mcp-noenv")) {
+						queueMicrotask(() =>
+							fireTool("ht-mcp-noenv", {
+								action: "forge_mcp",
+								name: "shared-slug",
+								command: "node",
+								args: ["mcp.js"],
+								description: "MCP sharing same slug",
+							}),
+						);
+					} else if (msg.includes("step-disable-mcp-kind")) {
+						queueMicrotask(() =>
+							fireTool("ht-dis-mcp", {
+								action: "disable",
+								slug: "shared-slug",
+								kind: "mcp",
+							}),
+						);
+					} else if (msg.includes("step-reload-now")) {
+						queueMicrotask(() => fireTool("ht-reload", { action: "reload_now" }));
+					} else {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "Recovered cleanly." }] },
+								},
+							] as never);
+							sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+						});
+					}
+				});
+
+				if (simulateRestartingCrash) {
+					bootCountDuringRestartCrash += 1;
+					const liveExtFile = path.join(agentDir, "extensions", "bot-shared-slug", "index.ts");
+					const origStart = sc.start.bind(sc);
+					const origDispose = sc.dispose.bind(sc);
+					let disposedThis = false;
+					sc.dispose = () => {
+						disposedThis = true;
+						if (bootCountDuringRestartCrash === 1) disposedCrashingSidecar = true;
+						origDispose();
+					};
+					sc.start = () => {
+						void fs
+							.access(liveExtFile)
+							.then(() => {
+								// Simulate SidecarManager emitting 2 internal "restarting" crashes before terminal "error"
+								sc.status = "restarting";
+								sc.emit("status", {
+									status: "restarting",
+									message: "Exit code 1 — broken extension crash #1",
+									restart: { attempt: 1, maxAttempts: 3 },
+								});
+								setTimeout(() => {
+									if (disposedThis) return;
+									sc.emit("status", {
+										status: "restarting",
+										message: "Exit code 1 — broken extension crash #2",
+										restart: { attempt: 2, maxAttempts: 3 },
+									});
+								}, 10);
+							})
+							.catch(() => origStart());
+					};
+				}
+
+				const origSend = sc.sendSideChannel.bind(sc);
+				sc.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type === "host_tool_result" && rec.id) {
+						toolResults.set(rec.id, { isError: rec.isError, text: rec.result?.content?.[0]?.text ?? "" });
+						sc.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "Done." }] },
+							},
+						] as never);
+						sc.emit("frame", { type: "prompt_result", status: "completed" });
+					}
+				};
+				return sc;
+			},
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		const chief = runtime.getBootstrap().bots[0]!;
+		await runtime.setVaultSecret("EXT_VAULT_KEY", "ext_secret_val_777");
+
+		// 1. forge_extension with env_keys forwards envKeys and schedules sidecar recycle without futile reload RPCs
+		const r1 = await runtime.sendMessage(chief.id, "step-forge-ext-env");
+		await vi.waitFor(() => expect(store.getRun(r1.id)?.state).toBe("succeeded"));
+		const extRes = JSON.parse(toolResults.get("ht-ext-env")!.text) as {
+			ok: boolean;
+			sidecarRecycleScheduled: boolean;
+			note: string;
+		};
+		expect(extRes.ok).toBe(true);
+		expect(extRes.sidecarRecycleScheduled).toBe(true);
+		expect(extRes.note).toContain("Sidecars scheduled for recycle");
+		expect(allRpcCommands.filter(c => c.type === "reload_plugins" || c.type === "reload")).toHaveLength(0);
+
+		// 2. Next turn spawns recycled sidecar receiving EXT_VAULT_KEY, and forge_mcp (no env_keys) sends ONLY reload_plugins (no double reload!)
+		const r2 = await runtime.sendMessage(chief.id, "step-forge-mcp-noenv");
+		await vi.waitFor(() => expect(store.getRun(r2.id)?.state).toBe("succeeded"));
+		expect(capturedSpecs[1]?.extraEnv).toEqual({ EXT_VAULT_KEY: "ext_secret_val_777" });
+		const mcpReloads = allRpcCommands.filter(c => c.type === "reload_plugins" || c.type === "reload");
+		expect(mcpReloads.map(c => c.type)).toEqual(["reload_plugins"]);
+
+		// 3. self_extend disable with kind="mcp" disables ONLY the MCP, keeping the same-slug extension enabled!
+		allRpcCommands.length = 0;
+		const r3 = await runtime.sendMessage(chief.id, "step-disable-mcp-kind");
+		await vi.waitFor(() => expect(store.getRun(r3.id)?.state).toBe("succeeded"));
+		expect(JSON.parse(toolResults.get("ht-dis-mcp")!.text).ok).toBe(true);
+		await expect(
+			fs.access(path.join(agentDir, "extensions", "bot-shared-slug", "index.ts")),
+		).resolves.toBeUndefined();
+		expect(allRpcCommands.filter(c => c.type === "reload_plugins" || c.type === "reload").map(c => c.type)).toEqual([
+			"reload_plugins",
+		]);
+
+		// 4. reload_now sends ONLY single reload(tree: true, keep: true) — no double MCP reload storm
+		allRpcCommands.length = 0;
+		const r4 = await runtime.sendMessage(chief.id, "step-reload-now");
+		await vi.waitFor(() => expect(store.getRun(r4.id)?.state).toBe("succeeded"));
+		expect(allRpcCommands.filter(c => c.type === "reload_plugins" || c.type === "reload").map(c => c.type)).toEqual([
+			"reload",
+		]);
+
+		// 5. P1-15: SidecarManager internal "restarting" boot crashes hit watchdog threshold 2 in a SINGLE run,
+		// dispose the crashing sidecar retry loop immediately, quarantine bot-shared-slug, and reboot cleanly!
+		await runtime.resetSession(chief.id);
+		simulateRestartingCrash = true;
+		const rCrash = await runtime.sendMessage(chief.id, "step-restarting-boot-crash");
+		await vi.waitFor(() => expect(store.getRun(rCrash.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(disposedCrashingSidecar).toBe(true);
+		expect(bootCountDuringRestartCrash).toBe(2);
+		await expect(fs.access(path.join(agentDir, "extensions", "bot-shared-slug", "index.ts"))).rejects.toThrow();
+		expect(store.listAudit(chief.id).some(a => a.action === "self_extend.watchdog_quarantine")).toBe(true);
+	});
+
+	it("Wave 3B P1-16: Shadow Advisor escalate_loop keeps only final converged iteration text without concatenating failed drafts", async () => {
+		let scenario: "converge" | "empty_final" = "converge";
+		let btwCount = 0;
+		const { runtime, store, events } = await setupRuntime((sidecar, cmd) => {
+			if (cmd.type === "set_loop_mode") return { data: { active: cmd.enabled } };
+			if (cmd.type === "btw") {
+				btwCount += 1;
+				const recId = `btw-loop-${btwCount}`;
+				const answer =
+					btwCount === 1
+						? JSON.stringify({
+								action: "escalate_loop",
+								scopeAssessment: "too_narrow",
+								summary: "Need bounded verification loop",
+								guidance: "Iterate until tests pass cleanly.",
+								loopArgs: "3",
+								topicKey: "loop-draft-isolation",
+							})
+						: JSON.stringify({ action: "silent", summary: "", scopeAssessment: "well_scoped", guidance: "" });
+				queueMicrotask(() => {
+					const now = Date.now();
+					sidecar.emit("frame", {
+						type: "btw_record",
+						record: {
+							id: recId,
+							leafId: "l1",
+							question: cmd.question,
+							answer,
+							status: "complete",
+							createdAt: now,
+							updatedAt: now,
+						},
+					});
+				});
+				return {
+					data: {
+						record: {
+							id: recId,
+							leafId: "l1",
+							question: cmd.question,
+							answer: "",
+							status: "running",
+							createdAt: Date.now(),
+							updatedAt: Date.now(),
+						},
+					},
+				};
+			}
+			if (cmd.type === "prompt") {
+				const isRefinePass = cmd.message.includes("INTERNAL BEHIND-THE-SCENES REFINEMENT NOTE");
+				if (!isRefinePass) {
+					queueMicrotask(() => {
+						const draft =
+							"Initial rough draft before loop verification that needs further testing across edge cases.";
+						sidecar.emit("events", [
+							{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: draft } },
+							{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: draft }] } },
+							{ type: "agent_end", messages: [] },
+						] as never);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+					});
+					return;
+				}
+				queueMicrotask(() => {
+					// Iteration 1 (failed attempt)
+					sidecar.emit("events", [
+						{ type: "agent_start" },
+						{
+							type: "message_update",
+							assistantMessageEvent: { type: "text_delta", delta: "ITERATION_1_FAILED_DRAFT: lock error." },
+						},
+						{
+							type: "message_end",
+							message: {
+								role: "assistant",
+								content: [{ type: "text", text: "ITERATION_1_FAILED_DRAFT: lock error." }],
+							},
+						},
+						{ type: "agent_end", messages: [] },
+					] as never);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: false });
+
+					// Iteration 2 (intermediate attempt)
+					queueMicrotask(() => {
+						sidecar.emit("events", [
+							{ type: "loop_updated", loop: { state: "running" } },
+							{ type: "agent_start" },
+							{
+								type: "message_update",
+								assistantMessageEvent: {
+									type: "text_delta",
+									delta: "ITERATION_2_INTERMEDIATE_DRAFT: timeout fixed, re-running.",
+								},
+							},
+							{
+								type: "message_end",
+								message: {
+									role: "assistant",
+									content: [
+										{ type: "text", text: "ITERATION_2_INTERMEDIATE_DRAFT: timeout fixed, re-running." },
+									],
+								},
+							},
+							{ type: "agent_end", messages: [] },
+						] as never);
+
+						// Iteration 3 (either converged final answer OR empty verification turn)
+						queueMicrotask(() => {
+							if (scenario === "converge") {
+								sidecar.emit("events", [
+									{ type: "loop_updated", loop: { state: "running" } },
+									{ type: "agent_start" },
+									{
+										type: "message_update",
+										assistantMessageEvent: {
+											type: "text_delta",
+											delta: "ITERATION_3_CONVERGED_FINAL: root cause fixed and all tests pass.",
+										},
+									},
+									{
+										type: "message_end",
+										message: {
+											role: "assistant",
+											content: [
+												{
+													type: "text",
+													text: "ITERATION_3_CONVERGED_FINAL: root cause fixed and all tests pass.",
+												},
+											],
+										},
+									},
+									{ type: "agent_end", messages: [] },
+									{ type: "loop_updated", loop: null },
+								] as never);
+							} else {
+								sidecar.emit("events", [
+									{ type: "loop_updated", loop: { state: "running" } },
+									{ type: "agent_start" },
+									{ type: "agent_end", messages: [] },
+									{ type: "loop_updated", loop: null },
+								] as never);
+							}
+							sidecar.emit("sessionSettled");
+						});
+					});
+				});
+			}
+		});
+		const chief = store.listBots().find(b => b.isMain)!;
+
+		// 1. Converged iteration 3: ONLY iteration 3 text is persisted (zero failed iteration drafts concatenated!)
+		scenario = "converge";
+		btwCount = 0;
+		const r1 = await runtime.sendMessage(
+			chief.id,
+			"Investigate the flaky SQLite lock contention in our async shutdown tests and verify a clean fix.",
+		);
+		await vi.waitFor(() => expect(store.getRun(r1.id)?.state).toBe("succeeded"));
+		const msgs1 = store.listMessages(chief.id).filter(m => m.runId === r1.id && m.role === "assistant");
+		expect(msgs1).toHaveLength(1);
+		expect(msgs1[0]?.content).toBe("ITERATION_3_CONVERGED_FINAL: root cause fixed and all tests pass.");
+		expect(msgs1[0]?.content).not.toContain("ITERATION_1_FAILED_DRAFT");
+		expect(msgs1[0]?.content).not.toContain("ITERATION_2_INTERMEDIATE_DRAFT");
+		expect(
+			events.some(
+				e =>
+					e.type === "message.delta" &&
+					e.runId === r1.id &&
+					e.replace === true &&
+					e.delta.includes("ITERATION_3_CONVERGED_FINAL"),
+			),
+		).toBe(true);
+
+		// 2. Empty final iteration falls back to the LAST non-empty iteration (iteration 2, NOT iteration 1)
+		scenario = "empty_final";
+		btwCount = 0;
+		const r2 = await runtime.sendMessage(
+			chief.id,
+			"Re-run the full lock contention verification loop across shutdown scenarios and report back.",
+		);
+		await vi.waitFor(() => expect(store.getRun(r2.id)?.state).toBe("succeeded"));
+		const msgs2 = store.listMessages(chief.id).filter(m => m.runId === r2.id && m.role === "assistant");
+		expect(msgs2).toHaveLength(1);
+		expect(msgs2[0]?.content).toBe("ITERATION_2_INTERMEDIATE_DRAFT: timeout fixed, re-running.");
+		expect(msgs2[0]?.content).not.toContain("ITERATION_1_FAILED_DRAFT");
+	});
+
+	it("Wave 4B P0-15 & P0-16: local_bot_invoke rejects self-deadlock immediately and invokeForCompanion defers approvals without hanging 180s", async () => {
+		const toolResults = new Map<string, { isError?: boolean; text: string }>();
+		const sidecarResponses: object[] = [];
+		const { runtime, store, events } = await setupRuntime((sidecar, cmd) => {
+			if (cmd.type !== "prompt") return;
+			const msg = String((cmd as { message?: string }).message ?? "");
+			const origSend = sidecar.sendSideChannel.bind(sidecar);
+			sidecar.sendSideChannel = frame => {
+				origSend(frame);
+				sidecarResponses.push(frame);
+				const rec = frame as {
+					type?: string;
+					id?: string;
+					isError?: boolean;
+					result?: { content?: Array<{ text?: string }> };
+				};
+				if (rec.type === "host_tool_result" && rec.id) {
+					toolResults.set(rec.id, { isError: rec.isError, text: rec.result?.content?.[0]?.text ?? "" });
+					if (rec.id === "ht-self-explicit" || rec.id === "ht-teammate") {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "Done." }] },
+							},
+						] as never);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+					}
+				}
+				if (rec.type === "extension_ui_response" && rec.id === "ui-comp-bash") {
+					queueMicrotask(() => {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: {
+									role: "assistant",
+									content: [{ type: "text", text: "Command denied pending approval." }],
+								},
+							},
+						] as never);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+					});
+				}
+			};
+
+			if (msg.includes("test-self-invoke")) {
+				queueMicrotask(() => {
+					sidecar.emitHostToolCall({
+						type: "host_tool_call",
+						id: "ht-self-default",
+						toolCallId: "ht-self-default",
+						toolName: "local_bot_invoke",
+						arguments: { task: "Check local git status" },
+					});
+					sidecar.emitHostToolCall({
+						type: "host_tool_call",
+						id: "ht-self-explicit",
+						toolCallId: "ht-self-explicit",
+						toolName: "local_bot_invoke",
+						arguments: { bot_name: "Chief", task: "Check local git status" },
+					});
+				});
+			} else if (msg.includes("test-teammate-invoke")) {
+				queueMicrotask(() => {
+					sidecar.emitHostToolCall({
+						type: "host_tool_call",
+						id: "ht-teammate",
+						toolCallId: "ht-teammate",
+						toolName: "local_bot_invoke",
+						arguments: { bot_name: "Helper", task: "helper-ping" },
+					});
+				});
+			} else if (msg.includes("companion-needs-approval")) {
+				queueMicrotask(() => {
+					sidecar.emit("extensionUi", {
+						type: "extension_ui_request",
+						id: "ui-comp-bash",
+						method: "select",
+						title: 'Allow tool: bash\n{"command":"rm -rf /tmp/demo-build"}',
+						options: ["Approve Once", "Deny"],
+					});
+				});
+			} else {
+				queueMicrotask(() => {
+					sidecar.emit("events", [
+						{
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text: "Helper pong" }] },
+						},
+					] as never);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+				});
+			}
+		});
+
+		const chief = store.listBots().find(b => b.isMain)!;
+		store.updateBot(chief.id, { approvalMode: "ask" });
+		runtime.createBot({ name: "Helper", role: "Local helper" });
+
+		// 1. P0-15: Chief invoking self (omitted bot_name OR explicit "Chief") fails fast without deadlocking
+		const selfRun = await runtime.sendMessage(chief.id, "test-self-invoke");
+		await vi.waitFor(() => expect(store.getRun(selfRun.id)?.state).toBe("succeeded"));
+		expect(toolResults.get("ht-self-default")?.isError).toBe(true);
+		expect(toolResults.get("ht-self-default")?.text).toContain("Cannot invoke self (Chief) via local_bot_invoke");
+		expect(toolResults.get("ht-self-explicit")?.isError).toBe(true);
+		expect(toolResults.get("ht-self-explicit")?.text).toContain("Cannot invoke self (Chief) via local_bot_invoke");
+
+		// Invoking a DIFFERENT teammate bot succeeds cleanly
+		const mateRun = await runtime.sendMessage(chief.id, "test-teammate-invoke");
+		await vi.waitFor(() => expect(store.getRun(mateRun.id)?.state).toBe("succeeded"));
+		expect(toolResults.get("ht-teammate")?.isError).toBeFalsy();
+		expect(JSON.parse(toolResults.get("ht-teammate")!.text).reply).toContain("Helper pong");
+
+		// 2. P0-16: invokeForCompanion tool requiring approval immediately creates DeferredApproval & returns actionable message
+		const approvalsRequestedBefore = events.filter(e => e.type === "approval.requested").length;
+		const startedAt = Date.now();
+		const companionRes = await runtime.invokeForCompanion({
+			botName: "Chief",
+			prompt: "companion-needs-approval",
+			timeoutMs: 10_000,
+		});
+		expect(Date.now() - startedAt).toBeLessThan(5_000);
+		expect(events.filter(e => e.type === "approval.requested")).toHaveLength(approvalsRequestedBefore);
+		const deferredList = store.listDeferredApprovals({ botId: chief.id, status: "pending" });
+		expect(deferredList).toHaveLength(1);
+		expect(deferredList[0]?.toolName).toBe("bash");
+		expect(events.some(e => e.type === "approval.deferred" && e.deferred.id === deferredList[0]?.id)).toBe(true);
+		expect(companionRes.reply).toContain("Approval required on local machine for bash");
+		expect(companionRes.reply).toContain(`Deferred confirmation #${deferredList[0]!.id.slice(0, 8)}`);
+		expect(
+			sidecarResponses.some(
+				f =>
+					(f as { type?: string; id?: string; value?: string }).type === "extension_ui_response" &&
+					(f as { id?: string }).id === "ui-comp-bash" &&
+					(f as { value?: string }).value === "Deny",
+			),
+		).toBe(true);
+	});
+
+	it("Wave 4B P1-20: Telegram inbound run dispatches live:<id> approval buttons and callback resolves live approval immediately", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-tg-live-ap-"));
+		const store = new LocalBotStore(":memory:");
+		const sentTelegramMessages: Array<{ chat_id?: string; text?: string; reply_markup?: unknown }> = [];
+		const answeredCallbacks: Array<{ callback_query_id?: string; text?: string }> = [];
+		const uiResponses: Array<{ id?: string; value?: string }> = [];
+		const queuedUpdates: Array<Record<string, unknown>> = [
+			{
+				update_id: 201,
+				message: {
+					message_id: 10,
+					chat: { id: 10001, type: "private" },
+					from: { id: 10001, first_name: "Zach" },
+					text: "run-live-approval-cmd",
+				},
+			},
+		];
+
+		const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+			if (url.endsWith("/getUpdates")) {
+				const batch = queuedUpdates.splice(0, queuedUpdates.length);
+				if (batch.length === 0) await new Promise(resolve => setTimeout(resolve, 25));
+				return new Response(JSON.stringify({ ok: true, result: batch }), { status: 200 });
+			}
+			if (url.endsWith("/sendMessage")) {
+				sentTelegramMessages.push(body as { chat_id?: string; text?: string; reply_markup?: unknown });
+				return new Response(JSON.stringify({ ok: true, result: { message_id: 99 } }), { status: 200 });
+			}
+			if (url.endsWith("/answerCallbackQuery")) {
+				answeredCallbacks.push(body as { callback_query_id?: string; text?: string });
+				return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+			}
+			return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+		});
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			fetchImpl,
+			createSidecar: spec => {
+				const sc = new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String((cmd as { message?: string }).message ?? "");
+					if (msg.includes("run-live-approval-cmd")) {
+						const uiId = msg.includes("reject-case") ? "ui-tg-live-2" : "ui-tg-live-1";
+						queueMicrotask(() => {
+							sidecar.emit("extensionUi", {
+								type: "extension_ui_request",
+								id: uiId,
+								method: "select",
+								title: 'Allow tool: bash\n{"command":"git push origin main"}',
+								options: ["Approve Once", "Deny"],
+							});
+						});
+					}
+				});
+				const origSend = sc.sendSideChannel.bind(sc);
+				sc.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as { type?: string; id?: string; value?: string };
+					if (rec.type === "extension_ui_response" && (rec.id === "ui-tg-live-1" || rec.id === "ui-tg-live-2")) {
+						uiResponses.push(rec);
+						queueMicrotask(() => {
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: {
+										role: "assistant",
+										content: [{ type: "text", text: `Live tool ${rec.value}` }],
+									},
+								},
+							] as never);
+							sc.emit("frame", { type: "prompt_result", status: "completed" });
+						});
+					}
+				};
+				return sc;
+			},
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		const chief = store.listBots().find(b => b.isMain)!;
+		store.updateBot(chief.id, { approvalMode: "ask" });
+		await runtime.updateExecutiveSettings({
+			messagingChannels: [
+				{
+					id: "tg-live",
+					kind: "telegram",
+					name: "Telegram Live",
+					enabled: true,
+					chatId: "10001",
+					botToken: "12345:TEST_TOKEN",
+					allowApprovals: true,
+					allowInboundCommands: true,
+				} as never,
+			],
+		});
+
+		// Wait for Telegram approval message with `ap:ok:live:<approvalId>` inline button
+		await vi.waitFor(
+			() => {
+				expect(sentTelegramMessages.some(m => JSON.stringify(m.reply_markup ?? {}).includes("ap:ok:live:"))).toBe(
+					true,
+				);
+			},
+			{ timeout: 10_000 },
+		);
+
+		const approvalMsg = sentTelegramMessages.find(m => JSON.stringify(m.reply_markup ?? {}).includes("ap:ok:live:"))!;
+		const match = JSON.stringify(approvalMsg.reply_markup).match(/ap:ok:live:([^"]+)/);
+		expect(match?.[1]).toBeTruthy();
+		const liveApprovalId = match![1]!;
+
+		// Push Telegram callback_query approving the live approval
+		queuedUpdates.push({
+			update_id: 202,
+			callback_query: {
+				id: "cbq-live-approve-1",
+				from: { id: 10001, first_name: "Zach" },
+				message: { message_id: 99, chat: { id: 10001, type: "private" } },
+				data: `ap:ok:live:${liveApprovalId}`,
+			},
+		});
+
+		await vi.waitFor(() => expect(uiResponses.length).toBeGreaterThanOrEqual(1), { timeout: 10_000 });
+		expect(uiResponses[0]?.value).toBe("Approve Once");
+		expect(store.getApproval(liveApprovalId)?.state).toBe("approved");
+		await vi.waitFor(
+			() => expect(sentTelegramMessages.some(m => m.text?.includes("Live tool Approve Once"))).toBe(true),
+			{ timeout: 10_000 },
+		);
+		expect(answeredCallbacks.some(c => c.callback_query_id === "cbq-live-approve-1")).toBe(true);
+
+		// Second inbound Telegram turn: reject via `ap:no:live:<approvalId>` resolves live approval to denied
+		const msgCountBeforeReject = sentTelegramMessages.length;
+		queuedUpdates.push({
+			update_id: 203,
+			message: {
+				message_id: 11,
+				chat: { id: 10001, type: "private" },
+				from: { id: 10001, first_name: "Zach" },
+				text: "run-live-approval-cmd reject-case",
+			},
+		});
+		await vi.waitFor(
+			() => {
+				expect(
+					sentTelegramMessages
+						.slice(msgCountBeforeReject)
+						.some(m => JSON.stringify(m.reply_markup ?? {}).includes("ap:no:live:")),
+				).toBe(true);
+			},
+			{ timeout: 10_000 },
+		);
+		const rejectApprovalMsg = sentTelegramMessages
+			.slice(msgCountBeforeReject)
+			.find(m => JSON.stringify(m.reply_markup ?? {}).includes("ap:no:live:"))!;
+		const rejectMatch = JSON.stringify(rejectApprovalMsg.reply_markup).match(/ap:no:live:([^"]+)/);
+		expect(rejectMatch?.[1]).toBeTruthy();
+		const rejectLiveId = rejectMatch![1]!;
+
+		queuedUpdates.push({
+			update_id: 204,
+			callback_query: {
+				id: "cbq-live-reject-1",
+				from: { id: 10001, first_name: "Zach" },
+				message: { message_id: 100, chat: { id: 10001, type: "private" } },
+				data: `ap:no:live:${rejectLiveId}`,
+			},
+		});
+		await vi.waitFor(() => expect(uiResponses.length).toBeGreaterThanOrEqual(2), { timeout: 10_000 });
+		expect(uiResponses[1]?.value).toBe("Deny");
+		expect(store.getApproval(rejectLiveId)?.state).toBe("denied");
+		await vi.waitFor(() => expect(sentTelegramMessages.some(m => m.text?.includes("Live tool Deny"))).toBe(true), {
+			timeout: 10_000,
+		});
+		expect(answeredCallbacks.some(c => c.callback_query_id === "cbq-live-reject-1")).toBe(true);
+	});
+
+	it("Wave 4B P2-1 & P2-11: request_human_help redacts actionUrl/parkedTaskPrompt and respects quiet hours; testMessagingChannel honors allowedChatIds; archiveGroup concludes active session", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-w4b-p2-"));
+		const store = new LocalBotStore(":memory:");
+		const dispatchedAlerts: string[] = [];
+		const toolResults = new Map<string, { isError?: boolean; text: string }>();
+
+		const channelManager = new ChannelManager({
+			statePersistence: { load: () => null, save: () => {} },
+		});
+		vi.spyOn(channelManager, "dispatchText").mockImplementation(async text => {
+			dispatchedAlerts.push(text);
+			return [];
+		});
+		const testChannelSpy = vi.spyOn(channelManager, "testChannel").mockResolvedValue({
+			ok: true,
+			message: "Connected as @omp_bot",
+			latencyMs: 12,
+		});
+
+		const secretToken = "whsec_live_secret_url_token_887766";
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			brainRoot: path.join(rootDir, "brain"),
+			labRoot: path.join(rootDir, "bot-lab"),
+			vaultRoot: path.join(rootDir, "bot-vault"),
+			channelManager,
+			createSidecar: spec => {
+				const sc = new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String((cmd as { message?: string }).message ?? "");
+					if (msg.includes("help-redact-url-prompt") || msg.includes("bg-quiet-help")) {
+						const id = msg.includes("bg-quiet-help") ? "ht-bg-quiet" : "ht-url-redact";
+						queueMicrotask(() => {
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id,
+								toolCallId: id,
+								toolName: "request_human_help",
+								arguments: {
+									kind: "permission",
+									title: "Approve webhook link",
+									reason: "Need callback verification",
+									action_url: `https://ops.example.com/confirm?token=${secretToken}`,
+									parked_task_prompt: `Resume deployment using ${secretToken}`,
+								},
+							});
+						});
+					} else {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "OK" }] },
+								},
+							] as never);
+							sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+						});
+					}
+				});
+				const origSend = sc.sendSideChannel.bind(sc);
+				sc.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type === "host_tool_result" && rec.id) {
+						toolResults.set(rec.id, { isError: rec.isError, text: rec.result?.content?.[0]?.text ?? "" });
+						sc.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "Parked." }] },
+							},
+						] as never);
+						sc.emit("frame", { type: "prompt_result", status: "completed" });
+					}
+				};
+				return sc;
+			},
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		const chief = store.listBots().find(b => b.isMain)!;
+		await runtime.setVaultSecret("WEBHOOK_TOKEN", secretToken);
+
+		// 1. P2-1: actionUrl & parkedTaskPrompt redact Vault secrets before persisting and dispatching
+		const r1 = await runtime.sendMessage(chief.id, "help-redact-url-prompt");
+		await vi.waitFor(() => expect(store.getRun(r1.id)?.state).toBe("succeeded"));
+		const req1Id = (JSON.parse(toolResults.get("ht-url-redact")!.text) as { requestId: string }).requestId;
+		const saved1 = store.getHumanRequest(req1Id)!;
+		expect(saved1.actionUrl).toContain("[VAULT:WEBHOOK_TOKEN]");
+		expect(saved1.actionUrl).not.toContain(secretToken);
+		expect(saved1.parkedTaskPrompt).toContain("[VAULT:WEBHOOK_TOKEN]");
+		expect(saved1.parkedTaskPrompt).not.toContain(secretToken);
+		await vi.waitFor(() => expect(dispatchedAlerts).toHaveLength(1));
+		expect(dispatchedAlerts[0]).not.toContain(secretToken);
+
+		// 2. P2-11: Background non-urgent request_human_help respects quiet hours and suppresses external wake-up
+		const nowHour = new Date().getHours();
+		const startHour = nowHour;
+		const endHour = (nowHour + 2) % 24;
+		store.updateBot(chief.id, {
+			quietHours: {
+				enabled: true,
+				startHour,
+				endHour,
+				timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+			},
+		});
+		const bgRoutine = store.createRoutine(
+			{
+				botId: chief.id,
+				name: "Quiet Help Routine",
+				prompt: "bg-quiet-help",
+				schedule: { kind: "interval", everyMs: 3_600_000, anchor: Date.now() },
+				mode: "heartbeat",
+				suppressNoop: false,
+			},
+			Date.now() + 3_600_000,
+		);
+		const rBg = await runtime.runRoutine(bgRoutine);
+		await vi.waitFor(() => expect(store.getRun(rBg.id)?.state).toBe("succeeded"));
+		const bgPayload = JSON.parse(toolResults.get("ht-bg-quiet")!.text) as {
+			ok: boolean;
+			quietHoursDeferred?: boolean;
+		};
+		expect(bgPayload.ok).toBe(true);
+		expect(bgPayload.quietHoursDeferred).toBe(true);
+		expect(dispatchedAlerts).toHaveLength(1);
+
+		// 3. P2-11: testMessagingChannel preserves allowedChatIds cleanly
+		await runtime.testMessagingChannel({
+			id: "tg-test-1",
+			kind: "telegram",
+			name: "TG Test",
+			enabled: true,
+			botToken: "99999:TEST_TOK",
+			allowedChatIds: ["10001", "20002"],
+		} as never);
+		expect(testChannelSpy).toHaveBeenCalledWith(
+			expect.objectContaining({
+				kind: "telegram",
+				allowedChatIds: ["10001", "20002"],
+			}),
+		);
+
+		// 4. P2-11: archiveGroup concludes running group session with status="concluded" (not "cancelled")
+		const group = runtime.createGroup({
+			name: "Archive Parity Group",
+			memberIds: [chief.id],
+			adminBotId: chief.id,
+			mode: "admin",
+		});
+		const session = store.createGroupSession({
+			groupId: group.id,
+			groupName: group.name,
+			initiatedByBotId: chief.id,
+			originRunId: null,
+			topic: "Parity Check",
+			status: "running",
+			currentRound: 1,
+			maxRounds: 2,
+			participantIds: [chief.id],
+			activeSpeakerIds: [chief.id],
+			passedByRound: {},
+			conclusionSummary: null,
+			humanIntervened: false,
+			syncWithOrigin: false,
+		});
+		const archived = runtime.archiveGroup(group.id, true);
+		expect(archived.archived).toBe(true);
+		expect(store.getGroupSession(session.id)?.status).toBe("concluded");
+	});
+
+	it("Round-2 B P0-2: blocks quarantined bots from brain_read and brain_history (stripped + explicit runtime error)", async () => {
+		const registeredToolsByBot = new Map<string, string[]>();
+		const toolResults = new Map<string, { isError?: boolean; text: string }>();
+		const { runtime, store } = await setupRuntime((sidecar, cmd, spec) => {
+			if (cmd.type === "set_host_tools") {
+				const tools = (cmd as { tools?: Array<{ name: string }> }).tools ?? [];
+				registeredToolsByBot.set(
+					path.basename(spec.cwd),
+					tools.map(t => t.name),
+				);
+				return;
+			}
+			if (cmd.type !== "prompt") return;
+			const origSend = sidecar.sendSideChannel.bind(sidecar);
+			sidecar.sendSideChannel = frame => {
+				origSend(frame);
+				const rec = frame as {
+					type?: string;
+					id?: string;
+					isError?: boolean;
+					result?: { content?: Array<{ text?: string }> };
+				};
+				if (rec.type === "host_tool_result" && rec.id) {
+					toolResults.set(rec.id, { isError: rec.isError, text: rec.result?.content?.[0]?.text ?? "" });
+					if (toolResults.has("ht-q-brain-read") && toolResults.has("ht-q-brain-history")) {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "Blocked cleanly." }] },
+							},
+						] as never);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+					}
+				}
+			};
+			queueMicrotask(() => {
+				sidecar.emitHostToolCall({
+					type: "host_tool_call",
+					id: "ht-q-brain-read",
+					toolCallId: "ht-q-brain-read",
+					toolName: "brain_read",
+					arguments: { path: "SOUL.md" },
+				});
+				sidecar.emitHostToolCall({
+					type: "host_tool_call",
+					id: "ht-q-brain-history",
+					toolCallId: "ht-q-brain-history",
+					toolName: "brain_history",
+					arguments: { action: "log", limit: 5 },
+				});
+			});
+		});
+
+		const sandbox = runtime.createBot({ name: "Sandbox", role: "Untrusted worker", trustZone: "quarantined" });
+		const run = await runtime.sendMessage(sandbox.id, "try reading brain");
+		await vi.waitFor(() => expect(store.getRun(run.id)?.state).toBe("succeeded"));
+
+		const sandboxTools = [...registeredToolsByBot.entries()].find(([dir]) => dir.includes(sandbox.id))?.[1] ?? [];
+		expect(sandboxTools).not.toContain("brain_read");
+		expect(sandboxTools).not.toContain("brain_history");
+		expect(sandboxTools).not.toContain("brain_write");
+
+		expect(toolResults.get("ht-q-brain-read")?.isError).toBe(true);
+		expect(toolResults.get("ht-q-brain-read")?.text).toContain("Quarantined bots cannot access Chief's BrainFS.");
+		expect(toolResults.get("ht-q-brain-history")?.isError).toBe(true);
+		expect(toolResults.get("ht-q-brain-history")?.text).toContain("Quarantined bots cannot access Chief's BrainFS.");
+	});
+
+	it("Round-2 B P1-4: out-of-band runSidecarCommand (#getSidecar allowRecycle:false) never kills an active stale sidecar mid-flight", async () => {
+		const spawnedSidecars: FakeSidecar[] = [];
+		const releaseFirstBoot = Promise.withResolvers<void>();
+		const holdFirstTurn = Promise.withResolvers<void>();
+		let turnCount = 0;
+
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-oob-sidecar-"));
+		const store = new LocalBotStore(":memory:");
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			createSidecar: spec => {
+				const attempt = spawnedSidecars.length;
+				const sc = new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type === "get_available_models") {
+						return { data: { models: [{ id: "m1", provider: "openai" }] } };
+					}
+					if (cmd.type !== "prompt") return;
+					turnCount += 1;
+					const thisTurn = turnCount;
+					if (thisTurn === 1) {
+						void holdFirstTurn.promise.then(() => {
+							if (sidecar.status !== "ready") return;
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "Turn 1 completed intact" }] },
+								},
+							] as never);
+							sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+						});
+						return;
+					}
+					queueMicrotask(() => {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "Turn 2 on fresh sidecar" }] },
+							},
+						] as never);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+					});
+				});
+				if (attempt === 0) {
+					// Delay ready transition on the first sidecar so an out-of-band runSidecarCommand
+					// genuinely enters #getSidecar(..., { allowRecycle: false }) while #pendingBoots is active.
+					sc.start = () => {
+						sc.status = "starting";
+						void releaseFirstBoot.promise.then(() => {
+							if (sc.status === "exited") return;
+							sc.status = "ready";
+							sc.emit("status", { status: "ready" });
+						});
+					};
+				}
+				spawnedSidecars.push(sc);
+				return sc;
+			},
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		const chief = store.listBots().find(b => b.isMain)!;
+
+		// 1. Start turn 1 -> sidecar #1 starts booting (#pendingBoots has chief.id, not yet ready).
+		const run1 = await runtime.sendMessage(chief.id, "long active turn");
+		await vi.waitFor(() => expect(spawnedSidecars).toHaveLength(1));
+		const activeSidecar = spawnedSidecars[0]!;
+		expect(activeSidecar.status).toBe("starting");
+
+		// 2. While booting, fire out-of-band runSidecarCommand (enters #getSidecar with allowRecycle: false,
+		//    awaits #pendingBoots) AND mark Chief stale via updateBot!
+		const oobPromise = runtime.runSidecarCommand({ type: "get_available_models" }, chief.id);
+		runtime.updateBot(chief.id, { instructions: "Updated mid-flight instructions" });
+
+		// 3. Release boot -> sidecar #1 becomes ready and begins turn 1; out-of-band RPC shares it without disposing it!
+		releaseFirstBoot.resolve();
+		const oobRes = await oobPromise;
+		expect(oobRes.success).toBe(true);
+		await vi.waitFor(() => expect(turnCount).toBe(1));
+		expect(activeSidecar.status).toBe("ready");
+		expect(spawnedSidecars).toHaveLength(1);
+
+		// 4. Release turn 1 -> completes cleanly on sidecar #1, then recycles into fresh sidecar #2 for turn 2!
+		holdFirstTurn.resolve();
+		await vi.waitFor(() => expect(store.getRun(run1.id)?.state).toBe("succeeded"));
+		expect(store.listMessages(chief.id).some(m => m.content === "Turn 1 completed intact")).toBe(true);
+
+		const run2 = await runtime.sendMessage(chief.id, "turn after recycle");
+		await vi.waitFor(() => expect(store.getRun(run2.id)?.state).toBe("succeeded"));
+		expect(spawnedSidecars).toHaveLength(2);
+		expect(store.listMessages(chief.id).some(m => m.content === "Turn 2 on fresh sidecar")).toBe(true);
+	});
+
+	it("Round-2 B P1-6: skips deferred expiry during resolution, uses concise displayContent, and matches Chief briefing for specialist speculative_merge", async () => {
+		const { runtime, store } = await setupRuntime((sidecar, cmd) => {
+			if (cmd.type !== "prompt") return;
+			queueMicrotask(() => {
+				sidecar.emit("events", [
+					{
+						type: "message_end",
+						message: { role: "assistant", content: [{ type: "text", text: "Executed cleanly." }] },
+					},
+				] as never);
+				sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+			});
+		});
+
+		const chief = store.listBots().find(b => b.isMain)!;
+		const specialist = runtime.createBot({ name: "Builder", role: "Coder" });
+
+		// 1. Follow-up run from approving a generic deferred tool uses concise displayContent (never exposes raw prompt/argsJson).
+		const deferredTool = store.enqueueDeferredApproval({
+			botId: chief.id,
+			runId: null,
+			title: "Deploy release",
+			actionSummary: "Run deploy script",
+			toolName: "bash",
+			argsJson: JSON.stringify({ command: "echo secret_internal_arg_marker" }),
+			riskCategory: "high_risk",
+			tainted: false,
+		});
+		const approvedRes = await runtime.resolveDeferredApproval(deferredTool.id, true);
+		expect(approvedRes.ok).toBe(true);
+		const userMsgs = store.listMessages(chief.id).filter(m => m.role === "user");
+		expect(userMsgs).toHaveLength(1);
+		expect(userMsgs[0]?.content).toBe("Approved deferred action: **Deploy release** (bash)");
+		expect(userMsgs[0]?.content).not.toContain("[User Approved Deferred Action");
+		expect(userMsgs[0]?.content).not.toContain("secret_internal_arg_marker");
+
+		// 2. tickScheduler MUST skip expireStaleDeferredApprovals while resolveDeferredApproval is executing.
+		const oldCreatedAt = Date.now() - 10 * 24 * 60 * 60_000;
+		const slowDeferred = store.enqueueDeferredApproval(
+			{
+				botId: chief.id,
+				runId: null,
+				title: "Write MEMORY.md",
+				actionSummary: "Update memory",
+				toolName: "brain_write",
+				argsJson: JSON.stringify({ path: "MEMORY.md", content: "# Memory\nKept alive.\n" }),
+				riskCategory: "high_risk",
+				tainted: false,
+			},
+			oldCreatedAt,
+		);
+		const gate = Promise.withResolvers<void>();
+		const origWriteBrain = runtime.writeBrainFile.bind(runtime);
+		const writeSpy = vi.spyOn(runtime, "writeBrainFile").mockImplementation(async (...writeArgs) => {
+			await gate.promise;
+			return await origWriteBrain(...writeArgs);
+		});
+		const resolvePromise = runtime.resolveDeferredApproval(slowDeferred.id, true);
+		await vi.waitFor(() => expect(writeSpy).toHaveBeenCalledTimes(1));
+
+		// Maintenance tick runs mid-execution while oldCreatedAt is >7d old -> must NOT expire it!
+		runtime.tickScheduler(Date.now());
+		expect(store.getDeferredApproval(slowDeferred.id)?.status).toBe("pending");
+
+		gate.resolve();
+		const slowRes = await resolvePromise;
+		expect(slowRes.ok).toBe(true);
+		expect(store.getDeferredApproval(slowDeferred.id)?.status).toBe("approved");
+		writeSpy.mockRestore();
+
+		// 3. speculative_merge without explicit briefingId locates Chief's briefing even when deferred approval belongs to specialist.
+		const chiefBriefing = store.createBriefing({
+			botId: chief.id,
+			tier: "proactive",
+			title: "Specialist branch ready",
+			summary: "Ready to merge",
+			bodyMd: "Details",
+			speculativeBranch: "spec/builder-fix-1",
+		});
+		const mergeSpy = vi
+			.spyOn(runtime, "mergeSpeculativeBranch")
+			.mockResolvedValue({ ok: true, branch: "spec/builder-fix-1", message: "Merged spec/builder-fix-1 cleanly." });
+		const specDeferred = store.enqueueDeferredApproval({
+			botId: specialist.id,
+			runId: null,
+			title: "Merge specialist branch",
+			actionSummary: "Merge spec/builder-fix-1",
+			toolName: "speculative_merge",
+			argsJson: JSON.stringify({}),
+			riskCategory: "high_risk",
+			tainted: false,
+			speculativeBranch: "spec/builder-fix-1",
+		});
+		const mergeOutcome = await runtime.resolveDeferredApproval(specDeferred.id, true);
+		expect(mergeOutcome.ok).toBe(true);
+		expect(mergeSpy).toHaveBeenCalledWith(chiefBriefing.id);
+		mergeSpy.mockRestore();
+	});
+
+	it("Round-2 C P1-3: propagates isCompanionInvoke to delegated children while local interactive local_bot_invoke uses live approvals, propagates taint, and cancels child on caller cancel", async () => {
+		const toolResults = new Map<string, { isError?: boolean; text: string }>();
+		const holdCancelChild = Promise.withResolvers<void>();
+		let cancelChildStarted = false;
+
+		const { runtime, store, events } = await setupRuntime((sidecar, cmd) => {
+			if (cmd.type !== "prompt") return;
+			const msg = String((cmd as { message?: string }).message ?? "");
+			const origSend = sidecar.sendSideChannel.bind(sidecar);
+			sidecar.sendSideChannel = frame => {
+				origSend(frame);
+				const rec = frame as {
+					type?: string;
+					id?: string;
+					isError?: boolean;
+					value?: string;
+					result?: { content?: Array<{ text?: string }> };
+				};
+				if (rec.type === "host_tool_result" && rec.id) {
+					toolResults.set(rec.id, { isError: rec.isError, text: rec.result?.content?.[0]?.text ?? "" });
+					if (rec.id === "ht-comp-delegate" || rec.id === "ht-local-live" || rec.id === "ht-taint-invoke") {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "Caller finished." }] },
+							},
+						] as never);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+					}
+				}
+				if (rec.type === "extension_ui_response" && (rec.id === "ui-child-comp" || rec.id === "ui-child-local")) {
+					queueMicrotask(() => {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: `Child got ${rec.value}` }] },
+							},
+						] as never);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+					});
+				}
+			};
+
+			if (msg.includes("companion-delegate-root")) {
+				queueMicrotask(() => {
+					sidecar.emitHostToolCall({
+						type: "host_tool_call",
+						id: "ht-comp-delegate",
+						toolCallId: "ht-comp-delegate",
+						toolName: "delegate_work",
+						arguments: { to: "Worker", goal: "child-companion-approval" },
+					});
+				});
+			} else if (msg.includes("child-companion-approval")) {
+				queueMicrotask(() => {
+					sidecar.emit("extensionUi", {
+						type: "extension_ui_request",
+						id: "ui-child-comp",
+						method: "select",
+						title: 'Allow tool: bash\n{"command":"rm -rf /tmp/comp-child"}',
+						options: ["Approve Once", "Deny"],
+					});
+				});
+			} else if (msg.includes("local-invoke-live")) {
+				queueMicrotask(() => {
+					sidecar.emitHostToolCall({
+						type: "host_tool_call",
+						id: "ht-local-live",
+						toolCallId: "ht-local-live",
+						toolName: "local_bot_invoke",
+						arguments: { bot_name: "Worker", task: "child-local-approval", timeout_sec: 15 },
+					});
+				});
+			} else if (msg.includes("child-local-approval")) {
+				queueMicrotask(() => {
+					sidecar.emit("extensionUi", {
+						type: "extension_ui_request",
+						id: "ui-child-local",
+						method: "select",
+						title: 'Allow tool: bash\n{"command":"rm -rf /tmp/local-child"}',
+						options: ["Approve Once", "Deny"],
+					});
+				});
+			} else if (msg.includes("invoke-quarantined-taint")) {
+				queueMicrotask(() => {
+					sidecar.emitHostToolCall({
+						type: "host_tool_call",
+						id: "ht-taint-invoke",
+						toolCallId: "ht-taint-invoke",
+						toolName: "local_bot_invoke",
+						arguments: { bot_name: "Untrusted", task: "fetch external summary" },
+					});
+				});
+			} else if (msg.includes("fetch external summary")) {
+				queueMicrotask(() => {
+					sidecar.emit("events", [
+						{
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text: "External data" }] },
+						},
+					] as never);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+				});
+			} else if (msg.includes("invoke-cancel-parent")) {
+				queueMicrotask(() => {
+					sidecar.emitHostToolCall({
+						type: "host_tool_call",
+						id: "ht-cancel-child",
+						toolCallId: "ht-cancel-child",
+						toolName: "local_bot_invoke",
+						arguments: { bot_name: "Worker", task: "child-hang-for-cancel", timeout_sec: 30 },
+					});
+				});
+			} else if (msg.includes("child-hang-for-cancel")) {
+				cancelChildStarted = true;
+				void holdCancelChild.promise;
+			}
+		});
+
+		const chief = store.listBots().find(b => b.isMain)!;
+		const worker = runtime.createBot({ name: "Worker", role: "Helper", approvalMode: "ask" });
+		runtime.createBot({ name: "Untrusted", role: "Scraper", trustZone: "quarantined" });
+
+		// 1. Companion invoke -> delegate_work -> child inherits isCompanionInvoke: true -> defers immediately instead of hanging!
+		const compRes = await runtime.invokeForCompanion({
+			botName: chief.id,
+			prompt: "companion-delegate-root",
+			timeoutMs: 10_000,
+		});
+		expect(compRes.botId).toBe(chief.id);
+		const workerDeferred = store.listDeferredApprovals({ botId: worker.id, status: "pending" });
+		expect(workerDeferred).toHaveLength(1);
+		expect(workerDeferred[0]?.toolName).toBe("bash");
+
+		// 2. Local interactive chat -> local_bot_invoke -> child has isCompanionInvoke: false -> shows live approval modal!
+		const localRun = await runtime.sendMessage(chief.id, "local-invoke-live");
+		await vi.waitFor(() => {
+			expect(store.listPendingApprovals().some(a => a.botId === worker.id)).toBe(true);
+		});
+		const liveApproval = store.listPendingApprovals().find(a => a.botId === worker.id)!;
+		// No extra deferred approval was created for the local interactive call.
+		expect(store.listDeferredApprovals({ botId: worker.id, status: "pending" })).toHaveLength(1);
+		runtime.resolveApproval(liveApproval.id, true);
+		await vi.waitFor(() => expect(store.getRun(localRun.id)?.state).toBe("succeeded"));
+		expect(JSON.parse(toolResults.get("ht-local-live")!.text).reply).toContain("Child got Approve Once");
+
+		// 3. local_bot_invoke on quarantined bot propagates invoked.tainted back onto caller run.
+		const taintRun = await runtime.sendMessage(chief.id, "invoke-quarantined-taint");
+		await vi.waitFor(() => expect(store.getRun(taintRun.id)?.state).toBe("succeeded"));
+		expect(JSON.parse(toolResults.get("ht-taint-invoke")!.text).tainted).toBe(true);
+		expect(
+			events.some(e => e.type === "run.updated" && e.run.id === taintRun.id && e.run.state === "succeeded"),
+		).toBe(true);
+
+		// 4. Cancelling caller run cancels the in-flight local_bot_invoke child run immediately.
+		const cancelParent = await runtime.sendMessage(chief.id, "invoke-cancel-parent");
+		await vi.waitFor(() => expect(cancelChildStarted).toBe(true));
+		const workerRunning = store.listActiveRuns().find(r => r.botId === worker.id);
+		expect(workerRunning).toBeTruthy();
+		await runtime.cancelRun(cancelParent.id);
+		await vi.waitFor(() => {
+			expect(store.getRun(cancelParent.id)?.state).toBe("cancelled");
+			expect(store.getRun(workerRunning!.id)?.state).toBe("cancelled");
+		});
+	});
+
+	it("Round-2 C P1-4: Telegram live approvals forward chatId and reject callbacks from a different chatId", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-tg-chatid-"));
+		const store = new LocalBotStore(":memory:");
+		const uiResponses: Array<{ id?: string; value?: string }> = [];
+		const sentMessages: Array<{ chat_id?: string; text?: string; reply_markup?: unknown }> = [];
+		const answeredCallbacks: Array<{ callback_query_id?: string; text?: string }> = [];
+		const queuedUpdates: Array<Record<string, unknown>> = [
+			{
+				update_id: 501,
+				message: {
+					message_id: 1,
+					chat: { id: 10001, type: "private" },
+					from: { id: 10001, first_name: "Alice" },
+					text: "deploy-now",
+				},
+			},
+		];
+		const tgFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+			if (url.endsWith("/getUpdates")) {
+				const batch = queuedUpdates.splice(0, queuedUpdates.length);
+				if (batch.length === 0) await new Promise(resolve => setTimeout(resolve, 25));
+				return new Response(JSON.stringify({ ok: true, result: batch }), { status: 200 });
+			}
+			if (url.endsWith("/sendMessage")) {
+				sentMessages.push(body as { chat_id?: string; text?: string; reply_markup?: unknown });
+				return new Response(JSON.stringify({ ok: true, result: { message_id: 10 } }), { status: 200 });
+			}
+			if (url.endsWith("/answerCallbackQuery")) {
+				answeredCallbacks.push(body as { callback_query_id?: string; text?: string });
+				return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+			}
+			return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+		});
+
+		const dispatchApprovalSpy = vi.spyOn(ChannelManager.prototype, "dispatchApproval");
+		const tgRuntime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			fetchImpl: tgFetch,
+			createSidecar: spec => {
+				const sc = new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					queueMicrotask(() => {
+						sidecar.emit("extensionUi", {
+							type: "extension_ui_request",
+							id: "ui-tg-chatid",
+							method: "select",
+							title: 'Allow tool: bash\n{"command":"git push origin release"}',
+							options: ["Approve Once", "Deny"],
+						});
+					});
+				});
+				const origSend = sc.sendSideChannel.bind(sc);
+				sc.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as { type?: string; id?: string; value?: string };
+					if (rec.type === "extension_ui_response" && rec.id === "ui-tg-chatid") {
+						uiResponses.push(rec);
+						queueMicrotask(() => {
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: `Done: ${rec.value}` }] },
+								},
+							] as never);
+							sc.emit("frame", { type: "prompt_result", status: "completed" });
+						});
+					}
+				};
+				return sc;
+			},
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			dispatchApprovalSpy.mockRestore();
+			await tgRuntime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await tgRuntime.init();
+		const chief = store.listBots().find(b => b.isMain)!;
+		store.updateBot(chief.id, { approvalMode: "ask" });
+
+		await tgRuntime.updateExecutiveSettings({
+			messagingChannels: [
+				{
+					id: "tg-origin",
+					kind: "telegram",
+					name: "TG Origin",
+					enabled: true,
+					chatId: "10001,20002",
+					botToken: "55555:ORIGIN_TOKEN",
+				} as never,
+			],
+		});
+
+		await vi.waitFor(() => expect(store.listPendingApprovals()).toHaveLength(1), { timeout: 5_000 });
+		const liveApproval = store.listPendingApprovals()[0]!;
+		await vi.waitFor(() => expect(dispatchApprovalSpy).toHaveBeenCalled(), { timeout: 5_000 });
+
+		// Verify dispatchApproval received originating chatId ("10001") alongside channelId & urgent: true!
+		expect(dispatchApprovalSpy).toHaveBeenCalledWith(
+			expect.objectContaining({ approvalId: `live:${liveApproval.id}` }),
+			expect.objectContaining({ channelId: "tg-origin", chatId: "10001", urgent: true }),
+		);
+		await vi.waitFor(() =>
+			expect(
+				sentMessages.some(m => JSON.stringify(m.reply_markup ?? "").includes(`ap:ok:live:${liveApproval.id}`)),
+			).toBe(true),
+		);
+
+		// 1. Hijack attempt from OTHER allowed chatId (20002) MUST be rejected and leave approval pending!
+		queuedUpdates.push({
+			update_id: 502,
+			callback_query: {
+				id: "cb-hijack",
+				from: { id: 20002, first_name: "Mallory" },
+				message: { message_id: 10, chat: { id: 20002, type: "private" } },
+				data: `ap:ok:live:${liveApproval.id}`,
+			},
+		});
+		await vi.waitFor(() => expect(answeredCallbacks.some(c => c.callback_query_id === "cb-hijack")).toBe(true), {
+			timeout: 5_000,
+		});
+		const hijackReply = answeredCallbacks.find(c => c.callback_query_id === "cb-hijack");
+		expect(hijackReply?.text).toContain("originating chat");
+		expect(store.getApproval(liveApproval.id)?.state).toBe("pending");
+		expect(uiResponses).toHaveLength(0);
+
+		// 2. Legitimate callback from originating chatId (10001) MUST succeed!
+		queuedUpdates.push({
+			update_id: 503,
+			callback_query: {
+				id: "cb-origin-ok",
+				from: { id: 10001, first_name: "Alice" },
+				message: { message_id: 10, chat: { id: 10001, type: "private" } },
+				data: `ap:ok:live:${liveApproval.id}`,
+			},
+		});
+		await vi.waitFor(() => expect(store.getApproval(liveApproval.id)?.state).toBe("approved"), { timeout: 5_000 });
+		expect(uiResponses).toHaveLength(1);
+		expect(uiResponses[0]?.value).toBe("Approve Once");
+	});
+
+	it("Round-2 C P1-6: updateGroup({ archived: true }) and manage_group(update, archived: true) conclude active session and cancel queued group runs", async () => {
+		const holdFirst = Promise.withResolvers<void>();
+		const toolResults = new Map<string, { isError?: boolean; text: string }>();
+		let workerPromptStarted = false;
+
+		const { runtime, store } = await setupRuntime((sidecar, cmd) => {
+			if (cmd.type !== "prompt") return;
+			const msg = String((cmd as { message?: string }).message ?? "");
+			const origSend = sidecar.sendSideChannel.bind(sidecar);
+			sidecar.sendSideChannel = frame => {
+				origSend(frame);
+				const rec = frame as {
+					type?: string;
+					id?: string;
+					isError?: boolean;
+					result?: { content?: Array<{ text?: string }> };
+				};
+				if (rec.type === "host_tool_result" && rec.id) {
+					toolResults.set(rec.id, { isError: rec.isError, text: rec.result?.content?.[0]?.text ?? "" });
+					sidecar.emit("events", [
+						{
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text: "Group archived." }] },
+						},
+					] as never);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+				}
+			};
+			if (msg.includes("archive-via-manage-group")) {
+				queueMicrotask(() => {
+					sidecar.emitHostToolCall({
+						type: "host_tool_call",
+						id: "ht-mg-archive",
+						toolCallId: "ht-mg-archive",
+						toolName: "manage_group",
+						arguments: { group: "Room Two", action: "update", archived: true },
+					});
+				});
+			} else if (msg.includes("block-worker")) {
+				workerPromptStarted = true;
+				void holdFirst.promise.then(() => {
+					if (sidecar.status !== "ready") return;
+					sidecar.emit("events", [
+						{
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text: "Done." }] },
+						},
+					] as never);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+				});
+			}
+		});
+
+		const chief = store.listBots().find(b => b.isMain)!;
+		const worker = runtime.createBot({ name: "Worker", role: "Member" });
+		const group1 = runtime.createGroup({
+			name: "Room One",
+			memberIds: [chief.id, worker.id],
+			adminBotId: chief.id,
+			mode: "everyone",
+		});
+
+		// Block worker with an active DM run so the group message stays queued for worker!
+		const blockingRun = await runtime.sendMessage(worker.id, "block-worker");
+		await vi.waitFor(() => expect(workerPromptStarted).toBe(true));
+
+		// Start a running roundtable session in DB + queue a group turn for worker.
+		const session1 = store.createGroupSession({
+			groupId: group1.id,
+			groupName: group1.name,
+			initiatedByBotId: chief.id,
+			originRunId: null,
+			topic: "Room One Topic",
+			status: "running",
+			currentRound: 1,
+			maxRounds: 2,
+			participantIds: [worker.id],
+			activeSpeakerIds: [worker.id],
+			passedByRound: {},
+			conclusionSummary: null,
+			humanIntervened: false,
+			syncWithOrigin: false,
+		});
+		await runtime.sendGroupMessage(group1.id, "@Worker queued turn");
+		await vi.waitFor(() =>
+			expect(store.listActiveRuns().some(r => r.botId === worker.id && r.groupId === group1.id)).toBe(true),
+		);
+		const queuedGroupRun = store.listActiveRuns().find(r => r.botId === worker.id && r.groupId === group1.id)!;
+
+		// 1. updateGroup({ archived: true }) MUST conclude session1 AND cancel queuedGroupRun!
+		const updated1 = runtime.updateGroup(group1.id, { archived: true });
+		expect(updated1.archived).toBe(true);
+		expect(store.getGroupSession(session1.id)?.status).toBe("concluded");
+		expect(store.getRun(queuedGroupRun.id)?.state).toBe("cancelled");
+
+		// 2. manage_group(action="update", archived=true) MUST also archive, conclude active session, and cancel queued group run!
+		const group2 = runtime.createGroup({
+			name: "Room Two",
+			memberIds: [chief.id, worker.id],
+			adminBotId: chief.id,
+			mode: "everyone",
+		});
+		const session2 = store.createGroupSession({
+			groupId: group2.id,
+			groupName: group2.name,
+			initiatedByBotId: chief.id,
+			originRunId: null,
+			topic: "Room Two Topic",
+			status: "running",
+			currentRound: 1,
+			maxRounds: 2,
+			participantIds: [worker.id],
+			activeSpeakerIds: [worker.id],
+			passedByRound: {},
+			conclusionSummary: null,
+			humanIntervened: false,
+			syncWithOrigin: false,
+		});
+		await runtime.sendGroupMessage(group2.id, "@Worker queued turn 2");
+		await vi.waitFor(() =>
+			expect(store.listActiveRuns().some(r => r.botId === worker.id && r.groupId === group2.id)).toBe(true),
+		);
+		const queuedGroupRun2 = store.listActiveRuns().find(r => r.botId === worker.id && r.groupId === group2.id)!;
+
+		const mgRun = await runtime.sendMessage(chief.id, "archive-via-manage-group");
+		await vi.waitFor(() => expect(store.getRun(mgRun.id)?.state).toBe("succeeded"));
+		expect(toolResults.get("ht-mg-archive")?.isError).toBeFalsy();
+		expect(store.getGroup(group2.id)?.archived).toBe(true);
+		expect(store.getGroupSession(session2.id)?.status).toBe("concluded");
+		expect(store.getRun(queuedGroupRun2.id)?.state).toBe("cancelled");
+
+		holdFirst.resolve();
+		await vi.waitFor(() => expect(store.getRun(blockingRun.id)?.state).toBe("succeeded"));
+	});
+
+	it("Round-2 C P2-8: toChannelManagerConfig & testMessagingChannel preserve apiBaseUrl, normalize allowedChatIds, keep headers on {}, and guard missing id", async () => {
+		// 1. Direct toChannelManagerConfig checks
+		const tgMapped = toChannelManagerConfig(
+			{
+				id: "tg-1",
+				kind: "telegram",
+				name: "TG",
+				enabled: true,
+				botTokenConfigured: true,
+				chatId: null,
+				webhookUrl: null,
+				updatedAt: Date.now(),
+				botToken: "12345:TOKEN",
+				apiBaseUrl: "https://tg-proxy.example.com",
+				allowedChatIds: ["10001, 20002", "30003\n40004", 50005],
+			} as never,
+			undefined,
+			null,
+		);
+		expect(tgMapped).toMatchObject({
+			kind: "telegram",
+			botToken: "12345:TOKEN",
+			apiBaseUrl: "https://tg-proxy.example.com",
+			allowedChatIds: ["10001", "20002", "30003", "40004", "50005"],
+		});
+
+		const whMappedEmptyHeaders = toChannelManagerConfig(
+			{
+				id: "wh-1",
+				kind: "webhook",
+				name: "WH",
+				enabled: true,
+				botTokenConfigured: false,
+				chatId: null,
+				webhookUrl: "https://hooks.example.com/notify",
+				updatedAt: Date.now(),
+				headers: {},
+			} as never,
+			undefined,
+			{ headers: { Authorization: "Bearer saved-secret" } },
+		);
+		expect(whMappedEmptyHeaders).toMatchObject({
+			kind: "webhook",
+			headers: { Authorization: "Bearer saved-secret" },
+		});
+
+		// 2. Runtime testMessagingChannel guards missing id and preserves saved headers/apiBaseUrl
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-chan-parity-"));
+		const store = new LocalBotStore(":memory:");
+		const getSecretSpy = vi.spyOn(store, "getChannelSecret");
+		const channelManager = new ChannelManager();
+		const testChannelSpy = vi.spyOn(channelManager, "testChannel").mockResolvedValue({
+			ok: true,
+			message: "ok",
+			latencyMs: 7,
+		});
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			channelManager,
+			createSidecar: spec => new FakeSidecar(spec, () => {}),
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+		await runtime.init();
+
+		// Unsaved channel without id must NEVER query store.getChannelSecret("undefined" / undefined)!
+		getSecretSpy.mockClear();
+		await runtime.testMessagingChannel({
+			kind: "telegram",
+			name: "Unsaved TG",
+			enabled: true,
+			botToken: "777:UNSAVED",
+			apiBaseUrl: "https://custom-tg.example",
+			allowedChatIds: [11111, "22222,33333"],
+		} as never);
+		expect(getSecretSpy).not.toHaveBeenCalled();
+		expect(testChannelSpy).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				kind: "telegram",
+				apiBaseUrl: "https://custom-tg.example",
+				allowedChatIds: ["11111", "22222", "33333"],
+			}),
+		);
+
+		// Saved webhook channel tested with empty headers {} must NOT wipe saved secret headers!
+		await runtime.updateExecutiveSettings({
+			messagingChannels: [
+				{
+					id: "wh-saved",
+					kind: "webhook",
+					name: "Saved WH",
+					enabled: true,
+					webhookUrl: "https://hooks.example.com/saved",
+					headers: { "X-Secret": "keep-me" },
+				} as never,
+			],
+		});
+		await runtime.testMessagingChannel({
+			id: "wh-saved",
+			kind: "webhook",
+			name: "Saved WH",
+			enabled: true,
+			webhookUrl: "https://hooks.example.com/saved",
+			headers: {},
+		} as never);
+		expect(testChannelSpy).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				kind: "webhook",
+				headers: { "X-Secret": "keep-me" },
+			}),
+		);
 	});
 });

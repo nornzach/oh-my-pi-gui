@@ -30,6 +30,8 @@ const DEFAULT_BACKOFF_MAX_MS = 30_000;
 const DEFAULT_CONFLICT_BACKOFF_MS: readonly number[] = [5_000, 15_000, 30_000, 60_000];
 const DEFAULT_MAX_RATE_LIMIT_RETRIES = 2;
 const DEFAULT_MAX_OUTBOUND_RETRY_AFTER_SEC = 60;
+const DEFAULT_MAX_CONCURRENT_MESSAGES = 16;
+const DEFAULT_STOP_DRAIN_TIMEOUT_MS = 2_000;
 const TELEGRAM_MAX_TEXT_CHARS = 3_900;
 const TELEGRAM_MAX_CALLBACK_BYTES = 64;
 const TELEGRAM_MAX_CALLBACK_ACK_CHARS = 190;
@@ -107,6 +109,8 @@ export interface TelegramAdapterOptions {
 	maxOutboundRetryAfterSec?: number;
 	rateLimitJitterMs?: number;
 	actionTimeoutMs?: number;
+	maxConcurrentMessages?: number;
+	stopDrainTimeoutMs?: number;
 	initialOffset?: number;
 	onOffsetChange?: (offset: number) => void | Promise<void>;
 	sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -140,6 +144,8 @@ export function parseTelegramCallbackData(data: string): { action: ChannelAction
 		{ prefix: "br:down:", action: "briefing_down" },
 		{ prefix: "ap:ok:", action: "approve" },
 		{ prefix: "ap:no:", action: "reject" },
+		{ prefix: "approve:", action: "approve" },
+		{ prefix: "reject:", action: "reject" },
 	];
 	for (const entry of prefixes) {
 		if (data.startsWith(entry.prefix)) {
@@ -268,6 +274,8 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 	#maxOutboundRetryAfterSec: number;
 	#rateLimitJitterMs?: number;
 	#actionTimeoutMs: number;
+	#maxConcurrentMessages: number;
+	#stopDrainTimeoutMs: number;
 	#onOffsetChange?: (offset: number) => void | Promise<void>;
 	#sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
 
@@ -276,6 +284,10 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 	#stopAbort = new AbortController();
 	#pollAbort: AbortController | null = null;
 	#pollLoopPromise: Promise<void> | null = null;
+	#inFlightTasks = new Set<Promise<void>>();
+	#chatQueues = new Map<string, Promise<void>>();
+	#activeMessageTasks = 0;
+	#messageSlotWaiters: Array<() => void> = [];
 	#lastError?: string;
 
 	constructor(config: TelegramChannelConfig, options: TelegramAdapterOptions = {}) {
@@ -319,6 +331,18 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 			options.actionTimeoutMs > 0
 				? options.actionTimeoutMs
 				: DEFAULT_ACTION_TIMEOUT_MS;
+		this.#maxConcurrentMessages =
+			typeof options.maxConcurrentMessages === "number" &&
+			Number.isFinite(options.maxConcurrentMessages) &&
+			options.maxConcurrentMessages > 0
+				? Math.floor(options.maxConcurrentMessages)
+				: DEFAULT_MAX_CONCURRENT_MESSAGES;
+		this.#stopDrainTimeoutMs =
+			typeof options.stopDrainTimeoutMs === "number" &&
+			Number.isFinite(options.stopDrainTimeoutMs) &&
+			options.stopDrainTimeoutMs >= 0
+				? Math.floor(options.stopDrainTimeoutMs)
+				: DEFAULT_STOP_DRAIN_TIMEOUT_MS;
 		if (
 			typeof options.initialOffset === "number" &&
 			Number.isFinite(options.initialOffset) &&
@@ -353,7 +377,7 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 	}
 
 	async stop(): Promise<void> {
-		if (!this.#running && !this.#pollLoopPromise) return;
+		if (!this.#running && !this.#pollLoopPromise && this.#inFlightTasks.size === 0) return;
 		this.#running = false;
 		this.#stopAbort.abort();
 		this.#pollAbort?.abort();
@@ -362,6 +386,18 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 		this.#pollAbort = null;
 		if (loop) {
 			await loop;
+		}
+		if (this.#inFlightTasks.size > 0 && this.#stopDrainTimeoutMs > 0) {
+			const drainTimer = Promise.withResolvers<void>();
+			const timer = setTimeout(() => {
+				drainTimer.resolve();
+			}, this.#stopDrainTimeoutMs);
+			timer.unref?.();
+			try {
+				await Promise.race([Promise.allSettled([...this.#inFlightTasks]), drainTimer.promise]);
+			} finally {
+				clearTimeout(timer);
+			}
 		}
 	}
 
@@ -378,7 +414,7 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 		return this.#broadcastMessage(html, "HTML", replyMarkup);
 	}
 
-	async sendApproval(payload: OutboundApprovalPayload): Promise<ChannelSendResult> {
+	async sendApproval(payload: OutboundApprovalPayload, chatId?: string): Promise<ChannelSendResult> {
 		const html = formatApprovalHtml(payload);
 		const replyMarkup: TelegramInlineKeyboardMarkup = {
 			inline_keyboard: [
@@ -388,6 +424,18 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 				],
 			],
 		};
+		const normalized = chatId?.trim();
+		if (normalized) {
+			if (!this.#allowedChatIds.has(normalized)) {
+				return {
+					ok: false,
+					channelId: this.id,
+					kind: this.kind,
+					error: "Target chatId is not in allowedChatIds",
+				};
+			}
+			return this.#sendSingleMessage(normalized, html, "HTML", replyMarkup);
+		}
 		return this.#broadcastMessage(html, "HTML", replyMarkup);
 	}
 
@@ -428,14 +476,11 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 	 * Exposed so unit tests and webhook-bridged callers can feed updates directly.
 	 */
 	async processUpdate(update: TelegramUpdate): Promise<void> {
-		const offsetBefore = this.#offset;
-		try {
-			await this.#processUpdateInternal(update);
-		} finally {
-			if (this.#offset !== offsetBefore) {
-				await this.#notifyOffsetChange(this.#offset);
-			}
+		if (typeof update.update_id === "number" && update.update_id >= this.#offset) {
+			this.#offset = update.update_id + 1;
+			await this.#notifyOffsetChange(this.#offset);
 		}
+		await this.#processUpdateInternal(update);
 	}
 
 	async #processUpdateInternal(update: TelegramUpdate): Promise<void> {
@@ -450,6 +495,83 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 
 		if (update.message) {
 			await this.#handleMessage(update.message);
+		}
+	}
+
+	#trackInFlightTask(run: () => Promise<void>): Promise<void> {
+		const task = (async () => {
+			try {
+				await run();
+			} catch (err) {
+				this.#lastError = this.#sanitizeError(err);
+			}
+		})();
+		this.#inFlightTasks.add(task);
+		void task.finally(() => {
+			this.#inFlightTasks.delete(task);
+		});
+		return task;
+	}
+
+	async #acquireMessageSlot(): Promise<void> {
+		if (this.#activeMessageTasks < this.#maxConcurrentMessages) {
+			this.#activeMessageTasks += 1;
+			return;
+		}
+		const waiter = Promise.withResolvers<void>();
+		this.#messageSlotWaiters.push(waiter.resolve);
+		await waiter.promise;
+	}
+
+	#releaseMessageSlot(): void {
+		const next = this.#messageSlotWaiters.shift();
+		if (next) {
+			// Transfer the active slot directly to the next queued waiter.
+			next();
+			return;
+		}
+		this.#activeMessageTasks = Math.max(0, this.#activeMessageTasks - 1);
+	}
+
+	#dispatchUpdateNonBlocking(update: TelegramUpdate): void {
+		// Callback queries (approve / reject / briefing feedback) ALWAYS run immediately in parallel,
+		// never queued behind an active LLM turn in #chatQueues and never blocking #pollLoop.
+		if (update.callback_query) {
+			const query = update.callback_query;
+			void this.#trackInFlightTask(() => this.#handleCallbackQuery(query));
+			return;
+		}
+
+		if (update.message) {
+			const message = update.message;
+			const chatId = String(message.chat?.id ?? "");
+			if (!this.#allowedChatIds.has(chatId) || !this.#allowInboundCommands) {
+				return;
+			}
+			const prev = this.#chatQueues.get(chatId);
+			const next = this.#trackInFlightTask(async () => {
+				if (prev) {
+					await prev;
+				}
+				if (!this.#running || this.#stopAbort.signal.aborted) {
+					return;
+				}
+				await this.#acquireMessageSlot();
+				try {
+					if (!this.#running || this.#stopAbort.signal.aborted) {
+						return;
+					}
+					await this.#handleMessage(message);
+				} finally {
+					this.#releaseMessageSlot();
+				}
+			});
+			this.#chatQueues.set(chatId, next);
+			void next.finally(() => {
+				if (this.#chatQueues.get(chatId) === next) {
+					this.#chatQueues.delete(chatId);
+				}
+			});
 		}
 	}
 
@@ -647,16 +769,21 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 				backoffMs = this.#backoffBaseMs;
 				conflictAttempt = 0;
 				this.#lastError = undefined;
-				const offsetBefore = this.#offset;
-				try {
-					for (const update of res.result) {
-						if (!this.#running || stopSignal.aborted) break;
-						await this.#processUpdateInternal(update);
+				// Commit and persist the advanced offset IMMEDIATELY before dispatching any
+				// handlers so a mid-turn crash or restart never replays already-received updates.
+				let nextOffset = this.#offset;
+				for (const update of res.result) {
+					if (typeof update.update_id === "number" && update.update_id >= nextOffset) {
+						nextOffset = update.update_id + 1;
 					}
-				} finally {
-					if (this.#offset !== offsetBefore) {
-						await this.#notifyOffsetChange(this.#offset);
-					}
+				}
+				if (nextOffset !== this.#offset) {
+					this.#offset = nextOffset;
+					await this.#notifyOffsetChange(this.#offset);
+				}
+				for (const update of res.result) {
+					if (!this.#running || stopSignal.aborted) break;
+					this.#dispatchUpdateNonBlocking(update);
 				}
 				if (res.result.length === 0 && Date.now() - pollStartedAt < 20) {
 					// Guard against broken proxies returning instant empty 200s from spinning the event loop.

@@ -7,6 +7,7 @@ import type {
 	ActivitySourceId,
 	BotApproval,
 	BotAttachment,
+	BotAutonomySnapshot,
 	BotBootstrapSnapshot,
 	BotBrainCommit,
 	BotBrainFileEntry,
@@ -49,6 +50,7 @@ import type {
 	CreateGroupInput,
 	CreateRoutineInput,
 	LocalDockerStatus,
+	LocalModelAuthSeedSnapshot,
 	MessagingChannelConfig,
 	RemoteDeployProgress,
 	RemoteDeployRequest,
@@ -141,6 +143,8 @@ export const IPC_EVENTS = {
 	LANGUAGE_CHANGED: "prefs:language-changed",
 	/** The user's saved shortcuts changed in some app window. */
 	KEYMAP_CHANGED: "prefs:keymap-changed",
+	/** Local model config (models.yml) or credentials changed in main process. */
+	MODELS_CONFIG_CHANGED: "models:config-changed",
 	/** Batched agent session events (16ms cadence) */
 	EVENTS_BATCH: "rpc:events",
 	/** Sidecar connection status change */
@@ -520,6 +524,8 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_ANSWER_DELEGATION: "bots:local-answer-delegation",
 	BOTS_LOCAL_SEARCH_MESSAGES: "bots:local-search-messages",
 	BOTS_LOCAL_EXPORT_MIGRATION: "bots:local-export-migration",
+	BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED: "bots:local-export-model-auth-seed",
+	BOTS_LOCAL_REFRESH_MODELS: "bots:local-refresh-models",
 	BOTS_LOCAL_LIST_BRIEFINGS: "bots:local-list-briefings",
 	BOTS_LOCAL_MARK_BRIEFING_READ: "bots:local-mark-briefing-read",
 	BOTS_LOCAL_RATE_BRIEFING: "bots:local-rate-briefing",
@@ -549,6 +555,7 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_GET_EXECUTIVE_SETTINGS: "bots:local-get-executive-settings",
 	BOTS_LOCAL_UPDATE_EXECUTIVE_SETTINGS: "bots:local-update-executive-settings",
 	BOTS_LOCAL_GET_ACTIVITY_HEALTH: "bots:local-get-activity-health",
+	BOTS_LOCAL_GET_AUTONOMY_SNAPSHOT: "bots:local-get-autonomy-snapshot",
 	BOTS_LOCAL_QUERY_ACTIVITY_DIGEST: "bots:local-query-activity-digest",
 	BOTS_LOCAL_TEST_MESSAGING_CHANNEL: "bots:local-test-messaging-channel",
 	BOTS_LOCAL_GET_CHANNEL_STATUSES: "bots:local-get-channel-statuses",
@@ -699,6 +706,14 @@ export interface MenuActionPayload {
 	cwd?: string;
 	prompt?: string;
 	autoSend?: boolean;
+}
+
+/** Payload broadcast when local models.yml or provider credentials change. */
+export interface ModelsConfigChangedPayload {
+	reason: "models-config" | "provider-deleted" | "credentials";
+	removedProviders?: string[];
+	removedCredentialProviders?: string[];
+	at: number;
 }
 
 /** Run-progress state pushed by the renderer (terminal.showProgress): dock badge + window progress bar. */
@@ -1917,6 +1932,8 @@ export interface OmpApi {
 		answerDelegation?(workRef: string, answer: string): Promise<{ ok: boolean; error?: string }>;
 		searchMessages?(query: string, limit?: number): Promise<BotMessageSearchHit[]>;
 		exportMigrationBundle?(options?: BotMigrationExportOptions): Promise<BotMigrationBundle>;
+		exportModelAuthSeed?(): Promise<LocalModelAuthSeedSnapshot>;
+		refreshLocalModels?(): Promise<{ refreshed: number; deferred: number }>;
 		listBriefings(options?: { botId?: string; limit?: number }): Promise<BotBriefing[]>;
 		markBriefingRead(id: string): Promise<BotBriefing | null>;
 		rateBriefing(id: string, rating: -1 | 0 | 1): Promise<BotBriefing | null>;
@@ -2024,6 +2041,7 @@ export interface OmpApi {
 		getExecutiveSettings(): Promise<BotExecutiveSettings>;
 		updateExecutiveSettings(patch: Partial<BotExecutiveSettings>): Promise<BotExecutiveSettings>;
 		getActivityHealth(): Promise<ActivitySourceHealth[]>;
+		getAutonomySnapshot(options?: { botId?: string; forceRefresh?: boolean }): Promise<BotAutonomySnapshot>;
 		queryActivityDigest(options?: {
 			since?: string;
 			sources?: ActivitySourceId[];
@@ -2617,6 +2635,7 @@ export interface OmpApi {
 		getFallbackImageCountBudget(): Promise<number | "off" | null>;
 		setFallbackImageCountBudget(value: number | "off" | null): Promise<void>;
 		openConfig(): Promise<{ path: string; opened: boolean }>;
+		onChanged?(callback: (payload: ModelsConfigChangedPayload) => void): () => void;
 	};
 	fs: {
 		list(path?: string, maxDepth?: number, maxEntries?: number, tabId?: string): Promise<IpcFsListResult>;

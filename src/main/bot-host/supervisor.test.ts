@@ -910,4 +910,161 @@ describe("Supervisor HTTP/WS integration", () => {
 		});
 		expect(calls).toEqual([{ args: ["pull", image], timeoutMs: 300_000 }]);
 	});
+
+	test("POST /containers/:id/command passes -e KEY without =SECRET on argv and provides values via process env (P1-3)", async () => {
+		const botId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+		const calls: Array<{ args: string[]; stdin?: string; timeoutMs?: number; extraEnv?: Record<string, string> }> =
+			[];
+		const { baseUrl, token, client } = startTestSupervisor({
+			inspectContainer: async () => ({ exists: true, attached: true, state: "running" }),
+			runDocker: async (args, stdin, timeoutMs, extraEnv) => {
+				calls.push({ args, stdin, timeoutMs, extraEnv });
+				return { stdout: "ok\n", stderr: "", exitCode: 0 };
+			},
+		});
+
+		const secretVal = "sk-super-secret-vault-value-999";
+		// 1) New options-object signature: command(botId, args, { stdin, timeoutMs, env })
+		const res1 = await client.command(botId, ["sh", "-c", "echo $VAULT_API_KEY"], {
+			stdin: "input-line\n",
+			timeoutMs: 12_000,
+			env: { VAULT_API_KEY: secretVal, _OTHER_2: "val2" },
+		});
+		expect(res1.exitCode).toBe(0);
+		expect(calls[0]?.args).toEqual([
+			"exec",
+			"-i",
+			"-e",
+			"VAULT_API_KEY",
+			"-e",
+			"_OTHER_2",
+			`omp-bot-${botId}`,
+			"timeout",
+			"-k",
+			"5",
+			"12",
+			"sh",
+			"-c",
+			"echo $VAULT_API_KEY",
+		]);
+		expect(calls[0]?.args.join(" ")).not.toContain(secretVal);
+		expect(calls[0]?.args.join(" ")).not.toContain("=");
+		expect(calls[0]?.stdin).toBe("input-line\n");
+		expect(calls[0]?.extraEnv).toEqual({ VAULT_API_KEY: secretVal, _OTHER_2: "val2" });
+
+		// 2) Backwards-compatible 4-arg signature with env in options
+		const res2 = await client.command(botId, ["env"], undefined, {
+			timeoutMs: 8_000,
+			env: { GH_TOKEN: "ghp_secret_abc" },
+		});
+		expect(res2.exitCode).toBe(0);
+		expect(calls[1]?.args).toEqual(["exec", "-e", "GH_TOKEN", `omp-bot-${botId}`, "timeout", "-k", "5", "8", "env"]);
+		expect(calls[1]?.extraEnv).toEqual({ GH_TOKEN: "ghp_secret_abc" });
+
+		// 3) Reject invalid env keys and NUL-byte values with HTTP 400
+		const badKeyRes = await fetch(`${baseUrl}/containers/${botId}/command`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+			body: JSON.stringify({ args: ["true"], env: { "bad-key": "1" } }),
+		});
+		expect(badKeyRes.status).toBe(400);
+
+		const nulValRes = await fetch(`${baseUrl}/containers/${botId}/command`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+			body: JSON.stringify({ args: ["true"], env: { GOOD_KEY: "bad\0val" } }),
+		});
+		expect(nulValRes.status).toBe(400);
+	});
+
+	test("apply-seed with models.yml only never reads or writes /data/.omp/agent/agent.db (P1-2)", async () => {
+		const botId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+		const hostSeedDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-models-only-seed-"));
+		cleanups.push(() => fs.rm(hostSeedDir, { recursive: true, force: true }));
+
+		const touchedPaths: string[] = [];
+		const { client } = startTestSupervisor({
+			seedDir: hostSeedDir,
+			inspectContainer: async () => ({ exists: true, attached: true, state: "running" }),
+			runDocker: async args => {
+				if (args[2] === "cat" && args[3] === "--" && args[4]) {
+					touchedPaths.push(`read:${args[4]}`);
+					return { stdout: "", stderr: "No such file", exitCode: 1 };
+				}
+				return { stdout: "", stderr: "", exitCode: 0 };
+			},
+			runDockerBytes: async args => {
+				if (args[2] === "cat" && args[3] === "--" && args[4]) {
+					touchedPaths.push(`readBytes:${args[4]}`);
+					return { stdout: new Uint8Array([1, 2, 3]), stderr: "", exitCode: 0 };
+				}
+				if (args[3] === "sh" && args[4] === "-c" && args[7]) {
+					touchedPaths.push(`writeBytes:${args[7]}`);
+				}
+				return { stdout: new Uint8Array(), stderr: "", exitCode: 0 };
+			},
+		});
+
+		const modelsOnlySeed = buildTarGzBase64([
+			{ name: "models.yml", content: "providers:\n  only-models:\n    baseUrl: https://m.example/v1\n" },
+		]);
+		await client.applyAgentSeed(modelsOnlySeed, [botId], { preferSeed: true });
+
+		expect(touchedPaths).toContain("writeBytes:/data/.omp/agent/models.yml");
+		expect(touchedPaths.some(entry => entry.includes("agent.db"))).toBe(false);
+	});
+
+	test("connectExec with empty routineToken omits header and supervisor accepts absent/empty routine token (R3-P0-1)", async () => {
+		const botId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+		let receivedArgs: string[] = [];
+		const { baseUrl, token, client } = startTestSupervisor({
+			inspectContainer: async () => ({ exists: true, attached: true, state: "running" }),
+			spawnExec: (_container, args) => {
+				receivedArgs = args;
+				const script = [
+					'const rl = require("node:readline").createInterface({ input: process.stdin });',
+					'rl.on("line", line => {',
+					"  try {",
+					"    const msg = JSON.parse(line);",
+					'    if (msg.type === "negotiate_protocol") {',
+					'      console.log(JSON.stringify({ type: "response", id: msg.id, command: "negotiate_protocol", success: true, data: { protocolVersion: 2 } }));',
+					"    }",
+					"  } catch {}",
+					"});",
+					'console.log(JSON.stringify({ type: "ready" }));',
+				].join("\n");
+				return Bun.spawn([process.execPath, "-e", script], {
+					stdin: "pipe",
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+			},
+		});
+
+		// 1) SupervisorClient.connectExec with empty routineToken ("") succeeds without HTTP 400.
+		const readySeen = Promise.withResolvers<void>();
+		const session = await client.connectExec(
+			makeBot(botId),
+			"",
+			frame => {
+				if (typeof frame === "object" && frame !== null && (frame as { type?: unknown }).type === "ready") {
+					readySeen.resolve();
+				}
+			},
+			() => {},
+		);
+		await readySeen.promise;
+		session.close();
+		expect(receivedArgs.join(" ")).not.toContain("OMP_BOT_ROUTINE_TOKEN=");
+
+		// 2) Direct HTTP probe with empty header value is treated as absent rather than 400.
+		const probeRes = await fetch(`${baseUrl}/containers/${botId}/exec`, {
+			headers: {
+				authorization: `Bearer ${token}`,
+				"x-omp-bot-routine-token": "",
+			},
+		});
+		// Fails at WebSocket upgrade (500), NOT 400 Invalid routine callback token.
+		expect(probeRes.status).toBe(500);
+	});
 });

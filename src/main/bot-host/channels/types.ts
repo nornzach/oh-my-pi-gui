@@ -146,6 +146,8 @@ export interface ChannelInboundCallbacks {
 export interface DispatchBriefingOptions {
 	/** Deliver immediately even during Quiet Hours (e.g. manual triggers or urgent alerts). */
 	bypassQuietHours?: boolean;
+	/** Optional specific channel ID to target. */
+	channelId?: string;
 }
 
 export interface DispatchApprovalOptions {
@@ -153,6 +155,10 @@ export interface DispatchApprovalOptions {
 	isBackground?: boolean;
 	/** Deliver immediately even during Quiet Hours when true. */
 	urgent?: boolean;
+	/** Optional specific channel ID to target (e.g. replying to an inbound Telegram message's originating channel). */
+	channelId?: string;
+	/** Optional specific chat ID to target (e.g. only the originating Telegram chat rather than broadcasting to all allowedChatIds). */
+	chatId?: string;
 }
 
 export interface PersistedQueuedBriefing {
@@ -165,6 +171,7 @@ export interface PersistedQueuedApproval {
 	channelId: string;
 	approval: OutboundApprovalPayload;
 	queuedAt: number;
+	chatId?: string;
 }
 
 export interface ChannelManagerPersistedState {
@@ -185,7 +192,7 @@ export interface MessagingChannelAdapter {
 	start(): Promise<void>;
 	stop(): Promise<void>;
 	sendBriefing(payload: OutboundBriefingPayload): Promise<ChannelSendResult>;
-	sendApproval(payload: OutboundApprovalPayload): Promise<ChannelSendResult>;
+	sendApproval(payload: OutboundApprovalPayload, chatId?: string): Promise<ChannelSendResult>;
 	sendText(text: string, chatId?: string): Promise<ChannelSendResult>;
 	testConnection(): Promise<ChannelTestResult>;
 }

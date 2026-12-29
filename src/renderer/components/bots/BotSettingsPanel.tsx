@@ -104,6 +104,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	const deleteGroup = useBotHostStore(s => s.deleteGroup);
 	const remoteModels = useBotHostStore(s => s.remoteModels);
 	const remoteModelsLoaded = useBotHostStore(s => s.remoteModelsLoaded);
+	const remoteModelsLoading = useBotHostStore(s => s.remoteModelsLoading);
 	const remoteModelsError = useBotHostStore(s => s.remoteModelsError);
 	const loadRemoteModels = useBotHostStore(s => s.loadRemoteModels);
 
@@ -836,6 +837,12 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 									candidates={hostMode !== "local" ? remoteCandidates : undefined}
 									candidatesLoading={hostMode !== "local" ? modelsLoading : undefined}
 									candidatesError={hostMode !== "local" ? remoteModelsError : undefined}
+									refreshingCandidates={hostMode !== "local" ? remoteModelsLoading : false}
+									onRefreshCandidates={
+										hostMode !== "local" && !isRemoteDisconnected
+											? () => void loadRemoteModels(activeBot?.id, { refresh: true })
+											: undefined
+									}
 									onRetryCandidates={
 										hostMode !== "local" && !isRemoteDisconnected
 											? () => void loadRemoteModels(activeBot?.id)

@@ -8,7 +8,7 @@
  * (Arrow/Home/End/Enter/Escape), and permits custom patterns when `allowCustom` is true.
  */
 
-import { Check, ChevronDown, Search } from "lucide-react";
+import { Check, ChevronDown, RefreshCw, Search } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { StoreApi } from "zustand/vanilla";
@@ -124,6 +124,10 @@ export interface ModelValueSelectProps {
 	candidatesError?: string | null;
 	/** Retry callback for an externally supplied `candidates` pool. */
 	onRetryCandidates?: () => void;
+	/** Optional explicit refresh callback (forces reload of external/remote candidates). */
+	onRefreshCandidates?: () => void;
+	/** True while an explicit refresh is in flight for externally supplied candidates. */
+	refreshingCandidates?: boolean;
 	/** When false, suppresses arbitrary free-text commits outside the candidate pool. */
 	allowCustom?: boolean;
 	/** Allow choosing providers flagged `disabled` (e.g. for `enabledProviders` / `auth.unpausedProviders`). */
@@ -183,6 +187,8 @@ export function ModelValueSelect({
 	candidatesLoading = false,
 	candidatesError = null,
 	onRetryCandidates,
+	onRefreshCandidates,
+	refreshingCandidates = false,
 	allowCustom = true,
 	allowDisabledOptions = false,
 	groupByProvider = false,
@@ -634,6 +640,32 @@ export function ModelValueSelect({
 						ref={searchRef}
 						value={query}
 					/>
+					{(!usingExternalCandidates || onRefreshCandidates) && (
+						<button
+							aria-label={t("bots.modelsRefresh")}
+							className="shrink-0 rounded p-0.5 text-(--omp-dim) hover:bg-(--omp-bg-tertiary) hover:text-(--omp-text) disabled:opacity-50"
+							data-mv-refresh=""
+							disabled={
+								usingExternalCandidates ? refreshingCandidates || candidatesLoading : fetchState === "loading"
+							}
+							onClick={() => (usingExternalCandidates ? onRefreshCandidates?.() : void fetchOptions(true))}
+							title={t("bots.modelsRefresh")}
+							type="button"
+						>
+							<RefreshCw
+								className={
+									(
+										usingExternalCandidates
+											? refreshingCandidates || candidatesLoading
+											: fetchState === "loading"
+									)
+										? "animate-spin"
+										: undefined
+								}
+								size={12}
+							/>
+						</button>
+					)}
 				</div>
 				<div className="min-h-0 flex-1 overflow-y-auto p-1" data-owns-escape="" ref={listRef} role="listbox">
 					{defaultOptionLabel !== undefined &&

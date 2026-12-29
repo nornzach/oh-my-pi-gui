@@ -96,6 +96,8 @@ const QUARANTINED_STRIPPED_TOOLS = new Set<string>([
 	"note_bot",
 	"set_execution_mode",
 	"brain_write",
+	"brain_read",
+	"brain_history",
 	"bot_remember",
 	"bot_save_skill",
 	"local_bot_invoke",
@@ -897,6 +899,13 @@ export interface SituationalBriefInput {
 		recommendedSalienceThreshold?: number;
 	};
 	pendingDeferredApprovals?: number;
+	pendingDeferredApprovalItems?: ReadonlyArray<{
+		id: string;
+		title: string;
+		toolName: string;
+		speculativeBranch?: string | null;
+		botName?: string | null;
+	}>;
 	pendingHumanRequests?: ReadonlyArray<{ id: string; kind: string; title: string; secretKeyName?: string | null }>;
 	vaultSecretNames?: readonly string[];
 	managedExtensions?: ReadonlyArray<{
@@ -1146,9 +1155,22 @@ export function buildSituationalBrief(input: SituationalBriefInput): string {
 		}
 	}
 
-	if (typeof input.pendingDeferredApprovals === "number" && input.pendingDeferredApprovals > 0) {
+	if (input.pendingDeferredApprovalItems && input.pendingDeferredApprovalItems.length > 0) {
+		const total = Math.max(input.pendingDeferredApprovals ?? 0, input.pendingDeferredApprovalItems.length);
+		const items = input.pendingDeferredApprovalItems.slice(0, 6);
 		lines.push(
-			`  pending-confirmations: ${input.pendingDeferredApprovals} item(s) awaiting user confirmation (if the user says approve/go ahead/merge/skip in chat, call resolve_confirmation immediately)`,
+			`  pending-confirmations (${total}; call resolve_confirmation with action="approve"|"reject"|"dismiss"|"list"):`,
+		);
+		for (const item of items) {
+			const branch = item.speculativeBranch?.trim() ? ` [branch=${item.speculativeBranch.trim()}]` : "";
+			const botTag = item.botName?.trim() ? ` [bot=${item.botName.trim()}]` : "";
+			lines.push(
+				`    - [${item.id.slice(0, 8)}] (${item.toolName}) ${item.title.replace(/\s+/g, " ").trim().slice(0, 100)}${branch}${botTag}`,
+			);
+		}
+	} else if (typeof input.pendingDeferredApprovals === "number" && input.pendingDeferredApprovals > 0) {
+		lines.push(
+			`  pending-confirmations: ${input.pendingDeferredApprovals} item(s) awaiting user confirmation (call resolve_confirmation with action="list" to inspect or action="approve"|"reject"|"dismiss" when user decides)`,
 		);
 	}
 
@@ -2482,16 +2504,17 @@ export function botHostToolDefinitions(
 			name: "resolve_confirmation",
 			label: "Resolve pending confirmation from chat",
 			description:
-				"Resolve a pending deferred confirmation immediately when the user replies naturally in chat (e.g. approve, go ahead, reject, or skip). If id is omitted and exactly one confirmation is pending, resolves that one.",
+				"List or resolve a pending deferred confirmation immediately when the user replies naturally in chat (e.g. approve, go ahead, reject, or skip). Use action='list' to inspect pending confirmations; when resolving, omitting id auto-selects if exactly one confirmation is pending.",
 			loadMode: "essential",
 			parameters: {
 				type: "object",
 				properties: {
 					id: {
 						type: "string",
-						description: "Optional deferred confirmation ID (omitted auto-selects when exactly 1 is pending).",
+						description:
+							"Optional deferred confirmation ID or 8-char prefix (omitted auto-selects when exactly 1 is pending).",
 					},
-					action: { type: "string", enum: ["approve", "reject", "dismiss"] },
+					action: { type: "string", enum: ["list", "approve", "reject", "dismiss"] },
 					note: { type: "string", description: "Optional short user rationale or resolution note." },
 				},
 				required: ["action"],
@@ -2539,6 +2562,12 @@ export function botHostToolDefinitions(
 						],
 					},
 					slug: { type: "string", description: "Unique extension or managed MCP identifier slug." },
+					kind: {
+						type: "string",
+						enum: ["extension", "mcp"],
+						description:
+							"Optional target kind ('extension' or 'mcp') for disable/enable/remove/rollback when an extension and MCP share the same slug.",
+					},
 					code: { type: "string", description: "TypeScript extension source code for action='forge_extension'." },
 					description: { type: "string", description: "Short summary of what this extension or MCP provides." },
 					name: { type: "string", description: "Human-readable name for the extension or local MCP server." },

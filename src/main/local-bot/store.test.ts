@@ -1,8 +1,10 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it } from "vitest";
+import { LocalSecretEnvelope, type SafeStorageLike } from "../../shared/bot-core/secret-envelope";
 import { LocalBotStore } from "./store";
 
 const stores: LocalBotStore[] = [];
@@ -413,5 +415,254 @@ describe("LocalBotStore", () => {
 			"speculative_worktree:bot/a",
 			"speculative_worktree:bot/b",
 		]);
+	});
+
+	it("P0-13: encrypts channel secrets & companion bridge bearer token at rest in SQLite and migrates legacy plaintext rows", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-secret-env-"));
+		const dbPathGcm = path.join(rootDir, "gcm-bots.db");
+		const dbPathSafe = path.join(rootDir, "safe-bots.db");
+		const tgToken = "123456789:AAH_SUPER_SECRET_BOT_TOKEN_XYZ";
+		const webhookSecret = "whsec_feishu_signing_998877";
+		const companionToken = "omp_companion_bearer_secret_445566";
+
+		const readRawSetting = (dbPath: string, key: string): string | null => {
+			const rawDb = new DatabaseSync(dbPath);
+			try {
+				const row = rawDb.prepare("SELECT value FROM settings WHERE key = ?").get(key) as
+					| { value?: string }
+					| undefined;
+				return typeof row?.value === "string" ? row.value : null;
+			} finally {
+				rawDb.close();
+			}
+		};
+
+		try {
+			// 1. Default AES-256-GCM key-file envelope (when safeStorage is omitted)
+			const store1 = new LocalBotStore(dbPathGcm);
+			store1.updateExecutiveSettings({
+				messagingChannels: [
+					{
+						id: "tg-main",
+						kind: "telegram",
+						name: "Telegram",
+						enabled: true,
+						chatId: "10001",
+						botToken: tgToken,
+					} as never,
+					{
+						id: "feishu-ops",
+						kind: "feishu",
+						name: "Feishu",
+						enabled: true,
+						webhookUrl: "https://open.feishu.cn/open-apis/bot/v2/hook/demo",
+						signingSecret: webhookSecret,
+					} as never,
+				],
+			});
+			store1.setCompanionBridgeConfig({ remoteUrl: "https://remote.example.com", token: companionToken });
+			store1.close();
+
+			// Verify ZERO plaintext secrets on disk in raw SQLite `settings` table
+			const rawTgGcm = readRawSetting(dbPathGcm, "executive_channel_secret:tg-main")!;
+			const rawFeishuGcm = readRawSetting(dbPathGcm, "executive_channel_secret:feishu-ops")!;
+			const rawBridgeGcm = readRawSetting(dbPathGcm, "companion_bridge_config")!;
+			expect(rawTgGcm.startsWith("enc:gcm:v1:")).toBe(true);
+			expect(rawTgGcm).not.toContain(tgToken);
+			expect(rawFeishuGcm.startsWith("enc:gcm:v1:")).toBe(true);
+			expect(rawFeishuGcm).not.toContain(webhookSecret);
+			expect(rawBridgeGcm.startsWith("enc:gcm:v1:")).toBe(true);
+			expect(rawBridgeGcm).not.toContain(companionToken);
+
+			// Re-open store and verify transparent decryption + legacy plaintext migration
+			const rawDb = new DatabaseSync(dbPathGcm);
+			try {
+				rawDb
+					.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
+					.run("executive_channel_secret:tg-legacy", JSON.stringify({ botToken: "legacy_tg_token_001" }));
+				rawDb
+					.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
+					.run(
+						"companion_bridge_config",
+						JSON.stringify({ remoteUrl: "https://legacy.example.com", token: "legacy_bridge_tok_002" }),
+					);
+			} finally {
+				rawDb.close();
+			}
+
+			const store2 = new LocalBotStore(dbPathGcm);
+			try {
+				expect(store2.getChannelSecret("tg-main")?.botToken).toBe(tgToken);
+				expect(store2.getChannelSecret("feishu-ops")?.signingSecret).toBe(webhookSecret);
+				// Legacy plaintext rows decrypt transparently and immediately migrate to encrypted on disk
+				expect(store2.getChannelSecret("tg-legacy")?.botToken).toBe("legacy_tg_token_001");
+				expect(store2.getCompanionBridgeConfig()).toEqual({
+					remoteUrl: "https://legacy.example.com",
+					token: "legacy_bridge_tok_002",
+				});
+			} finally {
+				store2.close();
+			}
+
+			const migratedLegacyChannel = readRawSetting(dbPathGcm, "executive_channel_secret:tg-legacy")!;
+			const migratedLegacyBridge = readRawSetting(dbPathGcm, "companion_bridge_config")!;
+			expect(migratedLegacyChannel.startsWith("enc:gcm:v1:")).toBe(true);
+			expect(migratedLegacyChannel).not.toContain("legacy_tg_token_001");
+			expect(migratedLegacyBridge.startsWith("enc:gcm:v1:")).toBe(true);
+			expect(migratedLegacyBridge).not.toContain("legacy_bridge_tok_002");
+
+			// 2. Electron safeStorage envelope (`enc:ss:v1:...`)
+			const mockSafeStorage: SafeStorageLike = {
+				isEncryptionAvailable: () => true,
+				encryptString: plaintext => Buffer.from(`SS::${Buffer.from(plaintext, "utf8").toString("hex")}`, "utf8"),
+				decryptString: encrypted => {
+					const raw = encrypted.toString("utf8");
+					if (!raw.startsWith("SS::")) throw new Error("bad cipher");
+					return Buffer.from(raw.slice(4), "hex").toString("utf8");
+				},
+			};
+			const storeSs = new LocalBotStore(dbPathSafe, { safeStorage: mockSafeStorage });
+			try {
+				storeSs.setChannelSecret("tg-ss", { botToken: tgToken });
+				storeSs.setCompanionBridgeConfig({ remoteUrl: "https://ss.example.com", token: companionToken });
+				expect(storeSs.getChannelSecret("tg-ss")?.botToken).toBe(tgToken);
+				expect(storeSs.getCompanionBridgeConfig()?.token).toBe(companionToken);
+			} finally {
+				storeSs.close();
+			}
+
+			const rawTgSs = readRawSetting(dbPathSafe, "executive_channel_secret:tg-ss")!;
+			const rawBridgeSs = readRawSetting(dbPathSafe, "companion_bridge_config")!;
+			expect(rawTgSs.startsWith("enc:ss:v1:")).toBe(true);
+			expect(rawTgSs).not.toContain(tgToken);
+			expect(rawBridgeSs.startsWith("enc:ss:v1:")).toBe(true);
+			expect(rawBridgeSs).not.toContain(companionToken);
+		} finally {
+			await fs.rm(rootDir, { recursive: true, force: true });
+		}
+	});
+
+	it("P1-4 / P1-7 / P2-10: LocalSecretEnvelope never overwrites existing/corrupt keys, preserves unreadable channel secrets on settings update, and guards closed store settings", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-secret-harden-"));
+		const dbPath = path.join(rootDir, "bots.db");
+		const keyPath = path.join(rootDir, ".omp-store.key");
+		try {
+			// 1. decrypt() on missing key file must NOT create or touch the key file on disk.
+			const envMissing = new LocalSecretEnvelope(dbPath);
+			const fakeCipher = "enc:gcm:v1:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA==:AAAA";
+			expect(envMissing.decrypt(fakeCipher)).toBeNull();
+			expect(envMissing.hasUnreadableCiphertext(fakeCipher)).toBe(true);
+			expect(envMissing.tryDecrypt(fakeCipher)).toEqual({ ok: false, unreadable: true });
+			await expect(fs.stat(keyPath)).rejects.toThrow();
+
+			// 2. Atomic key creation preserves an existing raw 32-byte key and NEVER overwrites a corrupt key file.
+			const rawKeyBytes = Buffer.alloc(32, 0xab);
+			await fs.writeFile(keyPath, rawKeyBytes, { mode: 0o600 });
+			const envRaw = new LocalSecretEnvelope(dbPath);
+			const ctFromRaw = envRaw.encrypt("hello-raw-key");
+			expect(envRaw.decrypt(ctFromRaw)).toBe("hello-raw-key");
+			expect(Buffer.from(await fs.readFile(keyPath))).toEqual(rawKeyBytes);
+
+			const corruptDbPath = path.join(rootDir, "corrupt", "bots.db");
+			const corruptKeyPath = path.join(rootDir, "corrupt", ".omp-store.key");
+			await fs.mkdir(path.dirname(corruptKeyPath), { recursive: true });
+			await fs.writeFile(corruptKeyPath, "NOT_A_VALID_KEY_FILE", { mode: 0o600 });
+			const envCorrupt = new LocalSecretEnvelope(corruptDbPath);
+			expect(() => envCorrupt.encrypt("secret")).toThrow(/corrupt/i);
+			expect(await fs.readFile(corruptKeyPath, "utf8")).toBe("NOT_A_VALID_KEY_FILE");
+
+			// 3. Unreadable ciphertext in SQLite is NOT wiped by updateExecutiveSettings when no replacement secret is given.
+			const storeKeyPath = path.join(rootDir, ".local-bot-store.key");
+			await fs.rm(storeKeyPath, { force: true });
+			const store1 = new LocalBotStore(dbPath);
+			store1.updateExecutiveSettings({
+				messagingChannels: [
+					{
+						id: "tg-1",
+						kind: "telegram",
+						name: "Telegram Primary",
+						enabled: true,
+						chatId: "10001",
+						botToken: "111:ORIGINAL_TOKEN",
+					} as never,
+					{
+						id: "wh-1",
+						kind: "webhook",
+						name: "Ops Hook",
+						enabled: true,
+						webhookUrl: "https://hooks.example.com/ops",
+						signingSecret: "whsec_original",
+					} as never,
+				],
+			});
+			store1.close();
+
+			const readRaw = (key: string): string | null => {
+				const rawDb = new DatabaseSync(dbPath);
+				try {
+					const row = rawDb.prepare("SELECT value FROM settings WHERE key = ?").get(key) as
+						| { value?: string }
+						| undefined;
+					return typeof row?.value === "string" ? row.value : null;
+				} finally {
+					rawDb.close();
+				}
+			};
+			const originalTgCipher = readRaw("executive_channel_secret:tg-1")!;
+			const originalWhCipher = readRaw("executive_channel_secret:wh-1")!;
+			expect(originalTgCipher.startsWith("enc:gcm:v1:")).toBe(true);
+
+			// Swap out key file with a different key so existing ciphertexts become unreadable.
+			const savedOriginalKey = await fs.readFile(storeKeyPath);
+			await fs.writeFile(storeKeyPath, `${Buffer.alloc(32, 0xcd).toString("base64")}\n`, { mode: 0o600 });
+
+			const store2 = new LocalBotStore(dbPath);
+			try {
+				expect(store2.getChannelSecret("tg-1")).toBeNull();
+				// Updating channel metadata/headers/quietHours without replacement primary secret MUST preserve unreadable blobs!
+				const updated = store2.updateExecutiveSettings({
+					quietHours: { enabled: true, startHour: 22, endHour: 7, timezone: "UTC" },
+					messagingChannels: [
+						{
+							id: "tg-1",
+							kind: "telegram",
+							name: "Telegram Renamed",
+							enabled: false,
+							chatId: "10001",
+						} as never,
+						{
+							id: "wh-1",
+							kind: "webhook",
+							name: "Ops Hook Renamed",
+							enabled: true,
+							webhookUrl: "https://hooks.example.com/ops",
+							headers: { "X-Extra": "1" },
+						} as never,
+					],
+				});
+				expect(updated.messagingChannels.find(c => c.id === "tg-1")?.botTokenConfigured).toBe(true);
+				expect(updated.messagingChannels.find(c => c.id === "wh-1")?.botTokenConfigured).toBe(true);
+				expect(readRaw("executive_channel_secret:tg-1")).toBe(originalTgCipher);
+				expect(readRaw("executive_channel_secret:wh-1")).toBe(originalWhCipher);
+			} finally {
+				store2.close();
+			}
+
+			// Restore original key -> original secrets still decrypt cleanly!
+			await fs.writeFile(storeKeyPath, savedOriginalKey, { mode: 0o600 });
+			const store3 = new LocalBotStore(dbPath);
+			expect(store3.getChannelSecret("tg-1")?.botToken).toBe("111:ORIGINAL_TOKEN");
+			expect(store3.getChannelSecret("wh-1")?.signingSecret).toBe("whsec_original");
+
+			// 4. Closed store getSetting/setSetting/setChannelManagerState do not throw on async teardown races.
+			store3.close();
+			expect(store3.getSetting("executive_settings")).toBeNull();
+			expect(() => store3.setSetting("executive_channel_state", "{}")).not.toThrow();
+			expect(() =>
+				store3.setChannelManagerState({ telegramOffsets: {}, queuedBriefings: [], queuedApprovals: [] }),
+			).not.toThrow();
+		} finally {
+			await fs.rm(rootDir, { recursive: true, force: true });
+		}
 	});
 });

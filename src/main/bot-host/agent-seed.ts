@@ -150,10 +150,45 @@ function mergeProviderModelLists(existingModels: unknown[], seedModels: unknown[
 	return merged;
 }
 
+export interface MergeModelsYamlOptions {
+	/**
+	 * When true (explicit/auto model-catalog sync from desktop), incoming local provider fields
+	 * (`baseUrl`, `apiKey`, `api`, `headers`, `models`) override existing remote fields for shared
+	 * provider keys so edits and model removals propagate cleanly while remote-only providers survive.
+	 */
+	preferSeed?: boolean;
+	/** Provider keys explicitly removed locally that should also be pruned from the remote `models.yml`. */
+	removedProviders?: readonly string[];
+}
+
+function deepCloneValue(value: unknown): unknown {
+	if (Array.isArray(value)) {
+		return value.map(item => deepCloneValue(item));
+	}
+	if (isPlainRecord(value)) {
+		const out: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(value)) {
+			if (v !== undefined) {
+				out[k] = deepCloneValue(v);
+			}
+		}
+		return out;
+	}
+	return value;
+}
+
 function mergeProviderDefinition(
 	existingProvider: Record<string, unknown>,
 	seedProvider: Record<string, unknown>,
+	preferSeed = false,
 ): Record<string, unknown> {
+	if (preferSeed) {
+		// Incoming local provider definition is authoritative for this key so cleared optional fields
+		// (apiKey, headers, discovery, compat, auth, authHeader, models, disableStrictTools, transport, type)
+		// are cleanly removed on remote.
+		return deepCloneValue(seedProvider) as Record<string, unknown>;
+	}
+
 	const merged: Record<string, unknown> = { ...seedProvider, ...existingProvider };
 
 	for (const [key, seedVal] of Object.entries(seedProvider)) {
@@ -179,17 +214,29 @@ function mergeProviderDefinition(
 
 /**
  * Deep-merge portable `models.yml` provider definitions:
- * - Preserves remote-only providers, settings (e.g. `baseUrl`), and remote-only models.
- * - Adds new local providers and merges `models` lists under shared provider keys by model `id`
- *   so local custom models are added/updated instead of dropped.
+ * - Default (`preferSeed: false`): preserves remote-only providers, settings (e.g. `baseUrl`),
+ *   and remote-only models while adding new local providers and merging models by `id`.
+ * - Sync mode (`preferSeed: true`): incoming local edits (`baseUrl`, `apiKey`, `headers`, `models`)
+ *   authoritatively update shared provider keys and prune any `removedProviders`, while still
+ *   preserving unrelated remote-only providers.
  */
-export function mergeModelsYamlStrings(existingRaw: string | null, seedRaw: string): string {
-	if (!existingRaw?.trim()) return seedRaw;
+export function mergeModelsYamlStrings(
+	existingRaw: string | null,
+	seedRaw: string,
+	options?: MergeModelsYamlOptions,
+): string {
+	const preferSeed = options?.preferSeed === true;
+	const removedSet = new Set(
+		(options?.removedProviders ?? []).map(p => (typeof p === "string" ? p.trim() : "")).filter(Boolean),
+	);
 	const yamlApi = getBunYaml();
-	if (!yamlApi) return existingRaw;
+	if (!existingRaw?.trim()) {
+		return seedRaw.trim() ? seedRaw : "providers: {}\n";
+	}
+	if (!yamlApi) return preferSeed && seedRaw.trim() ? seedRaw : existingRaw;
 	try {
 		const existing = yamlApi.parse(existingRaw);
-		const seed = yamlApi.parse(seedRaw);
+		const seed = seedRaw.trim() ? yamlApi.parse(seedRaw) : { providers: {} };
 		if (!isPlainRecord(existing) || !isPlainRecord(seed)) return existingRaw;
 		const existingProviders = isPlainRecord(existing.providers) ? existing.providers : {};
 		const seedProviders = isPlainRecord(seed.providers) ? seed.providers : {};
@@ -197,10 +244,13 @@ export function mergeModelsYamlStrings(existingRaw: string | null, seedRaw: stri
 		const mergedProviders: Record<string, unknown> = {};
 		const providerNames = new Set([...Object.keys(seedProviders), ...Object.keys(existingProviders)]);
 		for (const name of providerNames) {
+			if (removedSet.has(name) && !(name in seedProviders)) continue;
 			const exVal = existingProviders[name];
 			const sdVal = seedProviders[name];
 			if (isPlainRecord(exVal) && isPlainRecord(sdVal)) {
-				mergedProviders[name] = mergeProviderDefinition(exVal, sdVal);
+				mergedProviders[name] = mergeProviderDefinition(exVal, sdVal, preferSeed);
+			} else if (preferSeed && sdVal !== undefined) {
+				mergedProviders[name] = sdVal;
 			} else if (exVal !== undefined) {
 				mergedProviders[name] = exVal;
 			} else {
@@ -208,7 +258,13 @@ export function mergeModelsYamlStrings(existingRaw: string | null, seedRaw: stri
 			}
 		}
 
-		return `${yamlApi.stringify({ ...seed, ...existing, providers: mergedProviders }, null, 2).trimEnd()}\n`;
+		const rootMerged: Record<string, unknown> = preferSeed
+			? { ...existing, ...seed, providers: mergedProviders }
+			: { ...seed, ...existing, providers: mergedProviders };
+		if (preferSeed && !Object.hasOwn(seed, "fallbackImageCountBudget")) {
+			delete rootMerged.fallbackImageCountBudget;
+		}
+		return `${yamlApi.stringify(rootMerged, null, 2).trimEnd()}\n`;
 	} catch {
 		return existingRaw;
 	}
@@ -386,59 +442,89 @@ function ensureAuthCredentialsTableFromSeed(seedDb: Database, targetDb: Database
  *   - Refreshes stale OAuth tokens (including rotating refresh tokens) and fresher named credentials.
  *   - Preserves remote-only providers/accounts and avoids clobbering existing remote anonymous API keys.
  */
-export async function mergeAgentDbCredentials(targetDbPath: string, seedDbBytes: Uint8Array): Promise<number> {
-	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-merge-"));
-	const seedPath = path.join(tmpDir, "seed.db");
+export async function mergeAgentDbCredentials(
+	targetDbPath: string,
+	seedDbBytes: Uint8Array | null,
+	options?: {
+		preferSeedApiKey?: boolean;
+		removedCredentialProviders?: readonly string[];
+	},
+): Promise<number> {
+	const removedProviders = new Set(
+		(options?.removedCredentialProviders ?? []).map(p => (typeof p === "string" ? p.trim() : "")).filter(Boolean),
+	);
+	const hasSeedBytes = Boolean(seedDbBytes && seedDbBytes.byteLength > 0);
+	if (!hasSeedBytes && removedProviders.size === 0) return 0;
+
+	let tmpDir: string | null = null;
 	let seedDb: Database | null = null;
 	let targetDb: Database | null = null;
 	try {
-		await fs.chmod(tmpDir, 0o700);
-		await fs.writeFile(seedPath, seedDbBytes, { mode: 0o600 });
+		if (!hasSeedBytes) {
+			const existingStat = await fs.stat(targetDbPath).catch(() => null);
+			if (!existingStat || existingStat.size === 0) return 0;
+		}
 
 		targetDb = new Database(targetDbPath);
 		targetDb.exec("PRAGMA busy_timeout = 5000;");
 		ensureAgentDbSchemaVersion(targetDb);
 
-		seedDb = new Database(seedPath, { readonly: true });
-		seedDb.exec("PRAGMA busy_timeout = 5000;");
+		let incomingRows: RawAuthCredentialRow[] = [];
+		if (hasSeedBytes && seedDbBytes) {
+			tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-auth-merge-"));
+			const seedPath = path.join(tmpDir, "seed.db");
+			await fs.chmod(tmpDir, 0o700);
+			await fs.writeFile(seedPath, seedDbBytes, { mode: 0o600 });
 
-		if (!hasTable(seedDb, "auth_credentials")) {
-			return 0;
-		}
-		if (!ensureAuthCredentialsTableFromSeed(seedDb, targetDb)) {
-			return 0;
+			seedDb = new Database(seedPath, { readonly: true });
+			seedDb.exec("PRAGMA busy_timeout = 5000;");
+
+			if (hasTable(seedDb, "auth_credentials") && ensureAuthCredentialsTableFromSeed(seedDb, targetDb)) {
+				const seedCols = getTableColumns(seedDb, "auth_credentials");
+				const targetColsCheck = getTableColumns(targetDb, "auth_credentials");
+				const hasRequiredCols = ["provider", "credential_type", "data"].every(
+					required => seedCols.has(required) && targetColsCheck.has(required),
+				);
+				if (hasRequiredCols) {
+					const seedSelectCols = [...seedCols].filter(col => col !== "id");
+					const seedWhere: string[] = [];
+					if (seedCols.has("disabled_cause")) seedWhere.push("disabled_cause IS NULL");
+					if (seedCols.has("salt")) seedWhere.push("salt IS NULL");
+					const seedWhereClause = seedWhere.length > 0 ? ` WHERE ${seedWhere.join(" AND ")}` : "";
+					incomingRows = seedDb
+						.query(
+							`SELECT ${seedSelectCols.map(c => `"${escapeSqlIdent(c)}"`).join(", ")} FROM auth_credentials${seedWhereClause}`,
+						)
+						.all() as RawAuthCredentialRow[];
+				}
+			}
 		}
 
-		const seedCols = getTableColumns(seedDb, "auth_credentials");
+		if (!hasTable(targetDb, "auth_credentials")) return 0;
 		const targetCols = getTableColumns(targetDb, "auth_credentials");
-		for (const required of ["provider", "credential_type", "data"]) {
-			if (!seedCols.has(required) || !targetCols.has(required)) return 0;
-		}
+		if (!targetCols.has("provider")) return 0;
 
-		const seedSelectCols = [...seedCols].filter(col => col !== "id");
-		const seedWhere: string[] = [];
-		if (seedCols.has("disabled_cause")) seedWhere.push("disabled_cause IS NULL");
-		if (seedCols.has("salt")) seedWhere.push("salt IS NULL");
-		const seedWhereClause = seedWhere.length > 0 ? ` WHERE ${seedWhere.join(" AND ")}` : "";
-		const incomingRows = seedDb
-			.query(
-				`SELECT ${seedSelectCols.map(c => `"${escapeSqlIdent(c)}"`).join(", ")} FROM auth_credentials${seedWhereClause}`,
-			)
-			.all() as RawAuthCredentialRow[];
-		if (incomingRows.length === 0) return 0;
+		const incomingProviders = new Set(incomingRows.map(row => row.provider));
+		const providersToDelete = [...removedProviders].filter(p => !incomingProviders.has(p));
+
+		if (incomingRows.length === 0 && providersToDelete.length === 0) return 0;
+
+		const canMergeIncoming = incomingRows.length > 0 && targetCols.has("credential_type") && targetCols.has("data");
 
 		const targetSelectCols = [...targetCols];
 		const targetWhere = targetCols.has("disabled_cause") ? " WHERE disabled_cause IS NULL" : "";
-		const existingRows = targetDb
-			.query(
-				`SELECT ${targetSelectCols.map(c => `"${escapeSqlIdent(c)}"`).join(", ")} FROM auth_credentials${targetWhere}`,
-			)
-			.all() as RawAuthCredentialRow[];
+		const existingRows = canMergeIncoming
+			? (targetDb
+					.query(
+						`SELECT ${targetSelectCols.map(c => `"${escapeSqlIdent(c)}"`).join(", ")} FROM auth_credentials${targetWhere}`,
+					)
+					.all() as RawAuthCredentialRow[])
+			: [];
 
 		// Prepare dynamic INSERT columns from target table schema (excluding auto-increment id).
 		const insertCols = [...targetCols].filter(col => col !== "id");
 		const insertSql = `INSERT INTO auth_credentials (${insertCols.map(c => `"${escapeSqlIdent(c)}"`).join(", ")}) VALUES (${insertCols.map(() => "?").join(", ")})`;
-		const insertStmt = targetDb.query(insertSql);
+		const insertStmt = canMergeIncoming ? targetDb.query(insertSql) : null;
 
 		// Prepare dynamic UPDATE statement when target table has an `id` column.
 		const canUpdateById = targetCols.has("id");
@@ -447,16 +533,30 @@ export async function mergeAgentDbCredentials(targetDbPath: string, seedDbBytes:
 		if (targetCols.has("updated_at")) updateCols.push("updated_at");
 		if (targetCols.has("disabled_cause")) updateCols.push("disabled_cause");
 		if (targetCols.has("salt")) updateCols.push("salt");
-		const updateStmt = canUpdateById
-			? targetDb.query(
-					`UPDATE auth_credentials SET ${updateCols.map(c => `"${escapeSqlIdent(c)}" = ?`).join(", ")} WHERE id = ?`,
-				)
-			: null;
+		const updateStmt =
+			canMergeIncoming && canUpdateById
+				? targetDb.query(
+						`UPDATE auth_credentials SET ${updateCols.map(c => `"${escapeSqlIdent(c)}" = ?`).join(", ")} WHERE id = ?`,
+					)
+				: null;
+
+		const deleteStmt =
+			providersToDelete.length > 0 ? targetDb.query("DELETE FROM auth_credentials WHERE provider = ?") : null;
 
 		const nowSec = Math.floor(Date.now() / 1000);
 		let mergedCount = 0;
 
 		const tx = targetDb.transaction(() => {
+			if (deleteStmt) {
+				for (const provider of providersToDelete) {
+					const res = deleteStmt.run(provider) as { changes?: number } | undefined;
+					const changes = typeof res?.changes === "number" ? res.changes : 0;
+					if (changes > 0) mergedCount += changes;
+				}
+			}
+
+			if (!canMergeIncoming || !insertStmt) return;
+
 			for (const incoming of incomingRows) {
 				const sameProvider = existingRows.filter(row => row.provider === incoming.provider);
 				const incomingIdentity = extractExplicitCredentialIdentity(incoming);
@@ -518,7 +618,12 @@ export async function mergeAgentDbCredentials(targetDbPath: string, seedDbBytes:
 						row => extractExplicitCredentialIdentity(row) === incomingIdentity,
 					);
 					if (identityMatch) {
-						if (isIncomingCredentialFresher(incoming, identityMatch)) {
+						if (
+							isIncomingCredentialFresher(incoming, identityMatch) ||
+							(options?.preferSeedApiKey === true &&
+								incoming.credential_type === "api_key" &&
+								incoming.data !== identityMatch.data)
+						) {
 							doUpdate(identityMatch);
 						}
 					} else {
@@ -537,8 +642,15 @@ export async function mergeAgentDbCredentials(targetDbPath: string, seedDbBytes:
 					doInsert();
 					continue;
 				}
-				// Refresh stale anonymous OAuth tokens when newer; preserve existing remote anonymous API keys.
+				// Refresh stale anonymous OAuth tokens when newer; update anonymous API keys during explicit seed sync
+				// when the local key changed regardless of clock skew (still preserving remote-only providers not in the seed).
 				if (incoming.credential_type === "oauth" && isIncomingCredentialFresher(incoming, anonymousSameType)) {
+					doUpdate(anonymousSameType);
+				} else if (
+					options?.preferSeedApiKey === true &&
+					incoming.credential_type === "api_key" &&
+					incoming.data !== anonymousSameType.data
+				) {
 					doUpdate(anonymousSameType);
 				}
 			}
@@ -558,7 +670,9 @@ export async function mergeAgentDbCredentials(targetDbPath: string, seedDbBytes:
 		} catch {
 			// ignore
 		}
-		await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+		if (tmpDir) {
+			await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+		}
 	}
 }
 
@@ -582,18 +696,34 @@ function joinTargetOmpPath(targetOmpRoot: string, ...segments: string[]): string
  * Merge legacy `auth.json` provider records non-destructively, keeping existing remote keys
  * while adding missing provider keys from the incoming seed.
  */
-export function mergeAuthJsonStrings(existingRaw: string | null, seedRaw: string): string {
-	if (!existingRaw?.trim()) return seedRaw;
+export function mergeAuthJsonStrings(
+	existingRaw: string | null,
+	seedRaw: string,
+	options?: { preferSeed?: boolean; removedProviders?: readonly string[] },
+): string {
+	const preferSeed = options?.preferSeed === true;
+	const removedSet = new Set(
+		(options?.removedProviders ?? []).map(p => (typeof p === "string" ? p.trim() : "")).filter(Boolean),
+	);
+	if (!existingRaw?.trim()) {
+		return seedRaw.trim() ? seedRaw : "{}\n";
+	}
 	try {
 		const existing = JSON.parse(existingRaw) as unknown;
-		const seed = JSON.parse(seedRaw) as unknown;
+		const seed = seedRaw.trim() ? (JSON.parse(seedRaw) as unknown) : {};
 		if (isPlainRecord(existing) && isPlainRecord(seed)) {
-			return `${JSON.stringify({ ...seed, ...existing }, null, 2)}\n`;
+			const merged: Record<string, unknown> = preferSeed ? { ...existing, ...seed } : { ...seed, ...existing };
+			for (const removed of removedSet) {
+				if (!Object.hasOwn(seed, removed)) {
+					delete merged[removed];
+				}
+			}
+			return `${JSON.stringify(merged, null, 2)}\n`;
 		}
 	} catch {
 		// fall back to incoming seed when existing auth.json is malformed
 	}
-	return seedRaw;
+	return seedRaw.trim() ? seedRaw : existingRaw;
 }
 
 /**

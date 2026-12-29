@@ -1719,10 +1719,11 @@ describe("BotWindow", () => {
 				"aside[data-bot-inspector-drawer] [data-bot-drawer-tabs] button",
 			),
 		];
-		expect(drawerTabButtons).toHaveLength(3);
+		expect(drawerTabButtons).toHaveLength(4);
 		expect(button("Settings")).not.toBeNull();
 		expect(button("Routines")).not.toBeNull();
 		expect(button("Activity")).not.toBeNull();
+		expect(button("Autonomy")).not.toBeNull();
 		expect(button("Workspace")).toBeNull();
 		expect(button("Computer")).toBeNull();
 

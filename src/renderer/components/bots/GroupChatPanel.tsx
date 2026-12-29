@@ -35,7 +35,7 @@ import {
 } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { partitionApprovalOptions } from "../../../shared/approval-prompt";
-import { isCompanionParticipantId } from "../../../shared/bot-core/group-war-room";
+import { isCompanionParticipantId, parseCompanionParticipantRef } from "../../../shared/bot-core/group-war-room";
 import { SHADOW_ADVISOR_TOOL_NAME } from "../../../shared/bot-core/shadow-advisor";
 import { isHiddenBotStubMessage } from "../../../shared/bot-message-preview";
 import type {
@@ -48,6 +48,7 @@ import type {
 	BotProfile,
 	BotRun,
 	BotToolStep,
+	CompanionNodeInfo,
 } from "../../../shared/bot-protocol";
 import { cx, escapeRegExp } from "../../lib/format";
 import { useLang, useT } from "../../lib/i18n";
@@ -125,6 +126,7 @@ const EMPTY_RUNS: BotRun[] = [];
 const EMPTY_APPROVALS: BotApproval[] = [];
 const EMPTY_DELEGATIONS: BotDelegation[] = [];
 const EMPTY_GROUP_SESSIONS: BotGroupSession[] = [];
+const EMPTY_COMPANION_NODES: CompanionNodeInfo[] = [];
 const EMPTY_TOOL_STEPS_MAP: Record<string, BotToolStep[]> = {};
 const EMPTY_PHRASES_MAP: Record<string, string> = {};
 
@@ -204,9 +206,90 @@ function textContainsMention(text: string, botName: string): boolean {
 	return pattern.test(text);
 }
 
+type CompanionNodeWithLocalBots = CompanionNodeInfo & {
+	localBots?: ReadonlyArray<{ id?: string; name?: string; role?: string }>;
+};
+
 type MentionCandidate =
 	| { kind: "everyone"; id: "__everyone__"; name: "everyone"; role?: string }
-	| { kind: "bot"; id: string; name: string; role?: string; bot: BotProfile };
+	| { kind: "bot"; id: string; name: string; role?: string; bot: BotProfile }
+	| {
+			kind: "companion";
+			id: string;
+			name: string;
+			displayName: string;
+			nodeLabel: string;
+			role?: string;
+	  };
+
+type CompanionMentionCandidate = Extract<MentionCandidate, { kind: "companion" }>;
+
+function resolveCompanionMentionHandle(
+	msg: BotGroupMessage,
+	companionMentionCandidates: readonly CompanionMentionCandidate[],
+	sessionsById: ReadonlyMap<string, BotGroupSession>,
+): string | undefined {
+	const rawLabel = msg.companionLabel?.trim();
+	if (!rawLabel) return undefined;
+	const labelLower = rawLabel.toLowerCase();
+
+	const session = msg.sessionId ? sessionsById.get(msg.sessionId) : undefined;
+	if (session?.participantLabels) {
+		for (const [pid, pLabel] of Object.entries(session.participantLabels)) {
+			if (!isCompanionParticipantId(pid)) continue;
+			if (pLabel.trim().toLowerCase() !== labelLower) continue;
+			const byId = companionMentionCandidates.find(c => c.id.toLowerCase() === pid.toLowerCase());
+			if (byId) return byId.name;
+			const spec = parseCompanionParticipantRef(pid);
+			if (spec) {
+				const botToken = spec.botName?.trim() || "Chief";
+				return spec.nodeId ? `local:${spec.nodeId}:${botToken}` : `local:${botToken}`;
+			}
+		}
+	}
+
+	const sepIdx = rawLabel.indexOf("·");
+	const parsedNode = sepIdx >= 0 ? rawLabel.slice(0, sepIdx).trim() : "";
+	const parsedBot = (sepIdx >= 0 ? rawLabel.slice(sepIdx + 1) : rawLabel).trim();
+	const parsedNodeLower = parsedNode.toLowerCase();
+	const parsedBotLower = parsedBot.toLowerCase();
+
+	const exactCandidate = companionMentionCandidates.find(
+		c =>
+			c.name.toLowerCase() === labelLower ||
+			c.displayName.trim().toLowerCase() === labelLower ||
+			(parsedNodeLower &&
+				parsedBotLower &&
+				c.nodeLabel.trim().toLowerCase() === parsedNodeLower &&
+				c.displayName.trim().toLowerCase() === parsedBotLower),
+	);
+	if (exactCandidate) return exactCandidate.name;
+
+	if (parsedBotLower) {
+		const botMatches = companionMentionCandidates.filter(c => {
+			const cDisplayLower = c.displayName.trim().toLowerCase();
+			if (cDisplayLower === parsedBotLower) return true;
+			const cSep = cDisplayLower.indexOf("·");
+			return cSep >= 0 && cDisplayLower.slice(cSep + 1).trim() === parsedBotLower;
+		});
+		if (botMatches.length === 1) return botMatches[0]!.name;
+		if (botMatches.length > 1 && parsedNodeLower) {
+			const nodeMatched = botMatches.find(
+				c =>
+					c.nodeLabel.trim().toLowerCase() === parsedNodeLower ||
+					c.id.toLowerCase().includes(`:${parsedNodeLower}:`),
+			);
+			if (nodeMatched) return nodeMatched.name;
+		}
+	}
+
+	const directSpec = parseCompanionParticipantRef(rawLabel);
+	if (directSpec) {
+		const botToken = directSpec.botName?.trim() || "Chief";
+		return directSpec.nodeId ? `local:${directSpec.nodeId}:${botToken}` : `local:${botToken}`;
+	}
+	return `local:${parsedBot || "Chief"}`;
+}
 
 /**
  * Isolated live streaming & thinking turns for a group — sole subscriber to
@@ -431,6 +514,7 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 interface GroupMessageRowProps {
 	msg: BotGroupMessage;
 	senderBot?: BotProfile;
+	companionMentionHandle?: string;
 	attachmentBotId?: string;
 	showTimeGap: boolean;
 	isGroupedContinuation: boolean;
@@ -449,6 +533,7 @@ interface GroupMessageRowProps {
 const GroupMessageRow = memo(function GroupMessageRow({
 	msg,
 	senderBot,
+	companionMentionHandle,
 	attachmentBotId,
 	showTimeGap,
 	isGroupedContinuation,
@@ -466,15 +551,16 @@ const GroupMessageRow = memo(function GroupMessageRow({
 	const t = useT();
 	const settledClass = !animateItem && !isHighlighted ? "omp-bot-settled-row" : "";
 	const companionLabel = msg.companionLabel?.trim() || null;
+	const botMentionName = senderBot?.name ?? companionMentionHandle;
 	const handleUserQuote = useCallback(() => onQuote(toBlockquote(msg.content)), [msg.content, onQuote]);
 	const handleBotQuote = useCallback(
-		() => onQuote(toBlockquote(msg.content), senderBot?.name),
-		[msg.content, onQuote, senderBot?.name],
+		() => onQuote(toBlockquote(msg.content), botMentionName),
+		[botMentionName, msg.content, onQuote],
 	);
 	const handleEdit = useCallback(() => onEdit(msg.content), [msg.content, onEdit]);
 	const handleRetry = useCallback(() => {
-		if (retryPrompt) onRetryBotMessage(retryPrompt, senderBot?.name);
-	}, [onRetryBotMessage, retryPrompt, senderBot?.name]);
+		if (retryPrompt) onRetryBotMessage(retryPrompt, botMentionName);
+	}, [botMentionName, onRetryBotMessage, retryPrompt]);
 	const handleCardAction = useCallback(
 		(value: string, options?: { dismissed?: boolean }) => onViewCardAction(msg.id, value, options),
 		[msg.id, onViewCardAction],
@@ -661,6 +747,7 @@ interface GroupComposerInputProps {
 	targetKey: string;
 	primaryGroupBotId?: string;
 	memberBots: BotProfile[];
+	companionMentionCandidates: readonly CompanionMentionCandidate[];
 	textareaRef: RefObject<HTMLTextAreaElement | null>;
 	composerHandleRef: RefObject<GroupComposerHandle | null>;
 	hasActiveGroupRuns: boolean;
@@ -683,6 +770,7 @@ const GroupComposerInput = memo(function GroupComposerInput({
 	targetKey,
 	primaryGroupBotId,
 	memberBots,
+	companionMentionCandidates,
 	textareaRef,
 	composerHandleRef,
 	hasActiveGroupRuns,
@@ -754,12 +842,13 @@ const GroupComposerInput = memo(function GroupComposerInput({
 		if (!mentionState) return [];
 		const needle = mentionState.filter.toLowerCase();
 		const list: MentionCandidate[] = [];
-		if (memberBots.length > 1 && ("everyone".includes(needle) || "all".includes(needle))) {
+		const totalTargets = memberBots.length + companionMentionCandidates.length;
+		if (totalTargets > 1 && ("everyone".includes(needle) || "all".includes(needle))) {
 			list.push({
 				kind: "everyone",
 				id: "__everyone__",
 				name: "everyone",
-				role: t("bots.groupMemberCount", { count: memberBots.length }),
+				role: t("bots.groupMemberCount", { count: totalTargets }),
 			});
 		}
 		for (const bot of memberBots) {
@@ -767,8 +856,19 @@ const GroupComposerInput = memo(function GroupComposerInput({
 				list.push({ kind: "bot", id: bot.id, name: bot.name, role: bot.role, bot });
 			}
 		}
+		for (const companion of companionMentionCandidates) {
+			if (
+				!needle ||
+				companion.name.toLowerCase().includes(needle) ||
+				companion.displayName.toLowerCase().includes(needle) ||
+				companion.nodeLabel.toLowerCase().includes(needle) ||
+				(companion.role?.toLowerCase().includes(needle) ?? false)
+			) {
+				list.push(companion);
+			}
+		}
 		return list;
-	}, [memberBots, mentionState, t]);
+	}, [companionMentionCandidates, memberBots, mentionState, t]);
 
 	useEffect(() => {
 		setMentionSelectedIdx(prev =>
@@ -944,7 +1044,7 @@ const GroupComposerInput = memo(function GroupComposerInput({
 					data-yields-to-dialog=""
 					aria-label={t("bots.mentionPopover")}
 					data-bot-mention-popover=""
-					className="omp-bot-card absolute bottom-full left-0 z-20 mb-2 flex max-h-56 w-64 max-w-full flex-col gap-0.5 overflow-y-auto p-1.5 shadow-(--omp-shadow-lg)"
+					className="omp-bot-card absolute bottom-full left-0 z-20 mb-2 flex max-h-56 w-72 max-w-full flex-col gap-0.5 overflow-y-auto p-1.5 shadow-(--omp-shadow-lg)"
 				>
 					{mentionCandidates.map((candidate, index) => {
 						const active = index === mentionSelectedIdx;
@@ -954,6 +1054,12 @@ const GroupComposerInput = memo(function GroupComposerInput({
 								type="button"
 								role="option"
 								aria-selected={active}
+								data-bot-mention-companion={candidate.kind === "companion" ? candidate.id : undefined}
+								title={
+									candidate.kind === "companion"
+										? `${candidate.displayName} · ${candidate.nodeLabel}${candidate.role ? ` (${candidate.role})` : ""}`
+										: undefined
+								}
 								onMouseDown={event => {
 									if (event.button === 0) event.preventDefault();
 								}}
@@ -973,14 +1079,24 @@ const GroupComposerInput = memo(function GroupComposerInput({
 										size={20}
 										still
 									/>
+								) : candidate.kind === "companion" ? (
+									<span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-(--omp-accent-dim) text-(--omp-accent)">
+										<Laptop size={11} />
+									</span>
 								) : (
-									<span className="flex size-5 items-center justify-center rounded-full bg-(--omp-accent-dim) text-(--omp-accent)">
+									<span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-(--omp-accent-dim) text-(--omp-accent)">
 										<Users size={11} />
 									</span>
 								)}
 								<span className="truncate font-medium">@{candidate.name}</span>
 								{candidate.role && (
 									<span className="truncate text-omp-xxs text-(--omp-muted)">{candidate.role}</span>
+								)}
+								{candidate.kind === "companion" && (
+									<span className="ml-auto inline-flex max-w-[110px] shrink-0 items-center gap-1 truncate rounded-md bg-(--omp-accent-dim) px-1.5 py-px text-omp-xxs font-medium text-(--omp-accent)">
+										<Laptop size={9} className="shrink-0" />
+										<span className="truncate">{candidate.nodeLabel}</span>
+									</span>
 								)}
 							</button>
 						);
@@ -1367,6 +1483,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		return false;
 	});
 	const hostMode = useBotHostStore(s => s.hostMode);
+	const companionNodes = useBotHostStore(s => (s.hostMode === "remote" ? s.companionNodes : EMPTY_COMPANION_NODES));
 	const connected = useBotHostStore(s => s.connected);
 	const connecting = useBotHostStore(s => s.connecting);
 	const connectionState = useBotHostStore(s => s.connectionState);
@@ -1560,6 +1677,102 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const visibleGroupMsgs = useMemo(() => messages.filter(msg => !isHiddenBotStubMessage(msg)), [messages]);
 
 	const memberBots = useMemo(() => bots.filter(b => group.memberIds.includes(b.id)), [bots, group.memberIds]);
+
+	const companionMentionCandidates = useMemo<CompanionMentionCandidate[]>(() => {
+		if (hostMode !== "remote") return [];
+		const list: CompanionMentionCandidate[] = [];
+		const seenKeys = new Set<string>();
+		const nodeById = new Map<string, CompanionNodeWithLocalBots>();
+		const onlineLocalBotNodes: CompanionNodeWithLocalBots[] = [];
+		for (const rawNode of companionNodes as CompanionNodeWithLocalBots[]) {
+			nodeById.set(rawNode.deviceId.toLowerCase(), rawNode);
+			const hasExplicitBots = Array.isArray(rawNode.localBots) && rawNode.localBots.length > 0;
+			if (rawNode.online && (hasExplicitBots || rawNode.capabilities.includes("local_bot"))) {
+				onlineLocalBotNodes.push(rawNode);
+			}
+		}
+		const multiOnlineNodes = onlineLocalBotNodes.length > 1;
+		const pushCompanion = (candidate: CompanionMentionCandidate) => {
+			const dedupeKey = candidate.name.toLowerCase();
+			if (seenKeys.has(dedupeKey)) return;
+			seenKeys.add(dedupeKey);
+			list.push(candidate);
+		};
+
+		for (const node of onlineLocalBotNodes) {
+			const nodeLabel = node.hostname?.trim() || node.deviceId;
+			const explicitBots = (node.localBots ?? []).filter(
+				item => typeof item?.name === "string" && item.name.trim().length > 0,
+			);
+			if (explicitBots.length > 0) {
+				for (const localBot of explicitBots) {
+					const botName = localBot.name!.trim();
+					const handle = multiOnlineNodes ? `local:${node.deviceId}:${botName}` : `local:${botName}`;
+					pushCompanion({
+						kind: "companion",
+						id: `companion:${node.deviceId.toLowerCase()}:${(localBot.id ?? botName).toLowerCase()}`,
+						name: handle,
+						displayName: botName,
+						nodeLabel,
+						role: localBot.role?.trim() || undefined,
+					});
+				}
+			} else {
+				const handle = multiOnlineNodes ? `local:${node.deviceId}:Chief` : "local:Chief";
+				pushCompanion({
+					kind: "companion",
+					id: `companion:${node.deviceId.toLowerCase()}:chief`,
+					name: handle,
+					displayName: "Chief",
+					nodeLabel,
+				});
+			}
+		}
+
+		// Also include companion participant refs already present in group members or group roundtable sessions.
+		const refEntries: Array<{ pid: string; label?: string; explicitMember: boolean }> = [];
+		for (const memberId of group.memberIds) {
+			if (isCompanionParticipantId(memberId)) {
+				refEntries.push({ pid: memberId, explicitMember: true });
+			}
+		}
+		for (const session of groupSessions) {
+			for (const pid of session.participantIds) {
+				if (isCompanionParticipantId(pid)) {
+					refEntries.push({
+						pid,
+						label: session.participantLabels?.[pid],
+						explicitMember: false,
+					});
+				}
+			}
+		}
+		for (const entry of refEntries) {
+			const spec = parseCompanionParticipantRef(entry.pid);
+			if (!spec) continue;
+			const matchedNode = spec.nodeId
+				? nodeById.get(spec.nodeId.toLowerCase())
+				: onlineLocalBotNodes.length === 1
+					? onlineLocalBotNodes[0]
+					: undefined;
+			if (!entry.explicitMember) {
+				if (matchedNode && !matchedNode.online) continue;
+				if (!matchedNode && onlineLocalBotNodes.length === 0) continue;
+			}
+			const botName = spec.botName?.trim() || "Chief";
+			const handle =
+				spec.nodeId && (multiOnlineNodes || matchedNode) ? `local:${spec.nodeId}:${botName}` : `local:${botName}`;
+			const nodeLabel = matchedNode?.hostname?.trim() || spec.nodeId || t("bots.groupSession.localCompanionBadge");
+			pushCompanion({
+				kind: "companion",
+				id: spec.id,
+				name: handle,
+				displayName: entry.label?.trim() || botName,
+				nodeLabel,
+			});
+		}
+		return list;
+	}, [companionNodes, group.memberIds, groupSessions, hostMode, t]);
 
 	const activeRunByBotId = useMemo(() => {
 		const map = new Map<string, BotRun>();
@@ -2643,12 +2856,16 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const handleRetryBotMessage = useCallback(
 		(prompt: BotGroupMessage, botName?: string) => {
 			let retryText = prompt.content;
-			if (botName && memberBots.length > 1 && !textContainsMention(retryText, botName)) {
+			const isCompanionMention = Boolean(botName && /^(?:local|companion)(?::|$)/i.test(botName));
+			const shouldPrefixMention = Boolean(
+				botName && (isCompanionMention || memberBots.length + companionMentionCandidates.length > 1),
+			);
+			if (shouldPrefixMention && botName && !textContainsMention(retryText, botName)) {
 				retryText = retryText.trim() ? `@${botName} ${retryText.trim()}` : `@${botName}`;
 			}
 			void sendGroupContent(retryText, prompt.attachments ?? [], { fromComposer: false }).catch(() => undefined);
 		},
-		[memberBots.length, sendGroupContent],
+		[companionMentionCandidates.length, memberBots.length, sendGroupContent],
 	);
 
 	const handleViewCardAction = useCallback(
@@ -3273,6 +3490,11 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 											<GroupMessageRow
 												msg={msg}
 												senderBot={senderBot}
+												companionMentionHandle={
+													!senderBot && msg.companionLabel?.trim()
+														? resolveCompanionMentionHandle(msg, companionMentionCandidates, sessionsById)
+														: undefined
+												}
 												attachmentBotId={attachmentBotId}
 												showTimeGap={effectiveShowTimeGap}
 												isGroupedContinuation={isGroupedContinuation}
@@ -3592,6 +3814,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 						targetKey={targetKey}
 						primaryGroupBotId={primaryGroupBotId}
 						memberBots={memberBots}
+						companionMentionCandidates={companionMentionCandidates}
 						textareaRef={textareaRef}
 						composerHandleRef={composerHandleRef}
 						hasActiveGroupRuns={activeGroupRuns.length > 0 || Boolean(activeSession)}

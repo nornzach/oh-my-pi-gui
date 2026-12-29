@@ -5,9 +5,11 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+	buildLocalModelAuthSeed,
 	collectLocalAgentSeedFiles,
 	ensureAgentDbSchemaVersion,
 	exportPrunedAuthDb,
+	exportPrunedAuthDbDetailed,
 	packSeedTarGz,
 	sanitizePortableConfigYaml,
 	sanitizePortableMcpJson,
@@ -314,5 +316,153 @@ describe("agent-seed", () => {
 		// Long PAX path round-trips through packSeedTarGz without truncation.
 		const tarGz = packSeedTarGz(files);
 		expect(tarGz.byteLength).toBeGreaterThan(0);
+	});
+
+	it("buildLocalModelAuthSeed packs only models+auth with a deterministic hash that changes on edits", async () => {
+		const dir = await fs.mkdtemp(path.join(tmpdir(), "omp-model-seed-"));
+		tempDirs.push(dir);
+		await fs.writeFile(
+			path.join(dir, "models.yml"),
+			"providers:\n  p1:\n    baseUrl: https://a.example/v1\n",
+			"utf8",
+		);
+		await fs.writeFile(path.join(dir, "mcp.json"), '{"mcpServers":{"ignored":{"url":"https://x"}}}', "utf8");
+		await fs.mkdir(path.join(dir, "skills", "s1"), { recursive: true });
+		await fs.writeFile(path.join(dir, "skills", "s1", "SKILL.md"), "ignored skill", "utf8");
+
+		const first = await buildLocalModelAuthSeed(dir);
+		const second = await buildLocalModelAuthSeed(dir);
+		expect(first.base64).toBeTruthy();
+		expect(first.hash).toBe(second.hash);
+
+		// Extract tar.gz to confirm ONLY models.yml was bundled (no mcp.json or skills/).
+		const extractDir = await fs.mkdtemp(path.join(tmpdir(), "omp-model-seed-out-"));
+		tempDirs.push(extractDir);
+		const tarPath = path.join(extractDir, "seed.tar.gz");
+		await fs.writeFile(tarPath, Buffer.from(first.base64!, "base64"));
+		await execFileAsync("tar", ["-xzf", tarPath, "-C", extractDir]);
+		const extracted = await fs.readdir(extractDir);
+		expect(extracted.filter(n => n !== "seed.tar.gz")).toEqual(["models.yml"]);
+
+		// Editing models.yml MUST change the deterministic hash immediately.
+		await fs.writeFile(
+			path.join(dir, "models.yml"),
+			"providers:\n  p1:\n    baseUrl: https://b.example/v1\n",
+			"utf8",
+		);
+		const third = await buildLocalModelAuthSeed(dir);
+		expect(third.hash).not.toBe(first.hash);
+		expect(third.customProviders).toEqual(["p1"]);
+		expect(third.credentialProviders).toEqual([]);
+		expect(third.authJsonProviders).toEqual([]);
+	});
+
+	it("returns sorted unique customProviders, credentialProviders, and authJsonProviders and handles empty agent.db", async () => {
+		const dir = await fs.mkdtemp(path.join(tmpdir(), "omp-seed-providers-"));
+		tempDirs.push(dir);
+		const dbPath = path.join(dir, "agent.db");
+
+		await execFileAsync("sqlite3", [
+			dbPath,
+			[
+				"CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, credential_type TEXT NOT NULL, data TEXT NOT NULL, disabled_cause TEXT DEFAULT NULL, salt TEXT DEFAULT NULL);",
+				`INSERT INTO auth_credentials (provider, credential_type, data) VALUES ('openai', 'api_key', '{"key":"k1"}');`,
+				`INSERT INTO auth_credentials (provider, credential_type, data) VALUES ('anthropic', 'oauth', '{"access":"t1"}');`,
+				`INSERT INTO auth_credentials (provider, credential_type, data) VALUES ('anthropic', 'oauth', '{"access":"t2"}');`,
+				`INSERT INTO auth_credentials (provider, credential_type, data, disabled_cause) VALUES ('revoked-prov', 'api_key', '{"key":"old"}', 'revoked');`,
+				`INSERT INTO auth_credentials (provider, credential_type, data, salt) VALUES ('sealed-prov', 'api_key', 'cipher', 'salt123');`,
+			].join("\n"),
+		]);
+		await fs.writeFile(
+			path.join(dir, "models.yaml"),
+			"providers:\n  zeta-proxy:\n    baseUrl: https://z.example/v1\n  alpha-proxy:\n    baseUrl: https://a.example/v1\n",
+			"utf8",
+		);
+		await fs.writeFile(
+			path.join(dir, "auth.json"),
+			JSON.stringify({ groq: { type: "api_key", key: "g1" }, deepseek: { type: "api_key", key: "d1" } }),
+			"utf8",
+		);
+
+		const detailed = await exportPrunedAuthDbDetailed(dbPath);
+		expect(detailed.bytes).not.toBeNull();
+		expect(detailed.credentialProviders).toEqual(["anthropic", "openai"]);
+		expect(detailed.skippedSealedProviders).toEqual(["sealed-prov"]);
+
+		const snap = await buildLocalModelAuthSeed(dir);
+		expect(snap.base64).toBeTruthy();
+		expect(snap.customProviders).toEqual(["alpha-proxy", "zeta-proxy"]);
+		expect(snap.credentialProviders).toEqual(["anthropic", "openai"]);
+		expect(snap.authJsonProviders).toEqual(["deepseek", "groq"]);
+		expect(snap.skippedSealedProviders).toEqual(["sealed-prov"]);
+
+		// Deleting all active credentials produces an empty credentialProviders array & changes hash cleanly.
+		await execFileAsync("sqlite3", [
+			dbPath,
+			"DELETE FROM auth_credentials WHERE disabled_cause IS NULL AND salt IS NULL;",
+		]);
+		const emptyDbDetailed = await exportPrunedAuthDbDetailed(dbPath);
+		expect(emptyDbDetailed.bytes).toBeNull();
+		expect(emptyDbDetailed.credentialProviders).toEqual([]);
+		expect(emptyDbDetailed.skippedSealedProviders).toEqual(["sealed-prov"]);
+
+		const emptyDir = await fs.mkdtemp(path.join(tmpdir(), "omp-seed-empty-"));
+		tempDirs.push(emptyDir);
+		const emptySnap = await buildLocalModelAuthSeed(emptyDir);
+		expect(emptySnap.base64).toBeNull();
+		expect(emptySnap.customProviders).toEqual([]);
+		expect(emptySnap.credentialProviders).toEqual([]);
+		expect(emptySnap.authJsonProviders).toEqual([]);
+		expect(emptySnap.hash).toMatch(/^[0-9a-f]{64}$/);
+	});
+
+	it("returns undefined (not []) on corrupt/invalid/0-byte/oversized seed files while returning [] on genuine ENOENT or empty valid configs (P0-1)", async () => {
+		// 1. Invalid YAML models.yml, invalid JSON auth.json, and corrupt agent.db -> all undefined.
+		const corruptDir = await fs.mkdtemp(path.join(tmpdir(), "omp-seed-corrupt-"));
+		tempDirs.push(corruptDir);
+		await fs.writeFile(path.join(corruptDir, "models.yml"), "providers:\n  broken: [unclosed\n", "utf8");
+		await fs.writeFile(path.join(corruptDir, "auth.json"), "{not-valid-json", "utf8");
+		await fs.writeFile(path.join(corruptDir, "agent.db"), "definitely not a sqlite database", "utf8");
+
+		const corruptDb = await exportPrunedAuthDbDetailed(path.join(corruptDir, "agent.db"));
+		expect(corruptDb.bytes).toBeNull();
+		expect(corruptDb.credentialProviders).toBeUndefined();
+
+		const corruptSnap = await buildLocalModelAuthSeed(corruptDir);
+		expect(corruptSnap.customProviders).toBeUndefined();
+		expect(corruptSnap.authJsonProviders).toBeUndefined();
+		expect(corruptSnap.credentialProviders).toBeUndefined();
+
+		// 2. 0-byte transient non-atomic files -> undefined (not []).
+		const zeroDir = await fs.mkdtemp(path.join(tmpdir(), "omp-seed-zero-"));
+		tempDirs.push(zeroDir);
+		await fs.writeFile(path.join(zeroDir, "models.yml"), "", "utf8");
+		await fs.writeFile(path.join(zeroDir, "auth.json"), "", "utf8");
+
+		const zeroSnap = await buildLocalModelAuthSeed(zeroDir);
+		expect(zeroSnap.customProviders).toBeUndefined();
+		expect(zeroSnap.authJsonProviders).toBeUndefined();
+		expect(zeroSnap.credentialProviders).toEqual([]); // agent.db is genuinely ENOENT
+
+		// 3. Oversized models.yml / auth.json -> undefined (not []).
+		const oversizedDir = await fs.mkdtemp(path.join(tmpdir(), "omp-seed-big-"));
+		tempDirs.push(oversizedDir);
+		await fs.writeFile(path.join(oversizedDir, "models.yml"), `providers:\n# ${"x".repeat(300 * 1024)}\n`, "utf8");
+		await fs.writeFile(path.join(oversizedDir, "auth.json"), `{"a":"${"y".repeat(600 * 1024)}"}`, "utf8");
+
+		const oversizedSnap = await buildLocalModelAuthSeed(oversizedDir);
+		expect(oversizedSnap.customProviders).toBeUndefined();
+		expect(oversizedSnap.authJsonProviders).toBeUndefined();
+
+		// 4. Genuine ENOENT and valid empty structures -> [].
+		const validEmptyDir = await fs.mkdtemp(path.join(tmpdir(), "omp-seed-valid-empty-"));
+		tempDirs.push(validEmptyDir);
+		await fs.writeFile(path.join(validEmptyDir, "models.yml"), "providers: {}\n", "utf8");
+		await fs.writeFile(path.join(validEmptyDir, "auth.json"), "{}\n", "utf8");
+
+		const validEmptySnap = await buildLocalModelAuthSeed(validEmptyDir);
+		expect(validEmptySnap.customProviders).toEqual([]);
+		expect(validEmptySnap.authJsonProviders).toEqual([]);
+		expect(validEmptySnap.credentialProviders).toEqual([]);
 	});
 });

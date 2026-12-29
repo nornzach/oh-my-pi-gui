@@ -3,9 +3,13 @@ import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BOT_HOST_APP_VERSION } from "../../../shared/bot-host-version";
+import type { BotBriefing, BotGroup, BotProfile, UpdateSavedRemoteHostPatch } from "../../../shared/bot-protocol";
 import { I18nProvider } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
 import { BotConnectionBadge, BotConnectionBanner, BotStateLabel } from "./BotFeedback";
+import { BotInlineBriefingMessage } from "./BotInlineExecutiveCard";
+import { BotComposerQuickControls } from "./BotMessageActions";
+import { GroupChatPanel } from "./GroupChatPanel";
 import { HostSettingsModal } from "./HostSettingsModal";
 
 const { document, window, Event, HTMLElement, Element, Node } = parseHTML("<html><body></body></html>");
@@ -1005,5 +1009,690 @@ describe("HostSettingsModal", () => {
 		} finally {
 			globalThis.fetch = originalFetch;
 		}
+	});
+
+	it("renders 1-click Sync models action on connected remote host with model-catalog-sync and shows synced count", async () => {
+		const syncModelCatalogToRemote = vi.fn(async () => ({
+			ok: true,
+			applied: true,
+			modelsCount: 14,
+			models: [],
+			warnings: [],
+		}));
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			hostBackend: "native",
+			hostBootstrapLoaded: true,
+			connected: true,
+			connectionState: "connected",
+			connection: { baseUrl: "http://100.90.162.47:18780", token: "tok" },
+			hostAppVersion: BOT_HOST_APP_VERSION,
+			hostCapabilities: [
+				"smart-auto",
+				"migration-import",
+				"seed-merge-v2",
+				"migration-ecosystem-v2",
+				"fork-omp-rpc",
+				"executive-chief",
+				"companion-bridge",
+				"channels",
+				"model-catalog-sync",
+				"host-upgrade",
+				"native-host",
+			],
+			savedRemoteHosts: [
+				{
+					id: "host-sync-models",
+					name: "100.90.162.47",
+					baseUrl: "http://100.90.162.47:18780",
+					backend: "native",
+					hostVersion: "2",
+					appVersion: BOT_HOST_APP_VERSION,
+					lastConnectedAt: Date.now(),
+				},
+			],
+			loadSavedRemoteHosts: vi.fn(async () => useBotHostStore.getState().savedRemoteHosts),
+			syncModelCatalogToRemote,
+		});
+
+		await mount(<HostSettingsModal open onClose={vi.fn()} />);
+
+		const syncModelsBtn = document.querySelector<HTMLButtonElement>("[data-sync-models-btn]");
+		expect(syncModelsBtn).not.toBeNull();
+		await act(async () => {
+			syncModelsBtn?.click();
+		});
+		expect(syncModelCatalogToRemote).toHaveBeenCalledWith({ force: true });
+		expect(document.body.textContent).toContain("Model list and credentials synced (14 models available).");
+	});
+
+	it("surfaces syncModelCatalogToRemote warnings cleanly in HostSettingsModal notice banner (P2-12)", async () => {
+		const syncModelCatalogToRemote = vi.fn(async () => ({
+			ok: true,
+			applied: true,
+			modelsCount: 6,
+			models: [],
+			warnings: ["Skipped sealed provider: anthropic", "Custom provider proxy-x missing apiKey"],
+		}));
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			hostBackend: "native",
+			hostBootstrapLoaded: true,
+			connected: true,
+			connectionState: "connected",
+			connection: { baseUrl: "http://100.90.162.47:18780", token: "tok" },
+			hostAppVersion: BOT_HOST_APP_VERSION,
+			hostCapabilities: ["smart-auto", "model-catalog-sync"],
+			savedRemoteHosts: [
+				{
+					id: "host-sync-warn",
+					name: "Warn Box",
+					baseUrl: "http://100.90.162.47:18780",
+					backend: "native",
+					hostVersion: "2",
+					appVersion: BOT_HOST_APP_VERSION,
+					lastConnectedAt: Date.now(),
+				},
+			],
+			loadSavedRemoteHosts: vi.fn(async () => useBotHostStore.getState().savedRemoteHosts),
+			syncModelCatalogToRemote,
+		});
+
+		await mount(<HostSettingsModal open onClose={vi.fn()} />);
+
+		const syncModelsBtn = document.querySelector<HTMLButtonElement>("[data-sync-models-btn]");
+		expect(syncModelsBtn).not.toBeNull();
+		await act(async () => {
+			syncModelsBtn?.click();
+		});
+		expect(syncModelCatalogToRemote).toHaveBeenCalledWith({ force: true });
+		const noticeEl = document.querySelector("[data-host-settings-notice]");
+		expect(noticeEl?.textContent).toContain("Model list and credentials synced (6 models available).");
+		const warningsList = document.querySelector("[data-host-settings-notice-warnings]");
+		expect(warningsList?.textContent).toContain("Skipped sealed provider: anthropic");
+		expect(warningsList?.textContent).toContain("Custom provider proxy-x missing apiKey");
+	});
+
+	it("persists probed version/backend metadata to savedRemoteHosts and displays deferred copy when modelsDeferred is true", async () => {
+		const originalFetch = globalThis.fetch;
+		const updateSavedRemoteHost = vi.fn(async (id: string, patch: UpdateSavedRemoteHostPatch) => {
+			const next = useBotHostStore.getState().savedRemoteHosts.map(h => (h.id === id ? { ...h, ...patch } : h));
+			useBotHostStore.setState({ savedRemoteHosts: next });
+			return next;
+		});
+		const syncModelCatalogToRemote = vi.fn(async () => ({
+			ok: true,
+			applied: true,
+			modelsCount: 0,
+			modelsDeferred: true,
+			warnings: [],
+		}));
+
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url === "http://100.90.162.88:18780/health") {
+				return new Response(
+					JSON.stringify({
+						ok: true,
+						hostBackend: "docker",
+						hostVersion: "2",
+						appVersion: BOT_HOST_APP_VERSION,
+						gitCommit: "9f8e7d6",
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}
+			throw new Error(`unexpected url ${url}`);
+		}) as unknown as typeof fetch;
+
+		try {
+			useBotHostStore.setState({
+				hostMode: "remote",
+				hostBackend: "docker",
+				hostBootstrapLoaded: true,
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: "http://100.90.162.88:18780", token: "tok" },
+				hostAppVersion: BOT_HOST_APP_VERSION,
+				hostCapabilities: ["smart-auto", "model-catalog-sync"],
+				savedRemoteHosts: [
+					{
+						id: "host-probe-persist",
+						name: "Docker VPS",
+						baseUrl: "http://100.90.162.88:18780",
+						backend: "native",
+						hostVersion: "1",
+						appVersion: "1.9.0",
+						lastConnectedAt: Date.now(),
+					},
+				],
+				loadSavedRemoteHosts: vi.fn(async () => useBotHostStore.getState().savedRemoteHosts),
+				updateSavedRemoteHost,
+				syncModelCatalogToRemote,
+			});
+
+			await mount(<HostSettingsModal open onClose={vi.fn()} />);
+
+			await vi.waitFor(() => {
+				expect(updateSavedRemoteHost).toHaveBeenCalledWith("host-probe-persist", {
+					backend: "docker",
+					hostVersion: "2",
+					appVersion: BOT_HOST_APP_VERSION,
+					gitCommit: "9f8e7d6",
+				});
+			});
+			// Guarded so persisting metadata does not loop infinitely.
+			expect(updateSavedRemoteHost).toHaveBeenCalledTimes(1);
+
+			const syncModelsBtn = document.querySelector<HTMLButtonElement>("[data-sync-models-btn]");
+			expect(syncModelsBtn).not.toBeNull();
+			await act(async () => {
+				syncModelsBtn?.click();
+			});
+			expect(syncModelCatalogToRemote).toHaveBeenCalledWith({ force: true });
+			expect(document.body.textContent).toContain(
+				"Credentials and config synced. Models will load when a bot starts.",
+			);
+			expect(document.body.textContent).not.toContain("0 models");
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	});
+
+	it("renders Companion Bridge status and Disconnect button for reconnecting/error states even with no saved hosts or in remote mode (P1-21)", async () => {
+		const disconnectCompanionBridge = vi.fn(async () => {
+			useBotHostStore.setState({
+				companionLocalStatus: {
+					connected: false,
+					remoteUrl: null,
+					nodeId: "node-local-1",
+					lastSyncAt: null,
+					error: null,
+				},
+			});
+		});
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connected: false,
+			connectionState: "disconnected",
+			connection: null,
+			savedRemoteHosts: [],
+			companionLocalStatus: {
+				connected: false,
+				remoteUrl: "https://stuck-bridge.example.com",
+				nodeId: "node-local-1",
+				lastSyncAt: null,
+				error: null,
+			},
+			loadSavedRemoteHosts: vi.fn(async () => []),
+			refreshCompanionLocalStatus: vi.fn(async () => useBotHostStore.getState().companionLocalStatus),
+			disconnectCompanionBridge,
+		});
+
+		await mount(<HostSettingsModal open onClose={vi.fn()} />);
+
+		// Reconnecting state shows target URL, Reconnecting badge, and explicit Disconnect button.
+		expect(
+			document.querySelector('[data-host-companion-bridge][data-companion-state="reconnecting"]'),
+		).not.toBeNull();
+		expect(document.querySelector('[data-companion-status-badge="reconnecting"]')?.textContent).toContain(
+			"Reconnecting",
+		);
+		expect(document.body.textContent).toContain("https://stuck-bridge.example.com");
+
+		const disconnectBtn = document.querySelector<HTMLButtonElement>("[data-companion-disconnect-btn]");
+		expect(disconnectBtn).not.toBeNull();
+		await act(async () => {
+			disconnectBtn?.click();
+		});
+		expect(disconnectCompanionBridge).toHaveBeenCalledTimes(1);
+
+		// Error state also surfaces error message and Disconnect control so user is never trapped.
+		await act(async () => {
+			useBotHostStore.setState({
+				companionLocalStatus: {
+					connected: false,
+					remoteUrl: "https://revoked-bridge.example.com",
+					nodeId: "node-local-1",
+					lastSyncAt: null,
+					error: "Authentication rejected by remote host",
+				},
+			});
+		});
+		expect(document.querySelector('[data-host-companion-bridge][data-companion-state="error"]')).not.toBeNull();
+		expect(document.querySelector('[data-companion-status-badge="error"]')?.textContent).toContain("Error");
+		expect(document.querySelector("[data-companion-error]")?.textContent).toContain("Authentication rejected");
+		const errorDisconnectBtn = document.querySelector<HTMLButtonElement>("[data-companion-disconnect-btn]");
+		expect(errorDisconnectBtn).not.toBeNull();
+		await act(async () => {
+			errorDisconnectBtn?.click();
+		});
+		expect(disconnectCompanionBridge).toHaveBeenCalledTimes(2);
+	});
+});
+
+describe("Wave 3B + 4B UI regressions: inline briefing curate & hybrid group @localBot mentions", () => {
+	it("wires Save to memory / Curate action cleanly on BotInlineBriefingMessage with optimistic state (P2-10)", async () => {
+		const bot: BotProfile = {
+			id: "chief-1",
+			name: "Chief",
+			avatar: "CH",
+			avatarShape: "shield",
+			avatarColor: "#4F7DF3",
+			instructions: "",
+			model: "",
+			engine: "omp",
+			status: "ready",
+			isMain: true,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		const briefing: BotBriefing = {
+			id: "bf-curate-1",
+			botId: bot.id,
+			tier: "proactive",
+			title: "Latency spike root cause",
+			summary: "Cache eviction doubled tail latency.",
+			bodyMd: "Cache eviction doubled tail latency under burst traffic.",
+			topicTags: ["perf"],
+			deliveredAt: Date.now() - 1_000,
+			readAt: null,
+			rating: 0,
+			curatedFollowup: null,
+			createdAt: Date.now() - 1_000,
+		};
+		const curateGate = Promise.withResolvers<BotBriefing | null>();
+		const curateBriefing = vi.fn(() => curateGate.promise);
+		const markBriefingRead = vi.fn(async () => ({ ...briefing, readAt: Date.now() }));
+
+		useBotHostStore.setState({
+			hostMode: "local",
+			connected: true,
+			connectionState: "connected",
+			curateBriefing,
+			markBriefingRead,
+		});
+
+		await mount(<BotInlineBriefingMessage briefing={briefing} bot={bot} />);
+
+		const curateBtn = document.querySelector<HTMLButtonElement>('[data-briefing-curate-btn="bf-curate-1"]');
+		expect(curateBtn).not.toBeNull();
+		expect(curateBtn?.getAttribute("aria-pressed")).toBe("false");
+		expect(curateBtn?.textContent).toContain("Save to memory");
+
+		await act(async () => {
+			curateBtn?.click();
+		});
+		expect(curateBriefing).toHaveBeenCalledWith("bf-curate-1", "Latency spike root cause");
+		// Optimistic saved state immediately active while request is in flight.
+		expect(curateBtn?.getAttribute("aria-pressed")).toBe("true");
+		expect(curateBtn?.textContent).toContain("Saved to memory");
+
+		await act(async () => {
+			curateGate.resolve({ ...briefing, curatedFollowup: "Latency spike root cause" });
+		});
+		expect(curateBtn?.disabled).toBe(false);
+	});
+
+	it("includes online companion local bots with laptop badge in GroupChatPanel @mention autocomplete in remote mode (P1-17)", async () => {
+		const origRaf = globals.requestAnimationFrame;
+		const origCancelRaf = globals.cancelAnimationFrame;
+		const origResizeObserver = globals.ResizeObserver;
+		const origIntersectionObserver = globals.IntersectionObserver;
+		globals.requestAnimationFrame = (cb: FrameRequestCallback) => {
+			cb(0);
+			return 1;
+		};
+		globals.cancelAnimationFrame = () => {};
+		globals.ResizeObserver = class {
+			observe() {}
+			unobserve() {}
+			disconnect() {}
+		};
+		globals.IntersectionObserver = class {
+			observe() {}
+			unobserve() {}
+			disconnect() {}
+		};
+
+		const chief: BotProfile = {
+			id: "bot-chief",
+			name: "Chief",
+			avatar: "CH",
+			role: "Lead",
+			isMain: true,
+			instructions: "",
+			model: "",
+			engine: "omp",
+			status: "ready",
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		const group: BotGroup = {
+			id: "grp-hybrid",
+			name: "Hybrid War Room",
+			notice: "",
+			memberIds: [chief.id],
+			adminBotId: chief.id,
+			mode: "admin",
+			workDir: null,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+
+		try {
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: "https://vps.example.com", token: "tok" },
+				bots: [chief],
+				groups: [group],
+				groupMessages: { [group.id]: [] },
+				groupMessagesLoaded: { [group.id]: true },
+				companionNodes: [
+					{
+						deviceId: "mac-studio",
+						hostname: "Zach MacBook",
+						platform: "darwin",
+						online: true,
+						capabilities: ["local_bot", "local_git"],
+						lastSeenAt: Date.now(),
+					},
+					{
+						deviceId: "offline-pc",
+						hostname: "Sleeping PC",
+						platform: "win32",
+						online: false,
+						capabilities: ["local_bot"],
+						lastSeenAt: Date.now() - 60_000,
+					},
+				],
+				groupSessions: [
+					{
+						id: "sess-hybrid-1",
+						groupId: group.id,
+						groupName: group.name,
+						topic: "Local Xcode build",
+						status: "running",
+						currentRound: 1,
+						maxRounds: 2,
+						participantIds: [chief.id, "companion:mac-studio:XcodeHelper"],
+						participantLabels: { "companion:mac-studio:XcodeHelper": "Zach MacBook · XcodeHelper" },
+						activeSpeakerIds: [],
+						passedByRound: {},
+						humanIntervened: false,
+						syncWithOrigin: false,
+						initiatedByBotId: chief.id,
+						originRunId: null,
+						conclusionSummary: null,
+						startedAt: Date.now(),
+						endedAt: null,
+					},
+				],
+			});
+
+			await mount(<GroupChatPanel group={group} />);
+
+			const textarea = document.querySelector<HTMLTextAreaElement>("textarea");
+			expect(textarea).not.toBeNull();
+			const propsKey = Object.getOwnPropertyNames(textarea).find(k => k.startsWith("__reactProps$"));
+			const props = propsKey
+				? ((textarea as unknown as Record<string, unknown>)[propsKey] as {
+						onChange?: (e: { target: { value: string; selectionStart: number; selectionEnd: number } }) => void;
+					})
+				: undefined;
+
+			await act(async () => {
+				props?.onChange?.({ target: { value: "@loc", selectionStart: 4, selectionEnd: 4 } });
+			});
+
+			const popover = document.querySelector("[data-bot-mention-popover]");
+			expect(popover).not.toBeNull();
+			expect(popover?.textContent).toContain("@local:Chief");
+			expect(popover?.textContent).toContain("@local:mac-studio:XcodeHelper");
+			expect(popover?.textContent).toContain("Zach MacBook");
+			// Offline companion node must NOT appear in @mention picker.
+			expect(popover?.textContent).not.toContain("Sleeping PC");
+
+			const companionOption = popover?.querySelector<HTMLButtonElement>(
+				'[data-bot-mention-companion="companion:mac-studio:chief"]',
+			);
+			expect(companionOption).not.toBeNull();
+			await act(async () => {
+				companionOption?.click();
+			});
+			expect(textarea?.value).toBe("@local:Chief ");
+		} finally {
+			globals.requestAnimationFrame = origRaf;
+			globals.cancelAnimationFrame = origCancelRaf;
+			globals.ResizeObserver = origResizeObserver;
+			globals.IntersectionObserver = origIntersectionObserver;
+		}
+	});
+
+	it("preserves companion @mention when quoting or retrying a companion reply in GroupChatPanel (P2-9)", async () => {
+		const origRaf = globals.requestAnimationFrame;
+		const origCancelRaf = globals.cancelAnimationFrame;
+		const origResizeObserver = globals.ResizeObserver;
+		const origIntersectionObserver = globals.IntersectionObserver;
+		globals.requestAnimationFrame = (cb: FrameRequestCallback) => {
+			cb(0);
+			return 1;
+		};
+		globals.cancelAnimationFrame = () => {};
+		globals.ResizeObserver = class {
+			observe() {}
+			unobserve() {}
+			disconnect() {}
+		};
+		globals.IntersectionObserver = class {
+			observe() {}
+			unobserve() {}
+			disconnect() {}
+		};
+
+		const chief: BotProfile = {
+			id: "bot-chief",
+			name: "Chief",
+			avatar: "CH",
+			role: "Lead",
+			isMain: true,
+			instructions: "",
+			model: "",
+			engine: "omp",
+			status: "ready",
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		const group: BotGroup = {
+			id: "grp-companion-retry",
+			name: "Hybrid Build Room",
+			notice: "",
+			memberIds: [chief.id],
+			adminBotId: chief.id,
+			mode: "everyone",
+			workDir: null,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		const sendGroupMessage = vi.fn(async () => {});
+
+		try {
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: "https://vps.example.com", token: "tok" },
+				bots: [chief],
+				groups: [group],
+				companionNodes: [
+					{
+						deviceId: "mac-studio",
+						hostname: "Zach MacBook",
+						platform: "darwin",
+						online: true,
+						capabilities: ["local_bot"],
+						lastSeenAt: Date.now(),
+					},
+				],
+				groupSessions: [
+					{
+						id: "sess-retry-1",
+						groupId: group.id,
+						groupName: group.name,
+						topic: "Build check",
+						status: "concluded",
+						currentRound: 1,
+						maxRounds: 1,
+						participantIds: [chief.id, "companion:mac-studio:XcodeHelper"],
+						participantLabels: { "companion:mac-studio:XcodeHelper": "Zach MacBook · XcodeHelper" },
+						activeSpeakerIds: [],
+						passedByRound: {},
+						humanIntervened: false,
+						syncWithOrigin: false,
+						initiatedByBotId: chief.id,
+						originRunId: null,
+						conclusionSummary: "Done",
+						startedAt: 1_000,
+						endedAt: 2_000,
+					},
+				],
+				groupMessagesLoaded: { [group.id]: true },
+				groupMessages: {
+					[group.id]: [
+						{
+							id: "gm-u1",
+							groupId: group.id,
+							runId: null,
+							senderKind: "user",
+							senderBotId: null,
+							content: "Check local Xcode build",
+							mentions: [],
+							intent: "visible",
+							createdAt: 1_100,
+						},
+						{
+							id: "gm-c1",
+							groupId: group.id,
+							runId: null,
+							senderKind: "bot",
+							senderBotId: null,
+							companionLabel: "Zach MacBook · XcodeHelper",
+							content: "Xcode archive succeeded.",
+							mentions: [],
+							intent: "visible",
+							sessionId: "sess-retry-1",
+							round: 1,
+							stance: "input",
+							createdAt: 1_200,
+						},
+						{
+							id: "gm-c2-fallback",
+							groupId: group.id,
+							runId: null,
+							senderKind: "bot",
+							senderBotId: null,
+							companionLabel: "OfficeMac · Builder",
+							content: "Fallback offline companion reply.",
+							mentions: [],
+							intent: "visible",
+							createdAt: 1_300,
+						},
+					],
+				},
+				sendGroupMessage,
+			});
+
+			await mount(<GroupChatPanel group={group} />);
+
+			// 1. Companion matched via session/candidate preserves @local:mac-studio:XcodeHelper on Quote & Retry.
+			const companionRow = document.querySelector<HTMLElement>('[data-bot-message-id="gm-c1"]');
+			expect(companionRow).not.toBeNull();
+			const quoteBtn = companionRow?.querySelector<HTMLButtonElement>('button[aria-label="Quote in reply"]');
+			expect(quoteBtn).not.toBeNull();
+			await act(async () => {
+				quoteBtn?.click();
+			});
+			const textarea = document.querySelector<HTMLTextAreaElement>("textarea");
+			expect(textarea?.value).toContain("@local:mac-studio:XcodeHelper\n> Xcode archive succeeded.");
+
+			const retryBtn = companionRow?.querySelector<HTMLButtonElement>('button[aria-label="Regenerate reply"]');
+			expect(retryBtn).not.toBeNull();
+			await act(async () => {
+				retryBtn?.click();
+			});
+			expect(sendGroupMessage).toHaveBeenCalledWith(
+				group.id,
+				"@local:mac-studio:XcodeHelper Check local Xcode build",
+			);
+
+			// 2. Unmatched companion label falls back to @local:<botName> on Retry (even with 1 remote bot!).
+			sendGroupMessage.mockClear();
+			const fallbackRow = document.querySelector<HTMLElement>('[data-bot-message-id="gm-c2-fallback"]');
+			const fallbackRetryBtn = fallbackRow?.querySelector<HTMLButtonElement>(
+				'button[aria-label="Regenerate reply"]',
+			);
+			expect(fallbackRetryBtn).not.toBeNull();
+			await act(async () => {
+				fallbackRetryBtn?.click();
+			});
+			expect(sendGroupMessage).toHaveBeenCalledWith(group.id, "@local:Builder Check local Xcode build");
+		} finally {
+			globals.requestAnimationFrame = origRaf;
+			globals.cancelAnimationFrame = origCancelRaf;
+			globals.ResizeObserver = origResizeObserver;
+			globals.IntersectionObserver = origIntersectionObserver;
+		}
+	});
+
+	it("guards BotComposerQuickControls against clobbering an in-flight remoteModelsLoading refresh (P2-12)", async () => {
+		const loadRemoteModels = vi.fn(async () => []);
+		const chief: BotProfile = {
+			id: "bot-chief",
+			name: "Chief",
+			avatar: "CH",
+			instructions: "",
+			model: "",
+			engine: "omp",
+			status: "ready",
+			isMain: true,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connected: true,
+			connectionState: "connected",
+			connection: { baseUrl: "https://vps.example.com", token: "tok" },
+			remoteModelsLoaded: false,
+			remoteModelsLoading: true,
+			remoteModels: [],
+			loadRemoteModels,
+		});
+
+		await mount(<BotComposerQuickControls bot={chief} onError={vi.fn()} />);
+
+		const trigger = document.querySelector<HTMLButtonElement>("[data-bot-quick-model]");
+		expect(trigger).not.toBeNull();
+		await act(async () => {
+			trigger?.click();
+		});
+		// Must NOT fire non-refresh loadRemoteModels while forced refresh is already in flight.
+		expect(loadRemoteModels).not.toHaveBeenCalled();
+
+		// Once the in-flight forced refresh completes, must NOT fire a redundant second fetch either.
+		await act(async () => {
+			useBotHostStore.setState({
+				remoteModelsLoading: false,
+				remoteModelsLoaded: true,
+				remoteModels: [{ id: "gpt-5.4", provider: "openai", name: "GPT-5.4" }],
+			});
+		});
+		expect(loadRemoteModels).not.toHaveBeenCalled();
 	});
 });

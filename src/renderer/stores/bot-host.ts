@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { buildAutonomySnapshot } from "../../shared/bot-core/autonomy-snapshot";
 import { formatConcludedSessionSummary, isMidSessionGroupMessage } from "../../shared/bot-core/group-war-room";
 import { SHADOW_ADVISOR_TOOL_NAME } from "../../shared/bot-core/shadow-advisor";
 import {
@@ -17,6 +18,7 @@ import type {
 	BotApproval,
 	BotAttachment,
 	BotAuditEntry,
+	BotAutonomySnapshot,
 	BotBootstrapSnapshot,
 	BotBrainCommit,
 	BotBrainFileEntry,
@@ -55,6 +57,7 @@ import type {
 	BotMigrationExportOptions,
 	BotMigrationImportOptions,
 	BotMigrationResult,
+	BotModelCatalogSyncResult,
 	BotOpenLoop,
 	BotOpenLoopKind,
 	BotOpenLoopStatus,
@@ -85,6 +88,7 @@ import type {
 	RemoteExposureMode,
 	RemoteHostBackend,
 	RemoteHostUpgradeResult,
+	RemoteHostUpgradeStatus,
 	RemotePreflightReport,
 	SavedRemoteHost,
 	UpdateBotFileWatchInput,
@@ -106,6 +110,262 @@ import { useUiStore } from "./ui";
 const LEGACY_CONNECTION_KEY = "omp.bot-host.connection";
 const MODE_PREFERENCE_KEY = "omp.bots.preferredMode";
 const DISPLAY_PREFS_KEY = "omp.bots.displayPrefs";
+const MODEL_SYNC_HASH_PREFIX = "omp.bot-host.modelSyncHash:";
+const MODEL_SYNC_MANIFEST_PREFIX = "omp.botHost.modelSyncManifest.v1:";
+const PENDING_MODEL_REMOVALS_PREFIX = "omp.botHost.pendingModelRemovals.v1:";
+const MODEL_SYNC_INFLIGHT_PREFIX = "omp.botHost.modelSyncInFlight.v1:";
+const MODEL_SYNC_INFLIGHT_TTL_MS = 15_000;
+
+interface StoredModelSyncManifest {
+	hash: string;
+	customProviders: string[];
+	credentialProviders: string[];
+	authJsonProviders: string[];
+}
+
+interface PendingModelRemovals {
+	providers: string[];
+	credentialProviders: string[];
+}
+
+function uniqueNonEmptyStrings(values: readonly unknown[] | undefined): string[] {
+	if (!Array.isArray(values)) return [];
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const entry of values) {
+		if (typeof entry !== "string") continue;
+		const trimmed = entry.trim();
+		if (!trimmed || seen.has(trimmed)) continue;
+		seen.add(trimmed);
+		out.push(trimmed);
+	}
+	return out;
+}
+
+function readStoredModelSyncHash(baseUrl: string): string | null {
+	try {
+		if (typeof localStorage === "undefined" || typeof localStorage.getItem !== "function") return null;
+		return localStorage.getItem(`${MODEL_SYNC_HASH_PREFIX}${normalizeHostUrl(baseUrl)}`);
+	} catch {
+		return null;
+	}
+}
+
+function writeStoredModelSyncHash(baseUrl: string, hash: string): void {
+	try {
+		if (typeof localStorage === "undefined" || typeof localStorage.setItem !== "function") return;
+		localStorage.setItem(`${MODEL_SYNC_HASH_PREFIX}${normalizeHostUrl(baseUrl)}`, hash);
+	} catch {
+		// ignore storage restrictions
+	}
+}
+
+function readStoredModelSyncManifest(baseUrl: string): StoredModelSyncManifest | null {
+	try {
+		if (typeof localStorage === "undefined" || typeof localStorage.getItem !== "function") return null;
+		const raw = localStorage.getItem(`${MODEL_SYNC_MANIFEST_PREFIX}${normalizeHostUrl(baseUrl)}`);
+		if (!raw) return null;
+		const parsed = JSON.parse(raw) as Partial<StoredModelSyncManifest>;
+		if (typeof parsed.hash !== "string" || !parsed.hash) return null;
+		return {
+			hash: parsed.hash,
+			customProviders: uniqueNonEmptyStrings(parsed.customProviders),
+			credentialProviders: uniqueNonEmptyStrings(parsed.credentialProviders),
+			authJsonProviders: uniqueNonEmptyStrings(parsed.authJsonProviders),
+		};
+	} catch {
+		return null;
+	}
+}
+
+function writeStoredModelSyncManifest(baseUrl: string, manifest: StoredModelSyncManifest): void {
+	writeStoredModelSyncHash(baseUrl, manifest.hash);
+	try {
+		if (typeof localStorage === "undefined" || typeof localStorage.setItem !== "function") return;
+		const normalized: StoredModelSyncManifest = {
+			hash: manifest.hash,
+			customProviders: uniqueNonEmptyStrings(manifest.customProviders),
+			credentialProviders: uniqueNonEmptyStrings(manifest.credentialProviders),
+			authJsonProviders: uniqueNonEmptyStrings(manifest.authJsonProviders),
+		};
+		localStorage.setItem(`${MODEL_SYNC_MANIFEST_PREFIX}${normalizeHostUrl(baseUrl)}`, JSON.stringify(normalized));
+	} catch {
+		// ignore storage restrictions
+	}
+}
+
+function readPendingModelRemovals(baseUrl: string): PendingModelRemovals {
+	try {
+		if (typeof localStorage === "undefined" || typeof localStorage.getItem !== "function") {
+			return { providers: [], credentialProviders: [] };
+		}
+		const raw = localStorage.getItem(`${PENDING_MODEL_REMOVALS_PREFIX}${normalizeHostUrl(baseUrl)}`);
+		if (!raw) return { providers: [], credentialProviders: [] };
+		const parsed = JSON.parse(raw) as Partial<PendingModelRemovals>;
+		return {
+			providers: uniqueNonEmptyStrings(parsed.providers),
+			credentialProviders: uniqueNonEmptyStrings(parsed.credentialProviders),
+		};
+	} catch {
+		return { providers: [], credentialProviders: [] };
+	}
+}
+
+function appendPendingModelRemovals(
+	baseUrl: string,
+	additions: { providers?: readonly string[]; credentialProviders?: readonly string[] },
+): void {
+	const addProviders = uniqueNonEmptyStrings(additions.providers);
+	const addCreds = uniqueNonEmptyStrings(additions.credentialProviders);
+	if (addProviders.length === 0 && addCreds.length === 0) return;
+	const existing = readPendingModelRemovals(baseUrl);
+	const next: PendingModelRemovals = {
+		providers: uniqueNonEmptyStrings([...existing.providers, ...addProviders]),
+		credentialProviders: uniqueNonEmptyStrings([...existing.credentialProviders, ...addCreds]),
+	};
+	try {
+		if (typeof localStorage === "undefined" || typeof localStorage.setItem !== "function") return;
+		localStorage.setItem(`${PENDING_MODEL_REMOVALS_PREFIX}${normalizeHostUrl(baseUrl)}`, JSON.stringify(next));
+	} catch {
+		// ignore storage restrictions
+	}
+}
+
+function clearPendingModelRemovals(baseUrl: string): void {
+	try {
+		if (typeof localStorage === "undefined" || typeof localStorage.removeItem !== "function") return;
+		localStorage.removeItem(`${PENDING_MODEL_REMOVALS_PREFIX}${normalizeHostUrl(baseUrl)}`);
+	} catch {
+		// ignore storage restrictions
+	}
+}
+
+function subtractPendingModelRemovals(
+	baseUrl: string,
+	removals: { providers?: readonly string[]; credentialProviders?: readonly string[] },
+): void {
+	const removeProviders = new Set(uniqueNonEmptyStrings(removals.providers));
+	const removeCreds = new Set(uniqueNonEmptyStrings(removals.credentialProviders));
+	if (removeProviders.size === 0 && removeCreds.size === 0) return;
+	const existing = readPendingModelRemovals(baseUrl);
+	const nextProviders = existing.providers.filter(p => !removeProviders.has(p));
+	const nextCreds = existing.credentialProviders.filter(p => !removeCreds.has(p));
+	if (nextProviders.length === 0 && nextCreds.length === 0) {
+		clearPendingModelRemovals(baseUrl);
+		return;
+	}
+	try {
+		if (typeof localStorage === "undefined" || typeof localStorage.setItem !== "function") return;
+		localStorage.setItem(
+			`${PENDING_MODEL_REMOVALS_PREFIX}${normalizeHostUrl(baseUrl)}`,
+			JSON.stringify({ providers: nextProviders, credentialProviders: nextCreds }),
+		);
+	} catch {
+		// ignore storage restrictions
+	}
+}
+
+function isModelSyncInFlightElsewhere(
+	baseUrl: string,
+	hash: string,
+	explicitRemovals: { removedProviders: readonly string[]; removedCredentialProviders: readonly string[] },
+	now = Date.now(),
+): boolean {
+	try {
+		if (typeof localStorage === "undefined" || typeof localStorage.getItem !== "function") return false;
+		const raw = localStorage.getItem(`${MODEL_SYNC_INFLIGHT_PREFIX}${normalizeHostUrl(baseUrl)}`);
+		if (!raw) return false;
+		const parsed = JSON.parse(raw) as {
+			hash?: unknown;
+			at?: unknown;
+			removedProviders?: unknown;
+			removedCredentialProviders?: unknown;
+		};
+		if (typeof parsed.hash !== "string" || typeof parsed.at !== "number") return false;
+		if (parsed.hash !== hash || now - parsed.at < 0 || now - parsed.at >= MODEL_SYNC_INFLIGHT_TTL_MS) {
+			return false;
+		}
+		const inFlightProviders = new Set(
+			uniqueNonEmptyStrings(parsed.removedProviders as readonly unknown[] | undefined),
+		);
+		const inFlightCreds = new Set(
+			uniqueNonEmptyStrings(parsed.removedCredentialProviders as readonly unknown[] | undefined),
+		);
+		for (const provider of explicitRemovals.removedProviders) {
+			if (!inFlightProviders.has(provider)) return false;
+		}
+		for (const cred of explicitRemovals.removedCredentialProviders) {
+			if (!inFlightCreds.has(cred)) return false;
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function writeModelSyncInFlight(
+	baseUrl: string,
+	hash: string,
+	removals: { removedProviders: readonly string[]; removedCredentialProviders: readonly string[] },
+	at = Date.now(),
+): void {
+	try {
+		if (typeof localStorage === "undefined" || typeof localStorage.setItem !== "function") return;
+		localStorage.setItem(
+			`${MODEL_SYNC_INFLIGHT_PREFIX}${normalizeHostUrl(baseUrl)}`,
+			JSON.stringify({
+				hash,
+				at,
+				removedProviders: uniqueNonEmptyStrings(removals.removedProviders),
+				removedCredentialProviders: uniqueNonEmptyStrings(removals.removedCredentialProviders),
+			}),
+		);
+	} catch {
+		// ignore storage restrictions
+	}
+}
+
+function clearModelSyncInFlight(baseUrl: string, expectedHash?: string): void {
+	try {
+		if (typeof localStorage === "undefined" || typeof localStorage.removeItem !== "function") return;
+		const key = `${MODEL_SYNC_INFLIGHT_PREFIX}${normalizeHostUrl(baseUrl)}`;
+		if (expectedHash && typeof localStorage.getItem === "function") {
+			const raw = localStorage.getItem(key);
+			if (raw) {
+				const parsed = JSON.parse(raw) as { hash?: unknown };
+				if (typeof parsed.hash === "string" && parsed.hash !== expectedHash) return;
+			}
+		}
+		localStorage.removeItem(key);
+	} catch {
+		// ignore storage restrictions
+	}
+}
+
+interface CoalescedModelSyncWaiter {
+	silent: boolean;
+	resolve: (value: BotModelCatalogSyncResult | null) => void;
+	reject: (error: unknown) => void;
+}
+
+interface CoalescedModelSyncRequest {
+	force: boolean;
+	silent: boolean;
+	removedProviders: string[];
+	removedCredentialProviders: string[];
+	waiters: CoalescedModelSyncWaiter[];
+}
+
+interface ActiveModelSyncFlight {
+	gen: number;
+	connection: BotHostConnection;
+	pendingTrailing: CoalescedModelSyncRequest | null;
+}
+
+let activeModelSyncFlight: ActiveModelSyncFlight | null = null;
+let lastSelfSeedSyncAt = 0;
+let lastSelfSeedSyncUrl = "";
+let lastSelfSeedSyncDeferred = false;
 const MAX_RECONNECT_DELAY_MS = 30_000;
 const BASE_RECONNECT_DELAY_MS = 1000;
 const WS_HANDSHAKE_TIMEOUT_MS = 15_000;
@@ -130,6 +390,8 @@ const ALL_LOCAL_HOST_CAPABILITIES = [
 	"executive-chief",
 	"companion-bridge",
 	"channels",
+	"model-catalog-sync",
+	"autonomy-monitor",
 ];
 
 function guessFileMimeType(filePath: string): string {
@@ -526,11 +788,19 @@ interface LocalBotsExecutiveBridge {
 		patch: UpdateExecutiveSettingsPatch,
 	) => Promise<BotExecutiveSettings | { settings?: BotExecutiveSettings }>;
 	getActivityHealth?: () => Promise<BotActivityHealthItem[] | { health?: BotActivityHealthItem[] }>;
+	getAutonomySnapshot?: (options?: {
+		botId?: string;
+		forceRefresh?: boolean;
+	}) => Promise<BotAutonomySnapshot | { snapshot?: BotAutonomySnapshot }>;
 	listCompanionNodes?: () => Promise<CompanionNodeInfo[] | { nodes?: CompanionNodeInfo[] }>;
 	getCompanionStatus?: () => Promise<CompanionLocalStatus | { status?: CompanionLocalStatus } | null>;
+	getCompanionBridgeStatus?: () => Promise<CompanionLocalStatus | { status?: CompanionLocalStatus } | null>;
 	connectCompanionBridge?: (
 		config: CompanionBridgeConnectConfig,
 	) => Promise<CompanionLocalStatus | { status?: CompanionLocalStatus; ok?: boolean } | void>;
+	disconnectCompanionBridge?: () => Promise<
+		CompanionLocalStatus | { status?: CompanionLocalStatus; ok?: boolean } | void
+	>;
 	syncCompanionNow?: () => Promise<CompanionSyncResult>;
 	getChannelStatuses?: () => Promise<BotChannelStatusItem[] | { channels?: BotChannelStatusItem[] }>;
 	testMessagingChannel?: (config: MessagingChannelTestInput) => Promise<MessagingChannelTestResult>;
@@ -574,7 +844,9 @@ interface BotHostState {
 	memoryRevByScope: Record<string, number>;
 	remoteModels: Array<{ id: string; provider: string; name?: string }>;
 	remoteModelsLoaded: boolean;
+	remoteModelsLoading: boolean;
 	remoteModelsError: string | null;
+	syncingModelCatalog: boolean;
 	groups: BotGroup[];
 	groupSessions: BotGroupSession[];
 	delegations: BotDelegation[];
@@ -636,6 +908,9 @@ interface BotHostState {
 	brainCommits: BotBrainCommit[];
 	executiveSettings: BotExecutiveSettings | null;
 	activityHealth: BotActivityHealthItem[];
+	autonomySnapshot: BotAutonomySnapshot | null;
+	autonomySnapshotLoading: boolean;
+	autonomySnapshotError: string | null;
 	companionNodes: CompanionNodeInfo[];
 	companionLocalStatus: CompanionLocalStatus | null;
 	channelStatuses: BotChannelStatusItem[];
@@ -747,7 +1022,22 @@ interface BotHostState {
 	addMemory: (input: CreateBotMemoryInput) => Promise<BotMemoryItem>;
 	updateMemory: (id: string, patch: UpdateBotMemoryInput) => Promise<BotMemoryItem | null>;
 	deleteMemory: (id: string) => Promise<boolean>;
-	loadRemoteModels: (botId?: string) => Promise<Array<{ id: string; provider: string; name?: string }>>;
+	loadRemoteModels: (
+		botId?: string,
+		options?: { refresh?: boolean },
+	) => Promise<Array<{ id: string; provider: string; name?: string }>>;
+	syncModelCatalogToRemote: (options?: {
+		force?: boolean;
+		removedProviders?: string[];
+		removedCredentialProviders?: string[];
+		silent?: boolean;
+	}) => Promise<BotModelCatalogSyncResult | null>;
+	notifyLocalModelsChanged: (options?: {
+		reason?: string;
+		removedProviders?: string[];
+		removedCredentialProviders?: string[];
+		skipLocalRefresh?: boolean;
+	}) => Promise<void>;
 	searchConnectors: (
 		query?: string,
 		options?: { refresh?: boolean; botId?: string; limit?: number; bootIfNeeded?: boolean; allowSeed?: boolean },
@@ -799,6 +1089,7 @@ interface BotHostState {
 			name?: string;
 			replaceSavedHostId?: string;
 			clearFields?: SavedHostClearableField[];
+			connectAfterDeploy?: boolean;
 		},
 	) => Promise<RemoteDeployResult>;
 	cancelRemoteDeploy: () => Promise<void>;
@@ -836,8 +1127,15 @@ interface BotHostState {
 	loadExecutiveSettings: () => Promise<BotExecutiveSettings | null>;
 	updateExecutiveSettings: (patch: UpdateExecutiveSettingsPatch) => Promise<BotExecutiveSettings>;
 	loadActivityHealth: () => Promise<BotActivityHealthItem[]>;
+	loadAutonomySnapshot: (options?: {
+		botId?: string;
+		silent?: boolean;
+		forceRefresh?: boolean;
+	}) => Promise<BotAutonomySnapshot | null>;
 	loadCompanionNodes: () => Promise<CompanionNodeInfo[]>;
+	refreshCompanionLocalStatus: () => Promise<CompanionLocalStatus | null>;
 	connectCompanionBridge: (config: CompanionBridgeConnectConfig) => Promise<CompanionLocalStatus | null>;
+	disconnectCompanionBridge: () => Promise<void>;
 	linkCompanionToSavedHost: (savedHostId: string) => Promise<CompanionLinkResult>;
 	syncCompanionNow: () => Promise<CompanionSyncResult>;
 	loadChannelStatuses: () => Promise<BotChannelStatusItem[]>;
@@ -858,6 +1156,8 @@ let briefingsLoadSeq = 0;
 let openLoopsReqSeq = 0;
 let deferredApprovalsReqSeq = 0;
 let humanRequestsReqSeq = 0;
+let autonomySnapshotReqSeq = 0;
+let autonomySnapshot404ForUrl: string | null = null;
 let connectionAbortController: AbortController | null = null;
 let pendingSwitchAbortController: AbortController | null = null;
 let upgradeAbortController: AbortController | null = null;
@@ -1031,6 +1331,7 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
 }
 
 function emptyTransientHostState() {
+	autonomySnapshot404ForUrl = null;
 	return {
 		hostVersion: null as string | null,
 		hostAppVersion: null as string | null,
@@ -1054,7 +1355,9 @@ function emptyTransientHostState() {
 		memoryRevByScope: {} as Record<string, number>,
 		remoteModels: [] as Array<{ id: string; provider: string; name?: string }>,
 		remoteModelsLoaded: false,
+		remoteModelsLoading: false,
 		remoteModelsError: null as string | null,
+		syncingModelCatalog: false,
 		delegations: [] as BotDelegation[],
 		messages: {} as Record<string, BotMessage[]>,
 		groupMessages: {} as Record<string, BotGroupMessage[]>,
@@ -1107,6 +1410,9 @@ function emptyTransientHostState() {
 		brainCommits: [] as BotBrainCommit[],
 		executiveSettings: null as BotExecutiveSettings | null,
 		activityHealth: [] as BotActivityHealthItem[],
+		autonomySnapshot: null as BotAutonomySnapshot | null,
+		autonomySnapshotLoading: false,
+		autonomySnapshotError: null as string | null,
 		companionNodes: [] as CompanionNodeInfo[],
 		companionLocalStatus: null as CompanionLocalStatus | null,
 		channelStatuses: [] as BotChannelStatusItem[],
@@ -2049,6 +2355,127 @@ function targetKey(target: BotTarget | null): string | null {
 	return `${target.kind}:${target.id}`;
 }
 
+function normalizeCompanionRemoteUrlForMatch(raw?: string | null): string | null {
+	const trimmed = raw?.trim();
+	if (!trimmed) return null;
+	try {
+		const parsed = new URL(trimmed);
+		if (parsed.protocol === "ws:") parsed.protocol = "http:";
+		else if (parsed.protocol === "wss:") parsed.protocol = "https:";
+		parsed.pathname = parsed.pathname.replace(/\/api\/companion-bridge\/?$/i, "").replace(/\/+$/, "");
+		parsed.search = "";
+		parsed.hash = "";
+		return normalizeHostUrl(parsed.toString());
+	} catch {
+		return normalizeHostUrl(trimmed);
+	}
+}
+
+export interface GroupUnreadRuleOptions {
+	latestUserAt?: number | null;
+	groupSessions?: readonly BotGroupSession[];
+	notifiedConcludedSessionIds?: ReadonlySet<string>;
+}
+
+/**
+ * Single source of truth for whether an individual group message counts toward unread.
+ * Shared across live `group.message.created`, `loadGroupMessages`, bootstrap reconciliation,
+ * and unread-divider placement so live counts and post-refresh counts always agree.
+ */
+export function shouldCountGroupMessageUnread(
+	msg: BotGroupMessage,
+	lastReadAt: number | null,
+	options?: GroupUnreadRuleOptions,
+): boolean {
+	if (msg.senderKind !== "bot") return false;
+	if (msg.id.startsWith("optimistic:")) return false;
+	if (isHiddenBotStubMessage(msg)) return false;
+	if (isMidSessionGroupMessage(msg, options?.groupSessions)) return false;
+	if (msg.sessionId && options?.groupSessions?.some(s => s.id === msg.sessionId && s.syncWithOrigin === true)) {
+		return false;
+	}
+	if (msg.stance === "synthesis" && msg.sessionId && options?.notifiedConcludedSessionIds?.has(msg.sessionId)) {
+		return false;
+	}
+	if (typeof lastReadAt === "number" && Number.isFinite(lastReadAt)) {
+		return msg.createdAt > lastReadAt;
+	}
+	const latestUserAt = options?.latestUserAt;
+	if (typeof latestUserAt === "number" && Number.isFinite(latestUserAt) && msg.createdAt <= latestUserAt) {
+		return false;
+	}
+	return true;
+}
+
+export function countGroupUnreadMessages(
+	messages: readonly BotGroupMessage[],
+	lastReadAt: number | null,
+	options?: {
+		groupSessions?: readonly BotGroupSession[];
+		groupId?: string;
+	},
+): number {
+	let latestUserAt: number | null = null;
+	if (lastReadAt === null || !Number.isFinite(lastReadAt)) {
+		for (const msg of messages) {
+			if (msg.senderKind === "user" && !msg.id.startsWith("optimistic:")) {
+				if (latestUserAt === null || msg.createdAt > latestUserAt) {
+					latestUserAt = msg.createdAt;
+				}
+			}
+		}
+	}
+	const effectiveCursor = typeof lastReadAt === "number" && Number.isFinite(lastReadAt) ? lastReadAt : latestUserAt;
+	let count = 0;
+	const countedSessionIds = new Set<string>();
+	for (const msg of messages) {
+		if (
+			!shouldCountGroupMessageUnread(msg, lastReadAt, {
+				latestUserAt,
+				groupSessions: options?.groupSessions,
+			})
+		) {
+			continue;
+		}
+		if (msg.sessionId) {
+			if (countedSessionIds.has(msg.sessionId)) continue;
+			countedSessionIds.add(msg.sessionId);
+		}
+		count += 1;
+	}
+	if (options?.groupSessions && options.groupSessions.length > 0) {
+		const targetGroupId = options.groupId ?? messages[0]?.groupId;
+		for (const session of options.groupSessions) {
+			if (targetGroupId && session.groupId !== targetGroupId) continue;
+			if (session.status !== "concluded" || session.syncWithOrigin) continue;
+			if (countedSessionIds.has(session.id)) continue;
+			const sessionTs = session.endedAt ?? session.startedAt;
+			if (effectiveCursor === null || sessionTs > effectiveCursor) {
+				countedSessionIds.add(session.id);
+				count += 1;
+			}
+		}
+	}
+	return count;
+}
+
+function resolveLatestVisibleGroupMessageMeta(messages: readonly BotGroupMessage[]): {
+	lastMessageAt: number | null;
+	lastPreview: string | null;
+} {
+	let lastMessageAt: number | null = null;
+	let lastPreview: string | null = null;
+	for (let i = messages.length - 1; i >= 0; i -= 1) {
+		const msg = messages[i];
+		if (!msg || msg.id.startsWith("optimistic:") || isHiddenBotStubMessage(msg)) continue;
+		if (lastMessageAt === null || msg.createdAt > lastMessageAt) {
+			lastMessageAt = msg.createdAt;
+			lastPreview = summarizeBotMessagePreview(msg);
+		}
+	}
+	return { lastMessageAt, lastPreview };
+}
+
 function isTargetActivelyViewed(activeTarget: BotTarget | null, key: string): boolean {
 	const ui = useUiStore.getState();
 	if (!ui.botsOpen) return false;
@@ -2253,6 +2680,12 @@ function applyBootstrapSnapshot(
 	for (const [key, summary] of Object.entries(data.targetSummaries ?? {})) {
 		if (isValidKey(key)) nextSummaries[key] = summary;
 	}
+	const nextGroupSessions = sortAndCapGroupSessions(data.groupSessions ?? []);
+	for (const session of nextGroupSessions) {
+		if (session.status === "concluded") {
+			markNotifiedConcludedSession(session.id);
+		}
+	}
 	const hasServerSummaries = data.targetSummaries !== undefined;
 	const nextUnread: Record<string, number> = {};
 	if (!hasServerSummaries) {
@@ -2268,20 +2701,61 @@ function applyBootstrapSnapshot(
 		}
 	} else {
 		for (const [key, summary] of Object.entries(nextSummaries)) {
-			if (summary.unreadCount > 0 && !isArchivedGroupKey(key) && !isTargetActivelyViewed(nextActiveTarget, key)) {
+			if (isArchivedGroupKey(key) || isTargetActivelyViewed(nextActiveTarget, key)) {
+				if (summary.unreadCount > 0) {
+					nextSummaries[key] = { ...summary, unreadCount: 0 };
+				}
+				continue;
+			}
+			if (summary.unreadCount > 0) {
 				nextUnread[key] = summary.unreadCount;
 			}
+		}
+	}
+	// Reconcile group unread counts via the unified message rule whenever the full unread window is already loaded.
+	const perGroupLimit = Math.max(
+		1,
+		Math.min(GROUP_MESSAGE_PAGE_SIZE, Math.ceil(GROUP_MESSAGE_PAGE_SIZE / Math.max(1, groups.length))),
+	);
+	for (const group of groups) {
+		const key = `group:${group.id}`;
+		if (group.archived || isTargetActivelyViewed(nextActiveTarget, key)) {
+			delete nextUnread[key];
+			if (nextSummaries[key] && nextSummaries[key].unreadCount > 0) {
+				nextSummaries[key] = { ...nextSummaries[key], unreadCount: 0 };
+			}
+			continue;
+		}
+		const groupMsgs = mergedGroupMessages[group.id];
+		const hasBootstrapMsgs = Boolean(incomingGroupMessages[group.id]?.length);
+		const hasLoadedMsgs = Boolean(
+			groupMsgs && groupMsgs.length > 0 && (hasBootstrapMsgs || state.groupMessagesLoaded[group.id]),
+		);
+		if (!hasLoadedMsgs || !groupMsgs) continue;
+		const summary = nextSummaries[key] ?? state.targetSummaries[key];
+		const lastReadAt = summary?.lastReadAt ?? null;
+		const oldestLoaded = groupMsgs[0]?.createdAt ?? Number.POSITIVE_INFINITY;
+		const coversUnreadWindow =
+			(lastReadAt !== null && oldestLoaded <= lastReadAt) ||
+			state.hasMoreGroupMessages[group.id] === false ||
+			(Array.isArray(data.groupMessages) && (incomingGroupMessages[group.id]?.length ?? 0) < perGroupLimit);
+		if (!coversUnreadWindow) continue;
+		const reconciledUnread = countGroupUnreadMessages(groupMsgs, lastReadAt, {
+			groupSessions: nextGroupSessions,
+			groupId: group.id,
+		});
+		if (reconciledUnread > 0) {
+			nextUnread[key] = reconciledUnread;
+		} else {
+			delete nextUnread[key];
+		}
+		if (nextSummaries[key]) {
+			nextSummaries[key] = { ...nextSummaries[key], unreadCount: reconciledUnread };
 		}
 	}
 	const nextFailedAttention: Record<string, string> = {};
 	for (const [key, runId] of Object.entries(state.failedAttention)) {
 		if (isValidKey(key) && !isArchivedGroupKey(key)) nextFailedAttention[key] = runId;
-	}
-	const nextGroupSessions = sortAndCapGroupSessions(data.groupSessions ?? []);
-	for (const session of nextGroupSessions) {
-		if (session.status === "concluded") {
-			markNotifiedConcludedSession(session.id);
-		}
 	}
 	const nextRuns = data.runs ?? [];
 	const runningDmBots = new Set(nextRuns.filter(r => r.state === "running" && !r.groupId).map(r => r.botId));
@@ -3755,6 +4229,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					!notifiedConcludedSessionIds.has(event.session.id);
 				let shouldNotifyConcluded = false;
 				let shouldPersistRead = false;
+				let persistReadTs = event.session.endedAt ?? Date.now();
 				const groupKey = `group:${event.session.groupId}`;
 				const originKey = event.session.initiatedByBotId ? `bot:${event.session.initiatedByBotId}` : null;
 				set(state => {
@@ -3762,21 +4237,43 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const viewingGroup = isTargetActivelyViewed(state.activeTarget, groupKey);
 					const viewingOrigin = Boolean(originKey && isTargetActivelyViewed(state.activeTarget, originKey));
 					const group = state.groups.find(g => g.id === event.session.groupId);
+					const isArchived = Boolean(group?.archived);
+					const prevSummary = state.targetSummaries[groupKey];
 					const nextUnread = { ...state.unreadCounts };
+					let nextSummaries = state.targetSummaries;
 					if (event.session.status === "concluded") {
 						if (event.session.syncWithOrigin) {
 							if (group?.kind === "mission" && viewingOrigin) {
 								delete nextUnread[groupKey];
 								shouldPersistRead = true;
+								const sessionEndTs = event.session.endedAt ?? Date.now();
+								persistReadTs = Math.max(prevSummary?.lastReadAt ?? 0, sessionEndTs);
+								nextSummaries = {
+									...state.targetSummaries,
+									[groupKey]: {
+										lastMessageAt: prevSummary?.lastMessageAt ?? sessionEndTs,
+										lastPreview: prevSummary?.lastPreview ?? null,
+										unreadCount: 0,
+										lastReadAt: persistReadTs,
+									},
+								};
 							}
-						} else if (transitionedFromRunning && !viewingGroup && !viewingOrigin) {
-							nextUnread[groupKey] = (nextUnread[groupKey] ?? 0) + 1;
+						} else if (transitionedFromRunning && !isArchived && !viewingGroup && !viewingOrigin) {
+							const nextCount = (nextUnread[groupKey] ?? 0) + 1;
+							nextUnread[groupKey] = nextCount;
 							shouldNotifyConcluded = true;
+							if (prevSummary) {
+								nextSummaries = {
+									...state.targetSummaries,
+									[groupKey]: { ...prevSummary, unreadCount: nextCount },
+								};
+							}
 						}
 					}
 					return {
 						groupSessions: nextGroupSessions,
 						unreadCounts: nextUnread,
+						...(nextSummaries !== state.targetSummaries ? { targetSummaries: nextSummaries } : {}),
 					};
 				});
 				if (event.session.status === "concluded") {
@@ -3794,17 +4291,15 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						dedupeKey: `group-session:${event.session.id}`,
 					});
 				} else if (shouldPersistRead) {
-					persistMarkRead(groupKey, event.session.endedAt ?? Date.now());
+					persistMarkRead(groupKey, persistReadTs);
 				}
 				break;
 			}
 			case "group.message.created": {
 				let shouldNotify = false;
+				let persistReadAt: number | null = null;
 				const preview = summarizeBotMessagePreview(event.message);
 				const hiddenStub = isHiddenBotStubMessage(event.message);
-				const alreadyNotifiedSynthesis =
-					event.message.stance === "synthesis" &&
-					Boolean(event.message.sessionId && notifiedConcludedSessionIds.has(event.message.sessionId));
 				set(state => {
 					const current = state.groupMessages[event.message.groupId] ?? [];
 					const alreadyExists = current.some(msg => msg.id === event.message.id);
@@ -3848,25 +4343,54 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					}
 					const key = `group:${event.message.groupId}`;
 					const activelyViewed = isTargetActivelyViewed(state.activeTarget, key);
-					const midSession = isMidSessionGroupMessage(event.message, state.groupSessions);
+					const isArchived = Boolean(state.groups.find(g => g.id === event.message.groupId)?.archived);
+					const prevSummary = state.targetSummaries[key];
+					const prevLastReadAt = prevSummary?.lastReadAt ?? null;
+					let latestUserAt: number | null = null;
+					if (prevLastReadAt === null) {
+						for (const msg of current) {
+							if (msg.senderKind === "user" && !msg.id.startsWith("optimistic:")) {
+								if (latestUserAt === null || msg.createdAt > latestUserAt) {
+									latestUserAt = msg.createdAt;
+								}
+							}
+						}
+					}
 					const nextUnread = { ...state.unreadCounts };
 					const nextFailedAttention = { ...state.failedAttention };
 					const nextSummaries = { ...state.targetSummaries };
-					if (!hiddenStub) {
-						const prevSummary = state.targetSummaries[key];
-						nextSummaries[key] = {
-							lastMessageAt: Math.max(prevSummary?.lastMessageAt ?? 0, event.message.createdAt),
-							lastPreview: preview ?? prevSummary?.lastPreview ?? null,
-							unreadCount: prevSummary?.unreadCount ?? 0,
-							lastReadAt: activelyViewed ? event.message.createdAt : (prevSummary?.lastReadAt ?? null),
-						};
-					}
-					if (event.message.senderKind === "bot" && !alreadyExists && !hiddenStub) {
+					const nextReadAt = activelyViewed
+						? Math.max(prevLastReadAt ?? 0, event.message.createdAt)
+						: prevLastReadAt;
+					if (activelyViewed) {
+						delete nextUnread[key];
+						if (event.message.senderKind === "bot" && !hiddenStub && nextReadAt !== null) {
+							persistReadAt = nextReadAt;
+						}
+					} else if (event.message.senderKind === "bot" && !alreadyExists && !hiddenStub) {
 						delete nextFailedAttention[key];
-						if (!midSession && !alreadyNotifiedSynthesis && !activelyViewed) {
+						if (
+							!isArchived &&
+							shouldCountGroupMessageUnread(event.message, prevLastReadAt, {
+								latestUserAt,
+								groupSessions: state.groupSessions,
+								notifiedConcludedSessionIds,
+							})
+						) {
 							nextUnread[key] = (nextUnread[key] ?? 0) + 1;
 							shouldNotify = true;
 						}
+					}
+					if (activelyViewed && event.message.senderKind === "bot" && !alreadyExists && !hiddenStub) {
+						delete nextFailedAttention[key];
+					}
+					if (!hiddenStub) {
+						nextSummaries[key] = {
+							lastMessageAt: Math.max(prevSummary?.lastMessageAt ?? 0, event.message.createdAt),
+							lastPreview: preview ?? prevSummary?.lastPreview ?? null,
+							unreadCount: activelyViewed || isArchived ? 0 : (nextUnread[key] ?? 0),
+							lastReadAt: nextReadAt,
+						};
 					}
 					const reconciled =
 						event.message.senderKind === "user" && event.message.clientMessageId
@@ -3946,12 +4470,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							pendingGroupNotifyTimers.set(groupId, entry);
 						}
 					}
-				} else if (
-					event.message.senderKind === "bot" &&
-					!hiddenStub &&
-					isTargetActivelyViewed(get().activeTarget, `group:${event.message.groupId}`)
-				) {
-					persistMarkRead(`group:${event.message.groupId}`, event.message.createdAt);
+				} else if (persistReadAt !== null) {
+					persistMarkRead(`group:${event.message.groupId}`, persistReadAt);
 				}
 				break;
 			}
@@ -3966,6 +4486,27 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						},
 					};
 				});
+				break;
+			}
+			case "models.updated": {
+				const st = get();
+				if (isRemoteTransport(st) && st.connectionState === "connected") {
+					const connUrl = st.connection ? normalizeHostUrl(st.connection.baseUrl) : "";
+					const isRecentSelfSeedSync =
+						event.reason === "seed-sync" &&
+						(st.syncingModelCatalog ||
+							(connUrl !== "" &&
+								lastSelfSeedSyncUrl === connUrl &&
+								Date.now() - lastSelfSeedSyncAt < 3_000 &&
+								(st.remoteModelsLoaded || lastSelfSeedSyncDeferred)));
+					if (isRecentSelfSeedSync) {
+						break;
+					}
+					set({ remoteModelsLoaded: false, remoteModelsError: null });
+					void get()
+						.loadRemoteModels(undefined, { refresh: true })
+						.catch(() => undefined);
+				}
 				break;
 			}
 			case "connectors.updated": {
@@ -4164,7 +4705,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		memoryRevByScope: {},
 		remoteModels: [],
 		remoteModelsLoaded: false,
+		remoteModelsLoading: false,
 		remoteModelsError: null,
+		syncingModelCatalog: false,
 		groups: [],
 		groupSessions: [],
 		delegations: [],
@@ -4224,6 +4767,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		brainCommits: [],
 		executiveSettings: null,
 		activityHealth: [],
+		autonomySnapshot: null,
+		autonomySnapshotLoading: false,
+		autonomySnapshotError: null,
 		companionNodes: [],
 		companionLocalStatus: null,
 		channelStatuses: [],
@@ -4347,6 +4893,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 
 		switchHostMode: async mode => {
 			const switchGen = ++modeSwitchGeneration;
+			lastSelfSeedSyncAt = 0;
+			lastSelfSeedSyncUrl = "";
+			lastSelfSeedSyncDeferred = false;
 			const deployResetPatch = cancelActiveDeployForHostSwitch(get().remoteDeploying);
 			abortInFlightConnectionOps();
 			writePreferredMode(mode);
@@ -4759,6 +5308,18 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			const store = typeof window !== "undefined" ? window.omp?.botHost : undefined;
 			if (!store?.removeSavedHost) return;
 			const target = get().savedRemoteHosts.find(h => h.id === id);
+			let companionRemoteUrl = get().companionLocalStatus?.remoteUrl ?? null;
+			if (!companionRemoteUrl) {
+				const bridge = getLocalBotsBridge();
+				const statusReader = bridge?.getCompanionStatus ?? bridge?.getCompanionBridgeStatus;
+				if (typeof statusReader === "function") {
+					try {
+						companionRemoteUrl = unwrapCompanionLocalStatus(await statusReader())?.remoteUrl ?? null;
+					} catch {
+						companionRemoteUrl = null;
+					}
+				}
+			}
 			const remaining = await store.removeSavedHost(id);
 			set({ savedRemoteHosts: remaining });
 			if (get().switchingHostId === id) {
@@ -4767,13 +5328,28 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			if (get().remoteUpgradingHostId === id) {
 				get().cancelRemoteUpgrade();
 			}
+			const normalizedCompanionUrl = normalizeCompanionRemoteUrlForMatch(companionRemoteUrl);
+			if (target && normalizedCompanionUrl && matchesSavedRemoteHost(target, normalizedCompanionUrl)) {
+				await get()
+					.disconnectCompanionBridge()
+					.catch(() => undefined);
+			}
 			if (target && matchesSavedRemoteHost(target, get().connection?.baseUrl)) {
 				get().disconnect();
 			}
 		},
 
 		disconnect: () => {
+			const prevConnection = get().connection;
+			const prevSavedHost = prevConnection
+				? findMatchingSavedRemoteHost(get().savedRemoteHosts, prevConnection.baseUrl)
+				: undefined;
+			const prevCompanionUrl = get().companionLocalStatus?.remoteUrl ?? null;
 			modeSwitchGeneration += 1;
+			const disconnectGen = modeSwitchGeneration;
+			lastSelfSeedSyncAt = 0;
+			lastSelfSeedSyncUrl = "";
+			lastSelfSeedSyncDeferred = false;
 			const deployResetPatch = cancelActiveDeployForHostSwitch(get().remoteDeploying);
 			abortInFlightConnectionOps();
 			closeSocket();
@@ -4799,6 +5375,41 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				error: null,
 				restoreAttempted: false,
 			});
+			if (prevConnection) {
+				const prevNormalizedConnUrl = normalizeCompanionRemoteUrlForMatch(prevConnection.baseUrl);
+				const companionMatchesDisconnectedHost = (companionUrl: string | null): boolean => {
+					const normalizedCompanionUrl = normalizeCompanionRemoteUrlForMatch(companionUrl);
+					if (!normalizedCompanionUrl) return false;
+					if (prevNormalizedConnUrl && normalizedCompanionUrl === prevNormalizedConnUrl) return true;
+					if (prevSavedHost && matchesSavedRemoteHost(prevSavedHost, normalizedCompanionUrl)) return true;
+					return false;
+				};
+				if (prevCompanionUrl) {
+					if (companionMatchesDisconnectedHost(prevCompanionUrl)) {
+						void get()
+							.disconnectCompanionBridge()
+							.catch(() => undefined);
+					}
+				} else {
+					const bridge = getLocalBotsBridge();
+					const statusReader = bridge?.getCompanionStatus ?? bridge?.getCompanionBridgeStatus;
+					if (typeof statusReader === "function") {
+						void (async () => {
+							try {
+								const liveCompanionUrl = unwrapCompanionLocalStatus(await statusReader())?.remoteUrl ?? null;
+								if (disconnectGen !== modeSwitchGeneration) return;
+								if (companionMatchesDisconnectedHost(liveCompanionUrl)) {
+									await get()
+										.disconnectCompanionBridge()
+										.catch(() => undefined);
+								}
+							} catch {
+								// best-effort companion status probe on disconnect
+							}
+						})();
+					}
+				}
+			}
 		},
 
 		sync: async () => {
@@ -4907,6 +5518,17 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					} else if (target?.kind === "group") {
 						await get().loadGroupMessages(target.id);
 					}
+					if (
+						gen === modeSwitchGeneration &&
+						get().connection === connection &&
+						get().hasHostCapability("model-catalog-sync") &&
+						typeof window !== "undefined" &&
+						typeof window.omp?.bots?.exportModelAuthSeed === "function"
+					) {
+						void get()
+							.syncModelCatalogToRemote({ silent: true })
+							.catch(() => undefined);
+					}
 				} catch (error) {
 					if (gen !== modeSwitchGeneration) return;
 					set({ error: error instanceof Error ? error.message : String(error) });
@@ -4952,6 +5574,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			if (normalizedTarget?.kind === "group") {
 				clearPendingGroupNotifyTimer(normalizedTarget.id);
 			}
+			let persistedReadAt: number | undefined;
 			set(state => {
 				const nextUnread = { ...state.unreadCounts };
 				const nextFailed = { ...state.failedAttention };
@@ -4982,12 +5605,17 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 										: list[Math.max(0, list.length - effectiveUnreadCount)];
 								if (firstUnread) nextDividers[key] = firstUnread.id;
 							} else {
-								const list = (state.groupMessages[normalizedTarget.id] ?? []).filter(
-									m => m.senderKind === "bot" && !isHiddenBotStubMessage(m),
+								const allGroupMsgs = state.groupMessages[normalizedTarget.id] ?? [];
+								const list = allGroupMsgs.filter(m =>
+									shouldCountGroupMessageUnread(m, null, { groupSessions: state.groupSessions }),
 								);
 								const firstUnread =
 									effectiveReadAt !== null
-										? list.find(m => m.createdAt > effectiveReadAt)
+										? list.find(m =>
+												shouldCountGroupMessageUnread(m, effectiveReadAt, {
+													groupSessions: state.groupSessions,
+												}),
+											)
 										: list[Math.max(0, list.length - effectiveUnreadCount)];
 								if (firstUnread) nextDividers[key] = firstUnread.id;
 							}
@@ -5004,6 +5632,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							? (state.messages[normalizedTarget.id]?.at(-1)?.createdAt ?? summary?.lastMessageAt ?? 0)
 							: (state.groupMessages[normalizedTarget.id]?.at(-1)?.createdAt ?? summary?.lastMessageAt ?? 0);
 					const nextReadAt = Math.max(summary?.lastReadAt ?? 0, latestKnownTs, Date.now());
+					persistedReadAt = nextReadAt;
 					nextSummaries[key] = {
 						lastMessageAt: summary?.lastMessageAt ?? (latestKnownTs || null),
 						lastPreview: summary?.lastPreview ?? null,
@@ -5020,7 +5649,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					targetSummaries: nextSummaries,
 				};
 			});
-			if (key) persistMarkRead(key);
+			if (key) persistMarkRead(key, persistedReadAt);
 			if (normalizedTarget?.kind === "bot") {
 				void get().loadMessages(normalizedTarget.id);
 				void get()
@@ -5034,17 +5663,29 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		clearActiveUnread: () => {
 			const activeTarget = get().activeTarget;
 			const key = targetKey(activeTarget);
-			if (!key) return;
-			if (activeTarget?.kind === "group") {
+			if (!key || !activeTarget) return;
+			if (activeTarget.kind === "group") {
 				clearPendingGroupNotifyTimer(activeTarget.id);
 			}
-			persistMarkRead(key);
+			let persistedReadAt: number | undefined;
 			set(state => {
 				const summary = state.targetSummaries[key];
 				const hadBadge = key in state.unreadCounts || key in state.failedAttention;
-				const nextReadAt = Math.max(summary?.lastReadAt ?? 0, summary?.lastMessageAt ?? 0, Date.now());
+				const latestLoadedTs =
+					activeTarget.kind === "bot"
+						? (state.messages[activeTarget.id]?.at(-1)?.createdAt ?? 0)
+						: (state.groupMessages[activeTarget.id]?.at(-1)?.createdAt ?? 0);
+				const nextReadAt = Math.max(
+					summary?.lastReadAt ?? 0,
+					summary?.lastMessageAt ?? 0,
+					latestLoadedTs,
+					Date.now(),
+				);
+				persistedReadAt = nextReadAt;
 				const summaryNeedsUpdate = Boolean(
-					summary && (summary.unreadCount > 0 || (summary.lastReadAt ?? 0) < nextReadAt),
+					summary
+						? summary.unreadCount > 0 || (summary.lastReadAt ?? 0) < nextReadAt
+						: latestLoadedTs > 0 || hadBadge,
 				);
 				if (!hadBadge && !summaryNeedsUpdate) return {};
 				const nextUnread = { ...state.unreadCounts };
@@ -5054,16 +5695,22 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				return {
 					unreadCounts: nextUnread,
 					failedAttention: nextFailed,
-					...(summaryNeedsUpdate && summary
+					...(summaryNeedsUpdate
 						? {
 								targetSummaries: {
 									...state.targetSummaries,
-									[key]: { ...summary, unreadCount: 0, lastReadAt: nextReadAt },
+									[key]: {
+										lastMessageAt: summary?.lastMessageAt ?? (latestLoadedTs || null),
+										lastPreview: summary?.lastPreview ?? null,
+										unreadCount: 0,
+										lastReadAt: nextReadAt,
+									},
 								},
 							}
 						: {}),
 				};
 			});
+			persistMarkRead(key, persistedReadAt);
 		},
 
 		setTargetDraft: (key, patch) => {
@@ -5836,22 +6483,92 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			const isActiveGroup = get().activeTarget?.kind === "group" && get().activeTarget?.id === groupId;
 			const pending = isActiveGroup ? pendingUnreadDividerByTarget.get(key) : undefined;
 			let applied = false;
+			let persistReadAt: number | null = null;
 			set(state => {
-				if (!state.groups.some(g => g.id === groupId)) return state;
+				const group = state.groups.find(g => g.id === groupId);
+				if (!group) return state;
 				applied = true;
 				const merged = mergeGroupMessages(state.groupMessages[groupId] ?? [], incoming);
 				let nextDividers = state.unreadDividerMessageIdByTarget;
 				if (pending && isActiveGroup) {
-					const list = merged.filter(m => m.senderKind === "bot" && !isHiddenBotStubMessage(m));
+					const list = merged.filter(m =>
+						shouldCountGroupMessageUnread(m, null, { groupSessions: state.groupSessions }),
+					);
 					const firstUnread =
 						pending.lastReadAt !== null
-							? list.find(m => m.createdAt > pending.lastReadAt!)
+							? list.find(m =>
+									shouldCountGroupMessageUnread(m, pending.lastReadAt, {
+										groupSessions: state.groupSessions,
+									}),
+								)
 							: list[Math.max(0, list.length - pending.unreadCount)];
 					if (firstUnread) {
 						nextDividers = { ...state.unreadDividerMessageIdByTarget, [key]: firstUnread.id };
 					}
 				}
 				const prevHasMore = state.hasMoreGroupMessages[groupId];
+				const nextHasMore = prevHasMore === false ? false : incoming.length >= GROUP_MESSAGE_PAGE_SIZE;
+				const activelyViewed = isTargetActivelyViewed(state.activeTarget, key);
+				const isArchived = Boolean(group.archived);
+				const prevSummary = state.targetSummaries[key];
+				const prevLastReadAt = prevSummary?.lastReadAt ?? null;
+				const latestMeta = resolveLatestVisibleGroupMessageMeta(merged);
+				const nextUnread = { ...state.unreadCounts };
+				const nextSummaries = { ...state.targetSummaries };
+				if (activelyViewed) {
+					const hadUnread = (state.unreadCounts[key] ?? 0) > 0 || (prevSummary?.unreadCount ?? 0) > 0;
+					delete nextUnread[key];
+					const candidateReadAt = latestMeta.lastMessageAt ?? prevLastReadAt;
+					const nextReadAt =
+						candidateReadAt !== null ? Math.max(prevLastReadAt ?? 0, candidateReadAt) : prevLastReadAt;
+					if (nextReadAt !== null && (hadUnread || prevLastReadAt === null || nextReadAt > prevLastReadAt)) {
+						persistReadAt = nextReadAt;
+					}
+					if (latestMeta.lastMessageAt !== null || prevSummary) {
+						nextSummaries[key] = {
+							lastMessageAt: Math.max(prevSummary?.lastMessageAt ?? 0, latestMeta.lastMessageAt ?? 0) || null,
+							lastPreview:
+								latestMeta.lastMessageAt !== null &&
+								latestMeta.lastMessageAt >= (prevSummary?.lastMessageAt ?? 0)
+									? (latestMeta.lastPreview ?? prevSummary?.lastPreview ?? null)
+									: (prevSummary?.lastPreview ?? latestMeta.lastPreview ?? null),
+							unreadCount: 0,
+							lastReadAt: nextReadAt,
+						};
+					}
+				} else if (isArchived) {
+					delete nextUnread[key];
+					if (prevSummary && prevSummary.unreadCount > 0) {
+						nextSummaries[key] = { ...prevSummary, unreadCount: 0 };
+					}
+				} else {
+					const reconciledUnread = countGroupUnreadMessages(merged, prevLastReadAt, {
+						groupSessions: state.groupSessions,
+						groupId,
+					});
+					const oldestLoaded = merged[0]?.createdAt ?? Number.POSITIVE_INFINITY;
+					const coversUnreadWindow = !nextHasMore || (prevLastReadAt !== null && oldestLoaded <= prevLastReadAt);
+					const effectiveUnread = coversUnreadWindow
+						? reconciledUnread
+						: Math.max(state.unreadCounts[key] ?? 0, reconciledUnread);
+					if (effectiveUnread > 0) {
+						nextUnread[key] = effectiveUnread;
+					} else {
+						delete nextUnread[key];
+					}
+					if (latestMeta.lastMessageAt !== null || prevSummary) {
+						nextSummaries[key] = {
+							lastMessageAt: Math.max(prevSummary?.lastMessageAt ?? 0, latestMeta.lastMessageAt ?? 0) || null,
+							lastPreview:
+								latestMeta.lastMessageAt !== null &&
+								latestMeta.lastMessageAt >= (prevSummary?.lastMessageAt ?? 0)
+									? (latestMeta.lastPreview ?? prevSummary?.lastPreview ?? null)
+									: (prevSummary?.lastPreview ?? latestMeta.lastPreview ?? null),
+							unreadCount: effectiveUnread,
+							lastReadAt: prevLastReadAt,
+						};
+					}
+				}
 				const reconciled = reconcileUncertainSendsByIds(
 					state,
 					key,
@@ -5870,8 +6587,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					},
 					hasMoreGroupMessages: {
 						...state.hasMoreGroupMessages,
-						[groupId]: prevHasMore === false ? false : incoming.length >= GROUP_MESSAGE_PAGE_SIZE,
+						[groupId]: nextHasMore,
 					},
+					unreadCounts: nextUnread,
+					targetSummaries: nextSummaries,
 					unreadDividerMessageIdByTarget: nextDividers,
 					...(reconciled.uncertainSendsByTarget
 						? { uncertainSendsByTarget: reconciled.uncertainSendsByTarget }
@@ -5884,6 +6603,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			if (applied) {
 				failedMessageLoadTargets.delete(key);
 				if (pending) pendingUnreadDividerByTarget.delete(key);
+				if (persistReadAt !== null) persistMarkRead(key, persistReadAt);
 			}
 		},
 
@@ -6642,15 +7362,18 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			return true;
 		},
 
-		loadRemoteModels: async botId => {
+		loadRemoteModels: async (botId, options) => {
 			if (!isRemoteTransport(get())) return [];
 			const gen = modeSwitchGeneration;
 			const reqSeq = ++remoteModelsReqSeq;
 			const connection = get().connection;
 			if (!connection) return [];
-			set({ remoteModelsError: null });
+			set({ remoteModelsLoading: true, remoteModelsError: null });
 			try {
-				const qs = botId ? `?botId=${encodeURIComponent(botId)}` : "";
+				const params = new URLSearchParams();
+				if (botId) params.set("botId", botId);
+				if (options?.refresh) params.set("refresh", "1");
+				const qs = params.size > 0 ? `?${params.toString()}` : "";
 				const res = await apiRequest<{ models: Array<{ id: string; provider: string; name?: string }> }>(
 					connection,
 					`/api/models${qs}`,
@@ -6660,15 +7383,395 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					return get().remoteModels;
 				}
 				const models = Array.isArray(res.models) ? res.models : [];
-				set({ remoteModels: models, remoteModelsLoaded: true, remoteModelsError: null });
+				set({
+					remoteModels: models,
+					remoteModelsLoaded: true,
+					remoteModelsLoading: false,
+					remoteModelsError: null,
+				});
 				return models;
 			} catch (error) {
 				if (gen !== modeSwitchGeneration || reqSeq !== remoteModelsReqSeq || get().connection !== connection) {
 					return get().remoteModels;
 				}
 				const msg = error instanceof Error ? error.message : String(error);
-				set({ remoteModelsLoaded: true, remoteModelsError: msg });
+				set({ remoteModelsLoaded: true, remoteModelsLoading: false, remoteModelsError: msg });
 				return get().remoteModels;
+			}
+		},
+
+		syncModelCatalogToRemote: async options => {
+			const state = get();
+			if (!isRemoteTransport(state) || !state.connection || state.connectionState !== "connected") {
+				return null;
+			}
+			const bridge = getLocalBotsBridge();
+			const exportFn = bridge?.exportModelAuthSeed;
+			if (typeof exportFn !== "function") {
+				if (!options?.silent) throw new Error(translate("bots.migration.desktopOnly"));
+				return null;
+			}
+			if (!state.hasHostCapability("model-catalog-sync")) {
+				if (!options?.silent) throw new Error(translate("bots.modelSync.hostUnsupported"));
+				return null;
+			}
+			const explicitRemovedProviders = uniqueNonEmptyStrings(options?.removedProviders);
+			const explicitRemovedCredentialProviders = uniqueNonEmptyStrings(options?.removedCredentialProviders);
+			const gen = modeSwitchGeneration;
+			const connection = state.connection;
+			const callerSilent = Boolean(options?.silent);
+			const callerForce = Boolean(options?.force);
+
+			if (
+				activeModelSyncFlight &&
+				activeModelSyncFlight.gen === gen &&
+				activeModelSyncFlight.connection === connection
+			) {
+				const { promise, resolve, reject } = Promise.withResolvers<BotModelCatalogSyncResult | null>();
+				const waiter: CoalescedModelSyncWaiter = { silent: callerSilent, resolve, reject };
+				if (!activeModelSyncFlight.pendingTrailing) {
+					activeModelSyncFlight.pendingTrailing = {
+						force: callerForce,
+						silent: callerSilent,
+						removedProviders: explicitRemovedProviders,
+						removedCredentialProviders: explicitRemovedCredentialProviders,
+						waiters: [waiter],
+					};
+				} else {
+					const slot = activeModelSyncFlight.pendingTrailing;
+					slot.force = slot.force || callerForce;
+					slot.silent = slot.silent && callerSilent;
+					slot.removedProviders = uniqueNonEmptyStrings([...slot.removedProviders, ...explicitRemovedProviders]);
+					slot.removedCredentialProviders = uniqueNonEmptyStrings([
+						...slot.removedCredentialProviders,
+						...explicitRemovedCredentialProviders,
+					]);
+					slot.waiters.push(waiter);
+				}
+				return promise;
+			}
+
+			const { promise, resolve, reject } = Promise.withResolvers<BotModelCatalogSyncResult | null>();
+			const flight: ActiveModelSyncFlight = {
+				gen,
+				connection,
+				pendingTrailing: null,
+			};
+			activeModelSyncFlight = flight;
+			set({ syncingModelCatalog: true });
+
+			const runSinglePass = async (req: CoalescedModelSyncRequest): Promise<BotModelCatalogSyncResult | null> => {
+				let wroteInFlightStamp = false;
+				let exportedHashForCleanup: string | undefined;
+				try {
+					const exported = await exportFn();
+					if (gen !== modeSwitchGeneration || get().connection !== connection) return null;
+					const pending = readPendingModelRemovals(connection.baseUrl);
+					const prevManifest = readStoredModelSyncManifest(connection.baseUrl);
+					const prevHash = prevManifest?.hash ?? readStoredModelSyncHash(connection.baseUrl);
+					const sealedSet = new Set(uniqueNonEmptyStrings(exported.skippedSealedProviders));
+					const explicitRemovedCredSet = new Set(req.removedCredentialProviders);
+
+					const currentCustomProviders = Array.isArray(exported.customProviders)
+						? uniqueNonEmptyStrings(exported.customProviders)
+						: undefined;
+					const currentCredentialProviders = Array.isArray(exported.credentialProviders)
+						? uniqueNonEmptyStrings(exported.credentialProviders)
+						: undefined;
+					const currentAuthJsonProviders = Array.isArray(exported.authJsonProviders)
+						? uniqueNonEmptyStrings(exported.authJsonProviders)
+						: undefined;
+
+					const inferredRemovedProviders =
+						prevManifest && currentCustomProviders !== undefined
+							? prevManifest.customProviders.filter(p => !currentCustomProviders.includes(p))
+							: [];
+					const inferredRemovedCreds =
+						prevManifest && currentCredentialProviders !== undefined
+							? prevManifest.credentialProviders.filter(
+									p => !currentCredentialProviders.includes(p) && !sealedSet.has(p),
+								)
+							: [];
+					const inferredRemovedAuthJson =
+						prevManifest && currentAuthJsonProviders !== undefined
+							? prevManifest.authJsonProviders.filter(p => !currentAuthJsonProviders.includes(p))
+							: [];
+
+					const removedProviders = uniqueNonEmptyStrings([
+						...req.removedProviders,
+						...pending.providers,
+						...inferredRemovedProviders,
+					]).filter(p => !(currentCustomProviders ?? []).includes(p));
+					const removedCredentialProviders = uniqueNonEmptyStrings([
+						...req.removedCredentialProviders,
+						...pending.credentialProviders,
+						...inferredRemovedCreds,
+					]).filter(
+						p =>
+							!(currentCredentialProviders ?? []).includes(p) &&
+							(!sealedSet.has(p) || explicitRemovedCredSet.has(p)),
+					);
+					const removedAuthJsonProviders = uniqueNonEmptyStrings(inferredRemovedAuthJson).filter(
+						p => !(currentAuthJsonProviders ?? []).includes(p),
+					);
+					const hasAnyRemovals =
+						removedProviders.length > 0 ||
+						removedCredentialProviders.length > 0 ||
+						removedAuthJsonProviders.length > 0;
+
+					const nextManifestCustomProviders =
+						currentCustomProviders !== undefined
+							? currentCustomProviders
+							: (prevManifest?.customProviders ?? []).filter(p => !removedProviders.includes(p));
+					const carriedSealedCreds = (prevManifest?.credentialProviders ?? []).filter(
+						p => sealedSet.has(p) && !removedCredentialProviders.includes(p),
+					);
+					const nextManifestCredentialProviders = uniqueNonEmptyStrings([
+						...(currentCredentialProviders !== undefined
+							? currentCredentialProviders
+							: (prevManifest?.credentialProviders ?? []).filter(p => !removedCredentialProviders.includes(p))),
+						...carriedSealedCreds,
+					]);
+					const nextManifestAuthJsonProviders =
+						currentAuthJsonProviders !== undefined
+							? currentAuthJsonProviders
+							: (prevManifest?.authJsonProviders ?? []).filter(p => !removedAuthJsonProviders.includes(p));
+
+					const resolvedPendingProviders = [
+						...removedProviders,
+						...pending.providers.filter(p => currentCustomProviders?.includes(p)),
+					];
+					const resolvedPendingCreds = [
+						...removedCredentialProviders,
+						...pending.credentialProviders.filter(p => currentCredentialProviders?.includes(p)),
+					];
+
+					if (!req.force && !hasAnyRemovals && prevHash && prevHash === exported.hash) {
+						if (
+							!prevManifest &&
+							(currentCustomProviders !== undefined ||
+								currentCredentialProviders !== undefined ||
+								currentAuthJsonProviders !== undefined)
+						) {
+							writeStoredModelSyncManifest(connection.baseUrl, {
+								hash: exported.hash,
+								customProviders: nextManifestCustomProviders,
+								credentialProviders: nextManifestCredentialProviders,
+								authJsonProviders: nextManifestAuthJsonProviders,
+							});
+						}
+						subtractPendingModelRemovals(connection.baseUrl, {
+							providers: resolvedPendingProviders,
+							credentialProviders: resolvedPendingCreds,
+						});
+						return null;
+					}
+					if (!exported.base64 && !hasAnyRemovals) {
+						if (req.force) {
+							const models = await get().loadRemoteModels(undefined, { refresh: true });
+							if (gen !== modeSwitchGeneration || get().connection !== connection) return null;
+							writeStoredModelSyncManifest(connection.baseUrl, {
+								hash: exported.hash,
+								customProviders: nextManifestCustomProviders,
+								credentialProviders: nextManifestCredentialProviders,
+								authJsonProviders: nextManifestAuthJsonProviders,
+							});
+							subtractPendingModelRemovals(connection.baseUrl, {
+								providers: resolvedPendingProviders,
+								credentialProviders: resolvedPendingCreds,
+							});
+							return {
+								ok: true,
+								applied: false,
+								modelsCount: models.length,
+								models,
+								warnings: exported.warnings,
+							};
+						}
+						return null;
+					}
+					if (
+						!req.force &&
+						isModelSyncInFlightElsewhere(connection.baseUrl, exported.hash, {
+							removedProviders: req.removedProviders,
+							removedCredentialProviders: req.removedCredentialProviders,
+						})
+					) {
+						return null;
+					}
+					exportedHashForCleanup = exported.hash;
+					writeModelSyncInFlight(connection.baseUrl, exported.hash, {
+						removedProviders,
+						removedCredentialProviders,
+					});
+					wroteInFlightStamp = true;
+
+					const result = await apiRequest<BotModelCatalogSyncResult>(connection, "/api/agent-seed/sync", {
+						method: "POST",
+						timeoutMs: 90_000,
+						body: JSON.stringify({
+							agentSeedTarGzBase64: exported.base64,
+							preferSeed: true,
+							...(removedProviders.length > 0 ? { removedProviders } : {}),
+							...(removedCredentialProviders.length > 0 ? { removedCredentialProviders } : {}),
+							...(removedAuthJsonProviders.length > 0 ? { removedAuthJsonProviders } : {}),
+							refreshModels: true,
+						}),
+					});
+					if (gen !== modeSwitchGeneration || get().connection !== connection) return null;
+					writeStoredModelSyncManifest(connection.baseUrl, {
+						hash: exported.hash,
+						customProviders: nextManifestCustomProviders,
+						credentialProviders: nextManifestCredentialProviders,
+						authJsonProviders: nextManifestAuthJsonProviders,
+					});
+					subtractPendingModelRemovals(connection.baseUrl, {
+						providers: resolvedPendingProviders,
+						credentialProviders: resolvedPendingCreds,
+					});
+					lastSelfSeedSyncAt = Date.now();
+					lastSelfSeedSyncUrl = normalizeHostUrl(connection.baseUrl);
+					lastSelfSeedSyncDeferred = Boolean(result.modelsDeferred);
+					if (result.modelsDeferred) {
+						set({
+							remoteModelsLoaded: false,
+							remoteModelsLoading: false,
+							remoteModelsError: null,
+						});
+					} else if (Array.isArray(result.models)) {
+						set({
+							remoteModels: result.models,
+							remoteModelsLoaded: true,
+							remoteModelsLoading: false,
+							remoteModelsError: null,
+						});
+					} else {
+						set({ remoteModelsLoaded: false, remoteModelsError: null });
+						void get()
+							.loadRemoteModels(undefined, { refresh: true })
+							.catch(() => undefined);
+					}
+					return {
+						...result,
+						warnings: [...exported.warnings, ...(result.warnings ?? [])],
+					};
+				} finally {
+					if (wroteInFlightStamp) {
+						clearModelSyncInFlight(connection.baseUrl, exportedHashForCleanup);
+					}
+				}
+			};
+
+			let currentReq: CoalescedModelSyncRequest | null = {
+				force: callerForce,
+				silent: callerSilent,
+				removedProviders: explicitRemovedProviders,
+				removedCredentialProviders: explicitRemovedCredentialProviders,
+				waiters: [{ silent: callerSilent, resolve, reject }],
+			};
+
+			void (async () => {
+				try {
+					while (currentReq) {
+						const req = currentReq;
+						currentReq = null;
+						try {
+							const passResult = await runSinglePass(req);
+							for (const waiter of req.waiters) {
+								waiter.resolve(passResult);
+							}
+						} catch (err) {
+							const staleConnection = gen !== modeSwitchGeneration || get().connection !== connection;
+							for (const waiter of req.waiters) {
+								if (staleConnection || waiter.silent) waiter.resolve(null);
+								else waiter.reject(err);
+							}
+						}
+						const nextState = get();
+						const canContinue =
+							gen === modeSwitchGeneration &&
+							nextState.connection === connection &&
+							nextState.connectionState === "connected";
+						if (canContinue && flight.pendingTrailing) {
+							currentReq = flight.pendingTrailing;
+							flight.pendingTrailing = null;
+						} else if (flight.pendingTrailing) {
+							const dropped = flight.pendingTrailing;
+							flight.pendingTrailing = null;
+							for (const waiter of dropped.waiters) {
+								waiter.resolve(null);
+							}
+						}
+					}
+				} finally {
+					if (flight.pendingTrailing) {
+						const leftover = flight.pendingTrailing;
+						flight.pendingTrailing = null;
+						for (const waiter of leftover.waiters) {
+							waiter.resolve(null);
+						}
+					}
+					if (activeModelSyncFlight === flight) {
+						activeModelSyncFlight = null;
+					}
+					if (gen === modeSwitchGeneration) {
+						set({ syncingModelCatalog: false });
+					}
+				}
+			})();
+
+			return promise;
+		},
+
+		notifyLocalModelsChanged: async options => {
+			const bridge = getLocalBotsBridge();
+			if (options?.skipLocalRefresh !== true) {
+				void bridge?.refreshLocalModels?.().catch(() => undefined);
+			}
+			const removedProviders = uniqueNonEmptyStrings(options?.removedProviders);
+			const removedCredentialProviders = uniqueNonEmptyStrings(options?.removedCredentialProviders);
+			let state = get();
+			if (removedProviders.length > 0 || removedCredentialProviders.length > 0) {
+				let savedHosts = state.savedRemoteHosts;
+				if (savedHosts.length === 0) {
+					const listSavedHosts = typeof window !== "undefined" ? window.omp?.botHost?.listSavedHosts : undefined;
+					if (typeof listSavedHosts === "function") {
+						try {
+							const fetched = await listSavedHosts();
+							if (Array.isArray(fetched) && fetched.length > 0) {
+								savedHosts = fetched;
+								if (get().savedRemoteHosts.length === 0) {
+									set({ savedRemoteHosts: fetched });
+								}
+							}
+						} catch {
+							// best-effort hydration for offline pending removals
+						}
+					}
+					state = get();
+				}
+				const targetUrls = new Set<string>();
+				for (const host of savedHosts) {
+					if (host.baseUrl) targetUrls.add(normalizeHostUrl(host.baseUrl));
+				}
+				if (isRemoteTransport(state) && state.connection?.baseUrl) {
+					targetUrls.add(normalizeHostUrl(state.connection.baseUrl));
+				}
+				for (const baseUrl of targetUrls) {
+					appendPendingModelRemovals(baseUrl, {
+						providers: removedProviders,
+						credentialProviders: removedCredentialProviders,
+					});
+				}
+			}
+			if (isRemoteTransport(state) && state.connection && state.connectionState === "connected") {
+				await get()
+					.syncModelCatalogToRemote({
+						removedProviders,
+						removedCredentialProviders,
+						silent: true,
+					})
+					.catch(() => undefined);
 			}
 		},
 
@@ -7525,9 +8628,30 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 											hostVersion?: unknown;
 											appVersion?: unknown;
 											gitCommit?: unknown;
+											upgradeStatus?: RemoteHostUpgradeStatus;
 										};
 										const bootChanged =
 											Boolean(previousBootId) && Boolean(hData.bootId) && hData.bootId !== previousBootId;
+										if (!bootChanged && !sawDown && hData.upgradeStatus?.status === "failed") {
+											if (
+												targetSaved?.sshHost &&
+												targetSaved.sshUser &&
+												gen === modeSwitchGeneration &&
+												!upgradeSignal?.aborted
+											) {
+												return { outcome: "fallthrough" };
+											}
+											const failMsg = hData.upgradeStatus.error || translate("bots.hostUpgrade.failed");
+											set({ error: failMsg });
+											return {
+												outcome: "done",
+												result: {
+													ok: false,
+													status: "failed",
+													message: failMsg,
+												},
+											};
+										}
 										if (bootChanged || sawDown) {
 											if (options.isActive) {
 												if (gen === modeSwitchGeneration && !upgradeSignal?.aborted) {
@@ -7710,7 +8834,11 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 								hostPort: inferredHostPort,
 								syncAuth: true,
 							},
-							{ name: targetSaved.name, replaceSavedHostId: targetSaved.id },
+							{
+								name: targetSaved.name,
+								replaceSavedHostId: targetSaved.id,
+								connectAfterDeploy: isConnectedTarget,
+							},
 						);
 					} finally {
 						upgradeDeployHandoff = false;
@@ -7904,6 +9032,139 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							: undefined;
 				const hostPort =
 					request.hostPort !== undefined ? request.hostPort : clearSet.has("hostPort") ? null : undefined;
+				if (meta?.connectAfterDeploy === false) {
+					const normalizedResultUrl = normalizeBaseUrl(result.hostUrl);
+					let detectedBackend: RemoteHostBackend | undefined;
+					let detectedHostVersion: string | undefined;
+					let detectedAppVersion: string | undefined;
+					let detectedGitCommit: string | undefined;
+					try {
+						const healthSignal = combineAbortSignals(10_000, upgradeAbortController?.signal);
+						const healthRes = await fetch(
+							`${normalizedResultUrl}/health`,
+							healthSignal ? { signal: healthSignal } : undefined,
+						);
+						if (healthRes.ok) {
+							const hData = (await healthRes.json().catch(() => ({}))) as {
+								hostBackend?: unknown;
+								hostVersion?: unknown;
+								appVersion?: unknown;
+								gitCommit?: unknown;
+							};
+							if (hData.hostBackend === "native" || hData.hostBackend === "docker") {
+								detectedBackend = hData.hostBackend;
+							}
+							if (typeof hData.hostVersion === "string" && hData.hostVersion.trim()) {
+								detectedHostVersion = hData.hostVersion.trim();
+							}
+							if (typeof hData.appVersion === "string" && hData.appVersion.trim()) {
+								detectedAppVersion = hData.appVersion.trim();
+							}
+							if (typeof hData.gitCommit === "string" && hData.gitCommit.trim()) {
+								detectedGitCommit = hData.gitCommit.trim();
+							}
+						}
+					} catch {
+						// best-effort post-deploy health probe
+					}
+					if (dGen !== deployGeneration || startModeGen !== modeSwitchGeneration) {
+						throw new Error("Remote deployment cancelled.");
+					}
+					if (meta.replaceSavedHostId) {
+						const existingSaved = get().savedRemoteHosts.find(h => h.id === meta.replaceSavedHostId);
+						const resolvedBackend =
+							detectedBackend ??
+							result.backend ??
+							(request.backend === "native" || request.backend === "docker" ? request.backend : undefined);
+						const metaPatch: UpdateSavedRemoteHostPatch = {
+							...(meta.name?.trim() ? { name: meta.name.trim() } : {}),
+							...(normalizedResultUrl ? { baseUrl: normalizedResultUrl } : {}),
+							sshHost: request.host,
+							sshPort: request.port ?? 22,
+							sshUser: request.username,
+							...(sshIdentityFile !== undefined ? { sshIdentityFile } : {}),
+							exposureMode: result.exposureMode,
+							...(hostPort !== undefined ? { hostPort } : {}),
+							...(remoteDir !== undefined ? { remoteDir } : {}),
+							...(publicUrl !== undefined ? { publicUrl } : {}),
+							...(resolvedBackend ? { backend: resolvedBackend } : {}),
+							...(detectedHostVersion ? { hostVersion: detectedHostVersion } : {}),
+							...(detectedAppVersion ? { appVersion: detectedAppVersion } : {}),
+							...(detectedGitCommit ? { gitCommit: detectedGitCommit } : {}),
+						};
+						let repairedCredential = false;
+						const botHostStore = typeof window !== "undefined" ? window.omp?.botHost : undefined;
+						if (existingSaved?.needsRepair && result.pairingCode?.trim() && botHostStore?.setCredential) {
+							try {
+								const prevActiveCred =
+									typeof botHostStore.getCredential === "function"
+										? await botHostStore.getCredential().catch(() => undefined)
+										: undefined;
+								const pairSignal = combineAbortSignals(15_000, upgradeAbortController?.signal);
+								const pairRes = await fetch(`${normalizedResultUrl}/api/pair`, {
+									method: "POST",
+									headers: { "content-type": "application/json" },
+									body: JSON.stringify({ code: result.pairingCode.trim() }),
+									...(pairSignal ? { signal: pairSignal } : {}),
+								});
+								if (dGen !== deployGeneration || startModeGen !== modeSwitchGeneration) {
+									throw new Error("Remote deployment cancelled.");
+								}
+								if (pairRes.ok) {
+									const pairData = (await pairRes.json().catch(() => ({}))) as { token?: unknown };
+									if (typeof pairData.token === "string" && pairData.token.trim()) {
+										await botHostStore.setCredential({
+											...metaPatch,
+											baseUrl: normalizedResultUrl,
+											token: pairData.token.trim(),
+											saveToSavedHosts: true,
+											replaceSavedHostId: meta.replaceSavedHostId,
+										});
+										repairedCredential = true;
+										if (prevActiveCred && normalizeBaseUrl(prevActiveCred.baseUrl) !== normalizedResultUrl) {
+											if (prevActiveCred.saveToSavedHosts === false) {
+												await botHostStore.setCredential(prevActiveCred).catch(() => undefined);
+											} else {
+												const prevSaved = findMatchingSavedRemoteHost(
+													get().savedRemoteHosts,
+													prevActiveCred.baseUrl,
+												);
+												if (prevSaved && typeof botHostStore.selectSavedHost === "function") {
+													await botHostStore
+														.selectSavedHost(prevSaved.id, { commit: true })
+														.catch(() => undefined);
+												} else {
+													await botHostStore.setCredential(prevActiveCred).catch(() => undefined);
+												}
+											}
+										} else if (
+											prevActiveCred === null &&
+											get().hostMode === "local" &&
+											typeof botHostStore.clearCredential === "function"
+										) {
+											await botHostStore.clearCredential().catch(() => undefined);
+										}
+									}
+								}
+							} catch (err) {
+								if (dGen !== deployGeneration || startModeGen !== modeSwitchGeneration) {
+									throw err;
+								}
+								// best-effort re-pair for needsRepair host
+							}
+						}
+						if (typeof botHostStore?.updateSavedHost === "function") {
+							await get()
+								.updateSavedRemoteHost(meta.replaceSavedHostId, metaPatch)
+								.catch(() => undefined);
+						} else if (repairedCredential) {
+							await get()
+								.loadSavedRemoteHosts()
+								.catch(() => undefined);
+						}
+					}
+					return result;
+				}
 				upgradeConnectHandoff = preserveUpgrade;
 				deployConnectHandoff = true;
 				try {
@@ -9094,6 +10355,142 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			return health;
 		},
 
+		loadAutonomySnapshot: async options => {
+			const gen = modeSwitchGeneration;
+			const reqSeq = ++autonomySnapshotReqSeq;
+			const bridge = getLocalBotsBridge();
+			const isSilent = options?.silent === true;
+			const forceRefresh = options?.forceRefresh === true;
+			const requestedBotId = options?.botId?.trim() || undefined;
+			if (!isSilent) {
+				set({ autonomySnapshotLoading: true, autonomySnapshotError: null });
+			}
+			const synthesizePartial = async (refreshLegacySources: boolean): Promise<BotAutonomySnapshot> => {
+				const [health, nodes, loops] = refreshLegacySources
+					? await Promise.all([
+							get()
+								.loadActivityHealth()
+								.catch(() => get().activityHealth),
+							get()
+								.loadCompanionNodes()
+								.catch(() => get().companionNodes),
+							get()
+								.loadOpenLoops({ limit: 100 })
+								.catch(() => get().openLoops),
+						])
+					: [get().activityHealth, get().companionNodes, get().openLoops];
+				const state = get();
+				return buildAutonomySnapshot({
+					hostMode: state.hostMode,
+					hostBackend: state.hostBackend ?? (state.hostMode === "local" ? "local" : null),
+					partial: true,
+					botId: requestedBotId ?? null,
+					executiveSettings: state.executiveSettings,
+					bots: state.bots,
+					routines: state.routines,
+					runs: state.runs,
+					toolSteps: Object.values(state.toolSteps).flat(),
+					trackRunStepsByRunId: state.toolSteps,
+					audit: state.audit,
+					brainCommits: state.brainCommits,
+					activityHealth: health,
+					companionNodes: nodes,
+					companionLocalStatus: state.companionLocalStatus,
+					openLoops: loops,
+					deferredApprovals: state.deferredApprovals,
+					humanRequests: state.humanRequests,
+				});
+			};
+			try {
+				let snapshot: BotAutonomySnapshot | null = null;
+				if (!isRemoteTransport(get()) && bridge) {
+					if (typeof bridge.getAutonomySnapshot === "function") {
+						const raw = await bridge.getAutonomySnapshot(
+							requestedBotId || forceRefresh
+								? {
+										...(requestedBotId ? { botId: requestedBotId } : {}),
+										...(forceRefresh ? { forceRefresh: true } : {}),
+									}
+								: undefined,
+						);
+						snapshot = unwrapObjectPayload<BotAutonomySnapshot>(raw, ["snapshot"]);
+					} else {
+						snapshot = await synthesizePartial(!isSilent || forceRefresh);
+					}
+				} else {
+					const connection = get().connection;
+					if (!connection) {
+						snapshot = null;
+					} else {
+						const stateNow = get();
+						const knownLegacyHost =
+							!forceRefresh &&
+							(autonomySnapshot404ForUrl === connection.baseUrl ||
+								(stateNow.hostBootstrapLoaded && !stateNow.hostCapabilities.includes("autonomy-monitor")));
+
+						if (knownLegacyHost) {
+							snapshot = await synthesizePartial(!isSilent);
+						} else {
+							const params = new URLSearchParams();
+							if (requestedBotId) params.set("botId", requestedBotId);
+							if (forceRefresh) params.set("force", "1");
+							const query = params.size > 0 ? `?${params.toString()}` : "";
+							try {
+								const raw = await apiRequest<unknown>(connection, `/api/autonomy/snapshot${query}`);
+								snapshot = unwrapObjectPayload<BotAutonomySnapshot>(raw, ["snapshot"]);
+								if (autonomySnapshot404ForUrl === connection.baseUrl) {
+									autonomySnapshot404ForUrl = null;
+								}
+							} catch (error) {
+								if ((error as BotApiError | undefined)?.status === 404) {
+									autonomySnapshot404ForUrl = connection.baseUrl;
+									snapshot = await synthesizePartial(true);
+								} else {
+									throw error;
+								}
+							}
+						}
+						if (snapshot) {
+							const liveState = get();
+							snapshot = {
+								...snapshot,
+								hostMode: liveState.hostMode,
+								hostBackend: snapshot.hostBackend ?? liveState.hostBackend ?? null,
+							};
+							if (!snapshot.companionLocalStatus) {
+								const localStatusReader = bridge?.getCompanionStatus ?? bridge?.getCompanionBridgeStatus;
+								if (typeof localStatusReader === "function") {
+									const localStatus = await Promise.resolve(localStatusReader())
+										.then(raw => unwrapCompanionLocalStatus(raw))
+										.catch(() => null);
+									if (localStatus) {
+										snapshot = { ...snapshot, companionLocalStatus: localStatus };
+									}
+								}
+							}
+						}
+					}
+				}
+				if (gen === modeSwitchGeneration && reqSeq === autonomySnapshotReqSeq) {
+					set({
+						autonomySnapshot: snapshot,
+						autonomySnapshotLoading: false,
+						autonomySnapshotError: null,
+					});
+				}
+				return snapshot;
+			} catch (error) {
+				const msg = error instanceof Error ? error.message : String(error);
+				if (gen === modeSwitchGeneration && reqSeq === autonomySnapshotReqSeq) {
+					set({
+						autonomySnapshotLoading: false,
+						autonomySnapshotError: msg,
+					});
+				}
+				return null;
+			}
+		},
+
 		loadCompanionNodes: async () => {
 			const gen = modeSwitchGeneration;
 			const bridge = getLocalBotsBridge();
@@ -9133,23 +10530,83 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			return nodes;
 		},
 
+		refreshCompanionLocalStatus: async () => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			const statusReader = bridge?.getCompanionStatus ?? bridge?.getCompanionBridgeStatus;
+			if (typeof statusReader !== "function") return get().companionLocalStatus;
+			try {
+				const status = unwrapCompanionLocalStatus(await statusReader());
+				if (gen === modeSwitchGeneration && status) {
+					set({ companionLocalStatus: status });
+				}
+				return status;
+			} catch {
+				return get().companionLocalStatus;
+			}
+		},
+
 		connectCompanionBridge: async config => {
 			const gen = modeSwitchGeneration;
 			const bridge = getLocalBotsBridge();
 			if (typeof bridge?.connectCompanionBridge !== "function") return null;
 			const raw = await bridge.connectCompanionBridge(config);
 			let status = unwrapCompanionLocalStatus(raw);
-			if (!status && typeof bridge.getCompanionStatus === "function") {
+			const statusReader = bridge.getCompanionStatus ?? bridge.getCompanionBridgeStatus;
+			if (!status && typeof statusReader === "function") {
 				try {
-					status = unwrapCompanionLocalStatus(await bridge.getCompanionStatus());
+					status = unwrapCompanionLocalStatus(await statusReader());
 				} catch {
 					status = null;
 				}
 			}
-			if (gen === modeSwitchGeneration && status) {
-				set({ companionLocalStatus: status });
+			if (gen === modeSwitchGeneration) {
+				if (status) {
+					set({ companionLocalStatus: status });
+				} else if (config?.disconnect === true || config?.enabled === false) {
+					set(state => ({
+						companionLocalStatus: state.companionLocalStatus
+							? { ...state.companionLocalStatus, connected: false, remoteUrl: null, error: null }
+							: null,
+					}));
+				}
 			}
 			return status;
+		},
+
+		disconnectCompanionBridge: async () => {
+			const gen = modeSwitchGeneration;
+			const bridge = getLocalBotsBridge();
+			let status: CompanionLocalStatus | null = null;
+			if (typeof bridge?.disconnectCompanionBridge === "function") {
+				const raw = await bridge.disconnectCompanionBridge();
+				status = unwrapCompanionLocalStatus(raw);
+				const statusReader = bridge.getCompanionStatus ?? bridge.getCompanionBridgeStatus;
+				if (!status && typeof statusReader === "function") {
+					try {
+						status = unwrapCompanionLocalStatus(await statusReader());
+					} catch {
+						status = null;
+					}
+				}
+			} else {
+				status = await get().connectCompanionBridge({
+					disconnect: true,
+					enabled: false,
+					remoteUrl: null,
+					token: null,
+				});
+			}
+			if (gen !== modeSwitchGeneration) return;
+			if (status) {
+				set({ companionLocalStatus: status });
+			} else {
+				set(state => ({
+					companionLocalStatus: state.companionLocalStatus
+						? { ...state.companionLocalStatus, connected: false, remoteUrl: null, error: null }
+						: null,
+				}));
+			}
 		},
 
 		linkCompanionToSavedHost: async savedHostId => {
@@ -9370,3 +10827,36 @@ useBotHostStore.subscribe((state, prev) => {
 		mirror.setActiveBotTitle(resolveActiveBotTitle(state));
 	}
 });
+
+if (typeof window !== "undefined") {
+	window.omp?.models?.onChanged?.(payload => {
+		void useBotHostStore
+			.getState()
+			.notifyLocalModelsChanged({
+				reason: payload?.reason,
+				removedProviders: payload?.removedProviders,
+				removedCredentialProviders: payload?.removedCredentialProviders,
+				skipLocalRefresh: true,
+			})
+			.catch(() => undefined);
+	});
+	if (typeof window.addEventListener === "function") {
+		window.addEventListener("omp:local-models-changed", event => {
+			const detail = (
+				event as CustomEvent<{
+					reason?: string;
+					removedProviders?: string[];
+					removedCredentialProviders?: string[];
+				}>
+			).detail;
+			void useBotHostStore
+				.getState()
+				.notifyLocalModelsChanged({
+					reason: detail?.reason,
+					removedProviders: detail?.removedProviders,
+					removedCredentialProviders: detail?.removedCredentialProviders,
+				})
+				.catch(() => undefined);
+		});
+	}
+}

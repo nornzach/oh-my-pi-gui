@@ -471,12 +471,14 @@ function installMainRuntimeLogging(): void {
 	});
 	powerMonitor.on("resume", () => {
 		localBotRuntime?.tickScheduler();
+		localBotRuntime?.resumeCompanionBridgeFromWake();
 		if (localBotRuntime?.getCompanionStatus().connected) {
 			void localBotRuntime.syncCompanionNow().catch(() => {});
 		}
 	});
 	powerMonitor.on("unlock-screen", () => {
 		localBotRuntime?.tickScheduler();
+		localBotRuntime?.resumeCompanionBridgeFromWake();
 		if (localBotRuntime?.getCompanionStatus().connected) {
 			void localBotRuntime.syncCompanionNow().catch(() => {});
 		}
@@ -487,6 +489,9 @@ let persistTabLayoutsTimer: NodeJS.Timeout | null = null;
 let deferredIndexRefreshTimer: NodeJS.Timeout | null = null;
 let deferredInitImmediate: NodeJS.Immediate | null = null;
 let mainTeardownDone = false;
+let localBotTeardownPromise: Promise<void> | null = null;
+let localBotTeardownSettled = true;
+let closePendingLocalBotStore: (() => void) | null = null;
 
 function runMainTeardown(): void {
 	if (mainTeardownDone) return;
@@ -509,8 +514,34 @@ function runMainTeardown(): void {
 	botEventCoalescer = null;
 	unregisterSchedulerIpc?.();
 	unregisterSchedulerIpc = null;
-	localBotRuntime?.dispose();
-	localBotStore?.close();
+	const runtimeToDispose = localBotRuntime;
+	const storeToClose = localBotStore;
+	localBotRuntime = null;
+	localBotStore = null;
+	let storeClosed = false;
+	const closeStoreSafely = (): void => {
+		if (storeClosed) return;
+		storeClosed = true;
+		try {
+			storeToClose?.close();
+		} catch {
+			// Store already closed or unavailable during shutdown.
+		}
+	};
+	if (runtimeToDispose) {
+		localBotTeardownSettled = false;
+		closePendingLocalBotStore = closeStoreSafely;
+		localBotTeardownPromise = runtimeToDispose
+			.dispose()
+			.catch(() => undefined)
+			.finally(() => {
+				closeStoreSafely();
+				localBotTeardownSettled = true;
+				closePendingLocalBotStore = null;
+			});
+	} else {
+		closeStoreSafely();
+	}
 	schedulerHost?.dispose();
 	statsServer?.kill();
 	sidecarPool?.disposeAll();
@@ -902,6 +933,8 @@ if (gotLock) {
 				if (mainTeardownDone) return null;
 				try {
 					const userData = app.getPath("userData");
+					// Always use LocalSecretEnvelope's atomic 0o600 AES-256-GCM key file so
+					// secrets remain decryptable across Linux keyring/desktop backend flips.
 					localBotStore = new LocalBotStore(join(userData, "local-bots.db"));
 					const coalescer = new BotEventCoalescer(deliverBotEvent, {
 						isBackgrounded: () =>
@@ -1190,6 +1223,7 @@ if (gotLock) {
 			getSchedulerHost: () => schedulerHost,
 			localBots: null,
 			ensureBotsReady,
+			getLocalBots: () => localBotRuntime,
 			localDocker: null,
 			getLocalDocker: () => localDocker,
 			remoteDeployer: null,
@@ -1373,9 +1407,26 @@ if (gotLock) {
 	});
 
 	// Release system-wide shortcuts and flush any pending debounced prefs cleanly on exit.
-	app.on("will-quit", () => {
+	app.on("will-quit", event => {
 		globalShortcut.unregisterAll();
 		flushAllPrefsCachesSync();
+		if (localBotTeardownPromise && !localBotTeardownSettled) {
+			event.preventDefault();
+			const pending = localBotTeardownPromise;
+			localBotTeardownPromise = null;
+			const timer = setTimeout(() => {
+				closePendingLocalBotStore?.();
+				closePendingLocalBotStore = null;
+				localBotTeardownSettled = true;
+				app.quit();
+			}, 3_000);
+			timer.unref?.();
+			void pending.finally(() => {
+				clearTimeout(timer);
+				localBotTeardownSettled = true;
+				app.quit();
+			});
+		}
 	});
 
 	// Cleanup on quit, behind the "sessions are still working" confirmation: ⌘Q

@@ -386,6 +386,32 @@ export interface ProvidersCatalogBodyProps {
 	pollMs?: number;
 }
 
+function notifyLocalCredentialsChanged(options?: { removedCredentialProviders?: string[] }): void {
+	try {
+		if (
+			typeof window !== "undefined" &&
+			typeof window.dispatchEvent === "function" &&
+			typeof CustomEvent === "function"
+		) {
+			const removedCredentialProviders = options?.removedCredentialProviders
+				?.map(provider => provider.trim())
+				.filter(Boolean);
+			window.dispatchEvent(
+				new CustomEvent("omp:local-models-changed", {
+					detail: {
+						reason: "credentials",
+						...(removedCredentialProviders && removedCredentialProviders.length > 0
+							? { removedCredentialProviders }
+							: {}),
+					},
+				}),
+			);
+		}
+	} catch {
+		// best-effort cross-store notification
+	}
+}
+
 export function ProvidersCatalogBody({ active, embedded = false, pollMs = 10_000 }: ProvidersCatalogBodyProps) {
 	const tabRpc = useTabRpc();
 	const t = useT();
@@ -523,6 +549,7 @@ export function ProvidersCatalogBody({ active, embedded = false, pollMs = 10_000
 				return;
 			}
 			await load(true);
+			notifyLocalCredentialsChanged();
 			toast({ variant: "success", message: t("providers.loginSuccess", { provider: name }) });
 		} catch (cause) {
 			toast({ variant: "error", title: t("providers.loginFailed"), message: String(cause) });
@@ -538,12 +565,19 @@ export function ProvidersCatalogBody({ active, embedded = false, pollMs = 10_000
 
 	/** Returns the failure message, or null once the key is stored and the list is fresh. */
 	const handleSaveApiKey = async (providerId: string, apiKey: string): Promise<string | null> => {
-		const name = providers.find(p => p.id === providerId)?.name ?? providerId;
+		const target = providers.find(p => p.id === providerId);
+		const name = target?.name ?? providerId;
+		const credentialTarget = target?.storeCredentialsAs ?? providerId;
 		setBusyProvider(providerId);
 		try {
 			const res = await tabRpc.setApiKey(providerId, apiKey);
 			if (!res.success) return res.error;
 			await load(true);
+			notifyLocalCredentialsChanged(
+				!apiKey.trim()
+					? { removedCredentialProviders: Array.from(new Set([credentialTarget, providerId].filter(Boolean))) }
+					: undefined,
+			);
 			toast({ variant: "success", message: t("providers.apiKey.saved", { provider: name }) });
 			return null;
 		} catch (cause) {
@@ -584,6 +618,9 @@ export function ProvidersCatalogBody({ active, embedded = false, pollMs = 10_000
 			// Non-forced is answered from a cache row that is still fresh, which is
 			// how a signed-out provider used to keep showing as authenticated.
 			const fresh = await load(true);
+			notifyLocalCredentialsChanged({
+				removedCredentialProviders: Array.from(new Set([credentialTarget, providerId].filter(Boolean))),
+			});
 			toast({ variant: "success", message: t("providers.logoutSuccess", { provider: name }) });
 			if (
 				fresh?.providers.some(

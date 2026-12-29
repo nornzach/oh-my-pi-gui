@@ -29,6 +29,7 @@ import {
 	type SyncDeltaOptions,
 	type UpdateBotOpenLoopInput,
 } from "../../shared/bot-core/memory-db";
+import { LocalSecretEnvelope } from "../../shared/bot-core/secret-envelope";
 import { redactBotSecrets } from "../../shared/bot-core/secrets";
 import {
 	isHiddenBotStubMessage,
@@ -420,6 +421,7 @@ export interface StoredSpeculativeWorktreeMeta {
 	branch: string;
 	worktreePath: string;
 	repoCwd: string;
+	botId?: string | null;
 	baseHeadSha?: string | null;
 	createdAt?: number;
 }
@@ -1092,6 +1094,7 @@ export class BotStore {
 	readonly #dbPath: string;
 	readonly #db: Database;
 	readonly #memory: BotMemoryEngine;
+	readonly #secretEnvelope: LocalSecretEnvelope;
 	#queuedLogs: QueuedLogInput[] = [];
 	#logFlushTimer: NodeJS.Timeout | null = null;
 	#closed = false;
@@ -1099,6 +1102,7 @@ export class BotStore {
 	constructor(path: string) {
 		this.#dbPath = path;
 		this.#db = new Database(path);
+		this.#secretEnvelope = new LocalSecretEnvelope(path, { keyFileName: ".bot-host-store.key" });
 		this.#db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
 		this.#db.exec(`
 			CREATE TABLE IF NOT EXISTS bots (
@@ -1553,6 +1557,7 @@ export class BotStore {
 	}
 
 	getSetting(key: string): string | null {
+		if (this.#closed) return null;
 		return (
 			(this.#db.query("SELECT value FROM settings WHERE key = ?").get(key) as { value: string } | null)?.value ??
 			null
@@ -1560,6 +1565,7 @@ export class BotStore {
 	}
 
 	setSetting(key: string, value: string): void {
+		if (this.#closed) return;
 		this.#db
 			.query("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
 			.run(key, value);
@@ -1715,16 +1721,22 @@ export class BotStore {
 	getChannelConfigs(): ChannelConfig[] {
 		const raw = this.getSetting("executive_channel_configs");
 		if (!raw) return [];
+		const decrypted = this.#secretEnvelope.decrypt(raw);
+		if (!decrypted) return [];
 		try {
-			const parsed: unknown = JSON.parse(raw);
-			return Array.isArray(parsed) ? (parsed as ChannelConfig[]) : [];
+			const parsed: unknown = JSON.parse(decrypted);
+			if (!Array.isArray(parsed)) return [];
+			if (!this.#secretEnvelope.isEncrypted(raw)) {
+				this.setSetting("executive_channel_configs", this.#secretEnvelope.encrypt(decrypted));
+			}
+			return parsed as ChannelConfig[];
 		} catch {
 			return [];
 		}
 	}
 
 	setChannelConfigs(configs: readonly ChannelConfig[]): void {
-		this.setSetting("executive_channel_configs", JSON.stringify(configs));
+		this.setSetting("executive_channel_configs", this.#secretEnvelope.encrypt(JSON.stringify(configs)));
 	}
 
 	getChannelManagerState(): Partial<ChannelManagerPersistedState> | null {
@@ -1768,6 +1780,11 @@ export class BotStore {
 					branch: typeof parsed.branch === "string" && parsed.branch.trim() ? parsed.branch.trim() : cleanBranch,
 					worktreePath: parsed.worktreePath.trim(),
 					repoCwd: parsed.repoCwd.trim(),
+					...(typeof parsed.botId === "string" && parsed.botId.trim()
+						? { botId: parsed.botId.trim() }
+						: parsed.botId === null
+							? { botId: null }
+							: {}),
 					...(typeof parsed.baseHeadSha === "string" || parsed.baseHeadSha === null
 						? { baseHeadSha: parsed.baseHeadSha }
 						: {}),
@@ -1812,6 +1829,11 @@ export class BotStore {
 						branch,
 						worktreePath: parsed.worktreePath.trim(),
 						repoCwd: parsed.repoCwd.trim(),
+						...(typeof parsed.botId === "string" && parsed.botId.trim()
+							? { botId: parsed.botId.trim() }
+							: parsed.botId === null
+								? { botId: null }
+								: {}),
 						...(typeof parsed.baseHeadSha === "string" || parsed.baseHeadSha === null
 							? { baseHeadSha: parsed.baseHeadSha }
 							: {}),
@@ -1861,12 +1883,18 @@ export class BotStore {
 				}
 			: undefined;
 
+		const rawChannelConfigs = this.getSetting("executive_channel_configs");
+		const hasUnreadableChannelConfigs =
+			rawChannelConfigs !== null && this.#secretEnvelope.hasUnreadableCiphertext(rawChannelConfigs);
 		let nextPublicChannels: MessagingChannelConfig[] = current.messagingChannels;
 		if (Array.isArray(patch.messagingChannels)) {
-			const existingLive = new Map(this.getChannelConfigs().map(c => [c.id, c]));
+			const existingLive = new Map(
+				(hasUnreadableChannelConfigs ? [] : this.getChannelConfigs()).map(c => [c.id, c]),
+			);
 			const existingPublic = new Map(current.messagingChannels.map(c => [c.id, c]));
 			const nextLive: ChannelConfig[] = [];
 			const sanitizedPublic: MessagingChannelConfig[] = [];
+			let preserveUnreadableBlob = false;
 			const now = Date.now();
 			for (const ch of patch.messagingChannels) {
 				if (!ch || typeof ch.id !== "string" || !ch.id.trim()) continue;
@@ -1897,6 +1925,9 @@ export class BotStore {
 					const prevTg = prev && prev.kind === "telegram" ? prev : undefined;
 					const botToken =
 						typeof ch.botToken === "string" && ch.botToken.trim() ? ch.botToken.trim() : (prevTg?.botToken ?? "");
+					if (hasUnreadableChannelConfigs && !botToken && prevPub?.botTokenConfigured) {
+						preserveUnreadableBlob = true;
+					}
 					let allowedChatIds: string[];
 					if (Array.isArray(ch.allowedChatIds)) {
 						allowedChatIds = [
@@ -1939,7 +1970,7 @@ export class BotStore {
 						kind: "telegram",
 						name,
 						enabled,
-						botTokenConfigured: Boolean(botToken),
+						botTokenConfigured: Boolean(botToken || (hasUnreadableChannelConfigs && prevPub?.botTokenConfigured)),
 						chatId: allowedChatIds.join(",") || null,
 						...sharedPolicy,
 						updatedAt: now,
@@ -1955,6 +1986,9 @@ export class BotStore {
 						typeof ch.signingSecret === "string" && ch.signingSecret.trim()
 							? ch.signingSecret.trim()
 							: prevWh?.signingSecret;
+					if (hasUnreadableChannelConfigs && !signingSecret && prevPub?.botTokenConfigured) {
+						preserveUnreadableBlob = true;
+					}
 					const headers = ch.headers !== undefined ? sanitizeChannelHeaders(ch.headers) : prevHeaders;
 					if (webhookUrl) {
 						if (ch.kind === "feishu") {
@@ -1987,16 +2021,20 @@ export class BotStore {
 						kind: ch.kind,
 						name,
 						enabled,
-						botTokenConfigured: Boolean(signingSecret),
+						botTokenConfigured: Boolean(
+							signingSecret || (hasUnreadableChannelConfigs && prevPub?.botTokenConfigured),
+						),
 						webhookUrl: webhookUrl || null,
 						...sharedPolicy,
 						updatedAt: now,
 					});
 				}
 			}
-			this.setChannelConfigs(nextLive);
+			if (!preserveUnreadableBlob) {
+				this.setChannelConfigs(nextLive);
+			}
 			nextPublicChannels = sanitizedPublic;
-		} else if (patch.quietHours !== undefined) {
+		} else if (patch.quietHours !== undefined && !hasUnreadableChannelConfigs) {
 			const updatedLive = this.getChannelConfigs().map(cfg => ({
 				...cfg,
 				...(quietHoursChannel ? { quietHours: quietHoursChannel } : { quietHours: undefined }),
@@ -2083,6 +2121,7 @@ export class BotStore {
 		botId: string,
 		settings: BotExecutiveSettings = this.getExecutiveSettings(),
 		now = Date.now(),
+		options?: { forceEnable?: boolean },
 	): BotRoutine[] {
 		const bot = this.getBot(botId);
 		if (!bot) throw new Error(`Bot "${botId}" not found.`);
@@ -2125,7 +2164,7 @@ export class BotStore {
 				name: "T4 Weekly Self-Evolution & Living Mirror",
 				prompt:
 					"Review weekly feedback signals, skill effectiveness stats, and routine noise. Save reusable skills, tune noisy routines, archive stale open loops, write a weekly reflection in `reflections/`, and deliver a Living Mirror briefing comparing USER.md goals against observed activity.",
-				schedule: { kind: "cron", expr: "0 18 * * 0", tz },
+				schedule: { kind: "cron", expr: "0 10 * * 0", tz },
 			},
 		];
 		const result: BotRoutine[] = [];
@@ -2170,6 +2209,16 @@ export class BotStore {
 					nextSchedule = { ...found.schedule, tz: spec.schedule.tz };
 					scheduleChanged = true;
 				}
+			}
+			const allowReenable = options?.forceEnable === true;
+			if (shouldEnable && !found.enabled && !allowReenable) {
+				if (scheduleChanged) {
+					const updated = this.updateRoutine(found.id, { schedule: nextSchedule, nextRunAt: null }) ?? found;
+					result.push(updated);
+				} else {
+					result.push(found);
+				}
+				continue;
 			}
 			const enabledChanged = found.enabled !== shouldEnable;
 			const needsNextRun = shouldEnable && found.nextRunAt === null;
@@ -3449,6 +3498,21 @@ export class BotStore {
 		return rows.map(runFromRow);
 	}
 
+	listRoutineRuns(botId?: string, limit = 150): BotRun[] {
+		const rows = botId
+			? (this.#db
+					.query(
+						"SELECT * FROM runs WHERE bot_id = ? AND (routine_id IS NOT NULL OR trigger = 'routine') ORDER BY created_at DESC LIMIT ?",
+					)
+					.all(botId, limit) as RunRow[])
+			: (this.#db
+					.query(
+						"SELECT * FROM runs WHERE routine_id IS NOT NULL OR trigger = 'routine' ORDER BY created_at DESC LIMIT ?",
+					)
+					.all(limit) as RunRow[]);
+		return rows.map(runFromRow);
+	}
+
 	listUsageRuns(sinceMs?: number, limit = 10_000): BotUsageRunRecord[] {
 		const safeLimit = Math.max(1, Math.min(25_000, Math.floor(limit)));
 		const hasSince = typeof sinceMs === "number" && Number.isFinite(sinceMs) && sinceMs > 0;
@@ -3744,6 +3808,18 @@ export class BotStore {
 					.query("SELECT * FROM tool_steps WHERE bot_id = ? ORDER BY started_at DESC LIMIT ?")
 					.all(botId, limit) as ToolStepRow[])
 			: (this.#db.query("SELECT * FROM tool_steps ORDER BY started_at DESC LIMIT ?").all(limit) as ToolStepRow[]);
+		return rows.reverse().map(toolStepFromRow);
+	}
+
+	listToolStepsByNames(toolNames: readonly string[], botId?: string, limit = 200): BotToolStep[] {
+		const normalized = [...new Set(toolNames.map(n => n.trim().toLowerCase()).filter(Boolean))];
+		if (normalized.length === 0) return [];
+		const placeholders = normalized.map(() => "?").join(", ");
+		const sql = botId
+			? `SELECT * FROM tool_steps WHERE bot_id = ? AND LOWER(tool_name) IN (${placeholders}) ORDER BY started_at DESC LIMIT ?`
+			: `SELECT * FROM tool_steps WHERE LOWER(tool_name) IN (${placeholders}) ORDER BY started_at DESC LIMIT ?`;
+		const params = botId ? [botId, ...normalized, limit] : [...normalized, limit];
+		const rows = this.#db.query(sql).all(...params) as ToolStepRow[];
 		return rows.reverse().map(toolStepFromRow);
 	}
 

@@ -1094,6 +1094,7 @@ export type BotEvent =
 			revision?: number;
 	  }
 	| { type: "workspace.settings.updated"; settings: BotWorkspaceSettings }
+	| { type: "models.updated"; at: number; reason?: string }
 	| {
 			type: "connectors.updated";
 			botId?: string;
@@ -1321,6 +1322,7 @@ export interface SavedRemoteHost {
 
 export interface UpdateSavedRemoteHostPatch {
 	name?: string;
+	baseUrl?: string;
 	sshHost?: string | null;
 	sshPort?: number | null;
 	sshUser?: string | null;
@@ -1335,6 +1337,13 @@ export interface UpdateSavedRemoteHostPatch {
 	exposureMode?: RemoteExposureMode | null;
 }
 
+export interface RemoteHostUpgradeStatus {
+	status: "idle" | "running" | "failed";
+	startedAt?: number | null;
+	finishedAt?: number | null;
+	error?: string | null;
+}
+
 export interface RemoteHostInfo {
 	hostVersion: string;
 	appVersion?: string;
@@ -1347,6 +1356,7 @@ export interface RemoteHostInfo {
 	capabilities: string[];
 	canSelfUpgrade: boolean;
 	upgradeHint?: string;
+	upgradeStatus?: RemoteHostUpgradeStatus;
 }
 
 export interface RemoteHostUpgradeResult {
@@ -1354,6 +1364,25 @@ export interface RemoteHostUpgradeResult {
 	status: "restarting" | "up-to-date" | "unsupported" | "failed";
 	message: string;
 	error?: string;
+}
+
+export interface LocalModelAuthSeedSnapshot {
+	base64: string | null;
+	hash: string;
+	warnings: string[];
+	skippedSealedProviders: string[];
+	customProviders?: string[];
+	credentialProviders?: string[];
+	authJsonProviders?: string[];
+}
+
+export interface BotModelCatalogSyncResult {
+	ok: boolean;
+	applied: boolean;
+	modelsCount: number;
+	modelsDeferred?: boolean;
+	models?: Array<{ id: string; provider: string; name?: string }>;
+	warnings: string[];
 }
 
 export interface BotMigrationBotRecord {
@@ -1528,4 +1557,117 @@ export interface RemoteDeployResult {
 	pairingCode: string;
 	exposureMode: RemoteExposureMode;
 	backend?: RemoteHostBackend;
+}
+
+export type BotAutonomyTrackId = Exclude<BotRoutineTrack, "custom">;
+
+export type BotAutonomyCallCategory =
+	"track" | "self_extend" | "bot_lab" | "self_tune" | "advisor" | "brain" | "perception" | "collab";
+
+export type BotAutonomyCallStatus = "running" | "succeeded" | "failed" | "info" | "denied";
+
+export interface BotAutonomyTrackRunSummary {
+	id: string;
+	state: BotRunState;
+	trigger: BotRun["trigger"];
+	createdAt: number;
+	startedAt: number | null;
+	endedAt: number | null;
+	durationMs: number | null;
+	error: string | null;
+	model: string | null;
+	inputTokens: number;
+	outputTokens: number;
+	costUsd: number;
+	turns: number;
+}
+
+export interface BotAutonomyTrackStatus {
+	track: BotAutonomyTrackId;
+	routineId: string | null;
+	botId: string | null;
+	botName: string | null;
+	name: string;
+	enabled: boolean;
+	running: boolean;
+	activeRunId: string | null;
+	nextRunAt: number | null;
+	consecutiveFailures: number;
+	circuitBroken: boolean;
+	lastRun: BotAutonomyTrackRunSummary | null;
+	lastRunSteps?: BotToolStep[];
+}
+
+export interface BotAutonomyCallItem {
+	id: string;
+	category: BotAutonomyCallCategory;
+	source: "tool" | "audit" | "run" | "evolution";
+	botId: string | null;
+	botName: string | null;
+	runId: string | null;
+	groupId: string | null;
+	name: string;
+	summary: string | null;
+	detail: string | null;
+	status: BotAutonomyCallStatus;
+	startedAt: number;
+	endedAt: number | null;
+	durationMs: number | null;
+	tokens: number | null;
+	costUsd: number | null;
+}
+
+export interface BotAutonomyLabServiceItem extends BotLabServiceStatus {
+	botId?: string | null;
+	recentLogs: string[];
+}
+
+export interface BotAutonomyLabScriptItem {
+	name: string;
+	relPath: string;
+	description: string;
+	size: number;
+	updatedAt: number;
+}
+
+export interface BotAutonomySnapshot {
+	collectedAt: number;
+	hostMode: BotHostMode;
+	hostBackend?: RemoteHostBackend | "local" | null;
+	/** True when synthesized client-side because an older remote host does not implement `/api/autonomy/snapshot`. */
+	partial?: boolean;
+	botId: string | null;
+	executive: {
+		enabled: boolean;
+		autonomyTrack: BotAutonomyTrack;
+		quietHoursEnabled: boolean;
+		inQuietHours: boolean;
+		quietHoursRange: string;
+		shadowAdvisorEnabled: boolean;
+		shadowAdvisorMaxRounds: number;
+		heartbeatIntervalMin: number;
+		sleepDreamIntervalHours: number;
+		proactiveDailyQuota: number;
+	};
+	tracks: BotAutonomyTrackStatus[];
+	recentCalls: BotAutonomyCallItem[];
+	extensions: BotManagedExtensionInfo[];
+	evolutions: BotEvolutionEntry[];
+	brainCommits?: BotBrainCommit[];
+	labServices: BotAutonomyLabServiceItem[];
+	labScripts: BotAutonomyLabScriptItem[];
+	activityHealth: ActivitySourceHealth[];
+	companionNodes: CompanionNodeInfo[];
+	companionLocalStatus: CompanionBridgeStatus | null;
+	subconscious: {
+		activeLoopsCount: number;
+		overdueLoopsCount: number;
+		pendingThoughtsCount: number;
+		pendingDeferredCount: number;
+		pendingHumanRequestsCount: number;
+		openLoops: BotOpenLoop[];
+		innerThoughts: BotInnerThought[];
+		pendingDeferred?: BotDeferredApproval[];
+		pendingHumanRequests?: BotHumanRequest[];
+	};
 }

@@ -2,7 +2,7 @@
  * Registers all IPC handlers and wires sidecar events to renderer windows.
  */
 import { randomUUID } from "node:crypto";
-import { type Dirent, existsSync, promises as fsp } from "node:fs";
+import { type Dirent, existsSync, type FSWatcher, promises as fsp, readFileSync, watch } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -79,6 +79,7 @@ import {
 	type CaptionColors,
 	IPC_COMMANDS,
 	IPC_EVENTS,
+	type ModelsConfigChangedPayload,
 	type RunProgressState,
 	type TrayState,
 } from "../shared/ipc-types";
@@ -142,6 +143,7 @@ import {
 	markGpuShutdownInProgress,
 } from "./gpu-fallback";
 import { mainT } from "./i18n";
+import { buildLocalModelAuthSeed } from "./local-bot/agent-seed";
 import type { LocalDockerManager } from "./local-bot/docker-manager";
 import type { LocalBotRuntime } from "./local-bot/runtime";
 import type { SshBotDeployer } from "./local-bot/ssh-deployer";
@@ -229,6 +231,8 @@ export interface IpcDeps {
 	/** Live accessor for schedulerHost without forcing initialization. */
 	getSchedulerHost?: () => SchedulerHost | null;
 	localBots?: LocalBotRuntime | null;
+	/** Live accessor for localBots without forcing lazy initialization. */
+	getLocalBots?: () => LocalBotRuntime | null;
 	/** Lazy initializer for local bots/docker/deployer when deferred past cold boot. */
 	ensureBotsReady?: () => Promise<LocalBotRuntime | null>;
 	localDocker?: LocalDockerManager | null;
@@ -679,14 +683,32 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		}
 		return selected;
 	});
-	ipcMain.handle(IPC_COMMANDS.BOT_HOST_SAVED_UPDATE, (_event, id: unknown, patch: unknown) => {
+	ipcMain.handle(IPC_COMMANDS.BOT_HOST_SAVED_UPDATE, async (_event, id: unknown, patch: unknown) => {
 		if (typeof id !== "string" || !id.trim()) throw new Error("Saved host id is required.");
 		if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
 			throw new Error("Invalid host update payload.");
 		}
 		const rec = patch as Record<string, unknown>;
-		return botHostCredentials.updateSavedHost(id.trim(), {
+		let safeBaseUrl: string | undefined;
+		if (rec.baseUrl !== undefined) {
+			if (typeof rec.baseUrl !== "string") {
+				throw new Error("Invalid host baseUrl.");
+			}
+			const trimmed = rec.baseUrl.trim();
+			let parsed: URL;
+			try {
+				parsed = new URL(trimmed);
+			} catch {
+				throw new Error("Invalid host baseUrl.");
+			}
+			if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+				throw new Error("Host baseUrl must use http:// or https://.");
+			}
+			safeBaseUrl = trimmed;
+		}
+		const updated = botHostCredentials.updateSavedHost(id.trim(), {
 			...(typeof rec.name === "string" ? { name: rec.name } : {}),
+			...(safeBaseUrl !== undefined ? { baseUrl: safeBaseUrl } : {}),
 			...(rec.sshHost === null || typeof rec.sshHost === "string" ? { sshHost: rec.sshHost } : {}),
 			...(rec.sshPort === null || (typeof rec.sshPort === "number" && Number.isFinite(rec.sshPort))
 				? { sshPort: rec.sshPort }
@@ -712,6 +734,10 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 				? { exposureMode: rec.exposureMode }
 				: {}),
 		});
+		if (safeBaseUrl !== undefined) {
+			await deps.ensurePrivateProxyBypass?.();
+		}
+		return updated;
 	});
 	ipcMain.handle(IPC_COMMANDS.BOT_HOST_SAVED_REMOVE, (_event, id: unknown) => {
 		if (typeof id !== "string" || !id.trim()) throw new Error("Saved host id is required.");
@@ -739,11 +765,70 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		};
 	});
 
+	let resolvedLocalBots: LocalBotRuntime | null = deps.localBots ?? null;
 	const requireLocalBots = async (): Promise<LocalBotRuntime> => {
-		const runtime = deps.ensureBotsReady ? await deps.ensureBotsReady() : (deps.localBots ?? null);
+		const runtime = deps.ensureBotsReady
+			? await deps.ensureBotsReady()
+			: (deps.getLocalBots?.() ?? deps.localBots ?? null);
 		if (!runtime) throw new Error("Local bot runtime is unavailable.");
+		resolvedLocalBots = runtime;
 		return runtime;
 	};
+	const notifyModelsConfigChanged = (payload: Omit<ModelsConfigChangedPayload, "at">): void => {
+		const eventPayload: ModelsConfigChangedPayload = { ...payload, at: Date.now() };
+		const liveLocalBots = deps.getLocalBots?.() ?? resolvedLocalBots;
+		void liveLocalBots?.refreshModels().catch(() => undefined);
+		for (const win of BrowserWindow.getAllWindows()) {
+			if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+				win.webContents.send(IPC_EVENTS.MODELS_CONFIG_CHANGED, eventPayload);
+			}
+		}
+	};
+	let modelsConfigWatcher: FSWatcher | null = null;
+	let modelsWatchDebounce: NodeJS.Timeout | null = null;
+	let lastWatchedModelsContent: string | null = null;
+	const readWatchedModelsContent = (): string | null => {
+		const file = modelsPath();
+		if (!existsSync(file)) return null;
+		try {
+			return `${file}\0${readFileSync(file, "utf8")}`;
+		} catch {
+			return null;
+		}
+	};
+	const ensureModelsFileWatcher = (): void => {
+		if (modelsConfigWatcher) return;
+		const file = modelsPath();
+		const dir = path.dirname(file);
+		if (!existsSync(dir)) return;
+		lastWatchedModelsContent = readWatchedModelsContent();
+		try {
+			modelsConfigWatcher = watch(dir, { persistent: false }, (_eventType, filename) => {
+				const name = typeof filename === "string" ? filename : "";
+				if (name && name !== "models.yml" && name !== "models.yaml") return;
+				if (modelsWatchDebounce) clearTimeout(modelsWatchDebounce);
+				modelsWatchDebounce = setTimeout(() => {
+					modelsWatchDebounce = null;
+					const nextContent = readWatchedModelsContent();
+					if (nextContent === lastWatchedModelsContent) return;
+					lastWatchedModelsContent = nextContent;
+					notifyModelsConfigChanged({ reason: "models-config" });
+				}, 900);
+				modelsWatchDebounce.unref?.();
+			});
+			modelsConfigWatcher.on("error", () => {
+				try {
+					modelsConfigWatcher?.close();
+				} catch {
+					// ignore
+				}
+				modelsConfigWatcher = null;
+			});
+		} catch {
+			// directory may not exist yet; watcher is best-effort
+		}
+	};
+	ensureModelsFileWatcher();
 	const resolveLocalDocker = async (): Promise<LocalDockerManager | null> => {
 		if (deps.ensureBotsReady) await deps.ensureBotsReady();
 		return deps.getLocalDocker ? deps.getLocalDocker() : (deps.localDocker ?? null);
@@ -925,6 +1010,15 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_EXPORT_MIGRATION, async (_event, options) =>
 		(await requireLocalBots()).exportMigrationBundle(options),
 	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED,
+		async () => await buildLocalModelAuthSeed(agentDir()),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_REFRESH_MODELS, async () => {
+		const liveLocalBots = deps.getLocalBots?.() ?? resolvedLocalBots;
+		if (!liveLocalBots) return { refreshed: 0, deferred: 0 };
+		return await liveLocalBots.refreshModels();
+	});
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_BRIEFINGS, async (_event, options) =>
 		(await requireLocalBots()).listBriefings(options),
 	);
@@ -1096,6 +1190,11 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_GET_ACTIVITY_HEALTH, async () =>
 		(await requireLocalBots()).getActivityHealth(),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_GET_AUTONOMY_SNAPSHOT,
+		async (_event, options?: { botId?: string; forceRefresh?: boolean }) =>
+			(await requireLocalBots()).getAutonomySnapshot(options),
 	);
 	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_QUERY_ACTIVITY_DIGEST, async (_event, options) =>
 		(await requireLocalBots()).queryActivityDigest(options),
@@ -1448,6 +1547,35 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		}
 		try {
 			const response = await client.command({ ...cmd, id: _id } as RpcCommand, payload.timeoutMs);
+			if (response.success) {
+				const cmdType = cmd.type as string;
+				if (
+					cmdType === "login" ||
+					cmdType === "set_api_key" ||
+					cmdType === "logout" ||
+					cmdType === "delete_api_key"
+				) {
+					const rawProvider =
+						"providerId" in cmd && typeof (cmd as { providerId?: unknown }).providerId === "string"
+							? (cmd as { providerId: string }).providerId.trim()
+							: "provider" in cmd && typeof (cmd as { provider?: unknown }).provider === "string"
+								? (cmd as { provider: string }).provider.trim()
+								: "";
+					const isClearingApiKey =
+						cmdType === "set_api_key" &&
+						"apiKey" in cmd &&
+						typeof (cmd as { apiKey?: unknown }).apiKey === "string" &&
+						!(cmd as { apiKey: string }).apiKey.trim();
+					const removedProvider =
+						(cmdType === "logout" || cmdType === "delete_api_key" || isClearingApiKey) && rawProvider
+							? rawProvider
+							: undefined;
+					notifyModelsConfigChanged({
+						reason: "credentials",
+						...(removedProvider ? { removedCredentialProviders: [removedProvider] } : {}),
+					});
+				}
+			}
 			// F-OWN registration points carried by this passthrough: a successful
 			// switch_session attaches the issuer to that file; get_state is how
 			// the renderer's attach/hydrate reports the file (session_info_update
@@ -2550,6 +2678,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		) {
 			sidecarPool.refreshSpare();
 		}
+		if (result.importedCounts.credentials > 0) {
+			notifyModelsConfigChanged({ reason: "credentials" });
+		}
 		let menuRebuilt = false;
 		if (isLanguage(result.appliedGuiPrefs.language)) {
 			createMenu(windowManager, deps.spawnWindow, deps.browserHost);
@@ -2643,20 +2774,32 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		return listModelsProviders();
 	});
 
-	ipcMain.handle(IPC_COMMANDS.MODELS_PROVIDER_UPSERT, (_event, input: CustomProviderInput) => {
-		return upsertModelsProvider(input);
+	ipcMain.handle(IPC_COMMANDS.MODELS_PROVIDER_UPSERT, async (_event, input: CustomProviderInput) => {
+		const res = await upsertModelsProvider(input);
+		lastWatchedModelsContent = readWatchedModelsContent();
+		ensureModelsFileWatcher();
+		notifyModelsConfigChanged({ reason: "models-config" });
+		return res;
 	});
 
-	ipcMain.handle(IPC_COMMANDS.MODELS_PROVIDER_DELETE, (_event, id: string) => {
-		return deleteModelsProvider(id);
+	ipcMain.handle(IPC_COMMANDS.MODELS_PROVIDER_DELETE, async (_event, id: string) => {
+		const res = await deleteModelsProvider(id);
+		lastWatchedModelsContent = readWatchedModelsContent();
+		ensureModelsFileWatcher();
+		notifyModelsConfigChanged({ reason: "provider-deleted", removedProviders: id?.trim() ? [id.trim()] : undefined });
+		return res;
 	});
 
 	ipcMain.handle(IPC_COMMANDS.MODELS_IMAGE_BUDGET_GET, () => {
 		return getFallbackImageCountBudget();
 	});
 
-	ipcMain.handle(IPC_COMMANDS.MODELS_IMAGE_BUDGET_SET, (_event, value: number | "off" | null) => {
-		return setFallbackImageCountBudget(value);
+	ipcMain.handle(IPC_COMMANDS.MODELS_IMAGE_BUDGET_SET, async (_event, value: number | "off" | null) => {
+		const res = await setFallbackImageCountBudget(value);
+		lastWatchedModelsContent = readWatchedModelsContent();
+		ensureModelsFileWatcher();
+		notifyModelsConfigChanged({ reason: "models-config" });
+		return res;
 	});
 
 	// "Edit config" — open the agent's models.yml in the configured editor. The
@@ -2668,7 +2811,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		if (!existsSync(file)) {
 			await fsp.mkdir(path.dirname(file), { recursive: true });
 			await fsp.writeFile(file, "# Custom model providers.\nproviders: {}\n", "utf8");
+			lastWatchedModelsContent = readWatchedModelsContent();
 		}
+		ensureModelsFileWatcher();
 		const editor = readConfigEditor(prefsStore.get(CONFIG_EDITOR_PREF));
 		const opened =
 			process.platform === "darwin" && editor !== "system"

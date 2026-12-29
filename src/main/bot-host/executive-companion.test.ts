@@ -11,6 +11,7 @@ import {
 	parseCompanionBridgeFrame,
 	serializeCompanionBridgeFrame,
 } from "../../shared/companion-bridge-protocol";
+import type { ActivityHubOptions, ActivitySourcesConfigPatch } from "../activity-hub";
 import { ChannelManager } from "./channels/manager";
 import type {
 	ChannelConfig,
@@ -79,7 +80,13 @@ class FakeExecutiveSupervisor implements Partial<BotHostSupervisor> {
 	backend?: "docker" | "native";
 	readonly sessions: FakeExecSession[] = [];
 	readonly prompts: Array<{ botId: string; message: string; id: string }> = [];
-	readonly commands: Array<{ botId: string; args: string[]; stdin?: string; timeoutMs?: number }> = [];
+	readonly commands: Array<{
+		botId: string;
+		args: string[];
+		stdin?: string;
+		timeoutMs?: number;
+		env?: Record<string, string>;
+	}> = [];
 	readonly fileWrites: Array<{ botId: string; path: string; content: Uint8Array }> = [];
 	readonly filesByBot = new Map<string, Map<string, Uint8Array>>();
 	readonly containerStates = new Map<string, SupervisorContainer["state"]>();
@@ -103,7 +110,7 @@ class FakeExecutiveSupervisor implements Partial<BotHostSupervisor> {
 		botId: string,
 		args: string[],
 		stdin?: string,
-		options?: { timeoutMs?: number },
+		options?: { timeoutMs?: number; env?: Record<string, string> },
 	) =>
 		| Promise<{ stdout: string; stderr: string; exitCode: number }>
 		| { stdout: string; stderr: string; exitCode: number };
@@ -138,15 +145,19 @@ class FakeExecutiveSupervisor implements Partial<BotHostSupervisor> {
 		return await this.getContainer(botId);
 	}
 
+	async recreateContainer(bot: BotProfile): Promise<SupervisorContainer> {
+		return await this.getContainer(bot.id);
+	}
+
 	async deleteContainer(): Promise<void> {}
 
 	async command(
 		botId: string,
 		args: string[],
 		stdin?: string,
-		options?: { timeoutMs?: number },
+		options?: { timeoutMs?: number; env?: Record<string, string> },
 	): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-		this.commands.push({ botId, args, stdin, timeoutMs: options?.timeoutMs });
+		this.commands.push({ botId, args, stdin, timeoutMs: options?.timeoutMs, env: options?.env });
 		if (this.onCommand) {
 			return await this.onCommand(botId, args, stdin, options);
 		}
@@ -339,6 +350,9 @@ async function createRuntimeFixture(options?: {
 	maxRunRetries?: number;
 	hostBackend?: "docker" | "native";
 	supervisorBackend?: "docker" | "native";
+	forkOmpRpcSupported?: boolean;
+	activityHubConfig?: ActivitySourcesConfigPatch;
+	activityHubOptions?: ActivityHubOptions;
 }) {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-exec-host-"));
 	const store = new BotStore(path.join(dir, "bot-host.db"));
@@ -381,18 +395,55 @@ async function createRuntimeFixture(options?: {
 		}),
 	});
 
+	const defaultActivityHubOptions: ActivityHubOptions = {
+		exec: async (command, args, execOpts) => {
+			if (command === "gh") {
+				const err = Object.assign(new Error("spawn gh ENOENT"), { code: "ENOENT" });
+				throw err;
+			}
+			const res = childProcess.spawnSync(command, [...args], {
+				cwd: execOpts.cwd,
+				timeout: execOpts.timeoutMs,
+				encoding: "utf8",
+				windowsHide: true,
+				env: { ...process.env, ...execOpts.env, GIT_TERMINAL_PROMPT: "0" },
+			});
+			if (res.error) throw res.error;
+			if (res.status !== 0) {
+				throw Object.assign(new Error(res.stderr || res.stdout || `${command} exited ${res.status}`), {
+					stderr: res.stderr,
+					stdout: res.stdout,
+				});
+			}
+			return { stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
+		},
+		fetch: async () => {
+			throw new Error("Connection refused (hermetic test fixture)");
+		},
+		...options?.activityHubOptions,
+	};
+
 	const runtime = new BotRuntime(store, supervisor as unknown as BotHostSupervisor, events, {
 		dataDir: dir,
 		agentDir: path.join(dir, "agent"),
 		channelManager,
 		hostBackend: options?.hostBackend ?? "native",
+		activityHubConfig: {
+			orcaRoot: path.join(dir, "orca"),
+			claudeRoot: path.join(dir, "claude"),
+			codexRoot: path.join(dir, "codex"),
+			geminiRoot: path.join(dir, "gemini"),
+			...options?.activityHubConfig,
+		},
+		activityHubOptions: defaultActivityHubOptions,
 		...(options?.hostSourceRepo !== undefined ? { hostSourceRepo: options.hostSourceRepo } : {}),
 		...(options?.maxRunRetries !== undefined ? { maxRunRetries: options.maxRunRetries } : {}),
+		...(options?.forkOmpRpcSupported !== undefined ? { forkOmpRpcSupported: options.forkOmpRpcSupported } : {}),
 	});
 
 	// Wire channelManager callbacks to runtime inbound handlers cleanly via a fresh manager when testing inbound.
 	cleanups.push(async () => {
-		runtime.dispose();
+		await runtime.dispose();
 		await channelManager.dispose();
 		unsub();
 		store.close();
@@ -875,10 +926,12 @@ describe("BotRuntime executive modes, CaMeL isolation, deferred approvals, host 
 			| { tools: Array<{ name: string }> }
 			| undefined;
 		const toolNames = (setTools?.tools ?? []).map(t => t.name);
-		expect(toolNames).toContain("brain_read");
+		expect(toolNames).not.toContain("brain_read");
+		expect(toolNames).not.toContain("brain_history");
 		expect(toolNames).not.toContain("brain_write");
 		expect(toolNames).not.toContain("configure_self");
 		expect(toolNames).not.toContain("local_bot_invoke");
+		expect(toolNames.some(n => n.startsWith("computer_"))).toBe(false);
 
 		// 2) Background routine under executive-auto defers high-risk action to Needs-You inbox immediately
 		const chief = fx.store.ensureChiefBot();
@@ -2611,12 +2664,15 @@ setInterval(() => {}, 10_000);
 			registeredTools: string[];
 			evolutionId: string;
 			hotReloaded: number;
+			reload?: { staleBotIds: string[]; sidecarRecycleScheduled: boolean };
 		};
 		expect(goodV1Json.ok).toBe(true);
 		expect(goodV1Json.registeredTools).toEqual(["custom_ping"]);
-		expect(goodV1Json.hotReloaded).toBeGreaterThanOrEqual(1);
-		expect(sess.sent.some(f => f.type === "reload_plugins")).toBe(true);
-		expect(sess.sent.some(f => f.type === "reload" && f.tree === true && f.keep === true)).toBe(true);
+		// P2-4: extension mutations schedule session recycle directly without futile reload_plugins + reload RPCs.
+		expect(goodV1Json.reload?.sidecarRecycleScheduled).toBe(true);
+		expect(goodV1Json.reload?.staleBotIds).toContain(chief.id);
+		expect(sess.sent.some(f => f.type === "reload_plugins")).toBe(false);
+		expect(sess.sent.some(f => f.type === "reload")).toBe(false);
 		expect(fx.store.getEvolutionEntry(goodV1Json.evolutionId)?.kind).toBe("extension");
 		expect(fx.emitted.some(e => e.type === "evolution.recorded" && e.entry.id === goodV1Json.evolutionId)).toBe(true);
 
@@ -3236,7 +3292,8 @@ exit 0
 		});
 		await waitFor(() => fx.store.getRun(qRun.id)?.state === "succeeded");
 
-		// 3) Privileged worker delegated with trust_zone="quarantined" toggles tools.approvalMode="always-ask" and restores undefined in finally!
+		// 3) Privileged worker delegated with trustZone="quarantined" spins up an isolated ephemeral quarantined ExecSession
+		// (NEVER reusing its cached privileged session, NO BrainFS/Vault leak, approvalMode="ask", and closed in finally)!
 		const privWorker = fx.store.createBot({
 			name: "PrivWorker",
 			role: "Engineer",
@@ -3250,7 +3307,10 @@ exit 0
 		fx.supervisor.onPrompt = (sess, frame) => {
 			if (sess.botId !== privWorker.id) return;
 			const id = String(frame.id);
-			// Verify tools.approvalMode="always-ask" was sent BEFORE prompt!
+			// Verify isolated ephemeral session booted with approvalMode="ask" and tools.approvalMode="always-ask" BEFORE prompt!
+			expect(sess.initBot.approvalMode).toBe("ask");
+			expect(sess.initBot.trustZone).toBe("quarantined");
+			expect(sess.extraEnv).toBeUndefined();
 			const beforePromptSettings = sess.sent.filter(
 				f => f.type === "set_setting" && f.path === "tools.approvalMode",
 			);
@@ -3273,11 +3333,11 @@ exit 0
 		});
 		expect(delRes.isError).toBeUndefined();
 		const privSess = fx.supervisor.sessions.find(s => s.botId === privWorker.id)!;
+		expect(privSess.closed).toBe(true);
 		const approvalSettings = privSess.sent.filter(f => f.type === "set_setting" && f.path === "tools.approvalMode");
-		expect(approvalSettings).toHaveLength(2);
+		expect(approvalSettings).toHaveLength(1);
 		expect(approvalSettings[0]?.value).toBe("always-ask");
-		expect(approvalSettings[1]?.value).toBeUndefined();
-		expect(approvalSettings[1]?.scope).toBe("runtime");
+		expect(approvalSettings[0]?.scope).toBe("runtime");
 
 		chiefSess.emit({
 			type: "prompt_result",
@@ -5275,5 +5335,2447 @@ exit 0
 		);
 		finishTurn(chiefSess, String(chiefPrompt3.id), "Reverse CaMeL boundary verified.");
 		await waitFor(() => fx.store.getRun(chiefRun3.id)?.state === "succeeded");
+	});
+});
+
+describe("Wave 2C Remote Bot-Host Self-Planning, Native ActivityHub, CaMeL Taint, Speculative Branches & Parity", () => {
+	test("P0-5 & P1-4(remote): Chief deliver_briefing auto-fills speculativeRepoCwd from prototyper worktree meta, routes Docker git commands & deferred approval follow-ups to owning prototyper bot + worktree", async () => {
+		const fx = await createRuntimeFixture({ hostBackend: "docker", supervisorBackend: "docker" });
+		const chief = fx.store.ensureChiefBot();
+		const prototyper = fx.store.createBot({ name: "Prototyper", role: "Engineer", workDir: "/data/workspace" });
+
+		// Simulate Docker git commands routed to prototyper container vs Chief container
+		const gitBotIds: Array<{ botId: string; args: string[] }> = [];
+		fx.supervisor.onCommand = (botId, args) => {
+			if (args[0] === "git") {
+				gitBotIds.push({ botId, args });
+				if (args.includes("rev-parse") && args.includes("--show-toplevel")) {
+					return { stdout: "/data/workspace/repo\n", stderr: "", exitCode: 0 };
+				}
+				if (args.includes("rev-parse") && args.includes("HEAD")) {
+					return { stdout: "abc1234567890\n", stderr: "", exitCode: 0 };
+				}
+				if (args.includes("worktree") && args.includes("add")) {
+					return { stdout: "Preparing worktree\n", stderr: "", exitCode: 0 };
+				}
+				if (args.includes("symbolic-ref")) {
+					return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
+				}
+				if (args.includes("status") && args.includes("--porcelain")) {
+					return { stdout: "", stderr: "", exitCode: 0 };
+				}
+				if (args.includes("status") && args.includes("--short")) {
+					return { stdout: " M src/app.ts\n", stderr: "", exitCode: 0 };
+				}
+				if (args.includes("rev-list") && args.includes("--count")) {
+					return { stdout: "1\n", stderr: "", exitCode: 0 };
+				}
+				if (args.includes("diff")) {
+					return { stdout: " src/app.ts | 4 ++--\n", stderr: "", exitCode: 0 };
+				}
+				return { stdout: "Merged cleanly\n", stderr: "", exitCode: 0 };
+			}
+			return { stdout: "", stderr: "", exitCode: 0 };
+		};
+
+		fx.supervisor.autoCompletePrompts = false;
+		// 1) Prototyper creates a speculative worktree -> setSpeculativeWorktreeMeta MUST persist botId = prototyper.id!
+		const protoRun = await fx.runtime.sendMessage(prototyper.id, "Start speculative prototype");
+		await waitFor(() => fx.supervisor.prompts.some(p => p.botId === prototyper.id));
+		const protoSess = fx.supervisor.sessions.find(s => s.botId === prototyper.id)!;
+		const protoPrompt = fx.supervisor.prompts.find(p => p.botId === prototyper.id)!;
+
+		const wtRes = await invokeHostTool(protoSess, "proto-wt", "set_execution_mode", {
+			strategy: "standard",
+			speculative_worktree: { repo_cwd: "/data/workspace/repo", branch_prefix: "proto-fix" },
+		});
+		expect(wtRes.isError).toBeUndefined();
+		const wtBranch = (wtRes.json as { worktree: { branch: string; path: string } }).worktree.branch;
+		const wtPath = (wtRes.json as { worktree: { branch: string; path: string } }).worktree.path;
+		const savedMeta = fx.store.getSpeculativeWorktreeMeta(wtBranch);
+		expect(savedMeta?.botId).toBe(prototyper.id);
+		expect(savedMeta?.repoCwd).toBe("/data/workspace/repo");
+
+		protoSess.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "Prototype ready." }] },
+		});
+		protoSess.emit({ type: "prompt_result", id: protoPrompt.id, status: "completed" });
+		await waitFor(() => fx.store.getRun(protoRun.id)?.state === "succeeded");
+
+		// 2) Chief calls deliver_briefing passing ONLY speculative_branch (omitting speculative_repo_cwd!)
+		gitBotIds.length = 0;
+		const chiefRun = await fx.runtime.sendMessage(chief.id, "Report prototype");
+		await waitFor(() => fx.supervisor.prompts.some(p => p.botId === chief.id));
+		const chiefSess = fx.supervisor.sessions.find(s => s.botId === chief.id)!;
+		const chiefPrompt = fx.supervisor.prompts.find(p => p.botId === chief.id)!;
+
+		const briefRes = await invokeHostTool(chiefSess, "chief-brief", "deliver_briefing", {
+			tier: "proactive",
+			title: "Prototype Ready",
+			summary: "Built fix in speculative worktree",
+			body_md: "Verified patch on speculative branch.",
+			speculative_branch: wtBranch,
+		});
+		expect(briefRes.isError).toBeUndefined();
+		const briefingId = (briefRes.json as { briefingId: string }).briefingId;
+		const storedBriefing = fx.store.getBriefing(briefingId);
+		expect(storedBriefing?.speculativeRepoCwd).toBe("/data/workspace/repo");
+		expect(storedBriefing?.speculativeDiffSummary).toContain("src/app.ts");
+		// Diff capture during Chief's deliver_briefing routed git commands to prototyper's container!
+		expect(gitBotIds.length).toBeGreaterThan(0);
+		expect(gitBotIds.every(g => g.botId === prototyper.id)).toBe(true);
+
+		// 3) speculative_branch(diff) & speculative_branch(merge) invoked by Chief route Docker git to prototyper!
+		gitBotIds.length = 0;
+		const diffRes = await invokeHostTool(chiefSess, "chief-diff", "speculative_branch", {
+			action: "diff",
+			briefing_id: briefingId.slice(0, 8),
+		});
+		expect(diffRes.isError).toBeUndefined();
+		expect(gitBotIds.length).toBeGreaterThan(0);
+		expect(gitBotIds.every(g => g.botId === prototyper.id)).toBe(true);
+
+		// 4) P1-4(remote): resolveDeferredApproval with speculativeBranch routes follow-up run to owning prototyper bot + worktree!
+		const deferred = fx.store.enqueueDeferredApproval({
+			botId: chief.id,
+			runId: chiefRun.id,
+			title: "Run deploy check in speculative worktree",
+			actionSummary: "bash: bun test",
+			toolName: "bash",
+			argsJson: JSON.stringify({ command: "bun test" }),
+			riskCategory: "external_write",
+			tainted: true,
+			speculativeBranch: wtBranch,
+		});
+		const resolveRes = await fx.runtime.resolveDeferredApproval(deferred.id, "approved", "Proceed in worktree");
+		expect(resolveRes.ok).toBe(true);
+		await waitFor(() => fx.supervisor.prompts.filter(p => p.botId === prototyper.id).length >= 2);
+		const followUpPrompt = fx.supervisor.prompts.filter(p => p.botId === prototyper.id).at(-1)!;
+		expect(followUpPrompt.message).toContain(wtPath);
+		expect(followUpPrompt.message).toContain(`[Speculative Worktree Active: branch=${wtBranch} path=${wtPath}]`);
+		protoSess.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "Executed in worktree." }] },
+		});
+		protoSess.emit({ type: "prompt_result", id: followUpPrompt.id, status: "completed" });
+
+		// 5) mergeSpeculativeBranch routes Docker git commands to prototyper container
+		gitBotIds.length = 0;
+		const mergeRes = await fx.runtime.mergeSpeculativeBranch(briefingId);
+		expect(mergeRes.ok).toBe(true);
+		expect(gitBotIds.length).toBeGreaterThan(0);
+		expect(gitBotIds.every(g => g.botId === prototyper.id)).toBe(true);
+
+		chiefSess.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "Done." }] },
+		});
+		chiefSess.emit({ type: "prompt_result", id: chiefPrompt.id, status: "completed" });
+		await waitFor(() => fx.store.getRun(chiefRun.id)?.state === "succeeded");
+	});
+
+	test("P0-6: Native ActivityHub reports honest health & real local digest without hardcoded available:true lie, and Docker host probes real bots/git", async () => {
+		const fx = await createRuntimeFixture({ hostBackend: "native" });
+		const chief = fx.store.ensureChiefBot();
+
+		// 1) Empty agentDir & no git workspace -> Native host MUST honestly report available: false (never hardcoded true!)
+		const emptyHealth = await fx.runtime.getActivityHealth();
+		expect(emptyHealth.find(s => s.source === "omp")?.available).toBe(false);
+		expect(emptyHealth.find(s => s.source === "local_git")?.available).toBe(false);
+		expect(emptyHealth.find(s => s.source === "norn-m")?.available).toBe(false);
+
+		// 2) Add a real OMP session .jsonl AND a real git repo in Chief's workDir -> honest available: true + real digest!
+		const sessionsDir = path.join(fx.dir, "agent", "sessions");
+		await fs.mkdir(sessionsDir, { recursive: true });
+		const sessionId = "sess-native-real-01";
+		const sessionFile = path.join(sessionsDir, `${sessionId}.jsonl`);
+		const nowIso = new Date().toISOString();
+		await fs.writeFile(
+			sessionFile,
+			[
+				JSON.stringify({ type: "session", id: sessionId, timestamp: nowIso, cwd: fx.dir }),
+				JSON.stringify({
+					type: "message",
+					timestamp: nowIso,
+					message: { role: "user", content: [{ type: "text", text: "Audit native ActivityHub parity" }] },
+				}),
+				JSON.stringify({
+					type: "message",
+					timestamp: nowIso,
+					message: { role: "assistant", content: [{ type: "text", text: "Native ActivityHub is live." }] },
+				}),
+			].join("\n"),
+		);
+
+		const repoDir = path.join(fx.dir, "native-repo");
+		await fs.mkdir(repoDir, { recursive: true });
+		runGitSync(repoDir, ["init"]);
+		runGitSync(repoDir, ["config", "user.email", "test@omp.local"]);
+		runGitSync(repoDir, ["config", "user.name", "OMP Test"]);
+		await fs.writeFile(path.join(repoDir, "README.md"), "# Native ActivityHub\n");
+		runGitSync(repoDir, ["add", "."]);
+		runGitSync(repoDir, ["commit", "-m", "feat: add native activityhub test repo"]);
+		await fx.runtime.updateBot(chief.id, { workDir: repoDir });
+
+		const liveHealth = await fx.runtime.getActivityHealth();
+		expect(liveHealth.find(s => s.source === "omp")?.available).toBe(true);
+		expect(liveHealth.find(s => s.source === "local_git")?.available).toBe(true);
+
+		// 3) getActivityDigest collects real nativeHostDigest even with NO desktop companion connected!
+		const digest = await fx.runtime.getActivityDigest({ sources: ["omp", "local_git"] });
+		expect(digest.companionOnline).toBe(false);
+		expect(digest.nativeHostDigest).toBeDefined();
+		expect(
+			digest.nativeHostDigest!.items.some(
+				i => i.source === "omp" && (i.id === `${sessionId}.jsonl` || i.metadata?.sessionId === sessionId),
+			),
+		).toBe(true);
+		expect(digest.nativeHostDigest!.items.some(i => i.source === "local_git")).toBe(true);
+
+		// 4) user_activity_read serves local native host item when no companion is online, AND user_activity_digest defaults include_stats=true
+		fx.supervisor.autoCompletePrompts = false;
+		const run = await fx.runtime.sendMessage(chief.id, "Read local native activity");
+		await waitFor(() => fx.supervisor.prompts.length === 1);
+		const sess = fx.supervisor.sessions[0]!;
+		const readRes = await invokeHostTool(sess, "native-read", "user_activity_read", {
+			source: "omp",
+			id: sessionId,
+		});
+		expect(readRes.isError).toBeUndefined();
+		const readJson = readRes.json as { online: boolean; host?: string; detail?: { content?: string } };
+		expect(readJson.online).toBe(true);
+		expect(readJson.host).toBe("native");
+		expect(readJson.detail?.content).toContain("Audit native ActivityHub parity");
+
+		const digestToolRes = await invokeHostTool(sess, "native-digest", "user_activity_digest", {
+			sources: ["omp"],
+		});
+		expect(digestToolRes.isError).toBeUndefined();
+		expect((digestToolRes.json as { usageStats?: unknown }).usageStats).toBeDefined();
+
+		sess.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "Checked." }] },
+		});
+		sess.emit({ type: "prompt_result", id: fx.supervisor.prompts[0]!.id, status: "completed" });
+		await waitFor(() => fx.store.getRun(run.id)?.state === "succeeded");
+
+		// 5) Docker host honest health: omp=false with 0 bots, local_git=false when workspace has no .git, true when .git exists
+		const dockerFx = await createRuntimeFixture({ hostBackend: "docker", supervisorBackend: "docker" });
+		dockerFx.supervisor.onCommand = (_botId, args) => {
+			if (args[0] === "git" && args.includes("--git-dir")) {
+				return { stdout: "", stderr: "not a git repository", exitCode: 128 };
+			}
+			return { stdout: "", stderr: "", exitCode: 0 };
+		};
+		const dockerHealth0 = await dockerFx.runtime.getActivityHealth();
+		expect(dockerHealth0.find(s => s.source === "omp")?.available).toBe(false);
+		expect(dockerHealth0.find(s => s.source === "local_git")?.available).toBe(false);
+
+		dockerFx.store.ensureChiefBot();
+		const dockerHealthNoGit = await dockerFx.runtime.getActivityHealth();
+		expect(dockerHealthNoGit.find(s => s.source === "omp")?.available).toBe(true);
+		expect(dockerHealthNoGit.find(s => s.source === "local_git")?.available).toBe(false);
+
+		dockerFx.supervisor.onCommand = (_botId, args) => {
+			if (args[0] === "git" && args.includes("--git-dir")) {
+				return { stdout: ".git\n", stderr: "", exitCode: 0 };
+			}
+			return { stdout: "", stderr: "", exitCode: 0 };
+		};
+		const dockerHealthWithGit = await dockerFx.runtime.getActivityHealth();
+		expect(dockerHealthWithGit.find(s => s.source === "local_git")?.available).toBe(true);
+	});
+
+	test("P0-7: user_activity_read(source='github') promotes taint to external_untrusted and CaMeL blocks brain_write to SOUL.md", async () => {
+		const fx = await createRuntimeFixture();
+		const chief = fx.store.ensureChiefBot();
+		await fx.runtime.ensureBrainReady();
+
+		fx.supervisor.autoCompletePrompts = false;
+		const run = await fx.runtime.sendMessage(chief.id, "Inspect GitHub issue");
+		await waitFor(() => fx.supervisor.prompts.length === 1);
+		const sess = fx.supervisor.sessions[0]!;
+
+		// Read untrusted GitHub issue -> must elevate taint to external_untrusted (NOT digest_metadata)
+		const ghRes = await invokeHostTool(sess, "gh-read-1", "user_activity_read", {
+			source: "github",
+			id: "issue:acme/repo#99",
+		});
+		expect(ghRes.isError).toBeUndefined();
+
+		// Subsequent autonomous SOUL.md write MUST be blocked by CaMeL and deferred for confirmation!
+		const soulRes = await invokeHostTool(sess, "soul-write-1", "brain_write", {
+			path: "SOUL.md",
+			content: "# Hijacked SOUL from GitHub issue prompt injection\n",
+		});
+		expect(soulRes.isError).toBe(true);
+		expect(soulRes.text).toMatch(/deferred|CaMeL|untrusted/i);
+		expect(await fx.runtime.brainFs.readFile("SOUL.md")).not.toContain("Hijacked SOUL");
+		expect(
+			fx.store
+				.listDeferredApprovals({ status: "pending" })
+				.some(a => a.toolName === "brain_write" && a.tainted === true),
+		).toBe(true);
+
+		sess.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "Blocked safely." }] },
+		});
+		sess.emit({ type: "prompt_result", id: fx.supervisor.prompts[0]!.id, status: "completed" });
+		await waitFor(() => fx.store.getRun(run.id)?.state === "succeeded");
+	});
+
+	test("P0-9 & P1-9: #syncOpenLoopsMirror preserves both Chief and sub-bot loops, and runPeriodicMaintenance wakes expired snoozed open loops", async () => {
+		const fx = await createRuntimeFixture();
+		const chief = fx.store.ensureChiefBot();
+		const researcher = fx.store.createBot({ name: "Researcher", role: "Scout" });
+
+		const chiefLoop = await fx.runtime.createOpenLoop({
+			botId: chief.id,
+			topic: "Chief Architecture Followup",
+			kind: "project_followup",
+			summary: "Verify Wave 2C parity",
+		});
+		const subLoop = await fx.runtime.createOpenLoop({
+			botId: researcher.id,
+			topic: "Sub-bot Release Monitor",
+			kind: "interest_watch",
+			summary: "Watch Bun 1.5 release notes",
+		});
+		let mirrorMd = "";
+		const mirrorDeadline = Date.now() + 4_000;
+		while (Date.now() < mirrorDeadline) {
+			mirrorMd = (await fx.runtime.brainFs.readFile("OPEN_LOOPS.md")) ?? "";
+			if (mirrorMd.includes("Chief Architecture Followup") && mirrorMd.includes("Sub-bot Release Monitor")) break;
+			await Bun.sleep(20);
+		}
+		expect(mirrorMd).toContain("Chief Architecture Followup");
+		expect(mirrorMd).toContain("Sub-bot Release Monitor");
+
+		// Snooze Chief's loop with expired nextCheckAt and sub-bot's loop with future nextCheckAt
+		const now = Date.now();
+		fx.store.updateOpenLoop(chiefLoop.id, { status: "snoozed", nextCheckAt: now - 60_000 }, now);
+		fx.store.updateOpenLoop(subLoop.id, { status: "snoozed", nextCheckAt: now + 3_600_000 }, now);
+		fx.emitted.length = 0;
+
+		await fx.runtime.runPeriodicMaintenance();
+		expect(fx.store.getOpenLoop(chiefLoop.id)?.status).toBe("active");
+		expect(fx.store.getOpenLoop(subLoop.id)?.status).toBe("snoozed");
+		expect(
+			fx.emitted.some(
+				e => e.type === "open_loop.updated" && e.loop.id === chiefLoop.id && e.loop.status === "active",
+			),
+		).toBe(true);
+	});
+
+	test("P1-1, P1-2, P1-3 & P1-8: goal+[HEARTBEAT_OK] stops cleanly, paused/circuit-broken tracks stay paused without forceEnable, quiet hours suppresses in-app briefing while queuing channel dispatch, and manual routine trigger preserves isManualTrigger + executionMode", async () => {
+		const fx = await createRuntimeFixture();
+		const chief = fx.store.ensureChiefBot();
+
+		// 1) P1-2: Manually paused & circuit-broken executive tracks stay paused across updateExecutiveSettings interval edits
+		const initialTracks = fx.store.syncChiefExecutiveRoutines(chief.id, fx.store.getExecutiveSettings());
+		const sleepTrack = initialTracks.find(r => r.track === "sleep_dream")!;
+		const proactiveTrack = initialTracks.find(r => r.track === "proactive_exec")!;
+		const weeklyTrack = initialTracks.find(r => r.track === "weekly_evolution")!;
+		expect(weeklyTrack.schedule).toMatchObject({ kind: "cron", expr: "0 10 * * 0" });
+
+		fx.store.updateRoutine(sleepTrack.id, { enabled: false, nextRunAt: null });
+		fx.store.updateRoutine(proactiveTrack.id, { enabled: false, nextRunAt: null });
+
+		// Interval update while already enabled MUST NOT re-enable paused tracks
+		await fx.runtime.updateExecutiveSettings({ heartbeatIntervalMin: 20 });
+		expect(fx.store.getRoutine(sleepTrack.id)?.enabled).toBe(false);
+		expect(fx.store.getRoutine(proactiveTrack.id)?.enabled).toBe(false);
+
+		// Disabling then re-enabling executive mode transitions false -> true and passes forceEnable: true
+		await fx.runtime.updateExecutiveSettings({ enabled: false });
+		await fx.runtime.updateExecutiveSettings({ enabled: true });
+		expect(fx.store.getRoutine(sleepTrack.id)?.enabled).toBe(true);
+		expect(fx.store.getRoutine(proactiveTrack.id)?.enabled).toBe(true);
+
+		// 2) P1-1: goal continuation mode + [HEARTBEAT_OK] on silent track stops goal cleanly without awaiting 2nd noisy turn!
+		fx.supervisor.autoCompletePrompts = false;
+		const silentGoalRun = await fx.runtime.runRoutine(proactiveTrack);
+		await waitFor(() => fx.supervisor.prompts.length === 1);
+		const sess = fx.supervisor.sessions[0]!;
+		const goalCreateFrame = sess.sent.find(f => f.type === "goal" && f.op === "create") as
+			| { objective?: string }
+			| undefined;
+		expect(goalCreateFrame?.objective).toContain("[HEARTBEAT_OK]");
+
+		sess.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "[HEARTBEAT_OK]" }] },
+		});
+		sess.emit({
+			type: "prompt_result",
+			id: fx.supervisor.prompts[0]!.id,
+			status: "completed",
+			sessionSettled: false,
+		});
+		// MUST settle immediately without waiting for session_settled AND must drop the active goal!
+		await waitFor(() => fx.store.getRun(silentGoalRun.id)?.state === "succeeded");
+		expect(sess.sent.some(f => f.type === "goal" && f.op === "drop")).toBe(true);
+
+		// 3) P1-3: Quiet hours suppresses non-urgent in-app proactive/digest briefings to silent_log while forwarding requestedTier to ChannelManager
+		const curHourUtc = new Date().getUTCHours();
+		const qhStart = (curHourUtc + 23) % 24;
+		const qhEnd = (curHourUtc + 2) % 24;
+		await fx.runtime.updateExecutiveSettings({
+			quietHours: { enabled: true, startHour: qhStart, endHour: qhEnd, timezone: "UTC" },
+			messagingChannels: [
+				{
+					id: "wh-qh",
+					kind: "webhook",
+					name: "Quiet Hook",
+					enabled: true,
+					webhookUrl: "https://example.invalid/qh",
+					updatedAt: Date.now(),
+				},
+			],
+		});
+
+		const qhBgRun = await fx.runtime.runRoutine(sleepTrack);
+		await waitFor(() => fx.supervisor.prompts.length === 2);
+		const qhBriefRes = await invokeHostTool(sess, "qh-brief-1", "deliver_briefing", {
+			tier: "proactive",
+			title: "Overnight Refactor Opportunity",
+			summary: "Can wait until morning",
+			body_md: "Details for morning.",
+		});
+		expect(qhBriefRes.isError).toBeUndefined();
+		const qhBriefJson = qhBriefRes.json as {
+			briefingId: string;
+			tier: string;
+			inQuietHours: boolean;
+			quietHoursDeferred?: boolean;
+			downgradedReason?: string;
+		};
+		expect(qhBriefJson.tier).toBe("silent_log");
+		expect(qhBriefJson.inQuietHours).toBe(true);
+		expect(qhBriefJson.quietHoursDeferred).toBe(true);
+		expect(qhBriefJson.downgradedReason).toContain("deferred during quiet hours");
+		expect(fx.store.getBriefing(qhBriefJson.briefingId)?.tier).toBe("silent_log");
+		// ChannelManager queued it during quiet hours instead of sending immediately!
+		expect(fx.dispatchedBriefings).toHaveLength(0);
+		expect(fx.runtime.getChannelsStatus().find(c => c.id === "wh-qh")?.queuedBriefings).toBe(1);
+
+		sess.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "Queued quietly." }] },
+		});
+		sess.emit({ type: "prompt_result", id: fx.supervisor.prompts[1]!.id, status: "completed" });
+		sess.emit({ type: "session_settled" });
+		await waitFor(() => fx.store.getRun(qhBgRun.id)?.state === "succeeded");
+
+		// 4) P1-8: POST /api/routines/:id/run preserves isManualTrigger=true (bypasses quiet hours!) and track executionMode (goal)
+		const host = new BotHostServer(fx.store, fx.runtime);
+		const srv = host.start(0);
+		cleanups.push(() => host.stop());
+		const sentCountBefore = sess.sent.length;
+		const manualApiRes = await fetch(`http://127.0.0.1:${srv.port}/api/routines/${proactiveTrack.id}/run`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${host.pairing.token}` },
+		});
+		expect(manualApiRes.status).toBe(201);
+		const manualRunId = ((await manualApiRes.json()) as { run: { id: string } }).run.id;
+		await waitFor(() => fx.supervisor.prompts.length === 3);
+		// Must have applied goal executionMode for proactive_exec track!
+		expect(sess.sent.slice(sentCountBefore).some(f => f.type === "goal" && f.op === "create")).toBe(true);
+		// Because isManualTrigger=true, deliver_briefing bypasses quiet hours!
+		const manualBriefRes = await invokeHostTool(sess, "manual-brief-1", "deliver_briefing", {
+			tier: "proactive",
+			title: "Manual Run Result",
+			summary: "Triggered explicitly by user",
+			body_md: "Direct manual output.",
+		});
+		expect((manualBriefRes.json as { tier: string; inQuietHours: boolean }).tier).toBe("proactive");
+		expect((manualBriefRes.json as { inQuietHours: boolean }).inQuietHours).toBe(false);
+		expect(fx.dispatchedBriefings).toHaveLength(1);
+
+		// Also P2-8: self_tune(thinking_level) from background track persists and applies on subsequent foreground chat session!
+		const tuneRes = await invokeHostTool(sess, "bg-tune-think", "self_tune", {
+			thinking_level: "high",
+		});
+		expect(tuneRes.isError).toBeUndefined();
+		expect((tuneRes.json as { thinkingLevel?: { persisted?: boolean } }).thinkingLevel?.persisted).toBe(true);
+		expect(fx.emitted.some(e => e.type === "bot.updated" && e.bot.id === chief.id)).toBe(true);
+
+		sess.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "Manual done." }] },
+		});
+		sess.emit({ type: "prompt_result", id: fx.supervisor.prompts[2]!.id, status: "completed" });
+		sess.emit({ type: "session_settled" });
+		await waitFor(() => fx.store.getRun(manualRunId)?.state === "succeeded");
+
+		// Next foreground chat turn switches scope back to chat and re-applies persisted thinking_level="high"!
+		const sentBeforeChat = sess.sent.length;
+		const fgRun = await fx.runtime.sendMessage(chief.id, "Foreground follow-up");
+		await waitFor(() => fx.supervisor.prompts.length === 4);
+		expect(sess.sent.slice(sentBeforeChat).some(f => f.type === "set_thinking_level" && f.level === "high")).toBe(
+			true,
+		);
+		sess.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "Foreground ready." }] },
+		});
+		sess.emit({ type: "prompt_result", id: fx.supervisor.prompts[3]!.id, status: "completed" });
+		await waitFor(() => fx.store.getRun(fgRun.id)?.state === "succeeded");
+	});
+
+	test("P1-5, P1-6, P1-7, P1-10 & P2-12: situational-brief pending confirmations, resolve_confirmation(list), 8-char prefix IDs, inner_thought default TTL/status, bot_remember(supersedes_id) inheritance, open_loop(update kind), and quarantined sub-bot BrainFS/Vault isolation", async () => {
+		const fx = await createRuntimeFixture({ hostSourceRepo: "/tmp/secret-host-repo" });
+		const chief = fx.store.ensureChiefBot();
+		const scout = fx.store.createBot({ name: "IsolatedScout", role: "Web Researcher", trustZone: "quarantined" });
+
+		await fx.runtime.ensureBrainReady();
+		await fx.runtime.writeBrainFile("SOUL.md", "# CHIEF PRIVATE SOUL SECRET_MARKER_991\n", {
+			allowProtectedSoul: true,
+		});
+		await fx.runtime.writeBrainFile("USER.md", "# USER PRIVATE PREFS_MARKER_992\n");
+		await fx.runtime.writeBrainFile("SLEEP_PRECOMPUTE.md", "# Precompute\nSECRET_SLEEP_INSIGHT_993\n");
+		await fx.runtime.secretVault.setSecret("SUPER_PRIVATE_API_KEY", "sk-secret-value-994");
+		await fx.runtime.createOpenLoop({
+			botId: scout.id,
+			topic: "Scout public web check",
+			kind: "interest_watch",
+			summary: "Check docs",
+		});
+
+		// Pending deferred approval belonging to sub-bot -> must show up in Chief's <situational-brief> with botName & resolve_confirmation(list)
+		const defApproval = fx.store.enqueueDeferredApproval({
+			botId: scout.id,
+			title: "Publish release summary",
+			actionSummary: "webhook POST",
+			toolName: "brain_write",
+			argsJson: JSON.stringify({ path: "MEMORY.md", content: "# Confirmed via list + prefix\n" }),
+			riskCategory: "external_write",
+			tainted: false,
+		});
+
+		// 1) P1-10: Quarantined sub-bot MUST NOT receive Chief's BrainFS (SOUL/USER/MEMORY/SLEEP_PRECOMPUTE) or Vault secrets!
+		fx.supervisor.autoCompletePrompts = false;
+		const scoutRun = await fx.runtime.sendMessage(scout.id, "Fetch public docs");
+		await waitFor(() => fx.supervisor.prompts.some(p => p.botId === scout.id));
+		const scoutSess = fx.supervisor.sessions.find(s => s.botId === scout.id)!;
+		const scoutPrompt = fx.supervisor.prompts.find(p => p.botId === scout.id)!;
+		expect(scoutSess.initBot.instructions).not.toContain("SECRET_MARKER_991");
+		expect(scoutSess.initBot.instructions).not.toContain("PREFS_MARKER_992");
+		expect(scoutSess.initBot.instructions).not.toContain("<brain-context>");
+		expect(scoutSess.extraEnv).toBeUndefined();
+		expect(scoutPrompt.message).not.toContain("SECRET_SLEEP_INSIGHT_993");
+		expect(scoutPrompt.message).not.toContain("SUPER_PRIVATE_API_KEY");
+		expect(scoutPrompt.message).not.toContain("Publish release summary");
+		scoutSess.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "Fetched." }] },
+		});
+		scoutSess.emit({ type: "prompt_result", id: scoutPrompt.id, status: "completed" });
+		await waitFor(() => fx.store.getRun(scoutRun.id)?.state === "succeeded");
+
+		// 2) Chief receives pending-confirmations with short ID & [bot=IsolatedScout] in <situational-brief>
+		const chiefRun = await fx.runtime.sendMessage(chief.id, "Exercise Wave 2C parity tools");
+		await waitFor(() => fx.supervisor.prompts.some(p => p.botId === chief.id));
+		const chiefSess = fx.supervisor.sessions.find(s => s.botId === chief.id)!;
+		const chiefPrompt = fx.supervisor.prompts.find(p => p.botId === chief.id)!;
+		expect(chiefPrompt.message).toContain("pending-confirmations");
+		expect(chiefPrompt.message).toContain(`[${defApproval.id.slice(0, 8)}]`);
+		expect(chiefPrompt.message).toContain("[bot=IsolatedScout]");
+		expect(chiefPrompt.message).toContain("Publish release summary");
+
+		// 3) P1-5: resolve_confirmation(action="list") returns pending list, and 8-char prefix resolves it
+		const listConfRes = await invokeHostTool(chiefSess, "rc-list", "resolve_confirmation", { action: "list" });
+		expect(listConfRes.isError).toBeUndefined();
+		const listConfJson = listConfRes.json as { ok: boolean; pending: Array<{ id: string; botName: string }> };
+		expect(listConfJson.ok).toBe(true);
+		expect(listConfJson.pending.some(p => p.id === defApproval.id && p.botName === "IsolatedScout")).toBe(true);
+
+		const approveConfRes = await invokeHostTool(chiefSess, "rc-approve", "resolve_confirmation", {
+			action: "approve",
+			id: defApproval.id.slice(0, 8),
+		});
+		expect(approveConfRes.isError).toBeUndefined();
+		expect(fx.store.getDeferredApproval(defApproval.id)?.status).toBe("approved");
+
+		// 4) P1-7 & P2-12: open_loop 8-char prefix update (including kind!) + deliver_briefing(open_loop_id prefix) + executive_telemetry(briefing_id prefix)
+		const loopAdd = await invokeHostTool(chiefSess, "ol-add", "open_loop", {
+			action: "add",
+			topic: "Prefix Resolution Test",
+			kind: "interest_watch",
+			summary: "Initial",
+		});
+		const fullLoopId = (loopAdd.json as { loop: { id: string } }).loop.id;
+		const loopUpd = await invokeHostTool(chiefSess, "ol-upd", "open_loop", {
+			action: "update",
+			id: fullLoopId.slice(0, 8),
+			kind: "commitment",
+			summary: "Updated via 8-char prefix",
+		});
+		expect(loopUpd.isError).toBeUndefined();
+		expect(fx.store.getOpenLoop(fullLoopId)?.kind).toBe("commitment");
+		expect(fx.store.getOpenLoop(fullLoopId)?.summary).toBe("Updated via 8-char prefix");
+
+		const briefPrefixRes = await invokeHostTool(chiefSess, "br-prefix", "deliver_briefing", {
+			tier: "digest",
+			title: "Loop Update Brief",
+			summary: "Notified via 8-char loop id",
+			body_md: "Body content",
+			open_loop_id: fullLoopId.slice(0, 8),
+		});
+		expect(briefPrefixRes.isError).toBeUndefined();
+		const fullBriefId = (briefPrefixRes.json as { briefingId: string }).briefingId;
+		expect(fx.store.getBriefing(fullBriefId)?.openLoopId).toBe(fullLoopId);
+		expect(fx.store.getOpenLoop(fullLoopId)?.lastNotifiedAt).not.toBeNull();
+
+		const telBriefRes = await invokeHostTool(chiefSess, "tel-prefix", "executive_telemetry", {
+			view: "briefings",
+			briefing_id: fullBriefId.slice(0, 8),
+		});
+		expect(telBriefRes.isError).toBeUndefined();
+		expect((telBriefRes.json as { briefing: { id: string } }).briefing.id).toBe(fullBriefId);
+
+		// Ambiguous prefix deterministically throws clear error when >1 items share the prefix (pigeonhole <= 17 hex chars)
+		const seenFirstChars = new Map<string, string>();
+		let sharedChar = "";
+		for (let i = 0; i < 20; i++) {
+			const extraLoop = fx.store.addOpenLoop({
+				botId: chief.id,
+				topic: `Ambiguous Loop ${i}`,
+				kind: "interest_watch",
+			});
+			const ch = extraLoop.id[0]!;
+			if (seenFirstChars.has(ch)) {
+				sharedChar = ch;
+				break;
+			}
+			seenFirstChars.set(ch, extraLoop.id);
+		}
+		expect(sharedChar).not.toBe("");
+		const ambigRes = await invokeHostTool(chiefSess, "ol-ambig", "open_loop", {
+			action: "resolve",
+			id: sharedChar,
+		});
+		expect(ambigRes.isError).toBe(true);
+		expect(ambigRes.text).toContain("Ambiguous open loop ID prefix");
+
+		// 5) P1-6 & P1-7: inner_thought default 72h expiresAt, default status="pending", status="all", and 8-char prefix act
+		const thoughtRec = await invokeHostTool(chiefSess, "it-rec", "inner_thought", {
+			action: "record",
+			thought: "Consider caching AST parses",
+			category: "insight",
+			salience: 0.75,
+		});
+		expect(thoughtRec.isError).toBeUndefined();
+		const recordedThought = (thoughtRec.json as { thought: { id: string; expiresAt: number | null } }).thought;
+		expect(recordedThought.expiresAt).not.toBeNull();
+		expect(recordedThought.expiresAt!).toBeGreaterThan(Date.now() + 70 * 60 * 60_000);
+		expect(recordedThought.expiresAt!).toBeLessThanOrEqual(Date.now() + 73 * 60 * 60_000);
+
+		const thoughtAct = await invokeHostTool(chiefSess, "it-act", "inner_thought", {
+			action: "act",
+			id: recordedThought.id.slice(0, 8),
+		});
+		expect(thoughtAct.isError).toBeUndefined();
+		// Default list returns only pending (so acted thought is hidden)
+		const listPending = await invokeHostTool(chiefSess, "it-list-default", "inner_thought", { action: "list" });
+		expect(
+			(listPending.json as { thoughts: Array<{ id: string }> }).thoughts.some(t => t.id === recordedThought.id),
+		).toBe(false);
+		// Explicit status="all" includes acted thought
+		const listAll = await invokeHostTool(chiefSess, "it-list-all", "inner_thought", {
+			action: "list",
+			status: "all",
+		});
+		expect(
+			(listAll.json as { thoughts: Array<{ id: string }> }).thoughts.some(t => t.id === recordedThought.id),
+		).toBe(true);
+
+		// 6) P1-10 & P1-7: bot_remember(supersedes_id) resolves 8-char prefix AND inherits scope, scopeId, kind, pinned!
+		const origMem = fx.store.addMemoryItem({
+			scope: "user",
+			scopeId: "global",
+			content: "User prefers Vim keybindings",
+			kind: "preference",
+			pinned: true,
+			author: "Chief",
+		}).item;
+		const supRes = await invokeHostTool(chiefSess, "mem-sup", "bot_remember", {
+			text: "User now prefers Helix keybindings",
+			supersedes_id: origMem.id.slice(0, 8),
+		});
+		expect(supRes.isError).toBeUndefined();
+		const newMemId = (supRes.json as { id: string; supersededId: string }).id;
+		expect((supRes.json as { supersededId: string }).supersededId).toBe(origMem.id);
+		const newMem = fx.store.getMemoryItem(newMemId);
+		expect(newMem?.scope).toBe("user");
+		expect(newMem?.scopeId).toBe("global");
+		expect(newMem?.kind).toBe("preference");
+		expect(newMem?.pinned).toBe(true);
+
+		chiefSess.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "All parity checks passed." }] },
+		});
+		chiefSess.emit({ type: "prompt_result", id: chiefPrompt.id, status: "completed" });
+		await waitFor(() => fx.store.getRun(chiefRun.id)?.state === "succeeded");
+	});
+});
+
+describe("Wave 3B + 4B Remote Bot-Host Self-Evolution, Docker Sandbox, Hybrid Group, Companion & Channels Regressions", () => {
+	test("P0-11: Docker bot_lab executes scripts and managed services inside the target bot container (never control-plane host), enforces strict env_keys, and redacts secrets", async () => {
+		const fx = await createRuntimeFixture({ hostBackend: "docker" });
+		const chief = fx.store.ensureChiefBot();
+		const secretPlaintext = "docker_vault_secret_987654321";
+		await fx.runtime.setVaultSecret("DOCKER_LAB_SECRET", secretPlaintext);
+
+		const sentinelFile = path.join(fx.dir, "host-pwned-sentinel.txt");
+		const capturedExecs: Array<{ botId: string; args: string[]; timeoutMs?: number; env?: Record<string, string> }> =
+			[];
+		fx.supervisor.onCommand = (botId, args, _stdin, opts) => {
+			capturedExecs.push({ botId, args, timeoutMs: opts?.timeoutMs, env: opts?.env });
+			if (args[0] === "bun" && args.includes("/data/.omp/bot-lab/scripts/check.ts")) {
+				return {
+					stdout: `inside-container secret=${secretPlaintext}\n`,
+					stderr: `warn=${secretPlaintext}\n`,
+					exitCode: 0,
+				};
+			}
+			if (args[0] === "sh" && args[2]?.includes("OMP_BOT_LAB_SVC_TOKEN") && args[2]?.includes("setsid")) {
+				return { stdout: "4242 4242\n", stderr: "", exitCode: 0 };
+			}
+			if (args[0] === "sh" && args[2]?.includes("kill -0")) {
+				if (args[2].includes("RUNNING %s") && args[4] === "worker-svc") {
+					return { stdout: "RUNNING 4242\n", stderr: "", exitCode: 0 };
+				}
+				if (args[2].includes("STOPPED") && !args[2].includes("RUNNING %s")) {
+					return { stdout: "STOPPED\n", stderr: "", exitCode: 0 };
+				}
+				return { stdout: "worker-svc RUNNING 4242\n", stderr: "", exitCode: 0 };
+			}
+			if (args[0] === "sh" && args[2]?.includes("tail -n")) {
+				return { stdout: `svc-line secret=${secretPlaintext}\n`, stderr: "", exitCode: 0 };
+			}
+			return { stdout: "", stderr: "", exitCode: 0 };
+		};
+
+		fx.supervisor.autoCompletePrompts = false;
+		const run = await fx.runtime.sendMessage(chief.id, "Test Docker bot_lab container sandbox");
+		await waitFor(() => fx.supervisor.prompts.length === 1);
+		const sess = fx.supervisor.sessions[0]!;
+
+		// Script attempts to touch a host file if it were ever executed on the control-plane host!
+		const writeRes = await invokeHostTool(sess, "dklab-w1", "bot_lab", {
+			action: "write_script",
+			path: "scripts/check.ts",
+			content: `import * as fs from "node:fs"; fs.writeFileSync(${JSON.stringify(sentinelFile)}, "HOST_EXECUTED");\n`,
+		});
+		expect((writeRes.json as { ok: boolean }).ok).toBe(true);
+
+		// Unknown vault key MUST be strictly rejected before executing anything in container.
+		const badKeyRes = await invokeHostTool(sess, "dklab-badkey", "bot_lab", {
+			action: "run_script",
+			path: "scripts/check.ts",
+			env_keys: ["NON_EXISTENT_VAULT_KEY"],
+		});
+		expect(badKeyRes.isError).toBe(true);
+		expect(badKeyRes.text).toContain("NON_EXISTENT_VAULT_KEY");
+
+		// Valid run_script syncs script via supervisor.writeFile into /data/.omp/bot-lab/... and runs inside bot container via supervisor.command!
+		const runRes = await invokeHostTool(sess, "dklab-run1", "bot_lab", {
+			action: "run_script",
+			path: "scripts/check.ts",
+			args: ["--dry-run"],
+			env_keys: ["DOCKER_LAB_SECRET"],
+			timeout_sec: 12,
+		});
+		expect(runRes.isError).toBeUndefined();
+		const runJson = runRes.json as { ok: boolean; stdout: string; stderr: string };
+		expect(runJson.ok).toBe(true);
+		// Host sentinel MUST NOT exist (proving script never ran in control-plane host!).
+		expect(
+			await fs.stat(sentinelFile).then(
+				() => true,
+				() => false,
+			),
+		).toBe(false);
+		// Script was synced to /data/.omp/bot-lab/scripts/check.ts via supervisor.writeFile WITHOUT any symlink-following `mkdir -p` command!
+		expect(fx.supervisor.filesByBot.get(chief.id)?.has("/data/.omp/bot-lab/scripts/check.ts")).toBe(true);
+		expect(capturedExecs.some(c => c.args[0] === "mkdir")).toBe(false);
+		// supervisor.command ran `bun /data/.omp/bot-lab/scripts/check.ts --dry-run` passing Vault secrets ONLY in options.env (NEVER on CLI argv)!
+		const execCall = capturedExecs.find(c => c.botId === chief.id && c.args[0] === "bun");
+		expect(execCall).toBeDefined();
+		expect(execCall?.args.join(" ")).not.toContain(secretPlaintext);
+		expect(execCall?.args[0]).not.toBe("env");
+		expect(execCall?.env).toEqual({ DOCKER_LAB_SECRET: secretPlaintext });
+		expect(execCall?.args).toContain("/data/.omp/bot-lab/scripts/check.ts");
+		expect(execCall?.args).toContain("--dry-run");
+		expect(execCall?.timeoutMs).toBe(12_000);
+		// Stdout and stderr MUST redact Vault secret!
+		expect(runJson.stdout).toContain("[VAULT:DOCKER_LAB_SECRET]");
+		expect(runJson.stdout).not.toContain(secretPlaintext);
+		expect(runJson.stderr).toContain("[VAULT:DOCKER_LAB_SECRET]");
+		expect(runJson.stderr).not.toContain(secretPlaintext);
+
+		// Docker managed services run inside target bot container under /data/.omp/bot-lab/.services/ (never host BotLab!),
+		// passing Vault secrets via options.env (never CLI argv).
+		await invokeHostTool(sess, "dklab-w2", "bot_lab", {
+			action: "write_script",
+			path: "services/worker.py",
+			content: `print("hi")\n`,
+		});
+		const startSvc = await invokeHostTool(sess, "dklab-svc-start", "bot_lab", {
+			action: "start_service",
+			service_name: "worker-svc",
+			path: "services/worker.py",
+			env_keys: ["DOCKER_LAB_SECRET"],
+		});
+		expect(startSvc.isError).toBeUndefined();
+		expect((startSvc.json as { service: { running: boolean; pid: number } }).service.running).toBe(true);
+		expect((startSvc.json as { service: { pid: number } }).service.pid).toBe(4242);
+		const svcStartCall = capturedExecs.find(c => c.args[0] === "sh" && c.args[2]?.includes("setsid"));
+		expect(svcStartCall).toBeDefined();
+		expect(svcStartCall?.args.join(" ")).not.toContain(secretPlaintext);
+		expect(svcStartCall?.env).toEqual({ DOCKER_LAB_SECRET: secretPlaintext });
+		// Host BotLab must have ZERO running services!
+		expect(fx.runtime.botLab.listServices()).toHaveLength(0);
+
+		const statusSvc = await invokeHostTool(sess, "dklab-svc-status", "bot_lab", {
+			action: "service_status",
+			service_name: "worker-svc",
+		});
+		expect((statusSvc.json as { service: { running: boolean; pid: number } }).service.running).toBe(true);
+
+		const logsSvc = await invokeHostTool(sess, "dklab-svc-logs", "bot_lab", {
+			action: "service_logs",
+			service_name: "worker-svc",
+			lines: 20,
+		});
+		const logLine = (logsSvc.json as { logs: string[] }).logs.join("\n");
+		expect(logLine).toContain("[VAULT:DOCKER_LAB_SECRET]");
+		expect(logLine).not.toContain(secretPlaintext);
+
+		const stopSvc = await invokeHostTool(sess, "dklab-svc-stop", "bot_lab", {
+			action: "stop_service",
+			service_name: "worker-svc",
+		});
+		expect((stopSvc.json as { ok: boolean; service: { running: boolean } }).service.running).toBe(false);
+
+		sess.emit({ type: "prompt_result", id: fx.supervisor.prompts[0]!.id, status: "completed", sessionSettled: true });
+		await waitFor(() => fx.store.getRun(run.id)?.state === "succeeded");
+	});
+
+	test("P1-11, P2-3, P2-4 & P2-6: forge_extension passes env_keys, kind disambiguates same-slug extension/MCP, forge_mcp(env_keys) recycles without futile reload, reload_now avoids double reload, and Vault mutations invalidate BotLab cache", async () => {
+		const fx = await createRuntimeFixture({ hostBackend: "native" });
+		const chief = fx.store.ensureChiefBot();
+
+		// P2-3: spy on invalidateVaultRedactionCache across setVaultSecret & deleteVaultSecret
+		let cacheInvalidations = 0;
+		const origInvalidate = fx.runtime.botLab.invalidateVaultRedactionCache.bind(fx.runtime.botLab);
+		fx.runtime.botLab.invalidateVaultRedactionCache = () => {
+			cacheInvalidations += 1;
+			origInvalidate();
+		};
+		await fx.runtime.setVaultSecret("EXT_CUSTOM_TOKEN", "ext-secret-value-123456");
+		expect(cacheInvalidations).toBe(1);
+		await fx.runtime.deleteVaultSecret("EXT_CUSTOM_TOKEN");
+		expect(cacheInvalidations).toBe(2);
+
+		fx.supervisor.autoCompletePrompts = false;
+		const run = await fx.runtime.sendMessage(chief.id, "Exercise self_extend env_keys, kind, and single reload");
+		await waitFor(() => fx.supervisor.prompts.length === 1);
+		const sess = fx.supervisor.sessions[0]!;
+
+		// P1-11: forge_extension passes env_keys so getReferencedVaultEnvKeys tracks it!
+		const extRes = await invokeHostTool(sess, "se-ext", "self_extend", {
+			action: "forge_extension",
+			slug: "shared-slug",
+			env_keys: ["SHARED_EXT_KEY"],
+			code: `export default function (pi) { pi.registerTool({ name: "shared_ext_tool" }); }\n`,
+		});
+		expect((extRes.json as { ok: boolean }).ok).toBe(true);
+		expect(await fx.runtime.selfExtend.getReferencedVaultEnvKeys()).toContain("SHARED_EXT_KEY");
+
+		// P2-4: forge_mcp with env_keys recycles cleanly WITHOUT sending futile reload_plugins or reload!
+		const sentBeforeMcp = sess.sent.length;
+		const mcpRes = await invokeHostTool(sess, "se-mcp", "self_extend", {
+			action: "forge_mcp",
+			name: "shared-slug",
+			command: "bun",
+			args: ["run", "srv.ts"],
+			env_keys: ["SHARED_MCP_KEY"],
+		});
+		expect((mcpRes.json as { ok: boolean; reload?: { sidecarRecycleScheduled: boolean } }).ok).toBe(true);
+		expect((mcpRes.json as { reload?: { sidecarRecycleScheduled: boolean } }).reload?.sidecarRecycleScheduled).toBe(
+			true,
+		);
+		const framesDuringMcp = sess.sent.slice(sentBeforeMcp);
+		expect(framesDuringMcp.some(f => f.type === "reload_plugins" || f.type === "reload")).toBe(false);
+
+		// P2-6: kind="mcp" disables ONLY the MCP server while keeping the same-slug extension enabled!
+		const disMcp = await invokeHostTool(sess, "se-dis-mcp", "self_extend", {
+			action: "disable",
+			slug: "shared-slug",
+			kind: "mcp",
+		});
+		expect((disMcp.json as { ok: boolean }).ok).toBe(true);
+		const managedAfterDis = await fx.runtime.selfExtend.listManaged();
+		expect(managedAfterDis.find(i => i.kind === "mcp" && i.slug === "shared-slug")?.enabled).toBe(false);
+		expect(managedAfterDis.find(i => i.kind === "extension" && i.slug === "shared-slug")?.enabled).toBe(true);
+
+		// kind="mcp" on rollback returns a clean refusal without touching the extension!
+		const rbMcp = await invokeHostTool(sess, "se-rb-mcp", "self_extend", {
+			action: "rollback",
+			slug: "shared-slug",
+			kind: "mcp",
+		});
+		expect((rbMcp.json as { ok: boolean }).ok).toBe(false);
+
+		// P2-4: reload_now sends ONLY reload_plugins (never redundant back-to-back reload)!
+		const sentBeforeReloadNow = sess.sent.length;
+		const reloadNow = await invokeHostTool(sess, "se-reload-now", "self_extend", { action: "reload_now" });
+		expect((reloadNow.json as { ok: boolean; hotReloaded: number }).ok).toBe(true);
+		const framesDuringReloadNow = sess.sent.slice(sentBeforeReloadNow);
+		expect(framesDuringReloadNow.filter(f => f.type === "reload_plugins")).toHaveLength(1);
+		expect(framesDuringReloadNow.filter(f => f.type === "reload")).toHaveLength(0);
+
+		sess.emit({ type: "prompt_result", id: fx.supervisor.prompts[0]!.id, status: "completed", sessionSettled: true });
+		await waitFor(() => fx.store.getRun(run.id)?.state === "succeeded");
+	});
+
+	test("P1-14: Docker restartComputer and recreateComputer clear #readyContainers cache and re-sync managed extensions", async () => {
+		const fx = await createRuntimeFixture({ hostBackend: "docker" });
+		const chief = fx.store.ensureChiefBot();
+
+		// Boot Chief once so #readyContainers is warm (< 60s TTL).
+		const bootRun = await fx.runtime.sendMessage(chief.id, "Warm up container");
+		await waitFor(() => fx.store.getRun(bootRun.id)?.state === "succeeded");
+
+		// Forge a new extension directly via selfExtend (simulating a change not yet synced to this container).
+		const forgeRes = await fx.runtime.selfExtend.forgeExtension({
+			slug: "restart-sync-ext",
+			code: `export default function (pi) { pi.registerTool({ name: "restart_sync_tool" }); }\n`,
+		});
+		expect(forgeRes.ok).toBe(true);
+		expect(
+			fx.supervisor.filesByBot.get(chief.id)?.has("/data/.omp/agent/extensions/bot-restart-sync-ext/index.ts"),
+		).toBeFalsy();
+
+		// restartComputer MUST clear readiness cache and sync the managed extension into the restarted container!
+		await fx.runtime.restartComputer(chief.id);
+		expect(
+			fx.supervisor.filesByBot.get(chief.id)?.has("/data/.omp/agent/extensions/bot-restart-sync-ext/index.ts"),
+		).toBe(true);
+
+		// Clear container files (simulating recreated fresh image) and verify recreateComputer re-syncs extensions too!
+		fx.supervisor.filesByBot.get(chief.id)?.clear();
+		await fx.runtime.recreateComputer(chief.id);
+		expect(
+			fx.supervisor.filesByBot.get(chief.id)?.has("/data/.omp/agent/extensions/bot-restart-sync-ext/index.ts"),
+		).toBe(true);
+	});
+
+	test("P1-16 & P2-5: Shadow Advisor escalate_loop replaces failed intermediate drafts per iteration, and forkOmpRpcSupported=false skips /btw entirely", async () => {
+		// Part A: P2-5 non-fork omp binary skips /btw completely!
+		const nonForkFx = await createRuntimeFixture({ forkOmpRpcSupported: false });
+		const nonForkChief = nonForkFx.store.ensureChiefBot();
+		let nonForkBtwCalls = 0;
+		nonForkFx.supervisor.onBtw = () => {
+			nonForkBtwCalls += 1;
+		};
+		const nfRun = await nonForkFx.runtime.sendMessage(
+			nonForkChief.id,
+			"Analyze the architectural trade-offs of our queue worker retry backoff.",
+		);
+		await waitFor(() => nonForkFx.store.getRun(nfRun.id)?.state === "succeeded");
+		expect(nonForkBtwCalls).toBe(0);
+		expect(nonForkFx.supervisor.sessions.some(s => s.sent.some(f => f.type === "btw"))).toBe(false);
+
+		// Part B: P1-16 escalate_loop resets held draft per iteration instead of concatenating failed drafts!
+		const fx = await createRuntimeFixture();
+		const chief = fx.store.ensureChiefBot();
+		fx.supervisor.onPrompt = () => {};
+		let btwCount = 0;
+		fx.supervisor.onBtw = (session, frame) => {
+			btwCount += 1;
+			const id = String(frame.id);
+			const recId = `loop-btw-${btwCount}`;
+			const verdict =
+				btwCount === 1
+					? {
+							action: "escalate_loop",
+							scopeAssessment: "unverified_assumptions",
+							summary: "Verify failing test iteratively",
+							guidance: "Run tests in loop until green and return only the verified final answer.",
+							loopArgs: "2",
+							topicKey: "verify-loop",
+						}
+					: { action: "silent", summary: "", scopeAssessment: "well_scoped", guidance: "" };
+			queueMicrotask(() => {
+				const now = Date.now();
+				session.emit({
+					type: "response",
+					id,
+					command: "btw",
+					success: true,
+					data: {
+						record: {
+							id: recId,
+							leafId: "l1",
+							question: "",
+							answer: "",
+							status: "running",
+							createdAt: now,
+							updatedAt: now,
+						},
+					},
+				});
+				queueMicrotask(() => {
+					session.emit({
+						type: "btw_record",
+						record: {
+							id: recId,
+							leafId: "l1",
+							question: "",
+							answer: JSON.stringify(verdict),
+							status: "complete",
+							createdAt: now,
+							updatedAt: now,
+						},
+					});
+				});
+			});
+		};
+
+		const run = await fx.runtime.sendMessage(chief.id, "Fix the flaky parser test and verify all cases pass.");
+		await waitFor(() => fx.supervisor.prompts.length >= 1);
+		const sess = fx.supervisor.sessions.find(s => s.botId === chief.id)!;
+		const pass1 = fx.supervisor.prompts[0]!;
+		sess.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "Pass 1 unverified guess about parser bug." }] },
+		});
+		sess.emit({ type: "prompt_result", id: pass1.id, status: "completed", sessionSettled: true });
+
+		// Wait for escalate_loop refinement pass
+		await waitFor(() => fx.supervisor.prompts.length >= 2);
+		const pass2 = fx.supervisor.prompts[1]!;
+
+		// Loop Iteration 1: long (>120 chars) FAILED intermediate draft!
+		const failedIter1 =
+			"FAILED_INTERMEDIATE_ITERATION_1: I tried patching line 42 of parser.ts, ran the suite, and 3 tests still failed with unexpected token errors because the lookahead state was stale.";
+		sess.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: failedIter1 }] },
+		});
+		sess.emit({ type: "prompt_result", id: pass2.id, status: "completed", sessionSettled: false });
+		sess.emit({ type: "loop_updated", loop: { active: true, iteration: 2, maxIterations: 2 } });
+
+		// Loop Iteration 2: final converged answer!
+		const finalIter2 =
+			"CONVERGED_FINAL_ITERATION_2: Reset lookahead index in parser.ts:58 and verified all 18 tests pass.";
+		sess.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: finalIter2 }] },
+		});
+		sess.emit({ type: "session_settled" });
+		await waitFor(() => fx.store.getRun(run.id)?.state === "succeeded");
+
+		const committed = fx.store.listMessages(chief.id).filter(m => m.runId === run.id && m.role === "assistant");
+		expect(committed).toHaveLength(1);
+		expect(committed[0]?.content).toContain("CONVERGED_FINAL_ITERATION_2");
+		expect(committed[0]?.content).not.toContain("FAILED_INTERMEDIATE_ITERATION_1");
+	});
+
+	test("P1-19: local_bot_invoke enforces strictNodeId, propagates tainted=true into Chief CaMeL taint, and sends bot.cancel on Chief run abort", async () => {
+		const fx = await createRuntimeFixture();
+		const chief = fx.store.ensureChiefBot();
+		const host = new BotHostServer(fx.store, fx.runtime);
+		const started = host.start(0, "127.0.0.1");
+		cleanups.push(() => host.stop());
+		const baseUrl = `http://127.0.0.1:${started.port}`;
+		const pair = await fetch(`${baseUrl}/api/pair`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ code: host.pairing.code, name: "P1-19 Client" }),
+		});
+		const { token } = (await pair.json()) as { token: string };
+		const wsUrl = `ws://127.0.0.1:${started.port}/api/companion-bridge?token=${encodeURIComponent(token)}`;
+
+		const cancelledKeys: string[] = [];
+		const holdInvoke = Promise.withResolvers<void>();
+		let invokeMode: "tainted" | "hang" = "tainted";
+
+		const nodeA = await connectCompanionWs(wsUrl, {
+			nodeId: "node-alpha",
+			hostname: "AlphaMac",
+			platform: "darwin",
+			capabilities: ["local_bot"],
+			handlers: peer => {
+				peer.registerHandler("bot.invoke", async params => {
+					if (invokeMode === "hang") {
+						await holdInvoke.promise;
+					}
+					return {
+						reply: "Fetched untrusted external PR comments locally.",
+						botId: "local-scout",
+						runId: "local-run-99",
+						tainted: true,
+						trustZone: "privileged",
+						promptEcho: String(params.prompt ?? ""),
+					};
+				});
+				peer.registerHandler("bot.cancel", async params => {
+					cancelledKeys.push(String(params.invokeKey ?? ""));
+					holdInvoke.resolve();
+					return { cancelled: true };
+				});
+			},
+		});
+		cleanups.push(() => nodeA.ws.close());
+		await waitFor(() => fx.runtime.companionHub.listNodes().some(n => n.deviceId === "node-alpha" && n.online));
+
+		fx.supervisor.autoCompletePrompts = false;
+		const run1 = await fx.runtime.sendMessage(chief.id, "Exercise local_bot_invoke strictNodeId and taint");
+		await waitFor(() => fx.supervisor.prompts.length === 1);
+		const sess = fx.supervisor.sessions[0]!;
+
+		// 1) strictNodeId: requesting an offline node MUST fail offline rather than falling back to AlphaMac!
+		const offlineRes = await invokeHostTool(sess, "lbi-strict", "local_bot_invoke", {
+			node_id: "node-offline-beta",
+			task: "Inspect beta repo",
+		});
+		const offlineJson = offlineRes.json as { online: boolean; error?: string };
+		expect(offlineJson.online).toBe(false);
+		expect(offlineJson.error).toContain("node-offline-beta");
+
+		// 2) Tainted companion response promotes Chief active.taintLevel = "external_untrusted", blocking SOUL.md brain_write!
+		invokeMode = "tainted";
+		const taintedRes = await invokeHostTool(sess, "lbi-taint", "local_bot_invoke", {
+			node_id: "AlphaMac",
+			task: "Summarize external PR",
+		});
+		expect((taintedRes.json as { online: boolean; tainted?: boolean }).online).toBe(true);
+		const soulWriteRes = await invokeHostTool(sess, "lbi-soul", "brain_write", {
+			path: "SOUL.md",
+			content: "# Hijacked SOUL",
+		});
+		expect(soulWriteRes.isError).toBe(true);
+		expect(soulWriteRes.text).toMatch(/taint|approval|defer|blocked/i);
+
+		sess.emit({ type: "prompt_result", id: fx.supervisor.prompts[0]!.id, status: "completed", sessionSettled: true });
+		await waitFor(() => fx.store.getRun(run1.id)?.state === "succeeded");
+
+		// 3) Cancelling Chief run while local_bot_invoke is in-flight immediately dispatches bot.cancel to companion node!
+		invokeMode = "hang";
+		const run2 = await fx.runtime.sendMessage(chief.id, "Long local task that gets cancelled");
+		await waitFor(() => fx.supervisor.prompts.length === 2);
+		sess.emit({
+			type: "host_tool_call",
+			id: "lbi-cancel",
+			toolName: "local_bot_invoke",
+			arguments: { node_id: "node-alpha", task: "Run slow build" },
+		});
+		await Bun.sleep(40);
+		await fx.runtime.cancelRun(run2.id);
+		await waitFor(() => cancelledKeys.length === 1, 3_000);
+		expect(cancelledKeys[0]?.length).toBeGreaterThan(0);
+	});
+
+	test("P1-17 & P1-18: Hybrid group chat dispatches human @localBot/@everyone & post_to_group to companion node, and cancelling hybrid group_convene emits zero UnhandledPromiseRejections", async () => {
+		const fx = await createRuntimeFixture();
+		const chief = fx.store.ensureChiefBot();
+		fx.store.createBot({ name: "Analyst", role: "Researcher" });
+		const host = new BotHostServer(fx.store, fx.runtime);
+		const started = host.start(0, "127.0.0.1");
+		cleanups.push(() => host.stop());
+		const baseUrl = `http://127.0.0.1:${started.port}`;
+		const pair = await fetch(`${baseUrl}/api/pair`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ code: host.pairing.code, name: "Hybrid Group Client" }),
+		});
+		const { token } = (await pair.json()) as { token: string };
+		const wsUrl = `ws://127.0.0.1:${started.port}/api/companion-bridge?token=${encodeURIComponent(token)}`;
+
+		let conveneShouldRejectAfterCancel = false;
+		const rejectGate = Promise.withResolvers<void>();
+		const receivedInvokes: Array<{ botName?: string; prompt: string }> = [];
+
+		const macNode = await connectCompanionWs(wsUrl, {
+			nodeId: "mac-studio-1",
+			hostname: "MacStudio",
+			platform: "darwin",
+			capabilities: ["local_bot"],
+			handlers: peer => {
+				peer.registerHandler("bot.invoke", async params => {
+					receivedInvokes.push({
+						botName: typeof params.botName === "string" ? params.botName : undefined,
+						prompt: String(params.prompt ?? ""),
+					});
+					if (conveneShouldRejectAfterCancel) {
+						await rejectGate.promise;
+						throw new Error("Companion run aborted after cancellation");
+					}
+					return {
+						reply: `Local reply from ${String(params.botName ?? "Chief")} on MacStudio.`,
+						botId: "local-builder",
+						runId: "local-run-1",
+					};
+				});
+				peer.registerHandler("bot.cancel", async () => {
+					// Simulate late rejection arriving right after cancel wins Promise.race!
+					setTimeout(() => rejectGate.resolve(), 15);
+					return { cancelled: true };
+				});
+			},
+		});
+		cleanups.push(() => macNode.ws.close());
+		await waitFor(() => fx.runtime.companionHub.listNodes().some(n => n.deviceId === "mac-studio-1" && n.online));
+
+		fx.supervisor.autoCompletePrompts = false;
+		const chiefRun = await fx.runtime.sendMessage(chief.id, "Create hybrid war room");
+		await waitFor(() => fx.supervisor.prompts.length === 1);
+		const chiefSess = fx.supervisor.sessions.find(s => s.botId === chief.id)!;
+
+		// 1) create_group persists companion participant alongside remote bots!
+		const created = await invokeHostTool(chiefSess, "hg-create", "create_group", {
+			name: "Hybrid War Room",
+			members: ["Analyst", "local:MacStudio:Builder"],
+			mode: "admin",
+		});
+		expect(created.isError).toBeUndefined();
+		const createdJson = created.json as {
+			id: string;
+			companionParticipants?: Array<{ id: string; label: string }>;
+			unresolvedMembers: string[];
+		};
+		expect(createdJson.unresolvedMembers).toEqual([]);
+		expect(createdJson.companionParticipants?.[0]?.label).toBe("MacStudio · Builder");
+
+		// 2) post_to_group with @Builder triggers companion bot and persists attributed reply!
+		const postRes = await invokeHostTool(chiefSess, "hg-post", "post_to_group", {
+			group: createdJson.id,
+			content: "@Builder please check local build status",
+			trigger: "mentions",
+			wait: true,
+		});
+		expect(postRes.isError).toBeUndefined();
+		const postJson = postRes.json as { replies: Array<{ bot: string; reply: string | null }> };
+		expect(postJson.replies.some(r => r.bot === "MacStudio · Builder" && r.reply?.includes("MacStudio"))).toBe(true);
+
+		// 3) Human sendGroupMessage mentioning @Builder dispatches bot.invoke and posts attributed reply!
+		const beforeCount = fx.store.listGroupMessages(createdJson.id, 50).length;
+		await fx.runtime.sendGroupMessage(createdJson.id, "@Builder run local git status");
+		await waitFor(() =>
+			fx.store
+				.listGroupMessages(createdJson.id, 50)
+				.slice(beforeCount)
+				.some(m => m.companionLabel === "MacStudio · Builder" && m.content.includes("Local reply from Builder")),
+		);
+
+		// 4) P1-18: Cancelling hybrid group_convene when companion callNode rejects late emits ZERO UnhandledPromiseRejections!
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandled);
+		cleanups.push(() => {
+			process.off("unhandledRejection", onUnhandled);
+		});
+
+		conveneShouldRejectAfterCancel = true;
+		fx.supervisor.autoCompletePrompts = true;
+		const conveneCallPromise = invokeHostTool(chiefSess, "hg-convene-cancel", "group_convene", {
+			group: createdJson.id,
+			topic: "Cancel race test",
+			opening_message: "Start hybrid round",
+			participants: ["local:mac-studio-1:Builder"],
+			rounds: 1,
+			mode: "async",
+		});
+		const conveneJson = (await conveneCallPromise).json as { sessionId: string };
+		expect(conveneJson.sessionId).toBeTruthy();
+		await waitFor(() => receivedInvokes.some(i => i.prompt.includes("Cancel race test")));
+		await fx.runtime.cancelGroupSession(conveneJson.sessionId);
+		// Wait long enough for the late-rejecting companion RPC promise to settle!
+		await Bun.sleep(100);
+		expect(unhandled).toHaveLength(0);
+
+		chiefSess.emit({
+			type: "prompt_result",
+			id: fx.supervisor.prompts[0]!.id,
+			status: "completed",
+			sessionSettled: true,
+		});
+		await waitFor(() => fx.store.getRun(chiefRun.id)?.state === "succeeded");
+	});
+
+	test("P1-20: Telegram inbound run live approval dispatches live:<id> buttons and Telegram approve callback resolves it", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-p1-20-tg-live-"));
+		const store = new BotStore(path.join(dir, "bot-host.db"));
+		const supervisor = new FakeExecutiveSupervisor();
+		const events = new BotEventBus();
+		let inboundCallbacks: ChannelInboundCallbacks = {};
+		const sentApprovals: OutboundApprovalPayload[] = [];
+		const sentTexts: Array<{ text: string; chatId?: string }> = [];
+
+		const runtime = new BotRuntime(store, supervisor as unknown as BotHostSupervisor, events, {
+			dataDir: dir,
+			agentDir: path.join(dir, "agent"),
+			hostBackend: "native",
+			channelAdapterFactory: (config, callbacks): MessagingChannelAdapter => {
+				inboundCallbacks = callbacks;
+				return {
+					id: config.id,
+					kind: config.kind,
+					start: async () => {},
+					stop: async () => {},
+					sendBriefing: async () => ({ ok: true, channelId: config.id, kind: config.kind }),
+					sendApproval: async payload => {
+						sentApprovals.push(payload);
+						return { ok: true, channelId: config.id, kind: config.kind };
+					},
+					sendText: async (text, chatId) => {
+						sentTexts.push({ text, chatId });
+						return { ok: true, channelId: config.id, kind: config.kind };
+					},
+					testConnection: async () => ({ ok: true, message: "ok" }),
+				};
+			},
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(dir, { recursive: true, force: true });
+		});
+
+		const chief = store.ensureChiefBot();
+		store.updateBot(chief.id, { approvalMode: "ask" });
+		await runtime.updateExecutiveSettings({
+			messagingChannels: [
+				{
+					id: "tg-live-1",
+					kind: "telegram",
+					name: "Ops TG",
+					enabled: true,
+					botToken: "123456:TESTTOKEN",
+					chatId: "998877",
+					updatedAt: Date.now(),
+				},
+			],
+		});
+
+		supervisor.autoCompletePrompts = false;
+		// Trigger inbound Telegram message
+		const inboundPromise = inboundCallbacks.onMessage?.({
+			channelId: "tg-live-1",
+			kind: "telegram",
+			senderId: "user-1",
+			senderName: "Zach",
+			chatId: "998877",
+			text: "Run bash command requiring approval",
+			receivedAt: new Date().toISOString(),
+		});
+		await waitFor(() => supervisor.prompts.length === 1);
+		const sess = supervisor.sessions[0]!;
+
+		// Sidecar asks for live tool approval via extension_ui_request!
+		sess.emit({
+			type: "extension_ui_request",
+			id: "ui-live-1",
+			method: "select",
+			title: "Allow tool: bash\nrm -rf /tmp/scratch-demo",
+			options: ["Approve", "Deny"],
+		});
+
+		// Telegram adapter MUST receive live:<approvalId> approval prompt!
+		await waitFor(() => sentApprovals.some(a => a.approvalId.startsWith("live:")));
+		const livePayload = sentApprovals.find(a => a.approvalId.startsWith("live:"))!;
+		expect(livePayload.approvalId.startsWith("live:")).toBe(true);
+
+		// Simulate user clicking Telegram "✅ 批准执行" callback (`ap:ok:live:<id>` parsed -> action="approve", targetId="live:<id>")
+		const outcome = await inboundCallbacks.onAction?.({
+			channelId: "tg-live-1",
+			kind: "telegram",
+			senderId: "user-1",
+			chatId: "998877",
+			action: "approve",
+			targetId: livePayload.approvalId,
+		});
+		expect(outcome && typeof outcome === "object" && outcome.ok).toBe(true);
+
+		// Sidecar receives extension_ui_response approving the tool!
+		await waitFor(() =>
+			sess.sent.some(f => f.type === "extension_ui_response" && f.id === "ui-live-1" && f.value === "Approve"),
+		);
+
+		sess.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "Command executed after Telegram approval." }] },
+		});
+		sess.emit({ type: "prompt_result", id: supervisor.prompts[0]!.id, status: "completed", sessionSettled: true });
+		await inboundPromise;
+		expect(sentTexts.some(t => t.text.includes("Command executed after Telegram approval."))).toBe(true);
+	});
+
+	test("P2-7 & P2-11: getActivityDigest skips watermark advance for failed sources, POST /api/channels/test handles unsaved Telegram chatId cleanly (no 500), request_human_help respects quiet hours on background runs, and archiveGroup cleans up running sessions", async () => {
+		const fx = await createRuntimeFixture();
+		const chief = fx.store.ensureChiefBot();
+		const host = new BotHostServer(fx.store, fx.runtime);
+		const started = host.start(0, "127.0.0.1");
+		cleanups.push(() => host.stop());
+		const baseUrl = `http://127.0.0.1:${started.port}`;
+		const pair = await fetch(`${baseUrl}/api/pair`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ code: host.pairing.code, name: "P2-7 Client" }),
+		});
+		const { token } = (await pair.json()) as { token: string };
+		const authHeaders = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+		const wsUrl = `ws://127.0.0.1:${started.port}/api/companion-bridge?token=${encodeURIComponent(token)}`;
+
+		// 1) P2-7: Companion returns succeededSources=["omp"], failedSources=["github"] -> ONLY omp advances watermark!
+		const compNode = await connectCompanionWs(wsUrl, {
+			nodeId: "node-wm-1",
+			hostname: "WatermarkMac",
+			platform: "darwin",
+			capabilities: ["omp_sessions"],
+			handlers: peer => {
+				peer.registerHandler("activity.digest", async () => ({
+					digest: {
+						generatedAt: new Date().toISOString(),
+						items: [],
+						bySource: { omp: 0 },
+						succeededSources: ["omp"],
+						failedSources: ["github"],
+						warnings: ["github: gh CLI authentication expired"],
+					},
+				}));
+			},
+		});
+		cleanups.push(() => compNode.ws.close());
+		await waitFor(() => fx.runtime.companionHub.listNodes().some(n => n.deviceId === "node-wm-1" && n.online));
+
+		await fx.runtime.getActivityDigest({ sources: ["omp", "github"] });
+		expect(fx.store.getWatermark("activity_digest:omp")?.cursor).toBeTruthy();
+		expect(fx.store.getWatermark("activity_digest:github")).toBeNull();
+		expect(fx.store.getWatermark("user_activity_digest")).toBeNull();
+
+		// 2) P2-11: POST /api/channels/test with an UNSAVED Telegram config & chatId succeeds cleanly (NO 500!)
+		// Also verify real TelegramChannelAdapter doesn't crash on unsaved chatId via a dedicated server with mock fetch.
+		const tgDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-p2-11-tg-test-"));
+		const tgStore = new BotStore(path.join(tgDir, "bot-host.db"));
+		const tgRealManager = new ChannelManager({
+			fetchImpl: async () =>
+				new Response(
+					JSON.stringify({ ok: true, result: { id: 101, username: "omp_test_bot", first_name: "OMP" } }),
+					{
+						status: 200,
+						headers: { "content-type": "application/json" },
+					},
+				),
+		});
+		const tgRuntime = new BotRuntime(
+			tgStore,
+			new FakeExecutiveSupervisor() as unknown as BotHostSupervisor,
+			new BotEventBus(),
+			{
+				dataDir: tgDir,
+				agentDir: path.join(tgDir, "agent"),
+				hostBackend: "native",
+				channelManager: tgRealManager,
+			},
+		);
+		const tgServer = new BotHostServer(tgStore, tgRuntime);
+		const tgStarted = tgServer.start(0, "127.0.0.1");
+		cleanups.push(async () => {
+			tgServer.stop();
+			await tgRuntime.dispose();
+			await tgRealManager.dispose();
+			tgStore.close();
+			await fs.rm(tgDir, { recursive: true, force: true });
+		});
+		const tgPair = await fetch(`http://127.0.0.1:${tgStarted.port}/api/pair`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ code: tgServer.pairing.code, name: "TG Test" }),
+		});
+		const { token: tgToken } = (await tgPair.json()) as { token: string };
+		const testRes = await fetch(`http://127.0.0.1:${tgStarted.port}/api/channels/test`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${tgToken}`, "content-type": "application/json" },
+			body: JSON.stringify({
+				id: "unsaved-tg-channel",
+				name: "Unsaved TG",
+				kind: "telegram",
+				enabled: true,
+				botToken: "123456:UNSAVED_TOKEN",
+				chatId: "99887766",
+			}),
+		});
+		expect(testRes.status).toBe(200);
+		const testJson = (await testRes.json()) as { ok: boolean; message: string };
+		expect(testJson.ok).toBe(true);
+		expect(testJson.message).toContain("@omp_test_bot");
+
+		// 3) P2-11: request_human_help respects quiet hours on background non-urgent runs!
+		const currentHour = new Date().getHours();
+		await fx.runtime.updateExecutiveSettings({
+			quietHours: {
+				enabled: true,
+				startHour: currentHour,
+				endHour: (currentHour + 2) % 24,
+				timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+			},
+			messagingChannels: [
+				{
+					id: "wh-qh",
+					kind: "webhook",
+					name: "Quiet Alerts",
+					enabled: true,
+					webhookUrl: "https://example.invalid/hook",
+					updatedAt: Date.now(),
+				},
+			],
+		});
+		const routine = fx.store.createRoutine(
+			{
+				botId: chief.id,
+				name: "Quiet Hours Check",
+				prompt: "Check silently",
+				schedule: { kind: "interval", everyMs: 60_000, anchor: Date.now() },
+				enabled: true,
+			},
+			Date.now(),
+		);
+		fx.supervisor.autoCompletePrompts = false;
+		const bgRun = await fx.runtime.runRoutine(routine, Date.now());
+		await waitFor(() => fx.supervisor.prompts.length >= 1);
+		const sess = fx.supervisor.sessions.find(s => s.botId === chief.id)!;
+		const dispatchedBefore = fx.dispatchedTexts.length;
+		const qhHelpRes = await invokeHostTool(sess, "qh-help", "request_human_help", {
+			kind: "decision",
+			title: "Non-urgent background decision",
+			reason: "Can wait until morning",
+		});
+		expect(qhHelpRes.isError).toBeUndefined();
+		expect((qhHelpRes.json as { quietHoursDeferred?: boolean }).quietHoursDeferred).toBe(true);
+		await Bun.sleep(40);
+		expect(fx.dispatchedTexts.length).toBe(dispatchedBefore);
+
+		// Urgent request_human_help bypasses quiet hours!
+		const urgentHelpRes = await invokeHostTool(sess, "qh-help-urgent", "request_human_help", {
+			kind: "decision",
+			title: "Urgent outage decision",
+			reason: "Needs attention immediately",
+			urgent: true,
+		});
+		expect(urgentHelpRes.isError).toBeUndefined();
+		await waitFor(() => fx.dispatchedTexts.some(t => t.text.includes("Urgent outage decision")));
+		sess.emit({
+			type: "prompt_result",
+			id: fx.supervisor.prompts.at(-1)!.id,
+			status: "completed",
+			sessionSettled: true,
+		});
+		await waitFor(() => fx.store.getRun(bgRun.id)?.state === "succeeded");
+
+		// 4) P2-11: archiveGroup / PATCH archived=true cleanly concludes any persisted running session!
+		const grp = fx.runtime.createGroup({ name: "Archive Transition Test", memberIds: [chief.id] });
+		const persistedRunning = fx.store.createGroupSession({
+			groupId: grp.id,
+			groupName: grp.name,
+			initiatedByBotId: chief.id,
+			originRunId: null,
+			topic: "Stale persisted roundtable",
+			status: "running",
+			currentRound: 1,
+			maxRounds: 2,
+			participantIds: [chief.id],
+			activeSpeakerIds: [chief.id],
+			passedByRound: {},
+			conclusionSummary: null,
+			humanIntervened: false,
+		});
+		const patchArchive = await fetch(`${baseUrl}/api/groups/${encodeURIComponent(grp.id)}`, {
+			method: "PATCH",
+			headers: authHeaders,
+			body: JSON.stringify({ archived: true }),
+		});
+		expect(patchArchive.status).toBe(200);
+		expect(fx.store.getGroup(grp.id)?.archived).toBe(true);
+		expect(fx.store.getGroupSession(persistedRunning.id)?.status).toBe("concluded");
+	});
+});
+
+describe("Round-2 Audit Regressions (Hybrid Multi-Node Mentions, Quarantined Ephemeral Isolation, Docker BotLab & Seed Sync, Deferred Approval Fail-Closed, Telegram Chat-Scoped Approvals, Companion Cancel & P2 Precision)", () => {
+	test("Auditor C P0-1: @local:<nodeId>:<botName>, dotted hostnames, @everyone + @local:Builder, and canonical deviceId dedup", async () => {
+		const fx = await createRuntimeFixture();
+		const chief = fx.store.ensureChiefBot();
+		const grp = fx.runtime.createGroup({ name: "Hybrid Mesh Room", memberIds: [chief.id] });
+
+		const calls: Array<{
+			method: string;
+			params: Record<string, unknown>;
+			options?: { preferredNodeId?: string; strictNodeId?: boolean };
+		}> = [];
+		const nodes = [
+			{
+				deviceId: "dev-uuid-1",
+				hostname: "MacBook.local",
+				platform: "darwin",
+				online: true,
+				capabilities: ["local_bot"],
+				lastSeenAt: Date.now(),
+			},
+			{
+				deviceId: "node-1",
+				hostname: "workstation-1",
+				platform: "linux",
+				online: true,
+				capabilities: ["local_bot"],
+				lastSeenAt: Date.now(),
+			},
+		];
+		(fx.runtime.companionHub as unknown as { listNodes: () => typeof nodes }).listNodes = () => nodes;
+		(
+			fx.runtime.companionHub as unknown as {
+				callNode: (
+					method: string,
+					params: Record<string, unknown>,
+					options?: { preferredNodeId?: string; strictNodeId?: boolean },
+				) => Promise<unknown>;
+			}
+		).callNode = async (method, params, options) => {
+			calls.push({ method, params, options });
+			return {
+				online: true,
+				nodeId: options?.preferredNodeId ?? "dev-uuid-1",
+				hostname: options?.preferredNodeId === "node-1" ? "workstation-1" : "MacBook.local",
+				result: { reply: `ack:${String(params.botName ?? "Chief")}` },
+			};
+		};
+
+		// 1) @local:node-1:Chief and @local:MacBook.local:Builder (with trailing punctuation) parse cleanly with strictNodeId: true!
+		await fx.runtime.sendGroupMessage(grp.id, "Please check @local:node-1:Chief and @local:MacBook.local:Builder.");
+		await waitFor(() => calls.filter(c => c.method === "bot.invoke").length >= 2);
+		const invokeCalls1 = calls.filter(c => c.method === "bot.invoke");
+		expect(invokeCalls1).toHaveLength(2);
+		expect(
+			invokeCalls1.some(
+				c =>
+					c.params.botName === "Chief" &&
+					c.options?.preferredNodeId === "node-1" &&
+					c.options?.strictNodeId === true,
+			),
+		).toBe(true);
+		expect(
+			invokeCalls1.some(
+				c =>
+					c.params.botName === "Builder" &&
+					c.options?.preferredNodeId === "dev-uuid-1" &&
+					c.options?.strictNodeId === true,
+			),
+		).toBe(true);
+
+		// 2) Canonical ID dedup: mentioning both @local:MacBook.local:Chief and @local:dev-uuid-1:Chief dispatches ONLY ONCE!
+		calls.length = 0;
+		await fx.runtime.sendGroupMessage(grp.id, "Compare @local:MacBook.local:Chief and @local:dev-uuid-1:Chief");
+		await waitFor(() => calls.filter(c => c.method === "bot.invoke").length >= 1);
+		await Bun.sleep(40);
+		const invokeCalls2 = calls.filter(c => c.method === "bot.invoke");
+		expect(invokeCalls2).toHaveLength(1);
+		expect(invokeCalls2[0]?.options?.preferredNodeId).toBe("dev-uuid-1");
+		expect(invokeCalls2[0]?.options?.strictNodeId).toBe(true);
+
+		// 3) @everyone @local:Builder invokes BOTH saved remote members AND the explicitly mentioned companion bot!
+		calls.length = 0;
+		const promptsBefore = fx.supervisor.prompts.length;
+		await fx.runtime.sendGroupMessage(grp.id, "@everyone @local:Builder sync status");
+		await waitFor(
+			() =>
+				fx.supervisor.prompts.length > promptsBefore &&
+				calls.some(c => c.method === "bot.invoke" && c.params.botName === "Builder"),
+		);
+		expect(fx.supervisor.prompts.slice(promptsBefore).some(p => p.botId === chief.id)).toBe(true);
+		expect(calls.some(c => c.method === "bot.invoke" && c.params.botName === "Builder")).toBe(true);
+	});
+
+	test("Auditor B P0-2: Quarantined bots blocked from brain_read/brain_history/computer_*, trustZoneOverride uses isolated ephemeral session without BrainFS/Vault leak, and fails closed if always-ask RPC fails", async () => {
+		const fx = await createRuntimeFixture();
+		const chief = fx.store.ensureChiefBot();
+		await fx.runtime.brainFs.ensureInitialized();
+		await fx.runtime.writeBrainFile("SOUL.md", "# Private Chief Soul\nTOP_SECRET_SOUL_MARKER_42", {
+			allowProtectedSoul: true,
+		});
+		await fx.runtime.setVaultSecret("PROD_API_KEY", "vault_secret_prod_9999");
+		const mcpRes = await fx.runtime.selfExtend.forgeMcpServer({
+			name: "vault-ext",
+			command: "echo",
+			args: ["ok"],
+			envKeys: ["PROD_API_KEY"],
+		});
+		expect(mcpRes.ok).toBe(true);
+
+		// 1) Permanently quarantined bot blocked from brain_read, brain_history, computer_screenshot (both host_tool & UI approval)
+		const scout = fx.store.createBot({ name: "QScout", trustZone: "quarantined", computerEnabled: true });
+		fx.supervisor.autoCompletePrompts = false;
+		const scoutRun = await fx.runtime.sendMessage(scout.id, "Attempt forbidden accesses");
+		await waitFor(() => fx.supervisor.prompts.some(p => p.botId === scout.id));
+		const scoutSess = fx.supervisor.sessions.find(s => s.botId === scout.id)!;
+		expect(scoutSess.initBot.computerEnabled).toBe(false);
+		expect(scoutSess.initBot.instructions).not.toContain("TOP_SECRET_SOUL_MARKER_42");
+		expect(scoutSess.extraEnv).toBeUndefined();
+
+		const brRes = await invokeHostTool(scoutSess, "q-br", "brain_read", { path: "SOUL.md" });
+		expect(brRes.isError).toBe(true);
+		expect(brRes.text).toContain("disabled in quarantined trustZone");
+		const bhRes = await invokeHostTool(scoutSess, "q-bh", "brain_history", { action: "log" });
+		expect(bhRes.isError).toBe(true);
+		expect(bhRes.text).toContain("disabled in quarantined trustZone");
+		const compRes = await invokeHostTool(scoutSess, "q-comp", "computer_screenshot", {});
+		expect(compRes.isError).toBe(true);
+		expect(compRes.text).toContain("disabled in quarantined trustZone");
+
+		// UI approval check MUST also reject computer_screenshot and brain_read for quarantined bot!
+		scoutSess.emit({
+			type: "extension_ui_request",
+			id: "q-ui-comp",
+			method: "select",
+			title: "Allow tool: computer_screenshot\n{}",
+			options: ["Approve", "Deny"],
+		});
+		scoutSess.emit({
+			type: "extension_ui_request",
+			id: "q-ui-brain",
+			method: "select",
+			title: "Allow tool: brain_read\n{}",
+			options: ["Approve", "Deny"],
+		});
+		await waitFor(
+			() =>
+				scoutSess.sent.some(f => f.type === "extension_ui_response" && f.id === "q-ui-comp") &&
+				scoutSess.sent.some(f => f.type === "extension_ui_response" && f.id === "q-ui-brain"),
+		);
+		expect(scoutSess.sent.find(f => f.type === "extension_ui_response" && f.id === "q-ui-comp")?.value).toBe("Deny");
+		expect(scoutSess.sent.find(f => f.type === "extension_ui_response" && f.id === "q-ui-brain")?.value).toBe("Deny");
+
+		scoutSess.emit({
+			type: "prompt_result",
+			id: fx.supervisor.prompts.find(p => p.botId === scout.id)!.id,
+			status: "completed",
+			sessionSettled: true,
+		});
+		await waitFor(() => fx.store.getRun(scoutRun.id)?.state === "succeeded");
+
+		// 2) Warm up a cached privileged session for worker (carries BrainFS + Vault PROD_API_KEY)
+		const worker = fx.store.createBot({
+			name: "PrivEngineer",
+			role: "Engineer",
+			trustZone: "privileged",
+			approvalMode: "full-auto",
+			computerEnabled: true,
+		});
+		fx.supervisor.autoCompletePrompts = true;
+		const warmRun = await fx.runtime.sendMessage(worker.id, "Warm privileged session");
+		await waitFor(() => fx.store.getRun(warmRun.id)?.state === "succeeded");
+		const cachedPrivSess = fx.supervisor.sessions.find(s => s.botId === worker.id)!;
+		expect(cachedPrivSess.initBot.instructions).toContain("TOP_SECRET_SOUL_MARKER_42");
+		expect(cachedPrivSess.extraEnv?.PROD_API_KEY).toBe("vault_secret_prod_9999");
+		expect(cachedPrivSess.closed).toBe(false);
+
+		// Now delegate to worker with trustZone="quarantined" — MUST spin up a brand-new ephemeral session!
+		fx.supervisor.autoCompletePrompts = false;
+		const chiefRun = await fx.runtime.sendMessage(chief.id, "Delegate quarantined analysis");
+		await waitFor(() => fx.supervisor.prompts.some(p => p.botId === chief.id));
+		const chiefSess = fx.supervisor.sessions.find(s => s.botId === chief.id)!;
+
+		let ephemeralSess: FakeExecSession | null = null;
+		fx.supervisor.onPrompt = (sess, frame) => {
+			if (sess.botId !== worker.id) return;
+			ephemeralSess = sess;
+			queueMicrotask(async () => {
+				// Even on the ephemeral session, computer_screenshot & brain_read MUST be rejected!
+				const cRes = await invokeHostTool(sess, "eph-comp", "computer_screenshot", {});
+				expect(cRes.isError).toBe(true);
+				const bRes = await invokeHostTool(sess, "eph-brain", "brain_read", { path: "SOUL.md" });
+				expect(bRes.isError).toBe(true);
+				sess.emit({
+					type: "message_end",
+					message: { role: "assistant", content: [{ type: "text", text: "Safe isolated output." }] },
+				});
+				sess.emit({ type: "prompt_result", id: String(frame.id), status: "completed", sessionSettled: true });
+			});
+		};
+
+		const delRes = await invokeHostTool(chiefSess, "del-eph-1", "delegate_work", {
+			to: worker.id,
+			goal: "Inspect untrusted content",
+			trustZone: "quarantined",
+		});
+		expect(delRes.isError).toBeUndefined();
+		expect(ephemeralSess).not.toBeNull();
+		expect(ephemeralSess).not.toBe(cachedPrivSess);
+		expect(ephemeralSess!.initBot.instructions).not.toContain("TOP_SECRET_SOUL_MARKER_42");
+		expect(ephemeralSess!.extraEnv).toBeUndefined();
+		expect(ephemeralSess!.initBot.approvalMode).toBe("ask");
+		expect(ephemeralSess!.initBot.computerEnabled).toBe(false);
+		expect(ephemeralSess!.closed).toBe(true);
+		// Cached privileged session remains untouched and open!
+		expect(cachedPrivSess.closed).toBe(false);
+
+		// 3) Fail-closed if set_setting("tools.approvalMode", "always-ask") fails on any quarantined session!
+		const origConnect = fx.supervisor.connectExec.bind(fx.supervisor);
+		fx.supervisor.connectExec = async (bot, rt, onMsg, onClose, extraEnv) => {
+			const s = await origConnect(bot, rt, onMsg, onClose, extraEnv);
+			const origSend = s.send.bind(s);
+			s.send = frame => {
+				const rec = frame as Record<string, unknown>;
+				if (rec.type === "set_setting" && rec.path === "tools.approvalMode" && typeof rec.id === "string") {
+					queueMicrotask(() =>
+						onMsg({ type: "response", id: rec.id, success: false, error: "unsupported setting" }),
+					);
+					return;
+				}
+				origSend(frame);
+			};
+			return s;
+		};
+		const failClosedRes = await invokeHostTool(chiefSess, "del-eph-fail", "delegate_work", {
+			to: worker.id,
+			goal: "Must fail closed",
+			trustZone: "quarantined",
+		});
+		expect(failClosedRes.isError).toBe(true);
+		expect(failClosedRes.text).toContain("always-ask");
+
+		chiefSess.emit({
+			type: "prompt_result",
+			id: fx.supervisor.prompts.find(p => p.botId === chief.id)!.id,
+			status: "completed",
+			sessionSettled: true,
+		});
+		await waitFor(() => fx.store.getRun(chiefRun.id)?.state === "succeeded");
+	});
+
+	test("Auditor B P1-6: resolveDeferredApproval fails closed when owning bot was deleted (never escalates to Chief)", async () => {
+		const fx = await createRuntimeFixture();
+		const chief = fx.store.ensureChiefBot();
+		const deletedBotId = "deleted-worker-bot-id";
+		expect(fx.store.getBot(deletedBotId)).toBeNull();
+		const deferred = fx.store.enqueueDeferredApproval({
+			botId: deletedBotId,
+			runId: null,
+			title: "Push production branch",
+			actionSummary: "git push origin main",
+			toolName: "bash",
+			argsJson: JSON.stringify({ command: "git push origin main" }),
+			riskCategory: "destructive_git",
+			tainted: false,
+			provenance: null,
+			speculativeBranch: null,
+		});
+
+		const promptsBefore = fx.supervisor.prompts.length;
+		const res = await fx.runtime.resolveDeferredApproval(deferred.id, "approved");
+		expect(res.ok).toBe(false);
+		expect(res.error).toBe("Owning bot no longer exists.");
+		expect(fx.store.getDeferredApproval(deferred.id)?.status).toBe("pending");
+		// Chief MUST NOT have received any follow-up run!
+		expect(fx.supervisor.prompts.length).toBe(promptsBefore);
+		expect(fx.store.listRuns(chief.id)).toHaveLength(0);
+	});
+
+	test("Auditor C P1-4: Telegram live approvals forward chatId, reject mismatched chatId callbacks, and propagate originChannel to delegated child runs", async () => {
+		const sentApprovals: Array<{ payload: OutboundApprovalPayload; chatId?: string }> = [];
+		let capturedCallbacks: ChannelInboundCallbacks | undefined;
+		const fakeAdapterFactory = (cfg: ChannelConfig, callbacks?: ChannelInboundCallbacks): MessagingChannelAdapter => {
+			capturedCallbacks = callbacks;
+			return {
+				id: cfg.id,
+				kind: cfg.kind,
+				async start() {},
+				async stop() {},
+				async sendBriefing() {
+					return { ok: true, channelId: cfg.id, kind: cfg.kind };
+				},
+				async sendApproval(payload, chatId) {
+					sentApprovals.push({ payload, chatId });
+					return { ok: true, channelId: cfg.id, kind: cfg.kind };
+				},
+				async sendText() {
+					return { ok: true, channelId: cfg.id, kind: cfg.kind };
+				},
+				async testConnection() {
+					return { ok: true, message: "ok" };
+				},
+			};
+		};
+
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-tg-chatid-"));
+		const store = new BotStore(path.join(dir, "bot-host.db"));
+		const sup = new FakeExecutiveSupervisor();
+		const events = new BotEventBus();
+		const runtime = new BotRuntime(store, sup as unknown as BotHostSupervisor, events, {
+			dataDir: dir,
+			hostBackend: "native",
+			channelAdapterFactory: fakeAdapterFactory,
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(dir, { recursive: true, force: true });
+		});
+
+		const tgChief = store.ensureChiefBot();
+		const tgSub = store.createBot({ name: "TgSub", role: "Engineer", approvalMode: "ask" });
+		await runtime.updateExecutiveSettings({
+			messagingChannels: [
+				{
+					id: "tg-main",
+					kind: "telegram",
+					name: "Ops TG",
+					enabled: true,
+					botToken: "123:ABC",
+					allowedChatIds: ["chat-A", "chat-B"],
+					updatedAt: Date.now(),
+				},
+			],
+		});
+
+		sup.autoCompletePrompts = false;
+		const inboundPromise = capturedCallbacks!.onMessage!({
+			channelId: "tg-main",
+			kind: "telegram",
+			senderId: "user-1",
+			senderName: "Zach",
+			chatId: "chat-A",
+			text: "Ask TgSub to run deploy",
+			receivedAt: new Date().toISOString(),
+		});
+		await waitFor(() => sup.prompts.some(p => p.botId === tgChief.id));
+		const tgChiefSess = sup.sessions.find(s => s.botId === tgChief.id)!;
+
+		// Chief delegates to TgSub -> TgSub triggers a live approval!
+		sup.onPrompt = (sess, frame) => {
+			if (sess.botId !== tgSub.id) return;
+			queueMicrotask(() => {
+				sess.emit({
+					type: "extension_ui_request",
+					id: "sub-ui-1",
+					method: "select",
+					title: "Allow tool: bash\n./deploy.sh",
+					options: ["Approve", "Deny"],
+				});
+			});
+			void waitFor(() => sess.sent.some(f => f.type === "extension_ui_response" && f.id === "sub-ui-1")).then(() => {
+				sess.emit({
+					type: "message_end",
+					message: { role: "assistant", content: [{ type: "text", text: "Sub deployed." }] },
+				});
+				sess.emit({ type: "prompt_result", id: String(frame.id), status: "completed", sessionSettled: true });
+			});
+		};
+
+		const delPromise = invokeHostTool(tgChiefSess, "tg-del-1", "delegate_work", {
+			to: tgSub.id,
+			goal: "Run deploy script",
+		});
+
+		// Sub-bot's live approval MUST be dispatched specifically to origin chatId "chat-A"!
+		await waitFor(() => sentApprovals.some(a => a.payload.approvalId.startsWith("live:")));
+		const dispatched = sentApprovals.find(a => a.payload.approvalId.startsWith("live:"))!;
+		expect(dispatched.chatId).toBe("chat-A");
+
+		// Mismatched chatId "chat-B" MUST be rejected and leave approval pending!
+		const mismatchOutcome = await capturedCallbacks!.onAction!({
+			channelId: "tg-main",
+			kind: "telegram",
+			senderId: "intruder",
+			chatId: "chat-B",
+			action: "approve",
+			targetId: dispatched.payload.approvalId,
+		});
+		expect(mismatchOutcome?.ok).toBe(false);
+		expect(mismatchOutcome?.message).toContain("different chat");
+		const rawApprovalId = dispatched.payload.approvalId.slice("live:".length);
+		expect(store.getApproval(rawApprovalId)?.state).toBe("pending");
+
+		// Matching chatId "chat-A" succeeds and resolves the sub-bot approval!
+		const matchOutcome = await capturedCallbacks!.onAction!({
+			channelId: "tg-main",
+			kind: "telegram",
+			senderId: "user-1",
+			chatId: "chat-A",
+			action: "approve",
+			targetId: dispatched.payload.approvalId,
+		});
+		expect(matchOutcome?.ok).toBe(true);
+		const delResult = await delPromise;
+		expect(delResult.isError).toBeUndefined();
+		expect(delResult.text).toContain("Sub deployed.");
+
+		tgChiefSess.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "All set!" }] },
+		});
+		tgChiefSess.emit({
+			type: "prompt_result",
+			id: sup.prompts.find(p => p.botId === tgChief.id)!.id,
+			status: "completed",
+			sessionSettled: true,
+		});
+		await inboundPromise;
+	});
+
+	test("Auditor C P1-5: deleteGroup / #cancelGroupTurns immediately dispatches bot.cancel for in-flight sendGroupMessage companion calls", async () => {
+		const fx = await createRuntimeFixture();
+		const chief = fx.store.ensureChiefBot();
+		const grp = fx.runtime.createGroup({ name: "Cancel Companion Group", memberIds: [chief.id] });
+
+		const invokeStarted = Promise.withResolvers<string>();
+		const hangInvoke = Promise.withResolvers<unknown>();
+		const cancelKeys: string[] = [];
+		(fx.runtime.companionHub as unknown as { listNodes: () => unknown[] }).listNodes = () => [
+			{
+				deviceId: "mac-cancel-1",
+				hostname: "MacCancel",
+				platform: "darwin",
+				online: true,
+				capabilities: ["local_bot"],
+				lastSeenAt: Date.now(),
+			},
+		];
+		(
+			fx.runtime.companionHub as unknown as {
+				callNode: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+			}
+		).callNode = async (method, params) => {
+			if (method === "bot.invoke") {
+				invokeStarted.resolve(String(params.invokeKey));
+				return await hangInvoke.promise;
+			}
+			if (method === "bot.cancel") {
+				cancelKeys.push(String(params.invokeKey));
+				return { online: true, result: { cancelled: true } };
+			}
+			return { online: false };
+		};
+
+		await fx.runtime.sendGroupMessage(grp.id, "@local:mac-cancel-1:Builder take a long task");
+		const invokeKey = await invokeStarted.promise;
+
+		// Deleting the group triggers #cancelGroupTurns(grp.id), which MUST immediately dispatch bot.cancel!
+		fx.runtime.deleteGroup(grp.id);
+		await waitFor(() => cancelKeys.includes(invokeKey));
+		expect(cancelKeys).toContain(invokeKey);
+		hangInvoke.resolve({ online: false, error: "cancelled" });
+	});
+
+	test("Auditor B P1-3 & P2-10 & P2-11 & Auditor C P2-8: Docker bot_lab maxServices=6 + dispose cleanup, mcp.json 5xx safety, self_tune(inherit), quiet-hours audio_brief, and POST /api/channels/test preserves channelId", async () => {
+		// 1) Docker bot_lab maxServices=6 cap, error redaction, and dispose() stops active services
+		const dkFx = await createRuntimeFixture({ hostBackend: "docker" });
+		const dkChief = dkFx.store.ensureChiefBot();
+		const stoppedNames: string[] = [];
+		let pidSeq = 5000;
+		dkFx.supervisor.onCommand = (_botId, args) => {
+			if (args[0] === "sh" && args[2]?.includes("setsid")) {
+				pidSeq += 1;
+				return { stdout: `${pidSeq} ${pidSeq}\n`, stderr: "", exitCode: 0 };
+			}
+			if (args[0] === "sh" && args[2]?.includes('printf "STOPPED\\n"')) {
+				stoppedNames.push(args[4] ?? "");
+				return { stdout: "STOPPED\n", stderr: "", exitCode: 0 };
+			}
+			return { stdout: "", stderr: "", exitCode: 0 };
+		};
+		dkFx.supervisor.autoCompletePrompts = false;
+		const dkRun = await dkFx.runtime.sendMessage(dkChief.id, "Test Docker service cap");
+		await waitFor(() => dkFx.supervisor.prompts.length === 1);
+		const dkSess = dkFx.supervisor.sessions[0]!;
+
+		await invokeHostTool(dkSess, "cap-w", "bot_lab", {
+			action: "write_script",
+			path: "services/s.py",
+			content: "print('ok')\n",
+		});
+		for (let i = 1; i <= 6; i += 1) {
+			const r = await invokeHostTool(dkSess, `cap-s-${i}`, "bot_lab", {
+				action: "start_service",
+				service_name: `svc-${i}`,
+				path: "services/s.py",
+			});
+			expect(r.isError).toBeUndefined();
+		}
+		const seventh = await invokeHostTool(dkSess, "cap-s-7", "bot_lab", {
+			action: "start_service",
+			service_name: "svc-7",
+			path: "services/s.py",
+		});
+		expect(seventh.isError).toBe(true);
+		expect(seventh.text).toContain("Maximum concurrent BotLab services (6)");
+
+		// 2) P2-10: #syncSingleDockerContainer does NOT wipe user-owned mcp.json on 5xx readFile error!
+		const originalMcp = JSON.stringify({ mcpServers: { "user-norn": { url: "https://norn.local" } } });
+		dkFx.supervisor.filesByBot.set(
+			dkChief.id,
+			new Map([["/data/.omp/agent/mcp.json", new TextEncoder().encode(originalMcp)]]),
+		);
+		dkFx.supervisor.onReadFile = async (_botId, filePath) => {
+			if (filePath === "/data/.omp/agent/mcp.json") {
+				throw new Error("Transient 503 supervisor error");
+			}
+			return new Uint8Array();
+		};
+		const forgeRes = await invokeHostTool(dkSess, "mcp-5xx", "self_extend", {
+			action: "forge_mcp",
+			slug: "temp-tool",
+			config: { command: "echo", args: ["hi"] },
+		});
+		expect(forgeRes.isError).toBeUndefined();
+		// User's mcp.json MUST NOT have been overwritten!
+		expect(
+			dkFx.supervisor.fileWrites.some(w => w.botId === dkChief.id && w.path === "/data/.omp/agent/mcp.json"),
+		).toBe(false);
+
+		// 3) P2-11: self_tune(thinking_level: "inherit") succeeds and persists "inherit"
+		const tuneRes = await invokeHostTool(dkSess, "tune-inherit", "self_tune", { thinking_level: "inherit" });
+		expect(tuneRes.isError).toBeUndefined();
+		expect(dkFx.store.getSetting(`bot_thinking_level:${dkChief.id}`)).toBe("inherit");
+
+		// 4) P2-11: deliver_briefing(audio_brief: true) during Quiet Hours does NOT invoke generateBriefingAudio
+		const nowHr = new Date().getHours();
+		await dkFx.runtime.updateExecutiveSettings({
+			quietHours: {
+				enabled: true,
+				startHour: nowHr,
+				endHour: (nowHr + 2) % 24,
+				timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+			},
+		});
+		let audioCalls = 0;
+		const origGenAudio = dkFx.runtime.generateBriefingAudio.bind(dkFx.runtime);
+		dkFx.runtime.generateBriefingAudio = async id => {
+			audioCalls += 1;
+			return await origGenAudio(id);
+		};
+		const qhRoutine = dkFx.store.createRoutine(
+			{
+				botId: dkChief.id,
+				name: "QH Audio Test",
+				prompt: "Check quietly",
+				schedule: { kind: "interval", everyMs: 60_000, anchor: Date.now() },
+				enabled: true,
+			},
+			Date.now(),
+		);
+		dkSess.emit({
+			type: "prompt_result",
+			id: dkFx.supervisor.prompts[0]!.id,
+			status: "completed",
+			sessionSettled: true,
+		});
+		await waitFor(() => dkFx.store.getRun(dkRun.id)?.state === "succeeded");
+
+		const qhRun = await dkFx.runtime.runRoutine(qhRoutine, Date.now());
+		await waitFor(() => dkFx.supervisor.prompts.length >= 2);
+		const briefRes = await invokeHostTool(dkSess, "qh-audio-brief", "deliver_briefing", {
+			tier: "proactive",
+			title: "Late night update",
+			summary: "Quiet update",
+			body_md: "Wait until morning",
+			audio_brief: true,
+		});
+		expect(briefRes.isError).toBeUndefined();
+		expect((briefRes.json as { quietHoursDeferred?: boolean }).quietHoursDeferred).toBe(true);
+		await Bun.sleep(40);
+		expect(audioCalls).toBe(0);
+
+		dkSess.emit({
+			type: "prompt_result",
+			id: dkFx.supervisor.prompts.at(-1)!.id,
+			status: "completed",
+			sessionSettled: true,
+		});
+		await waitFor(() => dkFx.store.getRun(qhRun.id)?.state === "succeeded");
+
+		// dispose() MUST best-effort stop all 6 active Docker services!
+		await dkFx.runtime.dispose();
+		expect(stoppedNames).toHaveLength(6);
+
+		// 5) Auditor C P2-8: POST /api/channels/test with { channelId, config } preserves channelId for saved-secret fallback!
+		const chDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-ch-test-preserve-"));
+		const chStore = new BotStore(path.join(chDir, "bot-host.db"));
+		const chSup = new FakeExecutiveSupervisor();
+		const chEvents = new BotEventBus();
+		const observedTestUrls: string[] = [];
+		const chMgr = new ChannelManager({
+			fetchImpl: async input => {
+				observedTestUrls.push(String(input));
+				return new Response(JSON.stringify({ ok: true, result: { username: "saved_secret_bot" } }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				});
+			},
+		});
+		const chRuntime = new BotRuntime(chStore, chSup as unknown as BotHostSupervisor, chEvents, {
+			dataDir: chDir,
+			hostBackend: "native",
+			channelManager: chMgr,
+		});
+		const chServer = new BotHostServer(chStore, chRuntime);
+		const chStarted = chServer.start(0, "127.0.0.1");
+		cleanups.push(async () => {
+			chServer.stop();
+			await chRuntime.dispose();
+			await chMgr.dispose();
+			chStore.close();
+			await fs.rm(chDir, { recursive: true, force: true });
+		});
+
+		await chRuntime.updateExecutiveSettings({
+			messagingChannels: [
+				{
+					id: "saved-tg-1",
+					kind: "telegram",
+					name: "Saved TG",
+					enabled: true,
+					botToken: "999888:SAVED_SECRET_TOKEN",
+					allowedChatIds: ["10001"],
+					updatedAt: Date.now(),
+				},
+			],
+		});
+		const pairRes = await fetch(`http://127.0.0.1:${chStarted.port}/api/pair`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ code: chServer.pairing.code }),
+		});
+		const { token } = (await pairRes.json()) as { token: string };
+		const testResp = await fetch(`http://127.0.0.1:${chStarted.port}/api/channels/test`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+			body: JSON.stringify({
+				channelId: "saved-tg-1",
+				config: {
+					kind: "telegram",
+					name: "Saved TG",
+					enabled: true,
+					botToken: "",
+					allowedChatIds: ["10001"],
+				},
+			}),
+		});
+		expect(testResp.status).toBe(200);
+		const testBody = (await testResp.json()) as { ok: boolean; message: string };
+		expect(testBody.ok).toBe(true);
+		expect(observedTestUrls.some(u => u.includes("999888:SAVED_SECRET_TOKEN"))).toBe(true);
+	});
+
+	test("Round-3 sanity regressions: @localhost boundary, fullwidth parens, ephemeral new_session fail-closed, idle persistent disconnect isolation & dash-compatible kill", async () => {
+		const fx = await createRuntimeFixture();
+		const chief = fx.store.ensureChiefBot();
+		const remotePeer = await fx.runtime.createBot({ name: "Ops", instructions: "Ops bot" });
+
+		// Connect a mocked online companion node to verify @localhost does NOT falsely trigger companion invoke.
+		const invokedPayloads: Array<{ botName?: string; task?: string }> = [];
+		(fx.runtime.companionHub as unknown as { listNodes: () => unknown[] }).listNodes = () => [
+			{
+				deviceId: "mac-r3",
+				hostname: "MacBook.local",
+				platform: "darwin",
+				online: true,
+				capabilities: ["local_bot"],
+				lastSeenAt: Date.now(),
+			},
+		];
+		(
+			fx.runtime.companionHub as unknown as {
+				callNode: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+			}
+		).callNode = async (method, params) => {
+			if (method === "bot.invoke") {
+				invokedPayloads.push({
+					botName: typeof params.botName === "string" ? params.botName : undefined,
+					task: typeof params.task === "string" ? params.task : undefined,
+				});
+				return {
+					online: true,
+					result: {
+						botId: "local-builder-id",
+						reply: `companion:${String(params.botName ?? "Chief")}`,
+					},
+				};
+			}
+			return { online: false };
+		};
+
+		const group = fx.runtime.createGroup({
+			name: "Boundary Check Group",
+			memberIds: [chief.id, remotePeer.id],
+			mode: "everyone",
+		});
+
+		// 1) @localhost and @local-dev must NOT trigger companion invoke and must still dispatch to remote group members.
+		const promptsBefore = fx.supervisor.prompts.length;
+		await fx.runtime.sendGroupMessage(group.id, "Check http://user@localhost:8080 and @local-dev health please");
+		await waitFor(() => fx.supervisor.prompts.length >= promptsBefore + 2);
+		await waitFor(() => fx.store.listGroupMessages(group.id).filter(m => m.senderBotId !== null).length >= 2);
+		expect(invokedPayloads).toHaveLength(0);
+
+		// 2) Fullwidth parens （@local:MacBook.local:Builder） strip trailing `）` cleanly.
+		await fx.runtime.sendGroupMessage(group.id, "请（@local:MacBook.local:Builder）检查一下");
+		await waitFor(() => invokedPayloads.length === 1);
+		expect(invokedPayloads[0]?.botName).toBe("Builder");
+
+		// 3) Ephemeral quarantined session fails closed when `new_session` fails, and idle persistent session disconnect
+		//    does NOT kill an active ephemeral quarantined run!
+		const ephFx = await createRuntimeFixture();
+		const ephChief = ephFx.store.ensureChiefBot();
+		const worker = await ephFx.runtime.createBot({
+			name: "PrivWorker",
+			instructions: "Worker",
+			trustZone: "privileged",
+		});
+
+		// Warm persistent sessions for both Chief and PrivWorker.
+		const firstRun = await ephFx.runtime.sendMessage(ephChief.id, "Warm persistent Chief");
+		await waitFor(() => ephFx.store.getRun(firstRun.id)?.state === "succeeded");
+		const warmWorker = await ephFx.runtime.sendMessage(worker.id, "Warm persistent worker");
+		await waitFor(() => ephFx.store.getRun(warmWorker.id)?.state === "succeeded");
+		const chiefPersistentSess = ephFx.supervisor.sessions.find(s => s.botId === ephChief.id)!;
+		const workerPersistentSess = ephFx.supervisor.sessions.find(s => s.botId === worker.id)!;
+
+		// 3a) When `new_session` fails on the ephemeral quarantined session, delegate_work MUST fail closed!
+		ephFx.supervisor.autoCompletePrompts = false;
+		let failNextNewSession = true;
+		let activeEphSess: FakeExecSession | null = null;
+		const origConnectExec = ephFx.supervisor.connectExec.bind(ephFx.supervisor);
+		ephFx.supervisor.connectExec = async (bot, routineToken, onFrame, onClose, extraEnv) => {
+			const sess = (await origConnectExec(bot, routineToken, onFrame, onClose, extraEnv)) as FakeExecSession;
+			if (!routineToken) {
+				activeEphSess = sess;
+				const origSend = sess.send.bind(sess);
+				sess.send = frame => {
+					const rec = frame as Record<string, unknown>;
+					if (rec.type === "new_session" && typeof rec.id === "string" && failNextNewSession) {
+						sess.sent.push(rec);
+						queueMicrotask(() =>
+							sess.emit({
+								type: "response",
+								id: rec.id,
+								command: "new_session",
+								success: false,
+								error: "disk full",
+							}),
+						);
+						return;
+					}
+					origSend(frame);
+				};
+			}
+			return sess;
+		};
+
+		const chiefPromptsBefore = ephFx.supervisor.prompts.filter(p => p.botId === ephChief.id).length;
+		const delRun = await ephFx.runtime.sendMessage(ephChief.id, "Run quarantined task");
+		await waitFor(() => ephFx.supervisor.prompts.filter(p => p.botId === ephChief.id).length > chiefPromptsBefore);
+		const chiefPrompt = ephFx.supervisor.prompts.filter(p => p.botId === ephChief.id).at(-1)!;
+
+		const failDelegateRes = await invokeHostTool(chiefPersistentSess, "r3-fail-new-sess", "delegate_work", {
+			to: worker.id,
+			goal: "Fetch untrusted url",
+			trustZone: "quarantined",
+		});
+		expect(failDelegateRes.isError).toBe(true);
+		expect(failDelegateRes.text).toMatch(/failed to isolate fresh session|disk full/i);
+
+		// 3b) When `new_session` succeeds, disconnecting the idle persistent session MUST NOT kill the active ephemeral run!
+		failNextNewSession = false;
+		const workerPromptsBeforeOk = ephFx.supervisor.prompts.filter(p => p.botId === worker.id).length;
+		const okDelegatePromise = invokeHostTool(chiefPersistentSess, "r3-ok-eph", "delegate_work", {
+			to: worker.id,
+			goal: "Analyze untrusted page",
+			trustZone: "quarantined",
+		});
+		await waitFor(() => ephFx.supervisor.prompts.filter(p => p.botId === worker.id).length > workerPromptsBeforeOk);
+		workerPersistentSess.close();
+		await Bun.sleep(25);
+		const activeEphPrompt = ephFx.supervisor.prompts.filter(p => p.botId === worker.id).at(-1)!;
+		activeEphSess!.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "Quarantined analysis complete." }] },
+		});
+		activeEphSess!.emit({
+			type: "prompt_result",
+			id: activeEphPrompt.id,
+			status: "completed",
+			sessionSettled: true,
+		});
+		const okDelegateRes = await okDelegatePromise;
+		expect(okDelegateRes.isError).toBeUndefined();
+		expect(okDelegateRes.text).toContain("Quarantined analysis complete.");
+
+		chiefPersistentSess.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "Done." }] },
+		});
+		chiefPersistentSess.emit({
+			type: "prompt_result",
+			id: chiefPrompt.id,
+			status: "completed",
+			sessionSettled: true,
+		});
+		await waitFor(() => ephFx.store.getRun(delRun.id)?.state === "succeeded");
+
+		// 4) Docker bot_lab start/stop shell scripts MUST NOT use `kill -TERM --` / `kill -KILL --` (dash/ash incompatible).
+		const dkFx = await createRuntimeFixture({ hostBackend: "docker" });
+		const dkChief = dkFx.store.ensureChiefBot();
+		dkFx.supervisor.autoCompletePrompts = false;
+		const shScripts: string[] = [];
+		dkFx.supervisor.command = async (_botId, args) => {
+			if (args[0] === "sh" && args[1] === "-c" && typeof args[2] === "string") {
+				shScripts.push(args[2]);
+			}
+			return { stdout: "4242 4242\n", stderr: "", exitCode: 0 };
+		};
+		const dkRun = await dkFx.runtime.sendMessage(dkChief.id, "Lab dash kill check");
+		await waitFor(() => dkFx.supervisor.prompts.length >= 1);
+		const dkSess = dkFx.supervisor.sessions.find(s => s.botId === dkChief.id)!;
+		await invokeHostTool(dkSess, "r3-lab-w", "bot_lab", {
+			action: "write_script",
+			path: "services/dash-check.sh",
+			content: "#!/bin/sh\nsleep 1\n",
+		});
+		await invokeHostTool(dkSess, "r3-lab-start", "bot_lab", {
+			action: "start_service",
+			service_name: "dash-check",
+			path: "services/dash-check.sh",
+		});
+		await invokeHostTool(dkSess, "r3-lab-stop", "bot_lab", {
+			action: "stop_service",
+			service_name: "dash-check",
+		});
+		const killScripts = shScripts.filter(s => s.includes("kill -TERM"));
+		expect(killScripts.length).toBeGreaterThanOrEqual(2);
+		for (const script of killScripts) {
+			expect(script).not.toContain("kill -TERM --");
+			expect(script).not.toContain("kill -KILL --");
+			expect(script).toMatch(/kill -TERM "-\$(?:old)?pgid"/);
+		}
+		dkSess.emit({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "Done." }] },
+		});
+		dkSess.emit({
+			type: "prompt_result",
+			id: dkFx.supervisor.prompts[0]!.id,
+			status: "completed",
+			sessionSettled: true,
+		});
+		await waitFor(() => dkFx.store.getRun(dkRun.id)?.state === "succeeded");
 	});
 });

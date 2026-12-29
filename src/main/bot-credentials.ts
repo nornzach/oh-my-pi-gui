@@ -340,9 +340,16 @@ export class BotHostCredentialStore {
 		}
 	}
 
-	updateSavedHost(id: string, patch: UpdateSavedRemoteHostPatch): SavedRemoteHost[] {
+	updateSavedHost(id: string, patch: UpdateSavedRemoteHostPatch & { token?: string }): SavedRemoteHost[] {
 		const saved = this.#readSavedRaw();
+		const target = saved.find(item => item.id === id);
 		const safeName = sanitizeOptionalShortText(patch.name, 120);
+		const safeBaseUrl = sanitizeOptionalHttpUrl(patch.baseUrl);
+		const nextBaseUrl = typeof safeBaseUrl === "string" && safeBaseUrl ? safeBaseUrl : undefined;
+		const nextEncryptedToken =
+			typeof patch.token === "string" && patch.token.trim() && this.#canEncrypt()
+				? this.#encryption.encryptString(patch.token.trim()).toString("base64")
+				: undefined;
 		const safeSshHost = sanitizeOptionalShortText(patch.sshHost, 256);
 		const safeSshPort = sanitizeOptionalPort(patch.sshPort);
 		const safeSshUser = sanitizeOptionalShortText(patch.sshUser, 128);
@@ -359,6 +366,8 @@ export class BotHostCredentialStore {
 			return {
 				...entry,
 				...(safeName ? { name: safeName } : {}),
+				...(nextBaseUrl ? { baseUrl: nextBaseUrl } : {}),
+				...(nextEncryptedToken ? { encryptedToken: nextEncryptedToken } : {}),
 				...(safeSshHost !== undefined ? { sshHost: safeSshHost } : {}),
 				...(safeSshPort !== undefined ? { sshPort: safeSshPort } : {}),
 				...(safeSshUser !== undefined ? { sshUser: safeSshUser } : {}),
@@ -374,6 +383,16 @@ export class BotHostCredentialStore {
 			};
 		});
 		this.#store.set("savedHosts", next);
+		if (target && (nextBaseUrl || nextEncryptedToken)) {
+			const active = this.#store.get("botHost");
+			if (active && canonicalizeHostUrl(active.baseUrl) === canonicalizeHostUrl(target.baseUrl)) {
+				this.#store.set("botHost", {
+					...active,
+					...(nextBaseUrl ? { baseUrl: nextBaseUrl } : {}),
+					...(nextEncryptedToken ? { encryptedToken: nextEncryptedToken } : {}),
+				});
+			}
+		}
 		return [...next]
 			.sort((a, b) => b.lastConnectedAt - a.lastConnectedAt)
 			.map(entry => toPublicSavedHost(entry, !this.#canDecryptToken(entry.encryptedToken)));

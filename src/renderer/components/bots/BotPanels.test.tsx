@@ -15,6 +15,7 @@ import type {
 import { I18nProvider } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
 import { BotActivityPanel } from "./BotActivityPanel";
+import { BotAutonomyMonitor } from "./BotAutonomyMonitor";
 import { BotMemoryPanel } from "./BotMemoryPanel";
 import { BotComposerQuickControls } from "./BotMessageActions";
 import { BotSettingsPanel } from "./BotSettingsPanel";
@@ -900,6 +901,362 @@ describe("BotActivityPanel", () => {
 		expect(loadLogs).toHaveBeenCalledWith(BOT_A.id, 200);
 		expect(document.querySelector("[data-bot-action-error]")?.textContent).toContain("Logs endpoint unreachable");
 	});
+
+	it("BotAutonomyMonitor renders alert banner, 4 tracks with in-place step expansion, live jump gating, BotLab logs, pending items, and scope switch", async () => {
+		const now = Date.now();
+		const snapshot = {
+			collectedAt: now,
+			hostMode: "remote" as const,
+			hostBackend: "docker" as const,
+			botId: null,
+			executive: {
+				enabled: true,
+				autonomyTrack: "executive" as const,
+				quietHoursEnabled: true,
+				inQuietHours: false,
+				quietHoursRange: "23:00–08:00 (UTC)",
+				shadowAdvisorEnabled: true,
+				shadowAdvisorMaxRounds: 2,
+				heartbeatIntervalMin: 60,
+				sleepDreamIntervalHours: 6,
+				proactiveDailyQuota: 5,
+			},
+			tracks: [
+				{
+					track: "heartbeat" as const,
+					routineId: "rt-t1",
+					botId: BOT_A.id,
+					botName: BOT_A.name,
+					name: "T1 Heartbeat",
+					enabled: true,
+					running: false,
+					activeRunId: null,
+					nextRunAt: now + 600_000,
+					consecutiveFailures: 0,
+					circuitBroken: false,
+					lastRun: {
+						id: "run-t1-silent",
+						state: "succeeded" as const,
+						trigger: "routine" as const,
+						createdAt: now - 30_000,
+						startedAt: now - 30_000,
+						endedAt: now - 25_000,
+						durationMs: 5_000,
+						error: null,
+						model: "anthropic/claude-sonnet-4",
+						inputTokens: 1_500,
+						outputTokens: 250,
+						costUsd: 0.015,
+						turns: 2,
+					},
+					lastRunSteps: [
+						{
+							id: "step-t1-1",
+							botId: BOT_A.id,
+							runId: "run-t1-silent",
+							toolName: "user_activity_digest",
+							args: { since: "1h" },
+							state: "succeeded" as const,
+							outputPreview: "3 commits scanned",
+							startedAt: now - 29_000,
+							endedAt: now - 27_000,
+						},
+					],
+				},
+				{
+					track: "sleep_dream" as const,
+					routineId: "rt-t2",
+					botId: BOT_A.id,
+					botName: BOT_A.name,
+					name: "T2 Sleep-Dream",
+					enabled: true,
+					running: false,
+					activeRunId: null,
+					nextRunAt: null,
+					consecutiveFailures: 3,
+					circuitBroken: true,
+					lastRun: {
+						id: "run-t2-err",
+						state: "failed" as const,
+						trigger: "routine" as const,
+						createdAt: now - 120_000,
+						startedAt: now - 120_000,
+						endedAt: now - 115_000,
+						durationMs: 5_000,
+						error: "Detailed rate-limit error 429 on model upstream",
+						model: "anthropic/claude-sonnet-4",
+						inputTokens: 100,
+						outputTokens: 0,
+						costUsd: 0,
+						turns: 1,
+					},
+				},
+				{
+					track: "proactive_exec" as const,
+					routineId: "rt-t3",
+					botId: BOT_A.id,
+					botName: BOT_A.name,
+					name: "T3 Proactive",
+					enabled: true,
+					running: true,
+					activeRunId: "run-t3-live",
+					nextRunAt: null,
+					consecutiveFailures: 0,
+					circuitBroken: false,
+					lastRun: null,
+				},
+				{
+					track: "weekly_evolution" as const,
+					routineId: null,
+					botId: BOT_A.id,
+					botName: BOT_A.name,
+					name: "T4 Weekly Evolution",
+					enabled: true,
+					running: false,
+					activeRunId: null,
+					nextRunAt: null,
+					consecutiveFailures: 0,
+					circuitBroken: false,
+					lastRun: null,
+				},
+			],
+			recentCalls: [
+				{
+					id: "call-adv",
+					category: "advisor" as const,
+					source: "tool" as const,
+					botId: BOT_A.id,
+					botName: BOT_A.name,
+					runId: "run-with-msg",
+					groupId: null,
+					name: "shadow_advisor",
+					summary: "refine · broadened scope",
+					detail: "Full advisor critique detail",
+					status: "succeeded" as const,
+					startedAt: now - 10_000,
+					endedAt: now - 9_000,
+					durationMs: 1_000,
+					tokens: null,
+					costUsd: null,
+				},
+				{
+					id: "call-ext",
+					category: "self_extend" as const,
+					source: "audit" as const,
+					botId: BOT_A.id,
+					botName: BOT_A.name,
+					runId: "run-t1-silent",
+					groupId: null,
+					name: "self_extend.watchdog_quarantine",
+					summary: "Quarantined flaky-ext",
+					detail: null,
+					status: "failed" as const,
+					startedAt: now - 5_000,
+					endedAt: now - 5_000,
+					durationMs: null,
+					tokens: null,
+					costUsd: null,
+				},
+			],
+			extensions: [
+				{
+					slug: "flaky-ext",
+					kind: "extension" as const,
+					enabled: false,
+					quarantined: true,
+					quarantineReason: "Crashed 2x on boot",
+					filePath: "/tmp/flaky-ext.ts",
+					updatedAt: now - 5_000,
+				},
+			],
+			evolutions: [
+				{
+					id: "evo-1",
+					botId: BOT_A.id,
+					kind: "extension" as const,
+					target: "flaky-ext",
+					hypothesis: "Auto-sync PR comments",
+					commitSha: "deadbeef1234",
+					status: "rolled_back" as const,
+					outcomeNote: "Quarantined by watchdog",
+					createdAt: now - 6_000,
+					reviewedAt: now - 5_000,
+				},
+			],
+			brainCommits: [
+				{
+					sha: "1234567890abcdef",
+					shortSha: "12345678",
+					message: "Update MEMORY.md after T2",
+					author: "Chief",
+					date: new Date(now - 60_000).toISOString(),
+					files: ["MEMORY.md"],
+				},
+			],
+			labServices: [
+				{
+					name: "watcher-daemon",
+					scriptPath: "services/watcher.ts",
+					running: true,
+					pid: 8888,
+					restartCount: 1,
+					startedAt: now - 60_000,
+					lastExitCode: null,
+					lastError: null,
+					botId: null,
+					recentLogs: ["[ready] polling started", "[ok] token={{VAULT:API_KEY}}"],
+				},
+			],
+			labScripts: [
+				{
+					name: "watcher.ts",
+					relPath: "services/watcher.ts",
+					description: "Background watcher",
+					size: 1024,
+					updatedAt: now - 60_000,
+				},
+			],
+			activityHealth: [{ source: "omp" as const, enabled: true, available: true, itemCount: 14 }],
+			companionNodes: [
+				{
+					deviceId: "dev-1",
+					hostname: "MacBook-Pro",
+					platform: "darwin",
+					online: true,
+					capabilities: ["activity-digest"],
+					lastSeenAt: now,
+				},
+			],
+			companionLocalStatus: null,
+			subconscious: {
+				activeLoopsCount: 1,
+				overdueLoopsCount: 1,
+				pendingThoughtsCount: 1,
+				pendingDeferredCount: 1,
+				pendingHumanRequestsCount: 0,
+				openLoops: [],
+				innerThoughts: [],
+				pendingDeferred: [
+					{
+						id: "def-1",
+						botId: BOT_A.id,
+						title: "Push hotfix branch",
+						actionSummary: "git push origin fix/auth",
+						toolName: "bash",
+						argsJson: "{}",
+						riskCategory: "external_write",
+						tainted: false,
+						status: "pending" as const,
+						createdAt: now - 15_000,
+					},
+				],
+				pendingHumanRequests: [],
+			},
+		};
+
+		const loadAutonomySnapshot = vi.fn(async () => {
+			useBotHostStore.setState({ autonomySnapshot: snapshot, autonomySnapshotLoading: false });
+			return snapshot;
+		});
+		const triggerBackgroundTrack = vi.fn(async () => ({ ok: true, runId: "run-triggered" }));
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			hostBackend: "docker",
+			connected: true,
+			connectionState: "connected",
+			bots: [BOT_A],
+			messages: {
+				[BOT_A.id]: [
+					{
+						id: "msg-visible",
+						botId: BOT_A.id,
+						runId: "run-with-msg",
+						role: "assistant",
+						content: "Visible response",
+						createdAt: now - 8_000,
+					},
+				],
+			},
+			autonomySnapshot: snapshot,
+			autonomySnapshotLoading: false,
+			loadAutonomySnapshot,
+			triggerBackgroundTrack,
+		});
+
+		// BotActivityPanel stays cleanly at 5 tabs (no horizontal crowding)
+		await mount(<BotActivityPanel botId={BOT_A.id} />);
+		expect(document.querySelectorAll("[data-activity-tab]")).toHaveLength(5);
+		expect(document.querySelector('[data-activity-tab="autonomy"]')).toBeNull();
+
+		// Mount standalone top-level BotAutonomyMonitor
+		await mount(<BotAutonomyMonitor botId={BOT_A.id} />);
+
+		expect(loadAutonomySnapshot).toHaveBeenCalledWith({ silent: false });
+		expect(document.querySelector('[data-testid="bot-autonomy-monitor"]')).not.toBeNull();
+		// Top alert banner surfaces Watchdog quarantine + circuit-broken track immediately
+		const alertBanner = document.querySelector('[data-testid="autonomy-alert-banner"]');
+		expect(alertBanner?.textContent).toContain("flaky-ext");
+		expect(alertBanner?.textContent).toContain("Crashed 2x on boot");
+		expect(document.body.textContent).toContain("Remote · Docker");
+		expect(document.body.textContent).toContain("Full autonomy");
+		expect(document.body.textContent).toContain("Update MEMORY.md after T2");
+		expect(document.body.textContent).toContain("Push hotfix branch");
+		expect(document.querySelectorAll("[data-autonomy-track]")).toHaveLength(4);
+
+		// Silent track T1 has NO dead "Jump to chat" arrow, while expanding it reveals its tool steps in-place
+		const t1Card = document.querySelector<HTMLElement>('[data-autonomy-track="heartbeat"]');
+		expect(t1Card?.querySelector('button[aria-label="Jump to chat"]')).toBeNull();
+		const t1ExpandBtn = t1Card?.querySelector<HTMLButtonElement>("button[aria-expanded]");
+		expect(t1ExpandBtn).not.toBeNull();
+		await act(async () => {
+			t1ExpandBtn?.click();
+		});
+		expect(t1Card?.textContent).toContain("user_activity_digest");
+
+		// Running track T3 disables its Run-now button to prevent duplicate queuing
+		const runT3Btn = document.querySelector<HTMLButtonElement>('button[aria-label="Run track now: proactive_exec"]');
+		expect(runT3Btn?.disabled).toBe(true);
+
+		// Trigger idle T1 track manually -> calls store & displays inline Queued feedback
+		const runT1Btn = document.querySelector<HTMLButtonElement>('button[aria-label="Run track now: heartbeat"]');
+		expect(runT1Btn?.disabled).toBe(false);
+		await act(async () => {
+			runT1Btn?.click();
+			await Promise.resolve();
+		});
+		expect(triggerBackgroundTrack).toHaveBeenCalledWith(BOT_A.id, "heartbeat");
+		expect(t1Card?.textContent).toContain("Queued");
+
+		// Expand BotLab redacted logs
+		const logsBtn = document.querySelector<HTMLButtonElement>('button[title="Toggle redacted logs"]');
+		expect(logsBtn).not.toBeNull();
+		await act(async () => {
+			logsBtn?.click();
+		});
+		expect(document.body.textContent).toContain("[ready] polling started");
+
+		// Perception section is collapsed by default; expanding shows Companion node MacBook-Pro
+		const perceptionBtn = Array.from(document.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")).find(b =>
+			b.textContent?.includes("Perception & Companion Mesh"),
+		);
+		expect(perceptionBtn).not.toBeNull();
+		await act(async () => {
+			perceptionBtn?.click();
+		});
+		expect(document.body.textContent).toContain("MacBook-Pro");
+
+		// Switch scope to Current bot -> re-queries with botId
+		const currentScopeBtn = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(
+			b => b.textContent?.trim() === "Current",
+		);
+		expect(currentScopeBtn).not.toBeNull();
+		await act(async () => {
+			currentScopeBtn?.click();
+			await Promise.resolve();
+		});
+		expect(loadAutonomySnapshot).toHaveBeenCalledWith({ botId: BOT_A.id, silent: false });
+	});
 });
 
 describe("Cycle 1 remote model error & disconnected gate regressions", () => {
@@ -931,6 +1288,13 @@ describe("Cycle 1 remote model error & disconnected gate regressions", () => {
 		const listbox = document.querySelector('[role="listbox"]');
 		expect(listbox?.textContent).toContain("Model catalog HTTP 503");
 		expect(listbox?.textContent).not.toContain("No models available");
+		const refreshModelsBtn = document.querySelector<HTMLButtonElement>("[data-mv-refresh]");
+		expect(refreshModelsBtn).not.toBeNull();
+		loadRemoteModels.mockClear();
+		await act(async () => {
+			refreshModelsBtn?.click();
+		});
+		expect(loadRemoteModels).toHaveBeenCalledWith(nonMainBot.id, { refresh: true });
 		await act(async () => {
 			modelTrigger?.click();
 		});

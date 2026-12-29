@@ -418,9 +418,36 @@ describe("BotSelfExtendManager (Canary-gated self-extension + MCP safe merge + W
 		const nodeRunner = await resolveCanaryRunner(undefined, {
 			isBunRuntime: false,
 			findExecutable: async bin => (bin === "node" ? "/usr/local/bin/node" : null),
+			checkNodeVersion: async () => true,
 		});
 		expect(nodeRunner).toEqual({
 			command: "/usr/local/bin/node",
+			prefixArgs: ["--experimental-strip-types"],
+		});
+
+		// System node < 22.6 under Electron falls back to Electron's bundled Node (with ELECTRON_RUN_AS_NODE).
+		const oldNodeElectronFallback = await resolveCanaryRunner(undefined, {
+			isBunRuntime: false,
+			findExecutable: async bin => (bin === "node" ? "/usr/local/bin/node" : null),
+			checkNodeVersion: async () => false,
+			isElectronRuntime: true,
+		});
+		expect(oldNodeElectronFallback).toEqual({
+			command: process.execPath,
+			prefixArgs: ["--experimental-strip-types"],
+			extraEnv: { ELECTRON_RUN_AS_NODE: "1" },
+		});
+
+		// System node < 22.6 outside Electron falls back to current Node >= 22.6 process.execPath without ELECTRON_RUN_AS_NODE.
+		const oldNodeCurrentFallback = await resolveCanaryRunner(undefined, {
+			isBunRuntime: false,
+			findExecutable: async bin => (bin === "node" ? "/usr/local/bin/node" : null),
+			checkNodeVersion: async () => false,
+			isElectronRuntime: false,
+			currentNodeVersion: "22.15.0",
+		});
+		expect(oldNodeCurrentFallback).toEqual({
+			command: process.execPath,
 			prefixArgs: ["--experimental-strip-types"],
 		});
 
@@ -465,5 +492,171 @@ describe("BotSelfExtendManager (Canary-gated self-extension + MCP safe merge + W
 			if (prevPath === undefined) delete process.env.PATH;
 			else process.env.PATH = prevPath;
 		}
+	});
+
+	it("validates and tracks envKeys on forged extensions in getReferencedVaultEnvKeys across enable/disable/quarantine/rollback", async () => {
+		const agentDir = await makeTempDir("omp-self-ext-env-agent-");
+		const brainDir = await makeTempDir("omp-self-ext-env-brain-");
+		const brainFs = new BotBrainFs(brainDir);
+		await brainFs.ensureInitialized();
+
+		const manager = new BotSelfExtendManager({ agentDir, brainFs });
+
+		// Invalid envKeys are rejected before touching live extensions/.
+		const invalidRes = await manager.forgeExtension({
+			slug: "bad-env-ext",
+			code: VALID_TS_EXTENSION_V1,
+			envKeys: ["not-valid-key"],
+		});
+		expect(invalidRes.ok).toBe(false);
+		expect(invalidRes.error).toMatch(/Invalid vault envKey/i);
+		await expect(fs.stat(path.join(agentDir, "extensions", "bot-bad-env-ext"))).rejects.toThrow();
+
+		// Valid envKeys are deduplicated, sorted, and returned by getReferencedVaultEnvKeys alongside MCP keys.
+		const forged = await manager.forgeExtension({
+			slug: "weather-ext",
+			code: VALID_TS_EXTENSION_V1,
+			envKeys: ["WEATHER_TOKEN", "COMMON_KEY", "WEATHER_TOKEN"],
+		});
+		expect(forged.ok).toBe(true);
+		expect(await manager.getReferencedVaultEnvKeys()).toEqual(["COMMON_KEY", "WEATHER_TOKEN"]);
+
+		const mcpRes = await manager.forgeMcpServer({
+			name: "weather-mcp",
+			command: "bun",
+			args: ["run", "mcp.ts"],
+			envKeys: ["MCP_ONLY_KEY", "COMMON_KEY"],
+		});
+		expect(mcpRes.ok).toBe(true);
+		expect(await manager.getReferencedVaultEnvKeys()).toEqual(["COMMON_KEY", "MCP_ONLY_KEY", "WEATHER_TOKEN"]);
+
+		// Disabling the extension removes extension-only keys while preserving MCP keys.
+		expect((await manager.disable("weather-ext", "extension")).ok).toBe(true);
+		expect(await manager.getReferencedVaultEnvKeys()).toEqual(["COMMON_KEY", "MCP_ONLY_KEY"]);
+
+		// Re-enabling restores extension keys.
+		expect((await manager.enable("weather-ext", "extension")).ok).toBe(true);
+		expect(await manager.getReferencedVaultEnvKeys()).toEqual(["COMMON_KEY", "MCP_ONLY_KEY", "WEATHER_TOKEN"]);
+
+		// Upgrading code (without passing envKeys) and rolling back both preserve envKeys.
+		expect((await manager.forgeExtension({ slug: "weather-ext", code: VALID_TS_EXTENSION_V2 })).ok).toBe(true);
+		expect(await manager.getReferencedVaultEnvKeys()).toEqual(["COMMON_KEY", "MCP_ONLY_KEY", "WEATHER_TOKEN"]);
+		expect((await manager.rollback("weather-ext")).ok).toBe(true);
+		expect(await manager.getReferencedVaultEnvKeys()).toEqual(["COMMON_KEY", "MCP_ONLY_KEY", "WEATHER_TOKEN"]);
+
+		// Explicitly passing empty envKeys clears the extension's referenced keys.
+		expect((await manager.forgeExtension({ slug: "weather-ext", code: VALID_TS_EXTENSION_V2, envKeys: [] })).ok).toBe(
+			true,
+		);
+		expect(await manager.getReferencedVaultEnvKeys()).toEqual(["COMMON_KEY", "MCP_ONLY_KEY"]);
+	});
+
+	it("uses a 300s default watchdog window so two consecutive 90s boot timeouts reliably auto-quarantine", async () => {
+		const agentDir = await makeTempDir("omp-self-ext-300s-agent-");
+		const brainDir = await makeTempDir("omp-self-ext-300s-brain-");
+		const brainFs = new BotBrainFs(brainDir);
+		await brainFs.ensureInitialized();
+
+		// Use default watchdogWindowMs (300_000ms).
+		const manager = new BotSelfExtendManager({ agentDir, brainFs });
+		expect((await manager.forgeExtension({ slug: "hang-ext", code: VALID_TS_EXTENSION_V1 })).ok).toBe(true);
+
+		// Simulate 200 seconds elapsed since mutation (exceeds old 120s window, inside new 300s window).
+		const reg = JSON.parse(await fs.readFile(manager.registryPath, "utf8")) as {
+			lastExtensionChangeAt: number | null;
+			items: Record<string, { updatedAt: number }>;
+		};
+		const twoHundredSecAgo = Date.now() - 200_000;
+		reg.lastExtensionChangeAt = twoHundredSecAgo;
+		reg.items["extension:hang-ext"]!.updatedAt = twoHundredSecAgo;
+		await fs.writeFile(manager.registryPath, `${JSON.stringify(reg, null, 2)}\n`, "utf8");
+
+		expect(
+			(await manager.recordSidecarBootResult(false, "Sidecar boot timed out after 90s #1")).quarantinedSlugs,
+		).toEqual([]);
+		const res = await manager.recordSidecarBootResult(false, "Sidecar boot timed out after 90s #2");
+		expect(res.quarantinedSlugs).toEqual(["hang-ext"]);
+		await expect(fs.stat(path.join(agentDir, "extensions", "bot-hang-ext"))).rejects.toThrow();
+
+		// Verify 310 seconds elapsed is outside the 300s default window and does NOT quarantine.
+		expect((await manager.forgeExtension({ slug: "old-ext", code: VALID_TS_EXTENSION_V1 })).ok).toBe(true);
+		const reg2 = JSON.parse(await fs.readFile(manager.registryPath, "utf8")) as {
+			lastExtensionChangeAt: number | null;
+			items: Record<string, { updatedAt: number }>;
+		};
+		const pastWindow = Date.now() - 310_000;
+		reg2.lastExtensionChangeAt = pastWindow;
+		reg2.items["extension:old-ext"]!.updatedAt = pastWindow;
+		await fs.writeFile(manager.registryPath, `${JSON.stringify(reg2, null, 2)}\n`, "utf8");
+
+		expect((await manager.recordSidecarBootResult(false, "Late unrelated fail #1")).quarantinedSlugs).toEqual([]);
+		expect((await manager.recordSidecarBootResult(false, "Late unrelated fail #2")).quarantinedSlugs).toEqual([]);
+		expect((await manager.listManaged()).find(i => i.slug === "old-ext")?.enabled).toBe(true);
+	});
+
+	it("scopes disable, enable, remove, and rollback by kind when an extension and MCP share the same slug", async () => {
+		const agentDir = await makeTempDir("omp-self-ext-kind-agent-");
+		const brainDir = await makeTempDir("omp-self-ext-kind-brain-");
+		const brainFs = new BotBrainFs(brainDir);
+		await brainFs.ensureInitialized();
+
+		const manager = new BotSelfExtendManager({ agentDir, brainFs });
+		expect((await manager.forgeExtension({ slug: "shared-slug", code: VALID_TS_EXTENSION_V1 })).ok).toBe(true);
+		expect(
+			(
+				await manager.forgeMcpServer({
+					name: "shared-slug",
+					command: "bun",
+					args: ["run", "shared-mcp.ts"],
+				})
+			).ok,
+		).toBe(true);
+
+		const mcpPath = path.join(agentDir, "mcp.json");
+		const extPath = path.join(agentDir, "extensions", "bot-shared-slug", "index.ts");
+
+		// Disabling kind="mcp" must ONLY disable the MCP server, NOT the extension with the same slug!
+		expect((await manager.disable("shared-slug", "mcp")).ok).toBe(true);
+		expect(await fs.readFile(extPath, "utf8")).toContain("weather-v1");
+		const mcpAfterDisable = JSON.parse(await fs.readFile(mcpPath, "utf8")) as {
+			mcpServers: Record<string, unknown>;
+		};
+		expect(mcpAfterDisable.mcpServers["shared-slug"]).toBeUndefined();
+		const listAfterMcpDisable = await manager.listManaged();
+		expect(listAfterMcpDisable.find(i => i.kind === "extension" && i.slug === "shared-slug")?.enabled).toBe(true);
+		expect(listAfterMcpDisable.find(i => i.kind === "mcp" && i.slug === "shared-slug")?.enabled).toBe(false);
+
+		// Re-enabling kind="mcp" restores the MCP server without touching the extension.
+		expect((await manager.enable("shared-slug", "mcp")).ok).toBe(true);
+		const mcpAfterEnable = JSON.parse(await fs.readFile(mcpPath, "utf8")) as {
+			mcpServers: Record<string, unknown>;
+		};
+		expect(mcpAfterEnable.mcpServers["shared-slug"]).toBeDefined();
+
+		// Disabling kind="extension" leaves the MCP server active in mcp.json.
+		expect((await manager.disable("shared-slug", "extension")).ok).toBe(true);
+		await expect(fs.stat(extPath)).rejects.toThrow();
+		const mcpStillPresent = JSON.parse(await fs.readFile(mcpPath, "utf8")) as {
+			mcpServers: Record<string, unknown>;
+		};
+		expect(mcpStillPresent.mcpServers["shared-slug"]).toBeDefined();
+		expect((await manager.enable("shared-slug", "extension")).ok).toBe(true);
+
+		// Rollback with kind="mcp" is explicitly rejected.
+		const badRollback = await manager.rollback("shared-slug", undefined, "mcp");
+		expect(badRollback.ok).toBe(false);
+		expect(badRollback.error).toMatch(/MCP server/i);
+
+		// Removing kind="mcp" removes ONLY the MCP server and records a tombstone while preserving the extension.
+		expect((await manager.remove("shared-slug", "mcp")).ok).toBe(true);
+		expect(await manager.listRemovedMcpNames()).toEqual(["shared-slug"]);
+		expect(await fs.readFile(extPath, "utf8")).toContain("weather-v1");
+		const listAfterMcpRemove = await manager.listManaged();
+		expect(listAfterMcpRemove).toHaveLength(1);
+		expect(listAfterMcpRemove[0]).toMatchObject({ slug: "shared-slug", kind: "extension", enabled: true });
+
+		// Removing kind="extension" cleans up the remaining extension.
+		expect((await manager.remove("shared-slug", "extension")).ok).toBe(true);
+		expect(await manager.listManaged()).toEqual([]);
 	});
 });

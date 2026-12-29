@@ -490,8 +490,14 @@ describe("team-tools 4-layer prompts, host tools, presets & CaMeL filtering", ()
 				"prompt_module",
 			]),
 		);
-		expect(getProps("resolve_confirmation").properties.action?.enum).toEqual(["approve", "reject", "dismiss"]);
+		expect(getProps("resolve_confirmation").properties.action?.enum).toEqual([
+			"list",
+			"approve",
+			"reject",
+			"dismiss",
+		]);
 		expect(getProps("resolve_confirmation").required).toEqual(["action"]);
+		expect(getProps("self_extend").properties.kind?.enum).toEqual(["extension", "mcp"]);
 		expect(getProps("speculative_branch").properties.action?.enum).toEqual(["list", "diff", "merge", "discard"]);
 		expect(getProps("bot_lab").properties.action?.enum).toEqual([
 			"list",
@@ -597,6 +603,8 @@ describe("team-tools 4-layer prompts, host tools, presets & CaMeL filtering", ()
 			"note_bot",
 			"set_execution_mode",
 			"brain_write",
+			"brain_read",
+			"brain_history",
 			"bot_remember",
 			"bot_save_skill",
 			"local_bot_invoke",
@@ -612,8 +620,6 @@ describe("team-tools 4-layer prompts, host tools, presets & CaMeL filtering", ()
 			"web_search",
 			"list_bots",
 			"bot_recall",
-			"brain_read",
-			"brain_history",
 			"user_activity_digest",
 			"user_activity_read",
 			"mesh_list_nodes",

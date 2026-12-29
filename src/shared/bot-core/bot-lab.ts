@@ -22,6 +22,9 @@ const DEFAULT_CRASH_WINDOW_MS = 60_000;
 const DEFAULT_MAX_CRASHES_IN_WINDOW = 3;
 const GIT_TIMEOUT_MS = 10_000;
 const MANIFEST_FILENAME = "manifest.json";
+const SERVICES_STATE_FILENAME = "services-state.json";
+const DEFAULT_VAULT_REDACTION_CACHE_TTL_MS = 30_000;
+const NODE_VERSION_TIMEOUT_MS = 2_000;
 const MIN_REDACT_VALUE_LENGTH = 6;
 const TS_SCRIPT_EXTS = new Set([".ts", ".mts", ".cts"]);
 const SAFE_SUBPROCESS_ENV_KEYS = [
@@ -46,6 +49,7 @@ Thumbs.db
 *.tmp
 *.swp
 node_modules/
+${SERVICES_STATE_FILENAME}
 `;
 
 export interface BotLabOptions {
@@ -61,6 +65,8 @@ export interface BotLabOptions {
 	crashWindowMs?: number;
 	/** Optional crash threshold within crashWindowMs before stopping auto-restart (defaults to `3`). */
 	maxCrashesInWindow?: number;
+	/** Optional TTL in ms for caching in-memory Vault redaction needles for streaming service logs (defaults to `30_000`). */
+	vaultRedactionCacheTtlMs?: number;
 }
 
 export interface BotLabScriptItem {
@@ -116,6 +122,19 @@ interface LabManifestFile {
 	items: Record<string, { description: string; updatedAt: number }>;
 }
 
+interface PersistedServiceEntry {
+	name: string;
+	scriptPath: string;
+	args: string[];
+	envKeys?: string[];
+	cwd: string;
+}
+
+interface LabServicesStateFile {
+	version: 1;
+	services: PersistedServiceEntry[];
+}
+
 export interface ResolvedRunner {
 	command: string;
 	prefixArgs: string[];
@@ -147,6 +166,7 @@ interface ManagedServiceRuntime {
 	logs: string[];
 	logChain: Promise<void>;
 	lastStderrLine: string | null;
+	spawnPromise: Promise<void> | null;
 	stopPromise: Promise<void> | null;
 	generation: number;
 }
@@ -224,6 +244,46 @@ function runGit(cwd: string, args: string[]): Promise<{ ok: boolean; stdout: str
 }
 
 const executableProbeCache = new Map<string, string>();
+const nodeStripTypesCache = new Map<string, boolean>();
+
+export function parseNodeSupportsStripTypes(versionOutput: string): boolean {
+	const match = /v?(\d+)\.(\d+)/.exec(versionOutput.trim());
+	if (!match) return false;
+	const major = Number.parseInt(match[1]!, 10);
+	const minor = Number.parseInt(match[2]!, 10);
+	return major > 22 || (major === 22 && minor >= 6);
+}
+
+/**
+ * Checks whether a `node` binary supports `--experimental-strip-types` (Node >= 22.6).
+ * Results are cached per resolved binary path on successful version probe; spawn/timeout errors are never cached.
+ */
+export async function nodeSupportsStripTypes(nodeBin: string): Promise<boolean> {
+	const cached = nodeStripTypesCache.get(nodeBin);
+	if (cached !== undefined) {
+		return cached;
+	}
+	const { promise, resolve } = Promise.withResolvers<boolean>();
+	childProcess.execFile(
+		nodeBin,
+		["-v"],
+		{
+			windowsHide: true,
+			timeout: NODE_VERSION_TIMEOUT_MS,
+			maxBuffer: 64 * 1024,
+		},
+		(error, stdout) => {
+			if (error) {
+				resolve(false);
+				return;
+			}
+			const supported = parseNodeSupportsStripTypes(String(stdout ?? ""));
+			nodeStripTypesCache.set(nodeBin, supported);
+			resolve(supported);
+		},
+	);
+	return promise;
+}
 
 function getExecutableProbeDirs(): string[] {
 	const pathEnv = process.env.PATH ?? "";
@@ -275,12 +335,17 @@ export async function resolveScriptRunner(
 	options?: {
 		findExecutable?: (binName: string) => Promise<string | null>;
 		isBunRuntime?: boolean;
+		checkNodeVersion?: (nodeBin: string) => Promise<boolean>;
+		isElectronRuntime?: boolean;
+		currentNodeVersion?: string;
 	},
 ): Promise<ResolvedRunner> {
 	const probe = options?.findExecutable ?? findExecutableOnPath;
 	const isBun = options?.isBunRuntime ?? "Bun" in globalThis;
+	const checkNode = options?.checkNodeVersion ?? nodeSupportsStripTypes;
 	const ext = path.extname(absPath).toLowerCase();
 	if (ext === ".ts" || ext === ".mts" || ext === ".cts" || ext === ".js" || ext === ".mjs" || ext === ".cjs") {
+		const isTs = TS_SCRIPT_EXTS.has(ext);
 		if (isBun) {
 			return { command: process.execPath, prefixArgs: [absPath] };
 		}
@@ -288,9 +353,29 @@ export async function resolveScriptRunner(
 		if (bunBin) {
 			return { command: bunBin, prefixArgs: [absPath] };
 		}
-		const nodePrefix = TS_SCRIPT_EXTS.has(ext) ? ["--experimental-strip-types", absPath] : [absPath];
+		const nodePrefix = isTs ? ["--experimental-strip-types", absPath] : [absPath];
 		const nodeBin = await probe("node");
 		if (nodeBin) {
+			if (!isTs || (await checkNode(nodeBin))) {
+				return { command: nodeBin, prefixArgs: nodePrefix };
+			}
+			// System `node` is < 22.6 and cannot run `--experimental-strip-types`.
+			// Fall back to Electron's built-in Node (22.15+) or current Node >= 22.6 `process.execPath`.
+			const isElectron = options?.isElectronRuntime ?? Boolean(process.versions.electron);
+			const currentNodeVer = options?.currentNodeVersion ?? process.versions.node ?? "";
+			if (isElectron) {
+				return {
+					command: process.execPath,
+					prefixArgs: nodePrefix,
+					extraEnv: { ELECTRON_RUN_AS_NODE: "1" },
+				};
+			}
+			if (parseNodeSupportsStripTypes(currentNodeVer)) {
+				return {
+					command: process.execPath,
+					prefixArgs: nodePrefix,
+				};
+			}
 			return { command: nodeBin, prefixArgs: nodePrefix };
 		}
 		return {
@@ -381,6 +466,31 @@ function buildInjectedSecretNeedles(injected: Readonly<Record<string, string>>):
 	return needles;
 }
 
+function mergeSecretNeedles(
+	primary: readonly InjectedSecretNeedle[],
+	secondary: readonly InjectedSecretNeedle[],
+): InjectedSecretNeedle[] {
+	if (primary.length === 0) return secondary.length === 0 ? [] : [...secondary];
+	if (secondary.length === 0) return [...primary];
+	const byNeedle = new Map<string, InjectedSecretNeedle>();
+	for (const item of secondary) {
+		byNeedle.set(item.needle, item);
+	}
+	for (const item of primary) {
+		byNeedle.set(item.needle, item);
+	}
+	return [...byNeedle.values()].sort((a, b) => b.needle.length - a.needle.length);
+}
+
+async function chmodBestEffort(filePath: string, mode: number): Promise<void> {
+	if (process.platform === "win32") return;
+	try {
+		await fs.chmod(filePath, mode);
+	} catch {
+		// Filesystem may not support POSIX mode bits.
+	}
+}
+
 function redactLineSync(rawLine: string, needles: readonly InjectedSecretNeedle[]): string {
 	if (!rawLine) return rawLine;
 	let out = rawLine;
@@ -425,7 +535,13 @@ export class BotLab {
 	readonly #restartBackoffMs: readonly number[];
 	readonly #crashWindowMs: number;
 	readonly #maxCrashesInWindow: number;
+	readonly #vaultRedactionCacheTtlMs: number;
 	readonly #services = new Map<string, ManagedServiceRuntime>();
+	readonly #serviceLocks = new Map<string, Promise<void>>();
+	readonly #inFlightSpawns = new Set<Promise<void>>();
+	#vaultRedactionCache: { needles: InjectedSecretNeedle[]; expiresAt: number } | null = null;
+	#vaultRedactionRefreshPromise: Promise<InjectedSecretNeedle[]> | null = null;
+	#vaultRedactionCacheEpoch = 0;
 	#initialized = false;
 	#gitAvailable = false;
 	#disposed = false;
@@ -450,10 +566,24 @@ export class BotLab {
 				: DEFAULT_RESTART_BACKOFF_MS;
 		this.#crashWindowMs = Math.max(1_000, Math.floor(options?.crashWindowMs ?? DEFAULT_CRASH_WINDOW_MS));
 		this.#maxCrashesInWindow = Math.max(1, Math.floor(options?.maxCrashesInWindow ?? DEFAULT_MAX_CRASHES_IN_WINDOW));
+		this.#vaultRedactionCacheTtlMs = Math.max(
+			100,
+			Math.floor(options?.vaultRedactionCacheTtlMs ?? DEFAULT_VAULT_REDACTION_CACHE_TTL_MS),
+		);
 	}
 
 	get labRoot(): string {
 		return this.#labRoot;
+	}
+
+	/**
+	 * Invalidates the in-memory Vault redaction needle cache so newly stored or rotated Vault secrets
+	 * are picked up on the next streaming daemon log line without waiting for the TTL to expire.
+	 */
+	invalidateVaultRedactionCache(): void {
+		this.#vaultRedactionCacheEpoch += 1;
+		this.#vaultRedactionCache = null;
+		this.#vaultRedactionRefreshPromise = null;
 	}
 
 	async #enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -467,6 +597,25 @@ export class BotLab {
 		};
 		this.#queue = this.#queue.then(run, run);
 		return promise;
+	}
+
+	async #withServiceLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
+		const prev = this.#serviceLocks.get(name) ?? Promise.resolve();
+		const { promise: releasePromise, resolve: release } = Promise.withResolvers<void>();
+		const chain = prev.then(
+			() => releasePromise,
+			() => releasePromise,
+		);
+		this.#serviceLocks.set(name, chain);
+		await prev.catch(() => undefined);
+		try {
+			return await fn();
+		} finally {
+			release();
+			if (this.#serviceLocks.get(name) === chain) {
+				this.#serviceLocks.delete(name);
+			}
+		}
 	}
 
 	async #resolveSafePath(relPath: string): Promise<{ normalized: string; absPath: string }> {
@@ -572,6 +721,60 @@ export class BotLab {
 		return absPath;
 	}
 
+	async #getCachedVaultNeedles(): Promise<InjectedSecretNeedle[]> {
+		if (!this.#getVaultEnv) return [];
+		const now = Date.now();
+		if (this.#vaultRedactionCache && now < this.#vaultRedactionCache.expiresAt) {
+			return this.#vaultRedactionCache.needles;
+		}
+		if (this.#vaultRedactionRefreshPromise) {
+			return this.#vaultRedactionRefreshPromise;
+		}
+		const epoch = this.#vaultRedactionCacheEpoch;
+		const pending = (async (): Promise<InjectedSecretNeedle[]> => {
+			try {
+				const vaultValues = await this.#getVaultEnv!();
+				const needles = buildInjectedSecretNeedles(vaultValues);
+				if (this.#vaultRedactionCacheEpoch === epoch) {
+					this.#vaultRedactionCache = {
+						needles,
+						expiresAt: Date.now() + this.#vaultRedactionCacheTtlMs,
+					};
+				}
+				return needles;
+			} catch {
+				return this.#vaultRedactionCache?.needles ?? [];
+			}
+		})();
+		this.#vaultRedactionRefreshPromise = pending;
+		void pending.finally(() => {
+			if (this.#vaultRedactionRefreshPromise === pending) {
+				this.#vaultRedactionRefreshPromise = null;
+			}
+		});
+		return pending;
+	}
+
+	#getWarmSyncNeedles(syncNeedles: readonly InjectedSecretNeedle[]): readonly InjectedSecretNeedle[] {
+		if (this.#vaultRedactionCache && Date.now() < this.#vaultRedactionCache.expiresAt) {
+			return mergeSecretNeedles(this.#vaultRedactionCache.needles, syncNeedles);
+		}
+		return syncNeedles;
+	}
+
+	async #redactStreamLine(clipped: string, syncNeedles: readonly InjectedSecretNeedle[]): Promise<string> {
+		if (!clipped) return clipped;
+		if (this.#getVaultEnv) {
+			const vaultNeedles = await this.#getCachedVaultNeedles();
+			const merged = mergeSecretNeedles(vaultNeedles, syncNeedles);
+			return redactLineSync(clipped, merged);
+		}
+		if (this.#redactOutput) {
+			return this.#redactText(clipped);
+		}
+		return redactLineSync(clipped, syncNeedles);
+	}
+
 	async #redactText(text: string): Promise<string> {
 		if (!text) return text;
 		let out = text;
@@ -609,7 +812,14 @@ export class BotLab {
 				validKeys.push(key);
 			}
 			if (this.#getVaultEnv) {
+				const epoch = this.#vaultRedactionCacheEpoch;
 				const vaultValues = await this.#getVaultEnv();
+				if (this.#vaultRedactionCacheEpoch === epoch) {
+					this.#vaultRedactionCache = {
+						needles: buildInjectedSecretNeedles(vaultValues),
+						expiresAt: Date.now() + this.#vaultRedactionCacheTtlMs,
+					};
+				}
 				for (const key of validKeys) {
 					if (Object.hasOwn(vaultValues, key)) {
 						env[key] = vaultValues[key];
@@ -659,6 +869,104 @@ export class BotLab {
 				// ignore cleanup failure
 			}
 			throw err;
+		}
+	}
+
+	async #readServicesState(): Promise<LabServicesStateFile> {
+		const statePath = path.join(this.#labRoot, SERVICES_STATE_FILENAME);
+		try {
+			const raw = await fs.readFile(statePath, "utf8");
+			const parsed: unknown = JSON.parse(raw);
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				const rec = parsed as { services?: unknown };
+				if (Array.isArray(rec.services)) {
+					const entries: PersistedServiceEntry[] = [];
+					for (const item of rec.services) {
+						if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+						const rawEntry = item as Record<string, unknown>;
+						const name = typeof rawEntry.name === "string" ? rawEntry.name.trim() : "";
+						const scriptPath = typeof rawEntry.scriptPath === "string" ? rawEntry.scriptPath.trim() : "";
+						if (!SERVICE_NAME_RE.test(name) || !scriptPath) continue;
+						const args = Array.isArray(rawEntry.args)
+							? rawEntry.args.filter((arg): arg is string => typeof arg === "string")
+							: [];
+						const rawEnvKeys = Array.isArray(rawEntry.envKeys)
+							? rawEntry.envKeys
+									.filter((k): k is string => typeof k === "string" && isValidVaultKeyName(k.trim()))
+									.map(k => k.trim())
+							: undefined;
+						const envKeys = rawEnvKeys && rawEnvKeys.length > 0 ? [...new Set(rawEnvKeys)] : undefined;
+						const cwd =
+							typeof rawEntry.cwd === "string" && rawEntry.cwd.trim() ? rawEntry.cwd.trim() : this.#labRoot;
+						entries.push({
+							name,
+							scriptPath,
+							args,
+							...(envKeys ? { envKeys } : {}),
+							cwd,
+						});
+					}
+					return { version: 1, services: entries };
+				}
+			}
+		} catch (err) {
+			if (!isEnoent(err)) {
+				// Corrupted services-state.json falls back cleanly to empty list.
+			}
+		}
+		return { version: 1, services: [] };
+	}
+
+	async #writeServicesState(stateFile: LabServicesStateFile): Promise<void> {
+		await fs.mkdir(this.#labRoot, { recursive: true });
+		const statePath = path.join(this.#labRoot, SERVICES_STATE_FILENAME);
+		const tmpPath = path.join(this.#labRoot, `.${SERVICES_STATE_FILENAME}.${process.pid}.${crypto.randomUUID()}.tmp`);
+		try {
+			await fs.writeFile(tmpPath, `${JSON.stringify(stateFile, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+			await chmodBestEffort(tmpPath, 0o600);
+			await fs.rename(tmpPath, statePath);
+			await chmodBestEffort(statePath, 0o600);
+		} catch (err) {
+			try {
+				await fs.unlink(tmpPath);
+			} catch {
+				// ignore cleanup failure
+			}
+			throw err;
+		}
+	}
+
+	async #upsertPersistedService(state: ManagedServiceRuntime): Promise<void> {
+		const entry: PersistedServiceEntry = {
+			name: state.name,
+			scriptPath: state.scriptPath,
+			args: [...state.args],
+			...(state.envKeys && state.envKeys.length > 0 ? { envKeys: [...state.envKeys] } : {}),
+			cwd: state.cwd,
+		};
+		await this.#enqueue(async () => {
+			const current = await this.#readServicesState();
+			const filtered = current.services.filter(item => item.name !== entry.name);
+			filtered.push(entry);
+			filtered.sort((a, b) => a.name.localeCompare(b.name));
+			await this.#writeServicesState({ version: 1, services: filtered });
+		});
+	}
+
+	async #removePersistedService(name: string): Promise<void> {
+		await this.#enqueue(async () => {
+			const current = await this.#readServicesState();
+			const filtered = current.services.filter(item => item.name !== name);
+			if (filtered.length === current.services.length) return;
+			await this.#writeServicesState({ version: 1, services: filtered });
+		});
+	}
+
+	async #removePersistedServiceBestEffort(name: string): Promise<void> {
+		try {
+			await this.#removePersistedService(name);
+		} catch {
+			// Best-effort persistence cleanup; never break teardown or error handlers.
 		}
 	}
 
@@ -878,8 +1186,21 @@ export class BotLab {
 			}
 		}
 		for (const svcName of matchingServiceNames) {
-			await this.stopService(svcName);
-			this.#services.delete(svcName);
+			const current = this.#services.get(svcName);
+			if (current) {
+				current.desiredRunning = false;
+				current.generation += 1;
+				if (current.restartTimer) {
+					clearTimeout(current.restartTimer);
+					current.restartTimer = null;
+				}
+			}
+			await this.#withServiceLock(svcName, async () => {
+				const live = this.#services.get(svcName);
+				if (!live || live.scriptPath !== normalized) return;
+				await this.#stopServiceInternal(svcName, { persistRemoval: !this.#disposed });
+				this.#services.delete(svcName);
+			});
 		}
 
 		return this.#enqueue(async () => {
@@ -902,7 +1223,7 @@ export class BotLab {
 	async runScript(relPath: string, options?: BotLabRunScriptOptions): Promise<BotLabRunScriptResult> {
 		await this.ensureInitialized();
 		const { normalized, absPath } = await this.#resolveSafePath(relPath);
-		if (normalized === MANIFEST_FILENAME || normalized === ".gitignore") {
+		if (normalized === MANIFEST_FILENAME || normalized === SERVICES_STATE_FILENAME || normalized === ".gitignore") {
 			throw new Error(`Cannot execute lab metadata file "${normalized}".`);
 		}
 		try {
@@ -1052,14 +1373,14 @@ export class BotLab {
 				: rawLine;
 		if (streamTag === "stderr") {
 			// Update synchronously so child.on("exit") never races ahead of async logChain redaction.
-			const syncRedacted = redactLineSync(clipped, syncNeedles).trim();
+			const syncRedacted = redactLineSync(clipped, this.#getWarmSyncNeedles(syncNeedles)).trim();
 			if (syncRedacted) {
 				state.lastStderrLine = syncRedacted;
 			}
 		}
 		state.logChain = state.logChain
 			.then(async () => {
-				const redacted = await this.#redactText(clipped);
+				const redacted = await this.#redactStreamLine(clipped, syncNeedles);
 				const entry = streamTag === "stderr" ? `[stderr] ${redacted}` : redacted;
 				state.logs.push(entry);
 				if (state.logs.length > MAX_SERVICE_LOG_LINES) {
@@ -1101,7 +1422,7 @@ export class BotLab {
 					buffer.length > MAX_SERVICE_LOG_LINE_CHARS
 						? `${buffer.slice(0, MAX_SERVICE_LOG_LINE_CHARS)}...[truncated]`
 						: buffer;
-				const syncPartial = redactLineSync(clippedPartial, syncNeedles).trim();
+				const syncPartial = redactLineSync(clippedPartial, this.#getWarmSyncNeedles(syncNeedles)).trim();
 				if (syncPartial) {
 					state.lastStderrLine = syncPartial;
 				}
@@ -1116,103 +1437,153 @@ export class BotLab {
 	}
 
 	async #spawnManagedService(state: ManagedServiceRuntime): Promise<void> {
-		const runner = await resolveScriptRunner(state.absScriptPath);
-		const { env, injectedSecrets } = await this.#buildSubprocessEnv(state.envKeys, runner.extraEnv);
-		const syncNeedles = buildInjectedSecretNeedles(injectedSecrets);
-		const spawnArgs = [...runner.prefixArgs, ...state.args];
-
-		const child = childProcess.spawn(runner.command, spawnArgs, {
-			cwd: state.cwd,
-			env,
-			windowsHide: true,
-			detached: process.platform !== "win32",
-			stdio: ["ignore", "pipe", "pipe"],
-		});
-
-		const spawnGen = ++state.generation;
-		state.child = child;
-		state.pid = child.pid ?? null;
-		state.running = true;
-		state.startedAt = Date.now();
-		state.lastError = null;
-		state.lastStderrLine = null;
-
-		this.#attachStreamLineReader(state, child.stdout, "stdout", syncNeedles);
-		this.#attachStreamLineReader(state, child.stderr, "stderr", syncNeedles);
-
-		child.on("error", err => {
-			state.lastError = redactLineSync(err.message, syncNeedles);
-			void this.#redactText(err.message).then(msg => {
-				if (state.generation === spawnGen) {
-					state.lastError = msg;
-				}
-			});
-		});
-
-		let formatCrashError: ((stderrLine: string | null) => string) | null = null;
-
-		child.on("exit", (code, signal) => {
-			if (state.child !== child) return;
-			state.child = null;
-			state.pid = null;
-			state.running = false;
-			state.lastExitCode = typeof code === "number" ? code : null;
-
-			if (!state.desiredRunning || this.#disposed) {
+		const spawnStartGen = ++state.generation;
+		const run = (async (): Promise<void> => {
+			const runner = await resolveScriptRunner(state.absScriptPath);
+			const { env, injectedSecrets } = await this.#buildSubprocessEnv(state.envKeys, runner.extraEnv);
+			if (!state.desiredRunning || this.#disposed || state.generation !== spawnStartGen) {
 				return;
 			}
+			const syncNeedles = buildInjectedSecretNeedles(injectedSecrets);
+			const spawnArgs = [...runner.prefixArgs, ...state.args];
 
-			const now = Date.now();
-			const cutoff = now - this.#crashWindowMs;
-			state.crashTimestamps = state.crashTimestamps.filter(ts => ts >= cutoff);
-			state.crashTimestamps.push(now);
-
-			const exitSummary =
-				code !== null ? `exit code ${code}` : signal ? `signal ${signal}` : "unexpected termination";
-
-			if (state.crashTimestamps.length >= this.#maxCrashesInWindow) {
-				state.desiredRunning = false;
-				const windowSec = Math.round(this.#crashWindowMs / 1_000);
-				formatCrashError = stderrLine =>
-					`Stopped after ${this.#maxCrashesInWindow} crashes within ${windowSec}s (${exitSummary}${stderrLine ? `: ${stderrLine}` : ""})`;
-				state.lastError = formatCrashError(state.lastStderrLine);
-				return;
-			}
-
-			formatCrashError = stderrLine =>
-				`Crashed (${exitSummary}${stderrLine ? `: ${stderrLine}` : ""}); scheduling restart`;
-			state.lastError = formatCrashError(state.lastStderrLine);
-			const delayIdx = Math.min(state.crashTimestamps.length - 1, this.#restartBackoffMs.length - 1);
-			const delayMs = this.#restartBackoffMs[delayIdx] ?? 1_000;
-			state.restartTimer = setTimeout(() => {
-				state.restartTimer = null;
-				if (!state.desiredRunning || this.#disposed) return;
-				state.restartCount += 1;
-				void this.#spawnManagedService(state).catch(async err => {
-					state.desiredRunning = false;
-					state.running = false;
-					state.lastError = await this.#redactText(err instanceof Error ? err.message : String(err));
+			let child: childProcess.ChildProcess;
+			try {
+				child = childProcess.spawn(runner.command, spawnArgs, {
+					cwd: state.cwd,
+					env,
+					windowsHide: true,
+					detached: process.platform !== "win32",
+					stdio: ["ignore", "pipe", "pipe"],
 				});
-			}, delayMs);
-			state.restartTimer.unref();
-		});
-
-		child.on("close", () => {
-			if (!formatCrashError || state.generation !== spawnGen) return;
-			const formatter = formatCrashError;
-			if (state.lastStderrLine) {
-				state.lastError = formatter(state.lastStderrLine);
+			} catch (err) {
+				const errMsg = err instanceof Error ? err.message : String(err);
+				state.child = null;
+				state.pid = null;
+				state.running = false;
+				state.desiredRunning = false;
+				if (state.restartTimer) {
+					clearTimeout(state.restartTimer);
+					state.restartTimer = null;
+				}
+				state.lastError = redactLineSync(errMsg, this.#getWarmSyncNeedles(syncNeedles));
+				void this.#removePersistedServiceBestEffort(state.name);
+				throw err;
 			}
-			void state.logChain.then(() => {
-				if (state.generation === spawnGen && state.lastStderrLine) {
+
+			state.child = child;
+			state.pid = child.pid ?? null;
+			state.running = true;
+			state.startedAt = Date.now();
+			state.lastError = null;
+			state.lastStderrLine = null;
+
+			this.#attachStreamLineReader(state, child.stdout, "stdout", syncNeedles);
+			this.#attachStreamLineReader(state, child.stderr, "stderr", syncNeedles);
+
+			child.on("error", err => {
+				if (state.generation === spawnStartGen) {
+					state.lastError = redactLineSync(err.message, this.#getWarmSyncNeedles(syncNeedles));
+				}
+				if (state.child === child && (child.pid === undefined || child.exitCode === null)) {
+					state.child = null;
+					state.pid = null;
+					state.running = false;
+					state.desiredRunning = false;
+					if (state.restartTimer) {
+						clearTimeout(state.restartTimer);
+						state.restartTimer = null;
+					}
+					void this.#removePersistedServiceBestEffort(state.name);
+				}
+				void this.#redactStreamLine(err.message, syncNeedles).then(msg => {
+					if (state.generation === spawnStartGen) {
+						state.lastError = msg;
+					}
+				});
+			});
+
+			let formatCrashError: ((stderrLine: string | null) => string) | null = null;
+
+			child.on("exit", (code, signal) => {
+				if (state.child !== child) return;
+				state.child = null;
+				state.pid = null;
+				state.running = false;
+				state.lastExitCode = typeof code === "number" ? code : null;
+
+				if (!state.desiredRunning || this.#disposed) {
+					return;
+				}
+
+				const now = Date.now();
+				const cutoff = now - this.#crashWindowMs;
+				state.crashTimestamps = state.crashTimestamps.filter(ts => ts >= cutoff);
+				state.crashTimestamps.push(now);
+
+				const exitSummary =
+					code !== null ? `exit code ${code}` : signal ? `signal ${signal}` : "unexpected termination";
+
+				if (state.crashTimestamps.length >= this.#maxCrashesInWindow) {
+					state.desiredRunning = false;
+					const windowSec = Math.round(this.#crashWindowMs / 1_000);
+					formatCrashError = stderrLine =>
+						`Stopped after ${this.#maxCrashesInWindow} crashes within ${windowSec}s (${exitSummary}${stderrLine ? `: ${stderrLine}` : ""})`;
+					state.lastError = formatCrashError(state.lastStderrLine);
+					void this.#removePersistedServiceBestEffort(state.name);
+					return;
+				}
+
+				formatCrashError = stderrLine =>
+					`Crashed (${exitSummary}${stderrLine ? `: ${stderrLine}` : ""}); scheduling restart`;
+				state.lastError = formatCrashError(state.lastStderrLine);
+				const delayIdx = Math.min(state.crashTimestamps.length - 1, this.#restartBackoffMs.length - 1);
+				const delayMs = this.#restartBackoffMs[delayIdx] ?? 1_000;
+				state.restartTimer = setTimeout(() => {
+					state.restartTimer = null;
+					if (!state.desiredRunning || this.#disposed) return;
+					state.restartCount += 1;
+					void this.#spawnManagedService(state).catch(async err => {
+						state.desiredRunning = false;
+						state.running = false;
+						state.lastError = await this.#redactText(err instanceof Error ? err.message : String(err));
+						await this.#removePersistedServiceBestEffort(state.name);
+					});
+				}, delayMs);
+				state.restartTimer.unref();
+			});
+
+			child.on("close", () => {
+				if (!formatCrashError || state.generation !== spawnStartGen) return;
+				const formatter = formatCrashError;
+				if (state.lastStderrLine) {
 					state.lastError = formatter(state.lastStderrLine);
 				}
+				void state.logChain.then(() => {
+					if (state.generation === spawnStartGen && state.lastStderrLine) {
+						state.lastError = formatter(state.lastStderrLine);
+					}
+				});
 			});
+		})();
+
+		const settled = run.then(
+			() => undefined,
+			() => undefined,
+		);
+		const tracked = settled.finally(() => {
+			if (state.spawnPromise === tracked) {
+				state.spawnPromise = null;
+			}
+			this.#inFlightSpawns.delete(tracked);
 		});
+		state.spawnPromise = tracked;
+		this.#inFlightSpawns.add(tracked);
+		await run;
 	}
 
-	async startService(
-		name: string,
+	async #startServiceLocked(
+		cleanName: string,
 		relPath: string,
 		options?: BotLabStartServiceOptions,
 	): Promise<BotLabServiceStatus> {
@@ -1220,7 +1591,6 @@ export class BotLab {
 			throw new Error("BotLab has been disposed.");
 		}
 		await this.ensureInitialized();
-		const cleanName = assertValidServiceName(name);
 		const { normalized, absPath } = await this.#resolveSafePath(relPath);
 		try {
 			const stat = await fs.stat(absPath);
@@ -1242,10 +1612,13 @@ export class BotLab {
 
 		// Stop any existing service under the same name cleanly before starting the new configuration.
 		if (this.#services.has(cleanName)) {
-			await this.stopService(cleanName);
+			await this.#stopServiceInternal(cleanName, { persistRemoval: false });
 		}
 
 		const cwd = await this.#resolveCwd(options?.cwd);
+		if (this.#disposed) {
+			throw new Error("BotLab has been disposed.");
+		}
 		const state: ManagedServiceRuntime = {
 			name: cleanName,
 			scriptPath: normalized,
@@ -1266,15 +1639,39 @@ export class BotLab {
 			logs: [],
 			logChain: Promise.resolve(),
 			lastStderrLine: null,
+			spawnPromise: null,
 			stopPromise: null,
 			generation: 0,
 		};
 		this.#services.set(cleanName, state);
-		await this.#spawnManagedService(state);
+		try {
+			await this.#spawnManagedService(state);
+		} catch (err) {
+			state.desiredRunning = false;
+			state.running = false;
+			state.child = null;
+			state.pid = null;
+			throw err;
+		}
+		if (state.desiredRunning && !this.#disposed) {
+			await this.#upsertPersistedService(state);
+		}
 		return toServiceStatus(state);
 	}
 
-	async stopService(name: string): Promise<BotLabServiceStatus | null> {
+	async startService(
+		name: string,
+		relPath: string,
+		options?: BotLabStartServiceOptions,
+	): Promise<BotLabServiceStatus> {
+		if (this.#disposed) {
+			throw new Error("BotLab has been disposed.");
+		}
+		const cleanName = assertValidServiceName(name);
+		return this.#withServiceLock(cleanName, () => this.#startServiceLocked(cleanName, relPath, options));
+	}
+
+	async #stopServiceInternal(name: string, options: { persistRemoval: boolean }): Promise<BotLabServiceStatus | null> {
 		const cleanName = typeof name === "string" ? name.trim() : "";
 		const state = this.#services.get(cleanName);
 		if (!state) return null;
@@ -1285,8 +1682,14 @@ export class BotLab {
 			clearTimeout(state.restartTimer);
 			state.restartTimer = null;
 		}
+		if (state.spawnPromise) {
+			await state.spawnPromise.catch(() => undefined);
+		}
 		if (state.stopPromise) {
 			await state.stopPromise;
+			if (options.persistRemoval && !this.#disposed) {
+				await this.#removePersistedServiceBestEffort(cleanName);
+			}
 			return toServiceStatus(state);
 		}
 
@@ -1301,7 +1704,29 @@ export class BotLab {
 		state.pid = null;
 		state.running = false;
 		await state.logChain;
+		if (options.persistRemoval && !this.#disposed) {
+			await this.#removePersistedServiceBestEffort(cleanName);
+		}
 		return toServiceStatus(state);
+	}
+
+	async stopService(name: string): Promise<BotLabServiceStatus | null> {
+		const cleanName = typeof name === "string" ? name.trim() : "";
+		if (!cleanName) return null;
+		// Immediately signal any in-flight start/spawn to abort before spawning a child,
+		// then serialize process teardown and state persistence via the per-service lock.
+		const current = this.#services.get(cleanName);
+		if (current) {
+			current.desiredRunning = false;
+			current.generation += 1;
+			if (current.restartTimer) {
+				clearTimeout(current.restartTimer);
+				current.restartTimer = null;
+			}
+		}
+		return this.#withServiceLock(cleanName, () =>
+			this.#stopServiceInternal(cleanName, { persistRemoval: !this.#disposed }),
+		);
 	}
 
 	async restartService(name: string): Promise<BotLabServiceStatus> {
@@ -1309,20 +1734,80 @@ export class BotLab {
 			throw new Error("BotLab has been disposed.");
 		}
 		const cleanName = assertValidServiceName(name);
-		const existing = this.#services.get(cleanName);
-		if (!existing) {
-			throw new Error(`BotLab service "${cleanName}" is not registered.`);
+		return this.#withServiceLock(cleanName, async () => {
+			if (this.#disposed) {
+				throw new Error("BotLab has been disposed.");
+			}
+			const existing = this.#services.get(cleanName);
+			if (!existing) {
+				throw new Error(`BotLab service "${cleanName}" is not registered.`);
+			}
+			const prevRestartCount = existing.restartCount;
+			await this.#stopServiceInternal(cleanName, { persistRemoval: false });
+			if (this.#disposed) {
+				throw new Error("BotLab has been disposed.");
+			}
+			if (this.#activeServiceCount(cleanName) >= this.#maxServices) {
+				throw new Error(`Maximum concurrent BotLab services (${this.#maxServices}) reached.`);
+			}
+			existing.desiredRunning = true;
+			existing.crashTimestamps = [];
+			existing.restartCount = prevRestartCount + 1;
+			try {
+				await this.#spawnManagedService(existing);
+			} catch (err) {
+				existing.desiredRunning = false;
+				existing.running = false;
+				existing.child = null;
+				existing.pid = null;
+				await this.#removePersistedServiceBestEffort(cleanName);
+				throw err;
+			}
+			if (existing.desiredRunning && !this.#disposed) {
+				await this.#upsertPersistedService(existing);
+			}
+			return toServiceStatus(existing);
+		});
+	}
+
+	/**
+	 * Restores managed services persisted in `services-state.json` from a prior session.
+	 * Best-effort per service: missing/invalid scripts are skipped cleanly without throwing globally.
+	 */
+	async restorePersistedServices(): Promise<BotLabServiceStatus[]> {
+		if (this.#disposed) return [];
+		await this.ensureInitialized();
+		const persisted = await this.#readServicesState();
+		const restored: BotLabServiceStatus[] = [];
+		for (const entry of persisted.services) {
+			if (this.#disposed) break;
+			try {
+				const status = await this.#withServiceLock(entry.name, async () => {
+					if (this.#disposed) return null;
+					const existing = this.#services.get(entry.name);
+					if (existing && (existing.running || existing.desiredRunning)) {
+						return toServiceStatus(existing);
+					}
+					try {
+						const { absPath } = await this.#resolveSafePath(entry.scriptPath);
+						const stat = await fs.stat(absPath);
+						if (!stat.isFile()) return null;
+					} catch {
+						// Skip missing or escaped scripts cleanly without throwing globally.
+						return null;
+					}
+					return await this.#startServiceLocked(entry.name, entry.scriptPath, {
+						args: entry.args,
+						...(entry.envKeys && entry.envKeys.length > 0 ? { envKeys: entry.envKeys } : {}),
+						cwd: entry.cwd,
+					});
+				});
+				if (status) restored.push(status);
+			} catch {
+				// Best-effort per service so one bad entry never blocks restoring healthy services.
+			}
 		}
-		const prevRestartCount = existing.restartCount;
-		await this.stopService(cleanName);
-		if (this.#activeServiceCount(cleanName) >= this.#maxServices) {
-			throw new Error(`Maximum concurrent BotLab services (${this.#maxServices}) reached.`);
-		}
-		existing.desiredRunning = true;
-		existing.crashTimestamps = [];
-		existing.restartCount = prevRestartCount + 1;
-		await this.#spawnManagedService(existing);
-		return toServiceStatus(existing);
+		return restored;
 	}
 
 	getServiceStatus(name: string): BotLabServiceStatus | null {
@@ -1341,9 +1826,18 @@ export class BotLab {
 		return state.logs.slice(-count);
 	}
 
-	async dispose(): Promise<void> {
+	async disposeAndWait(): Promise<void> {
 		this.#disposed = true;
 		const names = [...this.#services.keys()];
-		await Promise.all(names.map(name => this.stopService(name)));
+		await Promise.all(names.map(name => this.#stopServiceInternal(name, { persistRemoval: false })));
+		if (this.#inFlightSpawns.size > 0 || this.#serviceLocks.size > 0) {
+			await Promise.allSettled([...this.#inFlightSpawns, ...this.#serviceLocks.values()]);
+			const remainingNames = [...this.#services.keys()];
+			await Promise.all(remainingNames.map(name => this.#stopServiceInternal(name, { persistRemoval: false })));
+		}
+	}
+
+	async dispose(): Promise<void> {
+		await this.disposeAndWait();
 	}
 }

@@ -386,21 +386,30 @@ export async function ensureNativeForkOmpBinary(
 		}
 	}
 
-	// 4. On macOS, reuse bundled fork sidecar from installed omp.app if present.
-	if (platform === "darwin") {
+	const findMacAppSidecar = async (): Promise<string | null> => {
+		if (platform !== "darwin") return null;
 		const macCandidates = [
 			"/Applications/omp.app/Contents/Resources/omp",
 			path.join(os.homedir(), "Applications", "omp.app", "Contents", "Resources", "omp"),
 		];
 		for (const candidate of macCandidates) {
 			if ((await isExecutableFile(candidate)) && (await probe(candidate))) {
-				return {
-					binPath: candidate,
-					upgraded: path.resolve(candidate) !== path.resolve(options.currentBin),
-					supportsConnectorRpc: true,
-					source: "macos-app",
-				};
+				return candidate;
 			}
+		}
+		return null;
+	};
+
+	// 4. On macOS, reuse bundled fork sidecar from installed omp.app if present (never preempt forceCheckUpdate).
+	if (!options.forceCheckUpdate && platform === "darwin") {
+		const macSidecar = await findMacAppSidecar();
+		if (macSidecar) {
+			return {
+				binPath: macSidecar,
+				upgraded: path.resolve(macSidecar) !== path.resolve(options.currentBin),
+				supportsConnectorRpc: true,
+				source: "macos-app",
+			};
 		}
 	}
 
@@ -445,7 +454,8 @@ export async function ensureNativeForkOmpBinary(
 	}
 
 	if (platform === "linux") {
-		for (const forcePull of [false, true]) {
+		const pullModes = options.forceCheckUpdate ? [true] : [false, true];
+		for (const forcePull of pullModes) {
 			try {
 				if ((await extractFromDocker(DEFAULT_HEADLESS_IMAGE, tmpBin, forcePull)) && (await probe(tmpBin))) {
 					const actualSha = await sha256OfFile(tmpBin).catch(() => "");
@@ -474,6 +484,20 @@ export async function ensureNativeForkOmpBinary(
 			supportsConnectorRpc: true,
 			source: "managed-bin",
 		};
+	}
+
+	// Offline last-resort fallback during forceCheckUpdate on macOS: reuse bundled omp.app sidecar if available.
+	if (options.forceCheckUpdate && platform === "darwin") {
+		const macSidecar = await findMacAppSidecar();
+		if (macSidecar) {
+			return {
+				binPath: macSidecar,
+				upgraded: path.resolve(macSidecar) !== path.resolve(options.currentBin),
+				supportsConnectorRpc: true,
+				source: "macos-app",
+				...(diagnostics.length > 0 ? { diagnostic: diagnostics.join("; ") } : {}),
+			};
+		}
 	}
 
 	return {

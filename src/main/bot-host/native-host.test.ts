@@ -393,6 +393,52 @@ describe("Remote Host Info, In-Place Upgrade & Idempotent Migration Import API",
 		expect(hostInfo.capabilities).toContain("executive-chief");
 		expect(hostInfo.capabilities).toContain("companion-bridge");
 		expect(hostInfo.capabilities).toContain("channels");
+		expect(hostInfo.capabilities).toContain("autonomy-monitor");
+
+		// /api/autonomy/snapshot returns read-only telemetry across tracks, calls, extensions, BotLab, and ActivityHub,
+		// and SQL-level filtering prevents high chat tool volume (>300 read calls) from evicting autonomous tool calls.
+		const chatRun = store.createRun(chief.id, "message", null);
+		const oldExtendStep = store.createToolStep(
+			chief.id,
+			chatRun.id,
+			"self_extend",
+			{ action: "forge_extension", slug: "nightly-watch" },
+			null,
+		);
+		store.finishToolStep(oldExtendStep.id, true, "Forged nightly-watch");
+		for (let i = 0; i < 310; i += 1) {
+			const noise = store.createToolStep(chief.id, chatRun.id, "read", { path: `file-${i}.ts` }, null);
+			store.finishToolStep(noise.id, true, "ok");
+		}
+		store.recordEvolutionEntry({
+			botId: chief.id,
+			kind: "prompt",
+			target: "SOUL.md",
+			hypothesis: "Tighten morning briefing signal-to-noise ratio",
+		});
+		const autonomyRes = await fetch(`${baseUrl}/api/autonomy/snapshot`, { headers: authHeaders });
+		expect(autonomyRes.status).toBe(200);
+		const autonomyBody = (await autonomyRes.json()) as {
+			snapshot: {
+				hostMode: string;
+				hostBackend?: string;
+				tracks: Array<{ track: string }>;
+				recentCalls: Array<{ name: string; source: string }>;
+				evolutions: Array<{ target: string }>;
+				activityHealth: Array<{ source: string }>;
+			};
+		};
+		expect(autonomyBody.snapshot.hostMode).toBe("remote");
+		expect(autonomyBody.snapshot.hostBackend).toBe("native");
+		expect(autonomyBody.snapshot.tracks.map(t => t.track)).toEqual([
+			"heartbeat",
+			"sleep_dream",
+			"proactive_exec",
+			"weekly_evolution",
+		]);
+		expect(autonomyBody.snapshot.recentCalls.some(c => c.name === "self_extend")).toBe(true);
+		expect(autonomyBody.snapshot.evolutions.some(e => e.target === "SOUL.md")).toBe(true);
+		expect(Array.isArray(autonomyBody.snapshot.activityHealth)).toBe(true);
 
 		// readBotHostBuildInfo normalizes env commit and resolves packed/direct git HEAD cleanly.
 		const fromEnv = readBotHostBuildInfo({ envCommit: "ABCDEF1234567890" });
@@ -993,5 +1039,921 @@ describe("NativeHostSupervisor crash stderr drain, sh -c rewriting, and process 
 		const msgs = store.listMessages(chief.id, 5);
 		const userMsg = msgs.find(m => m.role === "user");
 		expect(userMsg?.attachments?.[0]?.path).toMatch(/^\/data\/workspace\/attachments\/.+\.csv$/);
+	});
+
+	test("POST /api/agent-seed/sync and GET /api/models?refresh=1 enforce allowlist, update models.yml with preferSeed/removedProviders, and force-refresh Core RPC", async () => {
+		const root = await makeTempDir("omp-model-sync-e2e-");
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(agentDir, { recursive: true });
+		await fs.writeFile(
+			path.join(agentDir, "models.yml"),
+			[
+				"providers:",
+				"  my-gateway:",
+				"    baseUrl: https://old.gateway.example/v1",
+				"    models:",
+				"      - id: old-model",
+				"  stale-provider:",
+				"    baseUrl: https://stale.example/v1",
+				"  server-local-ollama:",
+				"    baseUrl: http://127.0.0.1:11434/v1",
+				"",
+			].join("\n"),
+			"utf8",
+		);
+
+		const rpcLogPath = path.join(root, "rpc-cmds.log");
+		const fakeOmp = path.join(root, "fake-omp.mjs");
+		await fs.writeFile(
+			fakeOmp,
+			[
+				"#!/usr/bin/env bun",
+				'import * as fs from "node:fs";',
+				'console.log(JSON.stringify({ type: "ready" }));',
+				"const logPath = process.env.TEST_RPC_LOG;",
+				"const agentDir = process.env.OMP_CODING_AGENT_DIR;",
+				"let callCount = 0;",
+				'process.stdin.setEncoding("utf8");',
+				'let buf = "";',
+				'process.stdin.on("data", chunk => {',
+				"  buf += chunk;",
+				'  for (let nl = buf.indexOf("\\n"); nl >= 0; nl = buf.indexOf("\\n")) {',
+				"    const line = buf.slice(0, nl).trim();",
+				"    buf = buf.slice(nl + 1);",
+				"    if (!line) continue;",
+				"    const msg = JSON.parse(line);",
+				'    if (msg.type === "negotiate_protocol") {',
+				'      console.log(JSON.stringify({ type: "response", id: msg.id, command: "negotiate_protocol", success: true, data: { protocolVersion: 2 } }));',
+				'    } else if (msg.type === "get_available_models") {',
+				"      callCount += 1;",
+				"      fs.appendFileSync(logPath, JSON.stringify({ callCount, forceRefresh: msg.forceRefresh === true }) + '\\n');",
+				'      const yml = fs.readFileSync(agentDir + "/models.yml", "utf8");',
+				'      const models = yml.includes("new-model-v2")',
+				'        ? [{ id: "new-model-v2", provider: "my-gateway", name: "New Model V2" }]',
+				'        : [{ id: "old-model", provider: "my-gateway", name: "Old Model" }];',
+				'      console.log(JSON.stringify({ type: "response", id: msg.id, command: "get_available_models", success: true, data: { models } }));',
+				"    } else if (msg.id) {",
+				'      console.log(JSON.stringify({ type: "response", id: msg.id, command: msg.type, success: true, data: {} }));',
+				"    }",
+				"  }",
+				"});",
+			].join("\n"),
+			{ mode: 0o755 },
+		);
+		process.env.TEST_RPC_LOG = rpcLogPath;
+		cleanups.push(() => {
+			delete process.env.TEST_RPC_LOG;
+		});
+
+		const store = new BotStore(path.join(root, "bot-host.db"));
+		cleanups.push(() => store.close());
+		store.ensureChiefBot();
+
+		const sup = new NativeHostSupervisor({ dataDir: root, agentDir, ompBin: fakeOmp });
+		const events = new BotEventBus();
+		const observedEvents: string[] = [];
+		const unsub = events.subscribe(ev => observedEvents.push(ev.type));
+		cleanups.push(unsub);
+
+		const runtime = new BotRuntime(store, sup, events, {
+			hostBackend: "native",
+			hostPlatform: process.platform,
+			forkOmpRpcSupported: true,
+			dataDir: root,
+			agentDir,
+		});
+		cleanups.push(() => runtime.dispose());
+
+		const server = new BotHostServer(store, runtime);
+		const started = server.start(0, "127.0.0.1");
+		cleanups.push(() => server.stop());
+		const baseUrl = `http://127.0.0.1:${started.port}`;
+
+		const pairRes = await fetch(`${baseUrl}/api/pair`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ code: server.pairing.code }),
+		});
+		const { token } = (await pairRes.json()) as { token: string };
+		const authHeaders = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+
+		// 1. Initial GET /api/models returns old-model and populates cache.
+		const m1 = (await (await fetch(`${baseUrl}/api/models`, { headers: authHeaders })).json()) as {
+			models: Array<{ id: string }>;
+		};
+		expect(m1.models.map(m => m.id)).toEqual(["old-model"]);
+
+		// 2. Rejects disallowed files (e.g. mcp.json) on /api/agent-seed/sync.
+		const badArchive = Buffer.from(
+			buildSafeTarGz([{ path: "mcp.json", kind: "file", mode: 0o600, content: new TextEncoder().encode("{}") }]),
+		).toString("base64");
+		const badRes = await fetch(`${baseUrl}/api/agent-seed/sync`, {
+			method: "POST",
+			headers: authHeaders,
+			body: JSON.stringify({ agentSeedTarGzBase64: badArchive }),
+		});
+		expect(badRes.status).toBe(400);
+
+		// 3. Valid /api/agent-seed/sync updates my-gateway, prunes stale-provider, preserves server-local-ollama,
+		//    forces live Core reload, emits models.updated, and returns the fresh models list!
+		const updatedModelsYaml = [
+			"providers:",
+			"  my-gateway:",
+			"    baseUrl: https://new.gateway.example/v1",
+			"    models:",
+			"      - id: new-model-v2",
+			"",
+		].join("\n");
+		const goodArchive = Buffer.from(
+			buildSafeTarGz([
+				{
+					path: "models.yml",
+					kind: "file",
+					mode: 0o600,
+					content: new TextEncoder().encode(updatedModelsYaml),
+				},
+			]),
+		).toString("base64");
+		const syncRes = await fetch(`${baseUrl}/api/agent-seed/sync`, {
+			method: "POST",
+			headers: authHeaders,
+			body: JSON.stringify({
+				agentSeedTarGzBase64: goodArchive,
+				preferSeed: true,
+				removedProviders: ["stale-provider"],
+			}),
+		});
+		expect(syncRes.status).toBe(200);
+		const syncBody = (await syncRes.json()) as {
+			ok: boolean;
+			applied: boolean;
+			modelsCount: number;
+			models?: Array<{ id: string }>;
+		};
+		expect(syncBody.ok).toBe(true);
+		expect(syncBody.applied).toBe(true);
+		expect(syncBody.modelsCount).toBe(1);
+		expect(syncBody.models?.map(m => m.id)).toEqual(["new-model-v2"]);
+		expect(observedEvents).toContain("models.updated");
+
+		const onDisk = await fs.readFile(path.join(agentDir, "models.yml"), "utf8");
+		expect(onDisk).toContain("https://new.gateway.example/v1");
+		expect(onDisk).toContain("new-model-v2");
+		expect(onDisk).not.toContain("old-model");
+		expect(onDisk).not.toContain("stale-provider");
+		expect(onDisk).toContain("server-local-ollama");
+
+		// 4. GET /api/models?refresh=1 bypasses 60s cache and passes forceRefresh: true to Core RPC!
+		const m2 = (await (await fetch(`${baseUrl}/api/models?refresh=1`, { headers: authHeaders })).json()) as {
+			models: Array<{ id: string }>;
+		};
+		expect(m2.models.map(m => m.id)).toEqual(["new-model-v2"]);
+		const rpcCalls = (await fs.readFile(rpcLogPath, "utf8"))
+			.trim()
+			.split("\n")
+			.map(l => JSON.parse(l) as { callCount: number; forceRefresh: boolean });
+		expect(rpcCalls.some(c => c.forceRefresh === true)).toBe(true);
+		expect(rpcCalls.length).toBeGreaterThanOrEqual(3);
+	});
+});
+
+describe("Wave 1B Bot Audit Regressions (Model Sync, Stale Sessions, Deferred Approvals, Upgrade Status)", () => {
+	test("POST /api/agent-seed/sync forwards removedCredentialProviders & removedAuthJsonProviders even with null archive, and Docker idle returns modelsDeferred + catches up stopped containers", async () => {
+		const root = await makeTempDir("omp-sync-removals-");
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(agentDir, { recursive: true });
+
+		const sup = new NativeHostSupervisor({ dataDir: root, agentDir });
+		const capturedApplyCalls: Array<{
+			base64: string;
+			botIds?: readonly string[];
+			options?: Record<string, unknown>;
+		}> = [];
+		(sup as unknown as { applyAgentSeed: (...args: unknown[]) => Promise<unknown> }).applyAgentSeed = async (
+			base64: unknown,
+			botIds: unknown,
+			options: unknown,
+		) => {
+			capturedApplyCalls.push({
+				base64: String(base64 ?? ""),
+				botIds: Array.isArray(botIds) ? (botIds as string[]) : undefined,
+				options: options && typeof options === "object" ? (options as Record<string, unknown>) : undefined,
+			});
+			return { ok: true, authSkipped: true, warnings: ["Auth gateway manages credentials"] };
+		};
+
+		const store = new BotStore(path.join(root, "bot-host.db"));
+		cleanups.push(() => store.close());
+		store.ensureChiefBot();
+
+		const events = new BotEventBus();
+		const runtime = new BotRuntime(store, sup, events, {
+			hostBackend: "native",
+			hostPlatform: process.platform,
+			dataDir: root,
+			agentDir,
+		});
+		cleanups.push(() => runtime.dispose());
+
+		const server = new BotHostServer(store, runtime);
+		const started = server.start(0, "127.0.0.1");
+		cleanups.push(() => server.stop());
+		const baseUrl = `http://127.0.0.1:${started.port}`;
+
+		const pairRes = await fetch(`${baseUrl}/api/pair`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ code: server.pairing.code }),
+		});
+		const { token } = (await pairRes.json()) as { token: string };
+		const authHeaders = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+
+		const syncRes = await fetch(`${baseUrl}/api/agent-seed/sync`, {
+			method: "POST",
+			headers: authHeaders,
+			body: JSON.stringify({
+				agentSeedTarGzBase64: null,
+				removedCredentialProviders: ["devin", "invalid provider!"],
+				removedAuthJsonProviders: ["openai"],
+				refreshModels: false,
+			}),
+		});
+		expect(syncRes.status).toBe(200);
+		const body = (await syncRes.json()) as {
+			ok: boolean;
+			applied: boolean;
+			modelsCount: number;
+			modelsDeferred?: boolean;
+			warnings: string[];
+		};
+		expect(body.ok).toBe(true);
+		expect(body.applied).toBe(true);
+		expect(body.modelsDeferred).toBe(true);
+		expect(body.warnings).toContain("Auth gateway manages credentials");
+		expect(capturedApplyCalls).toHaveLength(1);
+		expect(capturedApplyCalls[0]?.base64).toBe("");
+		expect(capturedApplyCalls[0]?.options?.removedCredentialProviders).toEqual(["devin"]);
+		expect(capturedApplyCalls[0]?.options?.removedAuthJsonProviders).toEqual(["openai"]);
+
+		// Docker backend: idle sync sets modelsDeferred: true and queues catch-up seed for stopped bots until startComputer.
+		const dockerRoot = await makeTempDir("omp-sync-docker-catchup-");
+		const dockerStore = new BotStore(path.join(dockerRoot, "bot-host.db"));
+		cleanups.push(() => dockerStore.close());
+		const stoppedBot = dockerStore.ensureChiefBot();
+		dockerStore.updateBot(stoppedBot.id, { status: "stopped", containerProfile: "headless" });
+
+		const dockerApplyCalls: Array<{
+			base64: string;
+			botIds?: readonly string[];
+			options?: Record<string, unknown>;
+		}> = [];
+		const dockerSup = {
+			backend: "docker" as const,
+			createContainer: async (b: { id: string }) => ({
+				id: `c-${b.id}`,
+				state: "running" as const,
+				profile: "headless" as const,
+				startedAt: Date.now(),
+			}),
+			getContainer: async (id: string) => ({
+				id: `c-${id}`,
+				state: "running" as const,
+				profile: "headless" as const,
+				startedAt: Date.now(),
+			}),
+			startContainer: async (id: string) => ({
+				id: `c-${id}`,
+				state: "running" as const,
+				profile: "headless" as const,
+				startedAt: Date.now(),
+			}),
+			stopContainer: async (id: string) => ({ id: `c-${id}`, state: "stopped" as const }),
+			restartContainer: async (id: string) => ({ id: `c-${id}`, state: "running" as const }),
+			recreateContainer: async (b: { id: string }) => ({ id: `c-${b.id}`, state: "running" as const }),
+			getContainerStats: async (id: string) => ({
+				botId: id,
+				state: "running" as const,
+				profile: "headless" as const,
+				image: "test",
+				cpuPercent: 0,
+				memoryUsageMb: 0,
+				memoryLimitMb: 1024,
+				memoryPercent: 0,
+				pids: 1,
+				uptimeSec: 1,
+				collectedAt: Date.now(),
+			}),
+			deleteContainer: async () => {},
+			command: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+			listFiles: async () => [],
+			readFile: async () => new Uint8Array(),
+			writeFile: async () => {},
+			syncSeed: async () => ({ ok: true }),
+			fetchVncAsset: async () => new Response("", { status: 404 }),
+			openVncSocket: () => {
+				throw new Error("unused");
+			},
+			connectExec: async () => {
+				throw new Error("unused");
+			},
+			applyAgentSeed: async (base64: string, botIds?: readonly string[], options?: Record<string, unknown>) => {
+				dockerApplyCalls.push({ base64, botIds, options });
+			},
+		};
+		const dockerEvents = new BotEventBus();
+		const dockerRuntime = new BotRuntime(dockerStore, dockerSup as never, dockerEvents, {
+			hostBackend: "docker",
+			hostPlatform: "linux",
+			dataDir: dockerRoot,
+		});
+		cleanups.push(() => dockerRuntime.dispose());
+
+		const dockerSync = await dockerRuntime.syncModelAuthSeed({
+			agentSeedTarGzBase64: null,
+			removedProviders: ["stale-gw"],
+			removedCredentialProviders: ["old-cred"],
+			refreshModels: true,
+		});
+		expect(dockerSync.ok).toBe(true);
+		expect(dockerSync.applied).toBe(true);
+		expect(dockerSync.modelsDeferred).toBe(true);
+		expect(dockerSync.modelsCount).toBe(0);
+		// Only host-level seed ran while bot was stopped.
+		expect(dockerApplyCalls).toHaveLength(1);
+		expect(dockerApplyCalls[0]?.botIds).toEqual([]);
+
+		// Starting the stopped bot flushes the pending container seed catch-up!
+		await dockerRuntime.startComputer(stoppedBot.id);
+		expect(dockerApplyCalls).toHaveLength(2);
+		expect(dockerApplyCalls[1]?.botIds).toEqual([stoppedBot.id]);
+		expect(dockerApplyCalls[1]?.options?.skipHostSeed).toBe(true);
+		expect(dockerApplyCalls[1]?.options?.removedProviders).toEqual(["stale-gw"]);
+		expect(dockerApplyCalls[1]?.options?.removedCredentialProviders).toEqual(["old-cred"]);
+	});
+
+	test("closes idle sessions immediately on core brain update & companion brain.push, and recycles stale sessions on next getSession", async () => {
+		const root = await makeTempDir("omp-stale-session-");
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(agentDir, { recursive: true });
+
+		const bootLogPath = path.join(root, "boots.log");
+		const delayFlagPath = path.join(root, "delay-skills.flag");
+		const fakeOmp = path.join(root, "fake-omp-stale.mjs");
+		await fs.writeFile(
+			fakeOmp,
+			[
+				"#!/usr/bin/env bun",
+				'import * as fs from "node:fs";',
+				`fs.appendFileSync(${JSON.stringify(bootLogPath)}, String(process.pid) + "\\n");`,
+				'console.log(JSON.stringify({ type: "ready" }));',
+				'process.stdin.setEncoding("utf8");',
+				'let buf = "";',
+				'process.stdin.on("data", chunk => {',
+				"  buf += chunk;",
+				'  for (let nl = buf.indexOf("\\n"); nl >= 0; nl = buf.indexOf("\\n")) {',
+				"    const line = buf.slice(0, nl).trim();",
+				"    buf = buf.slice(nl + 1);",
+				"    if (!line) continue;",
+				"    const cmd = JSON.parse(line);",
+				'    if (cmd.type === "get_skills") {',
+				`      const delay = fs.existsSync(${JSON.stringify(delayFlagPath)}) ? 120 : 0;`,
+				"      setTimeout(() => {",
+				'        console.log(JSON.stringify({ id: cmd.id, type: "response", command: "get_skills", success: true, data: { skills: [{ name: "ping", enabled: true }] } }));',
+				"      }, delay);",
+				"    } else if (cmd.id) {",
+				'      console.log(JSON.stringify({ id: cmd.id, type: "response", command: cmd.type, success: true, data: {} }));',
+				"    }",
+				"  }",
+				"});",
+			].join("\n"),
+			{ mode: 0o755 },
+		);
+
+		const sup = new NativeHostSupervisor({ dataDir: root, agentDir, ompBin: fakeOmp });
+		const store = new BotStore(path.join(root, "bot-host.db"));
+		cleanups.push(() => store.close());
+		const chief = store.ensureChiefBot();
+		const events = new BotEventBus();
+		const runtime = new BotRuntime(store, sup, events, {
+			hostBackend: "native",
+			hostPlatform: process.platform,
+			dataDir: root,
+			agentDir,
+		});
+		cleanups.push(() => runtime.dispose());
+
+		const readBootCount = async () => {
+			const txt = await fs.readFile(bootLogPath, "utf8").catch(() => "");
+			return txt.trim() ? txt.trim().split("\n").length : 0;
+		};
+
+		// 1. First listSkills boots session #1; second listSkills reuses session #1.
+		expect((await runtime.listSkills(chief.id)).length).toBe(1);
+		expect(await readBootCount()).toBe(1);
+		expect((await runtime.listSkills(chief.id)).length).toBe(1);
+		expect(await readBootCount()).toBe(1);
+
+		// 2. Writing a core brain file while idle closes session #1 immediately so next call boots session #2!
+		await runtime.writeBrainFile("USER.md", "# User\n- Prefers short answers.\n");
+		expect((await runtime.listSkills(chief.id)).length).toBe(1);
+		expect(await readBootCount()).toBe(2);
+
+		// 3. Companion brain.push updating a core brain file ALSO closes idle session #2 so next call boots session #3!
+		const sentFrames: string[] = [];
+		const mockSocket = {
+			readyState: 1,
+			send: (data: string) => sentFrames.push(data),
+			close: () => {},
+		};
+		runtime.companionHub.attachSocket(mockSocket);
+		await runtime.companionHub.handleMessage(
+			mockSocket,
+			JSON.stringify({
+				type: "rpc_request",
+				id: "push-brain-1",
+				method: "brain.push",
+				params: {
+					files: { "USER.md": "# User\n- Updated via companion push.\n" },
+					commitMessage: "brain(sync): companion update",
+				},
+			}),
+		);
+		expect(sentFrames.some(f => f.includes('"applied":true'))).toBe(true);
+		expect((await runtime.listSkills(chief.id)).length).toBe(1);
+		expect(await readBootCount()).toBe(3);
+
+		// 4. Core brain update during an in-flight RPC marks the session stale without aborting the RPC,
+		//    and the next #getSession recycles it cleanly into session #4!
+		await fs.writeFile(delayFlagPath, "1");
+		const inFlightSkills = runtime.listSkills(chief.id);
+		await Bun.sleep(25);
+		await runtime.writeBrainFile("USER.md", "# User\n- Updated mid-RPC.\n");
+		expect((await inFlightSkills).length).toBe(1);
+		expect(await readBootCount()).toBe(3);
+		await fs.rm(delayFlagPath, { force: true });
+		expect((await runtime.listSkills(chief.id)).length).toBe(1);
+		expect(await readBootCount()).toBe(4);
+	});
+
+	test("deferred approval execution failure keeps status pending, emits no resolved event, and allows subsequent retry", async () => {
+		const root = await makeTempDir("omp-deferred-retry-");
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(agentDir, { recursive: true });
+
+		const sup = new NativeHostSupervisor({ dataDir: root, agentDir });
+		const store = new BotStore(path.join(root, "bot-host.db"));
+		cleanups.push(() => store.close());
+		const chief = store.ensureChiefBot();
+		store.updateBot(chief.id, { status: "stopped" });
+
+		const events = new BotEventBus();
+		const observed: string[] = [];
+		const unsub = events.subscribe(ev => observed.push(ev.type));
+		cleanups.push(unsub);
+
+		const runtime = new BotRuntime(store, sup, events, {
+			hostBackend: "native",
+			hostPlatform: process.platform,
+			dataDir: root,
+			agentDir,
+		});
+		cleanups.push(() => runtime.dispose());
+
+		const server = new BotHostServer(store, runtime);
+		const started = server.start(0, "127.0.0.1");
+		cleanups.push(() => server.stop());
+		const baseUrl = `http://127.0.0.1:${started.port}`;
+
+		const pairRes = await fetch(`${baseUrl}/api/pair`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ code: server.pairing.code }),
+		});
+		const { token } = (await pairRes.json()) as { token: string };
+		const authHeaders = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+
+		// 1. Failing brain_write (empty content) stays pending!
+		const badBrain = store.enqueueDeferredApproval({
+			botId: chief.id,
+			title: "Empty brain write",
+			actionSummary: "Write empty content",
+			toolName: "brain_write",
+			argsJson: JSON.stringify({ path: "USER.md", content: "   " }),
+			riskCategory: "soul_modification",
+			tainted: false,
+		});
+		const badBrainRes = await runtime.resolveDeferredApproval(badBrain.id, "approved");
+		expect(badBrainRes.ok).toBe(false);
+		expect(badBrainRes.error).toContain("empty content");
+		expect(badBrainRes.approval?.status).toBe("pending");
+		expect(store.getDeferredApproval(badBrain.id)?.status).toBe("pending");
+		expect(observed).not.toContain("approval.deferred.resolved");
+
+		// 2. General action on a stopped bot fails BEFORE transitioning DB, then succeeds on retry after bot resumes!
+		const stoppedBash = store.enqueueDeferredApproval({
+			botId: chief.id,
+			title: "Run deploy script",
+			actionSummary: "bash deploy.sh",
+			toolName: "bash",
+			argsJson: JSON.stringify({ command: "echo deploy" }),
+			riskCategory: "destructive_git",
+			tainted: false,
+		});
+		const failHttp = await fetch(`${baseUrl}/api/deferred-approvals/${stoppedBash.id}/resolve`, {
+			method: "POST",
+			headers: authHeaders,
+			body: JSON.stringify({ status: "approved", note: "Try while stopped" }),
+		});
+		expect(failHttp.status).toBe(200);
+		const failJson = (await failHttp.json()) as {
+			ok: boolean;
+			error?: string;
+			approval: { status: string };
+		};
+		expect(failJson.ok).toBe(false);
+		expect(failJson.error).toContain("stopped");
+		expect(failJson.approval.status).toBe("pending");
+		expect(store.getDeferredApproval(stoppedBash.id)?.status).toBe("pending");
+		expect(observed).not.toContain("approval.deferred.resolved");
+		expect(store.listAudit(chief.id).some(a => a.action === "approval.deferred.exec_error")).toBe(true);
+
+		// Restore bot to ready and retry approval -> now transitions to approved & emits resolved event!
+		store.updateBot(chief.id, { status: "ready" });
+		const retryRes = await runtime.resolveDeferredApproval(stoppedBash.id, "approved", "Retry after start");
+		expect(retryRes.ok).toBe(true);
+		expect(retryRes.approval?.status).toBe("approved");
+		expect(store.getDeferredApproval(stoppedBash.id)?.status).toBe("approved");
+		expect(observed).toContain("approval.deferred.resolved");
+	});
+
+	test("GET /health & /api/host/info report upgradeStatus failure tail when upgrade script exits non-zero, and legacy upgrade.sh is auto-hardened in-place", async () => {
+		const root = await makeTempDir("omp-upgrade-status-");
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(agentDir, { recursive: true });
+
+		const sup = new NativeHostSupervisor({ dataDir: root, agentDir });
+		const store = new BotStore(path.join(root, "bot-host.db"));
+		cleanups.push(() => store.close());
+		store.ensureChiefBot();
+
+		const events = new BotEventBus();
+		const runtime = new BotRuntime(store, sup, events, {
+			hostBackend: "native",
+			hostPlatform: process.platform,
+			dataDir: root,
+			agentDir,
+			upgradeCommand: "echo 'git fetch failed: network unreachable' >&2; exit 42",
+		});
+		cleanups.push(() => runtime.dispose());
+
+		const server = new BotHostServer(store, runtime);
+		const started = server.start(0, "127.0.0.1");
+		cleanups.push(() => server.stop());
+		const baseUrl = `http://127.0.0.1:${started.port}`;
+
+		const pairRes = await fetch(`${baseUrl}/api/pair`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ code: server.pairing.code }),
+		});
+		const { token } = (await pairRes.json()) as { token: string };
+		const authHeaders = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+
+		const healthInit = (await (await fetch(`${baseUrl}/health`)).json()) as {
+			upgradeStatus?: { status: string };
+		};
+		expect(healthInit.upgradeStatus?.status).toBe("idle");
+
+		const triggerRes = await fetch(`${baseUrl}/api/host/upgrade`, {
+			method: "POST",
+			headers: authHeaders,
+		});
+		expect(triggerRes.status).toBe(200);
+		expect(((await triggerRes.json()) as { status: string }).status).toBe("restarting");
+
+		// Poll /health until the detached upgrade script exits 42 and reports failed status with upgrade.log tail.
+		let finalHealth: {
+			upgradeStatus?: {
+				status: string;
+				startedAt?: number | null;
+				finishedAt?: number | null;
+				error?: string | null;
+			};
+		} = {};
+		for (let i = 0; i < 60; i += 1) {
+			finalHealth = (await (await fetch(`${baseUrl}/health`)).json()) as typeof finalHealth;
+			if (finalHealth.upgradeStatus?.status === "failed") break;
+			await Bun.sleep(50);
+		}
+		expect(finalHealth.upgradeStatus?.status).toBe("failed");
+		expect(finalHealth.upgradeStatus?.error).toContain("git fetch failed: network unreachable");
+		expect(typeof finalHealth.upgradeStatus?.startedAt).toBe("number");
+		expect(typeof finalHealth.upgradeStatus?.finishedAt).toBe("number");
+
+		const hostInfo = (await (await fetch(`${baseUrl}/api/host/info`, { headers: authHeaders })).json()) as {
+			upgradeStatus?: { status: string; error?: string | null };
+		};
+		expect(hostInfo.upgradeStatus?.status).toBe("failed");
+		expect(hostInfo.upgradeStatus?.error).toContain("git fetch failed: network unreachable");
+
+		// Legacy pre-v1.10.3 upgrade.sh without `# omp-upgrade-v2` gets auto-hardened in-place before launch.
+		const legacyHostDir = await makeTempDir("omp-legacy-upgrade-host-");
+		const legacyScript = path.join(legacyHostDir, "upgrade.sh");
+		await fs.writeFile(
+			legacyScript,
+			[
+				"#!/usr/bin/env bash",
+				"set -euo pipefail",
+				"if false; then",
+				"  systemctl --user restart omp-bot-host.service",
+				"fi",
+				"exit 0",
+				"",
+			].join("\n"),
+			{ mode: 0o755 },
+		);
+		const prevHostDir = process.env.OMP_BOT_HOST_DIR;
+		process.env.OMP_BOT_HOST_DIR = legacyHostDir;
+		cleanups.push(() => {
+			if (prevHostDir === undefined) delete process.env.OMP_BOT_HOST_DIR;
+			else process.env.OMP_BOT_HOST_DIR = prevHostDir;
+		});
+
+		const legacyStore = new BotStore(path.join(legacyHostDir, "bot-host.db"));
+		cleanups.push(() => legacyStore.close());
+		legacyStore.ensureChiefBot();
+		const legacyRuntime = new BotRuntime(legacyStore, sup, new BotEventBus(), {
+			hostBackend: "native",
+			hostPlatform: process.platform,
+			dataDir: legacyHostDir,
+			agentDir,
+		});
+		cleanups.push(() => legacyRuntime.dispose());
+
+		const legacyUpgradeRes = await legacyRuntime.triggerHostUpgrade();
+		expect(legacyUpgradeRes.ok).toBe(true);
+		const patchedScript = await fs.readFile(legacyScript, "utf8");
+		expect(patchedScript).toContain("# omp-upgrade-v2");
+		expect(patchedScript).toContain("systemctl --user restart --no-block omp-bot-host.service");
+	});
+});
+
+describe("Wave 3B + 4B Native Host Store Encryption, BotLab Lifecycle & Shutdown Regressions", () => {
+	test("BotStore encrypts executive_channel_configs at rest (no plaintext Telegram token in SQLite) and transparently reads & migrates legacy plaintext rows", async () => {
+		const dir = await makeTempDir("omp-store-channel-enc-");
+		const dbPath = path.join(dir, "bot-host.db");
+		const secretToken = "88881111:AAH_SUPER_SECRET_TELEGRAM_TOKEN_XYZ";
+
+		// 1) Writing via setChannelConfigs encrypts at rest!
+		const store1 = new BotStore(dbPath);
+		store1.setChannelConfigs([
+			{
+				id: "tg-enc-1",
+				name: "Encrypted TG",
+				kind: "telegram",
+				enabled: true,
+				botToken: secretToken,
+				allowedChatIds: ["123456789"],
+			},
+		]);
+		store1.close();
+
+		// Inspect raw SQLite settings table directly -> MUST NOT contain plaintext token!
+		const rawDb = new Database(dbPath);
+		const row = rawDb.query("SELECT value FROM settings WHERE key = 'executive_channel_configs'").get() as {
+			value: string;
+		} | null;
+		expect(row).not.toBeNull();
+		expect(row!.value).not.toContain(secretToken);
+		expect(row!.value.startsWith("enc:gcm:v1:")).toBe(true);
+
+		// Key file `.bot-host-store.key` was created alongside DB.
+		expect(
+			await fs.stat(path.join(dir, ".bot-host-store.key")).then(
+				() => true,
+				() => false,
+			),
+		).toBe(true);
+
+		// Re-opening BotStore decrypts transparently!
+		const store2 = new BotStore(dbPath);
+		const loaded = store2.getChannelConfigs();
+		expect(loaded).toHaveLength(1);
+		expect(loaded[0]?.kind === "telegram" ? loaded[0].botToken : "").toBe(secretToken);
+		store2.close();
+
+		// 2) Legacy plaintext JSON row is transparently read AND auto-migrated to encrypted format!
+		const legacyToken = "77772222:AAH_LEGACY_PLAINTEXT_TOKEN_ABC";
+		rawDb.query("INSERT OR REPLACE INTO settings (key, value) VALUES ('executive_channel_configs', ?)").run(
+			JSON.stringify([
+				{
+					id: "tg-legacy-1",
+					name: "Legacy TG",
+					kind: "telegram",
+					enabled: true,
+					botToken: legacyToken,
+					allowedChatIds: ["5551234"],
+				},
+			]),
+		);
+		rawDb.close();
+
+		const store3 = new BotStore(dbPath);
+		const migratedLoaded = store3.getChannelConfigs();
+		expect(migratedLoaded).toHaveLength(1);
+		expect(migratedLoaded[0]?.kind === "telegram" ? migratedLoaded[0].botToken : "").toBe(legacyToken);
+		store3.close();
+
+		const verifyDb = new Database(dbPath);
+		const migratedRow = verifyDb
+			.query("SELECT value FROM settings WHERE key = 'executive_channel_configs'")
+			.get() as { value: string } | null;
+		verifyDb.close();
+		expect(migratedRow?.value).not.toContain(legacyToken);
+		expect(migratedRow?.value.startsWith("enc:gcm:v1:")).toBe(true);
+	});
+
+	test("P0-12: Native reconcileState() restores persisted BotLab services and await runtime.dispose() awaits BotLab.disposeAndWait() to cleanly terminate daemons", async () => {
+		const dataDir = await makeTempDir("omp-native-lab-lifecycle-");
+		const agentDir = await makeTempDir("omp-native-lab-agent-");
+		const dbPath = path.join(dataDir, "bot-host.db");
+
+		const store1 = new BotStore(dbPath);
+		const sup1 = new NativeHostSupervisor({ dataDir, agentDir });
+		const runtime1 = new BotRuntime(store1, sup1, new BotEventBus(), {
+			hostBackend: "native",
+			dataDir,
+			agentDir,
+		});
+
+		await runtime1.botLab.writeScript(
+			"services/keepalive.ts",
+			`console.log("keepalive-started");\nsetInterval(() => {}, 10_000);\n`,
+		);
+		const started1 = await runtime1.botLab.startService("keepalive", "services/keepalive.ts");
+		expect(started1.running).toBe(true);
+		const firstPid = started1.pid!;
+		expect(firstPid).toBeGreaterThan(0);
+
+		// await runtime1.dispose() MUST await BotLab.disposeAndWait() so the child daemon is dead when dispose resolves!
+		await runtime1.dispose();
+		store1.close();
+		let firstAlive = false;
+		try {
+			process.kill(firstPid, 0);
+			firstAlive = true;
+		} catch {
+			firstAlive = false;
+		}
+		expect(firstAlive).toBe(false);
+
+		// Second boot on Native backend: reconcileState() restores the persisted BotLab service automatically!
+		const store2 = new BotStore(dbPath);
+		const sup2 = new NativeHostSupervisor({ dataDir, agentDir });
+		const runtime2 = new BotRuntime(store2, sup2, new BotEventBus(), {
+			hostBackend: "native",
+			dataDir,
+			agentDir,
+		});
+		cleanups.push(async () => {
+			await runtime2.dispose();
+			store2.close();
+		});
+		runtime2.reconcileState();
+
+		const deadline = Date.now() + 4_000;
+		while (Date.now() < deadline) {
+			if (runtime2.botLab.getServiceStatus("keepalive")?.running) break;
+			await Bun.sleep(25);
+		}
+		const restored = runtime2.botLab.getServiceStatus("keepalive");
+		expect(restored?.running).toBe(true);
+		expect(restored?.pid).toBeGreaterThan(0);
+		expect(restored?.pid).not.toBe(firstPid);
+	});
+
+	test("Auditor A P1-2: Docker syncModelAuthSeed closes idle sessions BEFORE calling applyAgentSeed and boots fresh session for model refresh", async () => {
+		const root = await makeTempDir("omp-docker-seed-close-");
+		const store = new BotStore(path.join(root, "bot-host.db"));
+		cleanups.push(() => store.close());
+		const chief = store.ensureChiefBot();
+
+		const timeline: string[] = [];
+		let sessionIndex = 0;
+		const sup = {
+			backend: "docker" as const,
+			createContainer: async () => ({
+				id: `c-${chief.id}`,
+				name: `omp-bot-${chief.id}`,
+				state: "running" as const,
+				ip: "127.0.0.1",
+			}),
+			getContainer: async () => ({
+				id: `c-${chief.id}`,
+				name: `omp-bot-${chief.id}`,
+				state: "running" as const,
+				ip: "127.0.0.1",
+			}),
+			startContainer: async () => ({
+				id: `c-${chief.id}`,
+				name: `omp-bot-${chief.id}`,
+				state: "running" as const,
+				ip: "127.0.0.1",
+			}),
+			stopContainer: async () => ({
+				id: `c-${chief.id}`,
+				name: `omp-bot-${chief.id}`,
+				state: "stopped" as const,
+				ip: null,
+			}),
+			restartContainer: async () => ({
+				id: `c-${chief.id}`,
+				name: `omp-bot-${chief.id}`,
+				state: "running" as const,
+				ip: "127.0.0.1",
+			}),
+			recreateContainer: async () => ({
+				id: `c-${chief.id}`,
+				name: `omp-bot-${chief.id}`,
+				state: "running" as const,
+				ip: "127.0.0.1",
+			}),
+			getContainerStats: async () => ({
+				botId: chief.id,
+				cpuPercent: 0,
+				memoryUsageMb: 10,
+				memoryLimitMb: 1024,
+				memoryPercent: 1,
+				pids: 1,
+				uptimeSec: 1,
+				collectedAt: Date.now(),
+			}),
+			deleteContainer: async () => {},
+			command: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+			listFiles: async () => [],
+			readFile: async () => new Uint8Array(),
+			writeFile: async () => {},
+			syncSeed: async () => ({ ok: true }),
+			fetchVncAsset: async () => new Response("", { status: 404 }),
+			openVncSocket: () => {
+				throw new Error("unused");
+			},
+			connectExec: async (_bot: unknown, _rt: string, onMessage: (frame: unknown) => void, onClose: () => void) => {
+				const idx = ++sessionIndex;
+				timeline.push(`session:${idx}:open`);
+				queueMicrotask(() => onMessage({ type: "ready" }));
+				return {
+					send: (frame: Record<string, unknown>) => {
+						if (frame.type === "get_available_models" && typeof frame.id === "string") {
+							queueMicrotask(() =>
+								onMessage({
+									type: "response",
+									id: frame.id,
+									success: true,
+									data: {
+										models: [{ id: `model-v${idx}`, provider: "openai", name: `Model v${idx}` }],
+									},
+								}),
+							);
+						}
+					},
+					close: () => {
+						timeline.push(`session:${idx}:close`);
+						onClose();
+					},
+				};
+			},
+			applyAgentSeed: async (_base64: string, botIds?: readonly string[]) => {
+				timeline.push(`applyAgentSeed:${(botIds ?? []).join(",") || "host"}`);
+				return { ok: true, seedDirUpdated: true };
+			},
+		};
+		const runtime = new BotRuntime(store, sup as never, new BotEventBus(), {
+			hostBackend: "docker",
+			hostPlatform: "linux",
+			dataDir: root,
+		});
+		cleanups.push(() => runtime.dispose());
+
+		// 1) Boot an idle session #1 via listModels
+		const initialModels = await runtime.listModels(chief.id, { refresh: true });
+		expect(initialModels[0]?.id).toBe("model-v1");
+
+		// 2) syncModelAuthSeed MUST close idle session #1 BEFORE applyAgentSeed for chief, then boot session #2 to refresh models!
+		const syncRes = await runtime.syncModelAuthSeed({
+			agentSeedTarGzBase64: null,
+			removedProviders: ["stale-prov"],
+			refreshModels: true,
+		});
+		expect(syncRes.ok).toBe(true);
+		expect(syncRes.modelsDeferred).toBeUndefined();
+		expect(syncRes.models?.[0]?.id).toBe("model-v2");
+
+		const closeIdx = timeline.indexOf("session:1:close");
+		const applyBotIdx = timeline.indexOf(`applyAgentSeed:${chief.id}`);
+		const reopenIdx = timeline.indexOf("session:2:open");
+		expect(closeIdx).toBeGreaterThan(-1);
+		expect(applyBotIdx).toBeGreaterThan(closeIdx);
+		expect(reopenIdx).toBeGreaterThan(applyBotIdx);
 	});
 });

@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { BotManagedExtensionInfo } from "../bot-protocol";
+import { nodeSupportsStripTypes, parseNodeSupportsStripTypes } from "./bot-lab";
 import type { BotBrainFs } from "./brain-fs";
 import { isValidVaultKeyName } from "./secret-vault";
 import { redactBotSecrets } from "./secrets";
@@ -18,7 +19,7 @@ const CANARY_TIMEOUT_MS = 8_000;
 const CANARY_MAX_OUTPUT_BYTES = 64 * 1024;
 const CANARY_MARKER = "__OMP_CANARY_JSON__:";
 const GIT_TIMEOUT_MS = 10_000;
-const DEFAULT_WATCHDOG_WINDOW_MS = 120_000;
+const DEFAULT_WATCHDOG_WINDOW_MS = 300_000;
 const DEFAULT_WATCHDOG_FAILURE_THRESHOLD = 2;
 const MAX_REMOVED_MCP_TOMBSTONES = 200;
 const MCP_ENV_VAR_REF_RE = /\$\{([^}]+)\}/g;
@@ -31,7 +32,7 @@ export interface BotSelfExtendOptions {
 	canaryCommand?: string[];
 	/** Optional external Canary executor (e.g. running Canary inside an isolated Docker bot container). */
 	canaryExecutor?: (slug: string, code: string) => Promise<CanaryValidationResult>;
-	/** Sliding window after an extension mutation in which boot failures trigger quarantine (default 120s). */
+	/** Sliding window after an extension mutation in which boot failures trigger quarantine (default 300s). */
 	watchdogWindowMs?: number;
 	/** Consecutive sidecar boot failures inside watchdogWindowMs before auto-quarantine (default 2). */
 	watchdogFailureThreshold?: number;
@@ -48,6 +49,7 @@ export interface ForgeExtensionInput {
 	slug: string;
 	code: string;
 	description?: string;
+	envKeys?: string[];
 }
 
 export interface ForgeExtensionResult {
@@ -96,6 +98,7 @@ interface ManagedRecord {
 	description: string;
 	commitSha: string | null;
 	updatedAt: number;
+	envKeys?: string[];
 	mcpConfig?: Record<string, unknown>;
 }
 
@@ -201,6 +204,9 @@ export async function resolveCanaryRunner(
 	options?: {
 		findExecutable?: (binName: string) => Promise<string | null>;
 		isBunRuntime?: boolean;
+		checkNodeVersion?: (nodeBin: string) => Promise<boolean>;
+		isElectronRuntime?: boolean;
+		currentNodeVersion?: string;
 	},
 ): Promise<{
 	command: string;
@@ -215,6 +221,7 @@ export async function resolveCanaryRunner(
 	}
 	const probe = options?.findExecutable ?? findCanaryExecutableOnPath;
 	const isBun = options?.isBunRuntime ?? "Bun" in globalThis;
+	const checkNode = options?.checkNodeVersion ?? nodeSupportsStripTypes;
 	if (isBun) {
 		return { command: process.execPath, prefixArgs: [] };
 	}
@@ -224,6 +231,26 @@ export async function resolveCanaryRunner(
 	}
 	const nodeBin = await probe("node");
 	if (nodeBin) {
+		if (await checkNode(nodeBin)) {
+			return { command: nodeBin, prefixArgs: ["--experimental-strip-types"] };
+		}
+		// System `node` is < 22.6 and cannot handle `--experimental-strip-types`.
+		// Fall back to Electron's bundled Node (22.15+) or current Node >= 22.6 `process.execPath`.
+		const isElectron = options?.isElectronRuntime ?? Boolean(process.versions.electron);
+		const currentNodeVer = options?.currentNodeVersion ?? process.versions.node ?? "";
+		if (isElectron) {
+			return {
+				command: process.execPath,
+				prefixArgs: ["--experimental-strip-types"],
+				extraEnv: { ELECTRON_RUN_AS_NODE: "1" },
+			};
+		}
+		if (parseNodeSupportsStripTypes(currentNodeVer)) {
+			return {
+				command: process.execPath,
+				prefixArgs: ["--experimental-strip-types"],
+			};
+		}
 		return { command: nodeBin, prefixArgs: ["--experimental-strip-types"] };
 	}
 	return {
@@ -383,7 +410,7 @@ function buildMinimalCanaryEnv(targetPath: string, extraEnv?: Record<string, str
  *   are never overwritten and plaintext secrets are never written to `mcp.json`.
  * - Isolated subprocess Canary validation (`validateExtensionCanary`) before live activation.
  * - Self-healing Watchdog (`recordSidecarBootResult`) that auto-quarantines recently mutated
- *   bot extensions after 2 consecutive sidecar boot failures within 120s.
+ *   bot extensions after 2 consecutive sidecar boot failures within 300s.
  */
 export class BotSelfExtendManager {
 	readonly #agentDir: string;
@@ -517,7 +544,13 @@ export class BotSelfExtendManager {
 	#findManagedRecord(
 		registry: BotExtensionsRegistryFile,
 		slug: string,
+		kind?: "extension" | "mcp",
 	): { key: string; record: ManagedRecord } | null {
+		if (kind) {
+			const exactKey = registryKey(kind, slug);
+			const rec = registry.items[exactKey];
+			return rec ? { key: exactKey, record: rec } : null;
+		}
 		const extKey = registryKey("extension", slug);
 		if (registry.items[extKey]) {
 			return { key: extKey, record: registry.items[extKey]! };
@@ -698,15 +731,26 @@ export class BotSelfExtendManager {
 	}
 
 	/**
-	 * Returns sorted, deduplicated Vault env key names referenced via `${KEY}` inside `mcpConfig.env`
-	 * across all enabled, non-quarantined bot-managed MCP servers.
+	 * Returns sorted, deduplicated Vault env key names referenced across all enabled, non-quarantined
+	 * bot-managed extensions (`rec.envKeys`) and MCP servers (`${KEY}` inside `mcpConfig.env`).
 	 */
 	async getReferencedVaultEnvKeys(): Promise<string[]> {
 		return this.#enqueue(async () => {
 			const registry = await this.#readRegistry();
 			const keys = new Set<string>();
 			for (const rec of Object.values(registry.items)) {
-				if (rec.kind !== "mcp" || !rec.enabled || rec.quarantined) continue;
+				if (!rec.enabled || rec.quarantined) continue;
+				if (rec.kind === "extension") {
+					if (Array.isArray(rec.envKeys)) {
+						for (const candidate of rec.envKeys) {
+							if (isValidVaultKeyName(candidate)) {
+								keys.add(candidate);
+							}
+						}
+					}
+					continue;
+				}
+				if (rec.kind !== "mcp") continue;
 				const envObj = rec.mcpConfig && isPlainRecord(rec.mcpConfig.env) ? rec.mcpConfig.env : null;
 				if (!envObj) continue;
 				for (const val of Object.values(envObj)) {
@@ -747,6 +791,23 @@ export class BotSelfExtendManager {
 			return { ok: false, slug, error: "Extension source code cannot be empty." };
 		}
 
+		let validatedEnvKeys: string[] | undefined;
+		if (input.envKeys !== undefined) {
+			const uniqueKeys = new Set<string>();
+			for (const rawKey of input.envKeys) {
+				const trimmedKey = typeof rawKey === "string" ? rawKey.trim() : "";
+				if (!isValidVaultKeyName(trimmedKey)) {
+					return {
+						ok: false,
+						slug,
+						error: `Invalid vault envKey "${String(rawKey)}". Expected uppercase env-safe key name.`,
+					};
+				}
+				uniqueKeys.add(trimmedKey);
+			}
+			validatedEnvKeys = [...uniqueKeys].sort();
+		}
+
 		// Gate 1: Run isolated Canary BEFORE touching live extensions/, brainFs, or registry.
 		const canary = await this.#validateCodeViaTempStage(slug, input.code);
 		if (!canary.ok) {
@@ -774,6 +835,15 @@ export class BotSelfExtendManager {
 			const now = Date.now();
 			const registry = await this.#readRegistry();
 			const key = registryKey("extension", slug);
+			const existing = registry.items[key];
+			const nextEnvKeys =
+				validatedEnvKeys !== undefined
+					? validatedEnvKeys.length > 0
+						? validatedEnvKeys
+						: undefined
+					: existing?.envKeys && existing.envKeys.length > 0
+						? existing.envKeys
+						: undefined;
 			registry.items[key] = {
 				slug,
 				kind: "extension",
@@ -781,9 +851,10 @@ export class BotSelfExtendManager {
 				quarantined: false,
 				quarantineReason: null,
 				filePath: livePath,
-				description: description || registry.items[key]?.description || "",
+				description: description || existing?.description || "",
 				commitSha: brainWrite.commitSha,
 				updatedAt: now,
+				...(nextEnvKeys ? { envKeys: nextEnvKeys } : {}),
 			};
 			registry.lastExtensionChangeAt = now;
 			registry.consecutiveBootFailures = 0;
@@ -884,15 +955,16 @@ export class BotSelfExtendManager {
 		});
 	}
 
-	async setEnabled(slug: string, enabled: boolean): Promise<SelfExtendMutationResult> {
+	async setEnabled(slug: string, enabled: boolean, kind?: "extension" | "mcp"): Promise<SelfExtendMutationResult> {
 		const cleanSlug = typeof slug === "string" ? slug.trim() : "";
 		if (!cleanSlug) return { ok: false, error: "slug is required." };
 
 		return this.#enqueue(async () => {
 			const registry = await this.#readRegistry();
-			const found = this.#findManagedRecord(registry, cleanSlug);
+			const found = this.#findManagedRecord(registry, cleanSlug, kind);
 			if (!found) {
-				return { ok: false, error: `Managed extension or MCP "${cleanSlug}" not found.` };
+				const targetLabel = kind === "mcp" ? "MCP server" : kind === "extension" ? "extension" : "extension or MCP";
+				return { ok: false, error: `Managed ${targetLabel} "${cleanSlug}" not found.` };
 			}
 			const { key, record } = found;
 			const now = Date.now();
@@ -963,15 +1035,24 @@ export class BotSelfExtendManager {
 		});
 	}
 
-	async remove(slug: string): Promise<SelfExtendMutationResult> {
+	async disable(slug: string, kind?: "extension" | "mcp"): Promise<SelfExtendMutationResult> {
+		return this.setEnabled(slug, false, kind);
+	}
+
+	async enable(slug: string, kind?: "extension" | "mcp"): Promise<SelfExtendMutationResult> {
+		return this.setEnabled(slug, true, kind);
+	}
+
+	async remove(slug: string, kind?: "extension" | "mcp"): Promise<SelfExtendMutationResult> {
 		const cleanSlug = typeof slug === "string" ? slug.trim() : "";
 		if (!cleanSlug) return { ok: false, error: "slug is required." };
 
 		return this.#enqueue(async () => {
 			const registry = await this.#readRegistry();
-			const found = this.#findManagedRecord(registry, cleanSlug);
+			const found = this.#findManagedRecord(registry, cleanSlug, kind);
 			if (!found) {
-				return { ok: false, error: `Managed extension or MCP "${cleanSlug}" not found.` };
+				const targetLabel = kind === "mcp" ? "MCP server" : kind === "extension" ? "extension" : "extension or MCP";
+				return { ok: false, error: `Managed ${targetLabel} "${cleanSlug}" not found.` };
 			}
 			const { key, record } = found;
 			if (record.kind === "extension") {
@@ -996,8 +1077,14 @@ export class BotSelfExtendManager {
 	 * Restores a previous version of `extensions/bot-<slug>/index.ts` from `brainFs` git history,
 	 * validates it through Canary FIRST, then writes it live and commits the rollback in `brainFs`.
 	 */
-	async rollback(slug: string, commitSha?: string): Promise<SelfExtendMutationResult> {
+	async rollback(slug: string, commitSha?: string, kind?: "extension" | "mcp"): Promise<SelfExtendMutationResult> {
 		const cleanSlug = typeof slug === "string" ? slug.trim() : "";
+		if (kind === "mcp") {
+			return {
+				ok: false,
+				error: `Rollback is only supported for git-versioned extensions, not MCP server "${cleanSlug}".`,
+			};
+		}
 		if (!EXTENSION_SLUG_RE.test(cleanSlug)) {
 			return { ok: false, error: `Invalid extension slug "${cleanSlug}".` };
 		}
@@ -1062,6 +1149,7 @@ export class BotSelfExtendManager {
 				description: existing?.description ?? "",
 				commitSha: brainWrite.commitSha,
 				updatedAt: now,
+				...(existing?.envKeys && existing.envKeys.length > 0 ? { envKeys: existing.envKeys } : {}),
 			};
 			registry.lastExtensionChangeAt = now;
 			registry.consecutiveBootFailures = 0;

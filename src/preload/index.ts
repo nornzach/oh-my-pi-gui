@@ -600,6 +600,8 @@ const api: OmpApi = {
 			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_ANSWER_DELEGATION, workRef, answer),
 		searchMessages: (query, limit) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES, query, limit),
 		exportMigrationBundle: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_EXPORT_MIGRATION, options),
+		exportModelAuthSeed: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED),
+		refreshLocalModels: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_REFRESH_MODELS),
 		listBriefings: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_BRIEFINGS, options),
 		markBriefingRead: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MARK_BRIEFING_READ, id),
 		rateBriefing: (id, rating) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RATE_BRIEFING, id, rating),
@@ -633,6 +635,7 @@ const api: OmpApi = {
 		getExecutiveSettings: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_EXECUTIVE_SETTINGS),
 		updateExecutiveSettings: patch => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_EXECUTIVE_SETTINGS, patch),
 		getActivityHealth: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_ACTIVITY_HEALTH),
+		getAutonomySnapshot: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_AUTONOMY_SNAPSHOT, options),
 		queryActivityDigest: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_QUERY_ACTIVITY_DIGEST, options),
 		testMessagingChannel: config => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TEST_MESSAGING_CHANNEL, config),
 		getChannelStatuses: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_CHANNEL_STATUSES),
@@ -672,6 +675,12 @@ const api: OmpApi = {
 			ipcRenderer.invoke(IPC_COMMANDS.MODELS_IMAGE_BUDGET_SET, value) as Promise<void>,
 		openConfig: () =>
 			ipcRenderer.invoke(IPC_COMMANDS.MODELS_CONFIG_OPEN) as Promise<{ path: string; opened: boolean }>,
+		onChanged: callback => {
+			const handler = (_event: Electron.IpcRendererEvent, payload: Parameters<typeof callback>[0]) =>
+				callback(payload);
+			ipcRenderer.on(IPC_EVENTS.MODELS_CONFIG_CHANGED, handler);
+			return () => ipcRenderer.removeListener(IPC_EVENTS.MODELS_CONFIG_CHANGED, handler);
+		},
 	},
 
 	fs: {

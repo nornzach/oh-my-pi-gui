@@ -13,6 +13,7 @@ import {
 	parseApprovalTitle,
 	resolveApprovalChoice,
 } from "../../shared/approval-prompt";
+import { AUTONOMY_TOOL_NAMES, buildAutonomySnapshot } from "../../shared/bot-core/autonomy-snapshot";
 import { BotLab } from "../../shared/bot-core/bot-lab";
 import { BotBrainFs, isCoreBrainPromptFile } from "../../shared/bot-core/brain-fs";
 import {
@@ -101,6 +102,8 @@ import {
 	type BotApprovalState,
 	type BotAttachment,
 	type BotAuditEntry,
+	type BotAutonomyLabServiceItem,
+	type BotAutonomySnapshot,
 	type BotBootstrapSnapshot,
 	type BotBrainCommit,
 	type BotBrainFileEntry,
@@ -151,6 +154,7 @@ import {
 	type BotRun,
 	type BotSkillItem,
 	type BotSpeculativeWorktreeConfig,
+	type BotToolStep,
 	type BotTrustZone,
 	type BotUsageRunRecord,
 	type BotVaultSecretMeta,
@@ -235,7 +239,15 @@ import {
 } from "../activity-hub";
 import { agentDir as resolveAgentDir } from "../agent-paths";
 import { ChannelManager, isWithinQuietHours } from "../bot-host/channels/manager";
-import type { ChannelConfig, ChannelQuietHours, FetchLike } from "../bot-host/channels/types";
+import type {
+	ChannelActionOutcome,
+	ChannelConfig,
+	ChannelQuietHours,
+	FetchLike,
+	InboundChannelAction,
+	InboundChannelMessage,
+} from "../bot-host/channels/types";
+import { buildLocalModelAuthSeed } from "./agent-seed";
 import { CompanionBridgeClient, type CompanionBridgeStatus, type CompanionSocketFactory } from "./companion-bridge";
 import { LocalBotFileWatcher } from "./file-watcher";
 import { buildLocalMigrationBundle } from "./migration-export";
@@ -387,6 +399,46 @@ const VALID_THINKING_LEVELS: ReadonlySet<string> = new Set([
 	"persistent",
 	"auto",
 ]);
+/** Subset accepted by Core's `defaultThinkingLevel` YAML config enum (`[...THINKING_EFFORTS, "auto"]`). */
+const YAML_CONFIG_THINKING_LEVELS: ReadonlySet<string> = new Set([
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max",
+	"persistent",
+	"auto",
+]);
+/**
+ * Complete lowercased set of host-handled tool names so UI-stage pre-approval matching
+ * NEVER prematurely consumes a one-shot grant before `#handleHostTool` checks it.
+ */
+const HOST_HANDLED_TOOLS: ReadonlySet<string> = new Set(
+	[
+		...AUTO_APPROVE_HOST_TOOLS,
+		...READONLY_HOST_TOOLS,
+		...botHostToolDefinitions(true).map(tool => tool.name),
+		"bot_routine",
+		"bot_save_skill",
+		"brain_write",
+		"omp_plugins",
+		"omp_memory",
+		"local_bot_invoke",
+		"create_bot",
+		"stop_bot",
+		"retire_bot",
+		"workspace_exec_bg",
+		"self_tune",
+		"bot_lab",
+		"self_extend",
+		"request_human_help",
+		"resolve_confirmation",
+		"speculative_branch",
+		"evolution_ledger",
+		"check_work",
+	].map(name => name.toLowerCase()),
+);
 const VALID_HUMAN_REQUEST_KINDS: ReadonlySet<BotHumanRequestKind> = new Set([
 	"secret",
 	"account_login",
@@ -454,7 +506,35 @@ function toHubActivityConfig(
 	};
 }
 
-function toChannelManagerConfig(
+function normalizeAllowedChatIds(rawAllowed: unknown, rawChatId: unknown): string[] {
+	const out: string[] = [];
+	const pushSplit = (value: string) => {
+		for (const part of value.split(/[,\n]+/)) {
+			const trimmed = part.trim();
+			if (trimmed) out.push(trimmed);
+		}
+	};
+	if (Array.isArray(rawAllowed)) {
+		for (const item of rawAllowed) {
+			if (typeof item === "string") pushSplit(item);
+			else if (typeof item === "number" && Number.isFinite(item)) out.push(String(item));
+		}
+	} else if (typeof rawAllowed === "string") {
+		pushSplit(rawAllowed);
+	} else if (typeof rawAllowed === "number" && Number.isFinite(rawAllowed)) {
+		out.push(String(rawAllowed));
+	}
+	if (out.length === 0) {
+		if (typeof rawChatId === "string") {
+			pushSplit(rawChatId);
+		} else if (typeof rawChatId === "number" && Number.isFinite(rawChatId)) {
+			out.push(String(rawChatId));
+		}
+	}
+	return [...new Set(out)];
+}
+
+export function toChannelManagerConfig(
 	ch: MessagingChannelConfig,
 	quietHours: ChannelQuietHours | undefined,
 	secret: StoredChannelSecret | null,
@@ -463,6 +543,8 @@ function toChannelManagerConfig(
 		botToken?: string;
 		signingSecret?: string;
 		headers?: Record<string, string>;
+		allowedChatIds?: unknown;
+		apiBaseUrl?: string;
 	};
 	const base = {
 		id: ch.id,
@@ -476,23 +558,29 @@ function toChannelManagerConfig(
 	if (ch.kind === "telegram") {
 		const botToken = rawRec.botToken?.trim() || secret?.botToken || "";
 		if (!botToken) return null;
-		const allowedChatIds = ch.chatId
-			? ch.chatId
-					.split(",")
-					.map(s => s.trim())
-					.filter(Boolean)
-			: [];
+		const allowedChatIds = normalizeAllowedChatIds(rawRec.allowedChatIds, ch.chatId);
+		const apiBaseUrl =
+			typeof rawRec.apiBaseUrl === "string" && rawRec.apiBaseUrl.trim() ? rawRec.apiBaseUrl.trim() : undefined;
 		return {
 			...base,
 			kind: "telegram",
 			botToken,
 			allowedChatIds,
+			...(apiBaseUrl ? { apiBaseUrl } : {}),
 		};
 	}
 	const webhookUrl = ch.webhookUrl?.trim() || "";
 	if (!webhookUrl) return null;
 	const signingSecret = rawRec.signingSecret?.trim() || secret?.signingSecret || undefined;
-	const headers = rawRec.headers && typeof rawRec.headers === "object" ? rawRec.headers : secret?.headers;
+	const incomingHeaders =
+		rawRec.headers && typeof rawRec.headers === "object" && !Array.isArray(rawRec.headers)
+			? Object.fromEntries(
+					Object.entries(rawRec.headers).filter(
+						(entry): entry is [string, string] => typeof entry[1] === "string",
+					),
+				)
+			: undefined;
+	const headers = incomingHeaders && Object.keys(incomingHeaders).length > 0 ? incomingHeaders : secret?.headers;
 	if (ch.kind === "feishu") {
 		return {
 			...base,
@@ -507,7 +595,7 @@ function toChannelManagerConfig(
 			kind: ch.kind,
 			webhookUrl,
 			...(signingSecret ? { signingSecret } : {}),
-			...(headers ? { headers } : {}),
+			...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
 		};
 	}
 	return null;
@@ -644,14 +732,14 @@ function defaultExecutionModeForTrack(track?: BotRoutineTrack | null): BotExecut
 		return {
 			strategy: "goal",
 			goalObjective:
-				"Complete sleep-time memory consolidation, distill MEMORY.md/USER.md, and refresh SLEEP_PRECOMPUTE.md.",
+				"Complete sleep-time memory consolidation, distill MEMORY.md/USER.md, and refresh SLEEP_PRECOMPUTE.md. If after inspection nothing genuinely new or meaningful needs consolidation or warrants disturbing the user, reply with exactly [HEARTBEAT_OK] to cleanly satisfy this goal without forcing a filler update or briefing.",
 		};
 	}
 	if (track === "weekly_evolution") {
 		return {
 			strategy: "goal",
 			goalObjective:
-				"Complete weekly self-evolution review, telemetry analysis, reflection writeup, and Living Mirror briefing.",
+				"Complete weekly self-evolution review, telemetry analysis, reflection writeup, and deliver a Living Mirror briefing only when there are genuinely valuable insights. If after inspection nothing genuinely new or high-ROI warrants disturbing the user, reply with exactly [HEARTBEAT_OK] to cleanly satisfy this goal without forcing a filler briefing.",
 		};
 	}
 	if (track === "proactive_exec") {
@@ -659,7 +747,7 @@ function defaultExecutionModeForTrack(track?: BotRoutineTrack | null): BotExecut
 			strategy: "goal",
 			advisor: true,
 			goalObjective:
-				"Execute the highest-ROI proactive opportunity and deliver verified results via deliver_briefing.",
+				"Inspect pending inner thoughts and due open loops, execute the highest-ROI proactive opportunity if one exists, and deliver verified results via deliver_briefing. If after inspection nothing genuinely new or high-ROI warrants disturbing the user, reply with exactly [HEARTBEAT_OK] to cleanly satisfy this goal without forcing a filler briefing.",
 		};
 	}
 	return null;
@@ -689,7 +777,15 @@ function isUntrustedExternalTool(toolName: string, args: Record<string, unknown>
 
 function isQuarantinedBlockedSidecarTool(toolName: string, args: Record<string, unknown>): boolean {
 	const lower = toolName.trim().toLowerCase();
-	if (QUARANTINED_MUTATING_SIDECAR_TOOLS.has(lower) || lower.startsWith("computer_")) return true;
+	if (
+		QUARANTINED_MUTATING_SIDECAR_TOOLS.has(lower) ||
+		lower.startsWith("computer_") ||
+		lower === "brain_read" ||
+		lower === "brain_write" ||
+		lower === "brain_history"
+	) {
+		return true;
+	}
 	if (lower === "bash") {
 		const cmd = typeof args.command === "string" ? args.command : typeof args.body === "string" ? args.body : "";
 		if (!cmd.trim() || QUARANTINED_MUTATING_BASH_RE.test(cmd)) return true;
@@ -1035,6 +1131,9 @@ interface QueuedRun {
 	provenance?: string | null;
 	cwdOverride?: string | null;
 	preApprovedAction?: PreApprovedActionGrant | null;
+	isCompanionInvoke?: boolean;
+	originChannel?: { channelId: string; chatId: string } | null;
+	companionDeferredNotices?: string[];
 	depth: number;
 	rootKey: string;
 	ancestors: readonly string[];
@@ -1061,16 +1160,17 @@ interface ApprovalResolution {
 interface ApprovalWaiter {
 	resolve: (resolution: ApprovalResolution) => void;
 	timer: NodeJS.Timeout | null;
+	originChannel?: { channelId: string; chatId: string } | null;
 }
 
 const VALID_ACT_MODES = new Set<BotActMode>(["auto", "on", "off"]);
 const VALID_TAKEOVER_POLICIES = new Set<BotComputerTakeover>(["fallback", "foreground", "always", "refuse"]);
 
-function buildBotConfigOverlayYaml(bot: BotProfile): string {
+function buildBotConfigOverlayYaml(bot: BotProfile, thinkingLevel?: string | null): string {
 	const actEnabled: BotActMode = bot.actMode && VALID_ACT_MODES.has(bot.actMode) ? bot.actMode : "auto";
 	const computerTakeover: BotComputerTakeover =
 		bot.computerTakeover && VALID_TAKEOVER_POLICIES.has(bot.computerTakeover) ? bot.computerTakeover : "fallback";
-	return [
+	const lines = [
 		"act:",
 		`  enabled: ${actEnabled}`,
 		"computer:",
@@ -1078,9 +1178,13 @@ function buildBotConfigOverlayYaml(bot: BotProfile): string {
 		`  takeover: ${computerTakeover}`,
 		"task:",
 		`  crossInstance: ${Boolean(bot.crossInstance)}`,
-		BOT_SIDECAR_RETRY_YAML,
-		"",
-	].join("\n");
+	];
+	const trimmedThinking = thinkingLevel?.trim();
+	if (trimmedThinking && YAML_CONFIG_THINKING_LEVELS.has(trimmedThinking)) {
+		lines.push(`defaultThinkingLevel: ${trimmedThinking}`);
+	}
+	lines.push(BOT_SIDECAR_RETRY_YAML, "");
+	return lines.join("\n");
 }
 
 const DEFAULT_MAX_CACHED_SIDECARS = 4;
@@ -1100,6 +1204,7 @@ interface CachedSidecar {
 	lastUsedAt: number;
 	lastInjectedMemoryAt: number;
 	injectedScopes: Set<string>;
+	injectedEnvKeys: ReadonlySet<string>;
 	disposed: boolean;
 }
 
@@ -1200,7 +1305,9 @@ export class LocalBotRuntime {
 		LocalBotSidecar,
 		{ fetchedAt: number; servers: Array<{ name: string; connected: boolean }> }
 	>();
+	readonly #sidecarInjectedEnvKeys = new WeakMap<LocalBotSidecar, ReadonlySet<string>>();
 	#lastMemoryMcpStatus: Array<{ name: string; connected: boolean }> = [];
+	#autonomyHealthCache: { value: ActivitySourceHealth[]; at: number } | null = null;
 	readonly #createSidecar: LocalBotRuntimeDeps["createSidecar"];
 	readonly #emit: (event: BotEvent) => void;
 	readonly #ompEcosystem?: LocalBotOmpEcosystem;
@@ -1222,13 +1329,17 @@ export class LocalBotRuntime {
 	readonly #cancelledRuns = new Set<string>();
 	readonly #freshSessionBots = new Set<string>();
 	readonly #staleSidecarBots = new Set<string>();
+	readonly #pendingModelRefreshBots = new Set<string>();
+	readonly #pendingModelUpdates = new Map<string, Promise<boolean>>();
 	readonly #resolvingProposals = new Set<string>();
+	readonly #resolvingDeferredApprovals = new Set<string>();
 	readonly #humanRequestLocks = new Map<string, Promise<void>>();
 	readonly #rootDelegationCounts = new Map<string, number>();
 	readonly #rootActiveRuns = new Map<string, number>();
 	readonly #delegatedRuns = new Set<string>();
 	readonly #waitingOnBots = new Map<string, Map<string, number>>();
 	readonly #pendingBoots = new Map<string, Promise<CachedSidecar>>();
+	readonly #bootCancelers = new Map<string, () => void>();
 	readonly #bootGenerations = new Map<string, number>();
 	readonly #bootingSidecars = new Set<LocalBotSidecar>();
 	readonly #seededCatalogsState = { done: false };
@@ -1312,78 +1423,8 @@ export class LocalBotRuntime {
 					save: state => this.#store.setChannelManagerState(state),
 				},
 				callbacks: {
-					onMessage: async inbound => {
-						const chief = this.#store.listBots().find(b => b.isMain) ?? this.#store.listBots()[0];
-						if (!chief || !inbound.text.trim()) return;
-						const prompt = `[${inbound.kind}:${inbound.senderName || inbound.senderId}] ${inbound.text.trim()}`;
-						try {
-							const { promise } = await this.#enqueue(chief.id, prompt, "message", null, "queue", {
-								source: "chat",
-								routineName: null,
-								groupId: null,
-								depth: 0,
-								rootKey: randomUUID(),
-								displayContent: prompt,
-							});
-							const reply = (await promise).trim();
-							if (reply && !isPassReply(reply) && !isHeartbeatNoopReply(reply)) {
-								await this.#channelManager
-									.dispatchText(reply, {
-										channelId: inbound.channelId,
-										chatId: inbound.chatId,
-									})
-									.catch(() => {});
-							}
-						} catch (error) {
-							const errMsg = error instanceof Error ? error.message : String(error);
-							this.#recordLog(chief.id, "warn", `Inbound ${inbound.kind} reply failed: ${errMsg}`);
-							await this.#channelManager
-								.dispatchText(`Sorry, I hit an error handling that message: ${errMsg}`, {
-									channelId: inbound.channelId,
-									chatId: inbound.chatId,
-								})
-								.catch(() => {});
-						}
-					},
-					onAction: async action => {
-						if (action.action === "briefing_up") {
-							const updated = this.rateBriefing(action.targetId, 1);
-							return updated
-								? { ok: true, message: "Marked helpful 👍" }
-								: { ok: false, message: "Briefing not found." };
-						}
-						if (action.action === "briefing_down") {
-							const updated = this.rateBriefing(action.targetId, -1);
-							return updated
-								? { ok: true, message: "Got it — will reduce similar updates 👎" }
-								: { ok: false, message: "Briefing not found." };
-						}
-						if (action.action === "approve") {
-							const res = await this.resolveDeferredApproval(
-								action.targetId,
-								true,
-								`Approved via ${action.kind}`,
-								"approved",
-							);
-							return {
-								ok: res.ok,
-								message: res.ok ? res.output || "Approved." : res.error || "Approval failed.",
-							};
-						}
-						if (action.action === "reject") {
-							const res = await this.resolveDeferredApproval(
-								action.targetId,
-								false,
-								`Rejected via ${action.kind}`,
-								"rejected",
-							);
-							return {
-								ok: res.ok,
-								message: res.ok ? res.output || "Rejected." : res.error || "Rejection failed.",
-							};
-						}
-						return { ok: false, message: `Unsupported action: ${String(action.action)}` };
-					},
+					onMessage: inbound => this.#handleInboundChannelMessage(inbound),
+					onAction: action => this.#handleInboundChannelAction(action),
 				},
 			});
 		const nodeId = deps.store.getOrCreateCompanionNodeId();
@@ -1429,6 +1470,11 @@ export class LocalBotRuntime {
 					this.#emit({ type: "companion.nodes", nodes: this.#buildLocalCompanionNodes() });
 				}
 			},
+			onBrainUpdated: paths => {
+				for (const relPath of paths) {
+					this.#markCoreBrainChanged(relPath);
+				}
+			},
 			...(deps.companionSocketFactory ? { webSocketFactory: deps.companionSocketFactory } : {}),
 		});
 		this.#createSidecar = deps.createSidecar;
@@ -1463,8 +1509,110 @@ export class LocalBotRuntime {
 		this.reconcile();
 		this.startScheduler();
 		this.#fileWatcher.sync(this.#store.listFileWatches());
-		void this.#botLab.ensureInitialized().catch(() => undefined);
+		void this.#botLab.restorePersistedServices().catch(() => undefined);
 		await this.#ensureBrainReady().catch(() => undefined);
+	}
+
+	async #handleInboundChannelMessage(inbound: InboundChannelMessage): Promise<void> {
+		const chief = this.#store.listBots().find(b => b.isMain) ?? this.#store.listBots()[0];
+		if (!chief || !inbound.text.trim()) return;
+		const prompt = `[${inbound.kind}:${inbound.senderName || inbound.senderId}] ${inbound.text.trim()}`;
+		try {
+			const { promise } = await this.#enqueue(chief.id, prompt, "message", null, "queue", {
+				source: "chat",
+				routineName: null,
+				groupId: null,
+				depth: 0,
+				rootKey: randomUUID(),
+				displayContent: prompt,
+				originChannel: { channelId: inbound.channelId, chatId: inbound.chatId },
+			});
+			const reply = (await promise).trim();
+			if (reply && !isPassReply(reply) && !isHeartbeatNoopReply(reply)) {
+				await this.#channelManager
+					.dispatchText(reply, {
+						channelId: inbound.channelId,
+						chatId: inbound.chatId,
+					})
+					.catch(() => {});
+			}
+		} catch (error) {
+			const errMsg = error instanceof Error ? error.message : String(error);
+			this.#recordLog(chief.id, "warn", `Inbound ${inbound.kind} reply failed: ${errMsg}`);
+			await this.#channelManager
+				.dispatchText(`Sorry, I hit an error handling that message: ${errMsg}`, {
+					channelId: inbound.channelId,
+					chatId: inbound.chatId,
+				})
+				.catch(() => {});
+		}
+	}
+
+	async #handleInboundChannelAction(action: InboundChannelAction): Promise<ChannelActionOutcome> {
+		if (action.action === "briefing_up") {
+			const updated = this.rateBriefing(action.targetId, 1);
+			return updated ? { ok: true, message: "Marked helpful 👍" } : { ok: false, message: "Briefing not found." };
+		}
+		if (action.action === "briefing_down") {
+			const updated = this.rateBriefing(action.targetId, -1);
+			return updated
+				? { ok: true, message: "Got it — will reduce similar updates 👎" }
+				: { ok: false, message: "Briefing not found." };
+		}
+		if (action.action === "approve" || action.action === "reject") {
+			const approved = action.action === "approve";
+			const rawTargetId = action.targetId.trim();
+			const isExplicitLive = rawTargetId.startsWith("live:");
+			const liveId = isExplicitLive ? rawTargetId.slice(5).trim() : rawTargetId;
+			const isLiveTarget = isExplicitLive || Boolean(liveId && this.#approvalWaiters.has(liveId));
+			if (isLiveTarget) {
+				const existingLive = liveId ? this.#store.getApproval(liveId) : null;
+				if (!existingLive) {
+					return { ok: false, message: "Live approval not found." };
+				}
+				if (existingLive.state !== "pending") {
+					return { ok: false, message: `Live approval already ${existingLive.state}.` };
+				}
+				const expectedOrigin = this.#approvalWaiters.get(liveId)?.originChannel;
+				if (expectedOrigin) {
+					const incomingChannelId = action.channelId?.trim() ?? "";
+					const incomingChatId = action.chatId?.trim() ?? "";
+					if (
+						(expectedOrigin.channelId && incomingChannelId !== expectedOrigin.channelId) ||
+						(expectedOrigin.chatId && incomingChatId !== expectedOrigin.chatId)
+					) {
+						this.#recordAudit(
+							existingLive.botId,
+							"approval.channel_origin_mismatch",
+							"deny",
+							`Rejected ${action.action} for live approval ${liveId} from ${incomingChannelId}:${incomingChatId} (expected ${expectedOrigin.channelId}:${expectedOrigin.chatId})`,
+							existingLive.runId,
+						);
+						return {
+							ok: false,
+							message: "Live approval can only be resolved from the originating chat.",
+						};
+					}
+				}
+				const resolved = this.resolveApproval(liveId, approved);
+				return resolved
+					? { ok: true, message: approved ? "Approved." : "Rejected." }
+					: { ok: false, message: "Live approval could not be resolved." };
+			}
+			const res = await this.resolveDeferredApproval(
+				rawTargetId,
+				approved,
+				`${approved ? "Approved" : "Rejected"} via ${action.kind}`,
+				approved ? "approved" : "rejected",
+			);
+			return {
+				ok: res.ok,
+				message: res.ok
+					? res.output || (approved ? "Approved." : "Rejected.")
+					: res.error || (approved ? "Approval failed." : "Rejection failed."),
+			};
+		}
+		return { ok: false, message: `Unsupported action: ${String(action.action)}` };
 	}
 
 	async #ensureBrainReady(): Promise<void> {
@@ -1490,6 +1638,8 @@ export class LocalBotRuntime {
 				this.#staleSidecarBots.add(bot.id);
 			} else if (this.#sidecars.has(bot.id)) {
 				this.#disposeBotSidecars(bot.id);
+			} else if (this.#pendingBoots.has(bot.id)) {
+				this.#staleSidecarBots.add(bot.id);
 			}
 		}
 	}
@@ -1615,16 +1765,7 @@ export class LocalBotRuntime {
 		}
 		if (!matched) return false;
 
-		const isHostTool =
-			AUTO_APPROVE_HOST_TOOLS.has(toolName) ||
-			READONLY_HOST_TOOLS.has(toolName) ||
-			toolName === "brain_write" ||
-			toolName === "omp_plugins" ||
-			toolName === "omp_memory" ||
-			toolName === "local_bot_invoke" ||
-			toolName === "create_bot" ||
-			toolName === "stop_bot" ||
-			toolName === "workspace_exec_bg";
+		const isHostTool = HOST_HANDLED_TOOLS.has(toolName.trim().toLowerCase());
 		if (stage === "ui" && isHostTool) {
 			grant.uiMatched = true;
 		} else {
@@ -1633,12 +1774,45 @@ export class LocalBotRuntime {
 		return true;
 	}
 
+	#resolveUniquePrefixId<T extends { id: string }>(rawId: string, items: readonly T[], label: string): T | null {
+		const needle = rawId.trim();
+		if (!needle) return null;
+		const exact = items.find(item => item.id === needle);
+		if (exact) return exact;
+		const matches = items.filter(item => item.id.startsWith(needle));
+		if (matches.length === 1) return matches[0]!;
+		if (matches.length > 1) {
+			const sample = matches
+				.slice(0, 5)
+				.map(item => item.id.slice(0, 12))
+				.join(", ");
+			throw new Error(
+				`Ambiguous ${label} ID prefix "${needle}" matched ${matches.length} items (${sample}). Provide a longer ID.`,
+			);
+		}
+		return null;
+	}
+
+	#thinkingLevelSettingKey(botId: string): string {
+		return `bot_thinking_level:${botId}`;
+	}
+
+	#getPersistedThinkingLevel(botId: string): string | null {
+		const raw = this.#store.getSetting(this.#thinkingLevelSettingKey(botId))?.trim() ?? "";
+		return raw && VALID_THINKING_LEVELS.has(raw) ? raw : null;
+	}
+
+	getBotThinkingLevel(botId: string): string | null {
+		return this.#getPersistedThinkingLevel(botId);
+	}
+
 	async #reconfigureChannels(settings: BotExecutiveSettings): Promise<void> {
 		if (this.#disposed) return;
 		const qh = toChannelQuietHours(settings.quietHours);
 		const configs: ChannelConfig[] = [];
 		for (const ch of settings.messagingChannels) {
-			const mapped = toChannelManagerConfig(ch, qh, this.#store.getChannelSecret(ch.id));
+			const secret = ch.id?.trim() ? this.#store.getChannelSecret(ch.id) : null;
+			const mapped = toChannelManagerConfig(ch, qh, secret);
 			if (mapped) configs.push(mapped);
 		}
 		await this.#channelManager.configure(configs).catch(() => undefined);
@@ -1888,7 +2062,7 @@ export class LocalBotRuntime {
 		this.#store.flushLogs();
 		this.#fileWatcher.dispose();
 		this.#companionBridge.disconnect();
-		void this.#channelManager.dispose().catch(() => {});
+		const channelDispose = this.#channelManager.dispose().catch(() => undefined);
 		this.#runTainted.clear();
 		this.#taintedTerminalRuns.clear();
 		this.#runSpeculativeWorktree.clear();
@@ -1905,6 +2079,10 @@ export class LocalBotRuntime {
 		for (const active of [...this.#active.values()]) {
 			active.abort();
 		}
+		for (const cancelBoot of [...this.#bootCancelers.values()]) {
+			cancelBoot();
+		}
+		this.#bootCancelers.clear();
 		for (const waiter of this.#bootWaiters.splice(0)) {
 			waiter.reject(new Error("Runtime disposed."));
 		}
@@ -1953,7 +2131,7 @@ export class LocalBotRuntime {
 			killBgProcess(proc.child);
 		}
 		this.#bgProcesses.clear();
-		await this.#botLab.dispose().catch(() => undefined);
+		await Promise.allSettled([channelDispose, this.#botLab.disposeAndWait().catch(() => undefined)]);
 	}
 
 	reconcile(): void {
@@ -2176,10 +2354,12 @@ export class LocalBotRuntime {
 		} catch {
 			// non-fatal
 		}
-		try {
-			this.#store.expireStaleDeferredApprovals(7 * 24 * 60 * 60_000, now);
-		} catch {
-			// non-fatal
+		if (this.#resolvingDeferredApprovals.size === 0) {
+			try {
+				this.#store.expireStaleDeferredApprovals(7 * 24 * 60 * 60_000, now);
+			} catch {
+				// non-fatal
+			}
 		}
 		try {
 			this.#store.expireStaleHumanRequests(14 * 24 * 60 * 60_000, now);
@@ -2800,7 +2980,7 @@ export class LocalBotRuntime {
 		if (!targetBot) {
 			throw new Error("No OMP sidecar or bot is available to run this command.");
 		}
-		const cached = await this.#getSidecar(targetBot, null, "chat");
+		const cached = await this.#getSidecar(targetBot, null, "chat", undefined, undefined, { allowRecycle: false });
 		if (!cached.sidecar.rpcClient) {
 			throw new Error("Bot RPC client is unavailable.");
 		}
@@ -2825,15 +3005,51 @@ export class LocalBotRuntime {
 		await Promise.all(reloads);
 	}
 
+	#sidecarsMissingEnvKeys(envKeys: readonly string[], extraSidecar?: LocalBotSidecar): boolean {
+		if (envKeys.length === 0) return false;
+		let checkedAny = false;
+		for (const cached of this.#sidecars.values()) {
+			if (cached.disposed) continue;
+			checkedAny = true;
+			for (const key of envKeys) {
+				if (!cached.injectedEnvKeys.has(key)) return true;
+			}
+		}
+		if (extraSidecar) {
+			checkedAny = true;
+			const injected = this.#sidecarInjectedEnvKeys.get(extraSidecar);
+			for (const key of envKeys) {
+				if (!injected?.has(key)) return true;
+			}
+		}
+		return !checkedAny;
+	}
+
 	async #hotReloadAllSidecars(options?: {
 		promptModulesChanged?: boolean;
 		extensionModulesChanged?: boolean;
+		requiresSidecarRecycle?: boolean;
+		reloadMode?: "plugins" | "full";
 		extraSidecar?: LocalBotSidecar;
 		timeoutMs?: number;
 	}): Promise<{ reloadedCount: number; errors: string[]; sidecarRecycleScheduled: boolean }> {
 		const timeoutMs = options?.timeoutMs ?? 15_000;
 		const errors: string[] = [];
 		let reloadedCount = 0;
+
+		// TypeScript extension modules and newly referenced Vault env_keys are loaded at
+		// sidecar spawn time. Skip futile in-place reload RPCs on sidecars that are about
+		// to be recycled and go straight to `#markCoreBrainChanged()` (disposes idle
+		// sidecars immediately and marks busy/booting ones stale cleanly).
+		const sidecarRecycleScheduled =
+			options?.extensionModulesChanged === true || options?.requiresSidecarRecycle === true;
+		if (sidecarRecycleScheduled) {
+			this.#markCoreBrainChanged();
+			if (!options?.extensionModulesChanged && this.#ompEcosystem?.reloadGuiSidecars) {
+				void this.#ompEcosystem.reloadGuiSidecars().catch(() => null);
+			}
+			return { reloadedCount: 0, errors, sidecarRecycleScheduled: true };
+		}
 
 		if (options?.promptModulesChanged) {
 			this.#markCoreBrainChanged("prompts/__module__.md");
@@ -2867,31 +3083,52 @@ export class LocalBotRuntime {
 			}
 		};
 
+		const reloadMode = options?.reloadMode ?? "full";
 		await Promise.all(
 			[...targets.entries()].map(async ([sidecar, label]) => {
 				let failed = false;
-				try {
-					const pluginsRes = await runBounded(sidecar, { type: "reload_plugins" });
-					if (pluginsRes && pluginsRes.success === false) {
+				if (reloadMode === "plugins") {
+					try {
+						const pluginsRes = await runBounded(sidecar, { type: "reload_plugins" });
+						if (pluginsRes && pluginsRes.success === false) {
+							failed = true;
+							errors.push(`${label} reload_plugins: ${pluginsRes.error ?? "failed"}`);
+						}
+					} catch (err) {
 						failed = true;
-						errors.push(`${label} reload_plugins: ${pluginsRes.error ?? "failed"}`);
+						errors.push(`${label} reload_plugins: ${err instanceof Error ? err.message : String(err)}`);
 					}
-				} catch (err) {
-					failed = true;
-					errors.push(`${label} reload_plugins: ${err instanceof Error ? err.message : String(err)}`);
-				}
-				try {
-					const reloadRes = await runBounded(sidecar, { type: "reload", tree: true, keep: true });
-					if (reloadRes && reloadRes.success === false) {
+				} else {
+					// Core's `reload` already executes `runReloadPluginsNow()` (reloading MCPs, plugins,
+					// skills, and commands); avoid sending `reload_plugins` + `reload` back-to-back so
+					// MCP servers never suffer a double disconnect/reconnect storm.
+					try {
+						const reloadRes = await runBounded(sidecar, { type: "reload", tree: true, keep: true });
+						if (reloadRes && reloadRes.success === false) {
+							if (/unknown command/i.test(reloadRes.error ?? "")) {
+								const fallbackRes = await runBounded(sidecar, { type: "reload_plugins" });
+								if (fallbackRes && fallbackRes.success === false) {
+									failed = true;
+									errors.push(`${label} reload_plugins: ${fallbackRes.error ?? "failed"}`);
+								}
+							} else {
+								failed = true;
+								errors.push(`${label} reload: ${reloadRes.error ?? "failed"}`);
+							}
+						}
+					} catch (err) {
 						failed = true;
-						errors.push(`${label} reload: ${reloadRes.error ?? "failed"}`);
+						errors.push(`${label} reload: ${err instanceof Error ? err.message : String(err)}`);
 					}
-				} catch (err) {
-					failed = true;
-					errors.push(`${label} reload: ${err instanceof Error ? err.message : String(err)}`);
 				}
 				if (!failed) {
 					reloadedCount += 1;
+				} else if (label !== "isolated") {
+					if (this.#running.has(label) || this.#active.has(label)) {
+						this.#staleSidecarBots.add(label);
+					} else {
+						this.#disposeBotSidecars(label);
+					}
 				}
 			}),
 		);
@@ -2899,16 +3136,7 @@ export class LocalBotRuntime {
 		if (this.#ompEcosystem?.reloadGuiSidecars) {
 			void this.#ompEcosystem.reloadGuiSidecars().catch(() => null);
 		}
-		// OMP Core reloads MCP servers, skills, and slash command files in-place via
-		// `reload_plugins` + `reload`, whereas TypeScript extension modules under
-		// `extensions/bot-<slug>/index.ts` are loaded at sidecar startup. Marking all
-		// bots stale here disposes idle sidecars immediately and recycles active ones
-		// cleanly after their current turn while preserving JSONL session continuity.
-		const sidecarRecycleScheduled = options?.extensionModulesChanged === true;
-		if (sidecarRecycleScheduled) {
-			this.#markCoreBrainChanged();
-		}
-		return { reloadedCount, errors, sidecarRecycleScheduled };
+		return { reloadedCount, errors, sidecarRecycleScheduled: false };
 	}
 
 	listGroupMessages(groupId: string, limit = 250, beforeCreatedAt?: number) {
@@ -3018,7 +3246,11 @@ export class LocalBotRuntime {
 				if (client) {
 					if (overlayChanged) {
 						void fs
-							.writeFile(cached.overlayPath, buildBotConfigOverlayYaml(updated), "utf8")
+							.writeFile(
+								cached.overlayPath,
+								buildBotConfigOverlayYaml(updated, this.#getPersistedThinkingLevel(updated.id)),
+								"utf8",
+							)
 							.catch(() => undefined);
 						if (updated.actMode !== previous.actMode) {
 							client.fire({
@@ -3056,7 +3288,35 @@ export class LocalBotRuntime {
 					if (modelChanged) {
 						const parsed = parseQualifiedModel(updated.model);
 						if (parsed) {
-							client.fire({ type: "set_model", provider: parsed.provider, modelId: parsed.modelId });
+							const prevUpdate = this.#pendingModelUpdates.get(botId);
+							const updatePromise = (prevUpdate ? prevUpdate.catch(() => false) : Promise.resolve(true))
+								.then(() => {
+									const latest = this.#store.getBot(botId);
+									const latestParsed = latest ? parseQualifiedModel(latest.model) : parsed;
+									if (!latestParsed) {
+										this.#staleSidecarBots.add(botId);
+										return false;
+									}
+									const liveCached = this.#sidecars.get(botId);
+									if (!liveCached || liveCached.disposed) return true;
+									if (liveCached.sidecar.status !== "ready" || !liveCached.sidecar.rpcClient) {
+										this.#staleSidecarBots.add(botId);
+										return false;
+									}
+									return this.#applyModelOnLocalSidecar(
+										liveCached.sidecar.rpcClient,
+										botId,
+										latestParsed.provider,
+										latestParsed.modelId,
+									);
+								})
+								.finally(() => {
+									if (this.#pendingModelUpdates.get(botId) === updatePromise) {
+										this.#pendingModelUpdates.delete(botId);
+									}
+								});
+							this.#pendingModelUpdates.set(botId, updatePromise);
+							void updatePromise;
 						} else {
 							needsRecycle = true;
 						}
@@ -3105,6 +3365,7 @@ export class LocalBotRuntime {
 			this.#bgProcesses.delete(id);
 		}
 		this.#recordAudit(botId, "bot.delete", "info", bot.name);
+		this.#store.deleteSetting(this.#thinkingLevelSettingKey(botId));
 		this.#store.deleteBot(botId);
 		this.#fileWatcher.sync(this.#store.listFileWatches());
 		this.#emit({ type: "bot.deleted", botId });
@@ -3649,6 +3910,7 @@ export class LocalBotRuntime {
 		}
 		const active = this.#active.get(run.botId);
 		if (active?.runId === runId) active.abort();
+		this.#bootCancelers.get(runId)?.();
 		this.#markWorkerDelegationCancelled(runId);
 		await this.#cancelChildDelegations(runId);
 		const cancelled = this.#store.updateRun(runId, { state: "cancelled", endedAt: Date.now() });
@@ -3679,6 +3941,7 @@ export class LocalBotRuntime {
 			if (activeRunId) {
 				this.#cancelledRuns.add(activeRunId);
 				this.#active.get(botId)?.abort();
+				this.#bootCancelers.get(activeRunId)?.();
 				this.#markWorkerDelegationCancelled(activeRunId);
 				void this.#cancelChildDelegations(activeRunId);
 				const cancelled = this.#store.updateRun(activeRunId, { state: "cancelled", endedAt: Date.now() });
@@ -3832,6 +4095,27 @@ export class LocalBotRuntime {
 		return await deferred.promise;
 	}
 
+	#finalizeGroupArchiveCleanup(groupId: string): void {
+		const activeSession = this.#activeGroupSessions.get(groupId);
+		if (activeSession) {
+			activeSession.conclude();
+			this.#activeGroupSessions.delete(groupId);
+		}
+		const live = this.#store.getActiveGroupSession(groupId);
+		if (live && live.status === "running") {
+			const concludedSession = this.#store.updateGroupSession(live.id, {
+				status: "concluded",
+				activeSpeakerIds: [],
+				endedAt: Date.now(),
+			});
+			if (concludedSession) {
+				this.#emit({ type: "group.session.updated", session: concludedSession });
+			}
+		}
+		this.#cancelGroupTurns(groupId);
+		this.#cancelQueuedForGroup(groupId);
+	}
+
 	createGroup(input: CreateGroupInput): BotGroup {
 		const group = this.#store.createGroup(input);
 		this.#emit({ type: "group.created", group });
@@ -3839,6 +4123,11 @@ export class LocalBotRuntime {
 	}
 
 	updateGroup(groupId: string, patch: UpdateGroupInput): BotGroup {
+		const current = this.#store.getGroup(groupId);
+		if (!current) throw new Error("Group not found.");
+		if (patch.archived === true && !current.archived) {
+			this.#finalizeGroupArchiveCleanup(groupId);
+		}
 		const updated = this.#store.updateGroup(groupId, patch);
 		if (!updated) throw new Error("Group not found.");
 		this.#emit({ type: "group.updated", group: updated });
@@ -3872,25 +4161,15 @@ export class LocalBotRuntime {
 	}
 
 	archiveGroup(groupId: string, archived: boolean): BotGroup {
+		const current = this.#store.getGroup(groupId);
+		if (!current) throw new Error("Group not found.");
 		if (archived) {
-			const activeSession = this.#activeGroupSessions.get(groupId);
-			if (activeSession) {
-				activeSession.cancel("Group archived.");
-				this.#activeGroupSessions.delete(groupId);
-				const live = this.#store.getGroupSession(activeSession.sessionId);
-				if (live && live.status === "running") {
-					const cancelledSession = this.#store.updateGroupSession(live.id, {
-						status: "cancelled",
-						activeSpeakerIds: [],
-						endedAt: Date.now(),
-					});
-					if (cancelledSession) {
-						this.#emit({ type: "group.session.updated", session: cancelledSession });
-					}
-				}
-			}
+			this.#finalizeGroupArchiveCleanup(groupId);
 		}
-		return this.updateGroup(groupId, { archived });
+		const updated = this.#store.updateGroup(groupId, { archived: Boolean(archived) });
+		if (!updated) throw new Error("Group not found.");
+		this.#emit({ type: "group.updated", group: updated });
+		return updated;
 	}
 
 	deleteGroup(groupId: string, options?: { excludeRunId?: string }): void {
@@ -3918,6 +4197,7 @@ export class LocalBotRuntime {
 			const stored = this.#store.getRun(runId);
 			if (stored?.groupId === groupId) {
 				this.#cancelledRuns.add(runId);
+				this.#bootCancelers.get(runId)?.();
 				this.#denyPendingApprovals(runId);
 				void this.#cancelChildDelegations(runId);
 			}
@@ -4213,9 +4493,48 @@ export class LocalBotRuntime {
 			provenance?: string | null;
 			cwdOverride?: string | null;
 			preApprovedAction?: PreApprovedActionGrant | null;
+			isCompanionInvoke?: boolean;
+			originChannel?: { channelId: string; chatId: string } | null;
 			clientMessageId?: string | null;
 		},
 	): Promise<{ run: BotRun; promise: Promise<string> }> {
+		return this.#enqueueSync(botId, prompt, trigger, routineId, overlap, meta);
+	}
+
+	#enqueueSync(
+		botId: string,
+		prompt: string,
+		trigger: BotRun["trigger"],
+		routineId: string | null,
+		overlap: "queue" | "skip",
+		meta: {
+			source: "chat" | "routine" | "manual" | "handoff";
+			routineName: string | null;
+			groupId: string | null;
+			workRef?: string | null;
+			depth: number;
+			rootKey: string;
+			ancestors?: readonly string[];
+			scheduledFor?: number | null;
+			displayContent?: string;
+			attachments?: BotAttachment[];
+			images?: ImageContent[];
+			suppressNoop?: boolean;
+			isManualTrigger?: boolean;
+			modelOverride?: string | null;
+			precheckCommand?: string | null;
+			routineSnapshot?: BotRoutine | null;
+			executionMode?: BotExecutionMode | null;
+			trustZoneOverride?: BotTrustZone | null;
+			tainted?: boolean | BotTaintLevel;
+			provenance?: string | null;
+			cwdOverride?: string | null;
+			preApprovedAction?: PreApprovedActionGrant | null;
+			isCompanionInvoke?: boolean;
+			originChannel?: { channelId: string; chatId: string } | null;
+			clientMessageId?: string | null;
+		},
+	): { run: BotRun; promise: Promise<string> } {
 		const bot = this.#store.getBot(botId);
 		if (!bot) throw new Error("Bot not found.");
 		if (this.#store.getComputer(botId, this.#botWorkDir(bot)).takeover) {
@@ -4278,6 +4597,8 @@ export class LocalBotRuntime {
 			provenance: meta.provenance ?? null,
 			cwdOverride: meta.cwdOverride ?? null,
 			preApprovedAction: meta.preApprovedAction ?? null,
+			...(meta.isCompanionInvoke ? { isCompanionInvoke: true } : {}),
+			...(meta.originChannel ? { originChannel: meta.originChannel } : {}),
 			depth: meta.depth,
 			rootKey: meta.rootKey,
 			ancestors: meta.ancestors ?? [botId],
@@ -4643,6 +4964,14 @@ export class LocalBotRuntime {
 				}
 				if (this.#staleSidecarBots.delete(botId)) {
 					this.#disposeBotSidecars(botId);
+				} else if (this.#pendingModelRefreshBots.delete(botId)) {
+					const cachedSidecar = this.#sidecars.get(botId);
+					const rpc = cachedSidecar?.sidecar.rpcClient;
+					if (cachedSidecar && !cachedSidecar.disposed && cachedSidecar.sidecar.status === "ready" && rpc) {
+						void rpc.command({ type: "get_available_models", forceRefresh: true }, 25_000).catch(() => {
+							this.#staleSidecarBots.add(botId);
+						});
+					}
 				}
 				if (current) this.#emit({ type: "run.updated", run: current });
 				if ((this.#queues.get(botId)?.length ?? 0) > 0) {
@@ -4753,6 +5082,12 @@ export class LocalBotRuntime {
 			if (switchRes && switchRes.success === false) return false;
 			cached.currentScope = scope;
 			if (scope === "chat") this.#freshSessionBots.delete(bot.id);
+			const persistedThinking = this.#getPersistedThinkingLevel(bot.id);
+			if (persistedThinking) {
+				await client
+					.command({ type: "set_thinking_level", level: persistedThinking as ThinkingLevel | "auto" }, 15_000)
+					.catch(() => null);
+			}
 			return true;
 		} catch {
 			return false;
@@ -4765,9 +5100,16 @@ export class LocalBotRuntime {
 		scope: string,
 		isCancelled?: () => boolean,
 		registerCancel?: (fn: () => void) => void,
-		overrides?: { cwdOverride?: string | null; trustZoneOverride?: BotTrustZone | null; watchdogRetried?: boolean },
+		overrides?: {
+			cwdOverride?: string | null;
+			trustZoneOverride?: BotTrustZone | null;
+			watchdogRetried?: boolean;
+			allowRecycle?: boolean;
+		},
 	): Promise<CachedSidecar> {
 		if (this.#disposed || isCancelled?.()) throw new Error("Run cancelled.");
+		const allowRecycle = overrides?.allowRecycle === true;
+		const canRecycleNow = () => allowRecycle && !this.#active.has(bot.id);
 		const isEphemeral = scope === "routine" || scope === "handoff";
 		const cwd = overrides?.cwdOverride?.trim() || group?.workDir?.trim() || this.#botWorkDir(bot);
 		const effectiveTrustZone: BotTrustZone = overrides?.trustZoneOverride ?? bot.trustZone ?? "privileged";
@@ -4775,33 +5117,86 @@ export class LocalBotRuntime {
 			Boolean(overrides?.cwdOverride?.trim()) ||
 			(overrides?.trustZoneOverride != null && overrides.trustZoneOverride !== (bot.trustZone ?? "privileged"));
 		const key = isolatedOverride ? `${bot.id}:isolated:${randomUUID().slice(0, 8)}` : bot.id;
-		const existing = isolatedOverride ? undefined : this.#sidecars.get(key);
+		if (!isolatedOverride) {
+			const pendingModelUpdate = this.#pendingModelUpdates.get(bot.id);
+			if (pendingModelUpdate) {
+				await pendingModelUpdate.catch(() => undefined);
+				if (this.#disposed || isCancelled?.()) throw new Error("Run cancelled.");
+			}
+		}
+		let existing = isolatedOverride ? undefined : this.#sidecars.get(key);
+		if (existing && !isolatedOverride && canRecycleNow() && this.#staleSidecarBots.delete(bot.id)) {
+			existing.disposed = true;
+			this.#oauth.clearForTransport(existing.sidecar, true);
+			existing.sidecar.dispose();
+			this.#sidecars.delete(key);
+			existing = undefined;
+		}
 		if (existing && !existing.disposed && existing.sidecar.status === "ready") {
 			await existing.ready;
-			if (existing.cwd === cwd) {
+			if (!isolatedOverride && canRecycleNow() && this.#staleSidecarBots.delete(bot.id)) {
+				existing.disposed = true;
+				this.#oauth.clearForTransport(existing.sidecar, true);
+				existing.sidecar.dispose();
+				this.#sidecars.delete(key);
+			} else if (!allowRecycle) {
+				// Out-of-band RPCs (e.g. listModels / getMcpServers / connectors) must never
+				// dispose or switch sessions on an existing sidecar while a turn may be active.
+				existing.lastUsedAt = Date.now();
+				return existing;
+			} else if (existing.cwd === cwd) {
 				const switched = await this.#switchSidecarScope(existing, bot, scope);
 				if (switched) {
 					existing.lastUsedAt = Date.now();
 					return existing;
 				}
+				// Uninitialized scope: recycle cleanly into the scope's own --session-dir (#5).
+				if (canRecycleNow()) {
+					existing.disposed = true;
+					this.#oauth.clearForTransport(existing.sidecar, true);
+					existing.sidecar.dispose();
+					this.#sidecars.delete(key);
+				}
+			} else if (canRecycleNow()) {
+				// Different cwd: recycle cleanly into the scope's own --session-dir (#5).
+				existing.disposed = true;
+				this.#oauth.clearForTransport(existing.sidecar, true);
+				existing.sidecar.dispose();
+				this.#sidecars.delete(key);
 			}
-			// Different cwd or uninitialized scope: recycle cleanly into the scope's own --session-dir (#5).
+		} else if (
+			existing &&
+			(canRecycleNow() ||
+				existing.disposed ||
+				existing.sidecar.status === "exited" ||
+				existing.sidecar.status === "error")
+		) {
 			existing.disposed = true;
-			existing.sidecar.dispose();
-			this.#sidecars.delete(key);
-		} else if (existing) {
-			existing.disposed = true;
+			this.#oauth.clearForTransport(existing.sidecar, true);
 			existing.sidecar.dispose();
 			this.#sidecars.delete(key);
 		}
 		const inflight = isolatedOverride ? undefined : this.#pendingBoots.get(key);
 		if (inflight) {
 			const shared = await inflight.catch(() => null);
-			if (shared && !shared.disposed && shared.sidecar.status === "ready" && shared.cwd === cwd) {
-				const switched = await this.#switchSidecarScope(shared, bot, scope);
-				if (switched) {
+			if (shared && !isolatedOverride && canRecycleNow() && this.#staleSidecarBots.delete(bot.id)) {
+				if (this.#sidecars.get(key) === shared) {
+					shared.disposed = true;
+					this.#oauth.clearForTransport(shared.sidecar, true);
+					shared.sidecar.dispose();
+					this.#sidecars.delete(key);
+				}
+			} else if (shared && !shared.disposed && shared.sidecar.status === "ready") {
+				if (!allowRecycle) {
 					shared.lastUsedAt = Date.now();
 					return shared;
+				}
+				if (shared.cwd === cwd) {
+					const switched = await this.#switchSidecarScope(shared, bot, scope);
+					if (switched) {
+						shared.lastUsedAt = Date.now();
+						return shared;
+					}
 				}
 			}
 		}
@@ -4819,6 +5214,8 @@ export class LocalBotRuntime {
 		};
 
 		let bootStartedAt = Date.now();
+		let quarantinedDuringBoot: { quarantinedSlugs: string[]; message?: string } | null = null;
+		let bootWatchdogChain: Promise<void> = Promise.resolve();
 		let bootPromise: Promise<CachedSidecar> | undefined;
 		bootPromise = (async () => {
 			let slotHeld = false;
@@ -4838,12 +5235,17 @@ export class LocalBotRuntime {
 				const overlayDir = path.join(this.#sessionRoot, bot.id);
 				mkdirSync(overlayDir, { recursive: true });
 				const overlayPath = path.join(overlayDir, "bot-config.yml");
-				await fs.writeFile(overlayPath, buildBotConfigOverlayYaml(bot), "utf8");
+				const persistedThinking = this.#getPersistedThinkingLevel(bot.id);
+				await fs.writeFile(overlayPath, buildBotConfigOverlayYaml(bot, persistedThinking), "utf8");
 				assertBootStillValid();
 
 				const memorySnapshotAt = Date.now();
-				await this.#ensureBrainReady();
-				const brainContext = await this.#brainFs.buildCoreContextBlock().catch(() => "");
+				if (!isolatedOverride && !this.#active.has(bot.id)) this.#staleSidecarBots.delete(bot.id);
+				const isQuarantined = effectiveTrustZone === "quarantined";
+				if (!isQuarantined) {
+					await this.#ensureBrainReady();
+				}
+				const brainContext = isQuarantined ? "" : await this.#brainFs.buildCoreContextBlock().catch(() => "");
 				const memorySummary = this.#store.pinnedMemorySummary(this.#memoryScopes(bot.id, group?.id ?? null), 3_000);
 				const botForPrompt: BotProfile =
 					effectiveTrustZone !== (bot.trustZone ?? "privileged") ? { ...bot, trustZone: effectiveTrustZone } : bot;
@@ -4855,8 +5257,7 @@ export class LocalBotRuntime {
 					bot.approvalMode,
 					this.#store.getWorkspaceSettings().defaultApprovalMode,
 				);
-				const approvalFlag =
-					effectiveTrustZone === "quarantined" ? "always-ask" : sidecarApprovalModeFor(effectivePolicy);
+				const approvalFlag = isQuarantined ? "always-ask" : sidecarApprovalModeFor(effectivePolicy);
 
 				const fresh = isEphemeral || isolatedOverride || (scope === "chat" && this.#freshSessionBots.has(bot.id));
 
@@ -4884,7 +5285,9 @@ export class LocalBotRuntime {
 				if (!fresh) flags.push("--continue");
 				if (bot.model.trim()) flags.push("--model", bot.model.trim());
 
-				const refKeys = await this.#selfExtend.getReferencedVaultEnvKeys().catch(() => [] as string[]);
+				const refKeys = isQuarantined
+					? []
+					: await this.#selfExtend.getReferencedVaultEnvKeys().catch(() => [] as string[]);
 				const resolvedVaultEnv =
 					refKeys.length > 0 ? await this.#secretVault.getSecretValues(refKeys).catch(() => ({})) : undefined;
 				const extraEnv =
@@ -4892,7 +5295,9 @@ export class LocalBotRuntime {
 
 				assertBootStillValid();
 				bootStartedAt = Date.now();
+				const injectedEnvKeys = new Set(Object.keys(extraEnv ?? {}));
 				sidecar = this.#createSidecar({ cwd, fresh, flags, ...(extraEnv ? { extraEnv } : {}) });
+				this.#sidecarInjectedEnvKeys.set(sidecar, injectedEnvKeys);
 				this.#bootingSidecars.add(sidecar);
 				// Capture sidecar stderr diagnostics to batched persistent bot_logs + coalesced live log events (OBS-2).
 				sidecar.on("stderr", (chunk: string) => {
@@ -4929,6 +5334,37 @@ export class LocalBotRuntime {
 						clearTimeout(timer);
 						sidecar?.off("status", onStatus as never);
 						ready.resolve();
+					} else if (payload.status === "restarting") {
+						// SidecarManager swallows up to 3 internal auto-restarts before emitting terminal "error".
+						// Record EACH unexpected boot crash with the self-extend watchdog so broken forged extensions
+						// quarantine immediately at threshold 2 instead of suffering 4-8 crash cycles.
+						const reason = payload.message ?? "Bot process crashed during boot.";
+						const cancelledOrStale =
+							this.#disposed ||
+							isCancelled?.() ||
+							(this.#bootGenerations.get(bot.id) ?? 0) !== bootGen ||
+							!this.#store.getBot(bot.id);
+						if (!cancelledOrStale) {
+							const wdPromise = this.#selfExtend
+								.recordSidecarBootResult(false, reason, bootStartedAt)
+								.catch(() => ({
+									quarantinedSlugs: [] as string[],
+									message: undefined as string | undefined,
+								}));
+							bootWatchdogChain = bootWatchdogChain.then(async () => {
+								const wd = await wdPromise;
+								if (wd.quarantinedSlugs.length > 0) {
+									quarantinedDuringBoot = wd;
+									if (!settled) {
+										settled = true;
+										clearTimeout(timer);
+										sidecar?.off("status", onStatus as never);
+										sidecar?.dispose();
+										ready.reject(new Error(wd.message ?? reason));
+									}
+								}
+							});
+						}
 					} else if (payload.status === "error" || payload.status === "exited") {
 						settled = true;
 						clearTimeout(timer);
@@ -4958,6 +5394,12 @@ export class LocalBotRuntime {
 					throw new Error(setToolsRes.error ?? "Failed to register bot host tools.");
 				}
 				assertBootStillValid();
+				if (persistedThinking) {
+					await client
+						.command({ type: "set_thinking_level", level: persistedThinking as ThinkingLevel | "auto" }, 15_000)
+						.catch(() => null);
+					assertBootStillValid();
+				}
 				if (scope === "chat" && !isolatedOverride) this.#freshSessionBots.delete(bot.id);
 
 				const scopeSessions = new Map<string, string>();
@@ -4989,6 +5431,7 @@ export class LocalBotRuntime {
 					lastUsedAt: Date.now(),
 					lastInjectedMemoryAt: memorySnapshotAt,
 					injectedScopes: new Set(group ? ["bot", `group:${group.id}`] : ["bot"]),
+					injectedEnvKeys,
 					disposed: false,
 				};
 				if (isolatedOverride) {
@@ -4999,13 +5442,19 @@ export class LocalBotRuntime {
 					currentExisting &&
 					!currentExisting.disposed &&
 					currentExisting.sidecar.status === "ready" &&
-					currentExisting.cwd === cwd
+					currentExisting.cwd === cwd &&
+					(!this.#staleSidecarBots.has(bot.id) || !canRecycleNow())
 				) {
 					cached.disposed = true;
 					sidecar.dispose();
 					return currentExisting;
 				}
 				if (currentExisting && currentExisting !== cached) {
+					if (!canRecycleNow() && !currentExisting.disposed) {
+						cached.disposed = true;
+						sidecar.dispose();
+						return currentExisting;
+					}
 					currentExisting.disposed = true;
 					currentExisting.sidecar.dispose();
 				}
@@ -5042,6 +5491,7 @@ export class LocalBotRuntime {
 		try {
 			return await bootPromise;
 		} catch (error) {
+			await bootWatchdogChain;
 			const cancelledOrDisposed =
 				this.#disposed ||
 				isCancelled?.() ||
@@ -5049,9 +5499,11 @@ export class LocalBotRuntime {
 				!this.#store.getBot(bot.id);
 			if (!cancelledOrDisposed) {
 				const errMsg = error instanceof Error ? error.message : String(error);
-				const wd = await this.#selfExtend
-					.recordSidecarBootResult(false, errMsg, bootStartedAt)
-					.catch(() => ({ quarantinedSlugs: [] as string[], message: undefined as string | undefined }));
+				const wd =
+					quarantinedDuringBoot ??
+					(await this.#selfExtend
+						.recordSidecarBootResult(false, errMsg, bootStartedAt)
+						.catch(() => ({ quarantinedSlugs: [] as string[], message: undefined as string | undefined })));
 				if (wd.quarantinedSlugs.length > 0) {
 					const detail =
 						wd.message ??
@@ -5660,6 +6112,41 @@ export class LocalBotRuntime {
 		};
 
 		let liveSidecarForMode: LocalBotSidecar | null = null;
+		this.#bootCancelers.set(queued.run.id, cancelActive);
+		const bootRace = this.#getSidecar(
+			bot,
+			group,
+			scope,
+			() => aborted || this.#cancelledRuns.has(queued.run.id),
+			fn => {
+				cancelBootWait = fn;
+			},
+			{
+				cwdOverride: speculativeWt?.worktreePath ?? queued.cwdOverride ?? null,
+				trustZoneOverride: queued.trustZoneOverride ?? null,
+				allowRecycle: true,
+			},
+		);
+		void bootRace.then(
+			cachedBoot => {
+				if (aborted && isRoutine && !this.#running.has(bot.id) && this.#sidecars.get(bot.id) === cachedBoot) {
+					this.#sidecars.delete(bot.id);
+					cachedBoot.disposed = true;
+					cachedBoot.sidecar.dispose();
+				}
+			},
+			() => {},
+		);
+		let cached: CachedSidecar;
+		try {
+			cached = (await Promise.race([bootRace, done.promise])) as CachedSidecar;
+		} finally {
+			if (this.#bootCancelers.get(queued.run.id) === cancelActive) {
+				this.#bootCancelers.delete(queued.run.id);
+			}
+		}
+		if (aborted) throw new Error("Run cancelled.");
+
 		this.#active.set(bot.id, {
 			runId: queued.run.id,
 			groupId: queued.groupId,
@@ -5674,32 +6161,6 @@ export class LocalBotRuntime {
 				}
 			},
 		});
-
-		const bootRace = this.#getSidecar(
-			bot,
-			group,
-			scope,
-			() => aborted || this.#cancelledRuns.has(queued.run.id),
-			fn => {
-				cancelBootWait = fn;
-			},
-			{
-				cwdOverride: speculativeWt?.worktreePath ?? queued.cwdOverride ?? null,
-				trustZoneOverride: queued.trustZoneOverride ?? null,
-			},
-		);
-		void bootRace.then(
-			cachedBoot => {
-				if (aborted && isRoutine && !this.#running.has(bot.id) && this.#sidecars.get(bot.id) === cachedBoot) {
-					this.#sidecars.delete(bot.id);
-					cachedBoot.disposed = true;
-					cachedBoot.sidecar.dispose();
-				}
-			},
-			() => {},
-		);
-		const cached = (await Promise.race([bootRace, done.promise])) as CachedSidecar;
-		if (aborted) throw new Error("Run cancelled.");
 
 		const sidecar = cached.sidecar;
 		liveSidecarForMode = sidecar;
@@ -5728,6 +6189,11 @@ export class LocalBotRuntime {
 		let heldDraftText: string | null = null;
 		let pendingSilentRoutineText: string | null = null;
 		let advisorRound = 0;
+		let inEscalatedAdvisorLoop = false;
+		let lastNonEmptyLoopDraft: string | null = null;
+		const getLastNonEmptyLoopDraft = (): string => lastNonEmptyLoopDraft?.trim() ?? "";
+		let resetDraftOnNextLoopTurn = false;
+		let loopIterationSeq = 0;
 		let replaceNextStreamDelta = false;
 		let pendingStreamSeparator = false;
 		let streamedAnyDeltaInPass = false;
@@ -5869,8 +6335,37 @@ export class LocalBotRuntime {
 			if (settled || aborted) return;
 			if (awaitingSessionSettled) {
 				awaitingSessionSettled = false;
-				finish(finalAssistantText || pendingSettledResult || streamedText.trim());
+				const settledText = inEscalatedAdvisorLoop
+					? finalAssistantText || lastNonEmptyLoopDraft || pendingSettledResult || streamedText.trim()
+					: finalAssistantText || pendingSettledResult || streamedText.trim();
+				finish(settledText);
 			}
+		};
+
+		let stoppedGoalForHeartbeatNoop = false;
+		const stopGoalForHeartbeatNoop = () => {
+			if (stoppedGoalForHeartbeatNoop || !activeModeFlags.goalActive) return;
+			stoppedGoalForHeartbeatNoop = true;
+			activeModeFlags = { ...activeModeFlags, goalActive: false };
+			void (async () => {
+				await client
+					.command(
+						{
+							type: "set_setting",
+							path: "goal.continuationModes",
+							value: ["interactive"],
+							scope: "runtime",
+						},
+						15_000,
+					)
+					.catch(() => null);
+				const dropRes = await client
+					.command({ type: "goal", op: "drop" } as unknown as RpcCommand, 15_000)
+					.catch(() => null);
+				if (!dropRes?.success) {
+					await client.command({ type: "set_goal", action: "drop" }, 15_000).catch(() => null);
+				}
+			})();
 		};
 
 		abortSidecar = () => {
@@ -5914,7 +6409,39 @@ export class LocalBotRuntime {
 					});
 				}
 			};
+			const resetEscalatedLoopDraftForNextIteration = () => {
+				if (heldDraftText?.trim()) {
+					lastNonEmptyLoopDraft = heldDraftText;
+				} else if (finalAssistantText.trim()) {
+					lastNonEmptyLoopDraft = finalAssistantText;
+				}
+				heldDraftText = null;
+				finalAssistantText = "";
+				streamedText = "";
+				replaceNextStreamDelta = true;
+				pendingStreamSeparator = false;
+				streamedAnyDeltaInPass = false;
+				resetDraftOnNextLoopTurn = false;
+				loopIterationSeq += 1;
+			};
 			for (const event of events) {
+				if (
+					event.type === "agent_start" &&
+					inEscalatedAdvisorLoop &&
+					(resetDraftOnNextLoopTurn || awaitingSessionSettled)
+				) {
+					resetEscalatedLoopDraftForNextIteration();
+				}
+				if (
+					event.type === "loop_updated" &&
+					inEscalatedAdvisorLoop &&
+					event.loop !== null &&
+					(Boolean(heldDraftText?.trim()) || Boolean(finalAssistantText.trim()) || awaitingSessionSettled)
+				) {
+					if (heldDraftText?.trim()) lastNonEmptyLoopDraft = heldDraftText;
+					else if (finalAssistantText.trim()) lastNonEmptyLoopDraft = finalAssistantText;
+					resetDraftOnNextLoopTurn = true;
+				}
 				if (
 					event.type === "goal_updated" ||
 					event.type === "loop_updated" ||
@@ -5935,6 +6462,9 @@ export class LocalBotRuntime {
 					event.assistantMessageEvent.type === "text_delta" &&
 					typeof event.assistantMessageEvent.delta === "string"
 				) {
+					if (inEscalatedAdvisorLoop && resetDraftOnNextLoopTurn) {
+						resetEscalatedLoopDraftForNextIteration();
+					}
 					streamedText += event.assistantMessageEvent.delta;
 					batchedDelta += event.assistantMessageEvent.delta;
 				} else if (event.type === "message_update" && event.assistantMessageEvent.type === "thinking_end") {
@@ -5978,8 +6508,11 @@ export class LocalBotRuntime {
 					if (stopReason === "error" || stopReason === "aborted") {
 						continue;
 					}
+					if (inEscalatedAdvisorLoop && resetDraftOnNextLoopTurn) {
+						resetEscalatedLoopDraftForNextIteration();
+					}
 					const text = textFromMessage(event.message);
-					const dedupKey = event.messageId ?? `${queued.run.id}:${advisorRound}:${text}`;
+					const dedupKey = event.messageId ?? `${queued.run.id}:${advisorRound}:${loopIterationSeq}:${text}`;
 					if (text && !isTrivialToolPreamble(event.message, text) && !completedKeys.has(dedupKey)) {
 						completedKeys.add(dedupKey);
 						lastAutoRetryFailure = null;
@@ -5988,7 +6521,11 @@ export class LocalBotRuntime {
 							// during silent background routines; only evaluate the final non-tool-call turn at run end.
 							if (!messageHasToolCall(event.message)) {
 								finalAssistantText = text;
-								pendingSilentRoutineText = isHeartbeatNoopReply(text) || isPassReply(text) ? null : text;
+								const isHeartbeatNoop = isHeartbeatNoopReply(text);
+								pendingSilentRoutineText = isHeartbeatNoop || isPassReply(text) ? null : text;
+								if (isHeartbeatNoop) {
+									stopGoalForHeartbeatNoop();
+								}
 							}
 						} else if (!queued.groupId) {
 							if (holdDraftForAdvisor) {
@@ -6127,6 +6664,15 @@ export class LocalBotRuntime {
 						outputPreview: preview,
 						groupId: queued.groupId,
 					});
+				} else if (event.type === "agent_end") {
+					if (inEscalatedAdvisorLoop) {
+						if (heldDraftText?.trim()) lastNonEmptyLoopDraft = heldDraftText;
+						else if (finalAssistantText.trim()) lastNonEmptyLoopDraft = finalAssistantText;
+						resetDraftOnNextLoopTurn = true;
+					}
+					if (queued.suppressNoop === true && isHeartbeatNoopReply(finalAssistantText)) {
+						stopGoalForHeartbeatNoop();
+					}
 				}
 			}
 			flushDelta();
@@ -6283,7 +6829,7 @@ export class LocalBotRuntime {
 				const taintedBlocked =
 					taintLevel !== "none" &&
 					isTaintedActionBlocked(toolNameForCheck, parsedArgsForCheck, taintLevel, { workDir: activeWorkDir });
-				this.#deferActionToInbox({
+				const deferred = this.#deferActionToInbox({
 					bot: latestBot,
 					runId: queued.run.id,
 					title,
@@ -6295,6 +6841,56 @@ export class LocalBotRuntime {
 					isBackground: isRoutine,
 					urgent: risk.reasonCode === "soul_modification",
 				});
+				if (queued.isCompanionInvoke) {
+					const shortId = deferred.id.slice(0, 8);
+					const summary = (body || title || toolNameForCheck || "action")
+						.replace(/\s+/g, " ")
+						.trim()
+						.slice(0, 200);
+					const notice = `Approval required on local machine for ${toolNameForCheck || title || "tool"}: ${summary}. Deferred confirmation #${shortId} created — please ask the user to approve before retrying.`;
+					queued.companionDeferredNotices ??= [];
+					queued.companionDeferredNotices.push(notice);
+				}
+				if (isConfirmApproval) {
+					sidecar.sendSideChannel({
+						type: "extension_ui_response",
+						id: request.id,
+						confirmed: false,
+					});
+				} else {
+					sidecar.sendSideChannel({
+						type: "extension_ui_response",
+						id: request.id,
+						value: resolveApprovalChoice(options, false),
+					});
+				}
+				return;
+			}
+			// Remote Companion invoke has no visible interactive local modal; never hang 600s
+			// (which silently times out remote Chief at 180s). Immediately enqueue a persisted
+			// DeferredApproval and deny the live tool call with an actionable confirmation ID.
+			if (queued.isCompanionInvoke) {
+				const taintedBlocked =
+					taintLevel !== "none" &&
+					isTaintedActionBlocked(toolNameForCheck, parsedArgsForCheck, taintLevel, { workDir: activeWorkDir });
+				const deferred = this.#deferActionToInbox({
+					bot: latestBot,
+					runId: queued.run.id,
+					title,
+					actionSummary: body || title,
+					toolName: toolNameForCheck || "tool",
+					args: parsedArgsForCheck,
+					riskCategory: taintedBlocked ? "tainted_capability" : (risk.reasonCode ?? "high_risk"),
+					tainted: taintLevel === "external_untrusted",
+					isBackground: false,
+					urgent: true,
+				});
+				const shortId = deferred.id.slice(0, 8);
+				const summary = (body || title || toolNameForCheck || "action").replace(/\s+/g, " ").trim().slice(0, 200);
+				const notice = `Approval required on local machine for ${toolNameForCheck || title || "tool"}: ${summary}. Deferred confirmation #${shortId} created — please ask the user to approve before retrying.`;
+				queued.companionDeferredNotices ??= [];
+				queued.companionDeferredNotices.push(notice);
+				this.#recordLog(bot.id, "info", notice, queued.run.id);
 				if (isConfirmApproval) {
 					sidecar.sendSideChannel({
 						type: "extension_ui_response",
@@ -6333,9 +6929,33 @@ export class LocalBotRuntime {
 				timeoutSec * 1000,
 			);
 			approvalTimer.unref();
-			this.#approvalWaiters.set(approval.id, { resolve: waiter.resolve, timer: approvalTimer });
+			this.#approvalWaiters.set(approval.id, {
+				resolve: waiter.resolve,
+				timer: approvalTimer,
+				...(queued.originChannel ? { originChannel: queued.originChannel } : {}),
+			});
 			pauseRunTimeout();
 			this.#emit({ type: "approval.requested", approval });
+			if (queued.originChannel) {
+				void this.#channelManager
+					.dispatchApproval(
+						{
+							approvalId: `live:${approval.id}`,
+							botName: latestBot.name,
+							title: approval.title,
+							actionSummary: approval.body || approval.title,
+							riskCategory: approval.riskReason ?? "high_risk",
+							tainted: taintLevel === "external_untrusted",
+							...(speculativeWt?.branch ? { speculativeBranch: speculativeWt.branch } : {}),
+						},
+						{
+							channelId: queued.originChannel.channelId,
+							chatId: queued.originChannel.chatId,
+							urgent: true,
+						},
+					)
+					.catch(() => undefined);
+			}
 			void waiter.promise.then(resolution => {
 				if (settled || aborted || cached.disposed) return;
 				resumeRunTimeout();
@@ -6418,13 +7038,24 @@ export class LocalBotRuntime {
 						finish(undefined, new BotRunError(lastAutoRetryFailure, { retryable: false, status: "error" }));
 						return;
 					}
+					const heartbeatNoopDone = queued.suppressNoop === true && isHeartbeatNoopReply(finalAssistantText);
+					if (heartbeatNoopDone) {
+						stopGoalForHeartbeatNoop();
+					}
 					const modeRequiresSettle =
 						activeModeFlags.goalActive || activeModeFlags.loopActive || activeModeFlags.advisorActive;
 					const needsSessionSettled =
-						frame.sessionSettled === false || (frame.sessionSettled === undefined && modeRequiresSettle);
+						!heartbeatNoopDone &&
+						!stoppedGoalForHeartbeatNoop &&
+						(frame.sessionSettled === false || (frame.sessionSettled === undefined && modeRequiresSettle));
 					if (needsSessionSettled) {
 						awaitingSessionSettled = true;
 						pendingSettledResult = finalAssistantText;
+						if (inEscalatedAdvisorLoop) {
+							if (heldDraftText?.trim()) lastNonEmptyLoopDraft = heldDraftText;
+							else if (finalAssistantText.trim()) lastNonEmptyLoopDraft = finalAssistantText;
+							resetDraftOnNextLoopTurn = true;
+						}
 						return;
 					}
 					finish(finalAssistantText);
@@ -6485,12 +7116,7 @@ export class LocalBotRuntime {
 							previousModel = { provider: modelObj.provider, modelId: modelObj.id };
 						}
 					}
-					const setModelCmd: RpcCommand = {
-						type: "set_model",
-						provider: parsedOverride.provider,
-						modelId: parsedOverride.modelId,
-					};
-					await client.command(setModelCmd, timeoutForCommand(setModelCmd) ?? 30_000).catch(() => null);
+					await this.#applyModelOnLocalSidecar(client, bot.id, parsedOverride.provider, parsedOverride.modelId);
 					appliedModelOverride = true;
 				}
 			}
@@ -6519,44 +7145,58 @@ export class LocalBotRuntime {
 			let situationalBlock = "";
 			if (execSettings.enabled || bot.autonomyTrack === "executive") {
 				const briefNow = Date.now();
+				const isQuarantined = effectiveTrustZone === "quarantined";
+				const scopeBotIdForBrief = bot.isMain ? undefined : bot.id;
 				this.#store.decayExpiredThoughts(briefNow);
-				const overdueLoops = this.#store.dueOpenLoops(briefNow, bot.id, 5);
-				const activeLoops = this.#store.listOpenLoops({ botId: bot.id, status: "active", limit: 5 });
+				const overdueLoops = this.#store.dueOpenLoops(briefNow, scopeBotIdForBrief, 5);
+				const activeLoops = this.#store.listOpenLoops({
+					...(scopeBotIdForBrief ? { botId: scopeBotIdForBrief } : {}),
+					status: "active",
+					limit: 5,
+				});
 				const pendingThoughts = this.#store
-					.listThoughts({ botId: bot.id, status: "pending", limit: 5 })
+					.listThoughts({
+						...(scopeBotIdForBrief ? { botId: scopeBotIdForBrief } : {}),
+						status: "pending",
+						limit: 5,
+					})
 					.map(t => ({ content: t.thought, category: t.category, salience: t.salience }));
-				const recentBriefings = this.#store.listBriefings({ botId: bot.id, limit: 5 });
-				const pendingDeferredCount = this.#store.listDeferredApprovals({
-					botId: bot.id,
+				const recentBriefings = this.#store.listBriefings({
+					...(scopeBotIdForBrief ? { botId: scopeBotIdForBrief } : {}),
+					limit: 5,
+				});
+				const pendingDeferredList = this.#store.listDeferredApprovals({
+					...(scopeBotIdForBrief ? { botId: scopeBotIdForBrief } : {}),
 					status: "pending",
 					limit: 50,
-				}).length;
-				const pendingHumanRequests = this.#store.listHumanRequests({
-					...(bot.isMain ? {} : { botId: bot.id }),
-					status: "pending",
-					limit: 10,
 				});
+				const pendingHumanRequests = isQuarantined
+					? []
+					: this.#store.listHumanRequests({
+							...(bot.isMain ? {} : { botId: bot.id }),
+							status: "pending",
+							limit: 10,
+						});
 				const evolutionBotId = bot.isMain ? bot.id : (this.#store.listBots().find(b => b.isMain)?.id ?? bot.id);
-				const recentEvolutions =
-					effectiveTrustZone === "quarantined"
-						? []
-						: this.#store.listEvolutionEntries({ botId: evolutionBotId, limit: 8 });
+				const recentEvolutions = isQuarantined
+					? []
+					: this.#store.listEvolutionEntries({ botId: evolutionBotId, limit: 8 });
 				const weights = this.#store.computeTopicWeights({
 					now: briefNow,
 					baseline: execSettings.salienceThreshold,
 				});
 				const [sleepPrecomputeSnippet, memoryMcpStatus, vaultSecrets, managedExtensions] = await Promise.all([
-					this.#readSleepPrecomputeSnippet(),
+					isQuarantined ? Promise.resolve("") : this.#readSleepPrecomputeSnippet(),
 					this.#discoverMemoryMcpServers(sidecar),
-					this.#secretVault.listSecrets().catch(() => []),
-					this.#selfExtend.listManaged().catch(() => []),
+					isQuarantined ? Promise.resolve([]) : this.#secretVault.listSecrets().catch(() => []),
+					isQuarantined ? Promise.resolve([]) : this.#selfExtend.listManaged().catch(() => []),
 				]);
-				const vaultSecretNames = vaultSecrets.map(s => s.keyName);
-				const runningServices = this.#botLab.listServices();
+				const vaultSecretNames = isQuarantined ? [] : vaultSecrets.map(s => s.keyName);
+				const runningServices = isQuarantined ? [] : this.#botLab.listServices();
+				const allBotsForBrief = this.#store.listBots();
+				const botNameByIdForBrief = new Map(allBotsForBrief.map(b => [b.id, b.name]));
 				const activeGroupsForBrief = bot.isMain
 					? (() => {
-							const allBotsForBrief = this.#store.listBots();
-							const botNameByIdForBrief = new Map(allBotsForBrief.map(b => [b.id, b.name]));
 							const targetSummariesForBrief = this.#store.listTargetSummaries();
 							return this.#store
 								.listGroups()
@@ -6619,7 +7259,18 @@ export class LocalBotRuntime {
 								},
 							}
 						: {}),
-					pendingDeferredApprovals: pendingDeferredCount,
+					pendingDeferredApprovals: pendingDeferredList.length,
+					...(pendingDeferredList.length > 0
+						? {
+								pendingDeferredApprovalItems: pendingDeferredList.slice(0, 10).map(item => ({
+									id: item.id,
+									title: item.title,
+									toolName: item.toolName,
+									speculativeBranch: item.speculativeBranch ?? null,
+									botName: botNameByIdForBrief.get(item.botId) ?? null,
+								})),
+							}
+						: {}),
 					...(pendingHumanRequests.length > 0
 						? {
 								pendingHumanRequests: pendingHumanRequests.map(req => ({
@@ -6651,7 +7302,7 @@ export class LocalBotRuntime {
 								})),
 							}
 						: {}),
-					...(this.#hostSourceRepo ? { hostSourceRepo: this.#hostSourceRepo } : {}),
+					...(!isQuarantined && this.#hostSourceRepo ? { hostSourceRepo: this.#hostSourceRepo } : {}),
 					...(recentEvolutions.length > 0
 						? {
 								recentEvolutions: recentEvolutions.map(ev => ({
@@ -6827,6 +7478,10 @@ export class LocalBotRuntime {
 						}
 
 						advisorRound = round;
+						inEscalatedAdvisorLoop = escalatedLoopThisRound;
+						lastNonEmptyLoopDraft = null;
+						resetDraftOnNextLoopTurn = false;
+						loopIterationSeq = 0;
 						streamedText = "";
 						finalAssistantText = "";
 						heldDraftText = null;
@@ -6840,9 +7495,11 @@ export class LocalBotRuntime {
 						const refinePromise = startPassWaiter();
 						const steerMessage = buildShadowAdvisorRefinementPrompt(verdict, round, liveMaxRounds);
 						promptId = client.fire({ type: "prompt", message: steerMessage });
-						const refinedText = await Promise.race([refinePromise, done.promise]);
+						const refinedTextRaw = await Promise.race([refinePromise, done.promise]);
 						if (fatalRunError) throw fatalRunError;
-						if (refinedText.trim()) {
+						const refinedText =
+							refinedTextRaw.trim() || (inEscalatedAdvisorLoop ? getLastNonEmptyLoopDraft() : "");
+						if (refinedText) {
 							lastGoodDraft = refinedText;
 							heldDraftText = refinedText;
 							result = refinedText;
@@ -6866,6 +7523,9 @@ export class LocalBotRuntime {
 						result = lastGoodDraft;
 						break;
 					} finally {
+						inEscalatedAdvisorLoop = false;
+						lastNonEmptyLoopDraft = null;
+						resetDraftOnNextLoopTurn = false;
 						if (escalatedLoopThisRound && !cached.disposed && sidecar.status === "ready") {
 							activeModeFlags = { ...activeModeFlags, loopActive: false };
 							await client
@@ -6880,6 +7540,16 @@ export class LocalBotRuntime {
 			}
 
 			if (fatalRunError) throw fatalRunError;
+			if (
+				queued.isCompanionInvoke &&
+				queued.companionDeferredNotices &&
+				queued.companionDeferredNotices.length > 0
+			) {
+				const missingNotices = queued.companionDeferredNotices.filter(notice => !result.includes(notice));
+				if (missingNotices.length > 0) {
+					result = result.trim() ? `${result.trim()}\n\n${missingNotices.join("\n")}` : missingNotices.join("\n");
+				}
+			}
 			if (!aborted && !settled) {
 				if (!heldDraftText && lastGoodDraft && holdDraftForAdvisor) {
 					heldDraftText = lastGoodDraft;
@@ -6945,6 +7615,9 @@ export class LocalBotRuntime {
 		const args = request.arguments ?? {};
 		const effectiveTrustZone: BotTrustZone = queued.trustZoneOverride ?? bot.trustZone ?? "privileged";
 		if (effectiveTrustZone === "quarantined") {
+			if (request.toolName === "brain_read" || request.toolName === "brain_history") {
+				throw new Error("Quarantined bots cannot access Chief's BrainFS.");
+			}
 			const allowedNames = new Set(
 				filterToolsForTrustZone(botHostToolDefinitions(Boolean(bot.isMain)), "quarantined").map(t => t.name),
 			);
@@ -7182,30 +7855,27 @@ export class LocalBotRuntime {
 			}
 			case "bot_remember": {
 				const text = typeof args.text === "string" ? args.text : "";
-				const rawScope = typeof args.scope === "string" ? args.scope : "";
-				const scope: BotMemoryScope =
-					rawScope === "user" || rawScope === "team" || rawScope === "group" || rawScope === "bot"
-						? rawScope
-						: queued.groupId
-							? "group"
-							: "bot";
-				const scopeId =
-					scope === "user" || scope === "team"
+				const rawScope = typeof args.scope === "string" ? args.scope.trim() : "";
+				const hasExplicitScope =
+					rawScope === "user" || rawScope === "team" || rawScope === "group" || rawScope === "bot";
+				const defaultScope: BotMemoryScope = hasExplicitScope ? rawScope : queued.groupId ? "group" : "bot";
+				const defaultScopeId =
+					defaultScope === "user" || defaultScope === "team"
 						? "global"
-						: scope === "group"
+						: defaultScope === "group"
 							? (queued.groupId ?? bot.id)
 							: bot.id;
-				const rawKind = typeof args.kind === "string" ? args.kind : "";
-				const kind: BotMemoryKind =
+				const rawKind = typeof args.kind === "string" ? args.kind.trim() : "";
+				const hasExplicitKind =
 					rawKind === "fact" ||
 					rawKind === "preference" ||
 					rawKind === "procedure" ||
 					rawKind === "decision" ||
-					rawKind === "note"
-						? rawKind
-						: "fact";
-				const pinned = args.pinned === true;
-				const supersedesId =
+					rawKind === "note";
+				const defaultKind: BotMemoryKind = hasExplicitKind ? rawKind : "fact";
+				const hasExplicitPinned = typeof args.pinned === "boolean";
+				const defaultPinned = args.pinned === true;
+				const rawSupersedesId =
 					typeof args.supersedes_id === "string" && args.supersedes_id.trim()
 						? args.supersedes_id.trim()
 						: undefined;
@@ -7220,21 +7890,45 @@ export class LocalBotRuntime {
 				const keywords = Array.isArray(args.keywords)
 					? args.keywords.filter((k): k is string => typeof k === "string" && k.trim().length > 0)
 					: undefined;
-				const links = Array.isArray(args.links)
-					? args.links.filter((l): l is string => typeof l === "string" && l.trim().length > 0)
+				const rawLinks = Array.isArray(args.links)
+					? args.links.filter((l): l is string => typeof l === "string" && l.trim().length > 0).map(l => l.trim())
 					: undefined;
 				const trustLevel =
 					taintLevel === "external_untrusted" || effectiveTrustZone === "quarantined"
 						? "untrusted_external"
 						: "trusted_local";
 
-				if (supersedesId) {
-					const superseded = this.#store.supersedeMemoryItem(supersedesId, {
-						scope,
-						scopeId,
+				let cachedMemoriesForPrefix: BotMemoryItem[] | null = null;
+				const loadMemoriesForPrefix = () => {
+					if (!cachedMemoriesForPrefix) {
+						cachedMemoriesForPrefix = this.#store.listMemories({ limit: 500, includeInvalidated: true });
+					}
+					return cachedMemoriesForPrefix;
+				};
+				const resolvedLinks = rawLinks?.map(linkRef => {
+					const exact = this.#store.getMemoryItem(linkRef);
+					if (exact) return exact.id;
+					const prefixed = this.#resolveUniquePrefixId(linkRef, loadMemoriesForPrefix(), "memory");
+					return prefixed?.id ?? linkRef;
+				});
+
+				if (rawSupersedesId) {
+					const supersededTarget =
+						this.#store.getMemoryItem(rawSupersedesId) ??
+						this.#resolveUniquePrefixId(rawSupersedesId, loadMemoriesForPrefix(), "memory");
+					if (!supersededTarget) {
+						throw new Error(`Memory "${rawSupersedesId}" not found.`);
+					}
+					const effectiveScope: BotMemoryScope = hasExplicitScope ? defaultScope : supersededTarget.scope;
+					const effectiveScopeId = hasExplicitScope ? defaultScopeId : supersededTarget.scopeId;
+					const effectiveKind: BotMemoryKind = hasExplicitKind ? defaultKind : supersededTarget.kind;
+					const effectivePinned = hasExplicitPinned ? defaultPinned : supersededTarget.pinned;
+					const superseded = this.#store.supersedeMemoryItem(supersededTarget.id, {
+						scope: effectiveScope,
+						scopeId: effectiveScopeId,
 						content: text,
-						kind,
-						pinned,
+						kind: effectiveKind,
+						pinned: effectivePinned,
 						author: bot.name,
 						sourceRunId: queued.run.id,
 						sourceKind,
@@ -7242,14 +7936,18 @@ export class LocalBotRuntime {
 						trustLevel,
 						confidence,
 						keywords,
-						links,
+						links: resolvedLinks,
 					});
-					if (links) {
-						for (const linkId of links) {
+					if (resolvedLinks) {
+						for (const linkId of resolvedLinks) {
 							this.#store.linkMemories(superseded.newItem.id, linkId);
 						}
 					}
-					const count = this.#store.listMemories({ scope, scopeId, limit: 500 }).length;
+					const count = this.#store.listMemories({
+						scope: superseded.newItem.scope,
+						scopeId: superseded.newItem.scopeId,
+						limit: 500,
+					}).length;
 					this.#emit({
 						type: "memory.updated",
 						botId: bot.id,
@@ -7258,15 +7956,15 @@ export class LocalBotRuntime {
 						scopeId: superseded.newItem.scopeId,
 						revision: superseded.revision,
 					});
-					return `Superseded memory ${supersedesId} with ${superseded.newItem.id} in ${scope} memory.`;
+					return `Superseded memory ${supersededTarget.id} with ${superseded.newItem.id} in ${superseded.newItem.scope} memory.`;
 				}
 
 				const res = this.#store.addMemoryItem({
-					scope,
-					scopeId,
+					scope: defaultScope,
+					scopeId: defaultScopeId,
 					content: text,
-					kind,
-					pinned,
+					kind: defaultKind,
+					pinned: defaultPinned,
 					author: bot.name,
 					sourceRunId: queued.run.id,
 					sourceKind,
@@ -7274,10 +7972,10 @@ export class LocalBotRuntime {
 					trustLevel,
 					confidence,
 					keywords,
-					links,
+					links: resolvedLinks,
 				});
-				if (links) {
-					for (const linkId of links) {
+				if (resolvedLinks) {
+					for (const linkId of resolvedLinks) {
 						this.#store.linkMemories(res.item.id, linkId);
 					}
 				}
@@ -7290,8 +7988,8 @@ export class LocalBotRuntime {
 					revision: res.revision,
 				});
 				return res.deduplicated
-					? `Updated existing ${scope} memory (${res.item.id}).`
-					: `Saved to ${scope} memory (${res.item.id}).`;
+					? `Updated existing ${defaultScope} memory (${res.item.id}).`
+					: `Saved to ${defaultScope} memory (${res.item.id}).`;
 			}
 			case "bot_recall": {
 				const query = typeof args.query === "string" ? args.query : "";
@@ -7443,10 +8141,17 @@ export class LocalBotRuntime {
 					await syncMirror();
 					return JSON.stringify({ loop });
 				}
-				const id = typeof args.id === "string" ? args.id.trim() : "";
-				if (!id) throw new Error(`id is required for open_loop action='${action}'.`);
-				const existing = this.#store.getOpenLoop(id);
-				if (!existing) throw new Error(`Open loop "${id}" not found.`);
+				const rawId = typeof args.id === "string" ? args.id.trim() : "";
+				if (!rawId) throw new Error(`id is required for open_loop action='${action}'.`);
+				const existing =
+					this.#store.getOpenLoop(rawId) ??
+					this.#resolveUniquePrefixId(
+						rawId,
+						this.#store.listOpenLoops({ botId: bot.isMain ? undefined : bot.id, limit: 500 }),
+						"open loop",
+					);
+				if (!existing) throw new Error(`Open loop "${rawId}" not found.`);
+				const id = existing.id;
 				let updated: BotOpenLoop | null = null;
 				if (action === "update") {
 					updated = this.#store.updateOpenLoop(id, {
@@ -7496,8 +8201,27 @@ export class LocalBotRuntime {
 				const action = typeof args.action === "string" ? args.action.trim() : "list";
 				if (action === "list") {
 					this.#store.decayExpiredThoughts();
+					const rawStatus = typeof args.status === "string" ? args.status.trim().toLowerCase() : "";
+					let statusFilter: BotInnerThoughtStatus | undefined;
+					if (!rawStatus) {
+						statusFilter = "pending";
+					} else if (rawStatus === "all") {
+						statusFilter = undefined;
+					} else if (
+						rawStatus === "pending" ||
+						rawStatus === "acted" ||
+						rawStatus === "surfaced" ||
+						rawStatus === "decayed"
+					) {
+						statusFilter = rawStatus;
+					} else {
+						throw new Error(
+							`Invalid inner_thought status "${rawStatus}". Expected pending, acted, surfaced, decayed, or all.`,
+						);
+					}
 					const thoughts = this.#store.listThoughts({
-						botId: bot.id,
+						botId: bot.isMain ? undefined : bot.id,
+						...(statusFilter ? { status: statusFilter } : {}),
 						...(typeof args.category === "string"
 							? { category: args.category.trim() as BotInnerThoughtCategory }
 							: {}),
@@ -7513,6 +8237,18 @@ export class LocalBotRuntime {
 						typeof args.expires_in_hours === "number" && Number.isFinite(args.expires_in_hours)
 							? Math.max(1, Math.min(720, args.expires_in_hours))
 							: 72;
+					const rawLinkedLoopId =
+						typeof args.linked_loop_id === "string" && args.linked_loop_id.trim()
+							? args.linked_loop_id.trim()
+							: null;
+					const resolvedLinkedLoop = rawLinkedLoopId
+						? (this.#store.getOpenLoop(rawLinkedLoopId) ??
+							this.#resolveUniquePrefixId(
+								rawLinkedLoopId,
+								this.#store.listOpenLoops({ botId: bot.isMain ? undefined : bot.id, limit: 500 }),
+								"open loop",
+							))
+						: null;
 					const item = this.#store.recordThought({
 						botId: bot.id,
 						thought: thoughtText,
@@ -7521,21 +8257,30 @@ export class LocalBotRuntime {
 						salience: typeof args.salience === "number" ? args.salience : 0.5,
 						novelty: typeof args.novelty === "number" ? args.novelty : 0.5,
 						interruptCost: typeof args.interrupt_cost === "number" ? args.interrupt_cost : 0.5,
-						linkedLoopId: typeof args.linked_loop_id === "string" ? args.linked_loop_id.trim() || null : null,
+						linkedLoopId: resolvedLinkedLoop?.id ?? rawLinkedLoopId,
 						expiresAt: Date.now() + expiresInHours * 60 * 60_000,
 					});
 					return JSON.stringify({ thought: item });
 				}
-				const id = typeof args.id === "string" ? args.id.trim() : "";
-				if (!id) throw new Error(`id is required for inner_thought action='${action}'.`);
+				const rawId = typeof args.id === "string" ? args.id.trim() : "";
+				if (!rawId) throw new Error(`id is required for inner_thought action='${action}'.`);
 				const statusMap: Record<string, BotInnerThoughtStatus> = {
 					act: "acted",
 					surface: "surfaced",
+					promote: "surfaced",
 					dismiss: "decayed",
 				};
 				const nextStatus = statusMap[action];
 				if (!nextStatus) throw new Error(`Unsupported inner_thought action: "${action}".`);
-				const updated = this.#store.updateThoughtStatus(id, nextStatus);
+				const existingThought =
+					this.#store.getThought(rawId) ??
+					this.#resolveUniquePrefixId(
+						rawId,
+						this.#store.listThoughts({ botId: bot.isMain ? undefined : bot.id, limit: 500 }),
+						"inner thought",
+					);
+				if (!existingThought) throw new Error(`Inner thought "${rawId}" not found.`);
+				const updated = this.#store.updateThoughtStatus(existingThought.id, nextStatus);
 				return JSON.stringify({ thought: updated });
 			}
 			case "deliver_briefing": {
@@ -7606,6 +8351,19 @@ export class LocalBotRuntime {
 					}
 				}
 
+				// Respect quiet hours in-app: downgrade non-urgent routine proactive/digest briefings to silent_log
+				// so they do NOT pop up inline in chat, increment attention badges, or fire desktop/toast alerts,
+				// while preserving the original intended tier for external channels' own quiet-hours queue & morning flush.
+				const externalTier: BotBriefingTier = tier;
+				let quietHoursDeferred = false;
+				if (inQuietHours && !bypassQuietHours && (tier === "proactive" || tier === "digest")) {
+					tier = "silent_log";
+					quietHoursDeferred = true;
+					downgradedReason = downgradedReason
+						? `${downgradedReason}; deferred to quiet hours`
+						: "deferred to quiet hours";
+				}
+
 				const wt = this.#runSpeculativeWorktree.get(queued.run.id);
 				const speculativeBranch =
 					typeof args.speculative_branch === "string" && args.speculative_branch.trim()
@@ -7633,12 +8391,21 @@ export class LocalBotRuntime {
 				const speculativeDiffSummary =
 					explicitDiff ??
 					(storedWt && existsSync(storedWt.worktreePath) ? await this.#collectSpeculativeDiff(storedWt) : null);
-				const openLoopId =
+				const rawOpenLoopId =
 					typeof args.open_loop_id === "string" && args.open_loop_id.trim()
 						? args.open_loop_id.trim()
 						: typeof args.openLoopId === "string" && args.openLoopId.trim()
 							? args.openLoopId.trim()
 							: null;
+				const resolvedOpenLoop = rawOpenLoopId
+					? (this.#store.getOpenLoop(rawOpenLoopId) ??
+						this.#resolveUniquePrefixId(
+							rawOpenLoopId,
+							this.#store.listOpenLoops({ botId: bot.isMain ? undefined : bot.id, limit: 500 }),
+							"open loop",
+						))
+					: null;
+				const openLoopId = resolvedOpenLoop?.id ?? rawOpenLoopId;
 
 				const briefing = this.#store.createBriefing(
 					{
@@ -7673,15 +8440,16 @@ export class LocalBotRuntime {
 					if (updatedLoop) this.#emit({ type: "open_loop.updated", loop: updatedLoop });
 				}
 
-				// Dispatch to configured omnichannel messaging gateways (proactive chat rendering happens natively via briefing.created).
-				if (tier !== "silent_log") {
+				// Dispatch to configured omnichannel messaging gateways using the original intended tier so
+				// ChannelManager's quiet-hours queue & morning flush still deliver after quiet hours end.
+				if (externalTier !== "silent_log") {
 					queued.deliveredBriefing = true;
 					void this.#channelManager
 						.dispatchBriefing(
 							{
 								briefingId: briefing.id,
 								botName: bot.name,
-								tier,
+								tier: externalTier,
 								title: briefing.title,
 								summary: briefing.summary,
 								bodyMd: briefing.bodyMd,
@@ -7693,9 +8461,10 @@ export class LocalBotRuntime {
 				}
 
 				if (
-					args.audio_brief === true ||
-					args.audioBrief === true ||
-					(execSettings.enableVoiceBriefing && tier !== "silent_log")
+					!quietHoursDeferred &&
+					(args.audio_brief === true ||
+						args.audioBrief === true ||
+						(execSettings.enableVoiceBriefing && tier !== "silent_log"))
 				) {
 					void this.generateBriefingAudio(briefing.id).catch(() => {});
 				}
@@ -7711,10 +8480,14 @@ export class LocalBotRuntime {
 					briefingId: briefing.id,
 					tier: briefing.tier,
 					inQuietHours,
+					...(quietHoursDeferred ? { quietHoursDeferred: true, requestedTier: externalTier } : {}),
 					...(downgradedReason ? { downgradedReason } : {}),
 				});
 			}
 			case "brain_read": {
+				if (effectiveTrustZone === "quarantined") {
+					throw new Error("Quarantined bots cannot access Chief's BrainFS.");
+				}
 				await this.#ensureBrainReady();
 				const relPath = typeof args.path === "string" ? args.path.trim() : "";
 				if (args.list === true || !relPath) {
@@ -7818,6 +8591,9 @@ export class LocalBotRuntime {
 				return JSON.stringify({ ok: true, path: writtenPath, commitSha, warnings });
 			}
 			case "brain_history": {
+				if (effectiveTrustZone === "quarantined") {
+					throw new Error("Quarantined bots cannot access Chief's BrainFS.");
+				}
 				await this.#ensureBrainReady();
 				const action = args.action === "diff" ? "diff" : "log";
 				if (action === "diff") {
@@ -8015,7 +8791,13 @@ export class LocalBotRuntime {
 				if (view === "briefings") {
 					const briefingId = typeof args.briefing_id === "string" ? args.briefing_id.trim() : "";
 					if (briefingId) {
-						const item = this.#store.getBriefing(briefingId);
+						const item =
+							this.#store.getBriefing(briefingId) ??
+							this.#resolveUniquePrefixId(
+								briefingId,
+								this.#store.listBriefings({ botId: scopeBotId, limit: 500 }),
+								"briefing",
+							);
 						if (!item) return JSON.stringify({ briefing: null });
 						const { audioBase64: _audio, ...rest } = item;
 						return JSON.stringify({ briefing: rest });
@@ -8044,7 +8826,29 @@ export class LocalBotRuntime {
 				}
 				if (view === "inner_thoughts") {
 					this.#store.decayExpiredThoughts();
-					const thoughts = this.#store.listThoughts({ botId: scopeBotId, limit });
+					const rawStatus = typeof args.status === "string" ? args.status.trim().toLowerCase() : "";
+					let statusFilter: BotInnerThoughtStatus | undefined;
+					if (!rawStatus) {
+						statusFilter = "pending";
+					} else if (rawStatus === "all") {
+						statusFilter = undefined;
+					} else if (
+						rawStatus === "pending" ||
+						rawStatus === "acted" ||
+						rawStatus === "surfaced" ||
+						rawStatus === "decayed"
+					) {
+						statusFilter = rawStatus;
+					} else {
+						throw new Error(
+							`Invalid inner_thoughts status "${rawStatus}". Expected pending, acted, surfaced, decayed, or all.`,
+						);
+					}
+					const thoughts = this.#store.listThoughts({
+						botId: scopeBotId,
+						...(statusFilter ? { status: statusFilter } : {}),
+						limit,
+					});
 					return JSON.stringify({ thoughts });
 				}
 				throw new Error(
@@ -8079,13 +8883,84 @@ export class LocalBotRuntime {
 				const task = typeof args.task === "string" ? args.task.trim() : "";
 				if (!task) throw new Error("task is required for local_bot_invoke.");
 				const botName = typeof args.bot_name === "string" ? args.bot_name.trim() : undefined;
+				const target = this.#resolveCompanionTargetBot(botName);
+				if (target.id === bot.id) {
+					throw new Error(
+						`Cannot invoke self (${bot.name}) via local_bot_invoke because it would deadlock the bot's own run queue. Execute directly with your own tools or specify a different teammate bot.`,
+					);
+				}
+				if (wouldCreateWaitCycle(this.#waitingOnBots, bot.id, target.id)) {
+					throw new Error(
+						`Cannot invoke ${target.name} via local_bot_invoke because ${target.name} is already waiting on ${bot.name} (wait cycle).`,
+					);
+				}
 				const executionMode = parseExecutionModeArg(args.execution_mode);
-				const invoked = await this.invokeForCompanion({
-					botName,
-					prompt: task,
-					...(executionMode ? { executionMode } : {}),
-				});
-				return JSON.stringify(invoked);
+				const rawTimeoutSec =
+					typeof args.timeout_sec === "number" && Number.isFinite(args.timeout_sec)
+						? args.timeout_sec
+						: typeof args.timeoutSec === "number" && Number.isFinite(args.timeoutSec)
+							? args.timeoutSec
+							: undefined;
+				const timeoutMs =
+					rawTimeoutSec !== undefined ? Math.max(5, Math.min(300, rawTimeoutSec)) * 1_000 : undefined;
+				const invokeKey = `local-invoke:${randomUUID()}`;
+				let invokedDone = false;
+				let childRunId: string | null = null;
+				const callerExitPromise = this.#getRunExitPromise(queued.run.id);
+				const onCallerExit = () => {
+					if (invokedDone) return;
+					if (childRunId) {
+						void this.cancelRun(childRunId).catch(() => {});
+					} else {
+						void this.cancelCompanionInvoke(invokeKey).catch(() => {});
+					}
+				};
+				void callerExitPromise.then(onCallerExit);
+				this.#addWaitEdge(bot.id, target.id);
+				runTimer?.pause();
+				try {
+					const callerTaint = this.#getRunTaintLevel(queued.run.id);
+					const invokePromise = this.invokeForCompanion(
+						{
+							botName: target.id,
+							prompt: task,
+							invokeKey,
+							...(executionMode ? { executionMode } : {}),
+							...(timeoutMs !== undefined ? { timeoutMs } : {}),
+						},
+						{
+							isCompanionInvoke: Boolean(queued.isCompanionInvoke),
+							...(queued.originChannel ? { originChannel: queued.originChannel } : {}),
+							...(callerTaint !== "none" ? { tainted: callerTaint } : {}),
+							onRunCreated: id => {
+								childRunId = id;
+								if (runTimer?.isStale() || this.#cancelledRuns.has(queued.run.id)) {
+									void this.cancelRun(id).catch(() => {});
+								}
+							},
+						},
+					);
+					invokePromise.catch(() => {});
+					const invoked = await Promise.race([
+						invokePromise,
+						callerExitPromise.then(() => {
+							onCallerExit();
+							throw new Error("Caller run ended while waiting on local_bot_invoke.");
+						}),
+					]);
+					if (invoked.tainted) {
+						this.#markRunTainted(
+							queued.run.id,
+							`local_bot_invoke:${target.name}:${invoked.runId ?? target.id}`,
+							"external_untrusted",
+						);
+					}
+					return JSON.stringify(invoked);
+				} finally {
+					invokedDone = true;
+					this.#removeWaitEdge(bot.id, target.id);
+					runTimer?.resume();
+				}
 			}
 			case "local_memory_sync": {
 				const status = this.#companionBridge.getStatus();
@@ -9052,6 +9927,8 @@ export class LocalBotRuntime {
 											...(hasUntrustedData
 												? { provenance: `post_to_group:${group.id}:untrusted_history` }
 												: {}),
+											...(queued.isCompanionInvoke ? { isCompanionInvoke: true } : {}),
+											...(queued.originChannel ? { originChannel: queued.originChannel } : {}),
 										},
 									);
 									const reply = (await promise).trim();
@@ -9177,6 +10054,8 @@ export class LocalBotRuntime {
 								ancestors: [...queued.ancestors, target.id],
 								tainted: targetTaint,
 								...(hasUntrustedData ? { provenance: `post_to_group:${group.id}:untrusted_history` } : {}),
+								...(queued.isCompanionInvoke ? { isCompanionInvoke: true } : {}),
+								...(queued.originChannel ? { originChannel: queued.originChannel } : {}),
 							});
 							childRunId = run.id;
 							activeChildRunIds.add(childRunId);
@@ -9372,6 +10251,7 @@ export class LocalBotRuntime {
 						if (typeof args.name === "string" && args.name.trim()) patch.name = args.name.trim();
 						if (typeof args.notice === "string") patch.notice = args.notice;
 						if (args.mode === "admin" || args.mode === "everyone") patch.mode = args.mode;
+						if (typeof args.archived === "boolean") patch.archived = args.archived;
 						if (args.workDir === null) patch.workDir = null;
 						else if (typeof args.workDir === "string") patch.workDir = args.workDir.trim() || null;
 						if (Array.isArray(args.members)) {
@@ -9511,12 +10391,11 @@ export class LocalBotRuntime {
 						});
 					}
 					case "archive": {
+						let concludedSession: BotGroupSession | null = null;
 						const liveController = this.#activeGroupSessions.get(group.id);
 						if (liveController) {
-							if (conclusionSummary) {
-								liveController.conclude(conclusionSummary);
-								this.#activeGroupSessions.delete(group.id);
-							}
+							concludedSession = liveController.conclude(conclusionSummary || null);
+							this.#activeGroupSessions.delete(group.id);
 						} else {
 							const latest =
 								this.#store.getActiveGroupSession(group.id) ??
@@ -9524,21 +10403,30 @@ export class LocalBotRuntime {
 								null;
 							if (latest) {
 								if (latest.status === "running") {
-									const concluded = this.#store.updateGroupSession(latest.id, {
+									concludedSession = this.#store.updateGroupSession(latest.id, {
 										status: "concluded",
 										activeSpeakerIds: [],
 										...(conclusionSummary ? { conclusionSummary } : {}),
 										endedAt: Date.now(),
 									});
-									if (concluded) this.#emit({ type: "group.session.updated", session: concluded });
+									if (concludedSession)
+										this.#emit({ type: "group.session.updated", session: concludedSession });
 								} else if (latest.status === "concluded" && conclusionSummary) {
-									const updatedSummary = this.#store.updateGroupSession(latest.id, { conclusionSummary });
-									if (updatedSummary) this.#emit({ type: "group.session.updated", session: updatedSummary });
+									concludedSession = this.#store.updateGroupSession(latest.id, { conclusionSummary });
+									if (concludedSession)
+										this.#emit({ type: "group.session.updated", session: concludedSession });
+								} else {
+									concludedSession = latest;
 								}
 							}
 						}
 						const updated = this.archiveGroup(group.id, true);
-						return JSON.stringify({ ok: true, action: "archive", group: updated });
+						return JSON.stringify({
+							ok: true,
+							action: "archive",
+							group: updated,
+							...(concludedSession ? { session: concludedSession } : {}),
+						});
 					}
 					case "unarchive": {
 						const updated = this.archiveGroup(group.id, false);
@@ -9831,6 +10719,33 @@ export class LocalBotRuntime {
 					if (res && res.success === false) {
 						throw new Error(res.error ?? `Failed to set thinking_level="${rawThinking}".`);
 					}
+					// Persist across foreground sessions & restarts even when tuned from a background routine/track run.
+					this.#store.setSetting(this.#thinkingLevelSettingKey(bot.id), rawThinking);
+					const overlayDir = path.join(this.#sessionRoot, bot.id);
+					mkdirSync(overlayDir, { recursive: true });
+					await fs
+						.writeFile(
+							path.join(overlayDir, "bot-config.yml"),
+							buildBotConfigOverlayYaml(liveActor, rawThinking),
+							"utf8",
+						)
+						.catch(() => undefined);
+					const cachedFg = this.#sidecars.get(bot.id);
+					if (
+						cachedFg &&
+						!cachedFg.disposed &&
+						cachedFg.sidecar !== targetSidecar &&
+						cachedFg.sidecar.status === "ready" &&
+						cachedFg.sidecar.rpcClient
+					) {
+						await this.#runTrackedSidecarRpc(
+							cachedFg.sidecar,
+							{ type: "set_thinking_level", level: rawThinking as ThinkingLevel | "auto" },
+							15_000,
+						).catch(() => undefined);
+					}
+					const refreshedBot = this.#store.getBot(bot.id) ?? liveActor;
+					this.#emit({ type: "bot.updated", bot: refreshedBot });
 					applied.push("thinking_level");
 				}
 
@@ -9921,20 +10836,47 @@ export class LocalBotRuntime {
 				const liveActor = this.#store.getBot(bot.id) ?? bot;
 				if (!liveActor.isMain) throw new Error("Only Chief can call resolve_confirmation.");
 				const action = typeof args.action === "string" ? args.action.trim() : "";
+				if (action === "list") {
+					const botNameById = new Map(this.#store.listBots().map(b => [b.id, b.name]));
+					const pendingList = this.#store.listDeferredApprovals({ status: "pending", limit: 50 });
+					return JSON.stringify({
+						ok: true,
+						pending: pendingList.map(item => ({
+							id: item.id,
+							shortId: item.id.slice(0, 8),
+							botId: item.botId,
+							botName: botNameById.get(item.botId) ?? null,
+							title: item.title,
+							toolName: item.toolName,
+							actionSummary: item.actionSummary,
+							speculativeBranch: item.speculativeBranch ?? null,
+							createdAt: item.createdAt,
+						})),
+					});
+				}
 				if (action !== "approve" && action !== "reject" && action !== "dismiss") {
 					throw new Error(
-						`Invalid resolve_confirmation action "${action}". Expected approve, reject, or dismiss.`,
+						`Invalid resolve_confirmation action "${action}". Expected list, approve, reject, or dismiss.`,
 					);
 				}
 				const note = typeof args.note === "string" && args.note.trim() ? args.note.trim() : undefined;
 				let targetId = typeof args.id === "string" && args.id.trim() ? args.id.trim() : "";
 				if (targetId) {
 					if (!this.#store.getDeferredApproval(targetId)) {
-						const prefixMatches = this.#store
-							.listDeferredApprovals({ status: "pending", limit: 100 })
-							.filter(item => item.id.startsWith(targetId));
-						if (prefixMatches.length === 1) {
-							targetId = prefixMatches[0]!.id;
+						const pendingMatches = this.#resolveUniquePrefixId(
+							targetId,
+							this.#store.listDeferredApprovals({ status: "pending", limit: 200 }),
+							"confirmation",
+						);
+						if (pendingMatches) {
+							targetId = pendingMatches.id;
+						} else {
+							const anyMatch = this.#resolveUniquePrefixId(
+								targetId,
+								this.#store.listDeferredApprovals({ limit: 200 }),
+								"confirmation",
+							);
+							if (anyMatch) targetId = anyMatch.id;
 						}
 					}
 				} else {
@@ -9943,12 +10885,16 @@ export class LocalBotRuntime {
 						return JSON.stringify({ ok: false, error: "No pending confirmations found." });
 					}
 					if (pending.length > 1) {
+						const botNameById = new Map(this.#store.listBots().map(b => [b.id, b.name]));
 						return JSON.stringify({
 							ok: false,
 							ambiguous: true,
 							message: "Multiple confirmations are pending; specify id to resolve one.",
 							pending: pending.map(p => ({
 								id: p.id,
+								shortId: p.id.slice(0, 8),
+								botId: p.botId,
+								botName: botNameById.get(p.botId) ?? null,
 								title: p.title,
 								toolName: p.toolName,
 								actionSummary: p.actionSummary,
@@ -10033,8 +10979,7 @@ export class LocalBotRuntime {
 				if (rawBriefingId) {
 					briefing =
 						this.#store.getBriefing(rawBriefingId) ??
-						activeBriefings.find(b => b.id.startsWith(rawBriefingId)) ??
-						null;
+						this.#resolveUniquePrefixId(rawBriefingId, activeBriefings, "briefing");
 					if (briefing) {
 						resolvedBranch = briefing.speculativeBranch?.trim() ?? "";
 						stored = resolvedBranch ? this.#loadSpeculativeRecord(resolvedBranch) : null;
@@ -10360,8 +11305,17 @@ export class LocalBotRuntime {
 					case "forge_extension": {
 						const targetSlug = slug || name;
 						const code = typeof args.code === "string" ? args.code : "";
+						const rawEnvKeysInput = args.env_keys !== undefined ? args.env_keys : args.envKeys;
+						const envKeys = Array.isArray(rawEnvKeysInput)
+							? rawEnvKeysInput.filter((item): item is string => typeof item === "string")
+							: undefined;
 						await this.#ensureBrainReady();
-						const res = await this.#selfExtend.forgeExtension({ slug: targetSlug, code, description });
+						const res = await this.#selfExtend.forgeExtension({
+							slug: targetSlug,
+							code,
+							description,
+							...(envKeys !== undefined ? { envKeys } : {}),
+						});
 						if (!res.ok) return JSON.stringify(res);
 						const hotReload = await this.#hotReloadAllSidecars({
 							extraSidecar: activeSidecar,
@@ -10395,6 +11349,8 @@ export class LocalBotRuntime {
 							commitSha: res.commitSha ?? null,
 							hotReloaded: hotReload.reloadedCount,
 							reloadErrors: hotReload.errors,
+							sidecarRecycleScheduled: hotReload.sidecarRecycleScheduled,
+							note: "Extension forged and canary-validated. Sidecars scheduled for recycle so the new extension loads on the next turn.",
 							evolutionId: entry.id,
 						});
 					}
@@ -10418,9 +11374,13 @@ export class LocalBotRuntime {
 							description,
 						});
 						if (!res.ok) return JSON.stringify(res);
+						const normalizedEnvKeys = envKeys ? envKeys.map(k => k.trim()).filter(Boolean) : [];
+						const requiresSidecarRecycle =
+							normalizedEnvKeys.length > 0 && this.#sidecarsMissingEnvKeys(normalizedEnvKeys, activeSidecar);
 						const hotReload = await this.#hotReloadAllSidecars({
 							extraSidecar: activeSidecar,
-							...(envKeys && envKeys.length > 0 ? { extensionModulesChanged: true } : {}),
+							reloadMode: "plugins",
+							...(requiresSidecarRecycle ? { requiresSidecarRecycle: true } : {}),
 						});
 						const entry = this.#store.recordEvolutionEntry({
 							botId: bot.id,
@@ -10435,17 +11395,30 @@ export class LocalBotRuntime {
 							name: res.name,
 							hotReloaded: hotReload.reloadedCount,
 							reloadErrors: hotReload.errors,
+							sidecarRecycleScheduled: hotReload.sidecarRecycleScheduled,
 							evolutionId: entry.id,
 						});
 					}
 					case "disable":
 					case "enable": {
 						const targetSlug = slug || name;
-						const res = await this.#selfExtend.setEnabled(targetSlug, action === "enable");
+						const kind = args.kind === "extension" || args.kind === "mcp" ? args.kind : undefined;
+						const res =
+							action === "enable"
+								? await this.#selfExtend.enable(targetSlug, kind)
+								: await this.#selfExtend.disable(targetSlug, kind);
 						if (!res.ok) return JSON.stringify(res);
+						let requiresSidecarRecycle = kind !== "mcp";
+						if (!requiresSidecarRecycle && action === "enable") {
+							const refKeys = await this.#selfExtend.getReferencedVaultEnvKeys().catch(() => [] as string[]);
+							if (refKeys.length > 0 && this.#sidecarsMissingEnvKeys(refKeys, activeSidecar)) {
+								requiresSidecarRecycle = true;
+							}
+						}
 						const hotReload = await this.#hotReloadAllSidecars({
 							extraSidecar: activeSidecar,
-							extensionModulesChanged: true,
+							reloadMode: "plugins",
+							...(kind !== "mcp" ? { extensionModulesChanged: true } : { requiresSidecarRecycle }),
 						});
 						this.#recordAudit(bot.id, `self_extend.${action}`, "info", targetSlug, queued.run.id);
 						return JSON.stringify({
@@ -10454,16 +11427,19 @@ export class LocalBotRuntime {
 							enabled: action === "enable",
 							hotReloaded: hotReload.reloadedCount,
 							reloadErrors: hotReload.errors,
+							sidecarRecycleScheduled: hotReload.sidecarRecycleScheduled,
 						});
 					}
 					case "remove": {
 						const targetSlug = slug || name;
-						const res = await this.#selfExtend.remove(targetSlug);
+						const kind = args.kind === "extension" || args.kind === "mcp" ? args.kind : undefined;
+						const res = await this.#selfExtend.remove(targetSlug, kind);
 						if (!res.ok) return JSON.stringify(res);
-						const hotReload = await this.#hotReloadAllSidecars({
-							extraSidecar: activeSidecar,
-							extensionModulesChanged: true,
-						});
+						const hotReload = await this.#hotReloadAllSidecars(
+							kind === "mcp"
+								? { extraSidecar: activeSidecar, reloadMode: "plugins" }
+								: { extraSidecar: activeSidecar, extensionModulesChanged: true },
+						);
 						this.#recordAudit(bot.id, "self_extend.remove", "info", targetSlug, queued.run.id);
 						return JSON.stringify({
 							ok: true,
@@ -10471,10 +11447,12 @@ export class LocalBotRuntime {
 							removed: true,
 							hotReloaded: hotReload.reloadedCount,
 							reloadErrors: hotReload.errors,
+							sidecarRecycleScheduled: hotReload.sidecarRecycleScheduled,
 						});
 					}
 					case "rollback": {
 						const targetSlug = slug || name;
+						const kind = args.kind === "extension" || args.kind === "mcp" ? args.kind : undefined;
 						const commitSha =
 							typeof args.commit_sha === "string" && args.commit_sha.trim()
 								? args.commit_sha.trim()
@@ -10482,7 +11460,7 @@ export class LocalBotRuntime {
 									? args.commitSha.trim()
 									: undefined;
 						await this.#ensureBrainReady();
-						const res = await this.#selfExtend.rollback(targetSlug, commitSha);
+						const res = await this.#selfExtend.rollback(targetSlug, commitSha, kind);
 						if (!res.ok) return JSON.stringify(res);
 						const hotReload = await this.#hotReloadAllSidecars({
 							extraSidecar: activeSidecar,
@@ -10526,10 +11504,14 @@ export class LocalBotRuntime {
 							commitSha: res.commitSha ?? null,
 							hotReloaded: hotReload.reloadedCount,
 							reloadErrors: hotReload.errors,
+							sidecarRecycleScheduled: hotReload.sidecarRecycleScheduled,
 						});
 					}
 					case "reload_now": {
-						const hotReload = await this.#hotReloadAllSidecars({ extraSidecar: activeSidecar });
+						const hotReload = await this.#hotReloadAllSidecars({
+							extraSidecar: activeSidecar,
+							reloadMode: "full",
+						});
 						return JSON.stringify({
 							ok: true,
 							hotReloaded: hotReload.reloadedCount,
@@ -10579,23 +11561,31 @@ export class LocalBotRuntime {
 						);
 					}
 				}
-				const actionUrl =
+				const rawActionUrl =
 					typeof args.action_url === "string"
 						? args.action_url
 						: typeof args.actionUrl === "string"
 							? args.actionUrl
 							: null;
-				const parkedTaskPrompt =
+				const rawParkedTaskPrompt =
 					typeof args.parked_task_prompt === "string"
 						? args.parked_task_prompt
 						: typeof args.parkedTaskPrompt === "string"
 							? args.parkedTaskPrompt
 							: null;
 
-				const title = (await this.#redactVaultText(rawTitle)).trim();
-				const reason = (await this.#redactVaultText(rawReason)).trim();
-				const minimalScope = rawMinimalScope !== null ? await this.#redactVaultText(rawMinimalScope) : null;
-				const estimatedCost = rawEstimatedCost !== null ? await this.#redactVaultText(rawEstimatedCost) : null;
+				const [title, reason, minimalScope, estimatedCost, actionUrl, parkedTaskPrompt] = await Promise.all([
+					this.#redactVaultText(rawTitle).then(s => s.trim()),
+					this.#redactVaultText(rawReason).then(s => s.trim()),
+					rawMinimalScope !== null ? this.#redactVaultText(rawMinimalScope) : Promise.resolve(null),
+					rawEstimatedCost !== null ? this.#redactVaultText(rawEstimatedCost) : Promise.resolve(null),
+					rawActionUrl !== null
+						? this.#redactVaultText(rawActionUrl).then(s => s.trim() || null)
+						: Promise.resolve(null),
+					rawParkedTaskPrompt !== null
+						? this.#redactVaultText(rawParkedTaskPrompt).then(s => s.trim() || null)
+						: Promise.resolve(null),
+				]);
 				let alternativesTried: string[] | string | null = null;
 				if (Array.isArray(rawAlts)) {
 					const items = rawAlts.filter((item): item is string => typeof item === "string");
@@ -10635,11 +11625,18 @@ export class LocalBotRuntime {
 					...(request.estimatedCost ? [`Est. cost: ${request.estimatedCost}`] : []),
 					...(request.actionUrl ? [`Link: ${request.actionUrl}`] : []),
 				];
-				void this.#channelManager.dispatchText(channelLines.join("\n")).catch(() => {});
+				const execSettings = this.#store.getExecutiveSettings();
+				const qh = toChannelQuietHours(liveActor.quietHours ?? execSettings.quietHours);
+				const isUrgentHelp = args.urgent === true || queued.source === "chat" || queued.isManualTrigger === true;
+				const inQuietHours = !isUrgentHelp && isWithinQuietHours(qh, new Date());
+				if (!inQuietHours) {
+					void this.#channelManager.dispatchText(channelLines.join("\n")).catch(() => {});
+				}
 				return JSON.stringify({
 					ok: true,
 					requestId: request.id,
 					status: "pending",
+					...(inQuietHours ? { quietHoursDeferred: true } : {}),
 					note: "Task parked cleanly — user will see an inline card in chat and you will resume automatically once fulfilled.",
 				});
 			}
@@ -10883,8 +11880,9 @@ export class LocalBotRuntime {
 				fallbackRepoCwd,
 			);
 			const parentZone: BotTrustZone = queued.trustZoneOverride ?? bot.trustZone ?? "privileged";
+			const rawTrustZone = args.trustZone ?? args.trust_zone;
 			const requestedZone: BotTrustZone | null =
-				args.trustZone === "quarantined" || args.trustZone === "privileged" ? args.trustZone : null;
+				rawTrustZone === "quarantined" || rawTrustZone === "privileged" ? rawTrustZone : null;
 			// Downward quarantine propagation: a quarantined parent can NEVER escalate a delegated child.
 			const trustZoneOverride: BotTrustZone | null = parentZone === "quarantined" ? "quarantined" : requestedZone;
 			const parentTaint = this.#getRunTaintLevel(queued.run.id);
@@ -10904,6 +11902,8 @@ export class LocalBotRuntime {
 					executionMode,
 					trustZoneOverride,
 					tainted: childTaint,
+					...(queued.isCompanionInvoke ? { isCompanionInvoke: true } : {}),
+					...(queued.originChannel ? { originChannel: queued.originChannel } : {}),
 				});
 				workerRunId = enqueued.run.id;
 				workerPromise = enqueued.promise;
@@ -11434,6 +12434,8 @@ export class LocalBotRuntime {
 									executionMode: participantExecutionMode,
 									tainted: participantTaint,
 									provenance: participantTaint !== "none" ? `group_convene:${session.id}:r${round}` : null,
+									...(queued.isCompanionInvoke ? { isCompanionInvoke: true } : {}),
+									...(queued.originChannel ? { originChannel: queued.originChannel } : {}),
 								});
 								childRunId = run.id;
 								sessionRunIds.add(childRunId);
@@ -11478,7 +12480,12 @@ export class LocalBotRuntime {
 								}
 
 								substantiveMessagesInRound += 1;
-								if (targetIsQuarantined || this.#taintedTerminalRuns.has(run.id)) {
+								if (
+									targetIsQuarantined ||
+									participantTaint !== "none" ||
+									this.#taintedTerminalRuns.has(run.id)
+								) {
+									this.#recordTaintedTerminalRun(run.id);
 									untrustedSpokeInRound = true;
 									anyUntrustedSpoke = true;
 								}
@@ -11618,6 +12625,7 @@ export class LocalBotRuntime {
 				messages: sessionMessages,
 				botById: finalBotById,
 				errors,
+				taintedRunIds: this.#taintedTerminalRuns,
 			});
 		};
 
@@ -11790,6 +12798,27 @@ export class LocalBotRuntime {
 		runTimer?: { pause: () => void; resume: () => void; isStale: () => boolean },
 	): Promise<boolean> {
 		const latestBot = this.#store.getBot(bot.id) ?? bot;
+		if (queued.isCompanionInvoke) {
+			const deferred = this.#deferActionToInbox({
+				bot: latestBot,
+				runId: queued.run.id,
+				title,
+				actionSummary: body || title,
+				toolName: title,
+				args: { body },
+				riskCategory: "privilege_escalation",
+				tainted: this.#getRunTaintLevel(queued.run.id) === "external_untrusted",
+				isBackground: false,
+				urgent: true,
+			});
+			const shortId = deferred.id.slice(0, 8);
+			const summary = (body || title).replace(/\s+/g, " ").trim().slice(0, 200);
+			const notice = `Approval required on local machine for ${title}: ${summary}. Deferred confirmation #${shortId} created — please ask the user to approve before retrying.`;
+			queued.companionDeferredNotices ??= [];
+			queued.companionDeferredNotices.push(notice);
+			this.#recordLog(bot.id, "info", notice, queued.run.id);
+			throw new Error(notice);
+		}
 		const rawTimeoutSec = latestBot.approvalTimeoutSec ?? 600;
 		const timeoutSec = rawTimeoutSec > 0 ? Math.max(30, rawTimeoutSec) : 600;
 		const expiresAt = Date.now() + timeoutSec * 1000;
@@ -11806,9 +12835,32 @@ export class LocalBotRuntime {
 		const waiter = Promise.withResolvers<ApprovalResolution>();
 		const approvalTimer = setTimeout(() => this.#settleApproval(approval.id, false, "timed_out"), timeoutSec * 1000);
 		approvalTimer.unref();
-		this.#approvalWaiters.set(approval.id, { resolve: waiter.resolve, timer: approvalTimer });
+		this.#approvalWaiters.set(approval.id, {
+			resolve: waiter.resolve,
+			timer: approvalTimer,
+			...(queued.originChannel ? { originChannel: queued.originChannel } : {}),
+		});
 		runTimer?.pause();
 		this.#emit({ type: "approval.requested", approval });
+		if (queued.originChannel) {
+			void this.#channelManager
+				.dispatchApproval(
+					{
+						approvalId: `live:${approval.id}`,
+						botName: latestBot.name,
+						title: approval.title,
+						actionSummary: approval.body || approval.title,
+						riskCategory: approval.riskReason ?? "privilege_escalation",
+						tainted: this.#getRunTaintLevel(queued.run.id) === "external_untrusted",
+					},
+					{
+						channelId: queued.originChannel.channelId,
+						chatId: queued.originChannel.chatId,
+						urgent: true,
+					},
+				)
+				.catch(() => undefined);
+		}
 		try {
 			const resolution = await waiter.promise;
 			return resolution.approved && !runTimer?.isStale();
@@ -12336,212 +13388,242 @@ export class LocalBotRuntime {
 		output?: string;
 		error?: string;
 	}> {
-		const targetStatus: Exclude<BotDeferredApprovalStatus, "pending"> =
-			resolution === "approved" || resolution === "rejected" || resolution === "expired"
-				? resolution
-				: approved
-					? "approved"
-					: "rejected";
-		const { approval: resolved, transitioned } = this.#store.resolveDeferredApprovalIfPending(
-			id,
-			targetStatus,
-			note ?? null,
-		);
-		if (!resolved) return { ok: false, error: "Deferred approval not found." };
-		if (!transitioned) {
+		if (this.#resolvingDeferredApprovals.has(id)) {
+			const inFlight = this.#store.getDeferredApproval(id);
 			return {
 				ok: false,
-				approval: resolved,
-				deferred: resolved,
-				error: "Deferred approval is already resolved.",
+				...(inFlight ? { approval: inFlight, deferred: inFlight } : { deferred: null }),
+				error: "Deferred approval is already being processed.",
 			};
 		}
+		this.#resolvingDeferredApprovals.add(id);
+		try {
+			const targetStatus: Exclude<BotDeferredApprovalStatus, "pending"> =
+				resolution === "approved" || resolution === "rejected" || resolution === "expired"
+					? resolution
+					: approved
+						? "approved"
+						: "rejected";
 
-		const isApproved = targetStatus === "approved";
-		this.#emit({ type: "approval.deferred.resolved", deferred: resolved });
-		this.#recordAudit(
-			resolved.botId,
-			isApproved
-				? "approval.deferred.approved"
-				: targetStatus === "expired"
-					? "approval.deferred.expired"
-					: "approval.deferred.rejected",
-			isApproved ? "allow" : "deny",
-			`${resolved.title}${note ? ` — ${note}` : ""}`,
-			resolved.runId ?? null,
-		);
-		if (!isApproved) {
-			return {
-				ok: true,
-				approval: resolved,
-				deferred: resolved,
-				output: targetStatus === "expired" ? "Expired." : "Rejected.",
-			};
-		}
-
-		// Direct execution for approved brain_write requests (both regular path & append_daily_date, including SOUL.md).
-		if (resolved.toolName === "brain_write") {
-			try {
-				const parsed = JSON.parse(resolved.argsJson) as Record<string, unknown>;
-				const dailyDate =
-					typeof parsed.append_daily_date === "string" && parsed.append_daily_date.trim()
-						? parsed.append_daily_date.trim()
-						: "";
-				const relPath = typeof parsed.path === "string" ? parsed.path.trim() : "";
-				const content = typeof parsed.content === "string" ? parsed.content : "";
-				const commitMessage =
-					typeof parsed.commit_message === "string" && parsed.commit_message.trim()
-						? parsed.commit_message.trim()
-						: undefined;
-				if (dailyDate && content) {
-					await this.#ensureBrainReady();
-					const res = await this.#brainFs.appendDaily(dailyDate, content, {
-						actor: "user",
-						commitMessage: commitMessage ?? `brain(approved): append ${dailyDate}`,
-						callerTrustZone: "privileged",
-					});
-					if (res.commitSha) {
-						const commits = await this.#brainFs.listCommits(1).catch(() => []);
-						if (commits[0]) this.#emit({ type: "brain.committed", commit: commits[0] });
-					}
-					return {
-						ok: true,
-						approval: resolved,
-						deferred: resolved,
-						output: `Applied approved daily brain append to ${res.path}${res.commitSha ? ` (${res.commitSha.slice(0, 8)})` : ""}.`,
-					};
-				}
-				if (relPath && content) {
-					const writeResult = await this.writeBrainFile(relPath, content, {
-						commitMessage: commitMessage ?? `brain(approved): apply ${relPath}`,
-						allowProtectedSoul: true,
-					});
-					if (!writeResult.ok) {
-						return { ok: false, approval: resolved, deferred: resolved, error: writeResult.error };
-					}
-					return {
-						ok: true,
-						approval: resolved,
-						deferred: resolved,
-						output: `Applied approved brain_write to ${relPath}${writeResult.sha ? ` (${writeResult.sha.slice(0, 8)})` : ""}.`,
-					};
-				}
-			} catch (err) {
-				return {
-					ok: false,
-					approval: resolved,
-					deferred: resolved,
-					error: err instanceof Error ? err.message : String(err),
-				};
-			}
-		}
-
-		// Direct execution for approved speculative_merge requests.
-		if (resolved.toolName === "speculative_merge") {
-			try {
-				const parsed = JSON.parse(resolved.argsJson) as Record<string, unknown>;
-				let briefingId =
-					typeof parsed.briefingId === "string" && parsed.briefingId.trim()
-						? parsed.briefingId.trim()
-						: typeof parsed.briefing_id === "string" && parsed.briefing_id.trim()
-							? parsed.briefing_id.trim()
-							: typeof parsed.id === "string" && parsed.id.trim()
-								? parsed.id.trim()
-								: "";
-				if (!briefingId && resolved.speculativeBranch) {
-					const matched = this.#store
-						.listBriefings({ botId: resolved.botId, limit: 100 })
-						.find(b => b.speculativeBranch === resolved.speculativeBranch);
-					if (matched) briefingId = matched.id;
-				}
-				if (!briefingId) {
+			if (targetStatus !== "approved") {
+				const { approval: resolved, transitioned } = this.#store.resolveDeferredApprovalIfPending(
+					id,
+					targetStatus,
+					note ?? null,
+				);
+				if (!resolved) return { ok: false, deferred: null, error: "Deferred approval not found." };
+				if (!transitioned) {
 					return {
 						ok: false,
 						approval: resolved,
 						deferred: resolved,
-						error: "No briefingId found for approved speculative_merge.",
+						error: "Deferred approval is already resolved.",
 					};
 				}
-				const mergeRes = await this.mergeSpeculativeBranch(briefingId);
-				if (!mergeRes.ok) {
-					return { ok: false, approval: resolved, deferred: resolved, error: mergeRes.error };
-				}
+				this.#emit({ type: "approval.deferred.resolved", deferred: resolved });
+				this.#recordAudit(
+					resolved.botId,
+					targetStatus === "expired" ? "approval.deferred.expired" : "approval.deferred.rejected",
+					"deny",
+					`${resolved.title}${note ? ` — ${note}` : ""}`,
+					resolved.runId ?? null,
+				);
 				return {
 					ok: true,
 					approval: resolved,
 					deferred: resolved,
-					output: mergeRes.message ?? `Merged speculative branch ${mergeRes.branch ?? ""}.`,
+					output: targetStatus === "expired" ? "Expired." : "Rejected.",
 				};
-			} catch (err) {
+			}
+
+			const existing = this.#store.getDeferredApproval(id);
+			if (!existing) return { ok: false, deferred: null, error: "Deferred approval not found." };
+			if (existing.status !== "pending") {
 				return {
 					ok: false,
-					approval: resolved,
-					deferred: resolved,
-					error: err instanceof Error ? err.message : String(err),
+					approval: existing,
+					deferred: existing,
+					error: "Deferred approval is already resolved.",
 				};
 			}
-		}
 
-		// Otherwise mint a one-shot pre-approved action grant and enqueue a user-authorized follow-up run
-		// so executing the exact approved action NEVER triggers a second desktop approval modal.
-		const targetBot = this.#store.getBot(resolved.botId);
-		if (!targetBot) {
-			return { ok: true, approval: resolved, deferred: resolved, output: "Approved (owning bot no longer exists)." };
-		}
-		let parsedArgs: Record<string, unknown> = {};
-		try {
-			const raw = JSON.parse(resolved.argsJson) as unknown;
-			if (isRecord(raw)) parsedArgs = raw;
-		} catch {
-			parsedArgs = {};
-		}
-		const preApprovedGrant: PreApprovedActionGrant = {
-			id: resolved.id,
-			toolName: resolved.toolName,
-			argsCanonical: canonicalizeToolArgs(parsedArgs),
-			rawArgs: parsedArgs,
-			expiresAt: Date.now() + PREAPPROVED_ACTION_TTL_MS,
-			speculativeBranch: resolved.speculativeBranch ?? null,
-			uiMatched: false,
-			consumed: false,
-		};
-		let cwdOverride: string | null = null;
-		if (resolved.speculativeBranch) {
-			const storedWt = this.#loadSpeculativeRecord(resolved.speculativeBranch);
-			if (storedWt?.worktreePath && existsSync(storedWt.worktreePath)) {
-				cwdOverride = storedWt.worktreePath;
-			}
-		}
-		try {
-			const prompt = [
-				`[User Approved Deferred Action: ${resolved.id}]`,
-				`Title: ${resolved.title}`,
-				`Tool: ${resolved.toolName}`,
-				`Summary: ${resolved.actionSummary}`,
-				`Arguments: ${resolved.argsJson}`,
-				...(cwdOverride ? [`Worktree: ${cwdOverride} (branch: ${resolved.speculativeBranch})`] : []),
-				...(note?.trim() ? [`User note: ${note.trim()}`] : []),
-				"",
-				"The user explicitly approved this previously deferred action. Execute it once with the exact approved arguments and report the concise outcome.",
-			].join("\n");
-			const { run } = await this.#enqueue(targetBot.id, prompt, "message", null, "queue", {
-				source: "chat",
-				routineName: null,
-				groupId: null,
-				depth: 0,
-				rootKey: randomUUID(),
-				displayContent: prompt,
-				preApprovedAction: preApprovedGrant,
-				...(cwdOverride ? { cwdOverride } : {}),
-			});
-			return { ok: true, approval: resolved, deferred: resolved, output: `Queued execution run ${run.id}.` };
-		} catch (err) {
-			return {
-				ok: false,
-				approval: resolved,
-				deferred: resolved,
-				error: err instanceof Error ? err.message : String(err),
+			const failBeforeTransition = (msg: string) => {
+				this.#recordAudit(
+					existing.botId,
+					"approval.deferred.exec_error",
+					"error",
+					`${existing.title}: ${msg}`,
+					existing.runId ?? null,
+				);
+				return {
+					ok: false as const,
+					approval: existing,
+					deferred: existing,
+					error: msg,
+				};
 			};
+
+			// Execute the approved deferred action FIRST; only transition DB status to "approved" if execution succeeds!
+			let output = "";
+			try {
+				if (existing.toolName === "brain_write") {
+					const parsed = JSON.parse(existing.argsJson) as Record<string, unknown>;
+					const dailyDate =
+						typeof parsed.append_daily_date === "string" && parsed.append_daily_date.trim()
+							? parsed.append_daily_date.trim()
+							: "";
+					const relPath = typeof parsed.path === "string" ? parsed.path.trim() : "";
+					const content = typeof parsed.content === "string" ? parsed.content : "";
+					const commitMessage =
+						typeof parsed.commit_message === "string" && parsed.commit_message.trim()
+							? parsed.commit_message.trim()
+							: undefined;
+					if (!content.trim()) {
+						return failBeforeTransition("Approved brain_write has empty content.");
+					}
+					if (dailyDate) {
+						await this.#ensureBrainReady();
+						const res = await this.#brainFs.appendDaily(dailyDate, content, {
+							actor: "user",
+							commitMessage: commitMessage ?? `brain(approved): append ${dailyDate}`,
+							callerTrustZone: "privileged",
+						});
+						if (res.commitSha) {
+							const commits = await this.#brainFs.listCommits(1).catch(() => []);
+							if (commits[0]) this.#emit({ type: "brain.committed", commit: commits[0] });
+						}
+						output = `Applied approved daily brain append to ${res.path}${res.commitSha ? ` (${res.commitSha.slice(0, 8)})` : ""}.`;
+					} else if (relPath) {
+						const writeResult = await this.writeBrainFile(relPath, content, {
+							commitMessage: commitMessage ?? `brain(approved): apply ${relPath}`,
+							allowProtectedSoul: true,
+						});
+						if (!writeResult.ok) {
+							return failBeforeTransition(writeResult.error || "Failed to write approved brain file.");
+						}
+						output = `Applied approved brain_write to ${relPath}${writeResult.sha ? ` (${writeResult.sha.slice(0, 8)})` : ""}.`;
+					} else {
+						return failBeforeTransition("Approved brain_write is missing a target path.");
+					}
+				} else if (existing.toolName === "speculative_merge") {
+					const parsed = JSON.parse(existing.argsJson) as Record<string, unknown>;
+					let briefingId =
+						typeof parsed.briefingId === "string" && parsed.briefingId.trim()
+							? parsed.briefingId.trim()
+							: typeof parsed.briefing_id === "string" && parsed.briefing_id.trim()
+								? parsed.briefing_id.trim()
+								: typeof parsed.id === "string" && parsed.id.trim()
+									? parsed.id.trim()
+									: "";
+					if (!briefingId && existing.speculativeBranch) {
+						const matched = this.#store
+							.listBriefings({ limit: 100 })
+							.find(b => b.speculativeBranch === existing.speculativeBranch);
+						if (matched) briefingId = matched.id;
+					}
+					if (!briefingId) {
+						return failBeforeTransition("No briefingId found for approved speculative_merge.");
+					}
+					const mergeRes = await this.mergeSpeculativeBranch(briefingId);
+					if (!mergeRes.ok) {
+						return failBeforeTransition(mergeRes.error || "Failed to merge speculative branch.");
+					}
+					output = mergeRes.message ?? `Merged speculative branch ${mergeRes.branch ?? ""}.`;
+				} else {
+					// Otherwise mint a one-shot pre-approved action grant and enqueue a user-authorized follow-up run
+					// so executing the exact approved action NEVER triggers a second desktop approval modal.
+					const targetBot = this.#store.getBot(existing.botId);
+					if (!targetBot) {
+						return failBeforeTransition("Owning bot no longer exists.");
+					}
+					if (targetBot.status === "stopped") {
+						return failBeforeTransition(
+							`Bot "${targetBot.name}" is stopped and cannot execute the approved action.`,
+						);
+					}
+					let parsedArgs: Record<string, unknown> = {};
+					try {
+						const raw = JSON.parse(existing.argsJson) as unknown;
+						if (isRecord(raw)) parsedArgs = raw;
+					} catch {
+						parsedArgs = {};
+					}
+					const preApprovedGrant: PreApprovedActionGrant = {
+						id: existing.id,
+						toolName: existing.toolName,
+						argsCanonical: canonicalizeToolArgs(parsedArgs),
+						rawArgs: parsedArgs,
+						expiresAt: Date.now() + PREAPPROVED_ACTION_TTL_MS,
+						speculativeBranch: existing.speculativeBranch ?? null,
+						uiMatched: false,
+						consumed: false,
+					};
+					let cwdOverride: string | null = null;
+					if (existing.speculativeBranch) {
+						const storedWt = this.#loadSpeculativeRecord(existing.speculativeBranch);
+						if (storedWt?.worktreePath && existsSync(storedWt.worktreePath)) {
+							cwdOverride = storedWt.worktreePath;
+						}
+					}
+					const prompt = [
+						`[User Approved Deferred Action: ${existing.id}]`,
+						`Title: ${existing.title}`,
+						`Tool: ${existing.toolName}`,
+						`Summary: ${existing.actionSummary}`,
+						`Arguments: ${existing.argsJson}`,
+						...(cwdOverride ? [`Worktree: ${cwdOverride} (branch: ${existing.speculativeBranch})`] : []),
+						...(note?.trim() ? [`User note: ${note.trim()}`] : []),
+						"",
+						"The user explicitly approved this previously deferred action. Execute it once with the exact approved arguments and report the concise outcome.",
+					].join("\n");
+					const displayContent = `Approved deferred action: **${existing.title}** (${existing.toolName})`;
+					const { run } = this.#enqueueSync(targetBot.id, prompt, "message", null, "queue", {
+						source: "chat",
+						routineName: null,
+						groupId: null,
+						depth: 0,
+						rootKey: randomUUID(),
+						displayContent,
+						preApprovedAction: preApprovedGrant,
+						...(cwdOverride ? { cwdOverride } : {}),
+					});
+					output = `Queued execution run ${run.id}.`;
+				}
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				return failBeforeTransition(msg);
+			}
+
+			const { approval: resolved, transitioned } = this.#store.resolveDeferredApprovalIfPending(
+				id,
+				"approved",
+				note ?? null,
+			);
+			const finalApproval: BotDeferredApproval =
+				transitioned && resolved
+					? resolved
+					: {
+							...(resolved ?? existing),
+							status: "approved",
+							resolvedAt: resolved?.resolvedAt ?? Date.now(),
+							resolutionNote: note ?? resolved?.resolutionNote ?? null,
+						};
+			this.#emit({ type: "approval.deferred.resolved", deferred: finalApproval });
+			this.#recordAudit(
+				finalApproval.botId,
+				"approval.deferred.approved",
+				"allow",
+				`${finalApproval.title}${note ? ` — ${note}` : ""}${!transitioned ? " (reconciled after concurrent expiry)" : ""}`,
+				finalApproval.runId ?? null,
+			);
+			return {
+				ok: true,
+				approval: finalApproval,
+				deferred: finalApproval,
+				output,
+			};
+		} finally {
+			this.#resolvingDeferredApprovals.delete(id);
 		}
 	}
 
@@ -12622,6 +13704,7 @@ export class LocalBotRuntime {
 							description: existing.title,
 							scope: existing.minimalScope ?? "bot",
 						});
+						this.#botLab.invalidateVaultRedactionCache();
 						storedSecretKeyName = keyName;
 						const refKeys = await this.#selfExtend.getReferencedVaultEnvKeys().catch(() => [] as string[]);
 						if (refKeys.includes(keyName)) {
@@ -12769,6 +13852,7 @@ export class LocalBotRuntime {
 	): Promise<{ ok: boolean; secret?: BotVaultSecretMeta; error?: string }> {
 		try {
 			const secret = await this.#secretVault.setSecret(keyName, value, meta);
+			this.#botLab.invalidateVaultRedactionCache();
 			const refKeys = await this.#selfExtend.getReferencedVaultEnvKeys().catch(() => [] as string[]);
 			if (refKeys.includes(secret.keyName)) {
 				this.#markCoreBrainChanged();
@@ -12783,6 +13867,7 @@ export class LocalBotRuntime {
 		try {
 			const deleted = await this.#secretVault.deleteSecret(keyName);
 			if (deleted) {
+				this.#botLab.invalidateVaultRedactionCache();
 				const refKeys = await this.#selfExtend.getReferencedVaultEnvKeys().catch(() => [] as string[]);
 				if (refKeys.includes(keyName)) {
 					this.#markCoreBrainChanged();
@@ -12901,16 +13986,25 @@ export class LocalBotRuntime {
 		const next = this.#store.updateExecutiveSettings(patch);
 		this.#activityHub.updateConfig(toHubActivityConfig(next, this.#getRegisteredWorkspaces?.()));
 		await this.#reconfigureChannels(next);
+		const prevExecutiveActive = previous.enabled !== false && previous.autonomyTrack !== "standard";
+		const nextExecutiveActive = next.enabled !== false && next.autonomyTrack !== "standard";
 		const needsRoutineSync =
 			next.enabled !== previous.enabled ||
+			next.autonomyTrack !== previous.autonomyTrack ||
 			next.heartbeatIntervalMin !== previous.heartbeatIntervalMin ||
 			next.sleepDreamIntervalHours !== previous.sleepDreamIntervalHours ||
 			next.quietHours.timezone !== previous.quietHours.timezone ||
-			patch.enabled !== undefined;
+			patch.enabled !== undefined ||
+			patch.autonomyTrack !== undefined;
 		if (needsRoutineSync) {
 			const chief = this.#store.listBots().find(b => b.isMain);
 			if (chief) {
-				const routines = this.#store.syncChiefExecutiveRoutines(chief.id, next);
+				const forceEnable = !prevExecutiveActive && nextExecutiveActive;
+				const routines = this.#store.syncChiefExecutiveRoutines(
+					chief.id,
+					next,
+					forceEnable ? { forceEnable: true } : undefined,
+				);
 				for (const routine of routines) {
 					this.#emit({ type: "routine.updated", routine });
 				}
@@ -12949,6 +14043,106 @@ export class LocalBotRuntime {
 		return [...hubHealth, nornHealth];
 	}
 
+	async getAutonomySnapshot(options?: { botId?: string; forceRefresh?: boolean }): Promise<BotAutonomySnapshot> {
+		const now = Date.now();
+		const filterBotId = options?.botId?.trim() || undefined;
+		const forceRefresh = options?.forceRefresh === true;
+		const settings = this.#store.getExecutiveSettings();
+		const bots = this.#store.listBots();
+		const routines = this.#store.listRoutines();
+
+		// Query routine runs separately so high chat volume cannot evict T4 weekly track history,
+		// and merge recent runs so manual triggers remain visible too.
+		const routineRuns = this.#store.listRoutineRuns(undefined, 150);
+		const recentRuns = this.#store.listRuns(filterBotId, 50);
+		const runById = new Map<string, BotRun>();
+		for (const r of routineRuns) runById.set(r.id, r);
+		for (const r of recentRuns) runById.set(r.id, r);
+		const runs = [...runById.values()];
+
+		// Query autonomy-relevant tool steps directly in SQL so chat read/bash traffic cannot evict them.
+		const toolSteps = this.#store.listToolStepsByNames(AUTONOMY_TOOL_NAMES, filterBotId, 200);
+		const audit = this.#store.listAudit(filterBotId, 250);
+		const evolutions = this.#store.listEvolutionEntries({
+			...(filterBotId ? { botId: filterBotId } : {}),
+			limit: 40,
+		});
+		const openLoops = this.#store.listOpenLoops({ ...(filterBotId ? { botId: filterBotId } : {}), limit: 100 });
+		const innerThoughts = this.#store.listThoughts({ ...(filterBotId ? { botId: filterBotId } : {}), limit: 100 });
+		const deferredApprovals = this.#store.listDeferredApprovals({
+			...(filterBotId ? { botId: filterBotId } : {}),
+			status: "pending",
+			limit: 100,
+		});
+		const humanRequests = this.#store.listHumanRequests({
+			...(filterBotId ? { botId: filterBotId } : {}),
+			status: "pending",
+			limit: 100,
+		});
+
+		// Cache ActivityHub health probes for 60s so background polling doesn't spawn CLI/HTTP probes every tick.
+		const healthPromise =
+			!forceRefresh && this.#autonomyHealthCache && now - this.#autonomyHealthCache.at < 60_000
+				? Promise.resolve(this.#autonomyHealthCache.value)
+				: this.getActivityHealth()
+						.then(value => {
+							this.#autonomyHealthCache = { value, at: Date.now() };
+							return value;
+						})
+						.catch(() => this.#autonomyHealthCache?.value ?? []);
+
+		const [extensions, labItems, activityHealth, brainCommits] = await Promise.all([
+			this.#selfExtend.listManaged().catch(() => []),
+			this.#botLab.listItems().catch(() => ({ scripts: [], services: [], datasets: [], evals: [] })),
+			healthPromise,
+			this.listBrainCommits(8).catch(() => []),
+		]);
+
+		const labServices: BotAutonomyLabServiceItem[] = labItems.services.slice(0, 12).map(svc => ({
+			...svc,
+			botId: null,
+			recentLogs: this.#botLab.getServiceLogs(svc.name, 10),
+		}));
+
+		// Build preliminary snapshot to resolve the 4 tracks' latest run IDs, then hydrate their tool steps cleanly.
+		const baseInput = {
+			now,
+			hostMode: "local" as const,
+			hostBackend: "local" as const,
+			botId: filterBotId ?? null,
+			executiveSettings: settings,
+			inQuietHours: isWithinQuietHours(toChannelQuietHours(settings.quietHours), new Date(now)),
+			bots,
+			routines,
+			runs,
+			toolSteps,
+			audit,
+			extensions,
+			evolutions,
+			brainCommits,
+			labServices,
+			labScripts: labItems.scripts,
+			activityHealth,
+			companionNodes: this.listCompanionNodes(),
+			companionLocalStatus: this.getCompanionStatus(),
+			openLoops,
+			innerThoughts,
+			deferredApprovals,
+			humanRequests,
+		};
+		const preliminary = buildAutonomySnapshot(baseInput);
+		const trackRunStepsByRunId: Record<string, BotToolStep[]> = {};
+		for (const tr of preliminary.tracks) {
+			if (tr.lastRun && !(tr.lastRun.id in trackRunStepsByRunId)) {
+				trackRunStepsByRunId[tr.lastRun.id] = this.#store.listToolStepsForRun(tr.lastRun.id);
+			}
+		}
+		return buildAutonomySnapshot({
+			...baseInput,
+			trackRunStepsByRunId,
+		});
+	}
+
 	async queryActivityDigest(options?: {
 		since?: string;
 		sources?: ActivitySourceId[];
@@ -12977,14 +14171,44 @@ export class LocalBotRuntime {
 	}
 
 	async testMessagingChannel(
-		config: MessagingChannelConfig,
+		config: MessagingChannelConfig & {
+			allowedChatIds?: Array<string | number> | string;
+			apiBaseUrl?: string;
+			headers?: Record<string, string>;
+		},
 	): Promise<{ ok: boolean; error?: string; latencyMs?: number }> {
 		const settings = this.#store.getExecutiveSettings();
-		const mapped = toChannelManagerConfig(
-			config,
-			toChannelQuietHours(settings.quietHours),
-			this.#store.getChannelSecret(config.id),
-		);
+		const lookupId = typeof config.id === "string" && config.id.trim() ? config.id.trim() : "";
+		const saved = lookupId ? settings.messagingChannels.find(ch => ch.id === lookupId) : undefined;
+		const savedRec = saved as (MessagingChannelConfig & { apiBaseUrl?: string }) | undefined;
+		const incomingApiBaseUrl =
+			typeof config.apiBaseUrl === "string" && config.apiBaseUrl.trim() ? config.apiBaseUrl.trim() : undefined;
+		const mergedApiBaseUrl = incomingApiBaseUrl ?? savedRec?.apiBaseUrl;
+		const merged: MessagingChannelConfig & {
+			allowedChatIds?: Array<string | number> | string;
+			apiBaseUrl?: string;
+			headers?: Record<string, string>;
+		} = saved
+			? {
+					...saved,
+					...config,
+					id: lookupId || saved.id,
+					chatId:
+						typeof config.chatId === "string" && config.chatId.trim()
+							? config.chatId
+							: typeof config.chatId === "number" && Number.isFinite(config.chatId)
+								? String(config.chatId)
+								: saved.chatId,
+					webhookUrl: config.webhookUrl?.trim() ? config.webhookUrl : saved.webhookUrl,
+					...(mergedApiBaseUrl ? { apiBaseUrl: mergedApiBaseUrl } : {}),
+				}
+			: {
+					...config,
+					id: lookupId || `test-${config.kind}`,
+					...(mergedApiBaseUrl ? { apiBaseUrl: mergedApiBaseUrl } : {}),
+				};
+		const secret = lookupId ? this.#store.getChannelSecret(lookupId) : null;
+		const mapped = toChannelManagerConfig(merged, toChannelQuietHours(settings.quietHours), secret);
 		if (!mapped) {
 			return { ok: false, error: "Channel configuration is incomplete (missing token or webhook URL)." };
 		}
@@ -13006,6 +14230,11 @@ export class LocalBotRuntime {
 
 	getCompanionStatus(): CompanionBridgeStatus {
 		return this.#companionBridge.getStatus();
+	}
+
+	resumeCompanionBridgeFromWake(): void {
+		if (this.#disposed) return;
+		this.#companionBridge.resumeFromWake();
 	}
 
 	async connectCompanionBridge(
@@ -13070,7 +14299,7 @@ export class LocalBotRuntime {
 				bot.id,
 				wrapRoutinePrompt(syntheticRoutine),
 				"manual",
-				existing?.id ?? null,
+				existing?.id ?? syntheticRoutine.id,
 				"queue",
 				{
 					source: "routine",
@@ -13106,25 +14335,38 @@ export class LocalBotRuntime {
 		return false;
 	}
 
-	async invokeForCompanion(params: CompanionBotInvokeParams): Promise<CompanionBotInvokeResult> {
+	#resolveCompanionTargetBot(botName?: string): BotProfile {
 		const bots = this.#store.listBots();
-		let target: BotProfile | undefined;
-		if (params.botName?.trim()) {
-			const ref = params.botName.trim();
+		if (botName?.trim()) {
+			const ref = botName.trim();
 			const lower = ref.toLowerCase();
-			target =
+			const target =
 				bots.find(b => b.id === ref || b.name.toLowerCase() === lower) ??
 				(lower === "chief" || lower === "main" ? bots.find(b => b.isMain) : undefined);
 			if (!target) throw new Error(`Local bot "${ref}" not found.`);
-		} else {
-			target = bots.find(b => b.isMain) ?? bots[0];
-			if (!target) throw new Error("No local bot is available.");
+			return target;
 		}
+		const target = bots.find(b => b.isMain) ?? bots[0];
+		if (!target) throw new Error("No local bot is available.");
+		return target;
+	}
+
+	async invokeForCompanion(
+		params: CompanionBotInvokeParams,
+		options?: {
+			isCompanionInvoke?: boolean;
+			originChannel?: { channelId: string; chatId: string } | null;
+			tainted?: BotTaintLevel;
+			onRunCreated?: (runId: string) => void;
+		},
+	): Promise<CompanionBotInvokeResult> {
+		const target = this.#resolveCompanionTargetBot(params.botName);
 		const invokeKey =
 			typeof params.invokeKey === "string" && params.invokeKey.trim() ? params.invokeKey.trim() : null;
 		if (invokeKey && this.#cancelledCompanionInvokeKeys.delete(invokeKey)) {
 			throw new Error("Companion bot.invoke was cancelled.");
 		}
+		const isCompanionInvoke = options?.isCompanionInvoke ?? true;
 		const executionMode = parseExecutionModeArg(params.executionMode);
 		const { run, promise } = await this.#enqueue(target.id, params.prompt.trim(), "message", null, "queue", {
 			source: "handoff",
@@ -13133,7 +14375,11 @@ export class LocalBotRuntime {
 			depth: 0,
 			rootKey: randomUUID(),
 			executionMode,
+			...(isCompanionInvoke ? { isCompanionInvoke: true } : {}),
+			...(options?.originChannel ? { originChannel: options.originChannel } : {}),
+			...(options?.tainted && options.tainted !== "none" ? { tainted: options.tainted } : {}),
 		});
+		options?.onRunCreated?.(run.id);
 		if (invokeKey) {
 			if (this.#cancelledCompanionInvokeKeys.delete(invokeKey)) {
 				void this.cancelRun(run.id);
@@ -13162,6 +14408,61 @@ export class LocalBotRuntime {
 				this.#activeCompanionInvokeRuns.delete(invokeKey);
 			}
 		}
+	}
+
+	async #applyModelOnLocalSidecar(
+		client: NonNullable<LocalBotSidecar["rpcClient"]>,
+		botId: string,
+		provider: string,
+		modelId: string,
+	): Promise<boolean> {
+		const setModelCmd: RpcCommand = { type: "set_model", provider, modelId };
+		const timeout = timeoutForCommand(setModelCmd) ?? 30_000;
+		const res = await client.command(setModelCmd, timeout).catch(() => null);
+		if (res && res.success !== false) return true;
+		await client.command({ type: "get_available_models", forceRefresh: true }, 25_000).catch(() => null);
+		const retry = await client.command(setModelCmd, timeout).catch(() => null);
+		if (retry && retry.success !== false) return true;
+		if (!this.#running.has(botId) && !this.#active.has(botId)) {
+			this.#disposeBotSidecars(botId);
+		} else {
+			this.#staleSidecarBots.add(botId);
+		}
+		return false;
+	}
+
+	async refreshModels(): Promise<{ refreshed: number; deferred: number }> {
+		let refreshed = 0;
+		let deferred = 0;
+		const entries = [...this.#sidecars.entries()];
+		await runWithConcurrency(entries, 3, async ([key, cached]) => {
+			if (cached.disposed || cached.sidecar.status !== "ready" || !cached.sidecar.rpcClient) return;
+			const botId = cached.botId;
+			if (this.#running.has(botId)) {
+				this.#pendingModelRefreshBots.add(botId);
+				deferred += 1;
+				return;
+			}
+			const res = await cached.sidecar.rpcClient
+				.command({ type: "get_available_models", forceRefresh: true }, 25_000)
+				.catch(() => null);
+			if (res && res.success !== false) {
+				refreshed += 1;
+			} else if (this.#sidecars.get(key) === cached) {
+				this.#staleSidecarBots.add(botId);
+			}
+		});
+		this.#emit({ type: "models.updated", at: Date.now(), reason: "local-change" });
+		return { refreshed, deferred };
+	}
+
+	async exportModelAuthSeed(): Promise<{
+		base64: string | null;
+		hash: string;
+		warnings: string[];
+		skippedSealedProviders: string[];
+	}> {
+		return await buildLocalModelAuthSeed(resolveAgentDir());
 	}
 
 	async exportMigrationBundle(options?: BotMigrationExportOptions): Promise<BotMigrationBundle> {

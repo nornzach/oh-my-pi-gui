@@ -69,6 +69,7 @@ export interface CompanionMeshHubOptions {
 	pingIntervalMs?: number;
 	staleTimeoutMs?: number;
 	onNodesChanged?: (nodes: CompanionNodeInfo[]) => void;
+	onBrainUpdated?: (paths: string[]) => void;
 	chiefBotId?: string | (() => string | undefined);
 	now?: () => Date;
 }
@@ -189,6 +190,9 @@ type StoredSnapshotWithMeta = StoredCompanionSnapshot & {
 	lastSyncAt?: number | string | null;
 };
 
+export const WS_CLOSE_AUTH_REVOKED = 4001;
+export const WS_CLOSE_TIMEOUT = 4008;
+
 const DEFAULT_PING_INTERVAL_MS = 25_000;
 const DEFAULT_STALE_TIMEOUT_MS = 75_000;
 const MAX_SYNC_BRAIN_FILES = 120;
@@ -213,7 +217,7 @@ function isSoulRelPath(relPath: string): boolean {
 	return normalized === "soul.md" || normalized === "advisor.md" || /(?:^|\/)(?:soul|advisor)\.md$/.test(normalized);
 }
 
-function isAllowedSyncBrainPath(relPath: string): boolean {
+export function isAllowedSyncBrainPath(relPath: string): boolean {
 	const normalized = normalizeRelPath(relPath);
 	if (!normalized || normalized.includes("\0") || /[\r\n]/.test(normalized)) return false;
 	if (normalized.startsWith("/") || /^[a-zA-Z]:/.test(normalized)) return false;
@@ -224,6 +228,11 @@ function isAllowedSyncBrainPath(relPath: string): boolean {
 	if (isSoulRelPath(normalized)) return false;
 	if (segments.length === 1) return true;
 	const topDir = segments[0]?.toLowerCase() ?? "";
+	if (topDir === "prompts") {
+		if (segments.some(seg => seg.startsWith("."))) return false;
+		const base = segments[segments.length - 1]?.toLowerCase() ?? "";
+		return base.endsWith(".md") && base.length > 3;
+	}
 	return topDir === "daily" || topDir === "skills" || topDir === "reflections";
 }
 
@@ -349,6 +358,7 @@ export class CompanionMeshHub {
 	readonly #pingIntervalMs: number;
 	readonly #staleTimeoutMs: number;
 	readonly #onNodesChanged?: (nodes: CompanionNodeInfo[]) => void;
+	readonly #onBrainUpdated?: (paths: string[]) => void;
 	readonly #chiefBotId?: string | (() => string | undefined);
 	readonly #now: () => Date;
 
@@ -382,6 +392,7 @@ export class CompanionMeshHub {
 				? options.staleTimeoutMs
 				: DEFAULT_STALE_TIMEOUT_MS;
 		this.#onNodesChanged = options.onNodesChanged;
+		this.#onBrainUpdated = options.onBrainUpdated;
 		this.#chiefBotId = options.chiefBotId;
 		this.#now = options.now ?? (() => new Date());
 
@@ -521,7 +532,7 @@ export class CompanionMeshHub {
 			}
 		}
 		for (const socket of brokenSockets) {
-			this.#evictSocket(socket, 4001, "Companion socket send failed during heartbeat");
+			this.#evictSocket(socket, WS_CLOSE_TIMEOUT, "Companion socket send failed during heartbeat");
 		}
 	}
 
@@ -535,7 +546,7 @@ export class CompanionMeshHub {
 			}
 		}
 		for (const socket of staleSockets) {
-			this.#evictSocket(socket, 4001, "Companion heartbeat timeout");
+			this.#evictSocket(socket, WS_CLOSE_TIMEOUT, "Companion heartbeat timeout");
 		}
 	}
 
@@ -669,6 +680,7 @@ export class CompanionMeshHub {
 				const localMeta = await this.#buildLocalBrainMetaMap(brainFs);
 				let appliedAny = false;
 				let headSha: string | null = null;
+				const writtenPaths: string[] = [];
 				for (const [rawRelPath, content] of Object.entries(params.files ?? {})) {
 					if (typeof content !== "string" || !isAllowedSyncBrainPath(rawRelPath)) continue;
 					const relPath = normalizeRelPath(rawRelPath);
@@ -693,9 +705,17 @@ export class CompanionMeshHub {
 							protectedSoulWrite: true,
 						});
 						appliedAny = true;
+						writtenPaths.push(relPath);
 						if (res.commitSha) headSha = res.commitSha;
 					} catch {
 						// Skip invalid or protected paths safely
+					}
+				}
+				if (appliedAny && writtenPaths.length > 0) {
+					try {
+						this.#onBrainUpdated?.(writtenPaths);
+					} catch {
+						// Callback errors must never disrupt companion sync
 					}
 				}
 				return { applied: appliedAny, headSha };
@@ -895,9 +915,11 @@ export class CompanionMeshHub {
 
 	getCachedSnapshot(nodeId?: string): CompanionCachedSnapshot | null {
 		if (nodeId) {
-			const known = this.#knownNodes.get(nodeId);
+			const known = this.#findKnownNode(nodeId);
 			if (known?.snapshot) return known.snapshot;
-			return stripSnapshotMeta(this.#store?.getCompanionSnapshot(nodeId)?.snapshot ?? null);
+			return stripSnapshotMeta(
+				this.#store?.getCompanionSnapshot(known?.descriptor.nodeId ?? nodeId)?.snapshot ?? null,
+			);
 		}
 		let latest: CompanionCachedSnapshot | null = null;
 		let latestMs = -1;
@@ -923,14 +945,65 @@ export class CompanionMeshHub {
 		return latest;
 	}
 
+	#findKnownNode(target?: string): KnownNodeState | undefined {
+		const trimmed = target?.trim();
+		if (!trimmed) return undefined;
+		const exactId = this.#knownNodes.get(trimmed);
+		if (exactId) return exactId;
+		const lower = trimmed.toLowerCase();
+		let caseInsensitiveHostMatch: KnownNodeState | undefined;
+		for (const state of this.#knownNodes.values()) {
+			if (state.descriptor.hostname === trimmed) return state;
+			if (!caseInsensitiveHostMatch && state.descriptor.hostname.toLowerCase() === lower) {
+				caseInsensitiveHostMatch = state;
+			}
+		}
+		return caseInsensitiveHostMatch;
+	}
+
 	#pickFallbackKnownNode(preferredNodeId?: string): KnownNodeState | undefined {
 		if (preferredNodeId) {
-			const exact = this.#knownNodes.get(preferredNodeId);
-			if (exact) return exact;
+			const matched = this.#findKnownNode(preferredNodeId);
+			if (matched) return matched;
 		}
 		return [...this.#knownNodes.values()].sort(
 			(a, b) => parseIsoMs(b.descriptor.lastSeenAt) - parseIsoMs(a.descriptor.lastSeenAt),
 		)[0];
+	}
+
+	/**
+	 * Resolve an online companion node matching optional capability and nodeId/hostname.
+	 * Prefers exact `nodeId` match first, then exact hostname, then case-insensitive hostname.
+	 * When `strictNodeId` is true and `preferredNodeId` does not match an online capable node,
+	 * returns `null` instead of falling back to another computer.
+	 */
+	resolveNode(options?: {
+		requiredCapability?: CompanionNodeCapability;
+		preferredNodeId?: string;
+		strictNodeId?: boolean;
+	}): CompanionNodeDescriptor | null {
+		const descriptors = this.listDescriptors();
+		const preferredTarget = options?.preferredNodeId?.trim() || undefined;
+		if (!preferredTarget) {
+			return selectBestNode(descriptors, options?.requiredCapability);
+		}
+		const eligible = descriptors.filter(node => {
+			if (!node.online) return false;
+			if (options?.requiredCapability && !node.capabilities.includes(options.requiredCapability)) return false;
+			return true;
+		});
+		const lowerTarget = preferredTarget.toLowerCase();
+		const matched =
+			eligible.find(node => node.nodeId === preferredTarget) ??
+			eligible.find(node => node.hostname === preferredTarget) ??
+			eligible.find(node => node.hostname.toLowerCase() === lowerTarget);
+		if (matched) {
+			return matched;
+		}
+		if (options?.strictNodeId) {
+			return null;
+		}
+		return selectBestNode(descriptors, options?.requiredCapability);
 	}
 
 	#buildOfflineWarning(reason: string, cachedSnapshot: CompanionCachedSnapshot | null): string {
@@ -940,17 +1013,53 @@ export class CompanionMeshHub {
 		return `Companion node unavailable (${reason}) and no cached companion snapshot is available.`;
 	}
 
+	#buildStrictNodeUnavailableReason(
+		preferredTarget: string,
+		matchedKnown: KnownNodeState | undefined,
+		requiredCapability?: CompanionNodeCapability,
+	): string {
+		if (matchedKnown?.descriptor.online && requiredCapability) {
+			return `Requested companion node "${preferredTarget}" (${matchedKnown.descriptor.nodeId}) does not support required capability "${requiredCapability}"`;
+		}
+		if (matchedKnown) {
+			return `Requested companion node "${preferredTarget}" (${matchedKnown.descriptor.nodeId}) is offline`;
+		}
+		return `Requested companion node "${preferredTarget}" not found or offline`;
+	}
+
 	async callNode<M extends CompanionBridgeMethod>(
 		method: M,
 		params: CompanionBridgeParamsMap[M],
 		options?: CompanionCallNodeOptions,
 	): Promise<CompanionCallNodeResult<M>> {
-		const selected = selectBestNode(this.listDescriptors(), options?.requiredCapability, options?.preferredNodeId, {
+		const preferredTarget = options?.preferredNodeId?.trim() || undefined;
+		const selected = this.resolveNode({
+			requiredCapability: options?.requiredCapability,
+			preferredNodeId: preferredTarget,
 			strictNodeId: options?.strictNodeId,
 		});
 		if (!selected) {
-			const fallbackKnown = this.#pickFallbackKnownNode(options?.preferredNodeId);
-			const cachedSnapshot = this.getCachedSnapshot(options?.preferredNodeId ?? fallbackKnown?.descriptor.nodeId);
+			if (options?.strictNodeId && preferredTarget) {
+				const matchedKnown = this.#findKnownNode(preferredTarget);
+				const cachedSnapshot = matchedKnown ? this.getCachedSnapshot(matchedKnown.descriptor.nodeId) : null;
+				const reason = this.#buildStrictNodeUnavailableReason(
+					preferredTarget,
+					matchedKnown,
+					options.requiredCapability,
+				);
+				return {
+					online: false,
+					offline: true,
+					...(matchedKnown
+						? { nodeId: matchedKnown.descriptor.nodeId, lastSeenAt: matchedKnown.descriptor.lastSeenAt }
+						: {}),
+					cachedSnapshot,
+					warning: this.#buildOfflineWarning(reason, cachedSnapshot),
+					error: reason,
+				};
+			}
+			const fallbackKnown = this.#pickFallbackKnownNode(preferredTarget);
+			const cachedSnapshot = this.getCachedSnapshot(preferredTarget ?? fallbackKnown?.descriptor.nodeId);
 			return {
 				online: false,
 				offline: true,
@@ -992,7 +1101,11 @@ export class CompanionMeshHub {
 					// If the socket sent zero inbound frames during the entire RPC wait, evict it immediately
 					// so subsequent calls degrade instantly instead of hanging on a dead connection.
 					if (active.inboundFrameSeq === seqBefore && this.#connections.get(active.socket) === active) {
-						this.#evictSocket(active.socket, 4001, `Companion RPC "${method}" timed out on silent socket`);
+						this.#evictSocket(
+							active.socket,
+							WS_CLOSE_TIMEOUT,
+							`Companion RPC "${method}" timed out on silent socket`,
+						);
 					}
 					if (READ_ONLY_FALLBACK_METHODS.has(method)) {
 						const cachedSnapshot = this.getCachedSnapshot(selected.nodeId);
@@ -1028,13 +1141,33 @@ export class CompanionMeshHub {
 	 * Query real activity source health over the Companion Bridge (`activity.health`),
 	 * falling back cleanly to cached health / empty state when offline or timed out.
 	 */
-	async queryActivityHealth(nodeId?: string, timeoutMs?: number): Promise<CompanionActivityHealthResponse> {
-		const selected = selectBestNode(this.listDescriptors(), undefined, nodeId);
-		const fallbackKnown = selected ? this.#knownNodes.get(selected.nodeId) : this.#pickFallbackKnownNode(nodeId);
+	async queryActivityHealth(
+		nodeId?: string,
+		timeoutMs?: number,
+		options?: { strictNodeId?: boolean },
+	): Promise<CompanionActivityHealthResponse> {
+		const preferredTarget = nodeId?.trim() || undefined;
+		const selected = this.resolveNode({
+			preferredNodeId: preferredTarget,
+			strictNodeId: options?.strictNodeId,
+		});
+		const fallbackKnown = selected
+			? this.#knownNodes.get(selected.nodeId)
+			: options?.strictNodeId && preferredTarget
+				? this.#findKnownNode(preferredTarget)
+				: this.#pickFallbackKnownNode(preferredTarget);
 		const cachedHealth = fallbackKnown?.cachedHealth ? [...fallbackKnown.cachedHealth] : [];
-		const cachedSnapshot = this.getCachedSnapshot(nodeId ?? fallbackKnown?.descriptor.nodeId);
+		const cachedSnapshot = fallbackKnown
+			? this.getCachedSnapshot(fallbackKnown.descriptor.nodeId)
+			: options?.strictNodeId && preferredTarget
+				? null
+				: this.getCachedSnapshot(preferredTarget);
 
 		if (!selected) {
+			const strictReason =
+				options?.strictNodeId && preferredTarget
+					? this.#buildStrictNodeUnavailableReason(preferredTarget, fallbackKnown)
+					: undefined;
 			return {
 				online: false,
 				offline: true,
@@ -1045,9 +1178,11 @@ export class CompanionMeshHub {
 				cached: cachedHealth.length > 0,
 				cachedSnapshot,
 				warning:
-					cachedHealth.length > 0
+					strictReason ??
+					(cachedHealth.length > 0
 						? "Using cached companion activity health (no online companion node)."
-						: "No online companion node available to report activity health.",
+						: "No online companion node available to report activity health."),
+				...(strictReason ? { error: strictReason } : {}),
 			};
 		}
 
@@ -1092,7 +1227,11 @@ export class CompanionMeshHub {
 				active.inboundFrameSeq === seqBefore &&
 				this.#connections.get(active.socket) === active
 			) {
-				this.#evictSocket(active.socket, 4001, 'Companion RPC "activity.health" timed out on silent socket');
+				this.#evictSocket(
+					active.socket,
+					WS_CLOSE_TIMEOUT,
+					'Companion RPC "activity.health" timed out on silent socket',
+				);
 			}
 			return {
 				online: false,
@@ -1119,14 +1258,35 @@ export class CompanionMeshHub {
 		params: CompanionOmpMemoryQueryParams,
 		nodeId?: string,
 		timeoutMs?: number,
+		options?: { strictNodeId?: boolean },
 	): Promise<CompanionOmpMemoryQueryResponse> {
-		const descriptors = this.listDescriptors();
+		const preferredTarget = nodeId?.trim() || undefined;
 		const selected =
-			selectBestNode(descriptors, "local_memory", nodeId) ?? selectBestNode(descriptors, undefined, nodeId);
-		const fallbackKnown = selected ? this.#knownNodes.get(selected.nodeId) : this.#pickFallbackKnownNode(nodeId);
-		const cachedSnapshot = this.getCachedSnapshot(nodeId ?? fallbackKnown?.descriptor.nodeId);
+			this.resolveNode({
+				requiredCapability: "local_memory",
+				preferredNodeId: preferredTarget,
+				strictNodeId: options?.strictNodeId,
+			}) ??
+			this.resolveNode({
+				preferredNodeId: preferredTarget,
+				strictNodeId: options?.strictNodeId,
+			});
+		const fallbackKnown = selected
+			? this.#knownNodes.get(selected.nodeId)
+			: options?.strictNodeId && preferredTarget
+				? this.#findKnownNode(preferredTarget)
+				: this.#pickFallbackKnownNode(preferredTarget);
+		const cachedSnapshot = fallbackKnown
+			? this.getCachedSnapshot(fallbackKnown.descriptor.nodeId)
+			: options?.strictNodeId && preferredTarget
+				? null
+				: this.getCachedSnapshot(preferredTarget);
 
 		if (!selected) {
+			const strictReason =
+				options?.strictNodeId && preferredTarget
+					? this.#buildStrictNodeUnavailableReason(preferredTarget, fallbackKnown)
+					: undefined;
 			return {
 				online: false,
 				offline: true,
@@ -1135,7 +1295,11 @@ export class CompanionMeshHub {
 					: {}),
 				result: null,
 				cachedSnapshot,
-				warning: this.#buildOfflineWarning("no online companion node for omp_memory.query", cachedSnapshot),
+				warning: this.#buildOfflineWarning(
+					strictReason ?? "no online companion node for omp_memory.query",
+					cachedSnapshot,
+				),
+				...(strictReason ? { error: strictReason } : {}),
 			};
 		}
 
@@ -1171,7 +1335,11 @@ export class CompanionMeshHub {
 				active.inboundFrameSeq === seqBefore &&
 				this.#connections.get(active.socket) === active
 			) {
-				this.#evictSocket(active.socket, 4001, 'Companion RPC "omp_memory.query" timed out on silent socket');
+				this.#evictSocket(
+					active.socket,
+					WS_CLOSE_TIMEOUT,
+					'Companion RPC "omp_memory.query" timed out on silent socket',
+				);
 			}
 			return {
 				online: false,
@@ -1201,14 +1369,20 @@ export class CompanionMeshHub {
 		const fileMeta: Record<string, BrainFileMeta> = {};
 		const entries = await brainFs.listFiles().catch(() => []);
 
-		// Prioritize core root markdown files first, then most recently updated
-		// daily/, skills/, and reflections/ files so large daily logs never starve skills/reflections.
+		// Prioritize core root markdown files first, then self-authored prompts/*.md modules,
+		// then most recently updated daily/, skills/, and reflections/ files so large daily logs
+		// never starve core prompts, skills, or reflections.
+		const rankTier = (rawPath: string): number => {
+			const rel = normalizeRelPath(rawPath);
+			if (!rel.includes("/")) return 0;
+			if (rel.toLowerCase().startsWith("prompts/")) return 1;
+			return 2;
+		};
 		const eligible = entries
 			.filter(entry => isAllowedSyncBrainPath(entry.path) && entry.size <= MAX_SYNC_BRAIN_FILE_BYTES)
 			.sort((a, b) => {
-				const aIsRoot = !normalizeRelPath(a.path).includes("/");
-				const bIsRoot = !normalizeRelPath(b.path).includes("/");
-				if (aIsRoot !== bIsRoot) return aIsRoot ? -1 : 1;
+				const tierDiff = rankTier(a.path) - rankTier(b.path);
+				if (tierDiff !== 0) return tierDiff;
 				if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
 				return a.path.localeCompare(b.path);
 			});
@@ -1235,12 +1409,19 @@ export class CompanionMeshHub {
 	): Promise<CompanionSyncReport> {
 		const direction = options?.direction ?? "bidirectional";
 		const allDescriptors = this.listDescriptors();
-		const targetOnline = allDescriptors.filter(
-			node => node.online && (!options?.nodeId || node.nodeId === options.nodeId),
-		);
-		const offlineNodes = allDescriptors
-			.filter(node => !node.online && (!options?.nodeId || node.nodeId === options.nodeId))
-			.map(node => node.nodeId);
+		const targetFilter = options?.nodeId?.trim() || undefined;
+		const resolvedFilterNodeId = targetFilter
+			? (this.#findKnownNode(targetFilter)?.descriptor.nodeId ?? targetFilter)
+			: undefined;
+		const matchesTarget = (node: CompanionNodeDescriptor): boolean => {
+			if (!resolvedFilterNodeId) return true;
+			return (
+				node.nodeId === resolvedFilterNodeId ||
+				node.hostname.toLowerCase() === (targetFilter ?? resolvedFilterNodeId).toLowerCase()
+			);
+		};
+		const targetOnline = allDescriptors.filter(node => node.online && matchesTarget(node));
+		const offlineNodes = allDescriptors.filter(node => !node.online && matchesTarget(node)).map(node => node.nodeId);
 
 		const report: CompanionSyncReport = {
 			ok: targetOnline.length > 0,
@@ -1287,6 +1468,7 @@ export class CompanionMeshHub {
 				if (direction === "pull" || direction === "bidirectional") {
 					const pulled = await this.callNode("memory.sync_pull", sinceIso ? { since: sinceIso } : {}, {
 						preferredNodeId: node.nodeId,
+						strictNodeId: true,
 					});
 					if (pulled.online) {
 						const delta: BotMemorySyncDelta = {
@@ -1313,7 +1495,7 @@ export class CompanionMeshHub {
 								memories: localDelta.memories,
 								openLoops: localDelta.openLoops,
 							},
-							{ preferredNodeId: node.nodeId },
+							{ preferredNodeId: node.nodeId, strictNodeId: true },
 						);
 						if (pushed.online) {
 							detail.memoriesPushed = localDelta.memories.length;
@@ -1322,15 +1504,17 @@ export class CompanionMeshHub {
 					}
 				}
 
-				// 3. Conflict-safe bidirectional non-SOUL brain files merge (core + daily/ + skills/ + reflections/; SOUL.md strictly skipped)
+				// 3. Conflict-safe bidirectional non-SOUL brain files merge (core + prompts/*.md + daily/ + skills/ + reflections/; SOUL.md & ADVISOR.md strictly skipped)
 				let pulledBrainFiles: Record<string, string> | null = null;
 				let pulledBrainMeta: Record<string, Partial<BrainFileMeta>> = {};
 				let pulledHeadSha: string | null = null;
 
 				if (direction === "pull" || direction === "bidirectional") {
-					const pulledBrain = await this.callNode("brain.pull", {}, { preferredNodeId: node.nodeId }).catch(
-						() => null,
-					);
+					const pulledBrain = await this.callNode(
+						"brain.pull",
+						{},
+						{ preferredNodeId: node.nodeId, strictNodeId: true },
+					).catch(() => null);
 					if (pulledBrain?.online && pulledBrain.result.files) {
 						pulledBrainFiles = pulledBrain.result.files;
 						pulledHeadSha = typeof pulledBrain.result.headSha === "string" ? pulledBrain.result.headSha : null;
@@ -1346,6 +1530,7 @@ export class CompanionMeshHub {
 							knownNode?.lastRemoteBrainHeadSha !== null &&
 							knownNode?.lastRemoteBrainHeadSha === pulledHeadSha;
 						const localMeta = await this.#buildLocalBrainMetaMap(brainFs);
+						const pulledPaths: string[] = [];
 
 						for (const [rawRelPath, content] of Object.entries(pulledBrain.result.files)) {
 							if (typeof content !== "string" || !isAllowedSyncBrainPath(rawRelPath)) continue;
@@ -1381,8 +1566,16 @@ export class CompanionMeshHub {
 									protectedSoulWrite: true,
 								});
 								detail.brainFilesPulled += 1;
+								pulledPaths.push(relPath);
 							} catch {
 								// ignore protected/invalid brain paths
+							}
+						}
+						if (pulledPaths.length > 0) {
+							try {
+								this.#onBrainUpdated?.(pulledPaths);
+							} catch {
+								// Callback errors must never disrupt companion sync
 							}
 						}
 					}
@@ -1420,6 +1613,7 @@ export class CompanionMeshHub {
 						};
 						const pushedBrain = await this.callNode("brain.push", pushPayload, {
 							preferredNodeId: node.nodeId,
+							strictNodeId: true,
 						}).catch(() => null);
 						if (pushedBrain?.online && pushedBrain.result.applied) {
 							detail.brainFilesPushed = Object.keys(filesToPush).length;
@@ -1428,9 +1622,11 @@ export class CompanionMeshHub {
 				}
 
 				// 4. Refresh cached offline snapshot (best-effort)
-				const fetchedSnap = await this.callNode("snapshot.fetch", {}, { preferredNodeId: node.nodeId }).catch(
-					() => null,
-				);
+				const fetchedSnap = await this.callNode(
+					"snapshot.fetch",
+					{},
+					{ preferredNodeId: node.nodeId, strictNodeId: true },
+				).catch(() => null);
 				const now = this.#now();
 				const known = this.#knownNodes.get(node.nodeId);
 				if (known) {

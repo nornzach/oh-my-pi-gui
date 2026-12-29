@@ -302,7 +302,7 @@ export function BotInlineFindBar({
 	);
 }
 
-const APPROVAL_CYCLE: BotApprovalMode[] = ["inherit", "smart-auto", "ask", "full-auto"];
+const APPROVAL_CYCLE: BotApprovalMode[] = ["inherit", "smart-auto", "executive-auto", "ask", "full-auto"];
 
 export function BotComposerQuickControls({ bot, onError }: { bot: BotProfile; onError: (message: string) => void }) {
 	const t = useT();
@@ -311,6 +311,7 @@ export function BotComposerQuickControls({ bot, onError }: { bot: BotProfile; on
 	const connectionState = useBotHostStore(s => s.connectionState);
 	const remoteModels = useBotHostStore(s => s.remoteModels);
 	const remoteModelsLoaded = useBotHostStore(s => s.remoteModelsLoaded);
+	const remoteModelsLoading = useBotHostStore(s => s.remoteModelsLoading);
 	const remoteModelsError = useBotHostStore(s => s.remoteModelsError);
 	const loadRemoteModels = useBotHostStore(s => s.loadRemoteModels);
 	const isRemoteHost = hostMode !== "local";
@@ -330,9 +331,21 @@ export function BotComposerQuickControls({ bot, onError }: { bot: BotProfile; on
 		}
 		if (!isRemoteHost || connectionState !== "connected") return;
 		if (openFetchDoneRef.current && remoteModelsLoaded) return;
+		if (remoteModelsLoading) {
+			openFetchDoneRef.current = true;
+			return;
+		}
 		openFetchDoneRef.current = true;
 		void loadRemoteModels(bot.id).catch(() => undefined);
-	}, [bot.id, connectionState, isRemoteHost, loadRemoteModels, modelMenuOpen, remoteModelsLoaded]);
+	}, [
+		bot.id,
+		connectionState,
+		isRemoteHost,
+		loadRemoteModels,
+		modelMenuOpen,
+		remoteModelsLoaded,
+		remoteModelsLoading,
+	]);
 
 	const currentModelShort = useMemo(() => {
 		const raw = bot.model?.trim();
@@ -349,9 +362,11 @@ export function BotComposerQuickControls({ bot, onError }: { bot: BotProfile; on
 			? t("bots.approvalMode.ask")
 			: currentApproval === "full-auto"
 				? t("bots.approvalMode.autoAll")
-				: currentApproval === "smart-auto"
-					? t("bots.approvalMode.smartAuto")
-					: t("bots.approvalMode.inherit");
+				: currentApproval === "executive-auto"
+					? t("bots.approvalMode.executiveAuto")
+					: currentApproval === "smart-auto"
+						? t("bots.approvalMode.smartAuto")
+						: t("bots.approvalMode.inherit");
 
 	const handleSelectModel = async (model: string) => {
 		if ((bot.model ?? "") === model) return;
@@ -399,11 +414,17 @@ export function BotComposerQuickControls({ bot, onError }: { bot: BotProfile; on
 				loadingLabel={isRemoteHost ? t("bots.modelsLoading") : undefined}
 				onCommit={next => void handleSelectModel(next)}
 				onOpenChange={setModelMenuOpen}
+				onRefreshCandidates={
+					isRemoteHost && connectionState === "connected"
+						? () => void loadRemoteModels(bot.id, { refresh: true }).catch(() => undefined)
+						: undefined
+				}
 				onRetryCandidates={
 					isRemoteHost && connectionState === "connected"
 						? () => void loadRemoteModels(bot.id).catch(() => undefined)
 						: undefined
 				}
+				refreshingCandidates={isRemoteHost ? remoteModelsLoading : false}
 				searchPlaceholder={t("bots.quickModelSearch")}
 				size="inline"
 				title={bot.model || t("bots.modelDefault")}

@@ -39,6 +39,7 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 	const connectionBaseUrl = useBotHostStore(s => s.connection?.baseUrl ?? "");
 	const remoteModels = useBotHostStore(s => s.remoteModels);
 	const remoteModelsLoaded = useBotHostStore(s => s.remoteModelsLoaded);
+	const remoteModelsLoading = useBotHostStore(s => s.remoteModelsLoading);
 	const remoteModelsError = useBotHostStore(s => s.remoteModelsError);
 	const loadRemoteModels = useBotHostStore(s => s.loadRemoteModels);
 	const createBot = useBotHostStore(s => s.createBot);
@@ -357,6 +358,12 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 						candidates={isRemoteHost ? remoteCandidates : undefined}
 						candidatesLoading={isRemoteHost ? modelsLoading : undefined}
 						candidatesError={isRemoteHost ? remoteModelsError : undefined}
+						refreshingCandidates={isRemoteHost ? remoteModelsLoading : false}
+						onRefreshCandidates={
+							isRemoteHost && !hostDisconnected
+								? () => void loadRemoteModels(undefined, { refresh: true })
+								: undefined
+						}
 						onRetryCandidates={isRemoteHost && !hostDisconnected ? () => void loadRemoteModels() : undefined}
 						allowCustom
 						triggerClassName="h-8 py-1 text-omp-xs"

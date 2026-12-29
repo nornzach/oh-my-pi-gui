@@ -142,6 +142,7 @@ interface QueuedBriefingItem {
 interface QueuedApprovalItem {
 	approval: OutboundApprovalPayload;
 	queuedAt: number;
+	chatId?: string;
 }
 
 interface ManagedChannelEntry {
@@ -186,7 +187,7 @@ function normalizePersistedBriefing(raw: unknown): QueuedBriefingItem | null {
 
 function normalizePersistedApproval(raw: unknown): QueuedApprovalItem | null {
 	if (!raw || typeof raw !== "object") return null;
-	const rec = raw as { approval?: unknown; queuedAt?: unknown };
+	const rec = raw as { approval?: unknown; queuedAt?: unknown; chatId?: unknown };
 	if (!rec.approval || typeof rec.approval !== "object") return null;
 	const a = rec.approval as Partial<OutboundApprovalPayload> & { id?: string };
 	const approvalId =
@@ -208,7 +209,8 @@ function normalizePersistedApproval(raw: unknown): QueuedApprovalItem | null {
 			: {}),
 	};
 	const queuedAt = typeof rec.queuedAt === "number" && Number.isFinite(rec.queuedAt) ? rec.queuedAt : Date.now();
-	return { approval, queuedAt };
+	const chatId = typeof rec.chatId === "string" && rec.chatId.trim() ? rec.chatId.trim() : undefined;
+	return { approval, queuedAt, ...(chatId ? { chatId } : {}) };
 }
 
 export class ChannelManager {
@@ -349,6 +351,7 @@ export class ChannelManager {
 					channelId: entry.config.id,
 					approval: item.approval,
 					queuedAt: item.queuedAt,
+					...(item.chatId ? { chatId: item.chatId } : {}),
 				});
 			}
 		}
@@ -361,7 +364,12 @@ export class ChannelManager {
 		for (const [channelId, items] of this.#pendingPersistedApprovals.entries()) {
 			if (this.#entries.has(channelId)) continue;
 			for (const item of items) {
-				queuedApprovals.push({ channelId, approval: item.approval, queuedAt: item.queuedAt });
+				queuedApprovals.push({
+					channelId,
+					approval: item.approval,
+					queuedAt: item.queuedAt,
+					...(item.chatId ? { chatId: item.chatId } : {}),
+				});
 			}
 		}
 		return { telegramOffsets, queuedBriefings, queuedApprovals };
@@ -535,6 +543,9 @@ export class ChannelManager {
 		const tasks: Array<Promise<ChannelSendResult>> = [];
 
 		for (const entry of this.#entries.values()) {
+			if (opts?.channelId && entry.config.id !== opts.channelId) {
+				continue;
+			}
 			if (!entry.config.enabled || !entry.adapter) {
 				continue;
 			}
@@ -682,7 +693,11 @@ export class ChannelManager {
 							});
 							continue;
 						}
-						const res = await this.#safeSendWithTimeout(() => adapter.sendApproval(payload), entry, now);
+						const res = await this.#safeSendWithTimeout(
+							() => adapter.sendApproval(payload, item.chatId),
+							entry,
+							now,
+						);
 						if (res.ok) {
 							this.#markSent(dedupKey, now.getTime());
 						} else {
@@ -727,10 +742,14 @@ export class ChannelManager {
 		this.#pruneDedup(now.getTime());
 
 		const shouldQueueDuringQuiet = opts?.isBackground === true && opts?.urgent !== true;
+		const normalizedChatId = typeof opts?.chatId === "string" && opts.chatId.trim() ? opts.chatId.trim() : undefined;
 		let queueDirty = false;
 		const tasks: Array<Promise<ChannelSendResult>> = [];
 
 		for (const entry of this.#entries.values()) {
+			if (opts?.channelId && entry.config.id !== opts.channelId) {
+				continue;
+			}
 			if (!entry.config.enabled || !entry.adapter) {
 				continue;
 			}
@@ -755,6 +774,7 @@ export class ChannelManager {
 				const added = this.#enqueueApproval(entry.queuedApprovals, {
 					approval: payload,
 					queuedAt: now.getTime(),
+					...(normalizedChatId ? { chatId: normalizedChatId } : {}),
 				});
 				if (!added) {
 					tasks.push(
@@ -781,7 +801,7 @@ export class ChannelManager {
 
 			const adapter = entry.adapter;
 			tasks.push(
-				this.#safeSendWithTimeout(() => adapter.sendApproval(payload), entry, now).then(res => {
+				this.#safeSendWithTimeout(() => adapter.sendApproval(payload, normalizedChatId), entry, now).then(res => {
 					if (res.ok) {
 						this.#markSent(dedupKey, now.getTime());
 					}

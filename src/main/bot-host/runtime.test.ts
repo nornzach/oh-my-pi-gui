@@ -2878,9 +2878,20 @@ describe("BotRuntime", () => {
 
 			await waitFor(() => spawnSpy.mock.calls.length > 0);
 			const spawnedCmd = spawnSpy.mock.calls[0]?.[0] as string[];
+			const spawnedOpts = spawnSpy.mock.calls[0]?.[1] as
+				| { detached?: boolean; stdin?: string; stdout?: string; stderr?: string }
+				| undefined;
 			expect(spawnedCmd[0]).toBe("bash");
 			expect(spawnedCmd[1]).toBe("-c");
-			expect(spawnedCmd[2]).toBe(`bash -- '${scriptPath.replaceAll("'", "'\\''")}'`);
+			const expectedLogPath = path.join(trickyDir, "logs", "upgrade.log");
+			expect(spawnedCmd[2]).toBe(
+				`exec </dev/null >'${expectedLogPath.replaceAll("'", "'\\''")}' 2>&1; bash -- '${scriptPath.replaceAll("'", "'\\''")}'`,
+			);
+			if (process.platform !== "win32") {
+				expect(spawnedOpts?.detached).toBe(true);
+			}
+			expect(spawnedOpts?.stdout).toBe("ignore");
+			expect(spawnedOpts?.stderr).toBe("ignore");
 
 			const child = spawnSpy.mock.results[0]?.value as { exited: Promise<number> } | undefined;
 			expect(child).toBeDefined();

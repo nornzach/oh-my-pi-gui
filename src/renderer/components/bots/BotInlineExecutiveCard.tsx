@@ -1,5 +1,7 @@
 import {
 	AlertTriangle,
+	BookmarkCheck,
+	BookmarkPlus,
 	Check,
 	ChevronDown,
 	ChevronUp,
@@ -140,6 +142,7 @@ export const BotInlineBriefingMessage = memo(function BotInlineBriefingMessage({
 	const markBriefingRead = useBotHostStore(s => s.markBriefingRead);
 	const rateBriefing = useBotHostStore(s => s.rateBriefing);
 	const recordBriefingSignal = useBotHostStore(s => s.recordBriefingSignal);
+	const curateBriefing = useBotHostStore(s => s.curateBriefing);
 	const generateBriefingAudio = useBotHostStore(s => s.generateBriefingAudio);
 	const mergeSpeculativeBranch = useBotHostStore(s => s.mergeSpeculativeBranch);
 	const discardSpeculativeBranch = useBotHostStore(s => s.discardSpeculativeBranch);
@@ -150,12 +153,15 @@ export const BotInlineBriefingMessage = memo(function BotInlineBriefingMessage({
 	const [audioOpen, setAudioOpen] = useState(false);
 	const [audioGenerating, setAudioGenerating] = useState(false);
 	const [ratingBusy, setRatingBusy] = useState(false);
+	const [curateBusy, setCurateBusy] = useState(false);
+	const [optimisticCurated, setOptimisticCurated] = useState<boolean | null>(null);
 	const [branchBusy, setBranchBusy] = useState<"merge" | "discard" | null>(null);
 	const [actionError, setActionError] = useState<string | null>(null);
 
 	const mountedRef = useRef(true);
 	const audioBusyRef = useRef(false);
 	const ratingBusyRef = useRef(false);
+	const curateBusyRef = useRef(false);
 	const branchBusyRef = useRef(false);
 
 	useEffect(() => {
@@ -164,6 +170,11 @@ export const BotInlineBriefingMessage = memo(function BotInlineBriefingMessage({
 			mountedRef.current = false;
 		};
 	}, []);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: clear optimistic curation when server briefing updates
+	useEffect(() => {
+		setOptimisticCurated(null);
+	}, [briefing.id, briefing.curatedFollowup]);
 
 	const timeLabels = useMemo(() => ({ yesterday: t("bots.yesterday"), justNow: t("bots.justNow") }), [t]);
 	const bodyContent = useMemo(
@@ -201,6 +212,32 @@ export const BotInlineBriefingMessage = memo(function BotInlineBriefingMessage({
 		} finally {
 			ratingBusyRef.current = false;
 			if (mountedRef.current) setRatingBusy(false);
+		}
+	};
+
+	const isCurated = optimisticCurated ?? Boolean(briefing.curatedFollowup?.trim());
+
+	const handleCurate = async () => {
+		if (!canQuery || curateBusyRef.current) return;
+		triggerMarkRead();
+		curateBusyRef.current = true;
+		const nextCurated = !isCurated;
+		const followup = nextCurated
+			? briefing.title.trim() || briefing.summary?.trim() || bodyContent.trim().slice(0, 180)
+			: "";
+		setCurateBusy(true);
+		setOptimisticCurated(nextCurated);
+		setActionError(null);
+		try {
+			await curateBriefing(briefing.id, followup);
+		} catch (err) {
+			if (mountedRef.current) {
+				setOptimisticCurated(null);
+				setActionError(botErrorMessage(err));
+			}
+		} finally {
+			curateBusyRef.current = false;
+			if (mountedRef.current) setCurateBusy(false);
 		}
 	};
 
@@ -477,6 +514,28 @@ export const BotInlineBriefingMessage = memo(function BotInlineBriefingMessage({
 						)}
 					>
 						<ThumbsDown size={12} />
+					</button>
+					<button
+						type="button"
+						disabled={curateBusy || !canQuery}
+						aria-pressed={isCurated}
+						aria-label={isCurated ? t("bots.inlineBriefing.curated") : t("bots.inlineBriefing.curate")}
+						title={isCurated ? t("bots.inlineBriefing.curated") : t("bots.inlineBriefing.curate")}
+						data-briefing-curate-btn={briefing.id}
+						onClick={() => void handleCurate()}
+						className={cx(
+							"omp-pressable inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-omp-xxs transition-colors hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:opacity-40",
+							isCurated ? "bg-(--omp-accent-dim) text-(--omp-accent)" : "text-(--omp-dim)",
+						)}
+					>
+						{curateBusy ? (
+							<LoaderCircle size={12} className="animate-spin text-(--omp-accent)" />
+						) : isCurated ? (
+							<BookmarkCheck size={12} />
+						) : (
+							<BookmarkPlus size={12} />
+						)}
+						<span>{isCurated ? t("bots.inlineBriefing.curated") : t("bots.inlineBriefing.curate")}</span>
 					</button>
 					<button
 						type="button"

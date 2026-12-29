@@ -751,6 +751,8 @@ export class BotHostServer {
 					const hostBackend = this.#runtime.hostBackend ?? "docker";
 					const hostPlatform = this.#runtime.hostPlatform ?? process.platform;
 					const buildInfo = getBotHostBuildInfo();
+					const upgradeStatus =
+						typeof this.#runtime.getUpgradeStatus === "function" ? this.#runtime.getUpgradeStatus() : undefined;
 					return respond(
 						json({
 							ok: true,
@@ -761,6 +763,7 @@ export class BotHostServer {
 							hostBackend,
 							hostPlatform,
 							capabilities: this.#runtimeCapabilities(),
+							...(upgradeStatus ? { upgradeStatus } : {}),
 						}),
 					);
 				}
@@ -1805,7 +1808,13 @@ export class BotHostServer {
 						wrapRoutinePrompt(routine),
 						routine.id,
 						routine.name,
-						{ suppressNoop, modelOverride, ...(targetGroupId ? { groupId: targetGroupId } : {}) },
+						{
+							suppressNoop,
+							modelOverride,
+							routineSnapshot: routine,
+							isManualTrigger: true,
+							...(targetGroupId ? { groupId: targetGroupId } : {}),
+						},
 					);
 					this.#audit(routine.botId, "routine.run", routine.name, run.id);
 					return json({ run }, 201);
@@ -2063,7 +2072,41 @@ export class BotHostServer {
 			}
 			if (route.length === 1 && route[0] === "models" && request.method === "GET") {
 				const botId = url.searchParams.get("botId") ?? undefined;
-				return json({ models: await this.#runtime.listModels(botId) });
+				const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+				return json({ models: await this.#runtime.listModels(botId, { refresh }) });
+			}
+			if (route.length === 2 && route[0] === "agent-seed" && route[1] === "sync" && request.method === "POST") {
+				const rawBytes = await readLimitedBody(request, 4 * 1024 * 1024);
+				let payload: unknown;
+				try {
+					payload = JSON.parse(new TextDecoder().decode(rawBytes)) as unknown;
+				} catch {
+					return error("Invalid agent-seed sync JSON payload.", 400);
+				}
+				if (!isPlainRecord(payload)) {
+					return error("Agent-seed sync payload must be a JSON object.", 400);
+				}
+				try {
+					const result = await this.#runtime.syncModelAuthSeed({
+						agentSeedTarGzBase64:
+							typeof payload.agentSeedTarGzBase64 === "string" ? payload.agentSeedTarGzBase64 : null,
+						preferSeed: payload.preferSeed !== false,
+						removedProviders: Array.isArray(payload.removedProviders)
+							? payload.removedProviders.filter((p): p is string => typeof p === "string")
+							: undefined,
+						removedCredentialProviders: Array.isArray(payload.removedCredentialProviders)
+							? payload.removedCredentialProviders.filter((p): p is string => typeof p === "string")
+							: undefined,
+						removedAuthJsonProviders: Array.isArray(payload.removedAuthJsonProviders)
+							? payload.removedAuthJsonProviders.filter((p): p is string => typeof p === "string")
+							: undefined,
+						refreshModels: payload.refreshModels !== false,
+					});
+					return json(result, 200);
+				} catch (err) {
+					const msg = err instanceof Error ? err.message : String(err);
+					return error(msg, 400);
+				}
 			}
 			if (route.length === 1 && route[0] === "sync-seed" && request.method === "POST") {
 				const body = await readOptionalJsonRecord(request);
@@ -2622,6 +2665,19 @@ export class BotHostServer {
 					return json({ settings });
 				}
 			}
+			if (route[0] === "autonomy" && route.length === 2) {
+				if (route[1] === "snapshot" && request.method === "GET") {
+					const botId = url.searchParams.get("botId")?.trim() || undefined;
+					const forceRefresh =
+						url.searchParams.get("force") === "1" || url.searchParams.get("forceRefresh") === "1";
+					const snapshot = await this.#runtime.getAutonomySnapshot(
+						botId || forceRefresh
+							? { ...(botId ? { botId } : {}), ...(forceRefresh ? { forceRefresh: true } : {}) }
+							: undefined,
+					);
+					return json({ snapshot });
+				}
+			}
 			if (route[0] === "activity" && route.length === 2) {
 				if (route[1] === "health" && request.method === "GET") {
 					return json({ sources: await this.#runtime.getActivityHealth() });
@@ -2709,8 +2765,28 @@ export class BotHostServer {
 				}
 				if (route[1] === "test" && request.method === "POST") {
 					const body = await readJsonRecord(request);
+					const unwrappedConfig =
+						typeof body.kind !== "string" &&
+						typeof body.config === "object" &&
+						body.config !== null &&
+						!Array.isArray(body.config)
+							? (body.config as Record<string, unknown>)
+							: null;
+					const payload = unwrappedConfig
+						? {
+								...unwrappedConfig,
+								...(typeof body.channelId === "string" && body.channelId.trim()
+									? { channelId: body.channelId.trim() }
+									: {}),
+								...(typeof body.id === "string" &&
+								body.id.trim() &&
+								!(typeof unwrappedConfig.id === "string" && unwrappedConfig.id.trim())
+									? { id: body.id.trim() }
+									: {}),
+							}
+						: body;
 					const result = await this.#runtime.testChannel(
-						body as unknown as ChannelConfig | { channelId?: string; id?: string },
+						payload as unknown as ChannelConfig | { channelId?: string; id?: string },
 					);
 					return json(result);
 				}

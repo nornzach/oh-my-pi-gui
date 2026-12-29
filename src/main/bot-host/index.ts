@@ -34,11 +34,16 @@ if (role === "supervisor") {
 	const store = new BotStore(dbPath);
 	const chief = store.ensureChiefBot();
 	store.syncChiefExecutiveRoutines(chief.id, store.getExecutiveSettings());
+	const nativeAgentDir =
+		process.env.OMP_BOT_AGENT_DIR?.trim() ||
+		process.env.PI_CODING_AGENT_DIR?.trim() ||
+		process.env.OMP_CODING_AGENT_DIR?.trim() ||
+		undefined;
 	const nativeSupervisor =
 		hostBackend === "native"
 			? new NativeHostSupervisor({
 					dataDir: nativeDataDir,
-					agentDir: process.env.OMP_BOT_AGENT_DIR?.trim() || undefined,
+					agentDir: nativeAgentDir,
 					ompBin: process.env.OMP_BOT_BIN?.trim() || undefined,
 					getBotWorkDir: botId => store.getBot(botId)?.workDir ?? null,
 				})
@@ -116,13 +121,34 @@ if (role === "supervisor") {
 		runtime.setOmpReadyGate(ompReadyPromise);
 	}
 
-	const shutdown = () => {
-		scheduler.stop();
-		server.stop();
-		runtime.dispose();
-		store.close();
-		process.exit(0);
+	let shuttingDown = false;
+	const shutdown = async () => {
+		if (shuttingDown) return;
+		shuttingDown = true;
+		try {
+			scheduler.stop();
+			server.stop();
+			await Promise.race([
+				Promise.resolve()
+					.then(() => runtime.dispose())
+					.catch(error => {
+						console.error("[bot-host] runtime dispose failed:", error);
+					}),
+				Bun.sleep(4_000),
+			]);
+		} finally {
+			try {
+				store.close();
+			} catch (error) {
+				console.error("[bot-host] store close failed:", error);
+			}
+			process.exit(0);
+		}
 	};
-	process.on("SIGTERM", shutdown);
-	process.on("SIGINT", shutdown);
+	process.on("SIGTERM", () => {
+		void shutdown();
+	});
+	process.on("SIGINT", () => {
+		void shutdown();
+	});
 }

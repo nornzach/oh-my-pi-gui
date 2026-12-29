@@ -30,6 +30,7 @@ import {
 	type SyncDeltaOptions,
 	type UpdateBotOpenLoopInput,
 } from "../../shared/bot-core/memory-db";
+import { LocalSecretEnvelope, type SafeStorageLike } from "../../shared/bot-core/secret-envelope";
 import { redactBotSecrets } from "../../shared/bot-core/secrets";
 import {
 	isHiddenBotStubMessage,
@@ -926,13 +927,18 @@ interface QueuedLogInput {
 export class LocalBotStore {
 	readonly #db: DatabaseSync;
 	readonly #memory: BotMemoryEngine;
+	readonly #secretEnvelope: LocalSecretEnvelope;
 	readonly #stmtCache = new Map<string, StatementSync>();
 	#queuedLogs: QueuedLogInput[] = [];
 	#logFlushTimer: NodeJS.Timeout | null = null;
 	#closed = false;
 
-	constructor(dbPath: string) {
+	constructor(dbPath: string, options?: { safeStorage?: SafeStorageLike }) {
 		this.#db = new DatabaseSync(dbPath);
+		this.#secretEnvelope = new LocalSecretEnvelope(dbPath, {
+			keyFileName: ".local-bot-store.key",
+			safeStorage: options?.safeStorage,
+		});
 		this.#db.exec(
 			"PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
 		);
@@ -1349,21 +1355,25 @@ export class LocalBotStore {
 	}
 
 	getSetting(key: string): string | null {
+		if (this.#closed) return null;
 		const row = this.#stmt("SELECT value FROM settings WHERE key = ?").get(key) as { value: string } | undefined;
 		return row?.value ?? null;
 	}
 
 	setSetting(key: string, value: string): void {
+		if (this.#closed) return;
 		this.#stmt(
 			"INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 		).run(key, value);
 	}
 
 	deleteSetting(key: string): void {
+		if (this.#closed) return;
 		this.#stmt("DELETE FROM settings WHERE key = ?").run(key);
 	}
 
 	listSettingsByPrefix(prefix: string): Array<{ key: string; value: string }> {
+		if (this.#closed) return [];
 		return this.#stmt("SELECT key, value FROM settings WHERE key LIKE ? ESCAPE '\\' ORDER BY key ASC").all(
 			`${escapeLikePattern(prefix)}%`,
 		) as unknown as Array<{ key: string; value: string }>;
@@ -1517,22 +1527,36 @@ export class LocalBotStore {
 						signingSecret?: string;
 						headers?: Record<string, string>;
 					};
-					const existingSecret = this.getChannelSecret(rec.id) ?? {};
+					const secretKey = `executive_channel_secret:${rec.id}`;
+					const rawStoredSecret = this.getSetting(secretKey);
+					const unreadableStoredSecret =
+						rawStoredSecret !== null && this.#secretEnvelope.hasUnreadableCiphertext(rawStoredSecret);
+					const existingSecret = unreadableStoredSecret ? null : this.getChannelSecret(rec.id);
+					const hasNewBotToken = typeof rec.botToken === "string" && rec.botToken.trim().length > 0;
+					const hasNewSigningSecret = typeof rec.signingSecret === "string" && rec.signingSecret.trim().length > 0;
+					const hasNewHeaders = Boolean(rec.headers && typeof rec.headers === "object");
 					let secretChanged = false;
-					const nextSecret: StoredChannelSecret = { ...existingSecret };
-					if (typeof rec.botToken === "string" && rec.botToken.trim()) {
-						nextSecret.botToken = rec.botToken.trim();
+					const nextSecret: StoredChannelSecret = { ...(existingSecret ?? {}) };
+					if (hasNewBotToken) {
+						nextSecret.botToken = rec.botToken!.trim();
 						secretChanged = true;
 					}
-					if (typeof rec.signingSecret === "string" && rec.signingSecret.trim()) {
-						nextSecret.signingSecret = rec.signingSecret.trim();
+					if (hasNewSigningSecret) {
+						nextSecret.signingSecret = rec.signingSecret!.trim();
 						secretChanged = true;
 					}
-					if (rec.headers && typeof rec.headers === "object") {
+					if (hasNewHeaders) {
 						nextSecret.headers = { ...rec.headers };
 						secretChanged = true;
 					}
-					if (secretChanged) {
+					if (unreadableStoredSecret) {
+						// Preserve unreadable ciphertext unless the patch explicitly supplies a replacement primary secret.
+						const hasReplacementSecret =
+							rec.kind === "telegram" ? hasNewBotToken : hasNewSigningSecret || hasNewBotToken;
+						if (hasReplacementSecret) {
+							this.setChannelSecret(rec.id, nextSecret);
+						}
+					} else if (secretChanged) {
 						this.setChannelSecret(rec.id, nextSecret);
 					}
 					const clean: MessagingChannelConfig = {
@@ -1541,7 +1565,10 @@ export class LocalBotStore {
 						name: rec.name,
 						enabled: Boolean(rec.enabled),
 						botTokenConfigured: Boolean(
-							nextSecret.botToken || nextSecret.signingSecret || rec.botTokenConfigured,
+							nextSecret.botToken ||
+								nextSecret.signingSecret ||
+								rec.botTokenConfigured ||
+								unreadableStoredSecret,
 						),
 						chatId: rec.chatId ?? null,
 						webhookUrl: rec.webhookUrl ?? null,
@@ -1653,23 +1680,31 @@ export class LocalBotStore {
 	}
 
 	getChannelSecret(channelId: string): StoredChannelSecret | null {
-		const raw = this.getSetting(`executive_channel_secret:${channelId}`);
+		const key = `executive_channel_secret:${channelId}`;
+		const raw = this.getSetting(key);
 		if (!raw) return null;
+		const decrypted = this.#secretEnvelope.decrypt(raw);
+		if (!decrypted) return null;
 		try {
-			const parsed = JSON.parse(raw) as StoredChannelSecret;
-			return typeof parsed === "object" && parsed !== null ? parsed : null;
+			const parsed = JSON.parse(decrypted) as StoredChannelSecret;
+			if (typeof parsed !== "object" || parsed === null) return null;
+			if (!this.#secretEnvelope.isEncrypted(raw)) {
+				this.setSetting(key, this.#secretEnvelope.encrypt(decrypted));
+			}
+			return parsed;
 		} catch {
 			return null;
 		}
 	}
 
 	setChannelSecret(channelId: string, secret: StoredChannelSecret | null): void {
+		if (this.#closed) return;
 		const key = `executive_channel_secret:${channelId}`;
 		if (!secret) {
-			this.#stmt("DELETE FROM settings WHERE key = ?").run(key);
+			this.deleteSetting(key);
 			return;
 		}
-		this.setSetting(key, JSON.stringify(secret));
+		this.setSetting(key, this.#secretEnvelope.encrypt(JSON.stringify(secret)));
 	}
 
 	getChannelManagerState(): Partial<ChannelManagerPersistedState> | null {
@@ -1694,14 +1729,19 @@ export class LocalBotStore {
 	getCompanionBridgeConfig(): CompanionBridgeStoredConfig | null {
 		const raw = this.getSetting("companion_bridge_config");
 		if (!raw) return null;
+		const decrypted = this.#secretEnvelope.decrypt(raw);
+		if (!decrypted) return null;
 		try {
-			const parsed = JSON.parse(raw) as Partial<CompanionBridgeStoredConfig>;
+			const parsed = JSON.parse(decrypted) as Partial<CompanionBridgeStoredConfig>;
 			if (
 				typeof parsed.remoteUrl === "string" &&
 				parsed.remoteUrl.trim() &&
 				typeof parsed.token === "string" &&
 				parsed.token
 			) {
+				if (!this.#secretEnvelope.isEncrypted(raw)) {
+					this.setSetting("companion_bridge_config", this.#secretEnvelope.encrypt(decrypted));
+				}
 				return { remoteUrl: parsed.remoteUrl.trim(), token: parsed.token };
 			}
 			return null;
@@ -1711,13 +1751,14 @@ export class LocalBotStore {
 	}
 
 	setCompanionBridgeConfig(config: CompanionBridgeStoredConfig | null): void {
+		if (this.#closed) return;
 		if (!config) {
-			this.#stmt("DELETE FROM settings WHERE key = 'companion_bridge_config'").run();
+			this.deleteSetting("companion_bridge_config");
 			return;
 		}
 		this.setSetting(
 			"companion_bridge_config",
-			JSON.stringify({ remoteUrl: config.remoteUrl.trim(), token: config.token }),
+			this.#secretEnvelope.encrypt(JSON.stringify({ remoteUrl: config.remoteUrl.trim(), token: config.token })),
 		);
 	}
 
@@ -1736,15 +1777,20 @@ export class LocalBotStore {
 	 * - When `settings.enabled !== false`: idempotently creates missing T1–T4 tracks, ensures they
 	 *   are enabled, and updates schedules + `nextRunAt` whenever intervals or timezone changed.
 	 */
-	syncChiefExecutiveRoutines(botId: string, settingsOverride?: BotExecutiveSettings): BotRoutine[] {
+	syncChiefExecutiveRoutines(
+		botId: string,
+		settingsOverride?: BotExecutiveSettings,
+		options?: { forceEnable?: boolean },
+	): BotRoutine[] {
 		const bot = this.getBot(botId);
 		if (!bot) return [];
 		const settings = settingsOverride ?? this.getExecutiveSettings();
 		const tz = settings.quietHours.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 		const existing = this.listRoutines(botId);
 		const now = Date.now();
+		const shouldEnable = settings.enabled !== false && settings.autonomyTrack !== "standard";
 
-		if (settings.enabled === false) {
+		if (!shouldEnable) {
 			for (const routine of existing) {
 				if (!routine.track || !EXECUTIVE_TRACK_SET.has(routine.track)) continue;
 				if (routine.enabled || routine.nextRunAt !== null) {
@@ -1825,6 +1871,13 @@ export class LocalBotStore {
 				scheduleChanged = true;
 			}
 
+			const allowReenable = options?.forceEnable === true;
+			if (!found.enabled && !allowReenable) {
+				if (scheduleChanged) {
+					this.updateRoutine(found.id, { schedule: nextSchedule, nextRunAt: null });
+				}
+				continue;
+			}
 			if (scheduleChanged || !found.enabled || found.nextRunAt === null) {
 				const nextRunAt = nextFireAfter(nextSchedule, now);
 				this.updateRoutine(found.id, {
@@ -2467,6 +2520,18 @@ export class LocalBotStore {
 		return rows.reverse().map(toolStepFromRow);
 	}
 
+	listToolStepsByNames(toolNames: readonly string[], botId?: string, limit = 200): BotToolStep[] {
+		const normalized = [...new Set(toolNames.map(n => n.trim().toLowerCase()).filter(Boolean))];
+		if (normalized.length === 0) return [];
+		const placeholders = normalized.map(() => "?").join(", ");
+		const sql = botId
+			? `SELECT * FROM tool_steps WHERE bot_id = ? AND LOWER(tool_name) IN (${placeholders}) ORDER BY started_at DESC LIMIT ?`
+			: `SELECT * FROM tool_steps WHERE LOWER(tool_name) IN (${placeholders}) ORDER BY started_at DESC LIMIT ?`;
+		const params = botId ? [botId, ...normalized, limit] : [...normalized, limit];
+		const rows = this.#db.prepare(sql).all(...params) as unknown as ToolStepRow[];
+		return rows.reverse().map(toolStepFromRow);
+	}
+
 	createRoutine(input: CreateRoutineInput, nextRunAt: number | null): BotRoutine {
 		const now = Date.now();
 		const mode: BotRoutineMode = input.mode === "heartbeat" ? "heartbeat" : "full";
@@ -2973,6 +3038,21 @@ export class LocalBotStore {
 		const rows = (botId
 			? this.#db.prepare("SELECT * FROM runs WHERE bot_id = ? ORDER BY created_at DESC LIMIT ?").all(botId, limit)
 			: this.#db.prepare("SELECT * FROM runs ORDER BY created_at DESC LIMIT ?").all(limit)) as unknown as RunRow[];
+		return rows.map(runFromRow);
+	}
+
+	listRoutineRuns(botId?: string, limit = 150): BotRun[] {
+		const rows = (botId
+			? this.#db
+					.prepare(
+						"SELECT * FROM runs WHERE bot_id = ? AND (routine_id IS NOT NULL OR trigger = 'routine') ORDER BY created_at DESC LIMIT ?",
+					)
+					.all(botId, limit)
+			: this.#db
+					.prepare(
+						"SELECT * FROM runs WHERE routine_id IS NOT NULL OR trigger = 'routine' ORDER BY created_at DESC LIMIT ?",
+					)
+					.all(limit)) as unknown as RunRow[];
 		return rows.map(runFromRow);
 	}
 
