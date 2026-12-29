@@ -1,4 +1,4 @@
-import type { BotRoutine } from "./protocol";
+import type { BotAgentWait, BotRoutine } from "./protocol";
 import type { BotEventBus } from "./runtime";
 import type { BotCheckBack, BotStore } from "./store";
 
@@ -11,7 +11,8 @@ export class RoutineScheduler {
 	readonly #onDue: (routine: BotRoutine, scheduledFor: number) => void;
 	readonly #events?: BotEventBus;
 	readonly #onCheckBackDue?: (checkBack: BotCheckBack) => void;
-	readonly #onTickMaintenance?: () => Promise<void> | void;
+	readonly #onTickMaintenance?: (now?: number) => Promise<void> | void;
+	readonly #onWaitExpired?: (wait: BotAgentWait) => Promise<void> | void;
 	readonly #auditedCappedCheckBacks = new Set<string>();
 	readonly #auditedCappedOnceRoutines = new Set<string>();
 	#timer: NodeJS.Timeout | null = null;
@@ -23,13 +24,15 @@ export class RoutineScheduler {
 		onDue: (routine: BotRoutine, scheduledFor: number) => void,
 		events?: BotEventBus,
 		onCheckBackDue?: (checkBack: BotCheckBack) => void,
-		onTickMaintenance?: () => Promise<void> | void,
+		onTickMaintenance?: (now?: number) => Promise<void> | void,
+		onWaitExpired?: (wait: BotAgentWait) => Promise<void> | void,
 	) {
 		this.#store = store;
 		this.#onDue = onDue;
 		this.#events = events;
 		this.#onCheckBackDue = onCheckBackDue;
 		this.#onTickMaintenance = onTickMaintenance;
+		this.#onWaitExpired = onWaitExpired;
 	}
 
 	start(): void {
@@ -64,11 +67,27 @@ export class RoutineScheduler {
 		if (this.#onTickMaintenance && !this.#maintenanceInFlight) {
 			this.#maintenanceInFlight = true;
 			Promise.resolve()
-				.then(() => this.#onTickMaintenance?.())
+				.then(() => this.#onTickMaintenance?.(now))
 				.catch(() => undefined)
 				.finally(() => {
 					this.#maintenanceInFlight = false;
 				});
+		}
+		if (this.#onWaitExpired) {
+			for (const wait of this.#store.dueExpiredWaits(now)) {
+				try {
+					const expired = this.#store.closeAgentWait(
+						wait.id,
+						"expired",
+						"Wait expired before wake event arrived.",
+					);
+					if (!expired) continue;
+					this.#events?.emit({ type: "wait.updated", wait: expired });
+					void Promise.resolve(this.#onWaitExpired(expired)).catch(() => undefined);
+				} catch {
+					// isolate failing wait expiry iteration so remaining waits still sweep
+				}
+			}
 		}
 		if (now - this.#lastPruneAt >= PRUNE_INTERVAL_MS) {
 			this.#lastPruneAt = now;

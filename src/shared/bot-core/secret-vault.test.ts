@@ -5,8 +5,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
 	BotSecretVault,
 	computeSecretMaskedHint,
+	formatExternalVaultKeyName,
 	isValidVaultKeyName,
 	redactPreservingVaultPlaceholders,
+	type VaultCredentialProvider,
 } from "./secret-vault";
 
 const tmpDirs: string[] = [];
@@ -207,5 +209,112 @@ describe("BotSecretVault (encrypted at-rest secret vault)", () => {
 		expect(redacted).not.toContain("superSecretRawPassword123");
 		expect(redacted).not.toContain("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9");
 		expect(redacted).toContain("[REDACTED]");
+	});
+
+	it("merges registered read-only VaultCredentialProviders into listLoginsForOrigin and resolveSecretForOrigin (M11)", async () => {
+		const dir = await makeTempVaultDir();
+		const vault = new BotSecretVault(dir);
+
+		await vault.setSecret("LOCAL_GH", "local-gh-password-1234", {
+			description: "Local GitHub login",
+			kind: "login",
+			username: "local@example.com",
+			allowedOrigins: ["https://github.com"],
+		});
+
+		const opProvider: VaultCredentialProvider = {
+			id: "1password",
+			label: "1Password CLI",
+			isAvailable: async () => true,
+			listLoginsForOrigin: async _origin => [
+				{
+					id: "item-gh-1",
+					label: "Work GitHub",
+					username: "zach@corp.com",
+					allowedOrigins: ["https://github.com"],
+					hasTotp: true,
+				},
+				{
+					id: "item-evil-cross",
+					label: "Other site leaked by provider",
+					username: "other@evil.com",
+					allowedOrigins: ["https://other.example.com"],
+					hasTotp: false,
+				},
+			],
+			resolveSecret: async (id, _origin, field) => {
+				if (id !== "item-gh-1") throw new Error("Not found");
+				if (field === "username") return "zach@corp.com";
+				if (field === "totp") return "654321";
+				return "op-super-secret-password-999";
+			},
+		};
+
+		const brokenProvider: VaultCredentialProvider = {
+			id: "broken-cli",
+			label: "Broken CLI",
+			isAvailable: async () => {
+				throw new Error("CLI crashed");
+			},
+			listLoginsForOrigin: async () => [],
+			resolveSecret: async () => "",
+		};
+
+		const unregisterOp = vault.registerProvider(opProvider);
+		const unregisterBroken = vault.registerProvider(brokenProvider);
+		expect(vault.listProviders()).toEqual([
+			{ id: "1password", label: "1Password CLI" },
+			{ id: "broken-cli", label: "Broken CLI" },
+		]);
+
+		// Merges local + matching external provider entries while filtering mismatched origins & surviving broken providers
+		const logins = await vault.listLoginsForOrigin("https://login.github.com/session");
+		expect(logins).toHaveLength(2);
+		expect(logins.find(l => l.keyName === "LOCAL_GH")).toEqual({
+			keyName: "LOCAL_GH",
+			description: "Local GitHub login",
+			username: "local@example.com",
+			kind: "login",
+			allowedOrigins: ["https://github.com"],
+			hasTotp: false,
+		});
+		const extKey = formatExternalVaultKeyName("1password", "item-gh-1");
+		expect(logins.find(l => l.keyName === extKey)).toEqual({
+			keyName: extKey,
+			description: "Work GitHub",
+			username: "zach@corp.com",
+			kind: "login",
+			allowedOrigins: ["https://github.com"],
+			hasTotp: true,
+			providerId: "1password",
+			providerLabel: "1Password CLI",
+		});
+
+		// Resolves both local and external provider secrets via resolveSecretForOrigin with strict origin verification
+		const localResolved = await vault.resolveSecretForOrigin("LOCAL_GH", "https://github.com/login", "password");
+		expect(localResolved.value).toBe("local-gh-password-1234");
+
+		const extPassword = await vault.resolveSecretForOrigin(extKey, "https://github.com/login", "password");
+		expect(extPassword).toEqual({
+			value: "op-super-secret-password-999",
+			origin: "https://github.com",
+			keyName: extKey,
+		});
+		const extTotp = await vault.resolveSecretForOrigin(extKey, "https://github.com/2fa", "totp");
+		expect(extTotp.value).toBe("654321");
+
+		// Rejects origin mismatch for external provider entries
+		await expect(vault.resolveSecretForOrigin(extKey, "https://evil.com/login", "password")).rejects.toThrow(
+			/not permitted/i,
+		);
+
+		// Unregister removes provider cleanly
+		unregisterOp();
+		unregisterBroken();
+		expect(vault.listProviders()).toEqual([]);
+		expect((await vault.listLoginsForOrigin("https://github.com")).map(l => l.keyName)).toEqual(["LOCAL_GH"]);
+		await expect(vault.resolveSecretForOrigin(extKey, "https://github.com/login", "password")).rejects.toThrow(
+			/not registered/i,
+		);
 	});
 });

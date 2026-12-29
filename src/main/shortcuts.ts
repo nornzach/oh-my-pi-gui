@@ -1,8 +1,8 @@
 /**
  * The user's saved shortcuts as the main process applies them: the menu's
- * accelerators and the system-wide show/hide shortcut. The renderer's Keyboard
- * Shortcuts settings page writes the same two prefs keys; ipc.ts calls
- * `applyWindowToggle` and rebuilds the menu whenever either changes.
+ * accelerators and the system-wide show/hide + Screen Ask shortcuts. The
+ * renderer's Keyboard Shortcuts settings page writes the same two prefs keys;
+ * ipc.ts calls `applyGlobalShortcuts` and rebuilds the menu whenever either changes.
  */
 
 import { globalShortcut } from "electron";
@@ -36,9 +36,12 @@ function ensureStoredLayoutLoaded(): void {
 
 let toggleHandler: (() => void) | null = null;
 let quickLauncherHandler: (() => void) | null = null;
+let screenAskHandler: (() => void) | null = null;
 let registeredAccelerator: string | undefined;
 let quickLauncherAccelerator: string | undefined;
+let screenAskAccelerator: string | undefined;
 let status: IpcWindowToggleStatus = { registered: false };
+let screenAskStatus: IpcWindowToggleStatus = { registered: false };
 
 const QUICK_LAUNCHER_ACCELERATOR = "CommandOrControl+Shift+Space";
 
@@ -59,13 +62,29 @@ function canonicalAccelerator(accelerator: string): string {
 	return [...new Set(tokens)].sort().concat(key).join("+");
 }
 
+function unregisterAllManagedShortcuts(): void {
+	if (registeredAccelerator) {
+		globalShortcut.unregister(registeredAccelerator);
+		registeredAccelerator = undefined;
+	}
+	if (screenAskAccelerator) {
+		globalShortcut.unregister(screenAskAccelerator);
+		screenAskAccelerator = undefined;
+	}
+	if (quickLauncherAccelerator) {
+		globalShortcut.unregister(quickLauncherAccelerator);
+		quickLauncherAccelerator = undefined;
+	}
+}
+
 function ensureQuickLauncherRegistered(): void {
 	if (!quickLauncherHandler) return;
+	const canonicalQl = canonicalAccelerator(QUICK_LAUNCHER_ACCELERATOR);
 	if (
-		registeredAccelerator &&
-		canonicalAccelerator(registeredAccelerator) === canonicalAccelerator(QUICK_LAUNCHER_ACCELERATOR)
+		(registeredAccelerator && canonicalAccelerator(registeredAccelerator) === canonicalQl) ||
+		(screenAskAccelerator && canonicalAccelerator(screenAskAccelerator) === canonicalQl)
 	) {
-		// User explicitly bound window.toggle to this chord — yield cleanly.
+		// User explicitly bound window.toggle or screenAsk.capture to this chord — yield cleanly.
 		quickLauncherAccelerator = undefined;
 		return;
 	}
@@ -79,14 +98,84 @@ function ensureQuickLauncherRegistered(): void {
 	}
 }
 
+function registerWindowToggleInternal(): IpcWindowToggleStatus {
+	const accelerator = nativeShortcut("window.toggle");
+	if (!accelerator || !toggleHandler) {
+		status = { accelerator, registered: false };
+		return status;
+	}
+	// macOS registers by US key position; Windows and Linux already go by the layout's character.
+	const target = mac ? positionalAccelerator(accelerator, keyboardLayout()) : accelerator;
+	let registered = false;
+	try {
+		registered = globalShortcut.register(target, toggleHandler);
+	} catch (error) {
+		console.warn(`[shortcuts] could not register ${target}:`, error);
+	}
+	if (registered) registeredAccelerator = target;
+	else console.warn(`[shortcuts] ${accelerator} is held by another app; the window shortcut is inactive`);
+	status = { accelerator, registered };
+	return status;
+}
+
+function registerScreenAskInternal(): IpcWindowToggleStatus {
+	const accelerator = nativeShortcut("screenAsk.capture");
+	if (!accelerator || !screenAskHandler) {
+		screenAskStatus = { accelerator, registered: false };
+		return screenAskStatus;
+	}
+	const target = mac ? positionalAccelerator(accelerator, keyboardLayout()) : accelerator;
+	if (registeredAccelerator && canonicalAccelerator(target) === canonicalAccelerator(registeredAccelerator)) {
+		screenAskStatus = { accelerator, registered: false };
+		return screenAskStatus;
+	}
+	let registered = false;
+	try {
+		registered = globalShortcut.register(target, screenAskHandler);
+	} catch (error) {
+		console.warn(`[shortcuts] could not register Screen Ask ${target}:`, error);
+	}
+	if (registered) screenAskAccelerator = target;
+	else console.warn(`[shortcuts] ${accelerator} is held by another app; Screen Ask shortcut is inactive`);
+	screenAskStatus = { accelerator, registered };
+	return screenAskStatus;
+}
+
+/**
+ * Unregister all managed global shortcuts BEFORE re-registering them so
+ * disabling window.toggle never skips screenAsk.capture and swapping chords
+ * between the two never self-collides.
+ */
+export function applyGlobalShortcuts(): {
+	windowToggle: IpcWindowToggleStatus;
+	screenAsk: IpcWindowToggleStatus;
+} {
+	unregisterAllManagedShortcuts();
+	const windowToggle = registerWindowToggleInternal();
+	const screenAsk = registerScreenAskInternal();
+	ensureQuickLauncherRegistered();
+	return { windowToggle, screenAsk };
+}
+
 /** Best-effort registration for the floating Quick Launcher shortcut. */
 export function bindQuickLauncher(handler: () => void): void {
 	quickLauncherHandler = handler;
-	if (quickLauncherAccelerator) {
-		globalShortcut.unregister(quickLauncherAccelerator);
-		quickLauncherAccelerator = undefined;
-	}
-	ensureQuickLauncherRegistered();
+	applyGlobalShortcuts();
+}
+
+/** Re-register the global Screen Ask shortcut under the saved prefs (defaults: Option+Space macOS, Alt+Q Win/Linux). */
+export function applyScreenAsk(): IpcWindowToggleStatus {
+	return applyGlobalShortcuts().screenAsk;
+}
+
+export function bindScreenAsk(handler: () => void): void {
+	ensureStoredLayoutLoaded();
+	screenAskHandler = handler;
+	applyGlobalShortcuts();
+}
+
+export function screenAskShortcutStatus(): IpcWindowToggleStatus {
+	return screenAskStatus;
 }
 
 /** Accelerator for a native shortcut under the saved prefs; undefined when turned off. */
@@ -99,36 +188,12 @@ export function nativeShortcut(id: NativeChordId): string | undefined {
 export function bindWindowToggle(handler: () => void): void {
 	ensureStoredLayoutLoaded();
 	toggleHandler = handler;
-	applyWindowToggle();
+	applyGlobalShortcuts();
 }
 
-/** Re-register the show/hide shortcut after the saved shortcuts changed. */
+/** Re-register the show/hide (and Screen Ask) shortcuts after the saved shortcuts changed. */
 export function applyWindowToggle(): IpcWindowToggleStatus {
-	if (registeredAccelerator) globalShortcut.unregister(registeredAccelerator);
-	registeredAccelerator = undefined;
-	const accelerator = nativeShortcut("window.toggle");
-	if (!accelerator || !toggleHandler) {
-		status = { accelerator, registered: false };
-		ensureQuickLauncherRegistered();
-		return status;
-	}
-	// macOS registers by US key position; Windows and Linux already go by the layout's character.
-	const target = mac ? positionalAccelerator(accelerator, keyboardLayout()) : accelerator;
-	if (quickLauncherAccelerator && canonicalAccelerator(target) === canonicalAccelerator(quickLauncherAccelerator)) {
-		globalShortcut.unregister(quickLauncherAccelerator);
-		quickLauncherAccelerator = undefined;
-	}
-	let registered = false;
-	try {
-		registered = globalShortcut.register(target, toggleHandler);
-	} catch (error) {
-		console.warn(`[shortcuts] could not register ${target}:`, error);
-	}
-	if (registered) registeredAccelerator = target;
-	else console.warn(`[shortcuts] ${accelerator} is held by another app; the window shortcut is inactive`);
-	ensureQuickLauncherRegistered();
-	status = { accelerator, registered };
-	return status;
+	return applyGlobalShortcuts().windowToggle;
 }
 
 export function windowToggleStatus(): IpcWindowToggleStatus {
@@ -147,7 +212,7 @@ export function updateKeyboardLayout(raw: unknown): void {
 	if (sameLayout(layout, keyboardLayout())) return;
 	setKeyboardLayout(layout);
 	getLayoutStore().set("layout", layout);
-	if (toggleHandler) applyWindowToggle();
+	if (toggleHandler || screenAskHandler) applyGlobalShortcuts();
 }
 
 function storedLayout(): KeyboardLayout {

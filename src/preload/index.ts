@@ -5,6 +5,13 @@
  */
 
 import { contextBridge, ipcRenderer, webUtils } from "electron";
+import type {
+	BOT_IPC_CONTRACT,
+	BotIpcCommandKey,
+	BotIpcEventKey,
+	BotIpcEventSubscriber,
+	BotIpcPreloadSignature,
+} from "../shared/bot-ipc-contract";
 import type { BotEvent, RemoteDeployProgress } from "../shared/bot-protocol";
 import type { DocumentPreviewResult } from "../shared/document-preview";
 import type {
@@ -154,6 +161,201 @@ function subscribeActiveTab<T>(channel: string, callback: (data: T) => void): ()
 function subscribeTab<T>(channel: string, callback: (data: T, tabId: string) => void): () => void {
 	return subscribe<IpcActiveTabEnvelope<T>>(channel, envelope => callback(envelope.payload, envelope.tabId));
 }
+
+type BotIpcCommandNamespace = (typeof BOT_IPC_CONTRACT.commands)[BotIpcCommandKey]["namespace"];
+type BotIpcEventNamespace = (typeof BOT_IPC_CONTRACT.events)[BotIpcEventKey]["namespace"];
+
+type BotIpcCommandMethods<NS extends BotIpcCommandNamespace> = {
+	[K in BotIpcCommandKey as (typeof BOT_IPC_CONTRACT.commands)[K]["namespace"] extends NS
+		? (typeof BOT_IPC_CONTRACT.commands)[K]["method"]
+		: never]: BotIpcPreloadSignature<K>;
+};
+
+type BotIpcEventMethods<NS extends BotIpcEventNamespace> = {
+	[K in BotIpcEventKey as (typeof BOT_IPC_CONTRACT.events)[K]["namespace"] extends NS
+		? (typeof BOT_IPC_CONTRACT.events)[K]["method"]
+		: never]: BotIpcEventSubscriber<K>;
+};
+
+const prefsBotIpcApi: BotIpcCommandMethods<"prefs"> = {
+	screenAskShortcutStatus: () =>
+		ipcRenderer.invoke(IPC_COMMANDS.PREFS_SCREEN_ASK_SHORTCUT_STATUS) as Promise<IpcWindowToggleStatus>,
+};
+
+const botHostApi: BotIpcCommandMethods<"botHost"> = {
+	getCredential: () => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_CREDENTIAL_GET),
+	setCredential: credential => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_CREDENTIAL_SET, credential),
+	clearCredential: () => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_CREDENTIAL_CLEAR),
+	listSavedHosts: () => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_SAVED_LIST),
+	selectSavedHost: (id, options) => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_SAVED_SELECT, id, options),
+	updateSavedHost: (id, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_SAVED_UPDATE, id, patch),
+	removeSavedHost: id => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_SAVED_REMOVE, id),
+	linkCompanion: savedHostId => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_LINK_COMPANION, savedHostId),
+};
+
+const botsApi: BotIpcCommandMethods<"bots"> & BotIpcEventMethods<"bots"> = {
+	bootstrap: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_BOOTSTRAP),
+	createBot: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_BOT, input),
+	updateBot: (botId, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_BOT, botId, patch),
+	deleteBot: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_BOT, botId),
+	sendMessage: (botId, content, attachments, clientMessageId, threadId) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEND_MESSAGE, botId, content, attachments, clientMessageId, threadId),
+	loadMessages: (botId, options) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LOAD_MESSAGES, botId, options),
+	resetSession: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RESET_SESSION, botId),
+	compactContext: (botId, customInstructions) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_COMPACT_CONTEXT, botId, customInstructions),
+	askAside: (botId, question, threadId) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_ASK_ASIDE, botId, question, threadId),
+	cancelAside: (botId, asideId) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CANCEL_ASIDE, botId, asideId),
+	listThreads: (botId, includeArchived) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_THREADS, botId, includeArchived),
+	createBranch: (botId, branchMessageId, title) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_BRANCH, botId, branchMessageId, title),
+	updateThread: (threadId, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_THREAD, threadId, patch),
+	deleteThread: threadId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_THREAD, threadId),
+	createRoutine: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_ROUTINE, input),
+	updateRoutine: (routineId, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_ROUTINE, routineId, patch),
+	deleteRoutine: routineId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_ROUTINE, routineId),
+	toggleRoutine: routineId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TOGGLE_ROUTINE, routineId),
+	runRoutine: routineId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RUN_ROUTINE, routineId),
+	resolveRoutineProposal: (proposalId, approved) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RESOLVE_ROUTINE_PROPOSAL, proposalId, approved),
+	undoRoutineProposal: proposalId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UNDO_ROUTINE_PROPOSAL, proposalId),
+	updateWorkspaceSettings: patch => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_WORKSPACE_SETTINGS, patch),
+	cancelRun: runId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CANCEL_RUN, runId),
+	steerRun: (botId, message, options) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_STEER_RUN, botId, message, options),
+	editQueuedRun: (runId, content) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_EDIT_QUEUED_RUN, runId, content),
+	reorderQueuedRuns: (botId, runIds, threadId) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_REORDER_QUEUED_RUNS, botId, runIds, threadId),
+	forkQueuedRunToBranch: (runId, title) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_FORK_QUEUED_RUN, runId, title),
+	resolveApproval: (approvalId, approved, choice) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RESOLVE_APPROVAL, approvalId, approved, choice),
+	takeover: (botId, options) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TAKEOVER, botId, options),
+	release: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RELEASE, botId),
+	listFiles: (botId, path) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_FILES, botId, path),
+	readFile: (botId, path) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_READ_FILE, botId, path),
+	readFileBytes: (botId, path) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_READ_FILE_BYTES, botId, path),
+	writeFile: (botId, path, content) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WRITE_FILE, botId, path, content),
+	runTerminal: (botId, command) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RUN_TERMINAL, botId, command),
+	createGroup: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_GROUP, input),
+	updateGroup: (groupId, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_GROUP, groupId, patch),
+	transferGroupOwner: (groupId, ownerBotId, reason) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TRANSFER_GROUP_OWNER, groupId, ownerBotId, reason),
+	listWaits: (botId, includeClosed) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_WAITS, botId, includeClosed),
+	closeWait: (waitId, note) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CLOSE_WAIT, waitId, note),
+	getMcpStatus: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MCP_STATUS),
+	setMcpEnabled: (enabled, port) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MCP_TOGGLE, enabled, port),
+	createMcpGrant: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MCP_CREATE_GRANT, input),
+	revokeMcpGrant: grantId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MCP_REVOKE_GRANT, grantId),
+	deleteMcpGrant: grantId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MCP_DELETE_GRANT, grantId),
+	deleteGroup: groupId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_GROUP, groupId),
+	sendGroupMessage: (groupId, content, attachments, clientMessageId) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEND_GROUP_MESSAGE, groupId, content, attachments, clientMessageId),
+	loadGroupMessages: (groupId, options) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LOAD_GROUP_MESSAGES, groupId, options),
+	listGroupSessions: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_GROUP_SESSIONS, options),
+	cancelGroupSession: sessionId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CANCEL_GROUP_SESSION, sessionId),
+	archiveGroup: (groupId, archived) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_ARCHIVE_GROUP, groupId, archived),
+	markRead: (targetKey, readAt) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MARK_READ, targetKey, readAt),
+	getComputer: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_COMPUTER, botId),
+	getStats: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_STATS, botId),
+	listLogs: (botId, limit) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_LOGS, botId, limit),
+	listMemories: filter => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MEMORY_LIST, filter),
+	addMemory: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MEMORY_ADD, input),
+	updateMemory: (id, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MEMORY_UPDATE, id, patch),
+	deleteMemory: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MEMORY_DELETE, id),
+	listFileWatches: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WATCHES_LIST, botId),
+	createFileWatch: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WATCHES_CREATE, input),
+	updateFileWatch: (id, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WATCHES_UPDATE, id, patch),
+	deleteFileWatch: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WATCHES_DELETE, id),
+	onOpenTarget: callback => subscribe<BotOpenTarget>(IPC_EVENTS.BOT_OPEN_TARGET, callback),
+	searchConnectors: (query, options) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CONNECTORS_SEARCH, query, options),
+	runConnectorAction: (input, botId) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CONNECTOR_ACTION, input, botId),
+	submitConnectorOAuth: (requestId, code) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_OAUTH_SUBMIT, requestId, code),
+	cancelConnectorOAuth: (botId, connectorId, requestId) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_OAUTH_CANCEL, botId, connectorId, requestId),
+	listSkills: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_SKILLS, botId),
+	answerViewCard: (targetKind, messageId, answer, dismissed) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_ANSWER_VIEW_CARD, targetKind, messageId, answer, dismissed),
+	answerDelegation: (workRef, answer) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_ANSWER_DELEGATION, workRef, answer),
+	searchMessages: (query, limit) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES, query, limit),
+	exportMigrationBundle: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_EXPORT_MIGRATION, options),
+	exportModelAuthSeed: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED),
+	refreshLocalModels: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_REFRESH_MODELS),
+	listBriefings: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_BRIEFINGS, options),
+	markBriefingRead: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MARK_BRIEFING_READ, id),
+	rateBriefing: (id, rating) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RATE_BRIEFING, id, rating),
+	recordBriefingSignal: (id, signal) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RECORD_BRIEFING_SIGNAL, id, signal),
+	curateBriefing: (id, followup) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CURATE_BRIEFING, id, followup),
+	generateBriefingAudio: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GENERATE_BRIEFING_AUDIO, id),
+	mergeSpeculativeBranch: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MERGE_SPECULATIVE_BRANCH, id),
+	discardSpeculativeBranch: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DISCARD_SPECULATIVE_BRANCH, id),
+	listOpenLoops: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_OPEN_LOOPS, options),
+	createOpenLoop: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_OPEN_LOOP, input),
+	updateOpenLoop: (id, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_OPEN_LOOP, id, patch),
+	listDeferredApprovals: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_DEFERRED_APPROVALS, options),
+	resolveDeferredApproval: (id, approved, note, resolution) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RESOLVE_DEFERRED_APPROVAL, id, approved, note, resolution),
+	listUsageRuns: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_USAGE_RUNS, options),
+	listHumanRequests: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_HUMAN_REQUESTS, options),
+	fulfillHumanRequest: (id, input) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_FULFILL_HUMAN_REQUEST, id, input),
+	declineHumanRequest: (id, note) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DECLINE_HUMAN_REQUEST, id, note),
+	listVaultSecrets: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_VAULT_SECRETS),
+	setVaultSecret: (keyName, value, meta) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SET_VAULT_SECRET, keyName, value, meta),
+	deleteVaultSecret: keyName => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_VAULT_SECRET, keyName),
+	listBrainFiles: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_BRAIN_FILES),
+	readBrainFile: relPath => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_READ_BRAIN_FILE, relPath),
+	writeBrainFile: (relPath, content, options) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WRITE_BRAIN_FILE, relPath, content, options),
+	listBrainCommits: limit => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_BRAIN_COMMITS, limit),
+	diffBrainCommit: sha => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DIFF_BRAIN_COMMIT, sha),
+	revertBrainCommit: sha => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_REVERT_BRAIN_COMMIT, sha),
+	getExecutiveSettings: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_EXECUTIVE_SETTINGS),
+	updateExecutiveSettings: patch => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_EXECUTIVE_SETTINGS, patch),
+	getActivityHealth: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_ACTIVITY_HEALTH),
+	getAutonomySnapshot: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_AUTONOMY_SNAPSHOT, options),
+	queryActivityDigest: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_QUERY_ACTIVITY_DIGEST, options),
+	testMessagingChannel: config => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TEST_MESSAGING_CHANNEL, config),
+	getChannelStatuses: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_CHANNEL_STATUSES),
+	listCompanionNodes: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_COMPANION_NODES),
+	getCompanionStatus: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_COMPANION_STATUS),
+	connectCompanionBridge: config => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CONNECT_COMPANION_BRIDGE, config),
+	syncCompanionNow: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SYNC_COMPANION_NOW),
+	triggerBackgroundTrack: (botId, track) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TRIGGER_BACKGROUND_TRACK, botId, track),
+	dockerStatus: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_DOCKER_STATUS),
+	dockerStart: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_DOCKER_START),
+	dockerStop: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_DOCKER_STOP),
+	preflightRemote: request => ipcRenderer.invoke(IPC_COMMANDS.BOTS_REMOTE_PREFLIGHT, request),
+	deployRemote: request => ipcRenderer.invoke(IPC_COMMANDS.BOTS_REMOTE_DEPLOY, request),
+	cancelRemoteDeploy: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_REMOTE_DEPLOY_CANCEL),
+	onEvent: callback => subscribe<BotEvent>(IPC_EVENTS.BOT_EVENT, callback),
+	onDeployProgress: callback => subscribe<RemoteDeployProgress>(IPC_EVENTS.BOT_DEPLOY_PROGRESS, callback),
+};
+
+const screenAskApi: BotIpcCommandMethods<"screenAsk"> & BotIpcEventMethods<"screenAsk"> = {
+	open: () => ipcRenderer.invoke(IPC_COMMANDS.SCREEN_ASK_OPEN),
+	claimCapture: (token: string) => ipcRenderer.invoke(IPC_COMMANDS.SCREEN_ASK_CLAIM_CAPTURE, token),
+	claimPendingToken: () => ipcRenderer.invoke(IPC_COMMANDS.SCREEN_ASK_CLAIM_PENDING),
+	dock: () => ipcRenderer.invoke(IPC_COMMANDS.SCREEN_ASK_DOCK),
+	dismiss: () => ipcRenderer.invoke(IPC_COMMANDS.SCREEN_ASK_DISMISS),
+	openPrivacySettings: () => ipcRenderer.invoke(IPC_COMMANDS.SCREEN_ASK_OPEN_PRIVACY),
+	submitToCoding: payload => ipcRenderer.invoke(IPC_COMMANDS.SCREEN_ASK_SUBMIT_CODING, payload),
+	openBotInMain: target => ipcRenderer.invoke(IPC_COMMANDS.SCREEN_ASK_OPEN_BOT, target),
+	onCaptureReady: callback => subscribe<{ token: string }>(IPC_EVENTS.SCREEN_ASK_CAPTURE_READY, callback),
+	onReset: callback => subscribe<undefined>(IPC_EVENTS.SCREEN_ASK_RESET, () => callback()),
+};
+
+const botIpcNamespaces = {
+	prefs: prefsBotIpcApi,
+	botHost: botHostApi,
+	bots: botsApi,
+	screenAsk: screenAskApi,
+} satisfies Record<BotIpcCommandNamespace, Record<string, unknown>> &
+	Record<BotIpcEventNamespace, Record<string, unknown>>;
 
 const api: OmpApi = {
 	runtime: {
@@ -496,6 +698,7 @@ const api: OmpApi = {
 		onKeymapChanged: callback => subscribe<void>(IPC_EVENTS.KEYMAP_CHANGED, () => callback()),
 		windowToggleStatus: () =>
 			ipcRenderer.invoke(IPC_COMMANDS.PREFS_WINDOW_TOGGLE_STATUS) as Promise<IpcWindowToggleStatus>,
+		...botIpcNamespaces.prefs,
 		setKeyboardLayout: layout => ipcRenderer.invoke(IPC_COMMANDS.PREFS_KEYBOARD_LAYOUT, layout),
 		get: (key?: string) => ipcRenderer.invoke(IPC_COMMANDS.PREFS_GET, { key }),
 		set: (key: string, value: unknown) => ipcRenderer.invoke(IPC_COMMANDS.PREFS_SET, { key, value }),
@@ -525,141 +728,16 @@ const api: OmpApi = {
 		set: (state: RunProgressState) => ipcRenderer.send(IPC_EVENTS.PROGRESS_SET, state),
 	},
 
-	botHost: {
-		getCredential: () => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_CREDENTIAL_GET),
-		setCredential: credential => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_CREDENTIAL_SET, credential),
-		clearCredential: () => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_CREDENTIAL_CLEAR),
-		listSavedHosts: () => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_SAVED_LIST),
-		selectSavedHost: (id, options) => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_SAVED_SELECT, id, options),
-		updateSavedHost: (id, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_SAVED_UPDATE, id, patch),
-		removeSavedHost: id => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_SAVED_REMOVE, id),
-		linkCompanion: savedHostId => ipcRenderer.invoke(IPC_COMMANDS.BOT_HOST_LINK_COMPANION, savedHostId),
-	},
-	bots: {
-		bootstrap: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_BOOTSTRAP),
-		createBot: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_BOT, input),
-		updateBot: (botId, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_BOT, botId, patch),
-		deleteBot: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_BOT, botId),
-		sendMessage: (botId, content, attachments, clientMessageId) =>
-			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEND_MESSAGE, botId, content, attachments, clientMessageId),
-		loadMessages: (botId, options) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LOAD_MESSAGES, botId, options),
-		resetSession: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RESET_SESSION, botId),
-		createRoutine: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_ROUTINE, input),
-		updateRoutine: (routineId, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_ROUTINE, routineId, patch),
-		deleteRoutine: routineId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_ROUTINE, routineId),
-		toggleRoutine: routineId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TOGGLE_ROUTINE, routineId),
-		runRoutine: routineId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RUN_ROUTINE, routineId),
-		resolveRoutineProposal: (proposalId, approved) =>
-			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RESOLVE_ROUTINE_PROPOSAL, proposalId, approved),
-		undoRoutineProposal: proposalId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UNDO_ROUTINE_PROPOSAL, proposalId),
-		updateWorkspaceSettings: patch => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_WORKSPACE_SETTINGS, patch),
-		cancelRun: runId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CANCEL_RUN, runId),
-		resolveApproval: (approvalId, approved, choice) =>
-			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RESOLVE_APPROVAL, approvalId, approved, choice),
-		takeover: (botId, options) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TAKEOVER, botId, options),
-		release: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RELEASE, botId),
-		listFiles: (botId, path) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_FILES, botId, path),
-		readFile: (botId, path) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_READ_FILE, botId, path),
-		readFileBytes: (botId, path) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_READ_FILE_BYTES, botId, path),
-		writeFile: (botId, path, content) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WRITE_FILE, botId, path, content),
-		runTerminal: (botId, command) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RUN_TERMINAL, botId, command),
-		createGroup: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_GROUP, input),
-		updateGroup: (groupId, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_GROUP, groupId, patch),
-		deleteGroup: groupId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_GROUP, groupId),
-		sendGroupMessage: (groupId, content, attachments, clientMessageId) =>
-			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEND_GROUP_MESSAGE, groupId, content, attachments, clientMessageId),
-		loadGroupMessages: (groupId, options) =>
-			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LOAD_GROUP_MESSAGES, groupId, options),
-		listGroupSessions: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_GROUP_SESSIONS, options),
-		cancelGroupSession: sessionId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CANCEL_GROUP_SESSION, sessionId),
-		archiveGroup: (groupId, archived) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_ARCHIVE_GROUP, groupId, archived),
-		markRead: (targetKey, readAt) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MARK_READ, targetKey, readAt),
-		getComputer: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_COMPUTER, botId),
-		getStats: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_STATS, botId),
-		listLogs: (botId, limit) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_LOGS, botId, limit),
-		listMemories: filter => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MEMORY_LIST, filter),
-		addMemory: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MEMORY_ADD, input),
-		updateMemory: (id, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MEMORY_UPDATE, id, patch),
-		deleteMemory: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MEMORY_DELETE, id),
-		listFileWatches: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WATCHES_LIST, botId),
-		createFileWatch: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WATCHES_CREATE, input),
-		updateFileWatch: (id, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WATCHES_UPDATE, id, patch),
-		deleteFileWatch: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WATCHES_DELETE, id),
-		onOpenTarget: callback => subscribe<BotOpenTarget>(IPC_EVENTS.BOT_OPEN_TARGET, callback),
-		searchConnectors: (query, options) =>
-			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CONNECTORS_SEARCH, query, options),
-		runConnectorAction: (input, botId) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CONNECTOR_ACTION, input, botId),
-		submitConnectorOAuth: (requestId, code) =>
-			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_OAUTH_SUBMIT, requestId, code),
-		cancelConnectorOAuth: (botId, connectorId, requestId) =>
-			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_OAUTH_CANCEL, botId, connectorId, requestId),
-		listSkills: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_SKILLS, botId),
-		answerViewCard: (targetKind, messageId, answer, dismissed) =>
-			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_ANSWER_VIEW_CARD, targetKind, messageId, answer, dismissed),
-		answerDelegation: (workRef, answer) =>
-			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_ANSWER_DELEGATION, workRef, answer),
-		searchMessages: (query, limit) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES, query, limit),
-		exportMigrationBundle: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_EXPORT_MIGRATION, options),
-		exportModelAuthSeed: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED),
-		refreshLocalModels: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_REFRESH_MODELS),
-		listBriefings: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_BRIEFINGS, options),
-		markBriefingRead: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MARK_BRIEFING_READ, id),
-		rateBriefing: (id, rating) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RATE_BRIEFING, id, rating),
-		recordBriefingSignal: (id, signal) =>
-			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RECORD_BRIEFING_SIGNAL, id, signal),
-		curateBriefing: (id, followup) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CURATE_BRIEFING, id, followup),
-		generateBriefingAudio: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GENERATE_BRIEFING_AUDIO, id),
-		mergeSpeculativeBranch: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MERGE_SPECULATIVE_BRANCH, id),
-		discardSpeculativeBranch: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DISCARD_SPECULATIVE_BRANCH, id),
-		listOpenLoops: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_OPEN_LOOPS, options),
-		createOpenLoop: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_OPEN_LOOP, input),
-		updateOpenLoop: (id, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_OPEN_LOOP, id, patch),
-		listDeferredApprovals: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_DEFERRED_APPROVALS, options),
-		resolveDeferredApproval: (id, approved, note, resolution) =>
-			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RESOLVE_DEFERRED_APPROVAL, id, approved, note, resolution),
-		listUsageRuns: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_USAGE_RUNS, options),
-		listHumanRequests: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_HUMAN_REQUESTS, options),
-		fulfillHumanRequest: (id, input) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_FULFILL_HUMAN_REQUEST, id, input),
-		declineHumanRequest: (id, note) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DECLINE_HUMAN_REQUEST, id, note),
-		listVaultSecrets: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_VAULT_SECRETS),
-		setVaultSecret: (keyName, value, meta) =>
-			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SET_VAULT_SECRET, keyName, value, meta),
-		deleteVaultSecret: keyName => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_VAULT_SECRET, keyName),
-		listBrainFiles: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_BRAIN_FILES),
-		readBrainFile: relPath => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_READ_BRAIN_FILE, relPath),
-		writeBrainFile: (relPath, content, options) =>
-			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WRITE_BRAIN_FILE, relPath, content, options),
-		listBrainCommits: limit => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_BRAIN_COMMITS, limit),
-		diffBrainCommit: sha => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DIFF_BRAIN_COMMIT, sha),
-		revertBrainCommit: sha => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_REVERT_BRAIN_COMMIT, sha),
-		getExecutiveSettings: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_EXECUTIVE_SETTINGS),
-		updateExecutiveSettings: patch => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_EXECUTIVE_SETTINGS, patch),
-		getActivityHealth: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_ACTIVITY_HEALTH),
-		getAutonomySnapshot: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_AUTONOMY_SNAPSHOT, options),
-		queryActivityDigest: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_QUERY_ACTIVITY_DIGEST, options),
-		testMessagingChannel: config => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TEST_MESSAGING_CHANNEL, config),
-		getChannelStatuses: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_CHANNEL_STATUSES),
-		listCompanionNodes: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_COMPANION_NODES),
-		getCompanionStatus: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_COMPANION_STATUS),
-		connectCompanionBridge: config => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CONNECT_COMPANION_BRIDGE, config),
-		syncCompanionNow: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SYNC_COMPANION_NOW),
-		triggerBackgroundTrack: (botId, track) =>
-			ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TRIGGER_BACKGROUND_TRACK, botId, track),
-		dockerStatus: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_DOCKER_STATUS),
-		dockerStart: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_DOCKER_START),
-		dockerStop: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_DOCKER_STOP),
-		preflightRemote: request => ipcRenderer.invoke(IPC_COMMANDS.BOTS_REMOTE_PREFLIGHT, request),
-		deployRemote: request => ipcRenderer.invoke(IPC_COMMANDS.BOTS_REMOTE_DEPLOY, request),
-		cancelRemoteDeploy: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_REMOTE_DEPLOY_CANCEL),
-		onEvent: callback => subscribe<BotEvent>(IPC_EVENTS.BOT_EVENT, callback),
-		onDeployProgress: callback => subscribe<RemoteDeployProgress>(IPC_EVENTS.BOT_DEPLOY_PROGRESS, callback),
-	},
+	botHost: botIpcNamespaces.botHost,
+	bots: botIpcNamespaces.bots,
 
 	platform: process.platform,
 	windowChrome: {
 		isFullScreen: () => ipcRenderer.invoke(IPC_COMMANDS.WINDOW_IS_FULLSCREEN) as Promise<boolean>,
 		onFullScreenChange: (callback: (fullScreen: boolean) => void) =>
 			subscribe<boolean>(IPC_EVENTS.WINDOW_FULLSCREEN, callback),
+		onNavigateHistory: (callback: (direction: -1 | 1) => void) =>
+			subscribe<-1 | 1>(IPC_EVENTS.APP_NAVIGATE_HISTORY, callback),
 		setCaptionColors: (colors: CaptionColors) => ipcRenderer.send(IPC_EVENTS.WINDOW_CAPTION_COLORS, colors),
 		showAppMenu: (anchor: { x: number; y: number }) => ipcRenderer.send(IPC_EVENTS.WINDOW_APP_MENU, anchor),
 	},
@@ -787,6 +865,8 @@ const api: OmpApi = {
 		submit: (payload: { prompt: string; cwd?: string; autoSend?: boolean }) =>
 			ipcRenderer.invoke(IPC_COMMANDS.QUICK_LAUNCHER_SUBMIT, payload),
 	},
+
+	screenAsk: botIpcNamespaces.screenAsk,
 };
 
 contextBridge.exposeInMainWorld("omp", api);

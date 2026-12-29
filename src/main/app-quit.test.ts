@@ -55,6 +55,10 @@ vi.mock("./quick-launcher", () => ({
 	isQuickLauncherWindow: () => false,
 }));
 
+vi.mock("./screen-ask", () => ({
+	isScreenAskWindow: () => false,
+}));
+
 describe("app-quit lifecycle guards", () => {
 	beforeEach(() => {
 		vi.resetModules();

@@ -1,6 +1,15 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { buildBranchHandoffPacket, sanitizeBranchTitle } from "../../shared/bot-core/branch-handoff";
+import {
+	type BotMcpAllowedAction,
+	type BotMcpGrant,
+	type BotMcpIdempotencyRecord,
+	type BotMcpIdempotencyStatus,
+	type BotMcpStoreAdapter,
+	hashMcpGrantToken,
+} from "../../shared/bot-core/mcp-server-core";
 import {
 	type ApplySyncDeltaResult,
 	type BotActivityWatermark,
@@ -30,8 +39,11 @@ import {
 	type SyncDeltaOptions,
 	type UpdateBotOpenLoopInput,
 } from "../../shared/bot-core/memory-db";
+import { startOfTodayMs } from "../../shared/bot-core/message-utils";
+import { validatePrecheckArgv } from "../../shared/bot-core/precheck";
 import { LocalSecretEnvelope, type SafeStorageLike } from "../../shared/bot-core/secret-envelope";
 import { redactBotSecrets } from "../../shared/bot-core/secrets";
+import { BOT_DB_SCHEMA_VERSION, NewerDatabaseSchemaError, readSqliteUserVersion } from "../../shared/bot-db-version";
 import {
 	isHiddenBotStubMessage,
 	isInternalScheduledPromptMessage,
@@ -41,6 +53,9 @@ import { defaultChiefInstructions, isLegacyDefaultChiefInstructions } from "../.
 import {
 	type ActivitySourceId,
 	type BotActMode,
+	type BotAgentWait,
+	type BotAgentWaitStatus,
+	type BotAgentWaitWakeSource,
 	type BotApproval,
 	type BotApprovalState,
 	type BotAttachment,
@@ -69,6 +84,8 @@ import {
 	type BotInnerThought,
 	type BotInnerThoughtStatus,
 	type BotLogEntry,
+	type BotMcpGrantAction,
+	type BotMcpGrantPublic,
 	type BotMemoryItem,
 	type BotMemoryScope,
 	type BotMemorySyncDelta,
@@ -86,12 +103,15 @@ import {
 	type BotRunState,
 	type BotSkillStat,
 	type BotTargetSummary,
+	type BotThread,
 	type BotToolStep,
 	type BotTrustZone,
 	type BotUsageRunRecord,
 	type BotWorkspaceSettings,
+	type CreateBotAgentWaitInput,
 	type CreateBotFileWatchInput,
 	type CreateBotInput,
+	type CreateBotMcpGrantInput,
 	type CreateBotMemoryInput,
 	type CreateGroupInput,
 	type CreateRoutineInput,
@@ -142,6 +162,7 @@ interface BotRow {
 interface MessageRow {
 	id: string;
 	bot_id: string;
+	thread_id?: string | null;
 	run_id: string | null;
 	role: BotMessage["role"];
 	content: string;
@@ -155,10 +176,25 @@ interface MessageRow {
 	created_at: number;
 }
 
+interface ThreadRow {
+	id: string;
+	bot_id: string;
+	title: string;
+	parent_thread_id: string | null;
+	branch_message_id: string | null;
+	session_file: string | null;
+	handoff_pending: number;
+	handoff_packet: string | null;
+	archived: number;
+	created_at: number;
+	updated_at: number;
+}
+
 interface ToolStepRow {
 	id: string;
 	bot_id: string;
 	group_id: string | null;
+	thread_id?: string | null;
 	run_id: string;
 	tool_name: string;
 	args_json: string;
@@ -180,6 +216,7 @@ interface RoutineRow {
 	mode: BotRoutineMode | null;
 	model: string | null;
 	precheck_command: string | null;
+	precheck_argv_json?: string | null;
 	gate_model: string | null;
 	suppress_noop: number | null;
 	misfire_policy: BotRoutineMisfirePolicy | null;
@@ -207,6 +244,7 @@ interface RoutineProposalRow {
 	mode?: BotRoutineMode | null;
 	suppress_noop?: number | null;
 	precheck_command?: string | null;
+	precheck_argv_json?: string | null;
 	model?: string | null;
 	gate_model?: string | null;
 	misfire_policy?: BotRoutineMisfirePolicy | null;
@@ -223,7 +261,9 @@ interface RunRow {
 	id: string;
 	bot_id: string;
 	group_id: string | null;
+	thread_id?: string | null;
 	routine_id: string | null;
+	mcp_grant_id?: string | null;
 	trigger: BotRun["trigger"];
 	state: BotRunState;
 	created_at: number;
@@ -238,6 +278,7 @@ interface RunRow {
 	cache_write_tokens: number | null;
 	cost_usd: number | null;
 	turns: number | null;
+	queue_order?: number | null;
 }
 
 interface LogRow {
@@ -280,6 +321,7 @@ interface GroupRow {
 	notice: string;
 	member_ids: string;
 	admin_bot_id: string | null;
+	owner_bot_id?: string | null;
 	mode: BotGroup["mode"];
 	work_dir: string | null;
 	kind?: BotGroupKind | null;
@@ -316,6 +358,7 @@ interface GroupSessionRow {
 	group_id: string;
 	group_name: string;
 	initiated_by_bot_id: string | null;
+	owner_bot_id?: string | null;
 	origin_run_id: string | null;
 	topic: string;
 	status: BotGroupSessionStatus;
@@ -328,6 +371,7 @@ interface GroupSessionRow {
 	conclusion_summary: string | null;
 	human_intervened: number;
 	sync_with_origin: number;
+	inter_bot_reply_count?: number | null;
 	started_at: number;
 	ended_at: number | null;
 }
@@ -342,10 +386,115 @@ interface DelegationRow {
 	group_id?: string | null;
 	from_run_id?: string | null;
 	parent_work_ref?: string | null;
+	handoff_mode?: string | null;
 	state: BotDelegation["state"];
 	result: string | null;
 	created_at: number;
 	updated_at: number;
+}
+
+interface AgentWaitRow {
+	id: string;
+	bot_id: string;
+	group_id: string | null;
+	origin_run_id: string | null;
+	request_summary: string;
+	note: string;
+	wake_source: BotAgentWaitWakeSource;
+	routine_id: string | null;
+	webhook_token: string | null;
+	status: BotAgentWaitStatus;
+	wake_count: number;
+	expires_at: number | null;
+	last_woken_at: number | null;
+	created_at: number;
+	updated_at: number;
+}
+
+interface McpGrantRow {
+	id: string;
+	name: string;
+	token_hash: string;
+	allowed_actions: string;
+	allowed_bot_ids: string;
+	rate_limit_per_hour: number;
+	max_concurrent: number;
+	daily_budget_usd: number | null;
+	revoked_at: number | null;
+	created_at: number;
+	last_used_at: number | null;
+}
+
+interface McpIdempotencyRow {
+	grant_id: string;
+	tool_name: string;
+	request_id: string;
+	args_hash: string;
+	status: BotMcpIdempotencyStatus;
+	result_json: string | null;
+	created_at: number;
+}
+
+const DEFAULT_LOCAL_MCP_PORT = 18791;
+const VALID_MCP_ACTIONS = new Set<BotMcpAllowedAction>([
+	"read_status",
+	"chat",
+	"delegate",
+	"memory_read",
+	"routines_read",
+	"routines_trigger",
+	"files_read",
+]);
+
+function parseMcpActionsJson(raw: string): BotMcpAllowedAction[] {
+	return parseStringArrayJson(raw).filter((item): item is BotMcpAllowedAction =>
+		VALID_MCP_ACTIONS.has(item as BotMcpAllowedAction),
+	);
+}
+
+function mcpGrantFromRow(row: McpGrantRow): BotMcpGrant {
+	return {
+		id: row.id,
+		name: row.name,
+		tokenHash: row.token_hash,
+		allowedActions: parseMcpActionsJson(row.allowed_actions),
+		allowedBotIds: parseStringArrayJson(row.allowed_bot_ids),
+		rateLimitPerHour: Number(row.rate_limit_per_hour ?? 30),
+		maxConcurrent: Number(row.max_concurrent ?? 2),
+		dailyBudgetUsd: typeof row.daily_budget_usd === "number" ? row.daily_budget_usd : null,
+		revokedAt: row.revoked_at ?? null,
+		createdAt: row.created_at,
+		lastUsedAt: row.last_used_at ?? null,
+	};
+}
+
+function mcpGrantToPublic(grant: BotMcpGrant): BotMcpGrantPublic {
+	return {
+		id: grant.id,
+		name: grant.name,
+		allowedActions: [...grant.allowedActions] as BotMcpGrantAction[],
+		allowedBotIds: [...grant.allowedBotIds],
+		rateLimitPerHour: grant.rateLimitPerHour,
+		maxConcurrent: grant.maxConcurrent,
+		dailyBudgetUsd: grant.dailyBudgetUsd,
+		revokedAt: grant.revokedAt,
+		createdAt: grant.createdAt,
+		lastUsedAt: grant.lastUsedAt,
+	};
+}
+
+function mcpIdempotencyFromRow(row: McpIdempotencyRow): BotMcpIdempotencyRecord {
+	const status: BotMcpIdempotencyStatus =
+		row.status === "completed" || row.status === "outcome_unknown" ? row.status : "in_flight";
+	return {
+		grantId: row.grant_id,
+		toolName: row.tool_name,
+		requestId: row.request_id,
+		argsHash: row.args_hash,
+		status,
+		resultJson: row.result_json ?? null,
+		createdAt: row.created_at,
+	};
 }
 
 export interface PersistedQueuedRun {
@@ -355,11 +504,13 @@ export interface PersistedQueuedRun {
 	source: "chat" | "routine" | "manual" | "handoff";
 	routineName: string | null;
 	groupId: string | null;
+	threadId?: string | null;
 	depth: number;
 	rootKey: string;
 	scheduledFor: number | null;
 	suppressNoop?: boolean | null;
 	attachments?: BotAttachment[];
+	position?: number | null;
 	createdAt: number;
 }
 
@@ -370,11 +521,13 @@ interface QueuedRunRow {
 	source: PersistedQueuedRun["source"];
 	routine_name: string | null;
 	group_id: string | null;
+	thread_id?: string | null;
 	depth: number;
 	root_key: string;
 	scheduled_for: number | null;
 	suppress_noop: number | null;
 	attachments_json: string | null;
+	position?: number | null;
 	created_at: number;
 }
 
@@ -546,6 +699,7 @@ const messageFromRow = (row: MessageRow): BotMessage => {
 	return {
 		id: row.id,
 		botId: row.bot_id,
+		...(row.thread_id ? { threadId: row.thread_id } : {}),
 		runId: row.run_id,
 		role: row.role,
 		content: row.content,
@@ -559,6 +713,17 @@ const messageFromRow = (row: MessageRow): BotMessage => {
 		createdAt: row.created_at,
 	};
 };
+
+const threadFromRow = (row: ThreadRow): BotThread => ({
+	id: row.id,
+	botId: row.bot_id,
+	title: row.title,
+	parentThreadId: row.parent_thread_id,
+	branchMessageId: row.branch_message_id,
+	archived: row.archived === 1,
+	createdAt: row.created_at,
+	updatedAt: row.updated_at,
+});
 
 function escapeLikePattern(value: string): string {
 	return value.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
@@ -653,6 +818,7 @@ const toolStepFromRow = (row: ToolStepRow): BotToolStep => ({
 	id: row.id,
 	botId: row.bot_id,
 	groupId: row.group_id,
+	...(row.thread_id ? { threadId: row.thread_id } : {}),
 	runId: row.run_id,
 	toolName: row.tool_name,
 	args: JSON.parse(row.args_json) as Record<string, unknown>,
@@ -662,29 +828,43 @@ const toolStepFromRow = (row: ToolStepRow): BotToolStep => ({
 	endedAt: row.ended_at,
 });
 
-const routineFromRow = (row: RoutineRow): BotRoutine => ({
-	id: row.id,
-	botId: row.bot_id,
-	name: row.name,
-	prompt: row.prompt,
-	schedule: JSON.parse(row.schedule) as TaskSchedule,
-	enabled: row.enabled === 1,
-	nextRunAt: row.next_run_at,
-	...(row.consecutive_failures && row.consecutive_failures > 0
-		? { consecutiveFailures: row.consecutive_failures }
-		: {}),
-	...(row.mode ? { mode: row.mode } : {}),
-	...(row.model != null ? { model: row.model } : {}),
-	...(row.precheck_command != null ? { precheckCommand: row.precheck_command } : {}),
-	...(row.gate_model != null ? { gateModel: row.gate_model } : {}),
-	...(row.suppress_noop === 1 ? { suppressNoop: true } : row.suppress_noop === 0 ? { suppressNoop: false } : {}),
-	...(row.misfire_policy ? { misfirePolicy: row.misfire_policy } : {}),
-	...(row.track ? { track: row.track } : {}),
-	...(row.owner_bot_id ? { ownerBotId: row.owner_bot_id } : {}),
-	...(row.target_group_id ? { targetGroupId: row.target_group_id } : {}),
-	createdAt: row.created_at,
-	updatedAt: row.updated_at,
-});
+function parsePrecheckArgvJson(raw: string | null | undefined): string[] | undefined {
+	if (!raw) return undefined;
+	try {
+		const parsed = JSON.parse(raw) as unknown;
+		return validatePrecheckArgv(parsed) ?? undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+const routineFromRow = (row: RoutineRow): BotRoutine => {
+	const precheckArgv = parsePrecheckArgvJson(row.precheck_argv_json);
+	return {
+		id: row.id,
+		botId: row.bot_id,
+		name: row.name,
+		prompt: row.prompt,
+		schedule: JSON.parse(row.schedule) as TaskSchedule,
+		enabled: row.enabled === 1,
+		nextRunAt: row.next_run_at,
+		...(row.consecutive_failures && row.consecutive_failures > 0
+			? { consecutiveFailures: row.consecutive_failures }
+			: {}),
+		...(row.mode ? { mode: row.mode } : {}),
+		...(row.model != null ? { model: row.model } : {}),
+		...(row.precheck_command != null ? { precheckCommand: row.precheck_command } : {}),
+		...(precheckArgv ? { precheckArgv } : {}),
+		...(row.gate_model != null ? { gateModel: row.gate_model } : {}),
+		...(row.suppress_noop === 1 ? { suppressNoop: true } : row.suppress_noop === 0 ? { suppressNoop: false } : {}),
+		...(row.misfire_policy ? { misfirePolicy: row.misfire_policy } : {}),
+		...(row.track ? { track: row.track } : {}),
+		...(row.owner_bot_id ? { ownerBotId: row.owner_bot_id } : {}),
+		...(row.target_group_id ? { targetGroupId: row.target_group_id } : {}),
+		createdAt: row.created_at,
+		updatedAt: row.updated_at,
+	};
+};
 
 function parsePreviousRoutineJson(raw: string | null): BotRoutine | undefined {
 	if (!raw) return undefined;
@@ -697,6 +877,7 @@ function parsePreviousRoutineJson(raw: string | null): BotRoutine | undefined {
 
 const routineProposalFromRow = (row: RoutineProposalRow): BotRoutineProposal => {
 	const previousRoutine = parsePreviousRoutineJson(row.previous_routine_json);
+	const precheckArgv = parsePrecheckArgvJson(row.precheck_argv_json);
 	return {
 		id: row.id,
 		botId: row.bot_id,
@@ -716,6 +897,7 @@ const routineProposalFromRow = (row: RoutineProposalRow): BotRoutineProposal => 
 		...(row.precheck_command !== undefined && row.precheck_command !== null
 			? { precheckCommand: row.precheck_command }
 			: {}),
+		...(precheckArgv ? { precheckArgv } : {}),
 		...(row.model !== undefined && row.model !== null ? { model: row.model } : {}),
 		...(row.gate_model !== undefined && row.gate_model !== null ? { gateModel: row.gate_model } : {}),
 		...(row.misfire_policy != null ? { misfirePolicy: row.misfire_policy } : {}),
@@ -737,6 +919,7 @@ const runFromRow = (row: RunRow): BotRun => ({
 	id: row.id,
 	botId: row.bot_id,
 	...(row.group_id != null ? { groupId: row.group_id } : {}),
+	...(row.thread_id ? { threadId: row.thread_id } : {}),
 	routineId: row.routine_id,
 	trigger: row.trigger,
 	state: row.state,
@@ -752,6 +935,7 @@ const runFromRow = (row: RunRow): BotRun => ({
 	...(row.cache_write_tokens ? { cacheWriteTokens: row.cache_write_tokens } : {}),
 	...(row.cost_usd ? { costUsd: row.cost_usd } : {}),
 	...(row.turns ? { turns: row.turns } : {}),
+	...(row.queue_order != null ? { queueOrder: row.queue_order } : {}),
 });
 
 const approvalFromRow = (row: ApprovalRow): BotApproval => ({
@@ -785,6 +969,7 @@ const groupFromRow = (row: GroupRow): BotGroup => ({
 	notice: row.notice,
 	memberIds: JSON.parse(row.member_ids) as string[],
 	adminBotId: row.admin_bot_id,
+	ownerBotId: row.owner_bot_id ?? null,
 	mode: row.mode,
 	workDir: row.work_dir,
 	kind: row.kind === "mission" ? "mission" : "persistent",
@@ -873,6 +1058,7 @@ const groupSessionFromRow = (row: GroupSessionRow): BotGroupSession => {
 		groupId: row.group_id,
 		groupName: row.group_name,
 		initiatedByBotId: row.initiated_by_bot_id,
+		ownerBotId: row.owner_bot_id ?? null,
 		originRunId: row.origin_run_id,
 		topic: row.topic,
 		status: row.status,
@@ -885,6 +1071,9 @@ const groupSessionFromRow = (row: GroupSessionRow): BotGroupSession => {
 		conclusionSummary: row.conclusion_summary,
 		humanIntervened: row.human_intervened === 1,
 		syncWithOrigin: row.sync_with_origin === 1,
+		...(typeof row.inter_bot_reply_count === "number" && row.inter_bot_reply_count > 0
+			? { interBotReplyCount: row.inter_bot_reply_count }
+			: {}),
 		startedAt: row.started_at,
 		endedAt: row.ended_at,
 	};
@@ -900,8 +1089,33 @@ const delegationFromRow = (row: DelegationRow): BotDelegation => ({
 	...(row.group_id != null ? { groupId: row.group_id } : {}),
 	...(row.from_run_id != null ? { fromRunId: row.from_run_id } : {}),
 	...(row.parent_work_ref != null ? { parentWorkRef: row.parent_work_ref } : {}),
+	...(row.handoff_mode === "transfer" || row.handoff_mode === "assign" ? { handoffMode: row.handoff_mode } : {}),
 	state: row.state,
 	result: row.result,
+	createdAt: row.created_at,
+	updatedAt: row.updated_at,
+});
+
+function maskWebhookToken(token: string | null | undefined): string | null {
+	if (!token) return null;
+	if (token.length <= 10) return "••••";
+	return `${token.slice(0, 6)}…${token.slice(-4)}`;
+}
+
+const agentWaitFromRow = (row: AgentWaitRow): BotAgentWait => ({
+	id: row.id,
+	botId: row.bot_id,
+	groupId: row.group_id ?? null,
+	originRunId: row.origin_run_id ?? null,
+	requestSummary: row.request_summary,
+	note: row.note,
+	wakeSource: row.wake_source,
+	routineId: row.routine_id ?? null,
+	webhookTokenPreview: maskWebhookToken(row.webhook_token),
+	status: row.status,
+	wakeCount: Number(row.wake_count ?? 0),
+	expiresAt: row.expires_at ?? null,
+	lastWokenAt: row.last_woken_at ?? null,
 	createdAt: row.created_at,
 	updatedAt: row.updated_at,
 });
@@ -926,7 +1140,7 @@ interface QueuedLogInput {
 	onFlushed?: (entry: BotLogEntry) => void;
 }
 
-export class LocalBotStore {
+export class LocalBotStore implements BotMcpStoreAdapter {
 	readonly #db: DatabaseSync;
 	readonly #memory: BotMemoryEngine;
 	readonly #secretEnvelope: LocalSecretEnvelope;
@@ -936,6 +1150,10 @@ export class LocalBotStore {
 	#closed = false;
 
 	constructor(dbPath: string, options?: { safeStorage?: SafeStorageLike }) {
+		const userVersion = readSqliteUserVersion(dbPath);
+		if (userVersion !== null && userVersion > BOT_DB_SCHEMA_VERSION) {
+			throw new NewerDatabaseSchemaError(userVersion, BOT_DB_SCHEMA_VERSION, dbPath);
+		}
 		this.#db = new DatabaseSync(dbPath);
 		this.#secretEnvelope = new LocalSecretEnvelope(dbPath, {
 			keyFileName: ".local-bot-store.key",
@@ -1098,9 +1316,11 @@ export class LocalBotStore {
 				source TEXT NOT NULL,
 				routine_name TEXT,
 				group_id TEXT,
+				thread_id TEXT,
 				depth INTEGER NOT NULL DEFAULT 0,
 				root_key TEXT NOT NULL,
 				scheduled_for INTEGER,
+				position INTEGER,
 				created_at INTEGER NOT NULL
 			);
 			CREATE INDEX IF NOT EXISTS local_queued_runs_bot_idx ON queued_runs(bot_id, created_at);
@@ -1180,6 +1400,50 @@ export class LocalBotStore {
 			);
 			CREATE INDEX IF NOT EXISTS bot_group_sessions_group_idx ON bot_group_sessions(group_id, started_at DESC);
 			CREATE INDEX IF NOT EXISTS bot_group_sessions_origin_run_idx ON bot_group_sessions(origin_run_id);
+			CREATE TABLE IF NOT EXISTS agent_waits (
+				id TEXT PRIMARY KEY,
+				bot_id TEXT NOT NULL,
+				group_id TEXT,
+				origin_run_id TEXT,
+				request_summary TEXT NOT NULL,
+				note TEXT NOT NULL,
+				wake_source TEXT NOT NULL,
+				routine_id TEXT,
+				webhook_token TEXT,
+				status TEXT NOT NULL DEFAULT 'open',
+				wake_count INTEGER NOT NULL DEFAULT 0,
+				expires_at INTEGER,
+				last_woken_at INTEGER,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS idx_agent_waits_bot_status ON agent_waits(bot_id, status);
+			CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_waits_token ON agent_waits(webhook_token) WHERE webhook_token IS NOT NULL;
+			CREATE TABLE IF NOT EXISTS mcp_grants (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL,
+				token_hash TEXT NOT NULL UNIQUE,
+				allowed_actions TEXT NOT NULL,
+				allowed_bot_ids TEXT NOT NULL,
+				rate_limit_per_hour INTEGER NOT NULL DEFAULT 30,
+				max_concurrent INTEGER NOT NULL DEFAULT 2,
+				daily_budget_usd REAL,
+				revoked_at INTEGER,
+				created_at INTEGER NOT NULL,
+				last_used_at INTEGER
+			);
+			CREATE UNIQUE INDEX IF NOT EXISTS local_mcp_grants_token_hash_idx ON mcp_grants(token_hash);
+			CREATE TABLE IF NOT EXISTS mcp_idempotency (
+				grant_id TEXT NOT NULL,
+				tool_name TEXT NOT NULL,
+				request_id TEXT NOT NULL,
+				args_hash TEXT NOT NULL,
+				status TEXT NOT NULL,
+				result_json TEXT,
+				created_at INTEGER NOT NULL,
+				PRIMARY KEY (grant_id, tool_name, request_id)
+			);
+			CREATE INDEX IF NOT EXISTS local_mcp_idempotency_status_idx ON mcp_idempotency(status, created_at);
 		`);
 		this.#ensureColumn("bots", "act_mode", "TEXT");
 		this.#ensureColumn("bots", "computer_enabled", "INTEGER NOT NULL DEFAULT 0");
@@ -1200,9 +1464,12 @@ export class LocalBotStore {
 		this.#ensureColumn("runs", "cache_write_tokens", "INTEGER DEFAULT 0");
 		this.#ensureColumn("runs", "cost_usd", "REAL DEFAULT 0");
 		this.#ensureColumn("runs", "turns", "INTEGER DEFAULT 0");
+		this.#ensureColumn("runs", "mcp_grant_id", "TEXT");
+		this.#db.exec("CREATE INDEX IF NOT EXISTS idx_runs_mcp_grant_created ON runs(mcp_grant_id, created_at);");
 		this.#ensureColumn("routines", "mode", "TEXT DEFAULT 'full'");
 		this.#ensureColumn("routines", "model", "TEXT");
 		this.#ensureColumn("routines", "precheck_command", "TEXT");
+		this.#ensureColumn("routines", "precheck_argv_json", "TEXT");
 		this.#ensureColumn("routines", "gate_model", "TEXT");
 		this.#ensureColumn("routines", "suppress_noop", "INTEGER DEFAULT 0");
 		this.#ensureColumn("routines", "misfire_policy", "TEXT DEFAULT 'skip'");
@@ -1212,6 +1479,8 @@ export class LocalBotStore {
 		this.#ensureColumn("routines", "target_group_id", "TEXT");
 		this.#ensureColumn("queued_runs", "attachments_json", "TEXT");
 		this.#ensureColumn("queued_runs", "suppress_noop", "INTEGER");
+		this.#ensureColumn("queued_runs", "thread_id", "TEXT");
+		this.#ensureColumn("queued_runs", "position", "INTEGER");
 		this.#ensureColumn("approvals", "expires_at", "INTEGER");
 		this.#ensureColumn("approvals", "group_id", "TEXT");
 		this.#ensureColumn("approvals", "risk_reason", "TEXT");
@@ -1220,6 +1489,7 @@ export class LocalBotStore {
 		this.#ensureColumn("routine_proposals", "mode", "TEXT");
 		this.#ensureColumn("routine_proposals", "suppress_noop", "INTEGER");
 		this.#ensureColumn("routine_proposals", "precheck_command", "TEXT");
+		this.#ensureColumn("routine_proposals", "precheck_argv_json", "TEXT");
 		this.#ensureColumn("routine_proposals", "model", "TEXT");
 		this.#ensureColumn("routine_proposals", "gate_model", "TEXT");
 		this.#ensureColumn("routine_proposals", "misfire_policy", "TEXT");
@@ -1231,12 +1501,34 @@ export class LocalBotStore {
 		this.#ensureColumn("delegations", "group_id", "TEXT");
 		this.#ensureColumn("delegations", "from_run_id", "TEXT");
 		this.#ensureColumn("delegations", "parent_work_ref", "TEXT");
+		this.#ensureColumn("delegations", "handoff_mode", "TEXT");
 		this.#ensureColumn("messages", "attachments_json", "TEXT");
 		this.#ensureColumn("messages", "client_message_id", "TEXT");
+		this.#ensureColumn("messages", "thread_id", "TEXT");
+		this.#ensureColumn("runs", "thread_id", "TEXT");
+		this.#ensureColumn("tool_steps", "thread_id", "TEXT");
+		this.#db.exec(`
+			CREATE TABLE IF NOT EXISTS bot_threads (
+				id TEXT PRIMARY KEY,
+				bot_id TEXT NOT NULL,
+				title TEXT NOT NULL,
+				parent_thread_id TEXT,
+				branch_message_id TEXT,
+				session_file TEXT,
+				handoff_pending INTEGER NOT NULL DEFAULT 0,
+				handoff_packet TEXT,
+				archived INTEGER NOT NULL DEFAULT 0,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS local_bot_threads_bot_idx ON bot_threads(bot_id, archived, updated_at DESC);
+			CREATE INDEX IF NOT EXISTS local_messages_thread_idx ON messages(bot_id, thread_id, created_at ASC);
+		`);
 		this.#ensureColumn("groups", "kind", "TEXT NOT NULL DEFAULT 'persistent'");
 		this.#ensureColumn("groups", "origin_bot_id", "TEXT");
 		this.#ensureColumn("groups", "origin_run_id", "TEXT");
 		this.#ensureColumn("groups", "archived", "INTEGER NOT NULL DEFAULT 0");
+		this.#ensureColumn("groups", "owner_bot_id", "TEXT");
 		this.#ensureColumn("group_messages", "view_card_json", "TEXT");
 		this.#ensureColumn("group_messages", "attachments_json", "TEXT");
 		this.#ensureColumn("group_messages", "client_message_id", "TEXT");
@@ -1245,6 +1537,8 @@ export class LocalBotStore {
 		this.#ensureColumn("group_messages", "stance", "TEXT");
 		this.#ensureColumn("group_messages", "companion_label", "TEXT");
 		this.#ensureColumn("bot_group_sessions", "participant_labels", "TEXT NOT NULL DEFAULT '{}'");
+		this.#ensureColumn("bot_group_sessions", "owner_bot_id", "TEXT");
+		this.#ensureColumn("bot_group_sessions", "inter_bot_reply_count", "INTEGER NOT NULL DEFAULT 0");
 		this.#db.exec(
 			"CREATE INDEX IF NOT EXISTS local_group_messages_session_idx ON group_messages(session_id, created_at);",
 		);
@@ -1316,6 +1610,7 @@ export class LocalBotStore {
 			this.setSetting("migration.chief_prompt_v3", "1");
 		}
 		this.#memory = new BotMemoryEngine(createNodeSqliteMemoryAdapter(this.#db));
+		this.#db.exec(`PRAGMA user_version = ${BOT_DB_SCHEMA_VERSION}`);
 	}
 
 	#ensureColumn(table: string, column: string, def: string): void {
@@ -1375,6 +1670,11 @@ export class LocalBotStore {
 		this.#stmt("DELETE FROM settings WHERE key = ?").run(key);
 	}
 
+	clearBotSessionSettings(botId: string): void {
+		if (this.#closed) return;
+		this.#stmt("DELETE FROM settings WHERE key LIKE ? ESCAPE '\\'").run(`session_file:${escapeLikePattern(botId)}:%`);
+	}
+
 	listSettingsByPrefix(prefix: string): Array<{ key: string; value: string }> {
 		if (this.#closed) return [];
 		return this.#stmt("SELECT key, value FROM settings WHERE key LIKE ? ESCAPE '\\' ORDER BY key ASC").all(
@@ -1387,19 +1687,21 @@ export class LocalBotStore {
 		if (raw) {
 			try {
 				const parsed = JSON.parse(raw) as Partial<BotWorkspaceSettings>;
-				if (
+				const defaultApprovalMode =
 					parsed.defaultApprovalMode === "smart-auto" ||
 					parsed.defaultApprovalMode === "executive-auto" ||
 					parsed.defaultApprovalMode === "full-auto" ||
 					parsed.defaultApprovalMode === "ask"
-				) {
-					return { defaultApprovalMode: parsed.defaultApprovalMode };
-				}
+						? parsed.defaultApprovalMode
+						: DEFAULT_GLOBAL_APPROVAL_POLICY;
+				const promptSuggestionsEnabled =
+					typeof parsed.promptSuggestionsEnabled === "boolean" ? parsed.promptSuggestionsEnabled : true;
+				return { defaultApprovalMode, promptSuggestionsEnabled };
 			} catch {
 				// Fall through to default settings.
 			}
 		}
-		return { defaultApprovalMode: DEFAULT_GLOBAL_APPROVAL_POLICY };
+		return { defaultApprovalMode: DEFAULT_GLOBAL_APPROVAL_POLICY, promptSuggestionsEnabled: true };
 	}
 
 	updateWorkspaceSettings(patch: Partial<BotWorkspaceSettings>): BotWorkspaceSettings {
@@ -1411,7 +1713,14 @@ export class LocalBotStore {
 			patch.defaultApprovalMode === "ask"
 				? patch.defaultApprovalMode
 				: current.defaultApprovalMode;
-		const next: BotWorkspaceSettings = { defaultApprovalMode: nextMode };
+		const nextSuggestions =
+			typeof patch.promptSuggestionsEnabled === "boolean"
+				? patch.promptSuggestionsEnabled
+				: (current.promptSuggestionsEnabled ?? true);
+		const next: BotWorkspaceSettings = {
+			defaultApprovalMode: nextMode,
+			promptSuggestionsEnabled: nextSuggestions,
+		};
 		this.setSetting("workspace_settings", JSON.stringify(next));
 		return next;
 	}
@@ -2209,6 +2518,7 @@ export class LocalBotStore {
 		this.flushLogs();
 		this.#tx(() => {
 			this.#stmt("DELETE FROM messages WHERE bot_id = ?").run(id);
+			this.#stmt("DELETE FROM bot_threads WHERE bot_id = ?").run(id);
 			this.#stmt("DELETE FROM tool_steps WHERE bot_id = ?").run(id);
 			this.#stmt("DELETE FROM approvals WHERE bot_id = ?").run(id);
 			this.#stmt("DELETE FROM audit WHERE bot_id = ?").run(id);
@@ -2228,15 +2538,17 @@ export class LocalBotStore {
 			this.#stmt("DELETE FROM bot_deferred_approvals WHERE bot_id = ?").run(id);
 			this.#stmt("DELETE FROM bot_human_requests WHERE bot_id = ?").run(id);
 			this.#stmt("DELETE FROM bot_evolution_ledger WHERE bot_id = ?").run(id);
+			this.#stmt("DELETE FROM agent_waits WHERE bot_id = ?").run(id);
 			this.#stmt("DELETE FROM settings WHERE key = ?").run(`computer:${id}`);
-			this.#stmt("DELETE FROM settings WHERE key LIKE ? ESCAPE '\\'").run(`session_file:${escapeLikePattern(id)}:%`);
+			this.clearBotSessionSettings(id);
 			this.#stmt("DELETE FROM read_cursors WHERE target_key = ?").run(`bot:${id}`);
 			this.#stmt("DELETE FROM bots WHERE id = ?").run(id);
 			for (const group of this.listGroups()) {
-				if (!group.memberIds.includes(id) && group.adminBotId !== id) continue;
+				if (!group.memberIds.includes(id) && group.adminBotId !== id && group.ownerBotId !== id) continue;
 				const memberIds = group.memberIds.filter(memberId => memberId !== id);
 				const adminBotId = group.adminBotId === id ? (memberIds[0] ?? null) : group.adminBotId;
-				this.updateGroup(group.id, { memberIds, adminBotId });
+				const ownerBotId = group.ownerBotId === id ? null : (group.ownerBotId ?? null);
+				this.updateGroup(group.id, { memberIds, adminBotId, ownerBotId });
 			}
 		});
 	}
@@ -2249,15 +2561,24 @@ export class LocalBotStore {
 		meta?: Partial<
 			Pick<
 				BotMessage,
-				"source" | "routineName" | "senderBotId" | "workRef" | "viewCard" | "attachments" | "clientMessageId"
+				| "threadId"
+				| "source"
+				| "routineName"
+				| "senderBotId"
+				| "workRef"
+				| "viewCard"
+				| "attachments"
+				| "clientMessageId"
 			>
 		>,
 	): BotMessage {
 		const attachments = meta?.attachments && meta.attachments.length > 0 ? meta.attachments : undefined;
 		const clientMessageId = meta?.clientMessageId?.trim() || null;
+		const threadId = meta?.threadId?.trim() || null;
 		const message: BotMessage = {
 			id: randomUUID(),
 			botId,
+			...(threadId ? { threadId } : {}),
 			runId,
 			role,
 			content,
@@ -2272,11 +2593,12 @@ export class LocalBotStore {
 		};
 		this.#stmt(
 			`INSERT INTO messages(
-				id, bot_id, run_id, role, content, source, routine_name, sender_bot_id, work_ref, view_card_json, attachments_json, client_message_id, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				id, bot_id, thread_id, run_id, role, content, source, routine_name, sender_bot_id, work_ref, view_card_json, attachments_json, client_message_id, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		).run(
 			message.id,
 			message.botId,
+			threadId,
 			message.runId,
 			message.role,
 			message.content,
@@ -2289,7 +2611,9 @@ export class LocalBotStore {
 			clientMessageId,
 			message.createdAt,
 		);
-		if (role === "user") {
+		if (threadId) {
+			this.#stmt("UPDATE bot_threads SET updated_at = ? WHERE id = ?").run(message.createdAt, threadId);
+		} else if (role === "user") {
 			this.markTargetRead(`bot:${botId}`, message.createdAt);
 		}
 		return message;
@@ -2315,6 +2639,53 @@ export class LocalBotStore {
 		return { ...msg, viewCard: nextCard };
 	}
 
+	getUserMessageByRunId(runId: string): BotMessage | null {
+		const row = this.#stmt(
+			"SELECT * FROM messages WHERE run_id = ? AND role = 'user' ORDER BY rowid ASC LIMIT 1",
+		).get(runId) as unknown as MessageRow | undefined;
+		return row ? messageFromRow(row) : null;
+	}
+
+	updateMessageContentByRunId(runId: string, content: string): BotMessage | null {
+		const row = this.#stmt(
+			"SELECT * FROM messages WHERE run_id = ? AND role = 'user' ORDER BY rowid ASC LIMIT 1",
+		).get(runId) as unknown as MessageRow | undefined;
+		if (!row) return null;
+		this.#stmt("UPDATE messages SET content = ? WHERE id = ?").run(content, row.id);
+		return messageFromRow({ ...row, content });
+	}
+
+	reparentUserMessageRunId(oldRunId: string, newRunId: string, newContent?: string): BotMessage | null {
+		return this.#tx(() => {
+			const row = this.#stmt(
+				"SELECT * FROM messages WHERE run_id = ? AND role = 'user' ORDER BY rowid ASC LIMIT 1",
+			).get(oldRunId) as unknown as MessageRow | undefined;
+			if (!row) return null;
+			const nextContent = newContent !== undefined ? newContent : row.content;
+			if (newContent !== undefined) {
+				this.#stmt("UPDATE messages SET run_id = ?, content = ? WHERE id = ?").run(newRunId, nextContent, row.id);
+			} else {
+				this.#stmt("UPDATE messages SET run_id = ? WHERE id = ?").run(newRunId, row.id);
+			}
+			return messageFromRow({ ...row, run_id: newRunId, content: nextContent });
+		});
+	}
+
+	deleteUserMessageByRunId(runId: string): Array<{ id: string; botId: string; threadId: string | null }> {
+		return this.#tx(() => {
+			const rows = this.#stmt(
+				"SELECT id, bot_id, thread_id FROM messages WHERE run_id = ? AND role = 'user' ORDER BY rowid ASC",
+			).all(runId) as unknown as Array<{ id: string; bot_id: string; thread_id: string | null }>;
+			if (rows.length === 0) return [];
+			this.#stmt("DELETE FROM messages WHERE run_id = ? AND role = 'user'").run(runId);
+			return rows.map(row => ({
+				id: row.id,
+				botId: row.bot_id,
+				threadId: row.thread_id ?? null,
+			}));
+		});
+	}
+
 	hasAssistantMessageForRun(runId: string): boolean {
 		const row = this.#stmt("SELECT 1 AS hit FROM messages WHERE run_id = ? AND role = 'assistant' LIMIT 1").get(
 			runId,
@@ -2322,45 +2693,281 @@ export class LocalBotStore {
 		return row !== undefined;
 	}
 
-	listMessages(botId: string, limit = 200, beforeCreatedAt?: number): BotMessage[] {
+	listMessages(botId: string, limit = 200, beforeCreatedAt?: number, threadId?: string | null): BotMessage[] {
 		const safeLimit = clampStoreLimit(limit, 200, 2000);
 		const hasBefore = typeof beforeCreatedAt === "number" && Number.isFinite(beforeCreatedAt);
-		const rows = (hasBefore
-			? this.#stmt(
-					`SELECT * FROM (
-							SELECT m.*,
-								COALESCE(r.created_at, m.created_at) AS _ord_ts,
-								COALESCE(r.rowid, m.rowid) AS _ord_r,
-								CASE WHEN m.role = 'user' THEN 0 ELSE 1 END AS _ord_role,
-								m.rowid AS _ord_m
-							FROM messages m
-							LEFT JOIN runs r ON r.id = m.run_id
-							WHERE m.bot_id = ? AND COALESCE(r.created_at, m.created_at) < ?
-							ORDER BY _ord_ts DESC, _ord_r DESC, _ord_role DESC, _ord_m DESC
-							LIMIT ?
-						)
-						ORDER BY _ord_ts ASC, _ord_r ASC, _ord_role ASC, _ord_m ASC`,
-				).all(botId, beforeCreatedAt, safeLimit)
-			: this.#stmt(
-					`SELECT * FROM (
-							SELECT m.*,
-								COALESCE(r.created_at, m.created_at) AS _ord_ts,
-								COALESCE(r.rowid, m.rowid) AS _ord_r,
-								CASE WHEN m.role = 'user' THEN 0 ELSE 1 END AS _ord_role,
-								m.rowid AS _ord_m
-							FROM messages m
-							LEFT JOIN runs r ON r.id = m.run_id
-							WHERE m.bot_id = ?
-							ORDER BY _ord_ts DESC, _ord_r DESC, _ord_role DESC, _ord_m DESC
-							LIMIT ?
-						)
-						ORDER BY _ord_ts ASC, _ord_r ASC, _ord_role ASC, _ord_m ASC`,
-				).all(botId, safeLimit)) as unknown as MessageRow[];
+		const normalizedThreadId = threadId?.trim() || null;
+		const rows = (normalizedThreadId
+			? hasBefore
+				? this.#stmt(
+						`SELECT * FROM (
+									SELECT m.*,
+										COALESCE(r.created_at, m.created_at) AS _ord_ts,
+										COALESCE(r.rowid, m.rowid) AS _ord_r,
+										CASE WHEN m.role = 'user' THEN 0 ELSE 1 END AS _ord_role,
+										m.rowid AS _ord_m
+									FROM messages m
+									LEFT JOIN runs r ON r.id = m.run_id
+									WHERE m.bot_id = ? AND m.thread_id = ? AND COALESCE(r.created_at, m.created_at) < ?
+									ORDER BY _ord_ts DESC, _ord_r DESC, _ord_role DESC, _ord_m DESC
+									LIMIT ?
+								)
+								ORDER BY _ord_ts ASC, _ord_r ASC, _ord_role ASC, _ord_m ASC`,
+					).all(botId, normalizedThreadId, beforeCreatedAt, safeLimit)
+				: this.#stmt(
+						`SELECT * FROM (
+									SELECT m.*,
+										COALESCE(r.created_at, m.created_at) AS _ord_ts,
+										COALESCE(r.rowid, m.rowid) AS _ord_r,
+										CASE WHEN m.role = 'user' THEN 0 ELSE 1 END AS _ord_role,
+										m.rowid AS _ord_m
+									FROM messages m
+									LEFT JOIN runs r ON r.id = m.run_id
+									WHERE m.bot_id = ? AND m.thread_id = ?
+									ORDER BY _ord_ts DESC, _ord_r DESC, _ord_role DESC, _ord_m DESC
+									LIMIT ?
+								)
+								ORDER BY _ord_ts ASC, _ord_r ASC, _ord_role ASC, _ord_m ASC`,
+					).all(botId, normalizedThreadId, safeLimit)
+			: hasBefore
+				? this.#stmt(
+						`SELECT * FROM (
+									SELECT m.*,
+										COALESCE(r.created_at, m.created_at) AS _ord_ts,
+										COALESCE(r.rowid, m.rowid) AS _ord_r,
+										CASE WHEN m.role = 'user' THEN 0 ELSE 1 END AS _ord_role,
+										m.rowid AS _ord_m
+									FROM messages m
+									LEFT JOIN runs r ON r.id = m.run_id
+									WHERE m.bot_id = ? AND m.thread_id IS NULL AND COALESCE(r.created_at, m.created_at) < ?
+									ORDER BY _ord_ts DESC, _ord_r DESC, _ord_role DESC, _ord_m DESC
+									LIMIT ?
+								)
+								ORDER BY _ord_ts ASC, _ord_r ASC, _ord_role ASC, _ord_m ASC`,
+					).all(botId, beforeCreatedAt, safeLimit)
+				: this.#stmt(
+						`SELECT * FROM (
+									SELECT m.*,
+										COALESCE(r.created_at, m.created_at) AS _ord_ts,
+										COALESCE(r.rowid, m.rowid) AS _ord_r,
+										CASE WHEN m.role = 'user' THEN 0 ELSE 1 END AS _ord_role,
+										m.rowid AS _ord_m
+									FROM messages m
+									LEFT JOIN runs r ON r.id = m.run_id
+									WHERE m.bot_id = ? AND m.thread_id IS NULL
+									ORDER BY _ord_ts DESC, _ord_r DESC, _ord_role DESC, _ord_m DESC
+									LIMIT ?
+								)
+								ORDER BY _ord_ts ASC, _ord_r ASC, _ord_role ASC, _ord_m ASC`,
+					).all(botId, safeLimit)) as unknown as MessageRow[];
 		return rows.map(messageFromRow);
 	}
 
-	clearMessages(botId: string): void {
-		this.#db.prepare("DELETE FROM messages WHERE bot_id = ?").run(botId);
+	listThreads(botId?: string, includeArchived = false): BotThread[] {
+		const rows = (botId
+			? includeArchived
+				? this.#stmt("SELECT * FROM bot_threads WHERE bot_id = ? ORDER BY updated_at DESC").all(botId)
+				: this.#stmt("SELECT * FROM bot_threads WHERE bot_id = ? AND archived = 0 ORDER BY updated_at DESC").all(
+						botId,
+					)
+			: includeArchived
+				? this.#stmt("SELECT * FROM bot_threads ORDER BY updated_at DESC").all()
+				: this.#stmt(
+						"SELECT * FROM bot_threads WHERE archived = 0 ORDER BY updated_at DESC",
+					).all()) as unknown as ThreadRow[];
+		return rows.map(threadFromRow);
+	}
+
+	getThread(threadId: string): BotThread | null {
+		const row = this.#stmt("SELECT * FROM bot_threads WHERE id = ?").get(threadId) as unknown as
+			| ThreadRow
+			| undefined;
+		return row ? threadFromRow(row) : null;
+	}
+
+	getThreadHandoffState(
+		threadId: string,
+	): { pending: boolean; sessionFile: string | null; handoffPacket: string | null } | null {
+		const row = this.#stmt("SELECT handoff_pending, session_file, handoff_packet FROM bot_threads WHERE id = ?").get(
+			threadId,
+		) as { handoff_pending: number; session_file: string | null; handoff_packet: string | null } | undefined;
+		if (!row) return null;
+		return {
+			pending: row.handoff_pending === 1,
+			sessionFile: row.session_file ?? null,
+			handoffPacket: row.handoff_packet ?? null,
+		};
+	}
+
+	markThreadHandoffConsumed(threadId: string, sessionFile?: string | null): void {
+		const now = Date.now();
+		if (sessionFile !== undefined) {
+			this.#stmt("UPDATE bot_threads SET handoff_pending = 0, session_file = ?, updated_at = ? WHERE id = ?").run(
+				sessionFile,
+				now,
+				threadId,
+			);
+		} else {
+			this.#stmt("UPDATE bot_threads SET handoff_pending = 0, updated_at = ? WHERE id = ?").run(now, threadId);
+		}
+	}
+
+	createBranchThread(
+		botId: string,
+		branchMessageId: string,
+		title?: string,
+	): { thread: BotThread; messages: BotMessage[] } {
+		const bot = this.getBot(botId);
+		if (!bot) throw new Error("Bot not found.");
+		return this.#tx(() => {
+			const anchorRow = this.#stmt("SELECT * FROM messages WHERE id = ? AND bot_id = ?").get(
+				branchMessageId,
+				botId,
+			) as unknown as MessageRow | undefined;
+			if (!anchorRow) throw new Error("Branch source message not found.");
+			const parentThreadId = anchorRow.thread_id ?? null;
+			const allSourceMsgs = this.listMessages(botId, 2000, undefined, parentThreadId);
+			const anchorIdx = allSourceMsgs.findIndex(m => m.id === branchMessageId);
+			if (anchorIdx < 0) throw new Error("Branch source message not found in thread.");
+			const prefix = allSourceMsgs.slice(0, anchorIdx + 1);
+			const now = Date.now();
+			const resolvedTitle = title?.trim() || sanitizeBranchTitle(anchorRow.content, "Branch");
+			const handoffPacket = buildBranchHandoffPacket(prefix, {
+				botName: bot.name,
+				branchTitle: resolvedTitle,
+			});
+			const thread: BotThread = {
+				id: randomUUID(),
+				botId,
+				title: resolvedTitle,
+				parentThreadId,
+				branchMessageId,
+				archived: false,
+				createdAt: now,
+				updatedAt: now,
+			};
+			this.#stmt(
+				`INSERT INTO bot_threads(
+					id, bot_id, title, parent_thread_id, branch_message_id, session_file, handoff_pending, handoff_packet, archived, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, NULL, 1, ?, 0, ?, ?)`,
+			).run(
+				thread.id,
+				thread.botId,
+				thread.title,
+				thread.parentThreadId,
+				thread.branchMessageId,
+				handoffPacket,
+				thread.createdAt,
+				thread.updatedAt,
+			);
+			const insertMsg = this.#stmt(
+				`INSERT INTO messages(
+					id, bot_id, thread_id, run_id, role, content, source, routine_name, sender_bot_id, work_ref, view_card_json, attachments_json, client_message_id, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			);
+			const clonedMessages: BotMessage[] = [];
+			for (const src of prefix) {
+				const cloned: BotMessage = {
+					...src,
+					id: randomUUID(),
+					threadId: thread.id,
+					runId: null,
+					clientMessageId: null,
+				};
+				insertMsg.run(
+					cloned.id,
+					cloned.botId,
+					thread.id,
+					null,
+					cloned.role,
+					cloned.content,
+					cloned.source ?? null,
+					cloned.routineName ?? null,
+					cloned.senderBotId ?? null,
+					cloned.workRef ?? null,
+					cloned.viewCard ? JSON.stringify(cloned.viewCard) : null,
+					cloned.attachments ? JSON.stringify(cloned.attachments) : null,
+					null,
+					cloned.createdAt,
+				);
+				clonedMessages.push(cloned);
+			}
+			return { thread, messages: clonedMessages };
+		});
+	}
+
+	updateThread(
+		threadId: string,
+		patch: { title?: string; archived?: boolean; sessionFile?: string | null },
+	): BotThread | null {
+		const existing = this.#stmt("SELECT * FROM bot_threads WHERE id = ?").get(threadId) as unknown as
+			| ThreadRow
+			| undefined;
+		if (!existing) return null;
+		const nextTitle = patch.title !== undefined ? patch.title.trim() || existing.title : existing.title;
+		const nextArchived = patch.archived !== undefined ? (patch.archived ? 1 : 0) : existing.archived;
+		const nextSessionFile = patch.sessionFile !== undefined ? patch.sessionFile : existing.session_file;
+		const updatedAt = Date.now();
+		this.#stmt("UPDATE bot_threads SET title = ?, archived = ?, session_file = ?, updated_at = ? WHERE id = ?").run(
+			nextTitle,
+			nextArchived,
+			nextSessionFile,
+			updatedAt,
+			threadId,
+		);
+		return threadFromRow({
+			...existing,
+			title: nextTitle,
+			archived: nextArchived,
+			session_file: nextSessionFile,
+			updated_at: updatedAt,
+		});
+	}
+
+	deleteRunsForThread(botId: string, threadId: string): void {
+		this.#tx(() => {
+			this.#stmt(
+				"DELETE FROM tool_steps WHERE thread_id = ? OR run_id IN (SELECT id FROM runs WHERE bot_id = ? AND thread_id = ?)",
+			).run(threadId, botId, threadId);
+			this.#stmt(
+				"DELETE FROM approvals WHERE run_id IN (SELECT id FROM runs WHERE bot_id = ? AND thread_id = ?)",
+			).run(botId, threadId);
+			this.#stmt("DELETE FROM queued_runs WHERE bot_id = ? AND thread_id = ?").run(botId, threadId);
+			this.#stmt("DELETE FROM runs WHERE bot_id = ? AND thread_id = ?").run(botId, threadId);
+		});
+	}
+
+	deleteAllThreadsForBot(botId: string): string[] {
+		return this.#tx(() => {
+			const rows = this.#stmt("SELECT id FROM bot_threads WHERE bot_id = ?").all(botId) as unknown as Array<{
+				id: string;
+			}>;
+			const ids = rows.map(row => row.id);
+			this.#stmt("DELETE FROM messages WHERE bot_id = ? AND thread_id IS NOT NULL").run(botId);
+			this.#stmt("DELETE FROM tool_steps WHERE bot_id = ? AND thread_id IS NOT NULL").run(botId);
+			this.#stmt("DELETE FROM queued_runs WHERE bot_id = ? AND thread_id IS NOT NULL").run(botId);
+			this.#stmt("DELETE FROM bot_threads WHERE bot_id = ?").run(botId);
+			return ids;
+		});
+	}
+
+	deleteThread(threadId: string): boolean {
+		const existing = this.getThread(threadId);
+		if (!existing) return false;
+		this.#tx(() => {
+			this.#stmt("DELETE FROM messages WHERE thread_id = ?").run(threadId);
+			this.#stmt("DELETE FROM tool_steps WHERE thread_id = ?").run(threadId);
+			this.#stmt("DELETE FROM bot_threads WHERE id = ?").run(threadId);
+		});
+		return true;
+	}
+
+	clearMessages(botId: string, threadId?: string | null): void {
+		if (threadId?.trim()) {
+			this.#db.prepare("DELETE FROM messages WHERE bot_id = ? AND thread_id = ?").run(botId, threadId.trim());
+			return;
+		}
+		this.#db.prepare("DELETE FROM messages WHERE bot_id = ? AND thread_id IS NULL").run(botId);
 		this.markTargetRead(`bot:${botId}`, Date.now());
 	}
 
@@ -2381,19 +2988,19 @@ export class LocalBotStore {
 
 		const summaries: Record<string, BotTargetSummary> = {};
 		const botPreviewStmt = this.#stmt(
-			"SELECT role, source, content, view_card_json, attachments_json, created_at FROM messages WHERE bot_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 5",
+			"SELECT role, source, content, view_card_json, attachments_json, created_at FROM messages WHERE bot_id = ? AND thread_id IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 5",
 		);
 		const botPreviewFallbackStmt = this.#stmt(
-			"SELECT role, source, content, view_card_json, attachments_json, created_at FROM messages WHERE bot_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 80",
+			"SELECT role, source, content, view_card_json, attachments_json, created_at FROM messages WHERE bot_id = ? AND thread_id IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 80",
 		);
 		const botLatestUserAtStmt = this.#stmt(
-			"SELECT COALESCE(MAX(created_at), 0) AS ts FROM messages WHERE bot_id = ? AND role = 'user' AND COALESCE(source, 'chat') = 'chat'",
+			"SELECT COALESCE(MAX(created_at), 0) AS ts FROM messages WHERE bot_id = ? AND thread_id IS NULL AND role = 'user' AND COALESCE(source, 'chat') = 'chat'",
 		);
 		const botUnreadWithCursorStmt = this.#stmt(
 			`SELECT COUNT(*) AS cnt FROM messages m
 			LEFT JOIN runs r ON r.id = m.run_id
 			LEFT JOIN routines rt ON rt.id = r.routine_id
-			WHERE m.bot_id = ? AND m.role = 'assistant' AND m.run_id IS NOT NULL AND m.created_at > ?
+			WHERE m.bot_id = ? AND m.thread_id IS NULL AND m.role = 'assistant' AND m.run_id IS NOT NULL AND m.created_at > ?
 				AND NOT (COALESCE(m.source, 'chat') = 'handoff' AND m.sender_bot_id IS NULL)
 				AND COALESCE(r.trigger, '') != 'routine'
 				AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
@@ -2411,7 +3018,7 @@ export class LocalBotStore {
 			`SELECT COUNT(*) AS cnt FROM messages m
 			LEFT JOIN runs r ON r.id = m.run_id
 			LEFT JOIN routines rt ON rt.id = r.routine_id
-			WHERE m.bot_id = ? AND m.role = 'assistant' AND m.run_id IS NOT NULL AND m.created_at > ?
+			WHERE m.bot_id = ? AND m.thread_id IS NULL AND m.role = 'assistant' AND m.run_id IS NOT NULL AND m.created_at > ?
 				AND NOT (COALESCE(m.source, 'chat') = 'handoff' AND m.sender_bot_id IS NULL)
 				AND COALESCE(r.trigger, '') != 'routine'
 				AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
@@ -2550,12 +3157,15 @@ export class LocalBotStore {
 		toolName: string,
 		args: Record<string, unknown>,
 		groupId: string | null = null,
+		threadId: string | null = null,
 	): BotToolStep {
 		const truncatedArgs = truncateToolArgs(args);
+		const normalizedThreadId = threadId?.trim() || null;
 		const step: BotToolStep = {
 			id: randomUUID(),
 			botId,
 			groupId,
+			...(normalizedThreadId ? { threadId: normalizedThreadId } : {}),
 			runId,
 			toolName,
 			args: truncatedArgs,
@@ -2565,12 +3175,13 @@ export class LocalBotStore {
 			endedAt: null,
 		};
 		this.#stmt(
-			`INSERT INTO tool_steps(id, bot_id, group_id, run_id, tool_name, args_json, state, output_preview, started_at, ended_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO tool_steps(id, bot_id, group_id, thread_id, run_id, tool_name, args_json, state, output_preview, started_at, ended_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		).run(
 			step.id,
 			step.botId,
 			step.groupId ?? null,
+			normalizedThreadId,
 			step.runId,
 			step.toolName,
 			JSON.stringify(truncatedArgs),
@@ -2649,6 +3260,14 @@ export class LocalBotStore {
 			typeof input.suppressNoop === "boolean"
 				? input.suppressNoop
 				: mode === "heartbeat" || input.track === "heartbeat" || Boolean(targetGroupId);
+		let precheckArgv: string[] | undefined;
+		if (input.precheckArgv !== undefined && input.precheckArgv !== null) {
+			const validated = validatePrecheckArgv(input.precheckArgv);
+			if (!validated) {
+				throw new Error("precheckArgv must be a non-empty string array without NUL bytes.");
+			}
+			precheckArgv = validated;
+		}
 		const routine: BotRoutine = {
 			id: randomUUID(),
 			botId: input.botId,
@@ -2660,6 +3279,7 @@ export class LocalBotStore {
 			mode,
 			...(input.model?.trim() ? { model: input.model.trim() } : {}),
 			...(input.precheckCommand?.trim() ? { precheckCommand: input.precheckCommand.trim() } : {}),
+			...(precheckArgv ? { precheckArgv } : {}),
 			...(input.gateModel?.trim() ? { gateModel: input.gateModel.trim() } : {}),
 			suppressNoop,
 			misfirePolicy,
@@ -2673,11 +3293,11 @@ export class LocalBotStore {
 			.prepare(
 				`INSERT INTO routines(
 					id, bot_id, name, prompt, schedule, enabled, next_run_at,
-					mode, model, precheck_command, gate_model, suppress_noop, misfire_policy,
+					mode, model, precheck_command, precheck_argv_json, gate_model, suppress_noop, misfire_policy,
 					track, owner_bot_id, target_group_id,
 					created_at, updated_at
 				)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				routine.id,
@@ -2690,6 +3310,7 @@ export class LocalBotStore {
 				routine.mode ?? "full",
 				routine.model ?? null,
 				routine.precheckCommand ?? null,
+				routine.precheckArgv ? JSON.stringify(routine.precheckArgv) : null,
 				routine.gateModel ?? null,
 				routine.suppressNoop ? 1 : 0,
 				routine.misfirePolicy ?? "skip",
@@ -2727,6 +3348,7 @@ export class LocalBotStore {
 				| "mode"
 				| "model"
 				| "precheckCommand"
+				| "precheckArgv"
 				| "gateModel"
 				| "suppressNoop"
 				| "misfirePolicy"
@@ -2738,12 +3360,27 @@ export class LocalBotStore {
 	): BotRoutine | null {
 		const current = this.getRoutine(id);
 		if (!current) return null;
-		const next = { ...current, ...patch, updatedAt: Date.now() };
+		let nextPrecheckArgv = current.precheckArgv;
+		if (patch.precheckArgv === null) {
+			nextPrecheckArgv = undefined;
+		} else if (patch.precheckArgv !== undefined) {
+			const validated = validatePrecheckArgv(patch.precheckArgv);
+			if (!validated) {
+				throw new Error("precheckArgv must be a non-empty string array without NUL bytes.");
+			}
+			nextPrecheckArgv = validated;
+		}
+		const next: BotRoutine = { ...current, ...patch, updatedAt: Date.now() };
+		if (nextPrecheckArgv) {
+			next.precheckArgv = nextPrecheckArgv;
+		} else {
+			delete next.precheckArgv;
+		}
 		this.#db
 			.prepare(
 				`UPDATE routines SET
 					name = ?, prompt = ?, schedule = ?, enabled = ?, next_run_at = ?,
-					mode = ?, model = ?, precheck_command = ?, gate_model = ?, suppress_noop = ?, misfire_policy = ?,
+					mode = ?, model = ?, precheck_command = ?, precheck_argv_json = ?, gate_model = ?, suppress_noop = ?, misfire_policy = ?,
 					track = ?, owner_bot_id = ?, target_group_id = ?,
 					updated_at = ?
 				WHERE id = ?`,
@@ -2757,6 +3394,7 @@ export class LocalBotStore {
 				next.mode ?? "full",
 				next.model ?? null,
 				next.precheckCommand ?? null,
+				next.precheckArgv ? JSON.stringify(next.precheckArgv) : null,
 				next.gateModel ?? null,
 				next.suppressNoop ? 1 : 0,
 				next.misfirePolicy ?? "skip",
@@ -2775,16 +3413,25 @@ export class LocalBotStore {
 
 	restoreRoutine(routine: BotRoutine, nextRunAt: number | null): BotRoutine {
 		const now = Date.now();
+		const validatedArgv =
+			routine.precheckArgv !== undefined && routine.precheckArgv !== null
+				? (validatePrecheckArgv(routine.precheckArgv) ?? undefined)
+				: undefined;
 		const restored: BotRoutine = { ...routine, nextRunAt, updatedAt: now };
+		if (validatedArgv) {
+			restored.precheckArgv = validatedArgv;
+		} else {
+			delete restored.precheckArgv;
+		}
 		this.#db
 			.prepare(
 				`INSERT OR REPLACE INTO routines(
 					id, bot_id, name, prompt, schedule, enabled, next_run_at,
-					mode, model, precheck_command, gate_model, suppress_noop, misfire_policy,
+					mode, model, precheck_command, precheck_argv_json, gate_model, suppress_noop, misfire_policy,
 					track, owner_bot_id, target_group_id,
 					created_at, updated_at
 				)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				restored.id,
@@ -2797,6 +3444,7 @@ export class LocalBotStore {
 				restored.mode ?? "full",
 				restored.model ?? null,
 				restored.precheckCommand ?? null,
+				restored.precheckArgv ? JSON.stringify(restored.precheckArgv) : null,
 				restored.gateModel ?? null,
 				restored.suppressNoop ? 1 : 0,
 				restored.misfirePolicy ?? "skip",
@@ -2835,9 +3483,9 @@ export class LocalBotStore {
 				`INSERT INTO routine_proposals(
 					id, bot_id, run_id, action, routine_id, name, prompt, schedule, enabled,
 					expected_updated_at, state, auto_applied, previous_routine_json,
-					mode, suppress_noop, precheck_command, model, gate_model, misfire_policy, track, target_bot_id, target_group_id,
+					mode, suppress_noop, precheck_command, precheck_argv_json, model, gate_model, misfire_policy, track, target_bot_id, target_group_id,
 					created_at, resolved_at, result_routine_id, error
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				proposal.id,
@@ -2856,6 +3504,7 @@ export class LocalBotStore {
 				proposal.mode ?? null,
 				proposal.suppressNoop == null ? null : proposal.suppressNoop ? 1 : 0,
 				proposal.precheckCommand ?? null,
+				proposal.precheckArgv ? JSON.stringify(proposal.precheckArgv) : null,
 				proposal.model ?? null,
 				proposal.gateModel ?? null,
 				proposal.misfirePolicy ?? null,
@@ -2908,11 +3557,16 @@ export class LocalBotStore {
 		trigger: BotRun["trigger"],
 		routineId: string | null = null,
 		groupId: string | null = null,
+		threadId: string | null = null,
+		mcpGrantId: string | null = null,
 	): BotRun {
+		const normalizedThreadId = threadId?.trim() || null;
+		const normalizedMcpGrantId = mcpGrantId?.trim() || null;
 		const run: BotRun = {
 			id: randomUUID(),
 			botId,
 			...(groupId != null ? { groupId } : {}),
+			...(normalizedThreadId ? { threadId: normalizedThreadId } : {}),
 			routineId,
 			trigger,
 			state: "queued",
@@ -2923,14 +3577,16 @@ export class LocalBotStore {
 		};
 		this.#db
 			.prepare(
-				`INSERT INTO runs(id, bot_id, group_id, routine_id, trigger, state, created_at, started_at, ended_at, error)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT INTO runs(id, bot_id, group_id, thread_id, routine_id, mcp_grant_id, trigger, state, created_at, started_at, ended_at, error)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				run.id,
 				run.botId,
 				groupId,
+				normalizedThreadId,
 				run.routineId,
+				normalizedMcpGrantId,
 				run.trigger,
 				run.state,
 				run.createdAt,
@@ -2988,6 +3644,14 @@ export class LocalBotStore {
 				next.id,
 			);
 		return next;
+	}
+
+	getRunMcpGrantId(runId: string): string | null {
+		if (this.#closed || !runId) return null;
+		const row = this.#stmt("SELECT mcp_grant_id FROM runs WHERE id = ?").get(runId) as
+			| { mcp_grant_id: string | null }
+			| undefined;
+		return row?.mcp_grant_id ?? null;
 	}
 
 	getBotDailyCostUsd(botId: string, sinceMs: number): number {
@@ -3137,14 +3801,36 @@ export class LocalBotStore {
 	}
 
 	getRun(id: string): BotRun | null {
-		const row = this.#db.prepare("SELECT * FROM runs WHERE id = ?").get(id) as unknown as RunRow | undefined;
+		const row = this.#stmt(
+			`SELECT r.*, q.position AS queue_order
+			FROM runs r
+			LEFT JOIN queued_runs q ON q.run_id = r.id
+			WHERE r.id = ?`,
+		).get(id) as unknown as RunRow | undefined;
 		return row ? runFromRow(row) : null;
 	}
 
 	listRuns(botId?: string, limit = 150): BotRun[] {
 		const rows = (botId
-			? this.#db.prepare("SELECT * FROM runs WHERE bot_id = ? ORDER BY created_at DESC LIMIT ?").all(botId, limit)
-			: this.#db.prepare("SELECT * FROM runs ORDER BY created_at DESC LIMIT ?").all(limit)) as unknown as RunRow[];
+			? this.#db
+					.prepare(
+						`SELECT r.*, q.position AS queue_order
+						FROM runs r
+						LEFT JOIN queued_runs q ON q.run_id = r.id
+						WHERE r.bot_id = ?
+						ORDER BY r.created_at DESC
+						LIMIT ?`,
+					)
+					.all(botId, limit)
+			: this.#db
+					.prepare(
+						`SELECT r.*, q.position AS queue_order
+						FROM runs r
+						LEFT JOIN queued_runs q ON q.run_id = r.id
+						ORDER BY r.created_at DESC
+						LIMIT ?`,
+					)
+					.all(limit)) as unknown as RunRow[];
 		return rows.map(runFromRow);
 	}
 
@@ -3387,6 +4073,7 @@ export class LocalBotStore {
 			notice: input.notice?.trim() ?? "",
 			memberIds,
 			adminBotId: input.adminBotId ?? memberIds[0] ?? null,
+			ownerBotId: null,
 			mode: input.mode ?? "admin",
 			workDir: input.workDir ?? null,
 			kind,
@@ -3401,11 +4088,11 @@ export class LocalBotStore {
 		this.#db
 			.prepare(
 				`INSERT INTO groups(
-					id, name, notice, member_ids, admin_bot_id, mode, work_dir,
+					id, name, notice, member_ids, admin_bot_id, owner_bot_id, mode, work_dir,
 					kind, origin_bot_id, origin_run_id, archived,
 					section, pinned, created_at, updated_at
 				)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				group.id,
@@ -3413,6 +4100,7 @@ export class LocalBotStore {
 				group.notice,
 				JSON.stringify(group.memberIds),
 				group.adminBotId,
+				group.ownerBotId ?? null,
 				group.mode,
 				group.workDir,
 				kind,
@@ -3446,6 +4134,10 @@ export class LocalBotStore {
 		if (adminBotId !== null && !memberIds.includes(adminBotId)) {
 			adminBotId = nextMode === "admin" ? (memberIds[0] ?? null) : null;
 		}
+		let ownerBotId = patch.ownerBotId !== undefined ? (patch.ownerBotId ?? null) : (current.ownerBotId ?? null);
+		if (ownerBotId !== null && !memberIds.includes(ownerBotId)) {
+			ownerBotId = null;
+		}
 		const nextKind: BotGroupKind =
 			patch.kind === "mission" || patch.kind === "persistent" ? patch.kind : (current.kind ?? "persistent");
 		const nextArchived = typeof patch.archived === "boolean" ? patch.archived : Boolean(current.archived);
@@ -3457,6 +4149,7 @@ export class LocalBotStore {
 			notice: typeof patch.notice === "string" ? patch.notice.trim() : current.notice,
 			memberIds,
 			adminBotId,
+			ownerBotId,
 			mode: nextMode,
 			kind: nextKind,
 			archived: nextArchived,
@@ -3464,13 +4157,14 @@ export class LocalBotStore {
 		};
 		this.#db
 			.prepare(
-				"UPDATE groups SET name = ?, notice = ?, member_ids = ?, admin_bot_id = ?, mode = ?, work_dir = ?, kind = ?, archived = ?, section = ?, pinned = ?, updated_at = ? WHERE id = ?",
+				"UPDATE groups SET name = ?, notice = ?, member_ids = ?, admin_bot_id = ?, owner_bot_id = ?, mode = ?, work_dir = ?, kind = ?, archived = ?, section = ?, pinned = ?, updated_at = ? WHERE id = ?",
 			)
 			.run(
 				next.name,
 				next.notice,
 				JSON.stringify(next.memberIds),
 				next.adminBotId,
+				next.ownerBotId ?? null,
 				next.mode,
 				next.workDir,
 				nextKind,
@@ -3483,6 +4177,26 @@ export class LocalBotStore {
 		return next;
 	}
 
+	setGroupOwner(groupId: string, ownerBotId: string | null): BotGroup | null {
+		const current = this.getGroup(groupId);
+		if (!current) return null;
+		const normalizedOwner = ownerBotId?.trim() || null;
+		if (normalizedOwner !== null && !current.memberIds.includes(normalizedOwner)) {
+			throw new Error("Group owner must be a member of the group.");
+		}
+		const updatedAt = Date.now();
+		this.#stmt("UPDATE groups SET owner_bot_id = ?, updated_at = ? WHERE id = ?").run(
+			normalizedOwner,
+			updatedAt,
+			groupId,
+		);
+		return {
+			...current,
+			ownerBotId: normalizedOwner,
+			updatedAt,
+		};
+	}
+
 	deleteGroup(id: string): void {
 		this.#tx(() => {
 			this.#stmt("DELETE FROM bot_group_sessions WHERE group_id = ?").run(id);
@@ -3492,6 +4206,7 @@ export class LocalBotStore {
 			this.#stmt("DELETE FROM delegations WHERE group_id = ?").run(id);
 			this.#stmt("DELETE FROM queued_runs WHERE group_id = ?").run(id);
 			this.#stmt("DELETE FROM runs WHERE group_id = ?").run(id);
+			this.#stmt("UPDATE agent_waits SET group_id = NULL WHERE group_id = ?").run(id);
 			this.#stmt("UPDATE routines SET target_group_id = NULL WHERE target_group_id = ?").run(id);
 			this.#stmt(
 				"UPDATE routine_proposals SET target_group_id = NULL WHERE target_group_id = ? AND state = 'pending'",
@@ -3589,6 +4304,7 @@ export class LocalBotStore {
 		groupId: string;
 		groupName: string;
 		initiatedByBotId?: string | null;
+		ownerBotId?: string | null;
 		originRunId?: string | null;
 		topic: string;
 		status?: BotGroupSessionStatus;
@@ -3601,6 +4317,7 @@ export class LocalBotStore {
 		conclusionSummary?: string | null;
 		humanIntervened?: boolean;
 		syncWithOrigin?: boolean;
+		interBotReplyCount?: number;
 		startedAt?: number;
 		endedAt?: number | null;
 	}): BotGroupSession {
@@ -3611,11 +4328,13 @@ export class LocalBotStore {
 						.map(([k, v]) => [k, v.trim()]),
 				)
 			: {};
+		const interBotReplyCount = Math.max(0, Math.floor(input.interBotReplyCount ?? 0));
 		const session: BotGroupSession = {
 			id: randomUUID(),
 			groupId: input.groupId,
 			groupName: input.groupName,
 			initiatedByBotId: input.initiatedByBotId ?? null,
+			ownerBotId: input.ownerBotId ?? null,
 			originRunId: input.originRunId ?? null,
 			topic: input.topic.trim(),
 			status: input.status ?? "running",
@@ -3628,21 +4347,23 @@ export class LocalBotStore {
 			conclusionSummary: input.conclusionSummary ?? null,
 			humanIntervened: input.humanIntervened === true,
 			syncWithOrigin: input.syncWithOrigin === true,
+			...(interBotReplyCount > 0 ? { interBotReplyCount } : {}),
 			startedAt: input.startedAt ?? Date.now(),
 			endedAt: input.endedAt ?? null,
 		};
 		this.#stmt(
 			`INSERT INTO bot_group_sessions(
-				id, group_id, group_name, initiated_by_bot_id, origin_run_id, topic,
+				id, group_id, group_name, initiated_by_bot_id, owner_bot_id, origin_run_id, topic,
 				status, current_round, max_rounds, participant_ids, participant_labels, active_speaker_ids,
-				passed_by_round, conclusion_summary, human_intervened, sync_with_origin,
+				passed_by_round, conclusion_summary, human_intervened, sync_with_origin, inter_bot_reply_count,
 				started_at, ended_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		).run(
 			session.id,
 			session.groupId,
 			session.groupName,
 			session.initiatedByBotId,
+			session.ownerBotId ?? null,
 			session.originRunId,
 			session.topic,
 			session.status,
@@ -3655,6 +4376,7 @@ export class LocalBotStore {
 			session.conclusionSummary,
 			session.humanIntervened ? 1 : 0,
 			session.syncWithOrigin ? 1 : 0,
+			interBotReplyCount,
 			session.startedAt,
 			session.endedAt,
 		);
@@ -3667,6 +4389,7 @@ export class LocalBotStore {
 			Pick<
 				BotGroupSession,
 				| "groupName"
+				| "ownerBotId"
 				| "topic"
 				| "status"
 				| "currentRound"
@@ -3678,6 +4401,7 @@ export class LocalBotStore {
 				| "conclusionSummary"
 				| "humanIntervened"
 				| "syncWithOrigin"
+				| "interBotReplyCount"
 				| "endedAt"
 			>
 		>,
@@ -3691,10 +4415,15 @@ export class LocalBotStore {
 						.map(([k, v]) => [k, v.trim()]),
 				)
 			: (current.participantLabels ?? {});
+		const nextInterBotReplyCount =
+			patch.interBotReplyCount !== undefined
+				? Math.max(0, Math.floor(patch.interBotReplyCount))
+				: (current.interBotReplyCount ?? 0);
 		const next: BotGroupSession = {
 			...current,
 			...patch,
 			id: current.id,
+			ownerBotId: patch.ownerBotId !== undefined ? (patch.ownerBotId ?? null) : (current.ownerBotId ?? null),
 			participantIds: patch.participantIds
 				? [...new Set(patch.participantIds)].filter(Boolean)
 				: current.participantIds,
@@ -3703,18 +4432,23 @@ export class LocalBotStore {
 				? [...new Set(patch.activeSpeakerIds)].filter(Boolean)
 				: current.activeSpeakerIds,
 			passedByRound: patch.passedByRound ?? current.passedByRound,
+			...(nextInterBotReplyCount > 0 ? { interBotReplyCount: nextInterBotReplyCount } : {}),
 		};
 		if (Object.keys(mergedLabels).length === 0) {
 			delete next.participantLabels;
 		}
+		if (nextInterBotReplyCount === 0) {
+			delete next.interBotReplyCount;
+		}
 		this.#stmt(
 			`UPDATE bot_group_sessions SET
-				group_name = ?, topic = ?, status = ?, current_round = ?, max_rounds = ?,
+				group_name = ?, owner_bot_id = ?, topic = ?, status = ?, current_round = ?, max_rounds = ?,
 				participant_ids = ?, participant_labels = ?, active_speaker_ids = ?, passed_by_round = ?,
-				conclusion_summary = ?, human_intervened = ?, sync_with_origin = ?, ended_at = ?
+				conclusion_summary = ?, human_intervened = ?, sync_with_origin = ?, inter_bot_reply_count = ?, ended_at = ?
 			WHERE id = ?`,
 		).run(
 			next.groupName,
+			next.ownerBotId ?? null,
 			next.topic,
 			next.status,
 			next.currentRound,
@@ -3726,6 +4460,7 @@ export class LocalBotStore {
 			next.conclusionSummary,
 			next.humanIntervened ? 1 : 0,
 			next.syncWithOrigin ? 1 : 0,
+			nextInterBotReplyCount,
 			next.endedAt,
 			next.id,
 		);
@@ -3843,6 +4578,7 @@ export class LocalBotStore {
 		groupId?: string | null,
 		fromRunId?: string | null,
 		parentWorkRef?: string | null,
+		handoffMode?: "assign" | "transfer",
 	): BotDelegation {
 		return this.#tx(() => {
 			const nextNum = Number(this.getSetting("delegation.seq") ?? "0") + 1;
@@ -3852,6 +4588,8 @@ export class LocalBotStore {
 			const cleanGroupId = groupId?.trim() || null;
 			const cleanFromRunId = fromRunId?.trim() || null;
 			const cleanParentWorkRef = parentWorkRef?.trim() || null;
+			const cleanHandoffMode: "assign" | "transfer" | null =
+				handoffMode === "transfer" ? "transfer" : handoffMode === "assign" ? "assign" : null;
 			const delegation: BotDelegation = {
 				id: randomUUID(),
 				workRef: `W${nextNum}`,
@@ -3862,14 +4600,15 @@ export class LocalBotStore {
 				...(cleanGroupId ? { groupId: cleanGroupId } : {}),
 				...(cleanFromRunId ? { fromRunId: cleanFromRunId } : {}),
 				...(cleanParentWorkRef ? { parentWorkRef: cleanParentWorkRef } : {}),
+				...(cleanHandoffMode ? { handoffMode: cleanHandoffMode } : {}),
 				state: "queued",
 				result: null,
 				createdAt: now,
 				updatedAt: now,
 			};
 			this.#stmt(
-				`INSERT INTO delegations(id, work_ref, from_bot_id, to_bot_id, goal, summary, group_id, from_run_id, parent_work_ref, state, result, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT INTO delegations(id, work_ref, from_bot_id, to_bot_id, goal, summary, group_id, from_run_id, parent_work_ref, handoff_mode, state, result, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			).run(
 				delegation.id,
 				delegation.workRef,
@@ -3880,6 +4619,7 @@ export class LocalBotStore {
 				cleanGroupId,
 				cleanFromRunId,
 				cleanParentWorkRef,
+				cleanHandoffMode,
 				delegation.state,
 				delegation.result,
 				delegation.createdAt,
@@ -4427,8 +5167,8 @@ export class LocalBotStore {
 	saveQueuedRun(item: PersistedQueuedRun): void {
 		this.#db
 			.prepare(
-				`INSERT OR REPLACE INTO queued_runs(run_id, bot_id, prompt, source, routine_name, group_id, depth, root_key, scheduled_for, suppress_noop, attachments_json, created_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT OR REPLACE INTO queued_runs(run_id, bot_id, prompt, source, routine_name, group_id, thread_id, depth, root_key, scheduled_for, suppress_noop, attachments_json, position, created_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				item.runId,
@@ -4437,11 +5177,13 @@ export class LocalBotStore {
 				item.source,
 				item.routineName,
 				item.groupId,
+				item.threadId ?? null,
 				item.depth,
 				item.rootKey,
 				item.scheduledFor,
 				item.suppressNoop == null ? null : item.suppressNoop ? 1 : 0,
 				item.attachments && item.attachments.length > 0 ? JSON.stringify(item.attachments) : null,
+				item.position ?? null,
 				item.createdAt,
 			);
 	}
@@ -4450,10 +5192,30 @@ export class LocalBotStore {
 		this.#db.prepare("DELETE FROM queued_runs WHERE run_id = ?").run(runId);
 	}
 
+	updateQueuedRunText(runId: string, text: string): boolean {
+		const res = this.#stmt("UPDATE queued_runs SET prompt = ? WHERE run_id = ?").run(text, runId);
+		return Number(res.changes) > 0;
+	}
+
+	updateQueuedRunPositions(botId: string, orderedRunIds: readonly string[]): void {
+		this.#tx(() => {
+			const stmt = this.#stmt("UPDATE queued_runs SET position = ? WHERE bot_id = ? AND run_id = ?");
+			for (let idx = 0; idx < orderedRunIds.length; idx += 1) {
+				stmt.run(idx, botId, orderedRunIds[idx]);
+			}
+		});
+	}
+
 	listQueuedRuns(botId?: string): PersistedQueuedRun[] {
 		const rows = (botId
-			? this.#db.prepare("SELECT * FROM queued_runs WHERE bot_id = ? ORDER BY created_at ASC").all(botId)
-			: this.#db.prepare("SELECT * FROM queued_runs ORDER BY created_at ASC").all()) as unknown as QueuedRunRow[];
+			? this.#db
+					.prepare(
+						"SELECT * FROM queued_runs WHERE bot_id = ? ORDER BY COALESCE(position, created_at) ASC, created_at ASC",
+					)
+					.all(botId)
+			: this.#db
+					.prepare("SELECT * FROM queued_runs ORDER BY COALESCE(position, created_at) ASC, created_at ASC")
+					.all()) as unknown as QueuedRunRow[];
 		return rows.map(row => {
 			const attachments = parseAttachmentsJson(row.attachments_json);
 			return {
@@ -4463,11 +5225,13 @@ export class LocalBotStore {
 				source: row.source,
 				routineName: row.routine_name,
 				groupId: row.group_id,
+				threadId: row.thread_id ?? null,
 				depth: row.depth,
 				rootKey: row.root_key,
 				scheduledFor: row.scheduled_for,
 				...(row.suppress_noop != null ? { suppressNoop: row.suppress_noop === 1 } : {}),
 				...(attachments ? { attachments } : {}),
+				...(row.position != null ? { position: row.position } : {}),
 				createdAt: row.created_at,
 			};
 		});
@@ -4836,5 +5600,344 @@ export class LocalBotStore {
 			).run(key, routineId, botId, scheduledFor, runId, status, nextFailures, now, now);
 			return nextFailures;
 		});
+	}
+
+	// ---- Persistent Async Agent Waits (M8) ----
+
+	createAgentWait(input: CreateBotAgentWaitInput): BotAgentWait {
+		const now = Date.now();
+		const id = randomUUID();
+		const groupId = input.groupId?.trim() || null;
+		const originRunId = input.originRunId?.trim() || null;
+		const requestSummary = input.requestSummary.trim().slice(0, 500) || "Pending async event";
+		const note = input.note.trim().slice(0, 8_000);
+		const wakeSource: BotAgentWaitWakeSource = input.wakeSource;
+		const routineId = input.routineId?.trim() || null;
+		const webhookToken = input.webhookToken?.trim() || null;
+		const expiresAt =
+			typeof input.expiresAt === "number" && Number.isFinite(input.expiresAt) ? Math.floor(input.expiresAt) : null;
+		this.#stmt(
+			`INSERT INTO agent_waits(
+				id, bot_id, group_id, origin_run_id, request_summary, note,
+				wake_source, routine_id, webhook_token, status, wake_count,
+				expires_at, last_woken_at, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 0, ?, NULL, ?, ?)`,
+		).run(
+			id,
+			input.botId,
+			groupId,
+			originRunId,
+			requestSummary,
+			note,
+			wakeSource,
+			routineId,
+			webhookToken,
+			expiresAt,
+			now,
+			now,
+		);
+		return this.getAgentWait(id)!;
+	}
+
+	getAgentWait(id: string): BotAgentWait | null {
+		const row = this.#stmt("SELECT * FROM agent_waits WHERE id = ?").get(id) as unknown as AgentWaitRow | undefined;
+		return row ? agentWaitFromRow(row) : null;
+	}
+
+	getAgentWaitByToken(token: string): BotAgentWait | null {
+		const trimmed = token.trim();
+		if (!trimmed) return null;
+		const row = this.#stmt("SELECT * FROM agent_waits WHERE webhook_token = ?").get(trimmed) as unknown as
+			| AgentWaitRow
+			| undefined;
+		return row ? agentWaitFromRow(row) : null;
+	}
+
+	listAgentWaits(options?: { botId?: string; includeClosed?: boolean; limit?: number }): BotAgentWait[] {
+		const safeLimit = clampStoreLimit(options?.limit ?? 100, 100, 500);
+		const botId = options?.botId?.trim() || undefined;
+		const includeClosed = options?.includeClosed === true;
+		const rows = (botId
+			? includeClosed
+				? this.#stmt("SELECT * FROM agent_waits WHERE bot_id = ? ORDER BY created_at DESC LIMIT ?").all(
+						botId,
+						safeLimit,
+					)
+				: this.#stmt(
+						"SELECT * FROM agent_waits WHERE bot_id = ? AND status IN ('open', 'woken') ORDER BY created_at DESC LIMIT ?",
+					).all(botId, safeLimit)
+			: includeClosed
+				? this.#stmt("SELECT * FROM agent_waits ORDER BY created_at DESC LIMIT ?").all(safeLimit)
+				: this.#stmt(
+						"SELECT * FROM agent_waits WHERE status IN ('open', 'woken') ORDER BY created_at DESC LIMIT ?",
+					).all(safeLimit)) as unknown as AgentWaitRow[];
+		return rows.map(agentWaitFromRow);
+	}
+
+	findOpenWaitsByRoutine(routineId: string): BotAgentWait[] {
+		const trimmed = routineId.trim();
+		if (!trimmed) return [];
+		const rows = this.#stmt(
+			"SELECT * FROM agent_waits WHERE routine_id = ? AND status IN ('open', 'woken') ORDER BY created_at ASC",
+		).all(trimmed) as unknown as AgentWaitRow[];
+		return rows.map(agentWaitFromRow);
+	}
+
+	hasOpenWaitForRun(runId: string): boolean {
+		const row = this.#stmt(
+			"SELECT 1 AS hit FROM agent_waits WHERE origin_run_id = ? AND status IN ('open', 'woken') LIMIT 1",
+		).get(runId) as { hit: number } | undefined;
+		return row !== undefined;
+	}
+
+	dueExpiredWaits(now = Date.now()): BotAgentWait[] {
+		const rows = this.#stmt(
+			"SELECT * FROM agent_waits WHERE status IN ('open', 'woken') AND expires_at IS NOT NULL AND expires_at <= ? ORDER BY expires_at ASC",
+		).all(now) as unknown as AgentWaitRow[];
+		return rows.map(agentWaitFromRow);
+	}
+
+	markAgentWaitWoken(id: string, now = Date.now()): BotAgentWait | null {
+		const info = this.#stmt(
+			`UPDATE agent_waits
+			 SET status = 'woken', wake_count = wake_count + 1, last_woken_at = ?, updated_at = ?
+			 WHERE id = ? AND status IN ('open', 'woken')`,
+		).run(now, now, id);
+		if (Number(info.changes) === 0) return null;
+		return this.getAgentWait(id);
+	}
+
+	closeAgentWait(id: string, status: "closed" | "expired" = "closed", note?: string): BotAgentWait | null {
+		const existing = this.getAgentWait(id);
+		if (!existing) return null;
+		const now = Date.now();
+		const trimmedNote = typeof note === "string" && note.trim() ? note.trim() : null;
+		const nextNote = trimmedNote ? `${existing.note}\n\n[${status}] ${trimmedNote}`.slice(0, 8_000) : existing.note;
+		const info = this.#stmt(
+			"UPDATE agent_waits SET status = ?, note = ?, updated_at = ? WHERE id = ? AND status IN ('open', 'woken')",
+		).run(status, nextNote, now, id);
+		if (Number(info.changes) === 0) {
+			return status === "expired" ? null : this.getAgentWait(id);
+		}
+		return this.getAgentWait(id);
+	}
+
+	countPrecheckSkipsSince(sinceMs: number, botId?: string): number {
+		const trimmedBotId = botId?.trim() || undefined;
+		const row = (
+			trimmedBotId
+				? this.#stmt(
+						"SELECT COUNT(*) AS cnt FROM audit WHERE action = 'routine.precheck_skipped' AND created_at >= ? AND bot_id = ?",
+					).get(sinceMs, trimmedBotId)
+				: this.#stmt(
+						"SELECT COUNT(*) AS cnt FROM audit WHERE action = 'routine.precheck_skipped' AND created_at >= ?",
+					).get(sinceMs)
+		) as { cnt: number } | undefined;
+		return Number(row?.cnt ?? 0);
+	}
+
+	// ---- Local MCP Server Grants, Idempotency & Config (M10) ----
+
+	createMcpGrant(input: CreateBotMcpGrantInput): { grant: BotMcpGrantPublic; token: string } {
+		const name = input.name
+			.replace(/[\r\n\0]/g, " ")
+			.trim()
+			.slice(0, 120);
+		if (!name) {
+			throw new Error("MCP grant name is required.");
+		}
+		const allowedActions = [
+			...new Set(
+				(Array.isArray(input.allowedActions) ? input.allowedActions : []).filter((a): a is BotMcpAllowedAction =>
+					VALID_MCP_ACTIONS.has(a as BotMcpAllowedAction),
+				),
+			),
+		];
+		if (allowedActions.length === 0) {
+			throw new Error("At least one valid MCP action is required.");
+		}
+		const allowedBotIds = [
+			...new Set(
+				(Array.isArray(input.allowedBotIds) ? input.allowedBotIds : [])
+					.map(id => (typeof id === "string" ? id.trim() : ""))
+					.filter(Boolean),
+			),
+		];
+		if (allowedBotIds.length === 0) {
+			throw new Error("At least one allowedBotId (or '*') is required.");
+		}
+		const rateLimitPerHour =
+			typeof input.rateLimitPerHour === "number" && Number.isFinite(input.rateLimitPerHour)
+				? Math.max(1, Math.min(10_000, Math.floor(input.rateLimitPerHour)))
+				: 30;
+		const maxConcurrent =
+			typeof input.maxConcurrent === "number" && Number.isFinite(input.maxConcurrent)
+				? Math.max(1, Math.min(50, Math.floor(input.maxConcurrent)))
+				: 2;
+		let dailyBudgetUsd: number | null = null;
+		if (input.dailyBudgetUsd !== null && input.dailyBudgetUsd !== undefined) {
+			if (
+				typeof input.dailyBudgetUsd !== "number" ||
+				!Number.isFinite(input.dailyBudgetUsd) ||
+				input.dailyBudgetUsd < 0
+			) {
+				throw new Error("dailyBudgetUsd must be a non-negative finite number or null.");
+			}
+			dailyBudgetUsd = input.dailyBudgetUsd;
+		}
+		const id = randomUUID();
+		const token = `omp_mcp_${randomBytes(24).toString("base64url")}`;
+		const tokenHash = hashMcpGrantToken(token);
+		const now = Date.now();
+		this.#stmt(
+			`INSERT INTO mcp_grants(
+				id, name, token_hash, allowed_actions, allowed_bot_ids,
+				rate_limit_per_hour, max_concurrent, daily_budget_usd,
+				revoked_at, created_at, last_used_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
+		).run(
+			id,
+			name,
+			tokenHash,
+			JSON.stringify(allowedActions),
+			JSON.stringify(allowedBotIds),
+			rateLimitPerHour,
+			maxConcurrent,
+			dailyBudgetUsd,
+			now,
+		);
+		const stored = this.getGrantById(id)!;
+		return { grant: mcpGrantToPublic(stored), token };
+	}
+
+	listMcpGrants(): BotMcpGrantPublic[] {
+		if (this.#closed) return [];
+		const rows = this.#stmt("SELECT * FROM mcp_grants ORDER BY created_at DESC").all() as unknown as McpGrantRow[];
+		return rows.map(row => mcpGrantToPublic(mcpGrantFromRow(row)));
+	}
+
+	findGrantByTokenHash(tokenHash: string): BotMcpGrant | null {
+		if (this.#closed || !tokenHash) return null;
+		const row = this.#stmt("SELECT * FROM mcp_grants WHERE token_hash = ?").get(tokenHash) as unknown as
+			| McpGrantRow
+			| undefined;
+		return row ? mcpGrantFromRow(row) : null;
+	}
+
+	getGrantById(grantId: string): BotMcpGrant | null {
+		if (this.#closed || !grantId) return null;
+		const row = this.#stmt("SELECT * FROM mcp_grants WHERE id = ?").get(grantId) as unknown as
+			| McpGrantRow
+			| undefined;
+		return row ? mcpGrantFromRow(row) : null;
+	}
+
+	touchGrantUsed(grantId: string, now: number): void {
+		if (this.#closed) return;
+		this.#stmt("UPDATE mcp_grants SET last_used_at = ? WHERE id = ?").run(now, grantId);
+	}
+
+	getDailySpendUsd(grantId: string): number {
+		if (this.#closed || !grantId) return 0;
+		const row = this.#stmt(
+			"SELECT COALESCE(SUM(cost_usd), 0) AS total FROM runs WHERE mcp_grant_id = ? AND created_at >= ?",
+		).get(grantId, startOfTodayMs()) as { total: number } | undefined;
+		return Number(row?.total ?? 0);
+	}
+
+	revokeMcpGrant(grantId: string): BotMcpGrantPublic | null {
+		if (this.#closed) return null;
+		const now = Date.now();
+		this.#stmt("UPDATE mcp_grants SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?").run(now, grantId);
+		const updated = this.getGrantById(grantId);
+		return updated ? mcpGrantToPublic(updated) : null;
+	}
+
+	deleteMcpGrant(grantId: string): boolean {
+		if (this.#closed) return false;
+		return this.#tx(() => {
+			this.#stmt("DELETE FROM mcp_idempotency WHERE grant_id = ?").run(grantId);
+			const info = this.#stmt("DELETE FROM mcp_grants WHERE id = ?").run(grantId);
+			return Number(info.changes) > 0;
+		});
+	}
+
+	getIdempotency(grantId: string, toolName: string, requestId: string): BotMcpIdempotencyRecord | null {
+		if (this.#closed) return null;
+		const row = this.#stmt(
+			"SELECT * FROM mcp_idempotency WHERE grant_id = ? AND tool_name = ? AND request_id = ?",
+		).get(grantId, toolName, requestId) as unknown as McpIdempotencyRow | undefined;
+		return row ? mcpIdempotencyFromRow(row) : null;
+	}
+
+	insertIdempotencyInFlight(record: BotMcpIdempotencyRecord): boolean {
+		if (this.#closed) return false;
+		const info = this.#stmt(
+			`INSERT OR IGNORE INTO mcp_idempotency(
+				grant_id, tool_name, request_id, args_hash, status, result_json, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		).run(
+			record.grantId,
+			record.toolName,
+			record.requestId,
+			record.argsHash,
+			record.status,
+			record.resultJson,
+			record.createdAt,
+		);
+		return Number(info.changes) > 0;
+	}
+
+	completeIdempotency(grantId: string, toolName: string, requestId: string, resultJson: string): void {
+		if (this.#closed) return;
+		this.#stmt(
+			"UPDATE mcp_idempotency SET status = 'completed', result_json = ? WHERE grant_id = ? AND tool_name = ? AND request_id = ?",
+		).run(resultJson, grantId, toolName, requestId);
+	}
+
+	markIdempotencyUnknown(grantId: string, toolName: string, requestId: string): void {
+		if (this.#closed) return;
+		this.#stmt(
+			"UPDATE mcp_idempotency SET status = 'outcome_unknown' WHERE grant_id = ? AND tool_name = ? AND request_id = ?",
+		).run(grantId, toolName, requestId);
+	}
+
+	recoverStaleMcpIdempotency(): number {
+		if (this.#closed) return 0;
+		const info = this.#stmt("UPDATE mcp_idempotency SET status = 'outcome_unknown' WHERE status = 'in_flight'").run();
+		return Number(info.changes);
+	}
+
+	getMcpConfig(): { enabled: boolean; port: number } {
+		const raw = this.getSetting("mcp_server_config");
+		if (raw) {
+			try {
+				const parsed = JSON.parse(raw) as { enabled?: unknown; port?: unknown };
+				const enabled = parsed.enabled === true;
+				const port =
+					typeof parsed.port === "number" &&
+					Number.isInteger(parsed.port) &&
+					parsed.port >= 1 &&
+					parsed.port <= 65535
+						? parsed.port
+						: DEFAULT_LOCAL_MCP_PORT;
+				return { enabled, port };
+			} catch {
+				// Fall through to defaults.
+			}
+		}
+		return { enabled: false, port: DEFAULT_LOCAL_MCP_PORT };
+	}
+
+	setMcpConfig(config: { enabled: boolean; port?: number }): { enabled: boolean; port: number } {
+		const current = this.getMcpConfig();
+		const enabled = config.enabled === true;
+		const port =
+			typeof config.port === "number" && Number.isInteger(config.port) && config.port >= 1 && config.port <= 65535
+				? config.port
+				: current.port;
+		const next = { enabled, port };
+		this.setSetting("mcp_server_config", JSON.stringify(next));
+		return next;
 	}
 }

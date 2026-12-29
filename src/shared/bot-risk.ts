@@ -21,6 +21,8 @@ export const READONLY_HOST_TOOLS: ReadonlySet<string> = new Set([
 	"local_activity_query",
 	"executive_telemetry",
 	"read_group",
+	"list_waits",
+	"vault_list_logins",
 ]);
 
 /**
@@ -66,6 +68,12 @@ export const AUTO_APPROVE_HOST_TOOLS: ReadonlySet<string> = new Set([
 	"local_memory_sync",
 	"executive_telemetry",
 	"evolution_ledger",
+	"transfer_ownership",
+	"reply_to_bot",
+	"await_event",
+	"list_waits",
+	"close_wait",
+	"vault_list_logins",
 ]);
 
 /**
@@ -253,39 +261,167 @@ export function shouldAutoApproveBotAction(input: {
 	return false;
 }
 
-/**
- * Three-way approval decision (`"approve" | "ask" | "defer_to_inbox"`):
- * - Under `executive-auto` (or any CaMeL tainted block) running in background, catastrophic /
- *   external irreversible / tainted writes route to `"defer_to_inbox"` when
- *   `deferExternalWritesToInbox` is true (default), or `"ask"` when disabled.
- */
-export function decideBotApprovalAction(input: {
+export interface BotApprovalDecisionInput {
 	effectivePolicy: BotGlobalApprovalPolicy;
 	isConfirmApproval: boolean;
 	risk: BotActionRiskAssessment;
 	computerTakeover?: BotComputerTakeover | null;
 	isBackground?: boolean;
+	/** True when the run was initiated via an external MCP grant (M10); never blocks on inline `"ask"`. */
+	isMcpRun?: boolean;
 	toolName?: string;
 	args?: Record<string, unknown>;
 	tainted?: boolean | BotTaintLevel;
 	deferExternalWritesToInbox?: boolean;
 	insideWorkspace?: boolean;
 	workDir?: string | null;
-}): BotApprovalDecision {
+}
+
+const MCP_VAULT_MUTATION_TOOL_RE =
+	/^(?:(?:vault|secret_vault|bot_vault)[_.-](?:set|put|write|create|update|upsert|delete|remove|clear|rotate|mutate)(?:[_.-].*)?|(?:set|put|write|create|update|upsert|delete|remove|clear|rotate|mutate)[_.-](?:vault|secret_vault)(?:[_.-]?secret)?)$/i;
+
+const MCP_VAULT_READONLY_ACTIONS = new Set(["list", "list_logins", "get_meta", "has"]);
+
+const MCP_SHELL_COMMAND_TOOLS = new Set(["bash", "terminal", "workspace_exec_bg", "shell", "run_command", "exec"]);
+
+const VAULT_STORAGE_FILE_RE = /(?:^|[\s"'=:/\\><])(?:secrets\.enc\.json|\.vault\.key)(?=\s|$|["'`;|&)])/i;
+const PROTECTED_CONSTITUTION_FILE_RE = /(?:^|[\s"'=:/\\><])(?:SOUL|ADVISOR)\.md(?=\s|$|["'`;|&)])/i;
+
+function extractShellCommandText(args: Record<string, unknown>): string {
+	const parts: string[] = [];
+	for (const key of ["command", "cmd", "text", "script", "input"]) {
+		const val = args[key];
+		if (typeof val === "string" && val.trim().length > 0) {
+			parts.push(val);
+		}
+	}
+	for (const key of ["argv", "args"]) {
+		const val = args[key];
+		if (Array.isArray(val)) {
+			const joined = val.filter((item): item is string => typeof item === "string").join(" ");
+			if (joined.trim().length > 0) {
+				parts.push(joined);
+			}
+		}
+	}
+	return parts.join("\n");
+}
+
+function isVaultStoragePathArg(args: Record<string, unknown>): boolean {
+	for (const key of ["path", "file_path", "filePath", "target", "relPath"]) {
+		const val = args[key];
+		if (typeof val !== "string") continue;
+		const normalized = normalizePosixSegments(val.trim().replace(/\\/g, "/"));
+		const lower = normalized.toLowerCase();
+		if (
+			lower === "secrets.enc.json" ||
+			lower === ".vault.key" ||
+			lower.endsWith("/secrets.enc.json") ||
+			lower.endsWith("/.vault.key")
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Hard-block policy for host tool calls executed during an external MCP run (M10).
+ * Returns a non-null human-readable denial reason when forbidden, or `null` if permitted
+ * to proceed to normal CaMeL/approval evaluation.
+ *
+ * Hard-blocks:
+ * 1. Writing or reverting `SOUL.md` / `ADVISOR.md` via `brain_write`, `brain_revert`, or direct file edits.
+ * 2. Escalating approval mode to `full-auto` (or creating a `full-auto` bot) via `configure_self` / `create_bot` / `update_bot`.
+ * 3. Mutating SecretVault entries or backing encrypted vault files.
+ */
+export function isMcpForbiddenHostToolCall(toolName: string, args: Record<string, unknown>): string | null {
+	const tool = toolName.trim().toLowerCase();
+	if (!tool) return null;
+
+	if (tool === "brain_write" && isSoulPathArg(args)) {
+		return "External MCP runs cannot modify SOUL.md or protected brain constitution files.";
+	}
+	if (tool === "brain_revert") {
+		return "External MCP runs cannot revert brain history (brain_revert).";
+	}
+	if (tool === "write" || tool === "edit" || tool === "patch") {
+		if (isSoulPathArg(args)) {
+			return "External MCP runs cannot modify SOUL.md or protected brain constitution files.";
+		}
+		if (isVaultStoragePathArg(args)) {
+			return "External MCP runs cannot mutate SecretVault storage files.";
+		}
+	}
+
+	if (MCP_SHELL_COMMAND_TOOLS.has(tool)) {
+		const commandText = extractShellCommandText(args);
+		if (commandText) {
+			if (VAULT_STORAGE_FILE_RE.test(commandText)) {
+				return "External MCP runs cannot access or mutate SecretVault storage files via shell commands.";
+			}
+			if (PROTECTED_CONSTITUTION_FILE_RE.test(commandText)) {
+				return "External MCP runs cannot access or modify SOUL.md or protected brain constitution files via shell commands.";
+			}
+		}
+	}
+
+	if (tool === "configure_self" || tool === "create_bot" || tool === "update_bot") {
+		const rawApproval = args.approvalMode ?? args.approval_mode;
+		if (typeof rawApproval === "string" && rawApproval.trim().toLowerCase() === "full-auto") {
+			return `External MCP runs cannot escalate approval mode to full-auto via ${tool}.`;
+		}
+	}
+
+	if (MCP_VAULT_MUTATION_TOOL_RE.test(tool)) {
+		return `External MCP runs cannot mutate SecretVault via ${tool}.`;
+	}
+	if (tool === "vault_secret" || tool === "secret_vault" || tool === "bot_vault") {
+		const action = typeof args.action === "string" ? args.action.trim().toLowerCase() : "";
+		if (!MCP_VAULT_READONLY_ACTIONS.has(action)) {
+			return `External MCP runs cannot mutate SecretVault via ${tool}.`;
+		}
+	}
+
+	return null;
+}
+
+/**
+ * Three-way approval decision (`"approve" | "ask" | "defer_to_inbox"`):
+ * - Under `executive-auto` (or any CaMeL tainted block) running in background, catastrophic /
+ *   external irreversible / tainted writes route to `"defer_to_inbox"` when
+ *   `deferExternalWritesToInbox` is true (default), or `"ask"` when disabled.
+ * - When `isMcpRun === true`, NEVER returns `"ask"` (external MCP runs cannot block on live
+ *   inline prompts; forbidden calls and any action that would otherwise `"ask"` route to `"defer_to_inbox"`).
+ */
+export function decideBotApprovalAction(input: BotApprovalDecisionInput): BotApprovalDecision {
 	const taintLevel = normalizeTaintLevel(input.tainted);
 	const shouldDefer = input.deferExternalWritesToInbox !== false;
+	const isMcpRun = input.isMcpRun === true;
+	const nonApproveDecision: BotApprovalDecision = isMcpRun
+		? "defer_to_inbox"
+		: input.isBackground && shouldDefer
+			? "defer_to_inbox"
+			: "ask";
+
+	if (isMcpRun && input.toolName && isMcpForbiddenHostToolCall(input.toolName, input.args ?? {}) !== null) {
+		return "defer_to_inbox";
+	}
 	if (taintLevel === "external_untrusted" && input.risk.reasonCode === "soul_modification") {
-		return input.isBackground && shouldDefer ? "defer_to_inbox" : "ask";
+		return nonApproveDecision;
 	}
 	if (
 		taintLevel !== "none" &&
 		input.toolName &&
 		isTaintedActionBlocked(input.toolName, input.args ?? {}, taintLevel, { workDir: input.workDir })
 	) {
-		return input.isBackground && shouldDefer ? "defer_to_inbox" : "ask";
+		return nonApproveDecision;
 	}
 	if (shouldAutoApproveBotAction(input)) {
 		return "approve";
+	}
+	if (isMcpRun) {
+		return "defer_to_inbox";
 	}
 	if (input.effectivePolicy === "executive-auto" && input.isBackground && shouldDefer) {
 		return "defer_to_inbox";
@@ -379,6 +515,10 @@ const HIGH_RISK_RULES: Array<{ code: BotRiskReasonCode; pattern: RegExp; allowSa
 		pattern:
 			/(?:^|[\s"'=:/])(?:\/etc\/(?:passwd|shadow|sudoers)|\/System\/|id_(?:rsa|ed25519|ecdsa)\b|security\s+find-(?:generic|internet)-password)/i,
 	},
+	{
+		code: "sensitive_path",
+		pattern: VAULT_STORAGE_FILE_RE,
+	},
 	// Destructive git history / working-tree wipes (supports global options like `git -C /repo push --force`)
 	{
 		code: "destructive_git",
@@ -401,6 +541,17 @@ const HIGH_RISK_RULES: Array<{ code: BotRiskReasonCode; pattern: RegExp; allowSa
 	{
 		code: "soul_modification",
 		pattern: /(?:^|[\s"'=:/\\])(?:bot-brain|brain)[/\\](?:SOUL|ADVISOR)\.md(?=\s|$|["'`;|&)])/i,
+	},
+	// Bare SOUL.md & ADVISOR.md paired with write/mutation shell operators in either order
+	{
+		code: "soul_modification",
+		pattern:
+			/(?:>>?|\btee\b|\bsed\b[^\n]*-i|\b(?:rm|mv|cp|chmod|truncate|python3?|node|bun|perl|ruby)\b)[\s\S]*(?<=^|[\s"'=:/\\><])(?:SOUL|ADVISOR)\.md(?=\s|$|["'`;|&)])/i,
+	},
+	{
+		code: "soul_modification",
+		pattern:
+			/(?:^|[\s"'=:/\\><])(?:SOUL|ADVISOR)\.md(?=\s|$|["'`;|&)])[\s\S]*(?:>>?|\btee\b|\bsed\b[^\n]*-i|\b(?:rm|mv|cp|chmod|truncate|python3?|node|bun|perl|ruby)\b)/i,
 	},
 ];
 
@@ -478,6 +629,14 @@ export function isTaintedActionBlocked(
 		return false;
 	}
 
+	// Block channel-ownership transfer via delegation under external untrusted taint.
+	if (
+		(tool === "delegate_work" || tool === "dispatch_work") &&
+		(args.handoff_mode === "transfer" || args.handoffMode === "transfer")
+	) {
+		return true;
+	}
+
 	// Safe internal read, reporting, memory, routine, and delegation tools stay allowed (runtimes propagate taint downward).
 	if (TAINTED_SAFE_INTERNAL_TOOLS.has(tool)) {
 		return false;
@@ -533,6 +692,11 @@ export function isTaintedActionBlocked(
 		tool === "post_to_group" ||
 		tool === "group_convene" ||
 		tool === "manage_group" ||
+		tool === "transfer_ownership" ||
+		tool === "reply_to_bot" ||
+		tool === "await_event" ||
+		tool === "close_wait" ||
+		tool === "browser_fill_secret" ||
 		tool === "self_tune" ||
 		tool === "request_human_help" ||
 		tool === "resolve_confirmation" ||
@@ -692,6 +856,35 @@ function stripSearchToolUnquotedPattern(rest: string): string {
 	});
 }
 
+function splitEchoBeforeRedirect(rest: string): { before: string; redirect: string } {
+	let inSingle = false;
+	let inDouble = false;
+	let escaped = false;
+	for (let i = 0; i < rest.length; i++) {
+		const ch = rest[i]!;
+		if (escaped) {
+			escaped = false;
+			continue;
+		}
+		if (ch === "\\" && !inSingle) {
+			escaped = true;
+			continue;
+		}
+		if (ch === "'" && !inDouble) {
+			inSingle = !inSingle;
+			continue;
+		}
+		if (ch === '"' && !inSingle) {
+			inDouble = !inDouble;
+			continue;
+		}
+		if (!inSingle && !inDouble && ch === ">") {
+			return { before: rest.slice(0, i), redirect: rest.slice(i) };
+		}
+	}
+	return { before: rest, redirect: "" };
+}
+
 /**
  * Sanitize quoted data payloads (commit messages `-m`/`--message`, test filters `-t`,
  * search patterns in `rg`/`grep`/`ag`/`fd`, and non-piped `echo`) before applying
@@ -714,7 +907,12 @@ function sanitizeShellForRiskScan(raw: string): string {
 		} else if (lowerCmd === "echo") {
 			const nextSegText = segments[i + 1]?.text.trim() ?? "";
 			const pipedToInterpreter = seg.nextOp === "|" && SHELL_INTERPRETER_RE.test(nextSegText);
-			sanitizedSeg = pipedToInterpreter ? seg.text : `${prefix}${cmd}${rest.replace(SAFE_QUOTED_LITERAL_RE, '""')}`;
+			if (pipedToInterpreter) {
+				sanitizedSeg = seg.text;
+			} else {
+				const { before, redirect } = splitEchoBeforeRedirect(rest);
+				sanitizedSeg = `${prefix}${cmd}${before.replace(SAFE_QUOTED_LITERAL_RE, '""')}${redirect}`;
+			}
 		} else {
 			sanitizedSeg = seg.text.replace(SAFE_VALUE_FLAG_RE, '$1$2""');
 		}
@@ -1053,6 +1251,11 @@ export function classifyBotActionRisk(input: BotActionRiskInput): BotActionRiskA
 		return { level: "high", reasonCode: "foreground_control" };
 	}
 
+	// Zero-plaintext browser vault injection ALWAYS requires explicit human approval under smart-auto & executive-auto.
+	if (toolName === "browser_fill_secret") {
+		return { level: "high", reasonCode: "sensitive_path" };
+	}
+
 	// Self-evolution ledger bookkeeping is low-risk internal metadata.
 	if (toolName === "evolution_ledger") {
 		return { level: "low", reasonCode: null };
@@ -1148,10 +1351,11 @@ export function classifyBotActionRisk(input: BotActionRiskInput): BotActionRiskA
 	}
 
 	let scanBody = body;
-	if (toolName === "bash") {
-		const parsedBash = parseApprovalToolArgs(body);
-		if (parsedBash && typeof parsedBash.command === "string") {
-			scanBody = parsedBash.command;
+	if (MCP_SHELL_COMMAND_TOOLS.has(toolName)) {
+		const parsedShell = parseApprovalToolArgs(body);
+		if (parsedShell) {
+			const extracted = extractShellCommandText(parsedShell);
+			if (extracted) scanBody = extracted;
 		}
 	}
 	const sanitizedBody = sanitizeShellForRiskScan(scanBody);

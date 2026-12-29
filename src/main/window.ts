@@ -216,6 +216,22 @@ export class WindowManager {
 				win.webContents.send(IPC_EVENTS.WINDOW_FULLSCREEN, false);
 			}
 		});
+		win.on("app-command", (_event, cmd) => {
+			if (win.isDestroyed() || win.webContents.isDestroyed()) return;
+			if (cmd === "browser-backward") {
+				win.webContents.send(IPC_EVENTS.APP_NAVIGATE_HISTORY, -1);
+			} else if (cmd === "browser-forward") {
+				win.webContents.send(IPC_EVENTS.APP_NAVIGATE_HISTORY, 1);
+			}
+		});
+		win.on("swipe", (_event, direction) => {
+			if (win.isDestroyed() || win.webContents.isDestroyed()) return;
+			if (direction === "left") {
+				win.webContents.send(IPC_EVENTS.APP_NAVIGATE_HISTORY, -1);
+			} else if (direction === "right") {
+				win.webContents.send(IPC_EVENTS.APP_NAVIGATE_HISTORY, 1);
+			}
+		});
 		// Windows OS shutdown/logoff uses BrowserWindow `session-end` rather than
 		// powerMonitor("shutdown") (which is macOS/Linux only in Electron).
 		// Intentionally do NOT latch on `query-session-end`, which fires before

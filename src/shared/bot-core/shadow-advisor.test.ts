@@ -3,11 +3,14 @@ import { classifyBotActionRisk, isTaintedActionBlocked } from "../bot-risk";
 import {
 	buildShadowAdvisorPrompt,
 	buildShadowAdvisorRefinementPrompt,
+	buildShadowAdvisorRewoundPrompt,
 	clampShadowAdvisorMaxRounds,
 	DEFAULT_ADVISOR_MD,
 	extractBtwTurnSnapshot,
+	extractSafePreTurnLeafId,
 	formatShadowAdvisorStepArgs,
 	formatShadowAdvisorStepPreview,
+	isCleanSwitchLeafResult,
 	isSubstantiveHeldDraft,
 	mergeHeldDraftSegment,
 	parseShadowAdvisorVerdict,
@@ -361,5 +364,65 @@ describe("shadow-advisor (Plan 27)", () => {
 		// Duplicate or superset segments do not repeat content
 		expect(mergeHeldDraftSegment(substantiveEn, substantiveEn)).toBe(substantiveEn);
 		expect(mergeHeldDraftSegment(substantiveEn, `${substantiveEn}\nExtra line`)).toBe(`${substantiveEn}\nExtra line`);
+	});
+
+	it("validates safe assistant pre-turn leaves, switch_leaf results, and rewound refinement prompts", () => {
+		expect(
+			extractSafePreTurnLeafId({
+				activeLeafId: "asst-2",
+				tree: [
+					{ entryId: "user-1", role: "user" },
+					{ entryId: "asst-2", role: "assistant" },
+				],
+			}),
+		).toBe("asst-2");
+		expect(
+			extractSafePreTurnLeafId({
+				activeLeafId: "user-3",
+				tree: [
+					{ entryId: "asst-2", role: "assistant" },
+					{ entryId: "user-3", role: "user" },
+				],
+			}),
+		).toBeNull();
+		expect(extractSafePreTurnLeafId({ activeLeafId: null, tree: [] })).toBeNull();
+
+		expect(isCleanSwitchLeafResult({ cancelled: false, activeLeafId: "asst-2" })).toBe(true);
+		expect(isCleanSwitchLeafResult({ cancelled: true })).toBe(false);
+		expect(isCleanSwitchLeafResult({ cancelled: false, aborted: true })).toBe(false);
+		expect(isCleanSwitchLeafResult({ cancelled: false, editorText: "rewound prompt" })).toBe(false);
+		expect(isCleanSwitchLeafResult({ cancelled: false, reopenAsk: { toolCallId: "tc-1", html: "<p/>" } })).toBe(
+			false,
+		);
+
+		const v1 = parseShadowAdvisorVerdict(
+			JSON.stringify({
+				action: "expand",
+				scopeAssessment: "too_narrow",
+				summary: "补充缓存失效风险",
+				guidance: "Explain eviction policy (LRU/TTL) and stampede protection concisely.",
+				topicKey: "cache-eviction",
+			}),
+		);
+		const v2 = parseShadowAdvisorVerdict(
+			JSON.stringify({
+				action: "critique_refine",
+				scopeAssessment: "unverified_assumptions",
+				summary: "核实端口绑定配置",
+				guidance: "Verify whether the proxy listens on 127.0.0.1 vs 0.0.0.0.",
+				topicKey: "bind-host",
+			}),
+		);
+		const rewound = buildShadowAdvisorRewoundPrompt(
+			"<situational-brief>\n  now: 2026\n</situational-brief>\n\nHow should we configure proxy caching?",
+			[v1, v2],
+			2,
+			2,
+		);
+		expect(rewound).toContain("How should we configure proxy caching?");
+		expect(rewound).toContain("INTERNAL BEHIND-THE-SCENES REFINEMENT NOTE — PASS 2/2");
+		expect(rewound).toContain("LRU/TTL");
+		expect(rewound).toContain("127.0.0.1 vs 0.0.0.0");
+		expect(rewound).toContain("NEVER mention an advisor");
 	});
 });

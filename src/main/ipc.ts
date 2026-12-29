@@ -20,8 +20,8 @@ import {
 	safeStorage,
 	shell,
 } from "electron";
-import Store from "electron-store";
-import type { BotAttachment } from "../shared/bot-protocol";
+import { BOT_IPC_CONTRACT, type BotIpcCommandKey, type BotIpcHandlerSignature } from "../shared/bot-ipc-contract";
+import type { BotVaultSecretKind } from "../shared/bot-protocol";
 import { CONFIG_EDITOR_PREF, readConfigEditor } from "../shared/config-editor";
 import { KEYMAP_DISABLED_PREF, KEYMAP_OVERRIDES_PREF } from "../shared/hotkeys";
 import type {
@@ -102,7 +102,11 @@ import {
 import { agentDir } from "./agent-paths";
 import { requestQuitWithTrigger } from "./app-quit";
 import { BenchmarkRunner } from "./benchmark-runner";
-import { BotHostCredentialStore, type CredentialSchema, createFileBackedEncryption } from "./bot-credentials";
+import {
+	BotHostCredentialStore,
+	createFileBackedEncryption,
+	createVersionedBotCredentialStorage,
+} from "./bot-credentials";
 import type { BrowserHost } from "./browser-host";
 import {
 	bindWorkspaceCheckpointEntry,
@@ -172,11 +176,22 @@ import { fetchRemoteImage } from "./remote-image";
 import { RpcPreSendError } from "./rpc-client";
 import { runtimeLogPath, writeRuntimeLog } from "./runtime-log";
 import type { SchedulerHost } from "./scheduler/host";
+import {
+	claimPendingScreenAskToken,
+	claimScreenAskCapture,
+	dismissScreenAsk,
+	dockScreenAskWindow,
+	isScreenAskWindow,
+	openScreenAsk,
+	openScreenAskTargetInMain,
+	openScreenCapturePrivacySettings,
+	submitScreenAskToCoding,
+} from "./screen-ask";
 import type { SessionIndex } from "./session-index";
 import { resolveSessionLocalRoot, resolveSessionOutputPath } from "./session-output-paths";
 import { applySettingsTransferBundle, buildSettingsTransferBundle, writeTextAtomically } from "./settings-transfer";
 import { resolveEditorCommand } from "./shell-env";
-import { applyWindowToggle, updateKeyboardLayout, windowToggleStatus } from "./shortcuts";
+import { applyGlobalShortcuts, screenAskShortcutStatus, updateKeyboardLayout, windowToggleStatus } from "./shortcuts";
 import type { SidecarManager } from "./sidecar";
 import type { SidecarPool } from "./sidecar-pool";
 import type { StatsClient } from "./stats-client";
@@ -235,6 +250,8 @@ export interface IpcDeps {
 	getLocalBots?: () => LocalBotRuntime | null;
 	/** Lazy initializer for local bots/docker/deployer when deferred past cold boot. */
 	ensureBotsReady?: () => Promise<LocalBotRuntime | null>;
+	/** Actionable error detail when local bots failed initialization (e.g. newer SQLite schema downgrade). */
+	getLocalBotsUnavailableReason?: () => string | null;
 	localDocker?: LocalDockerManager | null;
 	getLocalDocker?: () => LocalDockerManager | null;
 	remoteDeployer?: SshBotDeployer | null;
@@ -614,171 +631,19 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			? createFileBackedEncryption(path.join(app.getPath("userData"), ".bot-host.key"))
 			: safeStorage;
 	const botHostCredentials = new BotHostCredentialStore(
-		new Store<CredentialSchema>({ name: "bot-host-credentials" }),
+		createVersionedBotCredentialStorage(path.join(app.getPath("userData"), "bot-host-credentials.json")),
 		botHostEncryption,
 	);
-	ipcMain.handle(IPC_COMMANDS.BOT_HOST_CREDENTIAL_GET, async () => {
-		const cred = botHostCredentials.read();
-		if (cred) {
-			await deps.ensurePrivateProxyBypass?.();
-		}
-		return cred;
-	});
-	ipcMain.handle(IPC_COMMANDS.BOT_HOST_CREDENTIAL_SET, async (_event, credential: unknown) => {
-		if (
-			typeof credential !== "object" ||
-			credential === null ||
-			!("baseUrl" in credential) ||
-			typeof credential.baseUrl !== "string" ||
-			!("token" in credential) ||
-			typeof credential.token !== "string" ||
-			!credential.token
-		) {
-			throw new Error("Invalid Bot Host credential.");
-		}
-		const rec = credential as Record<string, unknown>;
-		botHostCredentials.write({
-			baseUrl: credential.baseUrl,
-			token: credential.token,
-			name: typeof rec.name === "string" ? rec.name : undefined,
-			description: rec.description === null || typeof rec.description === "string" ? rec.description : undefined,
-			lastPairingCode:
-				rec.lastPairingCode === null || typeof rec.lastPairingCode === "string" ? rec.lastPairingCode : undefined,
-			sshHost: rec.sshHost === null || typeof rec.sshHost === "string" ? rec.sshHost : undefined,
-			sshPort:
-				rec.sshPort === null || rec.sshPort === ""
-					? null
-					: typeof rec.sshPort === "number" && Number.isFinite(rec.sshPort)
-						? rec.sshPort
-						: undefined,
-			sshUser: rec.sshUser === null || typeof rec.sshUser === "string" ? rec.sshUser : undefined,
-			sshIdentityFile:
-				rec.sshIdentityFile === null || typeof rec.sshIdentityFile === "string" ? rec.sshIdentityFile : undefined,
-			hostPort:
-				rec.hostPort === null || rec.hostPort === ""
-					? null
-					: typeof rec.hostPort === "number" && Number.isFinite(rec.hostPort)
-						? rec.hostPort
-						: undefined,
-			remoteDir: rec.remoteDir === null || typeof rec.remoteDir === "string" ? rec.remoteDir : undefined,
-			publicUrl: rec.publicUrl === null || typeof rec.publicUrl === "string" ? rec.publicUrl : undefined,
-			backend:
-				rec.backend === null || rec.backend === "native" || rec.backend === "docker" ? rec.backend : undefined,
-			hostVersion: rec.hostVersion === null || typeof rec.hostVersion === "string" ? rec.hostVersion : undefined,
-			appVersion: rec.appVersion === null || typeof rec.appVersion === "string" ? rec.appVersion : undefined,
-			gitCommit: rec.gitCommit === null || typeof rec.gitCommit === "string" ? rec.gitCommit : undefined,
-			exposureMode:
-				rec.exposureMode === null || rec.exposureMode === "cloudflare-tunnel" || rec.exposureMode === "direct"
-					? rec.exposureMode
-					: undefined,
-			saveToSavedHosts: typeof rec.saveToSavedHosts === "boolean" ? rec.saveToSavedHosts : undefined,
-			replaceSavedHostId: typeof rec.replaceSavedHostId === "string" ? rec.replaceSavedHostId : undefined,
-		});
-		await deps.ensurePrivateProxyBypass?.();
-	});
-	ipcMain.handle(IPC_COMMANDS.BOT_HOST_CREDENTIAL_CLEAR, () => botHostCredentials.clear());
-	ipcMain.handle(IPC_COMMANDS.BOT_HOST_SAVED_LIST, () => botHostCredentials.listSavedHosts());
-	ipcMain.handle(IPC_COMMANDS.BOT_HOST_SAVED_SELECT, async (_event, id: unknown, options?: unknown) => {
-		if (typeof id !== "string" || !id.trim()) throw new Error("Saved host id is required.");
-		const commit =
-			options && typeof options === "object" && !Array.isArray(options) && "commit" in options
-				? (options as { commit?: unknown }).commit !== false
-				: true;
-		const selected = botHostCredentials.selectSavedHost(id.trim(), { commit });
-		if (selected) {
-			await deps.ensurePrivateProxyBypass?.();
-		}
-		return selected;
-	});
-	ipcMain.handle(IPC_COMMANDS.BOT_HOST_SAVED_UPDATE, async (_event, id: unknown, patch: unknown) => {
-		if (typeof id !== "string" || !id.trim()) throw new Error("Saved host id is required.");
-		if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
-			throw new Error("Invalid host update payload.");
-		}
-		const rec = patch as Record<string, unknown>;
-		let safeBaseUrl: string | undefined;
-		if (rec.baseUrl !== undefined) {
-			if (typeof rec.baseUrl !== "string") {
-				throw new Error("Invalid host baseUrl.");
-			}
-			const trimmed = rec.baseUrl.trim();
-			let parsed: URL;
-			try {
-				parsed = new URL(trimmed);
-			} catch {
-				throw new Error("Invalid host baseUrl.");
-			}
-			if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-				throw new Error("Host baseUrl must use http:// or https://.");
-			}
-			safeBaseUrl = trimmed;
-		}
-		const updated = botHostCredentials.updateSavedHost(id.trim(), {
-			...(typeof rec.name === "string" ? { name: rec.name } : {}),
-			...(rec.description === null || typeof rec.description === "string" ? { description: rec.description } : {}),
-			...(safeBaseUrl !== undefined ? { baseUrl: safeBaseUrl } : {}),
-			...(rec.sshHost === null || typeof rec.sshHost === "string" ? { sshHost: rec.sshHost } : {}),
-			...(rec.sshPort === null || (typeof rec.sshPort === "number" && Number.isFinite(rec.sshPort))
-				? { sshPort: rec.sshPort }
-				: {}),
-			...(rec.sshUser === null || typeof rec.sshUser === "string" ? { sshUser: rec.sshUser } : {}),
-			...(rec.sshIdentityFile === null || typeof rec.sshIdentityFile === "string"
-				? { sshIdentityFile: rec.sshIdentityFile }
-				: {}),
-			...(rec.hostPort === null || rec.hostPort === ""
-				? { hostPort: null }
-				: typeof rec.hostPort === "number" && Number.isFinite(rec.hostPort)
-					? { hostPort: rec.hostPort }
-					: {}),
-			...(rec.remoteDir === null || typeof rec.remoteDir === "string" ? { remoteDir: rec.remoteDir } : {}),
-			...(rec.publicUrl === null || typeof rec.publicUrl === "string" ? { publicUrl: rec.publicUrl } : {}),
-			...(rec.backend === null || rec.backend === "native" || rec.backend === "docker"
-				? { backend: rec.backend }
-				: {}),
-			...(rec.hostVersion === null || typeof rec.hostVersion === "string" ? { hostVersion: rec.hostVersion } : {}),
-			...(rec.appVersion === null || typeof rec.appVersion === "string" ? { appVersion: rec.appVersion } : {}),
-			...(rec.gitCommit === null || typeof rec.gitCommit === "string" ? { gitCommit: rec.gitCommit } : {}),
-			...(rec.exposureMode === null || rec.exposureMode === "cloudflare-tunnel" || rec.exposureMode === "direct"
-				? { exposureMode: rec.exposureMode }
-				: {}),
-		});
-		if (safeBaseUrl !== undefined) {
-			await deps.ensurePrivateProxyBypass?.();
-		}
-		return updated;
-	});
-	ipcMain.handle(IPC_COMMANDS.BOT_HOST_SAVED_REMOVE, (_event, id: unknown) => {
-		if (typeof id !== "string" || !id.trim()) throw new Error("Saved host id is required.");
-		return botHostCredentials.removeSavedHost(id.trim());
-	});
-	ipcMain.handle(IPC_COMMANDS.BOT_HOST_LINK_COMPANION, async (_event, savedHostId: unknown) => {
-		if (typeof savedHostId !== "string" || !savedHostId.trim()) {
-			return { ok: false, error: "Saved remote host id is required." };
-		}
-		const selected = botHostCredentials.selectSavedHost(savedHostId.trim(), { commit: false });
-		if (!selected) {
-			return { ok: false, error: "Saved remote host not found or credentials need repair." };
-		}
-		await deps.ensurePrivateProxyBypass?.();
-		const runtime = await requireLocalBots();
-		const result = await runtime.connectCompanionBridge({
-			remoteUrl: selected.baseUrl,
-			token: selected.token,
-		});
-		return {
-			ok: result.ok,
-			remoteUrl: selected.baseUrl,
-			status: runtime.getCompanionStatus(),
-			...(result.error ? { error: result.error } : {}),
-		};
-	});
 
 	let resolvedLocalBots: LocalBotRuntime | null = deps.localBots ?? null;
 	const requireLocalBots = async (): Promise<LocalBotRuntime> => {
 		const runtime = deps.ensureBotsReady
 			? await deps.ensureBotsReady()
 			: (deps.getLocalBots?.() ?? deps.localBots ?? null);
-		if (!runtime) throw new Error("Local bot runtime is unavailable.");
+		if (!runtime) {
+			const reason = deps.getLocalBotsUnavailableReason?.();
+			throw new Error(reason || "Local bot runtime is unavailable.");
+		}
 		resolvedLocalBots = runtime;
 		return runtime;
 	};
@@ -845,240 +710,354 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		if (deps.ensureBotsReady) await deps.ensureBotsReady();
 		return deps.getRemoteDeployer ? deps.getRemoteDeployer() : (deps.remoteDeployer ?? null);
 	};
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_BOOTSTRAP, async () => (await requireLocalBots()).getBootstrap());
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CREATE_BOT, async (_event, input) =>
-		(await requireLocalBots()).createBot(input),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_BOT, async (_event, botId: string, patch) =>
-		(await requireLocalBots()).updateBot(botId, patch),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DELETE_BOT, async (_event, botId: string) =>
-		(await requireLocalBots()).deleteBot(botId),
-	);
-	ipcMain.handle(
-		IPC_COMMANDS.BOTS_LOCAL_SEND_MESSAGE,
-		async (_event, botId: string, content: string, attachments?: BotAttachment[], clientMessageId?: string) =>
-			(await requireLocalBots()).sendMessage(botId, content, attachments, clientMessageId),
-	);
-	ipcMain.handle(
-		IPC_COMMANDS.BOTS_LOCAL_LOAD_MESSAGES,
-		async (_event, botId: string, options?: { limit?: number; beforeCreatedAt?: number }) =>
-			(await requireLocalBots()).listMessages(botId, options?.limit, options?.beforeCreatedAt),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RESET_SESSION, async (_event, botId: string) =>
-		(await requireLocalBots()).resetSession(botId),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CREATE_ROUTINE, async (_event, input) =>
-		(await requireLocalBots()).createRoutine(input),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_ROUTINE, async (_event, routineId: string, patch) =>
-		(await requireLocalBots()).updateRoutine(routineId, patch),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DELETE_ROUTINE, async (_event, routineId: string) =>
-		(await requireLocalBots()).deleteRoutine(routineId),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_TOGGLE_ROUTINE, async (_event, routineId: string) =>
-		(await requireLocalBots()).toggleRoutine(routineId),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RUN_ROUTINE, async (_event, routineId: string) =>
-		(await requireLocalBots()).runManualRoutine(routineId),
-	);
-	ipcMain.handle(
-		IPC_COMMANDS.BOTS_LOCAL_RESOLVE_ROUTINE_PROPOSAL,
-		async (_event, proposalId: string, approved: boolean) =>
+
+	const botIpcHandlers: {
+		[K in BotIpcCommandKey]: BotIpcHandlerSignature<K, Electron.IpcMainInvokeEvent>;
+	} = {
+		// Screen Ask
+		PREFS_SCREEN_ASK_SHORTCUT_STATUS: () => screenAskShortcutStatus(),
+		SCREEN_ASK_OPEN: async () => {
+			await openScreenAsk();
+		},
+		SCREEN_ASK_CLAIM_CAPTURE: (_event, token) => {
+			return typeof token === "string" ? claimScreenAskCapture(token) : null;
+		},
+		SCREEN_ASK_CLAIM_PENDING: () => {
+			return claimPendingScreenAskToken();
+		},
+		SCREEN_ASK_DOCK: () => {
+			dockScreenAskWindow();
+		},
+		SCREEN_ASK_DISMISS: () => {
+			dismissScreenAsk();
+		},
+		SCREEN_ASK_OPEN_PRIVACY: async () => {
+			await openScreenCapturePrivacySettings();
+		},
+		SCREEN_ASK_SUBMIT_CODING: (_event, payload) => {
+			submitScreenAskToCoding(windowManager, deps.spawnWindow, payload);
+		},
+		SCREEN_ASK_OPEN_BOT: (_event, payload) => {
+			if (typeof payload === "string") {
+				const id = payload.trim();
+				if (id) openScreenAskTargetInMain(windowManager, deps.spawnWindow, { kind: "bot", id });
+				return;
+			}
+			if (!payload || typeof payload !== "object") return;
+			const id = typeof payload.id === "string" ? payload.id.trim() : "";
+			if (!id) return;
+			const hostMode = payload.hostMode === "local" || payload.hostMode === "remote" ? payload.hostMode : undefined;
+			const hostId = typeof payload.hostId === "string" && payload.hostId.trim() ? payload.hostId.trim() : undefined;
+			openScreenAskTargetInMain(windowManager, deps.spawnWindow, {
+				kind: "bot",
+				id,
+				...(hostMode ? { hostMode } : {}),
+				...(hostId ? { hostId } : {}),
+			});
+		},
+
+		// Bot Host Credentials & Saved Hosts
+		BOT_HOST_CREDENTIAL_GET: async () => {
+			const cred = botHostCredentials.read();
+			if (cred) {
+				await deps.ensurePrivateProxyBypass?.();
+			}
+			return cred;
+		},
+		BOT_HOST_CREDENTIAL_SET: async (_event, credential) => {
+			if (
+				typeof credential !== "object" ||
+				credential === null ||
+				!("baseUrl" in credential) ||
+				typeof credential.baseUrl !== "string" ||
+				!("token" in credential) ||
+				typeof credential.token !== "string" ||
+				!credential.token
+			) {
+				throw new Error("Invalid Bot Host credential.");
+			}
+			const rec = credential as unknown as Record<string, unknown>;
+			botHostCredentials.write({
+				baseUrl: credential.baseUrl,
+				token: credential.token,
+				name: typeof rec.name === "string" ? rec.name : undefined,
+				description: rec.description === null || typeof rec.description === "string" ? rec.description : undefined,
+				lastPairingCode:
+					rec.lastPairingCode === null || typeof rec.lastPairingCode === "string"
+						? rec.lastPairingCode
+						: undefined,
+				sshHost: rec.sshHost === null || typeof rec.sshHost === "string" ? rec.sshHost : undefined,
+				sshPort:
+					rec.sshPort === null || rec.sshPort === ""
+						? null
+						: typeof rec.sshPort === "number" && Number.isFinite(rec.sshPort)
+							? rec.sshPort
+							: undefined,
+				sshUser: rec.sshUser === null || typeof rec.sshUser === "string" ? rec.sshUser : undefined,
+				sshIdentityFile:
+					rec.sshIdentityFile === null || typeof rec.sshIdentityFile === "string"
+						? rec.sshIdentityFile
+						: undefined,
+				hostPort:
+					rec.hostPort === null || rec.hostPort === ""
+						? null
+						: typeof rec.hostPort === "number" && Number.isFinite(rec.hostPort)
+							? rec.hostPort
+							: undefined,
+				remoteDir: rec.remoteDir === null || typeof rec.remoteDir === "string" ? rec.remoteDir : undefined,
+				publicUrl: rec.publicUrl === null || typeof rec.publicUrl === "string" ? rec.publicUrl : undefined,
+				backend:
+					rec.backend === null || rec.backend === "native" || rec.backend === "docker" ? rec.backend : undefined,
+				hostVersion: rec.hostVersion === null || typeof rec.hostVersion === "string" ? rec.hostVersion : undefined,
+				appVersion: rec.appVersion === null || typeof rec.appVersion === "string" ? rec.appVersion : undefined,
+				gitCommit: rec.gitCommit === null || typeof rec.gitCommit === "string" ? rec.gitCommit : undefined,
+				exposureMode:
+					rec.exposureMode === null || rec.exposureMode === "cloudflare-tunnel" || rec.exposureMode === "direct"
+						? rec.exposureMode
+						: undefined,
+				saveToSavedHosts: typeof rec.saveToSavedHosts === "boolean" ? rec.saveToSavedHosts : undefined,
+				replaceSavedHostId: typeof rec.replaceSavedHostId === "string" ? rec.replaceSavedHostId : undefined,
+			});
+			await deps.ensurePrivateProxyBypass?.();
+		},
+		BOT_HOST_CREDENTIAL_CLEAR: () => botHostCredentials.clear(),
+		BOT_HOST_SAVED_LIST: () => botHostCredentials.listSavedHosts(),
+		BOT_HOST_SAVED_SELECT: async (_event, id, options) => {
+			if (typeof id !== "string" || !id.trim()) throw new Error("Saved host id is required.");
+			const commit =
+				options && typeof options === "object" && !Array.isArray(options) && "commit" in options
+					? (options as { commit?: unknown }).commit !== false
+					: true;
+			const selected = botHostCredentials.selectSavedHost(id.trim(), { commit });
+			if (selected) {
+				await deps.ensurePrivateProxyBypass?.();
+			}
+			return selected;
+		},
+		BOT_HOST_SAVED_UPDATE: async (_event, id, patch) => {
+			if (typeof id !== "string" || !id.trim()) throw new Error("Saved host id is required.");
+			if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+				throw new Error("Invalid host update payload.");
+			}
+			const rec = patch as unknown as Record<string, unknown>;
+			let safeBaseUrl: string | undefined;
+			if (rec.baseUrl !== undefined) {
+				if (typeof rec.baseUrl !== "string") {
+					throw new Error("Invalid host baseUrl.");
+				}
+				const trimmed = rec.baseUrl.trim();
+				let parsed: URL;
+				try {
+					parsed = new URL(trimmed);
+				} catch {
+					throw new Error("Invalid host baseUrl.");
+				}
+				if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+					throw new Error("Host baseUrl must use http:// or https://.");
+				}
+				safeBaseUrl = trimmed;
+			}
+			const updated = botHostCredentials.updateSavedHost(id.trim(), {
+				...(typeof rec.name === "string" ? { name: rec.name } : {}),
+				...(rec.description === null || typeof rec.description === "string"
+					? { description: rec.description }
+					: {}),
+				...(safeBaseUrl !== undefined ? { baseUrl: safeBaseUrl } : {}),
+				...(rec.sshHost === null || typeof rec.sshHost === "string" ? { sshHost: rec.sshHost } : {}),
+				...(rec.sshPort === null || (typeof rec.sshPort === "number" && Number.isFinite(rec.sshPort))
+					? { sshPort: rec.sshPort }
+					: {}),
+				...(rec.sshUser === null || typeof rec.sshUser === "string" ? { sshUser: rec.sshUser } : {}),
+				...(rec.sshIdentityFile === null || typeof rec.sshIdentityFile === "string"
+					? { sshIdentityFile: rec.sshIdentityFile }
+					: {}),
+				...(rec.hostPort === null || rec.hostPort === ""
+					? { hostPort: null }
+					: typeof rec.hostPort === "number" && Number.isFinite(rec.hostPort)
+						? { hostPort: rec.hostPort }
+						: {}),
+				...(rec.remoteDir === null || typeof rec.remoteDir === "string" ? { remoteDir: rec.remoteDir } : {}),
+				...(rec.publicUrl === null || typeof rec.publicUrl === "string" ? { publicUrl: rec.publicUrl } : {}),
+				...(rec.backend === null || rec.backend === "native" || rec.backend === "docker"
+					? { backend: rec.backend }
+					: {}),
+				...(rec.hostVersion === null || typeof rec.hostVersion === "string"
+					? { hostVersion: rec.hostVersion }
+					: {}),
+				...(rec.appVersion === null || typeof rec.appVersion === "string" ? { appVersion: rec.appVersion } : {}),
+				...(rec.gitCommit === null || typeof rec.gitCommit === "string" ? { gitCommit: rec.gitCommit } : {}),
+				...(rec.exposureMode === null || rec.exposureMode === "cloudflare-tunnel" || rec.exposureMode === "direct"
+					? { exposureMode: rec.exposureMode }
+					: {}),
+			});
+			if (safeBaseUrl !== undefined) {
+				await deps.ensurePrivateProxyBypass?.();
+			}
+			return updated;
+		},
+		BOT_HOST_SAVED_REMOVE: (_event, id) => {
+			if (typeof id !== "string" || !id.trim()) throw new Error("Saved host id is required.");
+			return botHostCredentials.removeSavedHost(id.trim());
+		},
+		BOT_HOST_LINK_COMPANION: async (_event, savedHostId) => {
+			if (typeof savedHostId !== "string" || !savedHostId.trim()) {
+				return { ok: false, error: "Saved remote host id is required." };
+			}
+			const selected = botHostCredentials.selectSavedHost(savedHostId.trim(), { commit: false });
+			if (!selected) {
+				return { ok: false, error: "Saved remote host not found or credentials need repair." };
+			}
+			await deps.ensurePrivateProxyBypass?.();
+			const runtime = await requireLocalBots();
+			const result = await runtime.connectCompanionBridge({
+				remoteUrl: selected.baseUrl,
+				token: selected.token,
+			});
+			return {
+				ok: result.ok,
+				remoteUrl: selected.baseUrl,
+				status: runtime.getCompanionStatus(),
+				...(result.error ? { error: result.error } : {}),
+			};
+		},
+
+		// Local Bots Core, Branches, Aside, Queue Controls, Waits, MCP
+		BOTS_LOCAL_BOOTSTRAP: async () => (await requireLocalBots()).getBootstrap(),
+		BOTS_LOCAL_CREATE_BOT: async (_event, input) => (await requireLocalBots()).createBot(input),
+		BOTS_LOCAL_UPDATE_BOT: async (_event, botId, patch) => (await requireLocalBots()).updateBot(botId, patch),
+		BOTS_LOCAL_DELETE_BOT: async (_event, botId) => (await requireLocalBots()).deleteBot(botId),
+		BOTS_LOCAL_SEND_MESSAGE: async (_event, botId, content, attachments, clientMessageId, threadId) =>
+			(await requireLocalBots()).sendMessage(botId, content, attachments, clientMessageId, threadId),
+		BOTS_LOCAL_LOAD_MESSAGES: async (_event, botId, options) =>
+			(await requireLocalBots()).listMessages(botId, options?.limit, options?.beforeCreatedAt, options?.threadId),
+		BOTS_LOCAL_RESET_SESSION: async (_event, botId) => (await requireLocalBots()).resetSession(botId),
+		BOTS_LOCAL_COMPACT_CONTEXT: async (_event, botId, customInstructions) =>
+			(await requireLocalBots()).compactBotContext(botId, customInstructions),
+		BOTS_LOCAL_ASK_ASIDE: async (_event, botId, question, threadId) =>
+			(await requireLocalBots()).askBotAside(botId, question, threadId),
+		BOTS_LOCAL_CANCEL_ASIDE: async (_event, botId, asideId) => {
+			(await requireLocalBots()).cancelBotAside(botId, asideId);
+		},
+		BOTS_LOCAL_LIST_THREADS: async (_event, botId, includeArchived) =>
+			(await requireLocalBots()).listThreads(botId, includeArchived),
+		BOTS_LOCAL_CREATE_BRANCH: async (_event, botId, branchMessageId, title) =>
+			(await requireLocalBots()).createBranchThread(botId, branchMessageId, title),
+		BOTS_LOCAL_UPDATE_THREAD: async (_event, threadId, patch) =>
+			(await requireLocalBots()).updateThread(threadId, patch),
+		BOTS_LOCAL_DELETE_THREAD: async (_event, threadId) => (await requireLocalBots()).deleteThread(threadId),
+		BOTS_LOCAL_CREATE_ROUTINE: async (_event, input) => (await requireLocalBots()).createRoutine(input),
+		BOTS_LOCAL_UPDATE_ROUTINE: async (_event, routineId, patch) =>
+			(await requireLocalBots()).updateRoutine(routineId, patch),
+		BOTS_LOCAL_DELETE_ROUTINE: async (_event, routineId) => (await requireLocalBots()).deleteRoutine(routineId),
+		BOTS_LOCAL_TOGGLE_ROUTINE: async (_event, routineId) => (await requireLocalBots()).toggleRoutine(routineId),
+		BOTS_LOCAL_RUN_ROUTINE: async (_event, routineId) => (await requireLocalBots()).runManualRoutine(routineId),
+		BOTS_LOCAL_RESOLVE_ROUTINE_PROPOSAL: async (_event, proposalId, approved) =>
 			(await requireLocalBots()).resolveRoutineProposal(proposalId, approved),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UNDO_ROUTINE_PROPOSAL, async (_event, proposalId: string) =>
-		(await requireLocalBots()).undoRoutineProposal(proposalId),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_WORKSPACE_SETTINGS, async (_event, patch) =>
-		(await requireLocalBots()).updateWorkspaceSettings(patch),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CANCEL_RUN, async (_event, runId: string) =>
-		(await requireLocalBots()).cancelRun(runId),
-	);
-	ipcMain.handle(
-		IPC_COMMANDS.BOTS_LOCAL_RESOLVE_APPROVAL,
-		async (_event, approvalId: string, approved: boolean, choice?: string) =>
+		BOTS_LOCAL_UNDO_ROUTINE_PROPOSAL: async (_event, proposalId) =>
+			(await requireLocalBots()).undoRoutineProposal(proposalId),
+		BOTS_LOCAL_UPDATE_WORKSPACE_SETTINGS: async (_event, patch) =>
+			(await requireLocalBots()).updateWorkspaceSettings(patch),
+		BOTS_LOCAL_CANCEL_RUN: async (_event, runId) => (await requireLocalBots()).cancelRun(runId),
+		BOTS_LOCAL_STEER_RUN: async (_event, botId, message, options) =>
+			(await requireLocalBots()).steerActiveRun(botId, message, options),
+		BOTS_LOCAL_EDIT_QUEUED_RUN: async (_event, runId, content) =>
+			(await requireLocalBots()).editQueuedRun(runId, content),
+		BOTS_LOCAL_REORDER_QUEUED_RUNS: async (_event, botId, runIds, threadId) =>
+			(await requireLocalBots()).reorderQueuedRuns(botId, runIds, threadId),
+		BOTS_LOCAL_FORK_QUEUED_RUN: async (_event, runId, title) =>
+			(await requireLocalBots()).forkQueuedRunToBranch(runId, title),
+		BOTS_LOCAL_RESOLVE_APPROVAL: async (_event, approvalId, approved, choice) =>
 			(await requireLocalBots()).resolveApproval(approvalId, approved, choice),
-	);
-	ipcMain.handle(
-		IPC_COMMANDS.BOTS_LOCAL_TAKEOVER,
-		async (_event, botId: string, options?: { preserveActiveRun?: boolean }) =>
-			(await requireLocalBots()).takeover(botId, options),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RELEASE, async (_event, botId: string) =>
-		(await requireLocalBots()).release(botId),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_FILES, async (_event, botId: string, relPath?: string) =>
-		(await requireLocalBots()).listFiles(botId, relPath),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_READ_FILE, async (_event, botId: string, relPath: string) =>
-		(await requireLocalBots()).readFile(botId, relPath),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_READ_FILE_BYTES, async (_event, botId: string, relPath: string) =>
-		(await requireLocalBots()).readFileBytes(botId, relPath),
-	);
-	ipcMain.handle(
-		IPC_COMMANDS.BOTS_LOCAL_WRITE_FILE,
-		async (_event, botId: string, relPath: string, content: string | Uint8Array | ArrayBuffer) =>
+		BOTS_LOCAL_TAKEOVER: async (_event, botId, options) => (await requireLocalBots()).takeover(botId, options),
+		BOTS_LOCAL_RELEASE: async (_event, botId) => (await requireLocalBots()).release(botId),
+		BOTS_LOCAL_LIST_FILES: async (_event, botId, relPath) => (await requireLocalBots()).listFiles(botId, relPath),
+		BOTS_LOCAL_READ_FILE: async (_event, botId, relPath) => (await requireLocalBots()).readFile(botId, relPath),
+		BOTS_LOCAL_READ_FILE_BYTES: async (_event, botId, relPath) =>
+			(await requireLocalBots()).readFileBytes(botId, relPath),
+		BOTS_LOCAL_WRITE_FILE: async (_event, botId, relPath, content) =>
 			(await requireLocalBots()).writeFile(botId, relPath, content),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RUN_TERMINAL, async (_event, botId: string, command: string) =>
-		(await requireLocalBots()).runTerminal(botId, command),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CREATE_GROUP, async (_event, input) =>
-		(await requireLocalBots()).createGroup(input),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_GROUP, async (_event, groupId: string, patch) =>
-		(await requireLocalBots()).updateGroup(groupId, patch),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DELETE_GROUP, async (_event, groupId: string) =>
-		(await requireLocalBots()).deleteGroup(groupId),
-	);
-	ipcMain.handle(
-		IPC_COMMANDS.BOTS_LOCAL_SEND_GROUP_MESSAGE,
-		async (_event, groupId: string, content: string, attachments?: BotAttachment[], clientMessageId?: string) =>
+		BOTS_LOCAL_RUN_TERMINAL: async (_event, botId, command) => (await requireLocalBots()).runTerminal(botId, command),
+		BOTS_LOCAL_CREATE_GROUP: async (_event, input) => (await requireLocalBots()).createGroup(input),
+		BOTS_LOCAL_UPDATE_GROUP: async (_event, groupId, patch) => (await requireLocalBots()).updateGroup(groupId, patch),
+		BOTS_LOCAL_TRANSFER_GROUP_OWNER: async (_event, groupId, ownerBotId, reason) =>
+			(await requireLocalBots()).transferGroupOwner(groupId, ownerBotId, reason),
+		BOTS_LOCAL_LIST_WAITS: async (_event, botId, includeClosed) =>
+			(await requireLocalBots()).listAgentWaits(botId, includeClosed),
+		BOTS_LOCAL_CLOSE_WAIT: async (_event, waitId, note) => (await requireLocalBots()).closeAgentWait(waitId, note),
+		BOTS_LOCAL_MCP_STATUS: async () => (await requireLocalBots()).getMcpStatus(),
+		BOTS_LOCAL_MCP_TOGGLE: async (_event, enabled, port) =>
+			(await requireLocalBots()).setMcpEnabled(Boolean(enabled), port),
+		BOTS_LOCAL_MCP_CREATE_GRANT: async (_event, input) => (await requireLocalBots()).createMcpGrant(input),
+		BOTS_LOCAL_MCP_REVOKE_GRANT: async (_event, grantId) => (await requireLocalBots()).revokeMcpGrant(grantId),
+		BOTS_LOCAL_MCP_DELETE_GRANT: async (_event, grantId) => (await requireLocalBots()).deleteMcpGrant(grantId),
+		BOTS_LOCAL_DELETE_GROUP: async (_event, groupId) => (await requireLocalBots()).deleteGroup(groupId),
+		BOTS_LOCAL_SEND_GROUP_MESSAGE: async (_event, groupId, content, attachments, clientMessageId) =>
 			(await requireLocalBots()).sendGroupMessage(groupId, content, attachments, clientMessageId),
-	);
-	ipcMain.handle(
-		IPC_COMMANDS.BOTS_LOCAL_LOAD_GROUP_MESSAGES,
-		async (_event, groupId: string, options?: { limit?: number; beforeCreatedAt?: number }) =>
+		BOTS_LOCAL_LOAD_GROUP_MESSAGES: async (_event, groupId, options) =>
 			(await requireLocalBots()).listGroupMessages(groupId, options?.limit, options?.beforeCreatedAt),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MARK_READ, async (_event, targetKey: string, readAt?: number) => {
-		(await requireLocalBots()).markRead(targetKey, readAt);
-	});
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_GET_COMPUTER, async (_event, botId: string) =>
-		(await requireLocalBots()).getComputer(botId),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_GET_STATS, async (_event, botId: string) =>
-		(await requireLocalBots()).getResourceStats(botId),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_LOGS, async (_event, botId?: string, limit?: number) =>
-		(await requireLocalBots()).listLogs(botId, limit),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MEMORY_LIST, async (_event, filter) =>
-		(await requireLocalBots()).listMemories(filter),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MEMORY_ADD, async (_event, input) =>
-		(await requireLocalBots()).addMemory(input),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MEMORY_UPDATE, async (_event, id: string, patch) =>
-		(await requireLocalBots()).updateMemory(id, patch),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MEMORY_DELETE, async (_event, id: string) =>
-		(await requireLocalBots()).deleteMemory(id),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WATCHES_LIST, async (_event, botId?: string) =>
-		(await requireLocalBots()).listFileWatches(botId),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WATCHES_CREATE, async (_event, input) =>
-		(await requireLocalBots()).createFileWatch(input),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WATCHES_UPDATE, async (_event, id: string, patch) =>
-		(await requireLocalBots()).updateFileWatch(id, patch),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WATCHES_DELETE, async (_event, id: string) =>
-		(await requireLocalBots()).deleteFileWatch(id),
-	);
-	ipcMain.handle(
-		IPC_COMMANDS.BOTS_LOCAL_CONNECTORS_SEARCH,
-		async (
-			_event,
-			query?: string,
-			options?: { refresh?: boolean; botId?: string; limit?: number; bootIfNeeded?: boolean; allowSeed?: boolean },
-		) => (await requireLocalBots()).searchConnectors(query, options),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CONNECTOR_ACTION, async (_event, input, botId?: string) =>
-		(await requireLocalBots()).runConnectorAction(input, botId),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_OAUTH_SUBMIT, async (_event, requestId: string, code: string) =>
-		(await requireLocalBots()).submitConnectorOAuth(requestId, code),
-	);
-	ipcMain.handle(
-		IPC_COMMANDS.BOTS_LOCAL_OAUTH_CANCEL,
-		async (_event, botId: string, connectorId?: string, requestId?: string) =>
+		BOTS_LOCAL_LIST_GROUP_SESSIONS: async (_event, options) => (await requireLocalBots()).listGroupSessions(options),
+		BOTS_LOCAL_CANCEL_GROUP_SESSION: async (_event, sessionId) =>
+			(await requireLocalBots()).cancelGroupSession(sessionId),
+		BOTS_LOCAL_ARCHIVE_GROUP: async (_event, groupId, archived) =>
+			(await requireLocalBots()).archiveGroup(groupId, archived),
+		BOTS_LOCAL_MARK_READ: async (_event, targetKey, readAt) => {
+			(await requireLocalBots()).markRead(targetKey, readAt);
+		},
+		BOTS_LOCAL_GET_COMPUTER: async (_event, botId) => (await requireLocalBots()).getComputer(botId),
+		BOTS_LOCAL_GET_STATS: async (_event, botId) => (await requireLocalBots()).getResourceStats(botId),
+		BOTS_LOCAL_LIST_LOGS: async (_event, botId, limit) => (await requireLocalBots()).listLogs(botId, limit),
+		BOTS_LOCAL_MEMORY_LIST: async (_event, filter) => (await requireLocalBots()).listMemories(filter),
+		BOTS_LOCAL_MEMORY_ADD: async (_event, input) => (await requireLocalBots()).addMemory(input),
+		BOTS_LOCAL_MEMORY_UPDATE: async (_event, id, patch) => (await requireLocalBots()).updateMemory(id, patch),
+		BOTS_LOCAL_MEMORY_DELETE: async (_event, id) => (await requireLocalBots()).deleteMemory(id),
+		BOTS_LOCAL_WATCHES_LIST: async (_event, botId) => (await requireLocalBots()).listFileWatches(botId),
+		BOTS_LOCAL_WATCHES_CREATE: async (_event, input) => (await requireLocalBots()).createFileWatch(input),
+		BOTS_LOCAL_WATCHES_UPDATE: async (_event, id, patch) => (await requireLocalBots()).updateFileWatch(id, patch),
+		BOTS_LOCAL_WATCHES_DELETE: async (_event, id) => (await requireLocalBots()).deleteFileWatch(id),
+		BOTS_LOCAL_CONNECTORS_SEARCH: async (_event, query, options) =>
+			(await requireLocalBots()).searchConnectors(query, options),
+		BOTS_LOCAL_CONNECTOR_ACTION: async (_event, input, botId) =>
+			(await requireLocalBots()).runConnectorAction(input, botId),
+		BOTS_LOCAL_OAUTH_SUBMIT: async (_event, requestId, code) =>
+			(await requireLocalBots()).submitConnectorOAuth(requestId, code),
+		BOTS_LOCAL_OAUTH_CANCEL: async (_event, botId, connectorId, requestId) =>
 			(await requireLocalBots()).cancelConnectorOAuth(botId, connectorId, requestId),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_SKILLS, async (_event, botId?: string) =>
-		(await requireLocalBots()).listSkills(botId),
-	);
-	ipcMain.handle(
-		IPC_COMMANDS.BOTS_LOCAL_ANSWER_VIEW_CARD,
-		async (_event, targetKind: "bot" | "group", messageId: string, answer: string, dismissed?: boolean) =>
+		BOTS_LOCAL_LIST_SKILLS: async (_event, botId) => (await requireLocalBots()).listSkills(botId),
+		BOTS_LOCAL_ANSWER_VIEW_CARD: async (_event, targetKind, messageId, answer, dismissed) =>
 			(await requireLocalBots()).answerViewCard(targetKind, messageId, answer, dismissed),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_ANSWER_DELEGATION, async (_event, workRef: string, answer: string) =>
-		(await requireLocalBots()).answerDelegation(workRef, answer),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES, async (_event, query: string, limit?: number) =>
-		(await requireLocalBots()).searchMessages(query, limit),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_EXPORT_MIGRATION, async (_event, options) =>
-		(await requireLocalBots()).exportMigrationBundle(options),
-	);
-	ipcMain.handle(
-		IPC_COMMANDS.BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED,
-		async () => await buildLocalModelAuthSeed(agentDir()),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_REFRESH_MODELS, async () => {
-		const liveLocalBots = deps.getLocalBots?.() ?? resolvedLocalBots;
-		if (!liveLocalBots) return { refreshed: 0, deferred: 0 };
-		return await liveLocalBots.refreshModels();
-	});
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_BRIEFINGS, async (_event, options) =>
-		(await requireLocalBots()).listBriefings(options),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MARK_BRIEFING_READ, async (_event, id: string) =>
-		(await requireLocalBots()).markBriefingRead(id),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_RATE_BRIEFING, async (_event, id: string, rating: -1 | 0 | 1) =>
-		(await requireLocalBots()).rateBriefing(id, rating),
-	);
-	ipcMain.handle(
-		IPC_COMMANDS.BOTS_LOCAL_RECORD_BRIEFING_SIGNAL,
-		async (_event, id: string, signal: "replied" | "dismissed") => {
+		BOTS_LOCAL_ANSWER_DELEGATION: async (_event, workRef, answer) =>
+			(await requireLocalBots()).answerDelegation(workRef, answer),
+		BOTS_LOCAL_SEARCH_MESSAGES: async (_event, query, limit) =>
+			(await requireLocalBots()).searchMessages(query, limit),
+		BOTS_LOCAL_EXPORT_MIGRATION: async (_event, options) => (await requireLocalBots()).exportMigrationBundle(options),
+		BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED: async () => await buildLocalModelAuthSeed(agentDir()),
+		BOTS_LOCAL_REFRESH_MODELS: async () => {
+			const liveLocalBots = deps.getLocalBots?.() ?? resolvedLocalBots;
+			if (!liveLocalBots) return { refreshed: 0, deferred: 0 };
+			return await liveLocalBots.refreshModels();
+		},
+		BOTS_LOCAL_LIST_BRIEFINGS: async (_event, options) => (await requireLocalBots()).listBriefings(options),
+		BOTS_LOCAL_MARK_BRIEFING_READ: async (_event, id) => (await requireLocalBots()).markBriefingRead(id),
+		BOTS_LOCAL_RATE_BRIEFING: async (_event, id, rating) => (await requireLocalBots()).rateBriefing(id, rating),
+		BOTS_LOCAL_RECORD_BRIEFING_SIGNAL: async (_event, id, signal) => {
 			if (typeof id !== "string" || !id.trim()) return null;
 			if (signal !== "replied" && signal !== "dismissed") {
 				throw new Error(`Invalid briefing signal: "${String(signal)}"`);
 			}
 			return (await requireLocalBots()).recordBriefingSignal(id, signal);
 		},
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CURATE_BRIEFING, async (_event, id: string, followup: string) =>
-		(await requireLocalBots()).curateBriefing(id, followup),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_GENERATE_BRIEFING_AUDIO, async (_event, id: string) =>
-		(await requireLocalBots()).generateBriefingAudio(id),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MERGE_SPECULATIVE_BRANCH, async (_event, id: string) =>
-		(await requireLocalBots()).mergeSpeculativeBranch(id),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DISCARD_SPECULATIVE_BRANCH, async (_event, id: string) =>
-		(await requireLocalBots()).discardSpeculativeBranch(id),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_OPEN_LOOPS, async (_event, options) =>
-		(await requireLocalBots()).listOpenLoops(options),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CREATE_OPEN_LOOP, async (_event, input) =>
-		(await requireLocalBots()).createOpenLoop(input),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_OPEN_LOOP, async (_event, id: string, patch) =>
-		(await requireLocalBots()).updateOpenLoop(id, patch),
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_DEFERRED_APPROVALS, async (_event, options) =>
-		(await requireLocalBots()).listDeferredApprovals(options),
-	);
-	ipcMain.handle(
-		IPC_COMMANDS.BOTS_LOCAL_RESOLVE_DEFERRED_APPROVAL,
-		async (
-			_event,
-			id: string,
-			approved: boolean,
-			noteOrResolution?: string,
-			resolution?: "approved" | "rejected" | "expired",
-		) => {
+		BOTS_LOCAL_CURATE_BRIEFING: async (_event, id, followup) =>
+			(await requireLocalBots()).curateBriefing(id, followup),
+		BOTS_LOCAL_GENERATE_BRIEFING_AUDIO: async (_event, id) => (await requireLocalBots()).generateBriefingAudio(id),
+		BOTS_LOCAL_MERGE_SPECULATIVE_BRANCH: async (_event, id) => (await requireLocalBots()).mergeSpeculativeBranch(id),
+		BOTS_LOCAL_DISCARD_SPECULATIVE_BRANCH: async (_event, id) =>
+			(await requireLocalBots()).discardSpeculativeBranch(id),
+		BOTS_LOCAL_LIST_OPEN_LOOPS: async (_event, options) => (await requireLocalBots()).listOpenLoops(options),
+		BOTS_LOCAL_CREATE_OPEN_LOOP: async (_event, input) => (await requireLocalBots()).createOpenLoop(input),
+		BOTS_LOCAL_UPDATE_OPEN_LOOP: async (_event, id, patch) => (await requireLocalBots()).updateOpenLoop(id, patch),
+		BOTS_LOCAL_LIST_DEFERRED_APPROVALS: async (_event, options) =>
+			(await requireLocalBots()).listDeferredApprovals(options),
+		BOTS_LOCAL_RESOLVE_DEFERRED_APPROVAL: async (_event, id, approved, noteOrResolution, resolution) => {
 			const isResolutionOnly =
 				resolution === undefined &&
 				(noteOrResolution === "approved" || noteOrResolution === "rejected" || noteOrResolution === "expired");
@@ -1093,10 +1072,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			const effectiveNote = isResolutionOnly ? undefined : noteOrResolution;
 			return (await requireLocalBots()).resolveDeferredApproval(id, approved, effectiveNote, effectiveResolution);
 		},
-	);
-	ipcMain.handle(
-		IPC_COMMANDS.BOTS_LOCAL_LIST_USAGE_RUNS,
-		async (_event, options?: { sinceMs?: number; limit?: number }) => {
+		BOTS_LOCAL_LIST_USAGE_RUNS: async (_event, options) => {
 			let runtime: LocalBotRuntime | null = null;
 			try {
 				runtime = deps.ensureBotsReady ? await deps.ensureBotsReady() : (deps.localBots ?? null);
@@ -1110,26 +1086,8 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 				...(typeof safe.limit === "number" && Number.isFinite(safe.limit) ? { limit: safe.limit } : {}),
 			});
 		},
-	);
-	ipcMain.handle(
-		IPC_COMMANDS.BOTS_LOCAL_LIST_HUMAN_REQUESTS,
-		async (
-			_event,
-			options?: {
-				botId?: string;
-				status?:
-					| "pending"
-					| "fulfilled"
-					| "declined"
-					| "expired"
-					| readonly ("pending" | "fulfilled" | "declined" | "expired")[];
-				limit?: number;
-			},
-		) => (await requireLocalBots()).listHumanRequests(options),
-	);
-	ipcMain.handle(
-		IPC_COMMANDS.BOTS_LOCAL_FULFILL_HUMAN_REQUEST,
-		async (_event, id: string, input: { secretValue?: string; note?: string }) => {
+		BOTS_LOCAL_LIST_HUMAN_REQUESTS: async (_event, options) => (await requireLocalBots()).listHumanRequests(options),
+		BOTS_LOCAL_FULFILL_HUMAN_REQUEST: async (_event, id, input) => {
 			if (typeof id !== "string" || !id.trim()) {
 				return { ok: false, error: "Human request id is required." };
 			}
@@ -1139,139 +1097,677 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 				...(typeof safeInput.note === "string" ? { note: safeInput.note } : {}),
 			});
 		},
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DECLINE_HUMAN_REQUEST, async (_event, id: string, note?: string) => {
-		if (typeof id !== "string" || !id.trim()) {
-			return { ok: false, error: "Human request id is required." };
-		}
-		return (await requireLocalBots()).declineHumanRequest(id.trim(), typeof note === "string" ? note : undefined);
-	});
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_VAULT_SECRETS, async () =>
-		(await requireLocalBots()).listVaultSecrets(),
-	);
-	ipcMain.handle(
-		IPC_COMMANDS.BOTS_LOCAL_SET_VAULT_SECRET,
-		async (_event, keyName: string, value: string, meta?: { description?: string; scope?: string }) => {
+		BOTS_LOCAL_DECLINE_HUMAN_REQUEST: async (_event, id, note) => {
+			if (typeof id !== "string" || !id.trim()) {
+				return { ok: false, error: "Human request id is required." };
+			}
+			return (await requireLocalBots()).declineHumanRequest(id.trim(), typeof note === "string" ? note : undefined);
+		},
+		BOTS_LOCAL_LIST_VAULT_SECRETS: async () => (await requireLocalBots()).listVaultSecrets(),
+		BOTS_LOCAL_SET_VAULT_SECRET: async (_event, keyName, value, meta) => {
 			if (typeof keyName !== "string" || !keyName.trim()) {
 				return { ok: false, error: "Secret key name is required." };
 			}
 			if (typeof value !== "string") {
 				return { ok: false, error: "Secret value must be a string." };
 			}
+			const safeKind: BotVaultSecretKind | undefined =
+				meta?.kind === "api_key" || meta?.kind === "login" || meta?.kind === "totp" || meta?.kind === "env"
+					? meta.kind
+					: undefined;
 			const safeMeta =
 				meta && typeof meta === "object" && !Array.isArray(meta)
 					? {
 							...(typeof meta.description === "string" ? { description: meta.description } : {}),
 							...(typeof meta.scope === "string" ? { scope: meta.scope } : {}),
+							...(safeKind ? { kind: safeKind } : {}),
+							...(meta.username === null || typeof meta.username === "string"
+								? { username: meta.username }
+								: {}),
+							...(Array.isArray(meta.allowedOrigins)
+								? {
+										allowedOrigins: meta.allowedOrigins.filter(
+											(item): item is string => typeof item === "string",
+										),
+									}
+								: {}),
+							...(meta.totpSecret === null || typeof meta.totpSecret === "string"
+								? { totpSecret: meta.totpSecret }
+								: {}),
 						}
 					: undefined;
 			return (await requireLocalBots()).setVaultSecret(keyName.trim(), value, safeMeta);
 		},
-	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DELETE_VAULT_SECRET, async (_event, keyName: string) => {
-		if (typeof keyName !== "string" || !keyName.trim()) {
-			return { ok: false, error: "Secret key name is required." };
+		BOTS_LOCAL_DELETE_VAULT_SECRET: async (_event, keyName) => {
+			if (typeof keyName !== "string" || !keyName.trim()) {
+				return { ok: false, error: "Secret key name is required." };
+			}
+			return (await requireLocalBots()).deleteVaultSecret(keyName.trim());
+		},
+		BOTS_LOCAL_LIST_BRAIN_FILES: async () => (await requireLocalBots()).listBrainFiles(),
+		BOTS_LOCAL_READ_BRAIN_FILE: async (_event, relPath) => (await requireLocalBots()).readBrainFile(relPath),
+		BOTS_LOCAL_WRITE_BRAIN_FILE: async (_event, relPath, content, options) =>
+			(await requireLocalBots()).writeBrainFile(relPath, content, options),
+		BOTS_LOCAL_LIST_BRAIN_COMMITS: async (_event, limit) => (await requireLocalBots()).listBrainCommits(limit),
+		BOTS_LOCAL_DIFF_BRAIN_COMMIT: async (_event, sha) => (await requireLocalBots()).diffBrainCommit(sha),
+		BOTS_LOCAL_REVERT_BRAIN_COMMIT: async (_event, sha) => (await requireLocalBots()).revertBrainCommit(sha),
+		BOTS_LOCAL_GET_EXECUTIVE_SETTINGS: async () => (await requireLocalBots()).getExecutiveSettings(),
+		BOTS_LOCAL_UPDATE_EXECUTIVE_SETTINGS: async (_event, patch) =>
+			(await requireLocalBots()).updateExecutiveSettings(patch),
+		BOTS_LOCAL_GET_ACTIVITY_HEALTH: async () => (await requireLocalBots()).getActivityHealth(),
+		BOTS_LOCAL_GET_AUTONOMY_SNAPSHOT: async (_event, options) =>
+			(await requireLocalBots()).getAutonomySnapshot(options),
+		BOTS_LOCAL_QUERY_ACTIVITY_DIGEST: async (_event, options) =>
+			(await requireLocalBots()).queryActivityDigest(options),
+		BOTS_LOCAL_TEST_MESSAGING_CHANNEL: async (_event, config) =>
+			(await requireLocalBots()).testMessagingChannel(config),
+		BOTS_LOCAL_GET_CHANNEL_STATUSES: async () => (await requireLocalBots()).getChannelStatuses(),
+		BOTS_LOCAL_LIST_COMPANION_NODES: async () => (await requireLocalBots()).listCompanionNodes(),
+		BOTS_LOCAL_GET_COMPANION_STATUS: async () => (await requireLocalBots()).getCompanionStatus(),
+		BOTS_LOCAL_CONNECT_COMPANION_BRIDGE: async (_event, config) =>
+			(await requireLocalBots()).connectCompanionBridge(config),
+		BOTS_LOCAL_SYNC_COMPANION_NOW: async () => (await requireLocalBots()).syncCompanionNow(),
+		BOTS_LOCAL_TRIGGER_BACKGROUND_TRACK: async (_event, botId, track) =>
+			(await requireLocalBots()).triggerBackgroundTrack(botId, track),
+
+		// Docker & Remote Deployment
+		BOTS_DOCKER_STATUS: async () => {
+			const docker = await resolveLocalDocker();
+			return docker
+				? docker.getStatus()
+				: {
+						available: false,
+						running: false,
+						runtime: null,
+						hostUrl: null,
+						pairingCode: null,
+						imageReady: false,
+						error: "Docker manager unavailable.",
+					};
+		},
+		BOTS_DOCKER_START: async () => {
+			const docker = await resolveLocalDocker();
+			if (!docker) throw new Error("Docker manager unavailable.");
+			return docker.start();
+		},
+		BOTS_DOCKER_STOP: async () => {
+			const docker = await resolveLocalDocker();
+			if (!docker) throw new Error("Docker manager unavailable.");
+			return docker.stop();
+		},
+		BOTS_REMOTE_PREFLIGHT: async (_event, request) => {
+			const deployer = await resolveRemoteDeployer();
+			if (!deployer) throw new Error("Remote SSH deployer is unavailable.");
+			return await deployer.preflight(request);
+		},
+		BOTS_REMOTE_DEPLOY: async (_event, request) => {
+			const deployer = await resolveRemoteDeployer();
+			if (!deployer) throw new Error("Remote SSH deployer is unavailable.");
+			const result = await deployer.deploy(request);
+			if (result.exposureMode === "direct") {
+				await deps.ensurePrivateProxyBypass?.();
+			}
+			return result;
+		},
+		BOTS_REMOTE_DEPLOY_CANCEL: () => {
+			const deployer = deps.getRemoteDeployer ? deps.getRemoteDeployer() : (deps.remoteDeployer ?? null);
+			deployer?.cancel();
+		},
+	};
+
+	const registeredBotCommands = new Set<string>();
+	const bindBotHandler = <K extends BotIpcCommandKey>(
+		key: K,
+		channel: (typeof BOT_IPC_CONTRACT.commands)[K]["channel"],
+	): BotIpcHandlerSignature<K, Electron.IpcMainInvokeEvent> => {
+		if (BOT_IPC_CONTRACT.commands[key].channel !== channel) {
+			throw new Error(`BOT_IPC_CONTRACT channel mismatch for ${key}`);
 		}
-		return (await requireLocalBots()).deleteVaultSecret(keyName.trim());
-	});
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_BRAIN_FILES, async () => (await requireLocalBots()).listBrainFiles());
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_READ_BRAIN_FILE, async (_event, relPath: string) =>
-		(await requireLocalBots()).readBrainFile(relPath),
+		registeredBotCommands.add(key);
+		return botIpcHandlers[key];
+	};
+
+	// Screen Ask
+	ipcMain.handle(
+		IPC_COMMANDS.PREFS_SCREEN_ASK_SHORTCUT_STATUS,
+		bindBotHandler("PREFS_SCREEN_ASK_SHORTCUT_STATUS", IPC_COMMANDS.PREFS_SCREEN_ASK_SHORTCUT_STATUS),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_WRITE_BRAIN_FILE, async (_event, relPath: string, content: string, options) =>
-		(await requireLocalBots()).writeBrainFile(relPath, content, options),
+	ipcMain.handle(IPC_COMMANDS.SCREEN_ASK_OPEN, bindBotHandler("SCREEN_ASK_OPEN", IPC_COMMANDS.SCREEN_ASK_OPEN));
+	ipcMain.handle(
+		IPC_COMMANDS.SCREEN_ASK_CLAIM_CAPTURE,
+		bindBotHandler("SCREEN_ASK_CLAIM_CAPTURE", IPC_COMMANDS.SCREEN_ASK_CLAIM_CAPTURE),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_BRAIN_COMMITS, async (_event, limit?: number) =>
-		(await requireLocalBots()).listBrainCommits(limit),
+	ipcMain.handle(
+		IPC_COMMANDS.SCREEN_ASK_CLAIM_PENDING,
+		bindBotHandler("SCREEN_ASK_CLAIM_PENDING", IPC_COMMANDS.SCREEN_ASK_CLAIM_PENDING),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_DIFF_BRAIN_COMMIT, async (_event, sha: string) =>
-		(await requireLocalBots()).diffBrainCommit(sha),
+	ipcMain.handle(IPC_COMMANDS.SCREEN_ASK_DOCK, bindBotHandler("SCREEN_ASK_DOCK", IPC_COMMANDS.SCREEN_ASK_DOCK));
+	ipcMain.handle(
+		IPC_COMMANDS.SCREEN_ASK_DISMISS,
+		bindBotHandler("SCREEN_ASK_DISMISS", IPC_COMMANDS.SCREEN_ASK_DISMISS),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_REVERT_BRAIN_COMMIT, async (_event, sha: string) =>
-		(await requireLocalBots()).revertBrainCommit(sha),
+	ipcMain.handle(
+		IPC_COMMANDS.SCREEN_ASK_OPEN_PRIVACY,
+		bindBotHandler("SCREEN_ASK_OPEN_PRIVACY", IPC_COMMANDS.SCREEN_ASK_OPEN_PRIVACY),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_GET_EXECUTIVE_SETTINGS, async () =>
-		(await requireLocalBots()).getExecutiveSettings(),
+	ipcMain.handle(
+		IPC_COMMANDS.SCREEN_ASK_SUBMIT_CODING,
+		bindBotHandler("SCREEN_ASK_SUBMIT_CODING", IPC_COMMANDS.SCREEN_ASK_SUBMIT_CODING),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_UPDATE_EXECUTIVE_SETTINGS, async (_event, patch) =>
-		(await requireLocalBots()).updateExecutiveSettings(patch),
+	ipcMain.handle(
+		IPC_COMMANDS.SCREEN_ASK_OPEN_BOT,
+		bindBotHandler("SCREEN_ASK_OPEN_BOT", IPC_COMMANDS.SCREEN_ASK_OPEN_BOT),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_GET_ACTIVITY_HEALTH, async () =>
-		(await requireLocalBots()).getActivityHealth(),
+
+	// Bot Host Credentials & Saved Hosts
+	ipcMain.handle(
+		IPC_COMMANDS.BOT_HOST_CREDENTIAL_GET,
+		bindBotHandler("BOT_HOST_CREDENTIAL_GET", IPC_COMMANDS.BOT_HOST_CREDENTIAL_GET),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOT_HOST_CREDENTIAL_SET,
+		bindBotHandler("BOT_HOST_CREDENTIAL_SET", IPC_COMMANDS.BOT_HOST_CREDENTIAL_SET),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOT_HOST_CREDENTIAL_CLEAR,
+		bindBotHandler("BOT_HOST_CREDENTIAL_CLEAR", IPC_COMMANDS.BOT_HOST_CREDENTIAL_CLEAR),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOT_HOST_SAVED_LIST,
+		bindBotHandler("BOT_HOST_SAVED_LIST", IPC_COMMANDS.BOT_HOST_SAVED_LIST),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOT_HOST_SAVED_SELECT,
+		bindBotHandler("BOT_HOST_SAVED_SELECT", IPC_COMMANDS.BOT_HOST_SAVED_SELECT),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOT_HOST_SAVED_UPDATE,
+		bindBotHandler("BOT_HOST_SAVED_UPDATE", IPC_COMMANDS.BOT_HOST_SAVED_UPDATE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOT_HOST_SAVED_REMOVE,
+		bindBotHandler("BOT_HOST_SAVED_REMOVE", IPC_COMMANDS.BOT_HOST_SAVED_REMOVE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOT_HOST_LINK_COMPANION,
+		bindBotHandler("BOT_HOST_LINK_COMPANION", IPC_COMMANDS.BOT_HOST_LINK_COMPANION),
+	);
+
+	// Local Bots Core, Branches, Aside, Queue Controls, Waits, MCP
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_BOOTSTRAP,
+		bindBotHandler("BOTS_LOCAL_BOOTSTRAP", IPC_COMMANDS.BOTS_LOCAL_BOOTSTRAP),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_CREATE_BOT,
+		bindBotHandler("BOTS_LOCAL_CREATE_BOT", IPC_COMMANDS.BOTS_LOCAL_CREATE_BOT),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_UPDATE_BOT,
+		bindBotHandler("BOTS_LOCAL_UPDATE_BOT", IPC_COMMANDS.BOTS_LOCAL_UPDATE_BOT),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_DELETE_BOT,
+		bindBotHandler("BOTS_LOCAL_DELETE_BOT", IPC_COMMANDS.BOTS_LOCAL_DELETE_BOT),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_SEND_MESSAGE,
+		bindBotHandler("BOTS_LOCAL_SEND_MESSAGE", IPC_COMMANDS.BOTS_LOCAL_SEND_MESSAGE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LOAD_MESSAGES,
+		bindBotHandler("BOTS_LOCAL_LOAD_MESSAGES", IPC_COMMANDS.BOTS_LOCAL_LOAD_MESSAGES),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_RESET_SESSION,
+		bindBotHandler("BOTS_LOCAL_RESET_SESSION", IPC_COMMANDS.BOTS_LOCAL_RESET_SESSION),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_COMPACT_CONTEXT,
+		bindBotHandler("BOTS_LOCAL_COMPACT_CONTEXT", IPC_COMMANDS.BOTS_LOCAL_COMPACT_CONTEXT),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_ASK_ASIDE,
+		bindBotHandler("BOTS_LOCAL_ASK_ASIDE", IPC_COMMANDS.BOTS_LOCAL_ASK_ASIDE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_CANCEL_ASIDE,
+		bindBotHandler("BOTS_LOCAL_CANCEL_ASIDE", IPC_COMMANDS.BOTS_LOCAL_CANCEL_ASIDE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LIST_THREADS,
+		bindBotHandler("BOTS_LOCAL_LIST_THREADS", IPC_COMMANDS.BOTS_LOCAL_LIST_THREADS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_CREATE_BRANCH,
+		bindBotHandler("BOTS_LOCAL_CREATE_BRANCH", IPC_COMMANDS.BOTS_LOCAL_CREATE_BRANCH),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_UPDATE_THREAD,
+		bindBotHandler("BOTS_LOCAL_UPDATE_THREAD", IPC_COMMANDS.BOTS_LOCAL_UPDATE_THREAD),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_DELETE_THREAD,
+		bindBotHandler("BOTS_LOCAL_DELETE_THREAD", IPC_COMMANDS.BOTS_LOCAL_DELETE_THREAD),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_CREATE_ROUTINE,
+		bindBotHandler("BOTS_LOCAL_CREATE_ROUTINE", IPC_COMMANDS.BOTS_LOCAL_CREATE_ROUTINE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_UPDATE_ROUTINE,
+		bindBotHandler("BOTS_LOCAL_UPDATE_ROUTINE", IPC_COMMANDS.BOTS_LOCAL_UPDATE_ROUTINE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_DELETE_ROUTINE,
+		bindBotHandler("BOTS_LOCAL_DELETE_ROUTINE", IPC_COMMANDS.BOTS_LOCAL_DELETE_ROUTINE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_TOGGLE_ROUTINE,
+		bindBotHandler("BOTS_LOCAL_TOGGLE_ROUTINE", IPC_COMMANDS.BOTS_LOCAL_TOGGLE_ROUTINE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_RUN_ROUTINE,
+		bindBotHandler("BOTS_LOCAL_RUN_ROUTINE", IPC_COMMANDS.BOTS_LOCAL_RUN_ROUTINE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_RESOLVE_ROUTINE_PROPOSAL,
+		bindBotHandler("BOTS_LOCAL_RESOLVE_ROUTINE_PROPOSAL", IPC_COMMANDS.BOTS_LOCAL_RESOLVE_ROUTINE_PROPOSAL),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_UNDO_ROUTINE_PROPOSAL,
+		bindBotHandler("BOTS_LOCAL_UNDO_ROUTINE_PROPOSAL", IPC_COMMANDS.BOTS_LOCAL_UNDO_ROUTINE_PROPOSAL),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_UPDATE_WORKSPACE_SETTINGS,
+		bindBotHandler("BOTS_LOCAL_UPDATE_WORKSPACE_SETTINGS", IPC_COMMANDS.BOTS_LOCAL_UPDATE_WORKSPACE_SETTINGS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_CANCEL_RUN,
+		bindBotHandler("BOTS_LOCAL_CANCEL_RUN", IPC_COMMANDS.BOTS_LOCAL_CANCEL_RUN),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_STEER_RUN,
+		bindBotHandler("BOTS_LOCAL_STEER_RUN", IPC_COMMANDS.BOTS_LOCAL_STEER_RUN),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_EDIT_QUEUED_RUN,
+		bindBotHandler("BOTS_LOCAL_EDIT_QUEUED_RUN", IPC_COMMANDS.BOTS_LOCAL_EDIT_QUEUED_RUN),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_REORDER_QUEUED_RUNS,
+		bindBotHandler("BOTS_LOCAL_REORDER_QUEUED_RUNS", IPC_COMMANDS.BOTS_LOCAL_REORDER_QUEUED_RUNS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_FORK_QUEUED_RUN,
+		bindBotHandler("BOTS_LOCAL_FORK_QUEUED_RUN", IPC_COMMANDS.BOTS_LOCAL_FORK_QUEUED_RUN),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_RESOLVE_APPROVAL,
+		bindBotHandler("BOTS_LOCAL_RESOLVE_APPROVAL", IPC_COMMANDS.BOTS_LOCAL_RESOLVE_APPROVAL),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_TAKEOVER,
+		bindBotHandler("BOTS_LOCAL_TAKEOVER", IPC_COMMANDS.BOTS_LOCAL_TAKEOVER),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_RELEASE,
+		bindBotHandler("BOTS_LOCAL_RELEASE", IPC_COMMANDS.BOTS_LOCAL_RELEASE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LIST_FILES,
+		bindBotHandler("BOTS_LOCAL_LIST_FILES", IPC_COMMANDS.BOTS_LOCAL_LIST_FILES),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_READ_FILE,
+		bindBotHandler("BOTS_LOCAL_READ_FILE", IPC_COMMANDS.BOTS_LOCAL_READ_FILE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_READ_FILE_BYTES,
+		bindBotHandler("BOTS_LOCAL_READ_FILE_BYTES", IPC_COMMANDS.BOTS_LOCAL_READ_FILE_BYTES),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_WRITE_FILE,
+		bindBotHandler("BOTS_LOCAL_WRITE_FILE", IPC_COMMANDS.BOTS_LOCAL_WRITE_FILE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_RUN_TERMINAL,
+		bindBotHandler("BOTS_LOCAL_RUN_TERMINAL", IPC_COMMANDS.BOTS_LOCAL_RUN_TERMINAL),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_CREATE_GROUP,
+		bindBotHandler("BOTS_LOCAL_CREATE_GROUP", IPC_COMMANDS.BOTS_LOCAL_CREATE_GROUP),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_UPDATE_GROUP,
+		bindBotHandler("BOTS_LOCAL_UPDATE_GROUP", IPC_COMMANDS.BOTS_LOCAL_UPDATE_GROUP),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_TRANSFER_GROUP_OWNER,
+		bindBotHandler("BOTS_LOCAL_TRANSFER_GROUP_OWNER", IPC_COMMANDS.BOTS_LOCAL_TRANSFER_GROUP_OWNER),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LIST_WAITS,
+		bindBotHandler("BOTS_LOCAL_LIST_WAITS", IPC_COMMANDS.BOTS_LOCAL_LIST_WAITS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_CLOSE_WAIT,
+		bindBotHandler("BOTS_LOCAL_CLOSE_WAIT", IPC_COMMANDS.BOTS_LOCAL_CLOSE_WAIT),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_MCP_STATUS,
+		bindBotHandler("BOTS_LOCAL_MCP_STATUS", IPC_COMMANDS.BOTS_LOCAL_MCP_STATUS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_MCP_TOGGLE,
+		bindBotHandler("BOTS_LOCAL_MCP_TOGGLE", IPC_COMMANDS.BOTS_LOCAL_MCP_TOGGLE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_MCP_CREATE_GRANT,
+		bindBotHandler("BOTS_LOCAL_MCP_CREATE_GRANT", IPC_COMMANDS.BOTS_LOCAL_MCP_CREATE_GRANT),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_MCP_REVOKE_GRANT,
+		bindBotHandler("BOTS_LOCAL_MCP_REVOKE_GRANT", IPC_COMMANDS.BOTS_LOCAL_MCP_REVOKE_GRANT),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_MCP_DELETE_GRANT,
+		bindBotHandler("BOTS_LOCAL_MCP_DELETE_GRANT", IPC_COMMANDS.BOTS_LOCAL_MCP_DELETE_GRANT),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_DELETE_GROUP,
+		bindBotHandler("BOTS_LOCAL_DELETE_GROUP", IPC_COMMANDS.BOTS_LOCAL_DELETE_GROUP),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_SEND_GROUP_MESSAGE,
+		bindBotHandler("BOTS_LOCAL_SEND_GROUP_MESSAGE", IPC_COMMANDS.BOTS_LOCAL_SEND_GROUP_MESSAGE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LOAD_GROUP_MESSAGES,
+		bindBotHandler("BOTS_LOCAL_LOAD_GROUP_MESSAGES", IPC_COMMANDS.BOTS_LOCAL_LOAD_GROUP_MESSAGES),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LIST_GROUP_SESSIONS,
+		bindBotHandler("BOTS_LOCAL_LIST_GROUP_SESSIONS", IPC_COMMANDS.BOTS_LOCAL_LIST_GROUP_SESSIONS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_CANCEL_GROUP_SESSION,
+		bindBotHandler("BOTS_LOCAL_CANCEL_GROUP_SESSION", IPC_COMMANDS.BOTS_LOCAL_CANCEL_GROUP_SESSION),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_ARCHIVE_GROUP,
+		bindBotHandler("BOTS_LOCAL_ARCHIVE_GROUP", IPC_COMMANDS.BOTS_LOCAL_ARCHIVE_GROUP),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_MARK_READ,
+		bindBotHandler("BOTS_LOCAL_MARK_READ", IPC_COMMANDS.BOTS_LOCAL_MARK_READ),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_GET_COMPUTER,
+		bindBotHandler("BOTS_LOCAL_GET_COMPUTER", IPC_COMMANDS.BOTS_LOCAL_GET_COMPUTER),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_GET_STATS,
+		bindBotHandler("BOTS_LOCAL_GET_STATS", IPC_COMMANDS.BOTS_LOCAL_GET_STATS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LIST_LOGS,
+		bindBotHandler("BOTS_LOCAL_LIST_LOGS", IPC_COMMANDS.BOTS_LOCAL_LIST_LOGS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_MEMORY_LIST,
+		bindBotHandler("BOTS_LOCAL_MEMORY_LIST", IPC_COMMANDS.BOTS_LOCAL_MEMORY_LIST),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_MEMORY_ADD,
+		bindBotHandler("BOTS_LOCAL_MEMORY_ADD", IPC_COMMANDS.BOTS_LOCAL_MEMORY_ADD),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_MEMORY_UPDATE,
+		bindBotHandler("BOTS_LOCAL_MEMORY_UPDATE", IPC_COMMANDS.BOTS_LOCAL_MEMORY_UPDATE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_MEMORY_DELETE,
+		bindBotHandler("BOTS_LOCAL_MEMORY_DELETE", IPC_COMMANDS.BOTS_LOCAL_MEMORY_DELETE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_WATCHES_LIST,
+		bindBotHandler("BOTS_LOCAL_WATCHES_LIST", IPC_COMMANDS.BOTS_LOCAL_WATCHES_LIST),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_WATCHES_CREATE,
+		bindBotHandler("BOTS_LOCAL_WATCHES_CREATE", IPC_COMMANDS.BOTS_LOCAL_WATCHES_CREATE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_WATCHES_UPDATE,
+		bindBotHandler("BOTS_LOCAL_WATCHES_UPDATE", IPC_COMMANDS.BOTS_LOCAL_WATCHES_UPDATE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_WATCHES_DELETE,
+		bindBotHandler("BOTS_LOCAL_WATCHES_DELETE", IPC_COMMANDS.BOTS_LOCAL_WATCHES_DELETE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_CONNECTORS_SEARCH,
+		bindBotHandler("BOTS_LOCAL_CONNECTORS_SEARCH", IPC_COMMANDS.BOTS_LOCAL_CONNECTORS_SEARCH),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_CONNECTOR_ACTION,
+		bindBotHandler("BOTS_LOCAL_CONNECTOR_ACTION", IPC_COMMANDS.BOTS_LOCAL_CONNECTOR_ACTION),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_OAUTH_SUBMIT,
+		bindBotHandler("BOTS_LOCAL_OAUTH_SUBMIT", IPC_COMMANDS.BOTS_LOCAL_OAUTH_SUBMIT),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_OAUTH_CANCEL,
+		bindBotHandler("BOTS_LOCAL_OAUTH_CANCEL", IPC_COMMANDS.BOTS_LOCAL_OAUTH_CANCEL),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LIST_SKILLS,
+		bindBotHandler("BOTS_LOCAL_LIST_SKILLS", IPC_COMMANDS.BOTS_LOCAL_LIST_SKILLS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_ANSWER_VIEW_CARD,
+		bindBotHandler("BOTS_LOCAL_ANSWER_VIEW_CARD", IPC_COMMANDS.BOTS_LOCAL_ANSWER_VIEW_CARD),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_ANSWER_DELEGATION,
+		bindBotHandler("BOTS_LOCAL_ANSWER_DELEGATION", IPC_COMMANDS.BOTS_LOCAL_ANSWER_DELEGATION),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES,
+		bindBotHandler("BOTS_LOCAL_SEARCH_MESSAGES", IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_EXPORT_MIGRATION,
+		bindBotHandler("BOTS_LOCAL_EXPORT_MIGRATION", IPC_COMMANDS.BOTS_LOCAL_EXPORT_MIGRATION),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED,
+		bindBotHandler("BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED", IPC_COMMANDS.BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_REFRESH_MODELS,
+		bindBotHandler("BOTS_LOCAL_REFRESH_MODELS", IPC_COMMANDS.BOTS_LOCAL_REFRESH_MODELS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LIST_BRIEFINGS,
+		bindBotHandler("BOTS_LOCAL_LIST_BRIEFINGS", IPC_COMMANDS.BOTS_LOCAL_LIST_BRIEFINGS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_MARK_BRIEFING_READ,
+		bindBotHandler("BOTS_LOCAL_MARK_BRIEFING_READ", IPC_COMMANDS.BOTS_LOCAL_MARK_BRIEFING_READ),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_RATE_BRIEFING,
+		bindBotHandler("BOTS_LOCAL_RATE_BRIEFING", IPC_COMMANDS.BOTS_LOCAL_RATE_BRIEFING),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_RECORD_BRIEFING_SIGNAL,
+		bindBotHandler("BOTS_LOCAL_RECORD_BRIEFING_SIGNAL", IPC_COMMANDS.BOTS_LOCAL_RECORD_BRIEFING_SIGNAL),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_CURATE_BRIEFING,
+		bindBotHandler("BOTS_LOCAL_CURATE_BRIEFING", IPC_COMMANDS.BOTS_LOCAL_CURATE_BRIEFING),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_GENERATE_BRIEFING_AUDIO,
+		bindBotHandler("BOTS_LOCAL_GENERATE_BRIEFING_AUDIO", IPC_COMMANDS.BOTS_LOCAL_GENERATE_BRIEFING_AUDIO),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_MERGE_SPECULATIVE_BRANCH,
+		bindBotHandler("BOTS_LOCAL_MERGE_SPECULATIVE_BRANCH", IPC_COMMANDS.BOTS_LOCAL_MERGE_SPECULATIVE_BRANCH),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_DISCARD_SPECULATIVE_BRANCH,
+		bindBotHandler("BOTS_LOCAL_DISCARD_SPECULATIVE_BRANCH", IPC_COMMANDS.BOTS_LOCAL_DISCARD_SPECULATIVE_BRANCH),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LIST_OPEN_LOOPS,
+		bindBotHandler("BOTS_LOCAL_LIST_OPEN_LOOPS", IPC_COMMANDS.BOTS_LOCAL_LIST_OPEN_LOOPS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_CREATE_OPEN_LOOP,
+		bindBotHandler("BOTS_LOCAL_CREATE_OPEN_LOOP", IPC_COMMANDS.BOTS_LOCAL_CREATE_OPEN_LOOP),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_UPDATE_OPEN_LOOP,
+		bindBotHandler("BOTS_LOCAL_UPDATE_OPEN_LOOP", IPC_COMMANDS.BOTS_LOCAL_UPDATE_OPEN_LOOP),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LIST_DEFERRED_APPROVALS,
+		bindBotHandler("BOTS_LOCAL_LIST_DEFERRED_APPROVALS", IPC_COMMANDS.BOTS_LOCAL_LIST_DEFERRED_APPROVALS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_RESOLVE_DEFERRED_APPROVAL,
+		bindBotHandler("BOTS_LOCAL_RESOLVE_DEFERRED_APPROVAL", IPC_COMMANDS.BOTS_LOCAL_RESOLVE_DEFERRED_APPROVAL),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LIST_USAGE_RUNS,
+		bindBotHandler("BOTS_LOCAL_LIST_USAGE_RUNS", IPC_COMMANDS.BOTS_LOCAL_LIST_USAGE_RUNS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LIST_HUMAN_REQUESTS,
+		bindBotHandler("BOTS_LOCAL_LIST_HUMAN_REQUESTS", IPC_COMMANDS.BOTS_LOCAL_LIST_HUMAN_REQUESTS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_FULFILL_HUMAN_REQUEST,
+		bindBotHandler("BOTS_LOCAL_FULFILL_HUMAN_REQUEST", IPC_COMMANDS.BOTS_LOCAL_FULFILL_HUMAN_REQUEST),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_DECLINE_HUMAN_REQUEST,
+		bindBotHandler("BOTS_LOCAL_DECLINE_HUMAN_REQUEST", IPC_COMMANDS.BOTS_LOCAL_DECLINE_HUMAN_REQUEST),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LIST_VAULT_SECRETS,
+		bindBotHandler("BOTS_LOCAL_LIST_VAULT_SECRETS", IPC_COMMANDS.BOTS_LOCAL_LIST_VAULT_SECRETS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_SET_VAULT_SECRET,
+		bindBotHandler("BOTS_LOCAL_SET_VAULT_SECRET", IPC_COMMANDS.BOTS_LOCAL_SET_VAULT_SECRET),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_DELETE_VAULT_SECRET,
+		bindBotHandler("BOTS_LOCAL_DELETE_VAULT_SECRET", IPC_COMMANDS.BOTS_LOCAL_DELETE_VAULT_SECRET),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LIST_BRAIN_FILES,
+		bindBotHandler("BOTS_LOCAL_LIST_BRAIN_FILES", IPC_COMMANDS.BOTS_LOCAL_LIST_BRAIN_FILES),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_READ_BRAIN_FILE,
+		bindBotHandler("BOTS_LOCAL_READ_BRAIN_FILE", IPC_COMMANDS.BOTS_LOCAL_READ_BRAIN_FILE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_WRITE_BRAIN_FILE,
+		bindBotHandler("BOTS_LOCAL_WRITE_BRAIN_FILE", IPC_COMMANDS.BOTS_LOCAL_WRITE_BRAIN_FILE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LIST_BRAIN_COMMITS,
+		bindBotHandler("BOTS_LOCAL_LIST_BRAIN_COMMITS", IPC_COMMANDS.BOTS_LOCAL_LIST_BRAIN_COMMITS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_DIFF_BRAIN_COMMIT,
+		bindBotHandler("BOTS_LOCAL_DIFF_BRAIN_COMMIT", IPC_COMMANDS.BOTS_LOCAL_DIFF_BRAIN_COMMIT),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_REVERT_BRAIN_COMMIT,
+		bindBotHandler("BOTS_LOCAL_REVERT_BRAIN_COMMIT", IPC_COMMANDS.BOTS_LOCAL_REVERT_BRAIN_COMMIT),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_GET_EXECUTIVE_SETTINGS,
+		bindBotHandler("BOTS_LOCAL_GET_EXECUTIVE_SETTINGS", IPC_COMMANDS.BOTS_LOCAL_GET_EXECUTIVE_SETTINGS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_UPDATE_EXECUTIVE_SETTINGS,
+		bindBotHandler("BOTS_LOCAL_UPDATE_EXECUTIVE_SETTINGS", IPC_COMMANDS.BOTS_LOCAL_UPDATE_EXECUTIVE_SETTINGS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_GET_ACTIVITY_HEALTH,
+		bindBotHandler("BOTS_LOCAL_GET_ACTIVITY_HEALTH", IPC_COMMANDS.BOTS_LOCAL_GET_ACTIVITY_HEALTH),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_GET_AUTONOMY_SNAPSHOT,
-		async (_event, options?: { botId?: string; forceRefresh?: boolean }) =>
-			(await requireLocalBots()).getAutonomySnapshot(options),
+		bindBotHandler("BOTS_LOCAL_GET_AUTONOMY_SNAPSHOT", IPC_COMMANDS.BOTS_LOCAL_GET_AUTONOMY_SNAPSHOT),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_QUERY_ACTIVITY_DIGEST, async (_event, options) =>
-		(await requireLocalBots()).queryActivityDigest(options),
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_QUERY_ACTIVITY_DIGEST,
+		bindBotHandler("BOTS_LOCAL_QUERY_ACTIVITY_DIGEST", IPC_COMMANDS.BOTS_LOCAL_QUERY_ACTIVITY_DIGEST),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_TEST_MESSAGING_CHANNEL, async (_event, config) =>
-		(await requireLocalBots()).testMessagingChannel(config),
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_TEST_MESSAGING_CHANNEL,
+		bindBotHandler("BOTS_LOCAL_TEST_MESSAGING_CHANNEL", IPC_COMMANDS.BOTS_LOCAL_TEST_MESSAGING_CHANNEL),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_GET_CHANNEL_STATUSES, async () =>
-		(await requireLocalBots()).getChannelStatuses(),
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_GET_CHANNEL_STATUSES,
+		bindBotHandler("BOTS_LOCAL_GET_CHANNEL_STATUSES", IPC_COMMANDS.BOTS_LOCAL_GET_CHANNEL_STATUSES),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_LIST_COMPANION_NODES, async () =>
-		(await requireLocalBots()).listCompanionNodes(),
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_LIST_COMPANION_NODES,
+		bindBotHandler("BOTS_LOCAL_LIST_COMPANION_NODES", IPC_COMMANDS.BOTS_LOCAL_LIST_COMPANION_NODES),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_GET_COMPANION_STATUS, async () =>
-		(await requireLocalBots()).getCompanionStatus(),
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_GET_COMPANION_STATUS,
+		bindBotHandler("BOTS_LOCAL_GET_COMPANION_STATUS", IPC_COMMANDS.BOTS_LOCAL_GET_COMPANION_STATUS),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CONNECT_COMPANION_BRIDGE, async (_event, config) =>
-		(await requireLocalBots()).connectCompanionBridge(config),
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_CONNECT_COMPANION_BRIDGE,
+		bindBotHandler("BOTS_LOCAL_CONNECT_COMPANION_BRIDGE", IPC_COMMANDS.BOTS_LOCAL_CONNECT_COMPANION_BRIDGE),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_SYNC_COMPANION_NOW, async () =>
-		(await requireLocalBots()).syncCompanionNow(),
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_SYNC_COMPANION_NOW,
+		bindBotHandler("BOTS_LOCAL_SYNC_COMPANION_NOW", IPC_COMMANDS.BOTS_LOCAL_SYNC_COMPANION_NOW),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_TRIGGER_BACKGROUND_TRACK,
-		async (_event, botId: string, track: "heartbeat" | "sleep_dream" | "proactive_exec" | "weekly_evolution") =>
-			(await requireLocalBots()).triggerBackgroundTrack(botId, track),
+		bindBotHandler("BOTS_LOCAL_TRIGGER_BACKGROUND_TRACK", IPC_COMMANDS.BOTS_LOCAL_TRIGGER_BACKGROUND_TRACK),
 	);
-	ipcMain.handle(IPC_COMMANDS.BOTS_DOCKER_STATUS, async () => {
-		const docker = await resolveLocalDocker();
-		return docker
-			? docker.getStatus()
-			: {
-					available: false,
-					running: false,
-					runtime: null,
-					hostUrl: null,
-					pairingCode: null,
-					imageReady: false,
-					error: "Docker manager unavailable.",
-				};
-	});
-	ipcMain.handle(IPC_COMMANDS.BOTS_DOCKER_START, async () => {
-		const docker = await resolveLocalDocker();
-		if (!docker) throw new Error("Docker manager unavailable.");
-		return docker.start();
-	});
-	ipcMain.handle(IPC_COMMANDS.BOTS_DOCKER_STOP, async () => {
-		const docker = await resolveLocalDocker();
-		if (!docker) throw new Error("Docker manager unavailable.");
-		return docker.stop();
-	});
-	ipcMain.handle(IPC_COMMANDS.BOTS_REMOTE_PREFLIGHT, async (_event, request) => {
-		const deployer = await resolveRemoteDeployer();
-		if (!deployer) throw new Error("Remote SSH deployer is unavailable.");
-		return await deployer.preflight(request);
-	});
-	ipcMain.handle(IPC_COMMANDS.BOTS_REMOTE_DEPLOY, async (_event, request) => {
-		const deployer = await resolveRemoteDeployer();
-		if (!deployer) throw new Error("Remote SSH deployer is unavailable.");
-		const result = await deployer.deploy(request);
-		if (result.exposureMode === "direct") {
-			await deps.ensurePrivateProxyBypass?.();
+
+	// Docker & Remote Deployment
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_DOCKER_STATUS,
+		bindBotHandler("BOTS_DOCKER_STATUS", IPC_COMMANDS.BOTS_DOCKER_STATUS),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_DOCKER_START, bindBotHandler("BOTS_DOCKER_START", IPC_COMMANDS.BOTS_DOCKER_START));
+	ipcMain.handle(IPC_COMMANDS.BOTS_DOCKER_STOP, bindBotHandler("BOTS_DOCKER_STOP", IPC_COMMANDS.BOTS_DOCKER_STOP));
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_REMOTE_PREFLIGHT,
+		bindBotHandler("BOTS_REMOTE_PREFLIGHT", IPC_COMMANDS.BOTS_REMOTE_PREFLIGHT),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_REMOTE_DEPLOY,
+		bindBotHandler("BOTS_REMOTE_DEPLOY", IPC_COMMANDS.BOTS_REMOTE_DEPLOY),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_REMOTE_DEPLOY_CANCEL,
+		bindBotHandler("BOTS_REMOTE_DEPLOY_CANCEL", IPC_COMMANDS.BOTS_REMOTE_DEPLOY_CANCEL),
+	);
+
+	for (const key of Object.keys(BOT_IPC_CONTRACT.commands)) {
+		if (!registeredBotCommands.has(key)) {
+			throw new Error(`Unregistered BOT_IPC_CONTRACT command in main IPC: ${key}`);
 		}
-		return result;
-	});
-	ipcMain.handle(IPC_COMMANDS.BOTS_REMOTE_DEPLOY_CANCEL, () => {
-		const deployer = deps.getRemoteDeployer ? deps.getRemoteDeployer() : (deps.remoteDeployer ?? null);
-		deployer?.cancel();
-	});
+	}
 
 	// Track last applied progress aggregate so redundant pushes don't churn OS dock/taskbar APIs.
 	let lastAppliedProgress: RunProgressState | null = null;
@@ -2485,10 +2981,16 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			});
 			notification.on("click", () => {
 				const targetWin =
-					(senderWin && !senderWin.isDestroyed() && !isQuickLauncherWindow(senderWin) ? senderWin : null) ??
+					(senderWin &&
+					!senderWin.isDestroyed() &&
+					!isQuickLauncherWindow(senderWin) &&
+					!isScreenAskWindow(senderWin)
+						? senderWin
+						: null) ??
 					windowManager.getTargetWindow() ??
 					BrowserWindow.getAllWindows().find(
-						win => !win.isDestroyed() && !isQuickLauncherWindow(win) && win.isFocusable(),
+						win =>
+							!win.isDestroyed() && !isQuickLauncherWindow(win) && !isScreenAskWindow(win) && win.isFocusable(),
 					) ??
 					null;
 				if (!targetWin || targetWin.isDestroyed()) return;
@@ -2546,10 +3048,10 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 				}
 			}
 		}
-		// Saved shortcuts: menu accelerators and the system-wide show/hide shortcut
+		// Saved shortcuts: menu accelerators and system-wide global shortcuts
 		// follow at once, and every other window re-reads its keymap.
 		if (payload.key === KEYMAP_OVERRIDES_PREF || payload.key === KEYMAP_DISABLED_PREF) {
-			applyWindowToggle();
+			applyGlobalShortcuts();
 			createMenu(windowManager, deps.spawnWindow, deps.browserHost);
 			// Not the saving window: it already holds the newer state, and a reload
 			// racing its next save would flash the older one back.
@@ -2700,7 +3202,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			}
 		}
 		if (KEYMAP_OVERRIDES_PREF in result.appliedGuiPrefs || KEYMAP_DISABLED_PREF in result.appliedGuiPrefs) {
-			applyWindowToggle();
+			applyGlobalShortcuts();
 			if (!menuRebuilt) createMenu(windowManager, deps.spawnWindow, deps.browserHost);
 			for (const window of BrowserWindow.getAllWindows()) {
 				if (!window.isDestroyed() && !window.webContents.isDestroyed()) {

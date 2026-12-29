@@ -156,12 +156,13 @@ class FakeSupervisor {
 		if (this.connectError) throw this.connectError;
 		this.routineTokens.push(routineToken);
 		let sessionSeq = 1;
+		let currentSessionFile = `/data/.omp/agent/sessions/${bot.id}-s${sessionSeq}.jsonl`;
 		const session: FakeExecSession = {
 			botId: bot.id,
 			sent: [],
 			closed: false,
 			send: (frame: object) => {
-				const prompt = frame as PromptFrame;
+				const prompt = frame as PromptFrame & { sessionPath?: string };
 				session.sent.push(prompt);
 				this.sent.push({ botId: bot.id, frame: prompt });
 				if (prompt.type === "abort") {
@@ -188,11 +189,13 @@ class FakeSupervisor {
 						prompt.type === "set_model") &&
 					prompt.id
 				) {
-					if (prompt.type === "new_session") sessionSeq += 1;
-					const data =
-						prompt.type === "get_state"
-							? { sessionFile: `/data/.omp/agent/sessions/${bot.id}-s${sessionSeq}.jsonl` }
-							: {};
+					if (prompt.type === "new_session") {
+						sessionSeq += 1;
+						currentSessionFile = `/data/.omp/agent/sessions/${bot.id}-s${sessionSeq}.jsonl`;
+					} else if (prompt.type === "switch_session" && typeof prompt.sessionPath === "string") {
+						currentSessionFile = prompt.sessionPath;
+					}
+					const data = prompt.type === "get_state" ? { sessionFile: currentSessionFile } : {};
 					queueMicrotask(() => onMessage({ type: "response", id: prompt.id, success: true, data }));
 					return;
 				}
@@ -3113,8 +3116,16 @@ describe("BotRuntime", () => {
 		await waitFor(() => store.getRun(dm2.id)?.state === "succeeded");
 
 		expect(droppedOnce).toBe(true);
-		// Must NOT have blindly called new_session or wiped the persisted DM session path.
+		// Must NOT have blindly called new_session or wiped the persisted DM session path,
+		// and the reconnected retry session MUST explicitly switch_session back to persistedDmFile.
 		expect(supervisor.sent.filter(s => s.frame.type === "new_session")).toHaveLength(newSessionCountBefore);
+		const retrySession = supervisor.sessions.at(-1)!;
+		expect(retrySession).not.toBe(existingSess);
+		expect(
+			retrySession.sent.some(
+				f => f.type === "switch_session" && (f as { sessionPath?: string }).sessionPath === persistedDmFile,
+			),
+		).toBe(true);
 		expect(store.getSetting(`session_file:${bot.id}:chat`)).toBe(persistedDmFile);
 	});
 
@@ -3161,5 +3172,653 @@ describe("BotRuntime", () => {
 		);
 		expect(store.listTargetSummaries()[`bot:${bot.id}`]?.lastPreview).not.toContain("Scheduled Routine");
 		expect(store.searchMessages("RemoteLegacyMarker882")).toEqual([]);
+	});
+
+	test("prevents post-restart routine hijack on DM, routine-first, compact, and aside; filters background noise; preserves model & legacy DM-only bots; and hardens Shadow Advisor switch_leaf rewind", async () => {
+		const { store, runtime, supervisor, emitted } = await fixture({ maxRunRetries: 0 });
+		store.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = store.createBot({ name: "Chief", isMain: true, model: "anthropic/claude-sonnet-4" });
+
+		// Simulate a legacy supervisor that opens new sessions on whatever latest routine `.jsonl` existed on disk!
+		let latestRoutineFile = "/data/.omp/agent/sessions/stale-routine-initial.jsonl";
+		let sessionSeqGlobal = 0;
+		const promptByFile: Array<{ file: string; message: string }> = [];
+		const switchSessionCalls: Array<{ sessionPath?: string; provider?: string; modelId?: string }> = [];
+		const openSessionCalls: Array<{ sessionDir?: string; provider?: string; modelId?: string }> = [];
+		const switchLeafCalls: Array<{ entryId: string; summarize?: boolean }> = [];
+		const advisorQuestions: string[] = [];
+		let treeActiveLeafId: string | null = null;
+		let pass1CompletedLeafId: string | null = null;
+		let advisorAction: "silent" | "expand" = "silent";
+		let emitPass1ToolCall = false;
+		let pass1ToolEmitted = false;
+		let legacyLoadedMessages = 0;
+		let cancelNextSwitchSession = false;
+		let returnEmptyPass2 = false;
+		let holdNextPass1Gate: PromiseWithResolvers<void> | null = null;
+
+		const origConnect = supervisor.connectExec.bind(supervisor);
+		supervisor.connectExec = async (bot, _routineToken, onMessage, onClose) => {
+			if (bot.id !== chief.id && !bot.id.startsWith("legacy-"))
+				return origConnect(bot, _routineToken, onMessage, onClose);
+			let activeFile = bot.id.startsWith("legacy-")
+				? `/data/.omp/agent/sessions/${bot.id}-blank-0.jsonl`
+				: latestRoutineFile;
+			let activeTreeLeaf: string | null = null;
+			const sess: FakeExecSession = {
+				botId: bot.id,
+				sent: [],
+				closed: false,
+				send: (frame: object) => {
+					const rec = frame as PromptFrame & {
+						sessionPath?: string;
+						sessionDir?: string;
+						provider?: string;
+						modelId?: string;
+						entryId?: string;
+						summarize?: boolean;
+						question?: string;
+					};
+					sess.sent.push(rec);
+					supervisor.sent.push({ botId: bot.id, frame: rec });
+					if (rec.type === "get_state" && rec.id) {
+						queueMicrotask(() =>
+							onMessage({
+								type: "response",
+								id: rec.id,
+								success: true,
+								data: { sessionFile: activeFile, messageCount: legacyLoadedMessages },
+							}),
+						);
+						return;
+					}
+					if (rec.type === "open_session" && rec.id) {
+						openSessionCalls.push({
+							sessionDir: rec.sessionDir,
+							provider: rec.provider,
+							modelId: rec.modelId,
+						});
+						activeFile = `/data/.omp/agent/sessions/${bot.id}-legacy-dm.jsonl`;
+						queueMicrotask(() =>
+							onMessage({
+								type: "response",
+								id: rec.id,
+								success: true,
+								data: { cancelled: false, sessionFile: activeFile },
+							}),
+						);
+						return;
+					}
+					if (rec.type === "new_session" && rec.id) {
+						sessionSeqGlobal += 1;
+						activeFile = `/data/.omp/agent/sessions/${bot.id}-clean-${sessionSeqGlobal}.jsonl`;
+						legacyLoadedMessages = 0;
+						queueMicrotask(() =>
+							onMessage({ type: "response", id: rec.id, success: true, data: { cancelled: false } }),
+						);
+						return;
+					}
+					if (rec.type === "switch_session" && rec.id) {
+						switchSessionCalls.push({
+							sessionPath: rec.sessionPath,
+							provider: rec.provider,
+							modelId: rec.modelId,
+						});
+						if (cancelNextSwitchSession) {
+							cancelNextSwitchSession = false;
+							queueMicrotask(() =>
+								onMessage({ type: "response", id: rec.id, success: true, data: { cancelled: true } }),
+							);
+							return;
+						}
+						if (typeof rec.sessionPath === "string") activeFile = rec.sessionPath;
+						legacyLoadedMessages = 2;
+						queueMicrotask(() =>
+							onMessage({ type: "response", id: rec.id, success: true, data: { cancelled: false } }),
+						);
+						return;
+					}
+					if (rec.type === "steer" && rec.id) {
+						queueMicrotask(() => onMessage({ type: "response", id: rec.id, success: true, data: {} }));
+						return;
+					}
+					if (rec.type === "compact" && rec.id) {
+						queueMicrotask(() =>
+							onMessage({ type: "response", id: rec.id, success: true, data: { sessionFile: activeFile } }),
+						);
+						return;
+					}
+					if (rec.type === "get_session_tree" && rec.id) {
+						const leaf = activeTreeLeaf ?? treeActiveLeafId;
+						queueMicrotask(() =>
+							onMessage({
+								type: "response",
+								id: rec.id,
+								success: true,
+								data: leaf
+									? {
+											activeLeafId: leaf,
+											tree: [{ entryId: leaf, parentId: null, role: "assistant" }],
+										}
+									: { activeLeafId: null, tree: [] },
+							}),
+						);
+						return;
+					}
+					if (rec.type === "switch_leaf" && rec.id) {
+						switchLeafCalls.push({ entryId: String(rec.entryId ?? ""), summarize: rec.summarize });
+						activeTreeLeaf = null;
+						queueMicrotask(() =>
+							onMessage({
+								type: "response",
+								id: rec.id,
+								success: true,
+								data: { cancelled: false, activeLeafId: rec.entryId },
+							}),
+						);
+						return;
+					}
+					if (rec.type === "btw" && rec.id) {
+						const isAdvisor = typeof rec.question === "string" && rec.question.includes("SHADOW ADVISOR");
+						if (isAdvisor && typeof rec.question === "string") advisorQuestions.push(rec.question);
+						const recId = `btw-${++sessionSeqGlobal}`;
+						const answer = isAdvisor
+							? advisorAction === "expand"
+								? JSON.stringify({
+										action: "expand",
+										scopeAssessment: "too_narrow",
+										summary: "Add failure-mode checks",
+										guidance: "Include concrete fallback checks for DNS leaks.",
+										topicKey: "dns-leak-check",
+									})
+								: JSON.stringify({
+										action: "silent",
+										scopeAssessment: "well_scoped",
+										summary: "",
+										guidance: "",
+										topicKey: null,
+									})
+							: `aside-from:${activeFile}`;
+						queueMicrotask(() => {
+							onMessage({
+								type: "response",
+								id: rec.id,
+								success: true,
+								data: { record: { id: recId, status: "running", answer: "" } },
+							});
+							queueMicrotask(() => {
+								onMessage({
+									type: "btw_record",
+									record: { id: recId, status: "complete", answer },
+								});
+							});
+						});
+						return;
+					}
+					if ((rec.type === "get_session_stats" || rec.type === "set_thinking_level") && rec.id) {
+						queueMicrotask(() => onMessage({ type: "response", id: rec.id, success: true, data: {} }));
+						return;
+					}
+					if (rec.type === "prompt" && rec.message) {
+						promptByFile.push({ file: activeFile, message: rec.message });
+						const isRoutinePrompt = rec.message.includes("[Scheduled Routine:");
+						const isRefinePass = rec.message.includes("INTERNAL BEHIND-THE-SCENES REFINEMENT NOTE");
+						if (isRoutinePrompt) {
+							latestRoutineFile = activeFile;
+						}
+						const finishPrompt = () => {
+							if (isRoutinePrompt) {
+								for (let idx = 1; idx <= 3; idx++) {
+									onMessage({
+										type: "tool_execution_start",
+										toolCallId: `rt-${sessionSeqGlobal}-${idx}`,
+										toolName: `patrol_tool_${idx}`,
+										args: {},
+									});
+									onMessage({
+										type: "tool_execution_end",
+										toolCallId: `rt-${sessionSeqGlobal}-${idx}`,
+										toolName: `patrol_tool_${idx}`,
+										isError: false,
+										result: { content: [{ type: "text", text: "ok" }] },
+									});
+								}
+							} else if (emitPass1ToolCall && !pass1ToolEmitted) {
+								pass1ToolEmitted = true;
+								onMessage({
+									type: "tool_execution_start",
+									toolCallId: "dm-tool-1",
+									toolName: "read",
+									args: { path: "vpn.conf" },
+								});
+								onMessage({
+									type: "tool_execution_end",
+									toolCallId: "dm-tool-1",
+									toolName: "read",
+									isError: false,
+									result: { content: [{ type: "text", text: "proxy=127.0.0.1:7890" }] },
+								});
+							}
+							if (!isRefinePass && pass1CompletedLeafId) {
+								activeTreeLeaf = pass1CompletedLeafId;
+							}
+							const replyText =
+								isRefinePass && returnEmptyPass2
+									? ""
+									: isRefinePass
+										? "Upgraded DeepSeek VPN guide with DNS leak fallback checks."
+										: isRoutinePrompt
+											? "Patrol completed across fraud-radar and oh-my-pi with zero urgent alerts."
+											: "Configured DeepSeek VPN routing cleanly on your local proxy gateway.";
+							if (replyText) {
+								onMessage({
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: replyText }] },
+								});
+							}
+							onMessage({ type: "prompt_result", id: rec.id, status: "completed", sessionSettled: true });
+						};
+						if (!isRefinePass && holdNextPass1Gate) {
+							const gate = holdNextPass1Gate;
+							holdNextPass1Gate = null;
+							void gate.promise.then(finishPrompt);
+						} else {
+							queueMicrotask(finishPrompt);
+						}
+					}
+				},
+				close: () => {
+					if (sess.closed) return;
+					sess.closed = true;
+					onClose();
+				},
+				emit: frame => onMessage(frame),
+			};
+			supervisor.sessions.push(sess);
+			queueMicrotask(() => sess.emit({ type: "ready" }));
+			return sess;
+		};
+
+		// 1) Brand-new bot with NO session_file:chat yet where legacy supervisor loaded messageCount > 0:
+		//    must call new_session instead of inheriting the stale routine transcript!
+		legacyLoadedMessages = 4;
+		const dm1 = await runtime.sendMessage(chief.id, "帮我配置一下 DeepSeek VPN");
+		await waitFor(() => store.getRun(dm1.id)?.state === "succeeded");
+		const dmSessionFileRaw = store.getSetting(`session_file:${chief.id}:chat`);
+		expect(dmSessionFileRaw).toBeTruthy();
+		const dmSessionFile = dmSessionFileRaw!;
+		expect(dmSessionFile).not.toBe("/data/.omp/agent/sessions/stale-routine-initial.jsonl");
+		expect(promptByFile.at(-1)?.file).toBe(dmSessionFile);
+
+		// 1b) Pre-upgrade DM-only remote bot (existing completed DM reply, zero routines/groups/threads, no session_file):
+		//     one-time open_session adopts its pre-upgrade DM history and persists session_file:<botId>:chat!
+		const legacyBot = store.createBot({ name: "LegacyDmOnly", model: "openai/gpt-5" });
+		// Give it a deterministic id check via direct store run+message (non-legacy prefix test uses connectExec filter)
+		const legacyBot2 = { ...legacyBot };
+		const oldRun = store.createRun(legacyBot2.id, "message");
+		store.updateRun(oldRun.id, { state: "succeeded", startedAt: Date.now() - 10_000, endedAt: Date.now() - 5_000 });
+		store.addMessage(legacyBot2.id, "user", "Pre-upgrade question", oldRun.id, { source: "chat" });
+		store.addMessage(legacyBot2.id, "assistant", "Pre-upgrade answer", oldRun.id, { source: "chat" });
+		expect(store.isPureLegacyDmBot(legacyBot2.id)).toBe(true);
+		expect(store.isPureLegacyDmBot(chief.id)).toBe(false);
+		// Verify legacy DM adoption via open_session on upgraded supervisor (initMsgCount === 0):
+		const origFilterConnect = supervisor.connectExec;
+		supervisor.connectExec = async (bot, routineToken, onMessage, onClose) => {
+			if (bot.id === legacyBot2.id) {
+				return origFilterConnect({ id: `legacy-${bot.id}` }, routineToken, onMessage, onClose);
+			}
+			return origFilterConnect(bot, routineToken, onMessage, onClose);
+		};
+		legacyLoadedMessages = 0;
+		const legacyTurn = await runtime.sendMessage(legacyBot2.id, "Follow-up after upgrade");
+		await waitFor(() => store.getRun(legacyTurn.id)?.state === "succeeded");
+		expect(
+			openSessionCalls.some(
+				c => c.sessionDir === "/data/.omp/agent/sessions" && c.provider === "openai" && c.modelId === "gpt-5",
+			),
+		).toBe(true);
+		expect(store.getSetting(`session_file:${legacyBot2.id}:chat`)).toContain("-legacy-dm.jsonl");
+		expect(store.isPureLegacyDmBot(legacyBot2.id)).toBe(false);
+		supervisor.connectExec = origFilterConnect;
+
+		// 2) Run a routine with 3 tool calls -> updates latestRoutineFile, MUST NOT create auto-extract memory!
+		const routine = store.createRoutine(
+			{
+				botId: chief.id,
+				name: "Fraud Patrol",
+				prompt: "Inspect fraud-radar and oh-my-pi gui",
+				schedule: { kind: "interval", everyMs: 600_000, anchor: Date.now() },
+			},
+			Date.now() + 600_000,
+		);
+		const r1 = await runtime.runRoutine(routine);
+		await waitFor(() => store.getRun(r1.id)?.state === "succeeded");
+		expect(latestRoutineFile).not.toBe(dmSessionFile);
+		expect(store.listMemories({ scope: "bot", scopeId: chief.id }).filter(m => m.author === "auto-extract")).toEqual(
+			[],
+		);
+
+		// Seed a recent briefing + an auto-extract memory + an explicit user memory to test P1-3 filtering!
+		store.createBriefing({
+			botId: chief.id,
+			tier: "digest",
+			title: "Morning Fraud Radar Digest",
+			summary: "3 minor alerts",
+			bodyMd: "RAW_BRIEFING_EXCERPT_DO_NOT_HIJACK_SHORT_DM",
+		});
+		store.addMemoryItem({
+			scope: "bot",
+			scopeId: chief.id,
+			content: "AUTO_EXTRACT_SENTINEL_SCRIPT_NOISE_999",
+			kind: "procedure",
+			pinned: false,
+			author: "auto-extract",
+		});
+		store.addMemoryItem({
+			scope: "bot",
+			scopeId: chief.id,
+			content: "EXPLICIT_USER_PREFERENCE_KEEP_ME_777",
+			kind: "preference",
+			pinned: false,
+			author: "user",
+		});
+
+		// 3) Simulate 10m idle eviction / session close! New session starts on latestRoutineFile (simulating legacy --continue).
+		//    Run Routine2 FIRST after reconnect -> MUST NOT overwrite session_file:chat with latestRoutineFile!
+		const latestChiefSession = () => supervisor.sessions.filter(s => s.botId === chief.id).at(-1)!;
+		latestChiefSession().close();
+		const r2 = await runtime.runRoutine(routine);
+		await waitFor(() => store.getRun(r2.id)?.state === "succeeded");
+		expect(store.getSetting(`session_file:${chief.id}:chat`)).toBe(dmSessionFile);
+
+		// 4) Close session again, then send short DM follow-up "你弄一下吧" ->
+		//    MUST switch_session(dmSessionFile) WITH provider/modelId from bot.model (P0-4),
+		//    include grounding-rule, and omit raw briefing excerpt!
+		switchSessionCalls.length = 0;
+		latestChiefSession().close();
+		const dm2 = await runtime.sendMessage(chief.id, "你弄一下吧");
+		await waitFor(() => store.getRun(dm2.id)?.state === "succeeded");
+		const dm2Sent = promptByFile.at(-1)!;
+		expect(dm2Sent.file).toBe(dmSessionFile);
+		expect(switchSessionCalls.at(-1)).toEqual({
+			sessionPath: dmSessionFile,
+			provider: "anthropic",
+			modelId: "claude-sonnet-4",
+		});
+		expect(store.getSetting(`session_file:${chief.id}:chat`)).toBe(dmSessionFile);
+		expect(dm2Sent.message).toContain("grounding-rule:");
+		expect(dm2Sent.message).toContain("Morning Fraud Radar Digest");
+		expect(dm2Sent.message).not.toContain("RAW_BRIEFING_EXCERPT_DO_NOT_HIJACK_SHORT_DM");
+
+		// Add auto-extract + explicit user memory while session is warm -> next DM turn filters auto-extract
+		// from unprompted Recent Memory Updates while preserving explicit user memories!
+		store.addMemoryItem({
+			scope: "bot",
+			scopeId: chief.id,
+			content: "AUTO_EXTRACT_SENTINEL_WARM_NOISE_999",
+			kind: "procedure",
+			pinned: false,
+			author: "auto-extract",
+		});
+		store.addMemoryItem({
+			scope: "bot",
+			scopeId: chief.id,
+			content: "EXPLICIT_USER_PREFERENCE_KEEP_ME_777",
+			kind: "preference",
+			pinned: false,
+			author: "user",
+		});
+		const dm2Warm = await runtime.sendMessage(chief.id, "可以了?");
+		await waitFor(() => store.getRun(dm2Warm.id)?.state === "succeeded");
+		expect(promptByFile.at(-1)!.message).not.toContain("AUTO_EXTRACT_SENTINEL_WARM_NOISE_999");
+		expect(promptByFile.at(-1)!.message).toContain("EXPLICIT_USER_PREFERENCE_KEEP_ME_777");
+
+		// 4b) P0-2: Core switch_session returning { success: true, data: { cancelled: true } } MUST NOT reuse previous scope!
+		latestChiefSession().close();
+		cancelNextSwitchSession = true;
+		const dmCancelled = await runtime.sendMessage(chief.id, "check after cancelled switch");
+		await waitFor(() => store.getRun(dmCancelled.id)?.state === "succeeded");
+		const newDmAfterCancel = store.getSetting(`session_file:${chief.id}:chat`)!;
+		expect(newDmAfterCancel).not.toBe(latestRoutineFile);
+		expect(promptByFile.at(-1)?.file).toBe(newDmAfterCancel);
+		// Restore original dmSessionFile pointer for remaining assertions
+		store.setSetting(`session_file:${chief.id}:chat`, dmSessionFile!);
+
+		// 5) Close session again -> compactBotContext MUST restore dmSessionFile (with model) before compacting,
+		//    and P1-3: the very next pure-text DM turn MUST NOT call switch_leaf (never un-compacts the session!).
+		latestChiefSession().close();
+		const compactSnap = await runtime.compactBotContext(chief.id);
+		expect(compactSnap).not.toBeNull();
+		const compactSession = latestChiefSession();
+		expect(
+			compactSession.sent
+				.filter(f => f.type === "switch_session")
+				.map(f => ({ type: f.type, sessionPath: (f as { sessionPath?: string }).sessionPath })),
+		).toContainEqual({ type: "switch_session", sessionPath: dmSessionFile });
+		expect(store.getSetting(`session_file:${chief.id}:chat`)).toBe(dmSessionFile);
+
+		treeActiveLeafId = "asst-pre-compact-1";
+		advisorAction = "expand";
+		switchLeafCalls.length = 0;
+		const dmPostCompact = await runtime.sendMessage(
+			chief.id,
+			"How should we verify post-compaction VPN failover stability?",
+		);
+		await waitFor(() => store.getRun(dmPostCompact.id)?.state === "succeeded");
+		expect(switchLeafCalls).toEqual([]);
+
+		// 6) Close session again -> askBotAside MUST switch_session back to dmSessionFile before running btw!
+		advisorAction = "silent";
+		latestChiefSession().close();
+		const emittedBeforeAside = emitted.length;
+		runtime.askBotAside(chief.id, "What proxy port did we configure?");
+		await waitFor(() =>
+			emitted
+				.slice(emittedBeforeAside)
+				.some(e => e.type === "bot.aside.updated" && e.botId === chief.id && e.aside.status === "complete"),
+		);
+		const asideComplete = emitted
+			.slice(emittedBeforeAside)
+			.find(e => e.type === "bot.aside.updated" && e.botId === chief.id && e.aside.status === "complete");
+		expect(asideComplete?.type === "bot.aside.updated" && asideComplete.aside.answer).toBe(
+			`aside-from:${dmSessionFile}`,
+		);
+
+		// 7) Shadow Advisor clean rewind via switch_leaf on pure-text Pass 1 vs fallback when Pass 1 used tools,
+		//    Pass-2 empty fallback restoring Pass-1 leaf (P1-2), and mid-turn steer disabling rewind (P1-1)!
+		treeActiveLeafId = "asst-leaf-42";
+		pass1CompletedLeafId = "asst-pass1-leaf-43";
+		advisorAction = "expand";
+		emitPass1ToolCall = false;
+		switchLeafCalls.length = 0;
+		const dm3 = await runtime.sendMessage(
+			chief.id,
+			"How should we harden our DeepSeek VPN proxy failover and leak protection?",
+		);
+		await waitFor(() => store.getRun(dm3.id)?.state === "succeeded");
+		expect(switchLeafCalls).toEqual([{ entryId: "asst-leaf-42", summarize: false }]);
+		const dm3Pass2 = promptByFile.at(-1)!;
+		expect(dm3Pass2.message).toContain("How should we harden our DeepSeek VPN proxy failover");
+		expect(dm3Pass2.message).toContain("INTERNAL BEHIND-THE-SCENES REFINEMENT NOTE");
+		expect(dm3Pass2.message).toContain("DNS leaks");
+
+		// 7b) P1-2: Pass 2 returns empty text after switch_leaf(preTurnLeafId) -> MUST restore pass1CompletedLeafId!
+		switchLeafCalls.length = 0;
+		treeActiveLeafId = "asst-leaf-50";
+		pass1CompletedLeafId = "asst-pass1-leaf-51";
+		returnEmptyPass2 = true;
+		const dmEmptyPass2 = await runtime.sendMessage(
+			chief.id,
+			"Explain all DeepSeek VPN split-tunnel failover paths in full detail.",
+		);
+		await waitFor(() => store.getRun(dmEmptyPass2.id)?.state === "succeeded");
+		returnEmptyPass2 = false;
+		expect(switchLeafCalls).toEqual([
+			{ entryId: "asst-leaf-50", summarize: false },
+			{ entryId: "asst-pass1-leaf-51", summarize: false },
+		]);
+
+		// 7c) P1-1: Mid-turn steerActiveRun MUST disable switch_leaf rewind & feed steered intent to Shadow Advisor!
+		switchLeafCalls.length = 0;
+		advisorQuestions.length = 0;
+		treeActiveLeafId = "asst-leaf-60";
+		pass1CompletedLeafId = "asst-pass1-leaf-61";
+		const steerPass1Gate = Promise.withResolvers<void>();
+		holdNextPass1Gate = steerPass1Gate;
+		const dmSteer = await runtime.sendMessage(
+			chief.id,
+			"Design a resilient DeepSeek VPN proxy topology for macOS and Linux.",
+		);
+		await waitFor(() => promptByFile.at(-1)?.message.includes("Design a resilient DeepSeek VPN") ?? false);
+		await runtime.steerActiveRun(chief.id, "Also include WireGuard fallback requirements.");
+		steerPass1Gate.resolve();
+		await waitFor(() => store.getRun(dmSteer.id)?.state === "succeeded");
+		expect(switchLeafCalls).toEqual([]);
+		expect(advisorQuestions.some(q => q.includes("WireGuard fallback requirements"))).toBe(true);
+
+		// 7d) Pass 1 executes a tool -> MUST NOT call switch_leaf (preserves tool results) and uses refinement steer!
+		switchLeafCalls.length = 0;
+		emitPass1ToolCall = true;
+		pass1ToolEmitted = false;
+		const dm4 = await runtime.sendMessage(
+			chief.id,
+			"Verify vpn.conf proxy settings and outline all leak scenarios in detail.",
+		);
+		await waitFor(() => store.getRun(dm4.id)?.state === "succeeded");
+		expect(switchLeafCalls).toEqual([]);
+		const dm4Pass2 = promptByFile.at(-1)!;
+		expect(dm4Pass2.message).toContain("INTERNAL BEHIND-THE-SCENES REFINEMENT NOTE");
+		expect(dm4Pass2.message).not.toContain("Verify vpn.conf proxy settings");
+	});
+
+	test("Context Isolation P1 #6: adopts Windows legacy DM session path via path.win32.dirname and falls back when open_session rejects provider/modelId", async () => {
+		const store = new SqliteBotStore(":memory:");
+		const events = new BotEventBus();
+		const supervisor = new FakeSupervisor();
+		const runtime = new BotRuntime(store, supervisor as unknown as SupervisorClient, events, {
+			hostBackend: "native",
+			hostPlatform: "win32",
+		});
+		try {
+			const chief = store.ensureChiefBot();
+			store.updateBot(chief.id, { model: "anthropic/claude-sonnet-4-20250514" });
+			// Seed a completed legacy DM turn (no routines/groups/threads) so isPureLegacyDmBot(chief.id) === true
+			const priorDmRun = store.createRun(chief.id, "message");
+			store.updateRun(priorDmRun.id, {
+				state: "succeeded",
+				startedAt: Date.now() - 2_000,
+				endedAt: Date.now() - 1_000,
+			});
+			store.addMessage(chief.id, "user", "Pre-upgrade DM message", priorDmRun.id, { source: "chat" });
+			store.addMessage(chief.id, "assistant", "Pre-upgrade DM reply", priorDmRun.id, { source: "chat" });
+
+			const openSessionCalls: Array<Record<string, unknown>> = [];
+			const setModelCalls: Array<Record<string, unknown>> = [];
+			const winInitFile = "C:\\data\\sessions\\s1.jsonl";
+			const winAdoptedFile = "C:\\data\\sessions\\legacy-dm.jsonl";
+
+			supervisor.connectExec = async (_bot, _routineToken, onFrame) => {
+				const sent: PromptFrame[] = [];
+				const session: FakeExecSession = {
+					botId: chief.id,
+					sent,
+					closed: false,
+					emit(frame: unknown) {
+						onFrame(frame);
+					},
+					send(frame: object) {
+						const rec = frame as Record<string, unknown>;
+						sent.push(rec as PromptFrame);
+						const id = typeof rec.id === "string" ? rec.id : undefined;
+						if (rec.type === "get_state") {
+							queueMicrotask(() =>
+								onFrame({
+									type: "response",
+									id,
+									success: true,
+									data: { sessionFile: winInitFile, messageCount: 0 },
+								}),
+							);
+							return;
+						}
+						if (rec.type === "open_session") {
+							openSessionCalls.push(rec);
+							if ("provider" in rec || "modelId" in rec) {
+								queueMicrotask(() =>
+									onFrame({
+										type: "response",
+										id,
+										success: false,
+										error: "Unknown parameter: provider",
+									}),
+								);
+								return;
+							}
+							queueMicrotask(() =>
+								onFrame({
+									type: "response",
+									id,
+									success: true,
+									data: { sessionFile: winAdoptedFile },
+								}),
+							);
+							return;
+						}
+						if (rec.type === "set_model") {
+							setModelCalls.push(rec);
+							queueMicrotask(() => onFrame({ type: "response", id, success: true, data: {} }));
+							return;
+						}
+						if (rec.type === "get_session_stats") {
+							queueMicrotask(() =>
+								onFrame({ type: "response", id, success: true, data: { totalTokens: 0, cost: 0 } }),
+							);
+							return;
+						}
+						if (rec.type === "prompt") {
+							queueMicrotask(() => {
+								onFrame({ type: "response", id, success: true, data: {} });
+								onFrame({
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "Adopted Windows DM." }] },
+								});
+								onFrame({ type: "prompt_result", id, status: "completed" });
+								onFrame({ type: "session_settled" });
+							});
+							return;
+						}
+						if (id) {
+							queueMicrotask(() => onFrame({ type: "response", id, success: true, data: {} }));
+						}
+					},
+					close() {
+						this.closed = true;
+					},
+				};
+				queueMicrotask(() => onFrame({ type: "ready" }));
+				return session;
+			};
+
+			const run = await runtime.sendMessage(chief.id, "Continue legacy Windows DM");
+			await waitFor(() => store.getRun(run.id)?.state === "succeeded");
+
+			expect(openSessionCalls).toHaveLength(2);
+			expect(openSessionCalls[0]?.sessionDir).toBe("C:\\data\\sessions");
+			expect(openSessionCalls[0]?.provider).toBe("anthropic");
+			expect(openSessionCalls[0]?.modelId).toBe("claude-sonnet-4-20250514");
+			expect(openSessionCalls[1]?.sessionDir).toBe("C:\\data\\sessions");
+			expect("provider" in (openSessionCalls[1] ?? {})).toBe(false);
+			expect(setModelCalls).toContainEqual(
+				expect.objectContaining({
+					type: "set_model",
+					provider: "anthropic",
+					modelId: "claude-sonnet-4-20250514",
+				}),
+			);
+			expect(store.getSetting(`session_file:${chief.id}:chat`)).toBe(winAdoptedFile);
+		} finally {
+			await runtime.dispose();
+			store.close();
+		}
 	});
 });

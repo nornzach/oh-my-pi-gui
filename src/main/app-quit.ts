@@ -8,6 +8,7 @@ import { hasUnsavedFileDrafts } from "./file-draft-guard";
 import { getMainLanguage, mainT } from "./i18n";
 import { isQuickLauncherWindow } from "./quick-launcher";
 import { assessQuitRisk, type QuitRisk, quitNeedsConfirmation, type WindowTabFact } from "./quit-guard";
+import { isScreenAskWindow } from "./screen-ask";
 
 let approved = false;
 let asking = false;
@@ -28,16 +29,17 @@ export function isQuitting(): boolean {
  * Windows/Linux never strands the confirmation dialog parentless behind other apps.
  */
 function resolveDialogOwner(explicit?: BrowserWindow, preferDirtyDraftWindow = false): BrowserWindow | null {
+	const isAuxWindow = (win: BrowserWindow) => isQuickLauncherWindow(win) || isScreenAskWindow(win);
 	const liveWindows = BrowserWindow.getAllWindows().filter(
-		win => !win.isDestroyed() && !isQuickLauncherWindow(win) && win.isFocusable(),
+		win => !win.isDestroyed() && !isAuxWindow(win) && win.isFocusable(),
 	);
 	const focused = BrowserWindow.getFocusedWindow();
-	const usableFocused = focused && !focused.isDestroyed() && !isQuickLauncherWindow(focused) ? focused : null;
+	const usableFocused = focused && !focused.isDestroyed() && !isAuxWindow(focused) ? focused : null;
 	const dirtyOwner = preferDirtyDraftWindow
 		? (liveWindows.find(win => hasUnsavedFileDrafts(win.webContents.id)) ?? null)
 		: null;
 	const candidate =
-		(explicit && !explicit.isDestroyed() && !isQuickLauncherWindow(explicit) ? explicit : null) ??
+		(explicit && !explicit.isDestroyed() && !isAuxWindow(explicit) ? explicit : null) ??
 		dirtyOwner ??
 		usableFocused ??
 		liveWindows[0] ??

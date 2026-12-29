@@ -1,4 +1,4 @@
-import { Activity, Brain, CalendarClock, Minimize2, RotateCcw, Sparkles } from "lucide-react";
+import { Activity, Brain, CalendarClock, MessageCircleQuestion, Minimize2, RotateCcw, Sparkles } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -43,6 +43,7 @@ export function BotSlashPopover({
 	const t = useT();
 	const popoverRef = useRef<HTMLDivElement>(null);
 	const hostMode = useBotHostStore(s => s.hostMode);
+	const canAside = useBotHostStore(s => s.hostMode === "local" || s.hostCapabilities.includes("bot-aside"));
 	const connectionState = useBotHostStore(s => s.connectionState);
 	const [skills, setSkills] = useState<Array<{ name: string; description: string }>>([]);
 	const loadedScopeRef = useRef<string | null>(null);
@@ -109,6 +110,18 @@ export function BotSlashPopover({
 
 	const items = useMemo<BotSlashItem[]>(() => {
 		const builtins: BotSlashItem[] = [
+			...(scope === "bot" && canAside
+				? [
+						{
+							id: "btw",
+							command: "/btw",
+							label: "/btw",
+							description: t("bots.slash.btw"),
+							kind: "builtin" as const,
+							insertText: "/btw ",
+						},
+					]
+				: []),
 			...(scope === "bot"
 				? [
 						{
@@ -167,7 +180,7 @@ export function BotSlashPopover({
 		return all
 			.filter(item => item.command.toLowerCase().includes(needle) || item.description.toLowerCase().includes(needle))
 			.slice(0, 14);
-	}, [query, scope, skills, t]);
+	}, [canAside, query, scope, skills, t]);
 
 	const workspaceActive = useBotWorkspaceActive();
 	const visible = workspaceActive && open && items.length > 0;
@@ -211,6 +224,8 @@ export function BotSlashPopover({
 	const renderIcon = (item: BotSlashItem) => {
 		if (item.kind === "skill") return <Sparkles size={12} className="shrink-0 text-(--omp-accent)" />;
 		switch (item.id) {
+			case "btw":
+				return <MessageCircleQuestion size={12} className="shrink-0 text-(--omp-accent)" />;
 			case "reset":
 				return <RotateCcw size={12} className="shrink-0 text-(--omp-muted)" />;
 			case "memory":

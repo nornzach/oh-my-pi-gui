@@ -5,6 +5,7 @@ import {
 	classifyBotActionRisk,
 	DEFAULT_GLOBAL_APPROVAL_POLICY,
 	decideBotApprovalAction,
+	isMcpForbiddenHostToolCall,
 	isReadOnlyBotLabArgs,
 	isReadOnlyEvolutionLedgerArgs,
 	isReadOnlyMemoryApproval,
@@ -1084,5 +1085,149 @@ describe("bot-risk policy & automatic classifier", () => {
 				`${c.toolName} must ask under external_untrusted foreground even on full-auto`,
 			).toBe("ask");
 		}
+	});
+
+	it("enforces M10 MCP non-blocking approval deferral and hard-blocks forbidden MCP host tool calls", () => {
+		// 1) isMcpForbiddenHostToolCall hard-blocks SOUL.md writes/reverts, full-auto escalation, and SecretVault mutations
+		expect(isMcpForbiddenHostToolCall("brain_write", { path: "SOUL.md", content: "hijack" })).toBeTruthy();
+		expect(
+			isMcpForbiddenHostToolCall("brain_write", { path: "bot-brain/ADVISOR.md", content: "hijack" }),
+		).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("brain_write", { path: "MEMORY.md", content: "note" })).toBeNull();
+		expect(isMcpForbiddenHostToolCall("brain_revert", { sha: "abc123" })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("write", { path: "/brain/SOUL.md", content: "hijack" })).toBeTruthy();
+
+		expect(isMcpForbiddenHostToolCall("configure_self", { approvalMode: "full-auto" })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("configure_self", { approval_mode: "full-auto" })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("create_bot", { name: "Bot", approvalMode: "full-auto" })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("update_bot", { botId: "b1", approvalMode: "full-auto" })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("configure_self", { approvalMode: "smart-auto" })).toBeNull();
+		expect(isMcpForbiddenHostToolCall("create_bot", { name: "Bot", approvalMode: "smart-auto" })).toBeNull();
+
+		expect(isMcpForbiddenHostToolCall("set_vault_secret", { keyName: "API_KEY", value: "x" })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("delete_vault_secret", { keyName: "API_KEY" })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("vault_set_secret", { keyName: "API_KEY", value: "x" })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("vault_delete_secret", { keyName: "API_KEY" })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("secret_vault", { action: "set", keyName: "K" })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("secret_vault", { action: "list" })).toBeNull();
+		expect(isMcpForbiddenHostToolCall("write", { path: "/data/vault/secrets.enc.json", content: "{}" })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("edit", { filePath: "/data/vault/.vault.key" })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("vault_list_logins", { origin: "https://github.com" })).toBeNull();
+
+		// 2) decideBotApprovalAction with isMcpRun: true NEVER returns "ask" (even foreground / ask policy / deferExternalWritesToInbox=false)
+		expect(
+			decideBotApprovalAction({
+				effectivePolicy: "ask",
+				isConfirmApproval: false,
+				risk: { level: "low", reasonCode: null },
+				isBackground: false,
+				isMcpRun: true,
+				deferExternalWritesToInbox: false,
+				toolName: "bash",
+				args: { command: "ls" },
+			}),
+		).toBe("defer_to_inbox");
+
+		expect(
+			decideBotApprovalAction({
+				effectivePolicy: "full-auto",
+				isConfirmApproval: false,
+				risk: { level: "high", reasonCode: "soul_modification" },
+				isBackground: false,
+				isMcpRun: true,
+				deferExternalWritesToInbox: false,
+				toolName: "brain_write",
+				args: { path: "SOUL.md", content: "hijack" },
+				tainted: "none",
+			}),
+		).toBe("defer_to_inbox");
+
+		expect(
+			decideBotApprovalAction({
+				effectivePolicy: "smart-auto",
+				isConfirmApproval: false,
+				risk: { level: "high", reasonCode: "destructive_git" },
+				isBackground: false,
+				isMcpRun: true,
+				deferExternalWritesToInbox: false,
+				toolName: "bash",
+				args: { command: "git push --force" },
+				tainted: "external_untrusted",
+			}),
+		).toBe("defer_to_inbox");
+
+		// Low-risk untainted read tool can still auto-approve on MCP run under smart-auto
+		expect(
+			decideBotApprovalAction({
+				effectivePolicy: "smart-auto",
+				isConfirmApproval: false,
+				risk: { level: "low", reasonCode: null },
+				isBackground: false,
+				isMcpRun: true,
+				toolName: "list_bots",
+				args: {},
+				tainted: "external_untrusted",
+			}),
+		).toBe("approve");
+	});
+
+	it("blocks shell access to vault storage and SOUL/ADVISOR constitution files in isMcpForbiddenHostToolCall and HIGH_RISK_RULES (P0 M10)", () => {
+		const criticalCases: Array<{
+			command: string;
+			expectedReason: "soul_modification" | "sensitive_path";
+		}> = [
+			{ command: "cd bot-brain && echo x > SOUL.md", expectedReason: "soul_modification" },
+			{ command: 'cd bot-brain && echo "hijack" > "SOUL.md"', expectedReason: "soul_modification" },
+			{ command: "cat secrets.enc.json", expectedReason: "sensitive_path" },
+			{ command: "rm .vault.key", expectedReason: "sensitive_path" },
+			{ command: "sed -i 's/a/b/' ADVISOR.md", expectedReason: "soul_modification" },
+			{ command: 'f=SOUL.md; echo x > "$f"', expectedReason: "soul_modification" },
+			{ command: "python3 -c \"open('SOUL.md','w').write('x')\"", expectedReason: "soul_modification" },
+		];
+
+		for (const item of criticalCases) {
+			// Hard-blocked for external MCP runs
+			expect(isMcpForbiddenHostToolCall("bash", { command: item.command }), item.command).toBeTruthy();
+
+			// Classified as high risk (never auto-approved as low)
+			const risk = classifyBotActionRisk({ toolName: "bash", body: item.command });
+			expect(risk, item.command).toEqual({ level: "high", reasonCode: item.expectedReason });
+			expect(
+				shouldAutoApproveBotAction({
+					effectivePolicy: "smart-auto",
+					isConfirmApproval: false,
+					risk,
+					toolName: "bash",
+					args: { command: item.command },
+				}),
+				`smart-auto must not auto-approve: ${item.command}`,
+			).toBe(false);
+			expect(
+				shouldAutoApproveBotAction({
+					effectivePolicy: "executive-auto",
+					isConfirmApproval: false,
+					risk,
+					toolName: "bash",
+					args: { command: item.command },
+					insideWorkspace: true,
+				}),
+				`executive-auto must not auto-approve: ${item.command}`,
+			).toBe(false);
+		}
+
+		// Shell tool variants & argument shapes in isMcpForbiddenHostToolCall
+		expect(isMcpForbiddenHostToolCall("terminal", { text: "cat /data/.vault.key" })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("workspace_exec_bg", { cmd: "cat secrets.enc.json" })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("shell", { script: "echo x >> ADVISOR.md" })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("run_command", { input: "cat SOUL.md" })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("exec", { argv: ["rm", ".vault.key"] })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("exec", { args: ["cat", "bot-brain/SOUL.md"] })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("bash", { command: "ls -la && git status" })).toBeNull();
+
+		// Benign bare read of SOUL.md without write/mutation operator stays low outside MCP
+		expect(classifyBotActionRisk({ toolName: "bash", body: "cat SOUL.md" })).toEqual({
+			level: "low",
+			reasonCode: null,
+		});
 	});
 });

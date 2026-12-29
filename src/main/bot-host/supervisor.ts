@@ -2557,7 +2557,6 @@ async function startExec(
 		"/data/workspace",
 		"--session-dir",
 		"/data/.omp/agent/sessions",
-		"--continue",
 		"--approval-mode",
 		approvalMode,
 	];

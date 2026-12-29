@@ -42,18 +42,7 @@ function canonical(input: string): string {
 /** Electron accelerator spelling → the canonical chord the dialog promises.
  *  "CmdOrCtrl" is one chord: the dialog shows the ⌘ form for both platforms. */
 function acceleratorToChord(accelerator: string): string {
-	const parts = accelerator.split("+");
-	const key = (parts.pop() ?? "").toUpperCase();
-	const flags = { ctrl: false, alt: false, shift: false, meta: false };
-	for (const part of parts) {
-		const token = part.toLowerCase();
-		if (token === "ctrl" || token === "control") flags.ctrl = true;
-		else if (token === "alt" || token === "option") flags.alt = true;
-		else if (token === "shift") flags.shift = true;
-		else if (token === "cmd" || token === "command" || token === "cmdorctrl" || token === "commandorcontrol")
-			flags.meta = true;
-	}
-	return serializeChord({ ...flags, key });
+	return canonical(accelerator.replace(/\b(?:CmdOrCtrl|CommandOrControl)\b/gi, "Cmd"));
 }
 
 const NO_MODS = { ctrlKey: false, altKey: false, shiftKey: false, metaKey: false };

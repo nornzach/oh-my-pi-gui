@@ -10,7 +10,9 @@ import {
 	Copy,
 	Cpu,
 	Download,
+	KeyRound,
 	Link2,
+	Lock,
 	Pencil,
 	PlugZap,
 	Plus,
@@ -40,7 +42,12 @@ import {
 } from "../../../shared/bot-host-version";
 import type {
 	BotGlobalApprovalPolicy,
+	BotHostSafeModeInfo,
+	BotMcpGrantAction,
 	BotMigrationResult,
+	BotVaultSecretKind,
+	BotVaultSecretMeta,
+	CreateBotMcpGrantResult,
 	MessagingChannelConfig,
 	MessagingChannelKind,
 	RemoteHostBackend,
@@ -49,10 +56,15 @@ import type {
 } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
-import { type BotChannelStatusItem, type MessagingChannelTestInput, useBotHostStore } from "../../stores/bot-host";
+import {
+	type BotChannelStatusItem,
+	type MessagingChannelTestInput,
+	type SetVaultSecretMeta,
+	useBotHostStore,
+} from "../../stores/bot-host";
 import { Button, ConfirmDialog, Input, Modal, Spinner } from "../common";
 import { SwitchTrack } from "../common/SwitchTrack";
-import { BotActionError, botErrorMessage } from "./BotFeedback";
+import { BotActionError, BotSafeModeBanner, botErrorMessage } from "./BotFeedback";
 import { RemoteDeployModal } from "./RemoteDeployModal";
 
 export type HostSettingsIntent = "overview" | "add-remote" | "sync-local" | { editSshHostId: string };
@@ -64,6 +76,21 @@ export interface HostSettingsModalProps {
 }
 
 const CHANNEL_KINDS: readonly MessagingChannelKind[] = ["telegram", "feishu", "discord", "slack", "webhook"];
+
+const MCP_GRANT_ACTIONS: readonly BotMcpGrantAction[] = [
+	"read_status",
+	"chat",
+	"memory_read",
+	"routines_read",
+	"routines_trigger",
+];
+
+const VAULT_SECRET_KINDS: readonly { value: BotVaultSecretKind; label: string }[] = [
+	{ value: "login", label: "Login (Browser)" },
+	{ value: "api_key", label: "API Key" },
+	{ value: "totp", label: "TOTP / 2FA" },
+	{ value: "env", label: "Environment" },
+];
 
 interface MessagingChannelWriteConfig extends MessagingChannelConfig {
 	botToken?: string;
@@ -106,6 +133,11 @@ interface SavedHostHealthProbe {
 	gitCommit?: string;
 	capabilities?: string[];
 	viaFallback?: boolean;
+	safeMode?: boolean;
+	safeModeReason?: string;
+	dbSchemaVersion?: number | null;
+	hostSchemaVersion?: number | null;
+	recoveryHint?: string;
 }
 
 async function probeHostHealth(item: SavedRemoteHost, signal: AbortSignal): Promise<SavedHostHealthProbe> {
@@ -121,7 +153,7 @@ async function probeHostHealth(item: SavedRemoteHost, signal: AbortSignal): Prom
 			const res = await fetch(`${urls[i]}/health`, {
 				...(timeoutController ? { signal: timeoutController.signal } : {}),
 			});
-			if (res.ok) {
+			if (res.ok || res.status === 503) {
 				const latencyMs = Math.max(1, Date.now() - startedAt);
 				const data = (await res.json().catch(() => ({}))) as {
 					ok?: unknown;
@@ -130,8 +162,16 @@ async function probeHostHealth(item: SavedRemoteHost, signal: AbortSignal): Prom
 					appVersion?: unknown;
 					gitCommit?: unknown;
 					capabilities?: unknown;
+					safeMode?: unknown;
+					safeModeReason?: unknown;
+					reason?: unknown;
+					dbSchemaVersion?: unknown;
+					hostSchemaVersion?: unknown;
+					recoveryHint?: unknown;
 				};
-				if (data.ok === false) continue;
+				const safeMode = data.safeMode === true;
+				if (res.status === 503 && !safeMode) continue;
+				if (data.ok === false && !safeMode) continue;
 				const backend =
 					data.hostBackend === "native" || data.hostBackend === "docker" ? data.hostBackend : undefined;
 				const hostVersion =
@@ -143,6 +183,26 @@ async function probeHostHealth(item: SavedRemoteHost, signal: AbortSignal): Prom
 				const capabilities = Array.isArray(data.capabilities)
 					? data.capabilities.filter((c): c is string => typeof c === "string")
 					: undefined;
+				const safeModeReason =
+					typeof data.safeModeReason === "string" && data.safeModeReason.trim()
+						? data.safeModeReason.trim()
+						: typeof data.reason === "string" && data.reason.trim()
+							? data.reason.trim()
+							: undefined;
+				const dbSchemaVersion =
+					typeof data.dbSchemaVersion === "number"
+						? data.dbSchemaVersion
+						: data.dbSchemaVersion === null
+							? null
+							: undefined;
+				const hostSchemaVersion =
+					typeof data.hostSchemaVersion === "number"
+						? data.hostSchemaVersion
+						: data.hostSchemaVersion === null
+							? null
+							: undefined;
+				const recoveryHint =
+					typeof data.recoveryHint === "string" && data.recoveryHint.trim() ? data.recoveryHint.trim() : undefined;
 				return {
 					state: "online",
 					latencyMs,
@@ -152,6 +212,11 @@ async function probeHostHealth(item: SavedRemoteHost, signal: AbortSignal): Prom
 					gitCommit,
 					capabilities,
 					viaFallback: i > 0,
+					...(safeMode ? { safeMode: true } : {}),
+					...(safeModeReason ? { safeModeReason } : {}),
+					...(dbSchemaVersion !== undefined ? { dbSchemaVersion } : {}),
+					...(hostSchemaVersion !== undefined ? { hostSchemaVersion } : {}),
+					...(recoveryHint ? { recoveryHint } : {}),
 				};
 			}
 		} catch {
@@ -180,6 +245,19 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 	const hostGitCommit = useBotHostStore(s => s.hostGitCommit);
 	const hostBootstrapLoaded = useBotHostStore(s => s.hostBootstrapLoaded);
 	const hostCapabilities = useBotHostStore(s => s.hostCapabilities);
+	const hostSafeMode = useBotHostStore(s => s.hostSafeMode);
+	const bots = useBotHostStore(s => s.bots);
+	const mcpStatus = useBotHostStore(s => s.mcpStatus);
+	const mcpLoading = useBotHostStore(s => s.mcpLoading);
+	const mcpError = useBotHostStore(s => s.mcpError);
+	const loadMcpStatus = useBotHostStore(s => s.loadMcpStatus);
+	const setMcpEnabled = useBotHostStore(s => s.setMcpEnabled);
+	const createMcpGrant = useBotHostStore(s => s.createMcpGrant);
+	const revokeMcpGrant = useBotHostStore(s => s.revokeMcpGrant);
+	const deleteMcpGrant = useBotHostStore(s => s.deleteMcpGrant);
+	const listVaultSecrets = useBotHostStore(s => s.listVaultSecrets);
+	const setVaultSecret = useBotHostStore(s => s.setVaultSecret);
+	const deleteVaultSecret = useBotHostStore(s => s.deleteVaultSecret);
 	const hasHostCapability = (cap: string) => hostMode === "local" || hostCapabilities.includes(cap);
 	const savedRemoteHosts = useBotHostStore(s => s.savedRemoteHosts);
 	const localHostProfile = useBotHostStore(s => s.localHostProfile);
@@ -281,6 +359,35 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 	const [testingChannelId, setTestingChannelId] = useState<string | null>(null);
 	const [channelFeedbackById, setChannelFeedbackById] = useState<Record<string, ChannelTestFeedback>>({});
 
+	// Collapsed-by-default MCP External Access state (M10)
+	const [mcpSectionOpen, setMcpSectionOpen] = useState(false);
+	const [mcpGrantName, setMcpGrantName] = useState("");
+	const [mcpSelectedActions, setMcpSelectedActions] = useState<BotMcpGrantAction[]>(["read_status", "chat"]);
+	const [mcpBotScope, setMcpBotScope] = useState("*");
+	const [mcpRateLimit, setMcpRateLimit] = useState("30");
+	const [mcpMaxConcurrent, setMcpMaxConcurrent] = useState("2");
+	const [mcpDailyBudget, setMcpDailyBudget] = useState("");
+	const [mcpToggling, setMcpToggling] = useState(false);
+	const [mcpSubmitting, setMcpSubmitting] = useState(false);
+	const [mcpBusyGrantId, setMcpBusyGrantId] = useState<string | null>(null);
+	const [createdMcpResult, setCreatedMcpResult] = useState<CreateBotMcpGrantResult | null>(null);
+	const [mcpCopiedField, setMcpCopiedField] = useState<"url" | "token" | "snippet" | null>(null);
+
+	// Collapsed-by-default Secret Vault & Browser Logins state (M11)
+	const [vaultSectionOpen, setVaultSectionOpen] = useState(false);
+	const [vaultSecrets, setVaultSecrets] = useState<BotVaultSecretMeta[]>([]);
+	const [vaultLoading, setVaultLoading] = useState(false);
+	const [vaultSaving, setVaultSaving] = useState(false);
+	const [vaultDeletingKey, setVaultDeletingKey] = useState<string | null>(null);
+	const [vaultError, setVaultError] = useState<string | null>(null);
+	const [vaultKeyName, setVaultKeyName] = useState("");
+	const [vaultKind, setVaultKind] = useState<BotVaultSecretKind>("login");
+	const [vaultValue, setVaultValue] = useState("");
+	const [vaultUsername, setVaultUsername] = useState("");
+	const [vaultAllowedOrigins, setVaultAllowedOrigins] = useState("");
+	const [vaultTotpSecret, setVaultTotpSecret] = useState("");
+	const [vaultDescription, setVaultDescription] = useState("");
+
 	// Inline Sync Local Bots sheet
 	const [syncOpen, setSyncOpen] = useState(false);
 	const [includeWorkspaces, setIncludeWorkspaces] = useState(true);
@@ -290,6 +397,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 	const [syncResult, setSyncResult] = useState<BotMigrationResult | null>(null);
 
 	const copiedTimerRef = useRef<number | null>(null);
+	const mcpCopiedTimerRef = useRef<number | null>(null);
 	const dockerCheckGenRef = useRef(0);
 	const connectAttemptGenRef = useRef(0);
 	const modalSessionRef = useRef(0);
@@ -366,6 +474,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 			healthProbeAbortRef.current?.abort();
 			healthProbeAbortRef.current = null;
 			if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+			if (mcpCopiedTimerRef.current !== null) window.clearTimeout(mcpCopiedTimerRef.current);
 		};
 	}, []);
 
@@ -376,6 +485,10 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 			prevConnUrlRef.current = nextUrl;
 			setSyncOpen(false);
 			setSyncResult(null);
+			setCreatedMcpResult(null);
+			setMcpCopiedField(null);
+			setVaultSecrets([]);
+			setVaultError(null);
 		}
 	}, [connection?.baseUrl]);
 
@@ -433,6 +546,25 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 			setEditingChannelId(null);
 			setChannelFeedbackById({});
 			setCompanionFeedback(null);
+			setMcpSectionOpen(false);
+			setMcpGrantName("");
+			setMcpSelectedActions(["read_status", "chat"]);
+			setMcpBotScope("*");
+			setMcpRateLimit("30");
+			setMcpMaxConcurrent("2");
+			setMcpDailyBudget("");
+			setCreatedMcpResult(null);
+			setMcpCopiedField(null);
+			setVaultSectionOpen(false);
+			setVaultSecrets([]);
+			setVaultError(null);
+			setVaultKeyName("");
+			setVaultKind("login");
+			setVaultValue("");
+			setVaultUsername("");
+			setVaultAllowedOrigins("");
+			setVaultTotpSecret("");
+			setVaultDescription("");
 			return;
 		}
 		const isDirectEditSsh = Boolean(
@@ -516,6 +648,43 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 		});
 	}, [open, channelsOpen, loadExecutiveSettings, loadChannelStatuses]);
 
+	const canLoadMcpOnOpen =
+		hostMode === "local" ||
+		((hostMode === "remote" || hostMode === "local-docker") &&
+			connectionState === "connected" &&
+			Boolean(connection?.baseUrl) &&
+			hasHostCapability("mcp-server"));
+
+	useEffect(() => {
+		if (!open || !canLoadMcpOnOpen) return;
+		if (hostMode !== "local" && !connection?.baseUrl) return;
+		void loadMcpStatus().catch(() => undefined);
+	}, [open, canLoadMcpOnOpen, hostMode, connection?.baseUrl, loadMcpStatus]);
+
+	const canAccessVault =
+		hostMode === "local" ||
+		((hostMode === "remote" || hostMode === "local-docker") &&
+			connectionState === "connected" &&
+			Boolean(connection?.baseUrl));
+
+	useEffect(() => {
+		if (!open || !vaultSectionOpen || !canAccessVault) return;
+		if (hostMode !== "local" && !connection?.baseUrl) return;
+		const sessionId = modalSessionRef.current;
+		setVaultLoading(true);
+		setVaultError(null);
+		void listVaultSecrets()
+			.then(list => {
+				if (sessionId === modalSessionRef.current) setVaultSecrets(list);
+			})
+			.catch(err => {
+				if (sessionId === modalSessionRef.current) setVaultError(botErrorMessage(err));
+			})
+			.finally(() => {
+				if (sessionId === modalSessionRef.current) setVaultLoading(false);
+			});
+	}, [open, vaultSectionOpen, canAccessVault, hostMode, connection?.baseUrl, listVaultSecrets]);
+
 	useEffect(() => {
 		if (!open || hostMode !== "local-docker") return;
 		setDockerPanelOpen(true);
@@ -528,6 +697,21 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 			: null;
 	const orphanedActiveConnection =
 		hostMode === "remote" && connection !== null && matchedSavedRemote === null ? connection : null;
+	const activeSavedProbe = matchedSavedRemote ? hostHealthById[matchedSavedRemote.id] : undefined;
+	const activeSafeModeInfo: BotHostSafeModeInfo | null = useMemo(() => {
+		if (hostSafeMode?.active) return hostSafeMode;
+		if (activeSavedProbe?.safeMode) {
+			return {
+				active: true,
+				reason: activeSavedProbe.safeModeReason || t("bots.safeMode.title"),
+				dbSchemaVersion: activeSavedProbe.dbSchemaVersion ?? null,
+				hostSchemaVersion: activeSavedProbe.hostSchemaVersion ?? null,
+				recoveryHint: activeSavedProbe.recoveryHint || "",
+				enteredAt: Date.now(),
+			};
+		}
+		return null;
+	}, [hostSafeMode, activeSavedProbe, t]);
 
 	const resetLocalConnectState = useCallback(() => {
 		connectAttemptGenRef.current += 1;
@@ -624,6 +808,11 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 		if (res.status === "needs_ssh") {
 			setDeployInitialHost(resolved ?? null);
 			setDeployModalOpen(true);
+			return;
+		}
+		if (res.status === "safe_mode") {
+			runHostHealthProbes(useBotHostStore.getState().savedRemoteHosts);
+			setError(res.error || res.message);
 			return;
 		}
 		setError(res.message);
@@ -729,6 +918,201 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 		connectionState === "connected" &&
 		hostBootstrapLoaded &&
 		!hasHostCapability("smart-auto");
+	const showMcpSection =
+		hostMode === "local" || ((isRemoteConnected || isLocalDockerConnected) && hasHostCapability("mcp-server"));
+	const rawMcpEndpointUrl = mcpStatus?.endpointUrl?.trim() ?? "";
+	const normalizedConnectionBaseUrl = connection?.baseUrl?.trim().replace(/\/+$/, "") ?? "";
+	const mcpEndpointUrl =
+		rawMcpEndpointUrl.startsWith("/") && normalizedConnectionBaseUrl
+			? `${normalizedConnectionBaseUrl}${rawMcpEndpointUrl}`
+			: rawMcpEndpointUrl ||
+				(hostMode !== "local" && normalizedConnectionBaseUrl
+					? `${normalizedConnectionBaseUrl}/mcp`
+					: mcpStatus?.port
+						? `http://127.0.0.1:${mcpStatus.port}/mcp`
+						: "http://127.0.0.1:18791/mcp");
+	const mcpConfigSnippet = useMemo(() => {
+		if (!createdMcpResult) return "";
+		return JSON.stringify(
+			{
+				mcpServers: {
+					"omp-bot": {
+						type: "http",
+						url: mcpEndpointUrl,
+						headers: {
+							Authorization: `Bearer ${createdMcpResult.token}`,
+						},
+					},
+				},
+			},
+			null,
+			2,
+		);
+	}, [createdMcpResult, mcpEndpointUrl]);
+
+	const copyMcpText = useCallback((field: "url" | "token" | "snippet", text: string) => {
+		if (!text) return;
+		if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+			void navigator.clipboard
+				.writeText(text)
+				.then(() => {
+					setMcpCopiedField(field);
+					if (mcpCopiedTimerRef.current !== null) window.clearTimeout(mcpCopiedTimerRef.current);
+					mcpCopiedTimerRef.current = window.setTimeout(() => setMcpCopiedField(null), 1800);
+				})
+				.catch(() => undefined);
+		}
+	}, []);
+
+	const handleToggleMcpEnabled = async () => {
+		if (mcpToggling || mcpLoading || !mcpStatus) return;
+		const sessionId = modalSessionRef.current;
+		setMcpToggling(true);
+		try {
+			await setMcpEnabled(!mcpStatus.enabled);
+		} finally {
+			if (sessionId === modalSessionRef.current) setMcpToggling(false);
+		}
+	};
+
+	const handleToggleMcpAction = (action: BotMcpGrantAction) => {
+		setMcpSelectedActions(prev => (prev.includes(action) ? prev.filter(item => item !== action) : [...prev, action]));
+	};
+
+	const handleCreateMcpGrant = async (event: FormEvent) => {
+		event.preventDefault();
+		const trimmedName = mcpGrantName.trim();
+		if (!trimmedName || mcpSelectedActions.length === 0 || mcpSubmitting) return;
+		const parsedRate = Number.parseInt(mcpRateLimit, 10);
+		const rateLimitPerHour = Number.isFinite(parsedRate) && parsedRate > 0 ? parsedRate : 30;
+		const parsedConcurrent = Number.parseInt(mcpMaxConcurrent, 10);
+		const maxConcurrent = Number.isFinite(parsedConcurrent) && parsedConcurrent >= 1 ? parsedConcurrent : 2;
+		const trimmedBudget = mcpDailyBudget.trim();
+		let dailyBudgetUsd: number | null = null;
+		if (trimmedBudget !== "") {
+			const parsedBudget = Number.parseFloat(trimmedBudget);
+			if (!Number.isFinite(parsedBudget) || parsedBudget < 0) {
+				setError("Daily budget must be 0 or greater, or left blank for unlimited.");
+				return;
+			}
+			dailyBudgetUsd = parsedBudget;
+		}
+		const sessionId = modalSessionRef.current;
+		setMcpSubmitting(true);
+		setError(null);
+		try {
+			const result = await createMcpGrant({
+				name: trimmedName,
+				allowedActions: [...mcpSelectedActions],
+				allowedBotIds: mcpBotScope === "*" ? ["*"] : [mcpBotScope],
+				rateLimitPerHour,
+				maxConcurrent,
+				dailyBudgetUsd,
+			});
+			if (sessionId !== modalSessionRef.current) return;
+			if (result) {
+				setCreatedMcpResult(result);
+				setMcpGrantName("");
+				setMcpMaxConcurrent("2");
+				setMcpDailyBudget("");
+			}
+		} finally {
+			if (sessionId === modalSessionRef.current) setMcpSubmitting(false);
+		}
+	};
+
+	const handleSaveVaultSecret = async (event: FormEvent) => {
+		event.preventDefault();
+		const normalizedKey = vaultKeyName.trim().toUpperCase();
+		if (!normalizedKey || !vaultValue || vaultSaving) return;
+		const sessionId = modalSessionRef.current;
+		setVaultSaving(true);
+		setVaultError(null);
+		try {
+			const parsedOrigins = parseChatIds(vaultAllowedOrigins);
+			const meta: SetVaultSecretMeta = {
+				kind: vaultKind,
+				...(vaultDescription.trim() ? { description: vaultDescription.trim() } : {}),
+				...(vaultKind === "login" && vaultUsername.trim() ? { username: vaultUsername.trim() } : {}),
+				...(parsedOrigins.length > 0 ? { allowedOrigins: parsedOrigins } : {}),
+				...(vaultKind === "login" && vaultTotpSecret.trim() ? { totpSecret: vaultTotpSecret.trim() } : {}),
+			};
+			const saved = await setVaultSecret(normalizedKey, vaultValue, meta);
+			if (sessionId !== modalSessionRef.current) return;
+			if (saved) {
+				setVaultSecrets(prev => [...prev.filter(item => item.keyName !== saved.keyName), saved]);
+			} else {
+				const refreshed = await listVaultSecrets().catch(() => null);
+				if (sessionId === modalSessionRef.current && refreshed) setVaultSecrets(refreshed);
+			}
+			setVaultKeyName("");
+			setVaultValue("");
+			setVaultUsername("");
+			setVaultAllowedOrigins("");
+			setVaultTotpSecret("");
+			setVaultDescription("");
+		} catch (err) {
+			if (sessionId === modalSessionRef.current) setVaultError(botErrorMessage(err));
+		} finally {
+			if (sessionId === modalSessionRef.current) setVaultSaving(false);
+		}
+	};
+
+	const handleDeleteVaultSecret = async (keyName: string) => {
+		if (vaultDeletingKey) return;
+		const sessionId = modalSessionRef.current;
+		setVaultDeletingKey(keyName);
+		setVaultError(null);
+		try {
+			const deleted = await deleteVaultSecret(keyName);
+			if (sessionId === modalSessionRef.current && deleted) {
+				setVaultSecrets(prev => prev.filter(item => item.keyName !== keyName));
+			}
+		} catch (err) {
+			if (sessionId === modalSessionRef.current) setVaultError(botErrorMessage(err));
+		} finally {
+			if (sessionId === modalSessionRef.current) setVaultDeletingKey(null);
+		}
+	};
+
+	const handleRevokeMcpGrant = async (grantId: string) => {
+		if (mcpBusyGrantId) return;
+		const sessionId = modalSessionRef.current;
+		setMcpBusyGrantId(grantId);
+		try {
+			await revokeMcpGrant(grantId);
+		} finally {
+			if (sessionId === modalSessionRef.current) setMcpBusyGrantId(null);
+		}
+	};
+
+	const handleDeleteMcpGrant = async (grantId: string) => {
+		if (mcpBusyGrantId) return;
+		const sessionId = modalSessionRef.current;
+		setMcpBusyGrantId(grantId);
+		try {
+			const deleted = await deleteMcpGrant(grantId);
+			if (sessionId === modalSessionRef.current && deleted && createdMcpResult?.grant.id === grantId) {
+				setCreatedMcpResult(null);
+			}
+		} finally {
+			if (sessionId === modalSessionRef.current) setMcpBusyGrantId(null);
+		}
+	};
+
+	const formatMcpActionLabel = (action: BotMcpGrantAction): string => {
+		if (MCP_GRANT_ACTIONS.includes(action)) {
+			return t(`bots.mcp.action.${action}`);
+		}
+		return action;
+	};
+
+	const formatMcpBotScope = (allowedBotIds: readonly string[]): string => {
+		if (allowedBotIds.length === 0 || allowedBotIds.includes("*")) {
+			return t("bots.mcp.allBots");
+		}
+		return allowedBotIds.map(id => bots.find(b => b.id === id)?.name || id).join(", ");
+	};
 
 	const renderVersionBadge = (
 		evalResult: HostUpgradeEvaluation,
@@ -1158,6 +1542,13 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 			<Modal open={open && !isDirectEditSshIntent} onClose={onClose} title={t("bots.hostSettings")} size="md">
 				<div className="flex flex-col gap-3">
 					{error && <BotActionError message={error} onDismiss={() => setError(null)} />}
+					{activeSafeModeInfo && (
+						<BotSafeModeBanner
+							info={activeSafeModeInfo}
+							upgrading={remoteUpgradingHostId !== null || remoteDeploying}
+							onUpgrade={() => void handleUpgradeHost(matchedSavedRemote ?? undefined)}
+						/>
+					)}
 					{notice && (
 						<div
 							data-host-settings-notice=""
@@ -1675,6 +2066,11 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 															)}
 														/>
 														<span className="truncate">{item.name}</span>
+														{probe?.safeMode && (
+															<span className="shrink-0 rounded-full bg-(--omp-warning-dim) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-warning)">
+																{t("bots.safeMode.badge")}
+															</span>
+														)}
 														{itemBackend && (
 															<span className="shrink-0 rounded bg-(--omp-surface-subtle) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-text-secondary)">
 																{itemBackend === "native"
@@ -2325,6 +2721,37 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 							</select>
 						</label>
 						<p className="leading-snug text-(--omp-muted)">{t("bots.executive.autonomyModeHint")}</p>
+						<label className="mt-1.5 flex items-center justify-between gap-2 border-t border-(--omp-border-muted)/70 pt-2">
+							<span className="flex min-w-0 flex-col">
+								<span className="font-medium text-(--omp-text)">{t("bots.settings.promptSuggestions")}</span>
+								<span className="text-(--omp-muted)">{t("bots.settings.promptSuggestionsHint")}</span>
+							</span>
+							<input
+								type="checkbox"
+								data-bot-host-prompt-suggestions=""
+								disabled={
+									isRemoteDisconnected ||
+									workspacePolicySaving ||
+									(hostMode !== "local" && hostBootstrapLoaded && !hasHostCapability("prompt-suggestions"))
+								}
+								checked={workspaceSettings.promptSuggestionsEnabled !== false}
+								onChange={event => {
+									if (workspacePolicySaving || isRemoteDisconnected) return;
+									const next = event.target.checked;
+									const sessionId = modalSessionRef.current;
+									setWorkspacePolicySaving(true);
+									setError(null);
+									void updateWorkspaceSettings({ promptSuggestionsEnabled: next })
+										.catch(err => {
+											if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
+										})
+										.finally(() => {
+											if (sessionId === modalSessionRef.current) setWorkspacePolicySaving(false);
+										});
+								}}
+								className="size-3.5 shrink-0 accent-(--omp-accent) disabled:cursor-not-allowed disabled:opacity-50"
+							/>
+						</label>
 					</div>
 
 					{/* 5. Compact Companion Bridge row (always visible whenever configured/connected/reconnecting/error, or in Local mode with saved hosts) */}
@@ -3018,6 +3445,693 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 							</div>
 						)}
 					</div>
+
+					{/* 7. Collapsed-by-default MCP External Access (M10) */}
+					{showMcpSection && (
+						<div
+							data-host-mcp-access=""
+							className="rounded-xl border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-2 text-omp-xxs"
+						>
+							<button
+								type="button"
+								data-host-mcp-toggle=""
+								aria-expanded={mcpSectionOpen}
+								onClick={() => setMcpSectionOpen(prev => !prev)}
+								className="flex w-full items-center justify-between gap-2 text-left font-medium text-(--omp-text-secondary) hover:text-(--omp-text)"
+							>
+								<span className="inline-flex min-w-0 items-center gap-1.5">
+									{mcpSectionOpen ? (
+										<ChevronDown size={12} className="shrink-0" />
+									) : (
+										<ChevronRight size={12} className="shrink-0" />
+									)}
+									<KeyRound size={12} className="shrink-0 text-(--omp-accent)" />
+									<span className="truncate">{t("bots.mcp.title")}</span>
+								</span>
+								<span
+									data-host-mcp-status-pill=""
+									className={cx(
+										"shrink-0 rounded-full px-1.5 py-0.5 text-omp-xxs font-medium",
+										mcpStatus?.enabled
+											? "bg-(--omp-success-dim) text-(--omp-success)"
+											: "bg-(--omp-selected-bg) text-(--omp-muted)",
+									)}
+								>
+									{mcpStatus?.enabled ? t("bots.mcp.enabled") : t("bots.mcp.disabled")}
+								</span>
+							</button>
+
+							{mcpSectionOpen && (
+								<div
+									data-host-mcp-body=""
+									className="mt-2.5 flex flex-col gap-2.5 border-t border-(--omp-border-muted)/60 pt-2.5"
+								>
+									<p className="leading-snug text-(--omp-muted)">{t("bots.mcp.subtitle")}</p>
+
+									{mcpError && <BotActionError message={mcpError} />}
+
+									{mcpLoading && !mcpStatus ? (
+										<div className="flex items-center gap-1.5 py-1 text-(--omp-muted)">
+											<Spinner size="sm" />
+											<span>{t("common.loading")}</span>
+										</div>
+									) : !mcpStatus ? (
+										<div className="rounded-lg border border-dashed border-(--omp-border-muted) px-3 py-2 text-center text-(--omp-muted)">
+											{t("bots.mcp.legacyUnsupported")}
+										</div>
+									) : (
+										<>
+											{/* Enable/Disable Switch + Endpoint URL */}
+											<div className="omp-bot-surface-subtle flex flex-col gap-2 rounded-lg p-2.5">
+												<div className="flex items-center justify-between gap-2">
+													<span className="font-medium text-(--omp-text)">
+														{mcpStatus.enabled ? t("bots.mcp.enabled") : t("bots.mcp.disabled")}
+													</span>
+													<button
+														type="button"
+														role="switch"
+														data-mcp-enable-switch=""
+														disabled={mcpToggling || mcpLoading}
+														aria-checked={mcpStatus.enabled}
+														aria-label={t("bots.mcp.title")}
+														onClick={() => void handleToggleMcpEnabled()}
+														className="shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent) disabled:opacity-50"
+													>
+														<SwitchTrack on={mcpStatus.enabled} />
+													</button>
+												</div>
+												<div className="flex flex-col gap-1">
+													<span className="text-(--omp-muted)">{t("bots.mcp.endpoint")}</span>
+													<div className="flex items-center gap-1.5">
+														<code
+															data-mcp-endpoint-url=""
+															className="min-w-0 flex-1 truncate rounded-md border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 py-1 font-mono text-omp-xxs text-(--omp-text)"
+														>
+															{mcpEndpointUrl}
+														</code>
+														<Button
+															type="button"
+															size="sm"
+															variant="secondary"
+															data-mcp-copy-url=""
+															onClick={() => copyMcpText("url", mcpEndpointUrl)}
+														>
+															{mcpCopiedField === "url" ? (
+																<Check size={11} className="mr-1 text-(--omp-success)" />
+															) : (
+																<Copy size={11} className="mr-1" />
+															)}
+															{mcpCopiedField === "url" ? t("bots.mcp.copied") : t("bots.mcp.copyUrl")}
+														</Button>
+													</div>
+												</div>
+											</div>
+
+											{/* One-time Created Bearer Token + Ready-to-copy JSON Snippet */}
+											{createdMcpResult && (
+												<div
+													data-mcp-created-secret=""
+													className="flex flex-col gap-2 rounded-lg border border-(--omp-warning)/40 bg-(--omp-warning-dim)/35 p-2.5"
+												>
+													<div className="flex items-start justify-between gap-2">
+														<span className="inline-flex items-start gap-1.5 font-medium text-(--omp-warning)">
+															<AlertTriangle size={12} className="mt-0.5 shrink-0" />
+															<span>{t("bots.mcp.tokenOnceNotice")}</span>
+														</span>
+														<button
+															type="button"
+															aria-label={t("common.close")}
+															onClick={() => setCreatedMcpResult(null)}
+															className="shrink-0 text-(--omp-muted) hover:text-(--omp-text)"
+														>
+															×
+														</button>
+													</div>
+													<div className="flex items-center gap-1.5">
+														<code
+															data-mcp-raw-token=""
+															className="min-w-0 flex-1 truncate rounded-md border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 py-1 font-mono text-omp-xxs text-(--omp-text)"
+														>
+															{createdMcpResult.token}
+														</code>
+														<Button
+															type="button"
+															size="sm"
+															variant="secondary"
+															data-mcp-copy-token=""
+															onClick={() => copyMcpText("token", createdMcpResult.token)}
+														>
+															{mcpCopiedField === "token" ? (
+																<Check size={11} className="mr-1 text-(--omp-success)" />
+															) : (
+																<Copy size={11} className="mr-1" />
+															)}
+															{mcpCopiedField === "token"
+																? t("bots.mcp.copied")
+																: t("bots.mcp.copyToken")}
+														</Button>
+													</div>
+													<div className="flex flex-col gap-1">
+														<div className="flex items-center justify-end">
+															<Button
+																type="button"
+																size="sm"
+																variant="secondary"
+																data-mcp-copy-snippet=""
+																onClick={() => copyMcpText("snippet", mcpConfigSnippet)}
+															>
+																{mcpCopiedField === "snippet" ? (
+																	<Check size={11} className="mr-1 text-(--omp-success)" />
+																) : (
+																	<Copy size={11} className="mr-1" />
+																)}
+																{mcpCopiedField === "snippet"
+																	? t("bots.mcp.copied")
+																	: t("bots.mcp.copySnippet")}
+															</Button>
+														</div>
+														<pre
+															data-mcp-json-snippet=""
+															className="max-h-36 overflow-auto rounded-md border border-(--omp-border-muted) bg-(--omp-input-bg) p-2 font-mono text-omp-xxs text-(--omp-text-secondary)"
+														>
+															{mcpConfigSnippet}
+														</pre>
+													</div>
+												</div>
+											)}
+
+											{/* Compact Create Token Grant Form */}
+											<form
+												data-mcp-create-grant-form=""
+												onSubmit={event => void handleCreateMcpGrant(event)}
+												className="omp-bot-surface-subtle flex flex-col gap-2 rounded-lg p-2.5"
+											>
+												<div className="font-medium text-(--omp-text)">{t("bots.mcp.createGrant")}</div>
+												<div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+													<div className="flex flex-col gap-1">
+														<label htmlFor={`${fieldId}-mcp-name`} className="text-(--omp-muted)">
+															{t("bots.mcp.grantName")}
+														</label>
+														<Input
+															id={`${fieldId}-mcp-name`}
+															data-mcp-grant-name=""
+															compact
+															maxLength={80}
+															disabled={mcpSubmitting}
+															value={mcpGrantName}
+															onChange={event => setMcpGrantName(event.target.value)}
+															placeholder={t("bots.mcp.grantNamePlaceholder")}
+														/>
+													</div>
+													<label className="flex flex-col gap-1">
+														<span className="text-(--omp-muted)">{t("bots.mcp.botsScope")}</span>
+														<select
+															data-mcp-bot-scope=""
+															disabled={mcpSubmitting}
+															value={mcpBotScope}
+															onChange={event => setMcpBotScope(event.target.value)}
+															className="h-8 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none disabled:opacity-50"
+														>
+															<option value="*">{t("bots.mcp.allBots")}</option>
+															{bots.map(bot => (
+																<option key={bot.id} value={bot.id}>
+																	{bot.name}
+																</option>
+															))}
+														</select>
+													</label>
+												</div>
+
+												<div className="flex flex-col gap-1">
+													<span className="text-(--omp-muted)">{t("bots.mcp.actionsLabel")}</span>
+													<div className="flex flex-wrap gap-x-3 gap-y-1.5">
+														{MCP_GRANT_ACTIONS.map(action => {
+															const checked = mcpSelectedActions.includes(action);
+															return (
+																<label
+																	key={action}
+																	className="inline-flex cursor-pointer items-center gap-1.5 text-(--omp-text-secondary)"
+																>
+																	<input
+																		type="checkbox"
+																		data-mcp-action={action}
+																		checked={checked}
+																		disabled={mcpSubmitting}
+																		onChange={() => handleToggleMcpAction(action)}
+																		className="accent-(--omp-accent)"
+																	/>
+																	<span>{t(`bots.mcp.action.${action}`)}</span>
+																</label>
+															);
+														})}
+													</div>
+												</div>
+
+												<div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+													<div className="flex flex-col gap-1">
+														<label htmlFor={`${fieldId}-mcp-rate`} className="text-(--omp-muted)">
+															{t("bots.mcp.rateLimit")}
+														</label>
+														<Input
+															id={`${fieldId}-mcp-rate`}
+															data-mcp-rate-limit=""
+															compact
+															type="number"
+															min={1}
+															step={1}
+															disabled={mcpSubmitting}
+															value={mcpRateLimit}
+															onChange={event => setMcpRateLimit(event.target.value)}
+														/>
+													</div>
+													<div className="flex flex-col gap-1">
+														<label htmlFor={`${fieldId}-mcp-concurrent`} className="text-(--omp-muted)">
+															Max concurrent
+														</label>
+														<Input
+															id={`${fieldId}-mcp-concurrent`}
+															data-mcp-max-concurrent=""
+															compact
+															type="number"
+															min={1}
+															step={1}
+															disabled={mcpSubmitting}
+															value={mcpMaxConcurrent}
+															onChange={event => setMcpMaxConcurrent(event.target.value)}
+														/>
+													</div>
+													<div className="flex flex-col gap-1">
+														<label htmlFor={`${fieldId}-mcp-budget`} className="text-(--omp-muted)">
+															{t("bots.mcp.dailyBudget")}
+														</label>
+														<Input
+															id={`${fieldId}-mcp-budget`}
+															data-mcp-daily-budget=""
+															compact
+															type="number"
+															min={0}
+															step={0.5}
+															disabled={mcpSubmitting}
+															value={mcpDailyBudget}
+															onChange={event => setMcpDailyBudget(event.target.value)}
+															placeholder="Blank = unlimited (0 = $0)"
+														/>
+													</div>
+												</div>
+												<p className="text-omp-xxs text-(--omp-muted)">
+													Leave daily budget blank for unlimited; enter 0 to enforce a strict $0 cap.
+												</p>
+
+												<div className="flex justify-end pt-0.5">
+													<Button
+														type="submit"
+														size="sm"
+														variant="primary"
+														data-mcp-create-grant-submit=""
+														disabled={
+															!mcpGrantName.trim() || mcpSelectedActions.length === 0 || mcpSubmitting
+														}
+													>
+														{mcpSubmitting ? (
+															<Spinner size="sm" className="mr-1" />
+														) : (
+															<Plus size={12} className="mr-1" />
+														)}
+														{t("bots.mcp.createGrant")}
+													</Button>
+												</div>
+											</form>
+
+											{/* Existing Grants List */}
+											{mcpStatus.grants.length === 0 ? (
+												<div className="rounded-lg border border-dashed border-(--omp-border-muted) px-3 py-2 text-center text-(--omp-muted)">
+													{t("bots.mcp.grantsEmpty")}
+												</div>
+											) : (
+												<div data-mcp-grants-list="" className="flex flex-col gap-1.5">
+													{mcpStatus.grants.map(grant => {
+														const isRevoked = grant.revokedAt !== null;
+														const isBusy = mcpBusyGrantId === grant.id;
+														return (
+															<div
+																key={grant.id}
+																data-mcp-grant={grant.id}
+																className="omp-bot-surface-subtle flex flex-col gap-1.5 rounded-lg px-2.5 py-2"
+															>
+																<div className="flex items-start justify-between gap-2">
+																	<div className="min-w-0 flex-1 space-y-1">
+																		<div className="flex flex-wrap items-center gap-1.5">
+																			<span className="truncate text-omp-xs font-medium text-(--omp-text)">
+																				{grant.name}
+																			</span>
+																			{isRevoked && (
+																				<span
+																					data-mcp-grant-revoked={grant.id}
+																					className="rounded-full bg-(--omp-warning-dim) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-warning)"
+																				>
+																					{t("bots.mcp.revoked")}
+																				</span>
+																			)}
+																			<span className="rounded bg-(--omp-selected-bg) px-1.5 py-0.5 text-omp-xxs text-(--omp-text-secondary)">
+																				{formatMcpBotScope(grant.allowedBotIds)}
+																			</span>
+																			<span className="font-mono text-omp-xxs text-(--omp-muted)">
+																				{grant.rateLimitPerHour}/h
+																			</span>
+																			<span className="font-mono text-omp-xxs text-(--omp-muted)">
+																				{grant.maxConcurrent}x
+																			</span>
+																			{grant.dailyBudgetUsd !== null && (
+																				<span className="font-mono text-omp-xxs text-(--omp-muted)">
+																					${grant.dailyBudgetUsd}/d
+																				</span>
+																			)}
+																		</div>
+																		<div className="flex flex-wrap items-center gap-1">
+																			{grant.allowedActions.map(action => (
+																				<span
+																					key={action}
+																					className="rounded border border-(--omp-border-muted) px-1.5 py-0.5 text-omp-xxs text-(--omp-text-secondary)"
+																				>
+																					{formatMcpActionLabel(action)}
+																				</span>
+																			))}
+																			{grant.lastUsedAt !== null && !isRevoked && (
+																				<span className="ml-auto font-mono text-omp-xxs text-(--omp-muted)">
+																					{new Date(grant.lastUsedAt).toLocaleString()}
+																				</span>
+																			)}
+																		</div>
+																	</div>
+
+																	<div className="flex shrink-0 items-center gap-1">
+																		{!isRevoked && (
+																			<Button
+																				type="button"
+																				size="sm"
+																				variant="ghost"
+																				data-mcp-revoke={grant.id}
+																				disabled={isBusy}
+																				onClick={() => void handleRevokeMcpGrant(grant.id)}
+																			>
+																				{t("bots.mcp.revoke")}
+																			</Button>
+																		)}
+																		<button
+																			type="button"
+																			data-mcp-delete={grant.id}
+																			disabled={isBusy}
+																			aria-label={t("bots.mcp.delete")}
+																			title={t("bots.mcp.delete")}
+																			onClick={() => void handleDeleteMcpGrant(grant.id)}
+																			className="rounded-md p-1 text-(--omp-muted) hover:text-(--omp-error) disabled:opacity-50"
+																		>
+																			<Trash2 size={12} />
+																		</button>
+																	</div>
+																</div>
+															</div>
+														);
+													})}
+												</div>
+											)}
+										</>
+									)}
+								</div>
+							)}
+						</div>
+					)}
+
+					{/* 8. Collapsed-by-default Secret Vault & Browser Logins (M11) */}
+					{canAccessVault && (
+						<div
+							data-host-vault-section=""
+							className="rounded-xl border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-2 text-omp-xxs"
+						>
+							<button
+								type="button"
+								data-host-vault-toggle=""
+								aria-expanded={vaultSectionOpen}
+								onClick={() => setVaultSectionOpen(prev => !prev)}
+								className="flex w-full items-center justify-between gap-2 text-left font-medium text-(--omp-text-secondary) hover:text-(--omp-text)"
+							>
+								<span className="inline-flex min-w-0 items-center gap-1.5">
+									{vaultSectionOpen ? (
+										<ChevronDown size={12} className="shrink-0" />
+									) : (
+										<ChevronRight size={12} className="shrink-0" />
+									)}
+									<Lock size={12} className="shrink-0 text-(--omp-accent)" />
+									<span className="truncate">Secret Vault & Browser Logins</span>
+								</span>
+								{vaultSecrets.length > 0 && (
+									<span
+										data-host-vault-count=""
+										className="shrink-0 rounded-full bg-(--omp-selected-bg) px-1.5 py-0.5 font-mono text-omp-xxs text-(--omp-muted)"
+									>
+										{vaultSecrets.length}
+									</span>
+								)}
+							</button>
+
+							{vaultSectionOpen && (
+								<div
+									data-host-vault-body=""
+									className="mt-2.5 flex flex-col gap-2.5 border-t border-(--omp-border-muted)/60 pt-2.5"
+								>
+									<p className="leading-snug text-(--omp-muted)">
+										{t("bots.inlineHumanRequest.vaultCaption")}
+									</p>
+
+									{vaultError && <BotActionError message={vaultError} />}
+
+									<form
+										data-vault-entry-form=""
+										onSubmit={event => void handleSaveVaultSecret(event)}
+										className="omp-bot-surface-subtle flex flex-col gap-2 rounded-lg p-2.5"
+									>
+										<div className="font-medium text-(--omp-text)">Add or update vault secret</div>
+										<div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+											<div className="flex flex-col gap-1">
+												<label htmlFor={`${fieldId}-vault-key`} className="text-(--omp-muted)">
+													Key name
+												</label>
+												<Input
+													id={`${fieldId}-vault-key`}
+													data-vault-key-name=""
+													compact
+													maxLength={64}
+													disabled={vaultSaving}
+													value={vaultKeyName}
+													onChange={event => setVaultKeyName(event.target.value)}
+													placeholder="e.g. GITHUB_LOGIN"
+												/>
+											</div>
+											<label className="flex flex-col gap-1">
+												<span className="text-(--omp-muted)">Kind</span>
+												<select
+													data-vault-kind=""
+													disabled={vaultSaving}
+													value={vaultKind}
+													onChange={event => setVaultKind(event.target.value as BotVaultSecretKind)}
+													className="h-8 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none disabled:opacity-50"
+												>
+													{VAULT_SECRET_KINDS.map(opt => (
+														<option key={opt.value} value={opt.value}>
+															{opt.label}
+														</option>
+													))}
+												</select>
+											</label>
+										</div>
+
+										<div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+											{vaultKind === "login" && (
+												<div className="flex flex-col gap-1">
+													<label htmlFor={`${fieldId}-vault-user`} className="text-(--omp-muted)">
+														Username / Email
+													</label>
+													<Input
+														id={`${fieldId}-vault-user`}
+														data-vault-username=""
+														compact
+														disabled={vaultSaving}
+														value={vaultUsername}
+														onChange={event => setVaultUsername(event.target.value)}
+														placeholder="user@example.com"
+													/>
+												</div>
+											)}
+											<div className="flex flex-col gap-1">
+												<label htmlFor={`${fieldId}-vault-value`} className="text-(--omp-muted)">
+													{vaultKind === "login"
+														? "Password"
+														: vaultKind === "totp"
+															? "TOTP Secret (Base32)"
+															: "Secret value"}
+												</label>
+												<Input
+													id={`${fieldId}-vault-value`}
+													data-vault-value=""
+													compact
+													type="password"
+													disabled={vaultSaving}
+													value={vaultValue}
+													onChange={event => setVaultValue(event.target.value)}
+													placeholder="••••••••"
+												/>
+											</div>
+										</div>
+
+										{(vaultKind === "login" || vaultKind === "totp") && (
+											<div className="flex flex-col gap-1">
+												<label htmlFor={`${fieldId}-vault-origins`} className="text-(--omp-muted)">
+													Allowed origins (comma-separated)
+												</label>
+												<Input
+													id={`${fieldId}-vault-origins`}
+													data-vault-allowed-origins=""
+													compact
+													disabled={vaultSaving}
+													value={vaultAllowedOrigins}
+													onChange={event => setVaultAllowedOrigins(event.target.value)}
+													placeholder="https://github.com, https://accounts.google.com"
+												/>
+											</div>
+										)}
+
+										<div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+											{vaultKind === "login" && (
+												<div className="flex flex-col gap-1">
+													<label htmlFor={`${fieldId}-vault-totp`} className="text-(--omp-muted)">
+														TOTP 2FA secret (optional)
+													</label>
+													<Input
+														id={`${fieldId}-vault-totp`}
+														data-vault-totp-secret=""
+														compact
+														type="password"
+														disabled={vaultSaving}
+														value={vaultTotpSecret}
+														onChange={event => setVaultTotpSecret(event.target.value)}
+														placeholder="Base32 TOTP seed"
+													/>
+												</div>
+											)}
+											<div className="flex flex-col gap-1">
+												<label htmlFor={`${fieldId}-vault-desc`} className="text-(--omp-muted)">
+													Description (optional)
+												</label>
+												<Input
+													id={`${fieldId}-vault-desc`}
+													data-vault-description=""
+													compact
+													maxLength={240}
+													disabled={vaultSaving}
+													value={vaultDescription}
+													onChange={event => setVaultDescription(event.target.value)}
+													placeholder="e.g. Prod GitHub account"
+												/>
+											</div>
+										</div>
+
+										<div className="flex justify-end pt-0.5">
+											<Button
+												type="submit"
+												size="sm"
+												variant="primary"
+												data-vault-save-submit=""
+												disabled={!vaultKeyName.trim() || !vaultValue || vaultSaving}
+											>
+												{vaultSaving ? (
+													<Spinner size="sm" className="mr-1" />
+												) : (
+													<Plus size={12} className="mr-1" />
+												)}
+												{t("common.save")}
+											</Button>
+										</div>
+									</form>
+
+									{vaultLoading && vaultSecrets.length === 0 ? (
+										<div className="flex items-center gap-1.5 py-1 text-(--omp-muted)">
+											<Spinner size="sm" />
+											<span>{t("common.loading")}</span>
+										</div>
+									) : vaultSecrets.length === 0 ? (
+										<div className="rounded-lg border border-dashed border-(--omp-border-muted) px-3 py-2 text-center text-(--omp-muted)">
+											No vault secrets saved yet.
+										</div>
+									) : (
+										<div data-vault-secrets-list="" className="flex flex-col gap-1.5">
+											{vaultSecrets.map(secret => {
+												const isDeleting = vaultDeletingKey === secret.keyName;
+												return (
+													<div
+														key={secret.keyName}
+														data-vault-secret={secret.keyName}
+														className="omp-bot-surface-subtle flex items-start justify-between gap-2 rounded-lg px-2.5 py-2"
+													>
+														<div className="min-w-0 flex-1 space-y-1">
+															<div className="flex flex-wrap items-center gap-1.5">
+																<span className="truncate font-mono text-omp-xs font-medium text-(--omp-text)">
+																	{secret.keyName}
+																</span>
+																<span className="rounded bg-(--omp-selected-bg) px-1.5 py-0.5 text-omp-xxs text-(--omp-text-secondary)">
+																	{secret.kind ?? "api_key"}
+																</span>
+																{secret.username && (
+																	<span className="truncate font-mono text-omp-xxs text-(--omp-text-secondary)">
+																		{secret.username}
+																	</span>
+																)}
+																{secret.hasTotp && (
+																	<span className="rounded bg-(--omp-success-dim) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-success)">
+																		2FA
+																	</span>
+																)}
+																<span className="font-mono text-omp-xxs text-(--omp-muted)">
+																	{secret.maskedHint}
+																</span>
+															</div>
+															{secret.allowedOrigins && secret.allowedOrigins.length > 0 && (
+																<div className="flex flex-wrap items-center gap-1">
+																	{secret.allowedOrigins.map(origin => (
+																		<span
+																			key={origin}
+																			className="rounded border border-(--omp-border-muted) px-1.5 py-0.5 font-mono text-omp-xxs text-(--omp-muted)"
+																		>
+																			{origin}
+																		</span>
+																	))}
+																</div>
+															)}
+															{secret.description && (
+																<div className="truncate text-omp-xxs text-(--omp-muted)">
+																	{secret.description}
+																</div>
+															)}
+														</div>
+														<button
+															type="button"
+															data-vault-delete={secret.keyName}
+															disabled={isDeleting}
+															aria-label={t("common.delete")}
+															title={t("common.delete")}
+															onClick={() => void handleDeleteVaultSecret(secret.keyName)}
+															className="shrink-0 rounded-md p-1 text-(--omp-muted) hover:text-(--omp-error) disabled:opacity-50"
+														>
+															<Trash2 size={12} />
+														</button>
+													</div>
+												);
+											})}
+										</div>
+									)}
+								</div>
+							)}
+						</div>
+					)}
 				</div>
 			</Modal>
 

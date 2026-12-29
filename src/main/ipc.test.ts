@@ -3,6 +3,7 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
+import { BOT_IPC_CONTRACT } from "../shared/bot-ipc-contract";
 import { IPC_COMMANDS, IPC_EVENTS } from "../shared/ipc-types";
 
 const {
@@ -668,5 +669,95 @@ describe("registerIpcHandlers security & lifecycle fixes", () => {
 		expect(cleared.find(h => h.id === host!.id)?.description).toBeNull();
 
 		await removeSaved({ sender }, host!.id);
+	});
+
+	it("registers every BOT_IPC_CONTRACT command in registerIpcHandlers and forwards BOTS_LOCAL_CLOSE_WAIT note", async () => {
+		for (const spec of Object.values(BOT_IPC_CONTRACT.commands)) {
+			expect(handleMap.has(spec.channel)).toBe(true);
+		}
+
+		const closeAgentWait = vi.fn(() => ({ id: "wait-1", status: "closed", note: "done" }));
+		handleMap.clear();
+		onMap.clear();
+		registerIpcHandlers({
+			sidecarPool: {
+				sidecarForWindow: () => null,
+				sidecarForTab: () => null,
+				tabForSidecar: () => null,
+				activeTabForWindow: () => null,
+				refreshSpare: vi.fn(),
+				hostToolExecutor: null,
+			},
+			browserHost: {},
+			sessionIndex: { sessionsDir, onChange: null },
+			statsClient: { port: 0 },
+			statsRestart: () => "exhausted",
+			logWatcher: { onLines: null, getSnapshot: () => ({ lines: [], nextSequence: 0 }) },
+			memoryWatcher: { onChange: null, onError: null },
+			customThemesWatcher: { onChange: null, dir: workspaceDir },
+			conversationIndex: null,
+			windowManager: {
+				recordFor: () => ({ cwd: workspaceDir }),
+				subscribeWindowClosed: vi.fn(),
+				getAllWindows: () => [win],
+				getTargetWindow: () => win,
+				setRunProgress: vi.fn(),
+			},
+			benchmarkBinaryPath: process.execPath,
+			benchmarkEnv: async () => process.env,
+			proxyWarnings: async () => [],
+			spawnWindow: vi.fn(() => null),
+			initialCwd: () => workspaceDir,
+			schedulerHost: null,
+			localBots: { closeAgentWait },
+		} as never);
+
+		const closeWait = handleMap.get(IPC_COMMANDS.BOTS_LOCAL_CLOSE_WAIT)!;
+		const res = await closeWait({ sender }, "wait-1", "resolved manually");
+		expect(closeAgentWait).toHaveBeenCalledWith("wait-1", "resolved manually");
+		expect(res).toMatchObject({ id: "wait-1", status: "closed" });
+	});
+
+	it("surfaces actionable getLocalBotsUnavailableReason when local bots fail initialization (M9)", async () => {
+		const downgradeMessage =
+			"Local Bots database uses schema v99, which is newer than this version of omp supports (up to v12).";
+		handleMap.clear();
+		onMap.clear();
+		registerIpcHandlers({
+			sidecarPool: {
+				sidecarForWindow: () => null,
+				sidecarForTab: () => null,
+				tabForSidecar: () => null,
+				activeTabForWindow: () => null,
+				refreshSpare: vi.fn(),
+				hostToolExecutor: null,
+			},
+			browserHost: {},
+			sessionIndex: { sessionsDir, onChange: null },
+			statsClient: { port: 0 },
+			statsRestart: () => "exhausted",
+			logWatcher: { onLines: null, getSnapshot: () => ({ lines: [], nextSequence: 0 }) },
+			memoryWatcher: { onChange: null, onError: null },
+			customThemesWatcher: { onChange: null, dir: workspaceDir },
+			conversationIndex: null,
+			windowManager: {
+				recordFor: () => ({ cwd: workspaceDir }),
+				subscribeWindowClosed: vi.fn(),
+				getAllWindows: () => [win],
+				getTargetWindow: () => win,
+				setRunProgress: vi.fn(),
+			},
+			benchmarkBinaryPath: process.execPath,
+			benchmarkEnv: async () => process.env,
+			proxyWarnings: async () => [],
+			spawnWindow: vi.fn(() => null),
+			initialCwd: () => workspaceDir,
+			schedulerHost: null,
+			ensureBotsReady: async () => null,
+			getLocalBotsUnavailableReason: () => downgradeMessage,
+		} as never);
+
+		const bootstrap = handleMap.get(IPC_COMMANDS.BOTS_LOCAL_BOOTSTRAP)!;
+		await expect(bootstrap({ sender })).rejects.toThrow(downgradeMessage);
 	});
 });

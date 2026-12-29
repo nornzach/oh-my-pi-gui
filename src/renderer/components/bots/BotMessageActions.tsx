@@ -6,6 +6,8 @@ import {
 	Cpu,
 	Eye,
 	EyeOff,
+	GitBranch,
+	MessageCircleQuestion,
 	Pencil,
 	Quote,
 	RotateCw,
@@ -24,6 +26,7 @@ import { speakText, stopSpeaking } from "../../lib/voice";
 import { useBotHostStore } from "../../stores/bot-host";
 import { toast } from "../../stores/toast";
 import { ModelValueSelect } from "../settings/ModelValueSelect";
+import { BotContextRing } from "./BotContextRing";
 import { useBotWorkspaceActive } from "./bot-workspace-context";
 
 export interface BotMessageActionBarProps {
@@ -32,6 +35,7 @@ export interface BotMessageActionBarProps {
 	onQuote?: () => void;
 	onEdit?: () => void;
 	onRetry?: () => void;
+	onBranch?: () => void;
 	disabled?: boolean;
 }
 
@@ -41,6 +45,7 @@ export const BotMessageActionBar = memo(function BotMessageActionBar({
 	onQuote,
 	onEdit,
 	onRetry,
+	onBranch,
 	disabled = false,
 }: BotMessageActionBarProps) {
 	const t = useT();
@@ -170,6 +175,19 @@ export const BotMessageActionBar = memo(function BotMessageActionBar({
 					className="omp-pressable flex size-6 items-center justify-center rounded-md text-(--omp-dim) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:opacity-40"
 				>
 					<Pencil size={12} />
+				</button>
+			)}
+			{onBranch && (
+				<button
+					type="button"
+					disabled={disabled}
+					onClick={onBranch}
+					data-bot-branch-action=""
+					aria-label={t("bots.branch.fromHere")}
+					title={t("bots.branch.fromHere")}
+					className="omp-pressable flex size-6 items-center justify-center rounded-md text-(--omp-dim) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:opacity-40"
+				>
+					<GitBranch size={12} />
 				</button>
 			)}
 			{onRetry && (
@@ -304,10 +322,25 @@ export function BotInlineFindBar({
 
 const APPROVAL_CYCLE: BotApprovalMode[] = ["inherit", "smart-auto", "executive-auto", "ask", "full-auto"];
 
-export function BotComposerQuickControls({ bot, onError }: { bot: BotProfile; onError: (message: string) => void }) {
+export function BotComposerQuickControls({
+	bot,
+	busy = false,
+	hideContextRing = false,
+	onRequestReset,
+	onOpenSideQuestion,
+	onError,
+}: {
+	bot: BotProfile;
+	busy?: boolean;
+	hideContextRing?: boolean;
+	onRequestReset?: () => void;
+	onOpenSideQuestion?: () => void;
+	onError: (message: string) => void;
+}) {
 	const t = useT();
 	const workspaceActive = useBotWorkspaceActive();
 	const hostMode = useBotHostStore(s => s.hostMode);
+	const canAside = useBotHostStore(s => s.hostMode === "local" || s.hostCapabilities.includes("bot-aside"));
 	const connectionState = useBotHostStore(s => s.connectionState);
 	const remoteModels = useBotHostStore(s => s.remoteModels);
 	const remoteModelsLoaded = useBotHostStore(s => s.remoteModelsLoaded);
@@ -463,6 +496,24 @@ export function BotComposerQuickControls({ bot, onError }: { bot: BotProfile; on
 				{displayPrefs.showToolSteps ? <Eye size={11} /> : <EyeOff size={11} />}
 				<span className="hidden sm:inline">{t("bots.display.stepsShort")}</span>
 			</button>
+
+			{canAside && onOpenSideQuestion && (
+				<button
+					type="button"
+					data-bot-open-aside=""
+					onClick={onOpenSideQuestion}
+					title={t("bots.aside.triggerHint")}
+					aria-label={t("bots.aside.title")}
+					className="omp-bot-row inline-flex items-center gap-1 px-2 py-0.5 text-(--omp-dim) hover:text-(--omp-text)"
+				>
+					<MessageCircleQuestion size={11} className="shrink-0" />
+					<span className="hidden sm:inline">/btw</span>
+				</button>
+			)}
+
+			{!hideContextRing && (
+				<BotContextRing botId={bot.id} busy={busy} onRequestReset={onRequestReset} onError={onError} />
+			)}
 		</div>
 	);
 }

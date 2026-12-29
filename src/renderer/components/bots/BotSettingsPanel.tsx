@@ -90,9 +90,12 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	const localHostProfile = useBotHostStore(s => s.localHostProfile);
 	const hostBackend = useBotHostStore(s => s.hostBackend);
 	const hostCapabilities = useBotHostStore(s => s.hostCapabilities);
+	const hostBootstrapLoaded = useBotHostStore(s => s.hostBootstrapLoaded);
 	const connected = useBotHostStore(s => s.connected);
 	const connectionState = useBotHostStore(s => s.connectionState);
 	const isRemoteDisconnected = hostMode !== "local" && !connected && connectionState !== "connected";
+	const supportsPromptSuggestions =
+		hostMode === "local" || !hostBootstrapLoaded || hostCapabilities.includes("prompt-suggestions");
 	const isNativeRemote =
 		hostMode === "remote" && (hostBackend === "native" || hostCapabilities.includes("native-host"));
 	const isDockerHost = hostMode === "local-docker" || (hostMode === "remote" && !isNativeRemote);
@@ -1356,6 +1359,41 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 							<option value="ask">{t("bots.approvalMode.ask")}</option>
 						</select>
 					</label>
+
+					<div className="flex items-start justify-between gap-2">
+						<div className="min-w-0">
+							<div className="text-omp-xxs font-medium text-(--omp-text)">
+								{t("bots.settings.promptSuggestions")}
+							</div>
+							<div className="text-omp-xxs leading-snug text-(--omp-muted)">
+								{t("bots.settings.promptSuggestionsHint")}
+							</div>
+						</div>
+						<button
+							type="button"
+							role="switch"
+							data-bot-toggle-prompt-suggestions=""
+							disabled={isRemoteDisconnected || workspacePolicySaving || !supportsPromptSuggestions}
+							aria-checked={workspaceSettings.promptSuggestionsEnabled !== false}
+							aria-label={t("bots.settings.promptSuggestions")}
+							onClick={() => {
+								if (workspacePolicySaving || isRemoteDisconnected || !supportsPromptSuggestions) return;
+								const next = workspaceSettings.promptSuggestionsEnabled === false;
+								setWorkspacePolicySaving(true);
+								setSettingsError(null);
+								void updateWorkspaceSettings({ promptSuggestionsEnabled: next })
+									.catch(err => {
+										if (mountedRef.current) setSettingsError(botErrorMessage(err));
+									})
+									.finally(() => {
+										if (mountedRef.current) setWorkspacePolicySaving(false);
+									});
+							}}
+							className="mt-0.5 shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent) disabled:cursor-not-allowed disabled:opacity-50"
+						>
+							<SwitchTrack on={workspaceSettings.promptSuggestionsEnabled !== false} />
+						</button>
+					</div>
 
 					<div className="flex items-start justify-between gap-2">
 						<div className="min-w-0">

@@ -9,6 +9,8 @@ import {
 	useRef,
 	useState,
 } from "react";
+import { isHiddenBotStubMessage } from "../../../shared/bot-message-preview";
+import type { BotGroupMessage, BotMessage } from "../../../shared/bot-protocol";
 import { insertDictated } from "../../lib/dictation";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
@@ -17,6 +19,7 @@ import type { TabRpc } from "../../lib/tab-rpc";
 import { useBotHostStore } from "../../stores/bot-host";
 import { useSettingsStore } from "../../stores/settings";
 import type { ChatWidth } from "../../stores/ui";
+import type { ConversationAnchor } from "../chat/chat-stream-utils";
 import { type ComposerDictation, useDictation } from "../layout/use-dictation";
 import { useBotWorkspaceActive } from "./bot-workspace-context";
 
@@ -436,4 +439,109 @@ export function useBotDictation(options: {
 			cancel: cancelBrowser,
 		},
 	};
+}
+
+function compactAnchorLine(raw: string, maxLen = 140): string {
+	const cleaned = raw
+		.replace(/\r?\n+/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (!cleaned) return "";
+	return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+}
+
+/**
+ * Builds jumpable ConversationNavigator anchors for a Bot DM transcript:
+ * one anchor per foreground user turn, annotated with the first clean line of the following assistant reply.
+ */
+export function buildBotConversationAnchors(
+	messages: readonly BotMessage[],
+	silentRunIds?: ReadonlySet<string>,
+): ConversationAnchor[] {
+	const anchors: ConversationAnchor[] = [];
+	for (let i = 0; i < messages.length; i += 1) {
+		const msg = messages[i];
+		if (msg?.role !== "user") continue;
+		if (msg.source && msg.source !== "chat") continue;
+		if (msg.runId && silentRunIds?.has(msg.runId)) continue;
+		if (isHiddenBotStubMessage(msg)) continue;
+
+		let replyPreview: string | undefined;
+		for (let j = i + 1; j < messages.length; j += 1) {
+			const next = messages[j];
+			if (!next) continue;
+			if (next.role === "user" && (!next.source || next.source === "chat")) break;
+			if (
+				next.role === "assistant" &&
+				!isHiddenBotStubMessage(next) &&
+				!(next.runId && silentRunIds?.has(next.runId))
+			) {
+				const line = compactAnchorLine(next.content, 110);
+				if (line) {
+					replyPreview = line;
+					break;
+				}
+			}
+		}
+
+		anchors.push({
+			key: msg.id,
+			rowIndex: i,
+			preview: compactAnchorLine(msg.content, 140),
+			...(replyPreview ? { replyPreview } : {}),
+			timestamp: msg.createdAt,
+			entryId: msg.id,
+		});
+	}
+	return anchors;
+}
+
+/**
+ * Builds jumpable ConversationNavigator anchors for a Group chat transcript:
+ * one anchor per user message, annotated with the first substantive bot reply that follows it.
+ */
+export function buildGroupConversationAnchors(
+	messages: readonly BotGroupMessage[],
+	silentRunIds?: ReadonlySet<string>,
+): ConversationAnchor[] {
+	const anchors: ConversationAnchor[] = [];
+	for (let i = 0; i < messages.length; i += 1) {
+		const msg = messages[i];
+		if (msg?.senderKind !== "user") continue;
+		if (msg.runId && silentRunIds?.has(msg.runId)) continue;
+		if (isHiddenBotStubMessage(msg)) continue;
+
+		let replyPreview: string | undefined;
+		for (let j = i + 1; j < messages.length; j += 1) {
+			const next = messages[j];
+			if (!next) continue;
+			if (next.senderKind === "user") {
+				if (!(next.runId && silentRunIds?.has(next.runId)) && !isHiddenBotStubMessage(next)) break;
+				continue;
+			}
+			if (
+				next.senderKind === "bot" &&
+				next.intent !== "invite" &&
+				next.intent !== "call" &&
+				!isHiddenBotStubMessage(next) &&
+				!(next.runId && silentRunIds?.has(next.runId))
+			) {
+				const line = compactAnchorLine(next.content, 110);
+				if (line) {
+					replyPreview = line;
+					break;
+				}
+			}
+		}
+
+		anchors.push({
+			key: msg.id,
+			rowIndex: i,
+			preview: compactAnchorLine(msg.content, 140),
+			...(replyPreview ? { replyPreview } : {}),
+			timestamp: msg.createdAt,
+			entryId: msg.id,
+		});
+	}
+	return anchors;
 }

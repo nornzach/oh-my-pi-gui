@@ -329,7 +329,7 @@ const TABLE_DELIMITER_RE = /^[ \t]{0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \
 const UNSETTLED_LINE_RE = /^[ \t]{0,3}(?:#{1,6}|[-*+]|\d{1,9}[.)]?|-+|=+|>|:+)[ \t]*$/;
 
 /** Collapse inline code spans to same-length filler so their content is never read as markup. */
-function maskInlineCode(line: string): { masked: string; openTick: boolean } {
+function maskInlineCode(line: string): { masked: string; openTickCount: number } {
 	let masked = "";
 	let index = 0;
 	while (index < line.length) {
@@ -340,13 +340,28 @@ function maskInlineCode(line: string): { masked: string; openTick: boolean } {
 		}
 		let run = 0;
 		while (line[index + run] === "`") run++;
-		const fence = "`".repeat(run);
-		const close = line.indexOf(fence, index + run);
-		if (close === -1) return { masked: masked + line.slice(index), openTick: true };
+		let scan = index + run;
+		let close = -1;
+		while (scan < line.length) {
+			if (line[scan] !== "`") {
+				scan++;
+				continue;
+			}
+			let closeRun = 0;
+			while (line[scan + closeRun] === "`") closeRun++;
+			if (closeRun === run) {
+				close = scan;
+				break;
+			}
+			scan += closeRun;
+		}
+		if (close === -1) {
+			return { masked: masked + " ".repeat(line.length - index), openTickCount: run };
+		}
 		masked += " ".repeat(close + run - index);
 		index = close + run;
 	}
-	return { masked, openTick: false };
+	return { masked, openTickCount: 0 };
 }
 
 /** Offset where the inline context still being written begins: its paragraph or list item. */
@@ -360,27 +375,60 @@ function openInlineContextStart(body: string): number {
 }
 
 /**
+ * Strip unfinished link/image/HTML/emphasis tails strictly outside inline code spans,
+ * using the same-length masked string so code spans like `` `arr[0 `` or `` `arr[` + x ``
+ * are never mangled.
+ */
+function stripUnclosedInlineSyntax(text: string, contextStart: number, maskedContext: string): string {
+	let out = text;
+	let masked = maskedContext;
+
+	const replaceTail = (pattern: RegExp, keepGroup1 = false) => {
+		const match = pattern.exec(masked);
+		if (!match) return;
+		const absStart = contextStart + match.index;
+		if (keepGroup1 && match[1] !== undefined) {
+			const labelStart = absStart + 1;
+			const labelEnd = labelStart + match[1].length;
+			out = out.slice(0, absStart) + out.slice(labelStart, labelEnd);
+			masked = masked.slice(0, match.index) + match[1];
+		} else {
+			out = out.slice(0, absStart);
+			masked = masked.slice(0, match.index);
+		}
+	};
+
+	// A link or image whose target is still arriving shows only its text, and a
+	// half-written HTML tag shows nothing.
+	replaceTail(/!\[[^\]\n]*\](?:\([^)\n]*)?$/);
+	replaceTail(/\[([^\]\n]*)\](?:\([^)\n]*)?$/, true);
+	replaceTail(/\[([^\]\n]*)$/, true);
+	replaceTail(/<\/?[A-Za-z][^>\n]*$/);
+	// A marker with nothing after it yet would render literally.
+	replaceTail(/(?:^|(?<=\s))(?:\*{1,3}|~{1,2})$/);
+
+	return out;
+}
+
+/**
  * Close emphasis and inline code that the model has opened but not yet closed,
  * so the live tail renders formatted instead of flashing raw `**`/`` ` ``
  * markers until the paragraph completes.
  */
 function closeInlineMarkup(text: string): string {
-	// A link or image whose target is still arriving shows only its text, and a
-	// half-written HTML tag shows nothing.
-	let out = text
-		.replace(/!\[[^\]\n]*\](?:\([^)\n]*)?$/, "")
-		.replace(/\[([^\]\n]*)\](?:\([^)\n]*)?$/, "$1")
-		.replace(/\[([^\]\n]*)$/, "$1")
-		.replace(/<\/?[A-Za-z][^>\n]*$/, "");
-	// A marker with nothing after it yet would render literally.
-	out = out.replace(/(?:^|(?<=\s))(?:\*{1,3}|~{1,2})$/, "");
+	const rawContextStart = openInlineContextStart(text);
+	const rawScan = maskInlineCode(text.slice(rawContextStart));
+	// Only strip unfinished links/HTML/markers when we are NOT inside an unclosed inline code span.
+	const out = rawScan.openTickCount > 0 ? text : stripUnclosedInlineSyntax(text, rawContextStart, rawScan.masked);
 
 	const trailing = /\s*$/.exec(out)?.[0] ?? "";
 	let body = out.slice(0, out.length - trailing.length);
 	const contextStart = openInlineContextStart(body);
 	let scan = maskInlineCode(body.slice(contextStart));
-	if (scan.openTick) {
-		body += "`";
+	if (scan.openTickCount > 0) {
+		const closer = "`".repeat(scan.openTickCount);
+		const pad = scan.openTickCount > 1 && body.endsWith("`") ? " " : "";
+		body += `${pad}${closer}`;
 		scan = maskInlineCode(body.slice(contextStart));
 	}
 	const masked = scan.masked;

@@ -5,7 +5,9 @@
 
 import type {
 	ActivitySourceId,
+	BotAgentWait,
 	BotApproval,
+	BotAsideSnapshot,
 	BotAttachment,
 	BotAutonomySnapshot,
 	BotBootstrapSnapshot,
@@ -17,6 +19,7 @@ import type {
 	BotConnectorActionResult,
 	BotConnectorSnapshot,
 	BotContainerStats,
+	BotContextUsageSnapshot,
 	BotDeferredApproval,
 	BotEvent,
 	BotExecutiveSettings,
@@ -28,6 +31,8 @@ import type {
 	BotHumanRequest,
 	BotHumanRequestStatus,
 	BotLogEntry,
+	BotMcpGrantPublic,
+	BotMcpServerStatus,
 	BotMemoryItem,
 	BotMemoryScope,
 	BotMessage,
@@ -39,13 +44,17 @@ import type {
 	BotRoutine,
 	BotRoutineProposal,
 	BotRun,
+	BotSecretMetaInput,
 	BotSkillItem,
+	BotThread,
 	BotUsageRunRecord,
 	BotVaultSecretMeta,
 	BotWorkspaceSettings,
 	CompanionNodeInfo,
 	CreateBotFileWatchInput,
 	CreateBotInput,
+	CreateBotMcpGrantInput,
+	CreateBotMcpGrantResult,
 	CreateBotMemoryInput,
 	CreateGroupInput,
 	CreateRoutineInput,
@@ -63,6 +72,7 @@ import type {
 	UpdateBotInput,
 	UpdateBotMemoryInput,
 	UpdateGroupInput,
+	UpdateRoutineInput,
 	UpdateSavedRemoteHostPatch,
 } from "./bot-protocol";
 import type { KeyEventLike } from "./chord";
@@ -207,6 +217,8 @@ export const IPC_EVENTS = {
 	PROGRESS_SET: "progress:set",
 	/** Main → renderer: the window entered or left fullscreen (boolean). */
 	WINDOW_FULLSCREEN: "window:fullscreen",
+	/** Main → renderer: mouse side-button or macOS trackpad swipe back/forward (-1 | 1). */
+	APP_NAVIGATE_HISTORY: "app:navigate-history",
 	/** Renderer → main: colors for the window controls drawn over the header (CaptionColors). */
 	WINDOW_CAPTION_COLORS: "window:caption-colors",
 	/** Renderer → main: open the app menu at a point in the window ({ x, y }). */
@@ -225,6 +237,10 @@ export const IPC_EVENTS = {
 	BOT_OPEN_TARGET: "bots:open-target",
 	/** Live SSH remote Bot Host deployment progress updates. */
 	BOT_DEPLOY_PROGRESS: "bots:deploy-progress",
+	/** Main → Screen Ask overlay: a new one-time capture token is ready to claim. */
+	SCREEN_ASK_CAPTURE_READY: "screen-ask:capture-ready",
+	/** Main → Screen Ask overlay: reset renderer overlay state (e.g. hotkey toggle-off / dismiss). */
+	SCREEN_ASK_RESET: "screen-ask:reset",
 } as const;
 
 // ============================================================================
@@ -339,6 +355,8 @@ export const IPC_COMMANDS = {
 	SETTINGS_IMPORT_APPLY: "settings:import-apply",
 	/** Whether the system-wide show/hide shortcut is registered (→ IpcWindowToggleStatus) */
 	PREFS_WINDOW_TOGGLE_STATUS: "prefs:window-toggle-status",
+	/** Whether the system-wide Screen Ask shortcut is registered (→ IpcWindowToggleStatus) */
+	PREFS_SCREEN_ASK_SHORTCUT_STATUS: "prefs:screen-ask-shortcut-status",
 	/** The keyboard layout a window read, by physical key code (renderer → main) */
 	PREFS_KEYBOARD_LAYOUT: "prefs:keyboard-layout",
 	/** Restart sidecar */
@@ -397,6 +415,14 @@ export const IPC_COMMANDS = {
 	/** Global floating quick-launcher window */
 	QUICK_LAUNCHER_TOGGLE: "quick-launcher:toggle",
 	QUICK_LAUNCHER_SUBMIT: "quick-launcher:submit",
+	SCREEN_ASK_OPEN: "screen-ask:open",
+	SCREEN_ASK_CLAIM_CAPTURE: "screen-ask:claim-capture",
+	SCREEN_ASK_CLAIM_PENDING: "screen-ask:claim-pending",
+	SCREEN_ASK_DOCK: "screen-ask:dock",
+	SCREEN_ASK_DISMISS: "screen-ask:dismiss",
+	SCREEN_ASK_OPEN_PRIVACY: "screen-ask:open-privacy",
+	SCREEN_ASK_SUBMIT_CODING: "screen-ask:submit-coding",
+	SCREEN_ASK_OPEN_BOT: "screen-ask:open-bot",
 	/** Read a workspace file with a byte cap */
 	FS_READ: "fs:read",
 	/** Read the plan-mode document off the RPC bus (with session-local fallback) */
@@ -478,6 +504,13 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_SEND_MESSAGE: "bots:local-send-message",
 	BOTS_LOCAL_LOAD_MESSAGES: "bots:local-load-messages",
 	BOTS_LOCAL_RESET_SESSION: "bots:local-reset-session",
+	BOTS_LOCAL_COMPACT_CONTEXT: "bots:local-compact-context",
+	BOTS_LOCAL_ASK_ASIDE: "bots:local-ask-aside",
+	BOTS_LOCAL_CANCEL_ASIDE: "bots:local-cancel-aside",
+	BOTS_LOCAL_LIST_THREADS: "bots:local-list-threads",
+	BOTS_LOCAL_CREATE_BRANCH: "bots:local-create-branch",
+	BOTS_LOCAL_UPDATE_THREAD: "bots:local-update-thread",
+	BOTS_LOCAL_DELETE_THREAD: "bots:local-delete-thread",
 	BOTS_LOCAL_CREATE_ROUTINE: "bots:local-create-routine",
 	BOTS_LOCAL_UPDATE_ROUTINE: "bots:local-update-routine",
 	BOTS_LOCAL_DELETE_ROUTINE: "bots:local-delete-routine",
@@ -487,6 +520,10 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_UNDO_ROUTINE_PROPOSAL: "bots:local-undo-routine-proposal",
 	BOTS_LOCAL_UPDATE_WORKSPACE_SETTINGS: "bots:local-update-workspace-settings",
 	BOTS_LOCAL_CANCEL_RUN: "bots:local-cancel-run",
+	BOTS_LOCAL_STEER_RUN: "bots:local-steer-run",
+	BOTS_LOCAL_EDIT_QUEUED_RUN: "bots:local-edit-queued-run",
+	BOTS_LOCAL_REORDER_QUEUED_RUNS: "bots:local-reorder-queued-runs",
+	BOTS_LOCAL_FORK_QUEUED_RUN: "bots:local-fork-queued-run",
 	BOTS_LOCAL_RESOLVE_APPROVAL: "bots:local-resolve-approval",
 	BOTS_LOCAL_TAKEOVER: "bots:local-takeover",
 	BOTS_LOCAL_RELEASE: "bots:local-release",
@@ -497,6 +534,14 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_RUN_TERMINAL: "bots:local-run-terminal",
 	BOTS_LOCAL_CREATE_GROUP: "bots:local-create-group",
 	BOTS_LOCAL_UPDATE_GROUP: "bots:local-update-group",
+	BOTS_LOCAL_TRANSFER_GROUP_OWNER: "bots:local-transfer-group-owner",
+	BOTS_LOCAL_LIST_WAITS: "bots:local-list-waits",
+	BOTS_LOCAL_CLOSE_WAIT: "bots:local-close-wait",
+	BOTS_LOCAL_MCP_STATUS: "bots:local-mcp-status",
+	BOTS_LOCAL_MCP_TOGGLE: "bots:local-mcp-toggle",
+	BOTS_LOCAL_MCP_CREATE_GRANT: "bots:local-mcp-create-grant",
+	BOTS_LOCAL_MCP_REVOKE_GRANT: "bots:local-mcp-revoke-grant",
+	BOTS_LOCAL_MCP_DELETE_GRANT: "bots:local-mcp-delete-grant",
 	BOTS_LOCAL_DELETE_GROUP: "bots:local-delete-group",
 	BOTS_LOCAL_SEND_GROUP_MESSAGE: "bots:local-send-group-message",
 	BOTS_LOCAL_LOAD_GROUP_MESSAGES: "bots:local-load-group-messages",
@@ -706,6 +751,17 @@ export interface MenuActionPayload {
 	cwd?: string;
 	prompt?: string;
 	autoSend?: boolean;
+	images?: ImageContent[];
+}
+
+export interface ScreenAskCapturePayload {
+	token: string;
+	dataUrl: string | null;
+	displayWidth: number;
+	displayHeight: number;
+	scaleFactor: number;
+	permissionDenied: boolean;
+	createdAt: number;
 }
 
 /** Payload broadcast when local models.yml or provider credentials change. */
@@ -1029,6 +1085,8 @@ export interface BotOpenTarget {
 	kind: "bot" | "group";
 	id: string;
 	drawer?: BotOpenDrawer;
+	hostMode?: "local" | "remote";
+	hostId?: string;
 }
 
 export interface IpcNotifyPayload {
@@ -1855,14 +1913,26 @@ export interface OmpApi {
 			content: string,
 			attachments?: BotAttachment[],
 			clientMessageId?: string,
+			threadId?: string | null,
 		): Promise<BotRun>;
-		loadMessages(botId: string, options?: { limit?: number; beforeCreatedAt?: number }): Promise<BotMessage[]>;
+		loadMessages(
+			botId: string,
+			options?: { limit?: number; beforeCreatedAt?: number; threadId?: string | null },
+		): Promise<BotMessage[]>;
 		resetSession(botId: string): Promise<void>;
+		compactContext?(botId: string, customInstructions?: string): Promise<BotContextUsageSnapshot | null>;
+		askAside?(botId: string, question: string, threadId?: string | null): Promise<BotAsideSnapshot>;
+		cancelAside?(botId: string, asideId?: string): Promise<void>;
+		listThreads?(botId?: string, includeArchived?: boolean): Promise<BotThread[]>;
+		createBranch?(
+			botId: string,
+			branchMessageId: string,
+			title?: string,
+		): Promise<{ thread: BotThread; messages: BotMessage[] }>;
+		updateThread?(threadId: string, patch: { title?: string; archived?: boolean }): Promise<BotThread | null>;
+		deleteThread?(threadId: string): Promise<boolean>;
 		createRoutine(input: CreateRoutineInput): Promise<BotRoutine>;
-		updateRoutine?(
-			routineId: string,
-			patch: Partial<Pick<BotRoutine, "name" | "prompt" | "schedule" | "enabled">>,
-		): Promise<BotRoutine>;
+		updateRoutine?(routineId: string, patch: UpdateRoutineInput): Promise<BotRoutine>;
 		deleteRoutine(routineId: string): Promise<void>;
 		toggleRoutine(routineId: string): Promise<BotRoutine>;
 		runRoutine(routineId: string): Promise<BotRun>;
@@ -1870,6 +1940,17 @@ export interface OmpApi {
 		undoRoutineProposal(proposalId: string): Promise<BotRoutineProposal | null>;
 		updateWorkspaceSettings(patch: Partial<BotWorkspaceSettings>): Promise<BotWorkspaceSettings>;
 		cancelRun(runId: string): Promise<BotRun | null>;
+		steerRun?(
+			botId: string,
+			message: string,
+			options?: { queuedRunId?: string; threadId?: string | null },
+		): Promise<{ ok: boolean; steeredRunId: string; removedQueuedRunId?: string | null }>;
+		editQueuedRun?(runId: string, content: string): Promise<{ run: BotRun; message: BotMessage | null }>;
+		reorderQueuedRuns?(botId: string, runIds: string[], threadId?: string | null): Promise<{ runIds: string[] }>;
+		forkQueuedRunToBranch?(
+			runId: string,
+			title?: string,
+		): Promise<{ thread: BotThread; messages: BotMessage[]; run: BotRun; message: BotMessage }>;
 		resolveApproval(approvalId: string, approved: boolean, choice?: string): Promise<BotApproval | null>;
 		takeover(botId: string, options?: { preserveActiveRun?: boolean }): Promise<BotComputer>;
 		release(botId: string): Promise<BotComputer>;
@@ -1880,6 +1961,14 @@ export interface OmpApi {
 		runTerminal(botId: string, command: string): Promise<{ stdout: string; stderr: string; exitCode: number }>;
 		createGroup(input: CreateGroupInput): Promise<BotGroup>;
 		updateGroup(groupId: string, patch: UpdateGroupInput): Promise<BotGroup>;
+		transferGroupOwner?(groupId: string, ownerBotId: string, reason?: string): Promise<BotGroup>;
+		listWaits?(botId?: string, includeClosed?: boolean): Promise<BotAgentWait[]>;
+		closeWait?(waitId: string, note?: string): Promise<BotAgentWait | null>;
+		getMcpStatus?(): Promise<BotMcpServerStatus>;
+		setMcpEnabled?(enabled: boolean, port?: number): Promise<BotMcpServerStatus>;
+		createMcpGrant?(input: CreateBotMcpGrantInput): Promise<CreateBotMcpGrantResult>;
+		revokeMcpGrant?(grantId: string): Promise<BotMcpGrantPublic | null>;
+		deleteMcpGrant?(grantId: string): Promise<{ ok: boolean }>;
 		deleteGroup(groupId: string): Promise<void>;
 		sendGroupMessage(
 			groupId: string,
@@ -2012,7 +2101,7 @@ export interface OmpApi {
 		setVaultSecret(
 			keyName: string,
 			value: string,
-			meta?: { description?: string; scope?: string },
+			meta?: BotSecretMetaInput,
 		): Promise<{ ok: boolean; secret?: BotVaultSecretMeta; error?: string }>;
 		deleteVaultSecret(keyName: string): Promise<{ ok: boolean; deleted?: boolean; error?: string }>;
 		listBrainFiles(): Promise<BotBrainFileEntry[]>;
@@ -2102,6 +2191,7 @@ export interface OmpApi {
 	windowChrome: {
 		isFullScreen(): Promise<boolean>;
 		onFullScreenChange(callback: (fullScreen: boolean) => void): () => void;
+		onNavigateHistory?(callback: (direction: -1 | 1) => void): () => void;
 		setCaptionColors(colors: CaptionColors): void;
 		showAppMenu(anchor: { x: number; y: number }): void;
 	};
@@ -2618,6 +2708,7 @@ export interface OmpApi {
 		/** Fires in every window after any window saves shortcut changes. */
 		onKeymapChanged(callback: () => void): () => void;
 		windowToggleStatus(): Promise<IpcWindowToggleStatus>;
+		screenAskShortcutStatus(): Promise<IpcWindowToggleStatus>;
 		/** Report the keyboard layout in use: code → the character its key types unshifted. */
 		setKeyboardLayout(layout: Record<string, string>): Promise<void>;
 		updateLaunchProfile(cwd: string, patch: Partial<LaunchProfile>): Promise<LaunchProfile>;
@@ -2729,5 +2820,22 @@ export interface OmpApi {
 	quickLauncher: {
 		toggle(): Promise<void>;
 		submit(payload: { prompt: string; cwd?: string; autoSend?: boolean }): Promise<void>;
+	};
+	screenAsk?: {
+		open(): Promise<void>;
+		claimCapture(token: string): Promise<ScreenAskCapturePayload | null>;
+		claimPendingToken(): Promise<{ token: string } | null>;
+		dock(): Promise<void>;
+		dismiss(): Promise<void>;
+		openPrivacySettings(): Promise<void>;
+		submitToCoding(payload: {
+			prompt: string;
+			imageBase64: string;
+			mimeType?: string;
+			autoSend?: boolean;
+		}): Promise<void>;
+		openBotInMain(target: string | { id: string; hostMode?: "local" | "remote"; hostId?: string }): Promise<void>;
+		onCaptureReady(callback: (payload: { token: string }) => void): () => void;
+		onReset(callback: () => void): () => void;
 	};
 }

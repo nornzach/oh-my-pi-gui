@@ -1,12 +1,16 @@
 /**
- * In-memory preference & state store cache wrapping `electron-store` JSON files.
+ * In-memory preference & state store cache wrapping `VersionedJsonStore` (M9).
  *
- * Eliminates synchronous `fs.readFileSync` on every `.get()` and synchronous
- * `atomically` `fsyncSync` stalls on every `.set()` by:
- * - Loading the JSON file once lazily on first access (0 ms O(1) cached reads).
+ * Eliminates synchronous `fs.readFileSync` on every `.get()` and repeated
+ * synchronous stalls on rapid `.set()` calls while providing downgrade-safe
+ * atomic persistence:
+ * - Loading the JSON file once lazily via `VersionedJsonStore` (`schemaVersion: 1`),
+ *   transparently adopting legacy unversioned plain-object JSON files (`v0 -> v1`).
+ * - Preserving higher-version files untouched and routing writes to `<file>.v1.json`
+ *   without `.corrupt` renaming, plus atomic `.last-good` backup + `fsyncSync` durability.
  * - Skipping no-op writes via `isDeepStrictEqual`.
  * - Coalescing mutations into a 150 ms debounced async atomic write
- *   (`mkdir` + `writeFile(tmp)` + `rename(tmp, target)`).
+ *   (`mkdir` + `writeFile(tmp)` + `sync` + `rename(tmp, target)` + `.last-good` backup).
  * - Exposing `flushSync()` / `flushAllPrefsCachesSync()` for app quit durability.
  */
 
@@ -15,7 +19,10 @@ import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import Store from "electron-store";
+import { type VersionedEnvelope, VersionedJsonStore } from "../shared/versioned-json-store";
 
+const PREFS_SCHEMA_VERSION = 1;
+const PREFS_FILE_MODE = 0o600;
 const DEFAULT_DEBOUNCE_MS = 150;
 const MAX_TRANSIENT_RETRIES = 5;
 const DEFAULT_RETRY_BASE_DELAY_MS = 50;
@@ -128,14 +135,57 @@ function deleteAtPath(root: Record<string, unknown>, segments: readonly string[]
 	return true;
 }
 
+function serializePrefsEnvelope(data: Record<string, unknown>): string {
+	const envelope: VersionedEnvelope<Record<string, unknown>> = {
+		schemaVersion: PREFS_SCHEMA_VERSION,
+		updatedAt: Date.now(),
+		data,
+	};
+	return `${JSON.stringify(envelope, null, 2)}\n`;
+}
+
+function writeTempFileSyncDurable(tmpPath: string, payload: string, mode = PREFS_FILE_MODE): void {
+	let fd: number | null = null;
+	try {
+		fd = fs.openSync(tmpPath, "w", mode);
+		fs.writeSync(fd, payload, 0, "utf8");
+		fs.fsyncSync(fd);
+		fs.closeSync(fd);
+		fd = null;
+	} catch (err) {
+		if (fd !== null) {
+			try {
+				fs.closeSync(fd);
+			} catch {
+				// ignore
+			}
+		}
+		throw err;
+	}
+}
+
+async function writeTempFileAsyncDurable(tmpPath: string, payload: string, mode = PREFS_FILE_MODE): Promise<void> {
+	const handle = await fsp.open(tmpPath, "w", mode);
+	try {
+		await handle.writeFile(payload, "utf8");
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+}
+
 export class MainPrefsCache<T extends Record<string, unknown> = Record<string, unknown>> {
 	readonly #backingStore: PrefsCacheStoreLike<T> | null;
 	readonly #filePath: string | null;
+	readonly #versionedStore: VersionedJsonStore<Record<string, unknown>> | null;
 	readonly #debounceMs: number;
 	readonly #retryBaseDelayMs: number;
+	readonly #hasCustomRenameSync: boolean;
 	readonly #writeFile: (filePath: string, data: string, encoding: BufferEncoding) => Promise<void>;
 	readonly #renameSync: (oldPath: string, newPath: string) => void;
 	#data: Record<string, unknown> = {};
+	#activeWritePath: string | null = null;
+	#bypassToSidecar = false;
 	#loaded = false;
 	#dirty = false;
 	#revision = 0;
@@ -156,14 +206,31 @@ export class MainPrefsCache<T extends Record<string, unknown> = Record<string, u
 			this.#filePath =
 				options?.filePath ?? (typeof source.path === "string" && source.path.length > 0 ? source.path : null);
 		}
+		this.#versionedStore =
+			this.#filePath !== null
+				? new VersionedJsonStore<Record<string, unknown>>({
+						filePath: this.#filePath,
+						currentVersion: PREFS_SCHEMA_VERSION,
+						mode: PREFS_FILE_MODE,
+						defaultValue: () => ({}),
+						migrate: raw => (isPlainRecord(raw) ? raw : {}),
+					})
+				: null;
+		this.#activeWritePath = this.#filePath;
 		this.#debounceMs = Math.max(0, options?.debounceMs ?? DEFAULT_DEBOUNCE_MS);
 		this.#retryBaseDelayMs = Math.max(1, options?.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS);
-		this.#writeFile = options?.writeFile ?? ((target, data, encoding) => fsp.writeFile(target, data, encoding));
+		this.#hasCustomRenameSync = typeof options?.renameSync === "function";
+		this.#writeFile = options?.writeFile ?? ((target, data) => writeTempFileAsyncDurable(target, data));
 		this.#renameSync = options?.renameSync ?? ((from, to) => fs.renameSync(from, to));
 	}
 
 	get path(): string | null {
 		return this.#filePath;
+	}
+
+	get activeWritePath(): string | null {
+		this.#ensureLoaded();
+		return this.#activeWritePath;
 	}
 
 	get store(): T {
@@ -240,9 +307,9 @@ export class MainPrefsCache<T extends Record<string, unknown> = Record<string, u
 	}
 
 	/**
-	 * Synchronously persist any pending dirty snapshot using atomic write + rename
-	 * (no `fsyncSync`). Safe to call during app teardown / quit so zero preference
-	 * edits are lost.
+	 * Synchronously persist any pending dirty snapshot via `VersionedJsonStore`
+	 * (`tmp -> fsyncSync -> rename` + `.last-good` backup, downgrade-safe `.v1.json` sidecar).
+	 * Safe to call during app teardown / quit so zero preference edits are lost.
 	 */
 	flushSync(): void {
 		if (this.#flushTimer !== null) {
@@ -251,16 +318,33 @@ export class MainPrefsCache<T extends Record<string, unknown> = Record<string, u
 		}
 		this.#clearRetryTimer();
 		this.#retryAttempts = 0;
-		if (!this.#dirty || this.#filePath === null) return;
-		const filePath = this.#filePath;
+		if (!this.#dirty || this.#filePath === null || this.#versionedStore === null) return;
 		const targetRevision = this.#revision;
 		this.#syncEpoch++;
-		const payload = `${JSON.stringify(this.#data, null, "\t")}\n`;
-		const tmp = `${filePath}.tmp-${process.pid}-${++tmpCounter}`;
+		if (!this.#hasCustomRenameSync) {
+			try {
+				const written = this.#versionedStore.write(this.#data);
+				this.#activeWritePath = written.writtenPath;
+				this.#bypassToSidecar = written.bypassedPrimary;
+				this.#flushedRevision = targetRevision;
+				this.#dirty = false;
+			} catch (error) {
+				console.error(`[prefs-cache] flushSync failed for ${this.#filePath}:`, error);
+			}
+			return;
+		}
+		const targetPath = this.#resolveWriteTargetPath();
+		const payload = serializePrefsEnvelope(this.#data);
+		const tmp = `${targetPath}.tmp-${process.pid}-${++tmpCounter}`;
+		const backupPath = `${targetPath}.last-good`;
+		const backupTmp = `${backupPath}.tmp-${process.pid}-${++tmpCounter}`;
 		try {
-			fs.mkdirSync(path.dirname(filePath), { recursive: true });
-			fs.writeFileSync(tmp, payload, "utf8");
-			this.#renameSync(tmp, filePath);
+			fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+			writeTempFileSyncDurable(tmp, payload);
+			this.#renameSync(tmp, targetPath);
+			writeTempFileSyncDurable(backupTmp, payload);
+			fs.renameSync(backupTmp, backupPath);
+			this.#activeWritePath = targetPath;
 			this.#flushedRevision = targetRevision;
 			this.#dirty = false;
 		} catch (error) {
@@ -269,7 +353,12 @@ export class MainPrefsCache<T extends Record<string, unknown> = Record<string, u
 			} catch {
 				// Best-effort temp cleanup.
 			}
-			console.error(`[prefs-cache] flushSync failed for ${filePath}:`, error);
+			try {
+				fs.rmSync(backupTmp, { force: true });
+			} catch {
+				// Best-effort temp cleanup.
+			}
+			console.error(`[prefs-cache] flushSync failed for ${targetPath}:`, error);
 		}
 	}
 
@@ -283,6 +372,7 @@ export class MainPrefsCache<T extends Record<string, unknown> = Record<string, u
 		this.#retryAttempts = 0;
 		this.#syncEpoch++;
 		this.#dirty = false;
+		this.#bypassToSidecar = false;
 		this.#loaded = false;
 		this.#ensureLoaded();
 	}
@@ -290,11 +380,12 @@ export class MainPrefsCache<T extends Record<string, unknown> = Record<string, u
 	#ensureLoaded(): void {
 		if (this.#loaded) return;
 		this.#loaded = true;
-		if (this.#filePath !== null) {
+		if (this.#versionedStore !== null) {
 			try {
-				const raw = fs.readFileSync(this.#filePath, "utf8");
-				const parsed: unknown = JSON.parse(raw);
-				this.#data = isPlainRecord(parsed) ? parsed : {};
+				const result = this.#versionedStore.read();
+				this.#data = isPlainRecord(result.value) ? cloneValue(result.value) : {};
+				this.#activeWritePath = result.activeWritePath;
+				this.#bypassToSidecar = result.activeWritePath === this.#versionedStore.sidecarPath;
 			} catch {
 				this.#data = {};
 			}
@@ -302,6 +393,30 @@ export class MainPrefsCache<T extends Record<string, unknown> = Record<string, u
 		}
 		const backing = this.#backingStore?.store;
 		this.#data = isPlainRecord(backing) ? cloneValue(backing) : {};
+	}
+
+	/**
+	 * Re-probes primary & `.last-good` via `VersionedJsonStore` before any async or
+	 * custom-seam write so we NEVER clobber a newer schema or corrupt primary file.
+	 */
+	#resolveWriteTargetPath(): string {
+		const store = this.#versionedStore!;
+		if (!this.#bypassToSidecar) {
+			const probe = store.read();
+			if (probe.activeWritePath === store.sidecarPath) {
+				this.#bypassToSidecar = true;
+			} else if (probe.source === "last-good" && fs.existsSync(store.primaryPath)) {
+				// Recovering cleanly from a compatible `.last-good`: preserve the corrupt primary copy first.
+				try {
+					fs.copyFileSync(store.primaryPath, `${store.primaryPath}.corrupt-${Date.now()}`);
+				} catch {
+					// best effort
+				}
+			}
+		}
+		const target = this.#bypassToSidecar ? store.sidecarPath : store.primaryPath;
+		this.#activeWritePath = target;
+		return target;
 	}
 
 	#clearRetryTimer(): void {
@@ -338,18 +453,20 @@ export class MainPrefsCache<T extends Record<string, unknown> = Record<string, u
 	}
 
 	async #drainAsyncWrites(): Promise<void> {
-		const filePath = this.#filePath;
-		if (filePath === null) {
+		if (this.#filePath === null || this.#versionedStore === null) {
 			this.#dirty = false;
 			return;
 		}
 		while (this.#dirty && this.#flushedRevision < this.#revision) {
 			const targetRevision = this.#revision;
 			const epoch = this.#syncEpoch;
-			const payload = `${JSON.stringify(this.#data, null, "\t")}\n`;
-			const tmp = `${filePath}.tmp-${process.pid}-${++tmpCounter}`;
+			const targetPath = this.#resolveWriteTargetPath();
+			const payload = serializePrefsEnvelope(this.#data);
+			const tmp = `${targetPath}.tmp-${process.pid}-${++tmpCounter}`;
+			const backupPath = `${targetPath}.last-good`;
+			const backupTmp = `${backupPath}.tmp-${process.pid}-${++tmpCounter}`;
 			try {
-				await fsp.mkdir(path.dirname(filePath), { recursive: true });
+				await fsp.mkdir(path.dirname(targetPath), { recursive: true });
 				await this.#writeFile(tmp, payload, "utf8");
 				// A synchronous flush or reload superseded this snapshot while writeFile was in flight.
 				if (this.#syncEpoch !== epoch) {
@@ -359,7 +476,14 @@ export class MainPrefsCache<T extends Record<string, unknown> = Record<string, u
 				// Perform the final swap synchronously right after the epoch guard so no
 				// libuv-vs-main-thread race can land a stale rename after `flushSync()` /
 				// `reloadFromDisk()`.
-				this.#renameSync(tmp, filePath);
+				this.#renameSync(tmp, targetPath);
+				// Persist atomic `.last-good` backup for whichever path we own (never primary's backup if bypassed).
+				await writeTempFileAsyncDurable(backupTmp, payload);
+				if (this.#syncEpoch !== epoch) {
+					await fsp.rm(backupTmp, { force: true }).catch(() => {});
+					continue;
+				}
+				fs.renameSync(backupTmp, backupPath);
 				this.#retryAttempts = 0;
 				this.#flushedRevision = Math.max(this.#flushedRevision, targetRevision);
 				if (this.#flushedRevision >= this.#revision) {
@@ -367,6 +491,7 @@ export class MainPrefsCache<T extends Record<string, unknown> = Record<string, u
 				}
 			} catch (error) {
 				await fsp.rm(tmp, { force: true }).catch(() => {});
+				await fsp.rm(backupTmp, { force: true }).catch(() => {});
 				if (this.#syncEpoch !== epoch) {
 					continue;
 				}
@@ -381,11 +506,11 @@ export class MainPrefsCache<T extends Record<string, unknown> = Record<string, u
 					}, delayMs);
 					this.#retryTimer.unref?.();
 					console.warn(
-						`[prefs-cache] transient write error (${(error as NodeJS.ErrnoException).code}) for ${filePath}; retrying in ${delayMs}ms (attempt ${this.#retryAttempts}/${MAX_TRANSIENT_RETRIES})`,
+						`[prefs-cache] transient write error (${(error as NodeJS.ErrnoException).code}) for ${targetPath}; retrying in ${delayMs}ms (attempt ${this.#retryAttempts}/${MAX_TRANSIENT_RETRIES})`,
 					);
 					break;
 				}
-				console.error(`[prefs-cache] async write failed for ${filePath}:`, error);
+				console.error(`[prefs-cache] async write failed for ${targetPath}:`, error);
 				break;
 			}
 		}
@@ -419,12 +544,19 @@ export function getSharedStoreCache<T extends Record<string, unknown> = Record<s
 	const key = `${name}\0${envFingerprint()}`;
 	const existing = sharedCaches.get(key);
 	if (existing) return existing as MainPrefsCache<T>;
-	// Pre-typed variable bypasses electron-store's Options excess-property check
-	// so `projectName` passes through to `conf` in non-Electron test environments
-	// while Electron's own `userData` cwd still wins in the real app.
-	const storeOptions = { name, projectName: "omp-gui" };
-	const store = new Store<T>(storeOptions);
-	const cache = new MainPrefsCache<T>(store as unknown as PrefsCacheStoreLike<T>, options);
+	// Resolve the exact electron-store/conf directory via a non-existent probe name
+	// so `conf`'s constructor never reads, parses, or throws on a corrupt/future-version
+	// target JSON file before `VersionedJsonStore` can recover or route to `.v1.json`.
+	// When `electron-store` is mocked in tests without `.path`, fall back to the mock store.
+	const probeOptions = { name: "__omp_path_probe__", projectName: "omp-gui" };
+	const probe = new Store<T>(probeOptions);
+	const resolvedPath =
+		typeof probe.path === "string" && probe.path.length > 0
+			? path.join(path.dirname(probe.path), `${name}.json`)
+			: null;
+	const cache = resolvedPath
+		? new MainPrefsCache<T>(resolvedPath, options)
+		: new MainPrefsCache<T>(probe as unknown as PrefsCacheStoreLike<T>, options);
 	sharedCaches.set(key, cache as unknown as MainPrefsCache<Record<string, unknown>>);
 	return cache;
 }

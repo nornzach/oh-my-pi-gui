@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { mkdirSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -17,6 +18,7 @@ import { ActivityHub } from "../activity-hub";
 import { ChannelManager } from "../bot-host/channels/manager";
 import { SidecarManager } from "../sidecar";
 import { type CompanionSocketLike, isProtectedSoulPath } from "./companion-bridge";
+import { LocalBotMcpHttpServer } from "./mcp-http";
 import {
 	buildLocalShellSpawnSpec,
 	LocalBotRuntime,
@@ -32,7 +34,10 @@ type SidecarHandler = (
 	sidecar: FakeSidecar,
 	cmd: RpcCommand,
 	spec: LocalBotSidecarSpec,
-) => Promise<{ data?: unknown } | void> | { data?: unknown } | void;
+) =>
+	| Promise<{ data?: unknown; success?: boolean; error?: string } | void>
+	| { data?: unknown; success?: boolean; error?: string }
+	| void;
 
 class FakeSidecar extends EventEmitter implements LocalBotSidecar {
 	status: SidecarStatus = "asleep";
@@ -49,6 +54,15 @@ class FakeSidecar extends EventEmitter implements LocalBotSidecar {
 			command: async (cmd: RpcCommand): Promise<RpcResponse> => {
 				this.commands.push(cmd);
 				const override = await this.handler(this, cmd, this.spec);
+				if (override && typeof override === "object" && override.success === false) {
+					return {
+						id: cmd.id ?? "1",
+						type: "response",
+						command: cmd.type,
+						success: false,
+						error: override.error ?? "Command failed.",
+					};
+				}
 				return {
 					id: cmd.id ?? "1",
 					type: "response",
@@ -1566,7 +1580,7 @@ describe("LocalBotRuntime", () => {
 		const worker = runtime.createBot({ name: "Worker", role: "Worker", instructions: "Work" });
 		const bystander = runtime.createBot({ name: "Bystander", role: "Other", instructions: "Other" });
 
-		// 1. DM uses sessions/chat, routine isolates via new_session (or sessions/ephemeral on cold boot).
+		// 1. DM uses sessions/chat, routine isolates cleanly into sessions/ephemeral (never polluting sessions/chat).
 		const dmRun = await runtime.sendMessage(chief.id, "dm-hello");
 		await vi.waitFor(() => expect(store.getRun(dmRun.id)?.state).toBe("succeeded"));
 		const routine = runtime.createRoutine({
@@ -1577,8 +1591,11 @@ describe("LocalBotRuntime", () => {
 		});
 		const routineRun = await runtime.runRoutine(routine);
 		await vi.waitFor(() => expect(store.getRun(routineRun.id)?.state).toBe("succeeded"));
+		const routineRun2 = await runtime.runRoutine(routine);
+		await vi.waitFor(() => expect(store.getRun(routineRun2.id)?.state).toBe("succeeded"));
 		const chiefDirs = spawnedSessionDirs.filter(dir => dir.includes(chief.id));
 		expect(chiefDirs.some(dir => dir.endsWith("/chat") || dir.endsWith("\\chat"))).toBe(true);
+		expect(chiefDirs.some(dir => dir.endsWith("/ephemeral") || dir.endsWith("\\ephemeral"))).toBe(true);
 		const allCommands = spawnedSidecars.flatMap(sc => sc.commands.map(c => c.type));
 		expect(allCommands).toContain("new_session");
 		// Cold routine on a fresh bot boots into sessions/ephemeral, never sessions/chat.
@@ -6813,6 +6830,7 @@ describe("LocalBotRuntime", () => {
 			}
 		});
 		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
 		const chief = store.listBots().find(b => b.isMain)!;
 
 		// 1. Silent verdict: 1 single message, 0 shadow_advisor tool steps, 1 prompt pass.
@@ -10488,5 +10506,2596 @@ describe("LocalBotRuntime", () => {
 				headers: { "X-Secret": "keep-me" },
 			}),
 		);
+	});
+
+	it("M12 warm-cache expiry pre-compaction triggers silently in window, trips circuit breaker, and resets on model switch or session reset", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-m12-compact-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		let contextPercent = 78;
+		let contextTokens = 156_000;
+		let compactMode: "effective" | "ineffective" | "fail" = "effective";
+		let compactCount = 0;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			createSidecar: spec =>
+				new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type === "get_state") {
+						return {
+							data: {
+								contextUsage: {
+									tokens: contextTokens,
+									contextWindow: 200_000,
+									percent: contextPercent,
+								},
+							},
+						};
+					}
+					if (cmd.type === "get_context_report") {
+						return {
+							data: {
+								usedTokens: contextTokens,
+								contextWindow: 200_000,
+								percent: contextPercent,
+							},
+						};
+					}
+					if (cmd.type === "compact") {
+						compactCount += 1;
+						if (compactMode === "fail") {
+							throw new Error("Compaction upstream timeout");
+						}
+						if (compactMode === "effective") {
+							contextTokens = 60_000;
+							contextPercent = 30;
+						}
+						return { data: { compacted: true } };
+					}
+					if (cmd.type === "set_model") {
+						return { data: { ok: true } };
+					}
+					if (cmd.type === "prompt") {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: {
+										role: "assistant",
+										content: [{ type: "text", text: "Done." }],
+									},
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						});
+					}
+				}),
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = store.listBots().find(b => b.isMain)!;
+
+		// Complete a foreground DM turn so activity + high context usage (78%) are recorded.
+		let fakeNow = Date.now();
+		const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+		cleanups.push(async () => {
+			nowSpy.mockRestore();
+		});
+
+		const run1 = await runtime.sendMessage(chief.id, "Analyze large workspace");
+		await vi.waitFor(() => expect(store.getRun(run1.id)?.state).toBe("succeeded"));
+		const tActivity = fakeNow;
+		const msgCountBefore = store.listMessages(chief.id).length;
+
+		// Default provider TTL tier is [4.5m, 9.5m]:
+		// Too fresh (+1m idle) -> should NOT trigger compaction.
+		expect(await runtime.runCacheExpiryCompactionSweep(tActivity + 60_000)).toEqual([]);
+		expect(compactCount).toBe(0);
+
+		// Past warm-cache window (+12m idle > 9.5m) -> should NOT trigger compaction.
+		expect(await runtime.runCacheExpiryCompactionSweep(tActivity + 12 * 60_000)).toEqual([]);
+		expect(compactCount).toBe(0);
+
+		// Inside default warm-cache pre-expiry window (+5m idle in [4.5m, 9.5m]) -> triggers silently!
+		fakeNow = tActivity + 5 * 60_000;
+		const compacted1 = await runtime.runCacheExpiryCompactionSweep(fakeNow);
+		expect(compacted1).toEqual([chief.id]);
+		expect(compactCount).toBe(1);
+		// Must be silent: no new chat messages created, context usage snapshot updated.
+		expect(store.listMessages(chief.id).length).toBe(msgCountBefore);
+		expect(runtime.getContextUsageMap()[chief.id]?.percent).toBe(30);
+		expect(events.some(e => e.type === "bot.context.updated" && e.botId === chief.id && e.usage.percent === 30)).toBe(
+			true,
+		);
+
+		// Trip circuit breaker after 2 consecutive compaction failures (each after 10m cooldown, within [4.5m, 9.5m] idle).
+		contextTokens = 160_000;
+		contextPercent = 80;
+		compactMode = "fail";
+		fakeNow = tActivity + 20 * 60_000;
+		const run2 = await runtime.sendMessage(chief.id, "Another heavy turn");
+		await vi.waitFor(() => expect(store.getRun(run2.id)?.state).toBe("succeeded"));
+
+		// 1st failure (+5m idle, >10m since lastAutoCompactAt)
+		fakeNow += 5 * 60_000;
+		expect(await runtime.runCacheExpiryCompactionSweep(fakeNow)).toEqual([]);
+		expect(compactCount).toBe(2);
+
+		// 2nd failure (new activity after 15m cooldown, then +5m idle) -> trips circuit breaker
+		fakeNow += 15 * 60_000;
+		const run3 = await runtime.sendMessage(chief.id, "Third heavy turn");
+		await vi.waitFor(() => expect(store.getRun(run3.id)?.state).toBe("succeeded"));
+		fakeNow += 5 * 60_000;
+		expect(await runtime.runCacheExpiryCompactionSweep(fakeNow)).toEqual([]);
+		expect(compactCount).toBe(3);
+
+		// Circuit broken: 3rd sweep does NOT call compact even past cooldown & inside TTL window!
+		fakeNow += 15 * 60_000;
+		const run4 = await runtime.sendMessage(chief.id, "Fourth heavy turn");
+		await vi.waitFor(() => expect(store.getRun(run4.id)?.state).toBe("succeeded"));
+		fakeNow += 5 * 60_000;
+		expect(await runtime.runCacheExpiryCompactionSweep(fakeNow)).toEqual([]);
+		expect(compactCount).toBe(3);
+
+		// Switching model to Anthropic 5m tier ([4m, 5.5m]) clears circuit breaker!
+		compactMode = "effective";
+		fakeNow += 15 * 60_000;
+		runtime.updateBot(chief.id, { model: "anthropic/claude-opus-4-1m" });
+		const tSwitch = fakeNow;
+		// Past Anthropic 5m tier max (+6m > 5.5m) -> should NOT trigger.
+		expect(await runtime.runCacheExpiryCompactionSweep(tSwitch + 6 * 60_000)).toEqual([]);
+		expect(compactCount).toBe(3);
+		// Inside Anthropic 5m tier ([4m, 5.5m] -> +4.5m) -> triggers!
+		fakeNow = tSwitch + 4.5 * 60_000;
+		const compactedAfterSwitch = await runtime.runCacheExpiryCompactionSweep(fakeNow);
+		expect(compactedAfterSwitch).toEqual([chief.id]);
+		expect(compactCount).toBe(4);
+
+		// Quarantined bots and resetSession bots are never auto-compacted.
+		const quarantined = runtime.createBot({
+			name: "Quarantined Bot",
+			model: "anthropic/claude-sonnet-4",
+			trustZone: "quarantined",
+		});
+		contextTokens = 170_000;
+		contextPercent = 85;
+		const qRun = await runtime.sendMessage(quarantined.id, "Inspect untrusted data");
+		await vi.waitFor(() => expect(store.getRun(qRun.id)?.state).toBe("succeeded"));
+		expect(await runtime.runCacheExpiryCompactionSweep(fakeNow + 4.5 * 60_000)).toEqual([]);
+
+		// resetSession clears compaction state so sweep won't trigger until new activity.
+		await runtime.resetSession(chief.id);
+		expect(await runtime.runCacheExpiryCompactionSweep(fakeNow + 4.5 * 60_000)).toEqual([]);
+	});
+
+	it("M13 foreground queue controls: steer (direct, queued, follow_up fallback), edit, reorder + restart persistence, and fork to branch", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-m13-queue-"));
+		const dbPath = path.join(rootDir, "bots.sqlite");
+		const store = new LocalBotStore(dbPath);
+		const events: BotEvent[] = [];
+		const executedPrompts: string[] = [];
+		const receivedRpcCommands: Array<{ type: string; message?: string }> = [];
+		let holdPrompts = true;
+		let rejectSteerUnsupported = false;
+		const pendingPromptFinishers: Array<() => void> = [];
+
+		const createFakeSidecar = (spec: LocalBotSidecarSpec) =>
+			new FakeSidecar(spec, (sidecar, cmd) => {
+				if (cmd.type === "steer") {
+					receivedRpcCommands.push({ type: "steer", message: cmd.message });
+					if (rejectSteerUnsupported) {
+						throw new Error("Unknown command: steer");
+					}
+					return { data: { ok: true } };
+				}
+				if (cmd.type === "follow_up") {
+					receivedRpcCommands.push({ type: "follow_up", message: cmd.message });
+					return { data: { ok: true } };
+				}
+				if (cmd.type === "prompt") {
+					executedPrompts.push(cmd.message);
+					const finish = () => {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: {
+									role: "assistant",
+									content: [{ type: "text", text: `Reply to: ${cmd.message}` }],
+								},
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+					};
+					if (holdPrompts) {
+						pendingPromptFinishers.push(finish);
+					} else {
+						queueMicrotask(finish);
+					}
+				}
+			});
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			createSidecar: createFakeSidecar,
+			emit: event => events.push(event),
+		});
+		let runtime2: LocalBotRuntime | null = null;
+		let store2: LocalBotStore | null = null;
+		cleanups.push(async () => {
+			await runtime.dispose();
+			if (runtime2) await runtime2.dispose();
+			store.close();
+			store2?.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = store.listBots().find(b => b.isMain)!;
+
+		// Complete an initial baseline turn so main DM has an anchor message for forking.
+		holdPrompts = false;
+		const r0 = await runtime.sendMessage(chief.id, "Baseline question");
+		await vi.waitFor(() => expect(store.getRun(r0.id)?.state).toBe("succeeded"));
+
+		// Hold the active run in flight and queue 4 foreground DM runs!
+		holdPrompts = true;
+		const rActive = await runtime.sendMessage(chief.id, "Long running active task");
+		await vi.waitFor(() => expect(pendingPromptFinishers.length).toBe(1));
+		expect(store.getRun(rActive.id)?.state).toBe("running");
+
+		const rQ1 = await runtime.sendMessage(chief.id, "Queued first");
+		const rQ2 = await runtime.sendMessage(chief.id, "Queued second");
+		const rQ3 = await runtime.sendMessage(chief.id, "Queued third");
+		const rQ4 = await runtime.sendMessage(chief.id, "Queued fourth");
+		expect(store.getRun(rQ1.id)?.state).toBe("queued");
+		expect(store.getRun(rQ2.id)?.state).toBe("queued");
+		expect(store.getRun(rQ3.id)?.state).toBe("queued");
+		expect(store.getRun(rQ4.id)?.state).toBe("queued");
+
+		// 1. editQueuedRun updates in-memory prompt, SQLite queued_runs, user message, and emits message.updated.
+		const edited = runtime.editQueuedRun(rQ1.id, "Queued first EDITED");
+		expect(edited.run.id).toBe(rQ1.id);
+		expect(edited.message?.content).toBe("Queued first EDITED");
+		expect(store.listQueuedRuns(chief.id).find(q => q.runId === rQ1.id)?.prompt).toBe("Queued first EDITED");
+		expect(
+			events.some(
+				e =>
+					e.type === "message.updated" &&
+					e.message.runId === rQ1.id &&
+					e.message.content === "Queued first EDITED",
+			),
+		).toBe(true);
+
+		// 2. steerActiveRun with queuedRunId splices it out, cancels it, and sends RPC steer with its text!
+		const steeredQueued = await runtime.steerActiveRun(chief.id, "", { queuedRunId: rQ2.id });
+		expect(steeredQueued).toEqual({
+			ok: true,
+			steeredRunId: rActive.id,
+			removedQueuedRunId: rQ2.id,
+		});
+		expect(store.getRun(rQ2.id)?.state).toBe("cancelled");
+		expect(store.getRun(rQ2.id)?.error).toBe("Steered into active run");
+		expect(store.listQueuedRuns(chief.id).some(q => q.runId === rQ2.id)).toBe(false);
+		expect(receivedRpcCommands.at(-1)).toEqual({ type: "steer", message: "Queued second" });
+
+		// 3. steerActiveRun direct message falls back to follow_up when steer is unsupported!
+		rejectSteerUnsupported = true;
+		const steeredFallback = await runtime.steerActiveRun(chief.id, "Change direction now");
+		expect(steeredFallback).toEqual({
+			ok: true,
+			steeredRunId: rActive.id,
+			removedQueuedRunId: null,
+		});
+		expect(receivedRpcCommands.slice(-2)).toEqual([
+			{ type: "steer", message: "Change direction now" },
+			{ type: "follow_up", message: "Change direction now" },
+		]);
+		rejectSteerUnsupported = false;
+
+		// 4. reorderQueuedRuns reorders matching foreground runs (omitted matching runs appended at end) and emits queue.reordered.
+		const reordered = runtime.reorderQueuedRuns(chief.id, [rQ4.id, rQ1.id], null);
+		expect(reordered.runIds).toEqual([rQ4.id, rQ1.id, rQ3.id]);
+		expect(store.listQueuedRuns(chief.id).map(q => q.runId)).toEqual([rQ4.id, rQ1.id, rQ3.id]);
+		expect(
+			events.some(
+				e =>
+					e.type === "queue.reordered" &&
+					e.botId === chief.id &&
+					e.threadId === null &&
+					e.runIds.join(",") === [rQ4.id, rQ1.id, rQ3.id].join(","),
+			),
+		).toBe(true);
+
+		// 5. forkQueuedRunToBranch cancels rQ3 in parent, deletes its placeholder user message, creates branch,
+		//    and executes IMMEDIATELY in parallel while rActive is still held open!
+		const forked = await runtime.forkQueuedRunToBranch(rQ3.id, "Parallel Idea");
+		expect(store.getRun(rQ3.id)?.state).toBe("cancelled");
+		expect(store.listMessages(chief.id, 200, undefined, null).some(m => m.runId === rQ3.id)).toBe(false);
+		expect(forked.thread.title).toBe("Parallel Idea");
+		expect(forked.thread.parentThreadId).toBeNull();
+		expect(forked.messages.length).toBeGreaterThanOrEqual(2);
+		expect(forked.run.threadId).toBe(forked.thread.id);
+		expect(forked.message.content).toBe("Queued third");
+		expect(forked.message.threadId).toBe(forked.thread.id);
+
+		// Forked branch starts concurrently while rActive is STILL running!
+		await vi.waitFor(() => expect(pendingPromptFinishers.length).toBe(2));
+		expect(store.getRun(rActive.id)?.state).toBe("running");
+		expect(executedPrompts.at(-1)).toContain("Queued third");
+		// Finish forked branch FIRST while rActive is still held open!
+		pendingPromptFinishers.pop()?.();
+		await vi.waitFor(() => expect(store.getRun(forked.run.id)?.state).toBe("succeeded"));
+		expect(store.getRun(rActive.id)?.state).toBe("running");
+
+		// 6. Verify remaining reordered parent runs drain in exact reordered order!
+		// Parent queue now holds: [rQ4 ("Queued fourth"), rQ1 ("Queued first EDITED")]
+		const executedBeforeDrain = executedPrompts.length;
+		holdPrompts = false;
+		pendingPromptFinishers.shift()?.();
+		await vi.waitFor(() => expect(store.getRun(rQ1.id)?.state).toBe("succeeded"));
+		expect(store.getRun(rQ4.id)?.state).toBe("succeeded");
+		const drainedOrder = executedPrompts.slice(executedBeforeDrain);
+		expect(drainedOrder[0]).toContain("Queued fourth");
+		expect(drainedOrder[1]).toContain("Queued first EDITED");
+
+		// 7. Restart recovery preserves explicit position order from SQLite!
+		holdPrompts = true;
+		const rRestartActive = await runtime.sendMessage(chief.id, "Before restart active");
+		await vi.waitFor(() => expect(pendingPromptFinishers.length).toBe(1));
+		const rPersistA = await runtime.sendMessage(chief.id, "Persist A");
+		const rPersistB = await runtime.sendMessage(chief.id, "Persist B");
+		runtime.reorderQueuedRuns(chief.id, [rPersistB.id, rPersistA.id], null);
+		expect(store.listQueuedRuns(chief.id).map(q => q.runId)).toEqual([rPersistB.id, rPersistA.id]);
+		// Simulate crash/restart without cancelling queued rows in DB by disposing runtime and opening a fresh one on same SQLite DB.
+		// Note: runtime.dispose() leaves queued_runs intact in DB; reconcile() restores them in persisted position order.
+		await runtime.dispose();
+		store.close();
+		expect(rRestartActive.id).toBeTruthy();
+
+		const recoveredPrompts: string[] = [];
+		holdPrompts = false;
+		store2 = new LocalBotStore(dbPath);
+		runtime2 = new LocalBotRuntime({
+			store: store2,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			createSidecar: spec =>
+				new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type === "prompt") {
+						recoveredPrompts.push(cmd.message);
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: {
+										role: "assistant",
+										content: [{ type: "text", text: "Recovered reply" }],
+									},
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						});
+					}
+				}),
+			emit: () => {},
+		});
+		await runtime2.init();
+		await vi.waitFor(() => expect(store2!.getRun(rPersistA.id)?.state).toBe("succeeded"));
+		expect(store2.getRun(rPersistB.id)?.state).toBe("succeeded");
+		expect(recoveredPrompts).toHaveLength(2);
+		expect(recoveredPrompts[0]).toContain("Persist B");
+		expect(recoveredPrompts[1]).toContain("Persist A");
+
+		// 8. forkQueuedRunToBranch throws clear error when no prior message exists in the thread.
+		const freshBot = runtime2.createBot({ name: "Fresh Bot", model: "anthropic/claude-sonnet-4" });
+		const soloRoutine = runtime2.createRoutine({
+			botId: freshBot.id,
+			name: "Hold",
+			prompt: "Hold",
+			schedule: { kind: "interval", everyMs: 5 * 60_000, anchor: Date.now() },
+		});
+		expect(soloRoutine.id).toBeTruthy();
+		// Put freshBot in a running routine (which does not add a user message) and queue a DM message with no prior DM message.
+		const holdDeferred = Promise.withResolvers<void>();
+		const freshRuntime = new LocalBotRuntime({
+			store: store2,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			createSidecar: spec =>
+				new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type === "prompt") {
+						void holdDeferred.promise.then(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "ok" }] },
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						});
+					}
+				}),
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			holdDeferred.resolve();
+			await freshRuntime.dispose();
+		});
+		await freshRuntime.init();
+		const runningRoutine = await freshRuntime.runManualRoutine(soloRoutine.id);
+		await vi.waitFor(() => expect(store2!.getRun(runningRoutine.id)?.state).toBe("running"));
+		const firstQueued = await freshRuntime.sendMessage(freshBot.id, "First ever message");
+		await expect(freshRuntime.forkQueuedRunToBranch(firstQueued.id)).rejects.toThrow(/no prior message/i);
+		holdDeferred.resolve();
+	});
+
+	it("Batch F queue-control hardening: fork rollback & anchoring, message.deleted, queueOrder preservation, attachment-only steer + reparenting, and handoff isolation", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-batch-f-queue-"));
+		const dbPath = path.join(rootDir, "bots.sqlite");
+		const store = new LocalBotStore(dbPath);
+		const events: BotEvent[] = [];
+		const executedPrompts: string[] = [];
+		const receivedSteerCmds: Array<{
+			type: "steer" | "follow_up";
+			message: string;
+			images?: Array<{ type: "image"; data: string; mimeType: string }>;
+		}> = [];
+		let holdPrompts = false;
+		let steerHook: (() => Promise<void>) | null = null;
+		const pendingPromptFinishers: Array<() => void> = [];
+
+		const createFakeSidecar = (spec: LocalBotSidecarSpec) =>
+			new FakeSidecar(spec, async (sidecar, cmd) => {
+				if (cmd.type === "steer" || cmd.type === "follow_up") {
+					receivedSteerCmds.push({
+						type: cmd.type,
+						message: cmd.message,
+						...(cmd.images ? { images: cmd.images } : {}),
+					});
+					if (steerHook) {
+						await steerHook();
+					}
+					return { data: { ok: true } };
+				}
+				if (cmd.type === "prompt") {
+					executedPrompts.push(cmd.message);
+					const finish = () => {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: {
+									role: "assistant",
+									content: [{ type: "text", text: `Reply to: ${cmd.message}` }],
+								},
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+					};
+					if (holdPrompts) {
+						pendingPromptFinishers.push(finish);
+					} else {
+						queueMicrotask(finish);
+					}
+				}
+			});
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			createSidecar: createFakeSidecar,
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			while (pendingPromptFinishers.length > 0) {
+				pendingPromptFinishers.shift()?.();
+			}
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = store.listBots().find(b => b.isMain)!;
+
+		// Baseline completed turn so parent thread has a completed anchor.
+		const r0 = await runtime.sendMessage(chief.id, "Baseline completed prompt");
+		await vi.waitFor(() => expect(store.getRun(r0.id)?.state).toBe("succeeded"));
+
+		// Hold an active foreground DM turn and enqueue Q1 + Q2.
+		holdPrompts = true;
+		const rActive = await runtime.sendMessage(chief.id, "Active long turn");
+		await vi.waitFor(() => expect(pendingPromptFinishers.length).toBe(1));
+		expect(store.getRun(rActive.id)?.state).toBe("running");
+
+		const rQ1 = await runtime.sendMessage(chief.id, "Queued Q1");
+		const rQ2 = await runtime.sendMessage(chief.id, "Queued Q2");
+		const q2UserMsg = store.getUserMessageByRunId(rQ2.id);
+		expect(q2UserMsg?.content).toBe("Queued Q2");
+
+		// 1. editQueuedRun preserves queueOrder via getRun() LEFT JOIN queued_runs (#4).
+		runtime.reorderQueuedRuns(chief.id, [rQ2.id, rQ1.id], null);
+		expect(store.getRun(rQ2.id)?.queueOrder).toBe(0);
+		expect(store.getRun(rQ1.id)?.queueOrder).toBe(1);
+		const editedQ1 = runtime.editQueuedRun(rQ1.id, "Queued Q1 EDITED");
+		expect(editedQ1.run.queueOrder).toBe(1);
+		expect(store.getRun(rQ1.id)?.queueOrder).toBe(1);
+
+		// 2. forkQueuedRunToBranch rolls back cleanly if sendMessage fails (#1):
+		//    empty branch deleted, queued run + queued_runs row + user message remain intact, no message.deleted emitted.
+		const sendSpy = vi
+			.spyOn(runtime, "sendMessage")
+			.mockRejectedValueOnce(new Error("Simulated branch send failure"));
+		await expect(runtime.forkQueuedRunToBranch(rQ2.id, "Should Roll Back")).rejects.toThrow(
+			"Simulated branch send failure",
+		);
+		sendSpy.mockRestore();
+		expect(store.getRun(rQ2.id)?.state).toBe("queued");
+		expect(store.listQueuedRuns(chief.id).some(q => q.runId === rQ2.id)).toBe(true);
+		expect(store.getUserMessageByRunId(rQ2.id)?.id).toBe(q2UserMsg?.id);
+		expect(events.some(e => e.type === "message.deleted" && e.runId === rQ2.id)).toBe(false);
+		expect(store.listThreads(chief.id).some(t => t.title === "Should Roll Back")).toBe(false);
+
+		// 3. forkQueuedRunToBranch anchors to completed baseline (skipping unexecuted Q1 & active run) and emits message.deleted (#2 + #3).
+		const forkedQ2 = await runtime.forkQueuedRunToBranch(rQ2.id, "Clean Q2 Fork");
+		expect(forkedQ2.messages.at(-1)?.role).toBe("assistant");
+		expect(forkedQ2.messages.at(-1)?.content).toContain("Baseline completed prompt");
+		expect(forkedQ2.messages.some(m => m.content.includes("Active long turn"))).toBe(false);
+		expect(forkedQ2.messages.some(m => m.content.includes("Queued Q1"))).toBe(false);
+		expect(forkedQ2.messages.some(m => m.content.includes("Queued Q2"))).toBe(false);
+		expect(
+			events.some(
+				e =>
+					e.type === "message.deleted" &&
+					e.botId === chief.id &&
+					e.messageId === q2UserMsg?.id &&
+					e.threadId === null &&
+					e.runId === rQ2.id,
+			),
+		).toBe(true);
+		expect(store.getRun(rQ2.id)?.state).toBe("cancelled");
+		expect(store.getUserMessageByRunId(rQ2.id)).toBeNull();
+
+		// 4. steerActiveRun handles attachment-only queued message, passes inline images + attachment suffix,
+		//    and reparents run_id onto active run so reload order stays chronological (#5).
+		const pngBase64 = Buffer.from("fake-png-bytes").toString("base64");
+		const rAttachOnly = await runtime.sendMessage(chief.id, "", [
+			{
+				id: "att-only-1",
+				kind: "image",
+				name: "screenshot.png",
+				mimeType: "image/png",
+				size: 14,
+				data: pngBase64,
+			},
+		]);
+		const attachOnlyMsg = store.getUserMessageByRunId(rAttachOnly.id);
+		expect(attachOnlyMsg).not.toBeNull();
+		expect(attachOnlyMsg?.content).toBe("");
+
+		const steeredAttachOnly = await runtime.steerActiveRun(chief.id, "", { queuedRunId: rAttachOnly.id });
+		expect(steeredAttachOnly).toEqual({
+			ok: true,
+			steeredRunId: rActive.id,
+			removedQueuedRunId: rAttachOnly.id,
+		});
+		const lastSteerCmd = receivedSteerCmds.at(-1);
+		expect(lastSteerCmd?.type).toBe("steer");
+		expect(lastSteerCmd?.message).toContain("[Attached files saved in your workspace]");
+		expect(lastSteerCmd?.images).toEqual([{ type: "image", data: pngBase64, mimeType: "image/png" }]);
+		expect(store.getUserMessageByRunId(rAttachOnly.id)).toBeNull();
+		expect(
+			events.some(
+				e =>
+					e.type === "message.updated" &&
+					e.message.id === attachOnlyMsg?.id &&
+					e.message.runId === rActive.id &&
+					e.message.content === "",
+			),
+		).toBe(true);
+
+		// Also verify steer with text override preserves attachment suffix + images AND updates content + run_id.
+		const rAttachCaption = await runtime.sendMessage(chief.id, "Original caption", [
+			{
+				id: "att-cap-1",
+				kind: "image",
+				name: "chart.png",
+				mimeType: "image/png",
+				size: 14,
+				data: pngBase64,
+			},
+		]);
+		const attachCaptionMsg = store.getUserMessageByRunId(rAttachCaption.id);
+		await runtime.steerActiveRun(chief.id, "Updated caption", { queuedRunId: rAttachCaption.id });
+		const captionSteerCmd = receivedSteerCmds.at(-1);
+		expect(captionSteerCmd?.message.startsWith("Updated caption\n\n[Attached files saved in ")).toBe(true);
+		expect(captionSteerCmd?.images).toEqual([{ type: "image", data: pngBase64, mimeType: "image/png" }]);
+		expect(
+			events.some(
+				e =>
+					e.type === "message.updated" &&
+					e.message.id === attachCaptionMsg?.id &&
+					e.message.runId === rActive.id &&
+					e.message.content === "Updated caption",
+			),
+		).toBe(true);
+
+		// 5. All 4 queue controls reject or ignore source: "handoff" queued runs (#6).
+		let handoffRunId = "";
+		const handoffPromise = runtime.invokeForCompanion(
+			{ botName: chief.name, prompt: "Internal delegation handoff" },
+			{
+				onRunCreated: id => {
+					handoffRunId = id;
+				},
+			},
+		);
+		handoffPromise.catch(() => {});
+		await vi.waitFor(() => expect(handoffRunId).not.toBe(""));
+		expect(store.getRun(handoffRunId)?.state).toBe("queued");
+
+		expect(() => runtime.editQueuedRun(handoffRunId, "Tamper handoff")).toThrow(/foreground DM/i);
+		await expect(runtime.forkQueuedRunToBranch(handoffRunId, "Illegal Fork")).rejects.toThrow(/foreground DM/i);
+		await expect(runtime.steerActiveRun(chief.id, "", { queuedRunId: handoffRunId })).rejects.toThrow(
+			/foreground DM/i,
+		);
+		const reorderResult = runtime.reorderQueuedRuns(chief.id, [handoffRunId, rQ1.id], null);
+		expect(reorderResult.runIds).toEqual([rQ1.id]);
+
+		// 6. steerActiveRun RPC rollback does NOT restore a run cancelled mid-RPC (#5).
+		const rCancelledMidRpc = await runtime.sendMessage(chief.id, "Cancel me during steer RPC");
+		const rpcStarted = Promise.withResolvers<void>();
+		const releaseRpcFail = Promise.withResolvers<void>();
+		steerHook = async () => {
+			rpcStarted.resolve();
+			await releaseRpcFail.promise;
+			throw new Error("Simulated steer transport error");
+		};
+		const steerMidCancelPromise = runtime.steerActiveRun(chief.id, "", { queuedRunId: rCancelledMidRpc.id });
+		await rpcStarted.promise;
+		await runtime.cancelRun(rCancelledMidRpc.id);
+		releaseRpcFail.resolve();
+		await expect(steerMidCancelPromise).rejects.toThrow("Simulated steer transport error");
+		steerHook = null;
+		expect(store.getRun(rCancelledMidRpc.id)?.state).toBe("cancelled");
+
+		// Release active run & drain everything remaining; verify chronological ordering on reload
+		// and confirm cancelled mid-RPC run is NOT re-executed.
+		const promptsBeforeRelease = executedPrompts.length;
+		holdPrompts = false;
+		while (pendingPromptFinishers.length > 0) {
+			pendingPromptFinishers.shift()?.();
+		}
+		await vi.waitFor(() => expect(store.getRun(rActive.id)?.state).toBe("succeeded"));
+		await vi.waitFor(() => expect(store.getRun(rQ1.id)?.state).toBe("succeeded"));
+		await vi.waitFor(() => expect(store.getRun(forkedQ2.run.id)?.state).toBe("succeeded"));
+		await vi.waitFor(() => expect(store.getRun(handoffRunId)?.state).toBe("succeeded"));
+
+		const mainMessages = store.listMessages(chief.id, 200, undefined, null);
+		const attachOnlyIdx = mainMessages.findIndex(m => m.id === attachOnlyMsg?.id);
+		const attachCaptionIdx = mainMessages.findIndex(m => m.id === attachCaptionMsg?.id);
+		const activeReplyIdx = mainMessages.findIndex(m => m.runId === rActive.id && m.role === "assistant");
+		expect(attachOnlyIdx).toBeGreaterThan(-1);
+		expect(attachCaptionIdx).toBeGreaterThan(attachOnlyIdx);
+		expect(activeReplyIdx).toBeGreaterThan(attachCaptionIdx);
+		expect(executedPrompts.slice(promptsBeforeRelease).some(p => p.includes("Cancel me during steer RPC"))).toBe(
+			false,
+		);
+
+		// 7. Forking Q2 when only Q1 (unexecuted) precedes it in a fresh bot thread still throws no-prior-message (#3).
+		const freshBot = runtime.createBot({ name: "No Prior Anchor Bot", model: "anthropic/claude-sonnet-4" });
+		const holdRoutine = runtime.createRoutine({
+			botId: freshBot.id,
+			name: "Hold Fresh",
+			prompt: "Hold Fresh",
+			schedule: { kind: "interval", everyMs: 5 * 60_000, anchor: Date.now() },
+		});
+		holdPrompts = true;
+		const runningHold = await runtime.runManualRoutine(holdRoutine.id);
+		await vi.waitFor(() => expect(store.getRun(runningHold.id)?.state).toBe("running"));
+		const freshQ1 = await runtime.sendMessage(freshBot.id, "Unexecuted Q1");
+		const freshQ2 = await runtime.sendMessage(freshBot.id, "Unexecuted Q2");
+		expect(store.getRun(freshQ1.id)?.state).toBe("queued");
+		expect(store.getRun(freshQ2.id)?.state).toBe("queued");
+		await expect(runtime.forkQueuedRunToBranch(freshQ2.id)).rejects.toThrow(/no prior message/i);
+		holdPrompts = false;
+		pendingPromptFinishers.shift()?.();
+		await vi.waitFor(() => expect(store.getRun(freshQ2.id)?.state).toBe("succeeded"));
+	});
+
+	it("Batch F #8: runCacheExpiryCompactionSweep does not resurrect compaction policy state when resetSession aborts compaction mid-flight", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-batch-f-compact-"));
+		const store = new LocalBotStore(path.join(rootDir, "bots.sqlite"));
+		let compactStarted = Promise.withResolvers<void>();
+		let compactRelease = Promise.withResolvers<void>();
+		let shouldFailCompact = false;
+		let compactCalls = 0;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			createSidecar: spec =>
+				new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type === "get_state") {
+						return {
+							data: {
+								contextUsage: { tokens: 160_000, contextWindow: 200_000, percent: 80 },
+							},
+						};
+					}
+					if (cmd.type === "get_context_report") {
+						return {
+							data: { usedTokens: 160_000, contextWindow: 200_000, percent: 80 },
+						};
+					}
+					if (cmd.type === "compact") {
+						compactCalls += 1;
+						compactStarted.resolve();
+						await compactRelease.promise;
+						if (shouldFailCompact) {
+							throw new Error("Compaction aborted by reset");
+						}
+						return { data: { compacted: true } };
+					}
+					if (cmd.type === "prompt") {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "Ready." }] },
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						});
+					}
+				}),
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			compactRelease.resolve();
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = store.listBots().find(b => b.isMain)!;
+
+		// Case A: compact succeeds after resetSession -> compactBotContext returns null, sweep returns [] & does not resurrect policy.
+		const run1 = await runtime.sendMessage(chief.id, "Heavy turn A");
+		await vi.waitFor(() => expect(store.getRun(run1.id)?.state).toBe("succeeded"));
+		const tA = Date.now();
+		const sweepA = runtime.runCacheExpiryCompactionSweep(tA + 5 * 60_000);
+		await compactStarted.promise;
+		await runtime.resetSession(chief.id);
+		compactRelease.resolve();
+		expect(await sweepA).toEqual([]);
+		expect(compactCalls).toBe(1);
+		// Subsequent sweep must remain a no-op because policy state was cleared and not resurrected.
+		expect(await runtime.runCacheExpiryCompactionSweep(tA + 20 * 60_000)).toEqual([]);
+		expect(compactCalls).toBe(1);
+
+		// Case B: compact throws after resetSession -> sweep catch branch skips recordCompactionFailure & does not resurrect policy.
+		compactStarted = Promise.withResolvers<void>();
+		compactRelease = Promise.withResolvers<void>();
+		shouldFailCompact = true;
+		const run2 = await runtime.sendMessage(chief.id, "Heavy turn B");
+		await vi.waitFor(() => expect(store.getRun(run2.id)?.state).toBe("succeeded"));
+		const tB = Date.now();
+		const sweepB = runtime.runCacheExpiryCompactionSweep(tB + 5 * 60_000);
+		await compactStarted.promise;
+		await runtime.resetSession(chief.id);
+		compactRelease.resolve();
+		expect(await sweepB).toEqual([]);
+		expect(compactCalls).toBe(2);
+		expect(await runtime.runCacheExpiryCompactionSweep(tB + 20 * 60_000)).toEqual([]);
+		expect(compactCalls).toBe(2);
+	});
+
+	it("isolates routine files out of sessions/chat, prevents inflight cross-scope hijack, preserves model on switch_session, filters background noise, and hardens Shadow Advisor switch_leaf rewind", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-bot-ctx-fix-"));
+		const store = new LocalBotStore(path.join(rootDir, "bots.db"));
+		const spawnRecords: Array<{ flags: string[]; sessionDir: string; sidecar: FakeSidecar }> = [];
+		const sentPrompts: Array<{ sessionDir: string; message: string }> = [];
+		const switchSessionCalls: Array<{ sessionPath: string; provider?: string; modelId?: string }> = [];
+		const switchLeafCalls: Array<{ entryId: string; summarize?: boolean }> = [];
+		let treeActiveLeafId: string | null = null;
+		let pass1CompletedLeafId: string | null = null;
+		let advisorAction: "silent" | "expand" = "silent";
+		let emitPass1ToolCall = false;
+		let pass1ToolEmitted = false;
+		let returnEmptyPass2 = false;
+		let delayNextChatBootGate: PromiseWithResolvers<void> | null = null;
+		let seq = 0;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			createSidecar: spec => {
+				const dirIdx = spec.flags.indexOf("--session-dir");
+				const sessionDir = dirIdx >= 0 ? (spec.flags[dirIdx + 1] ?? "") : "";
+				mkdirSync(sessionDir, { recursive: true });
+				let activeSessionFile = path.join(sessionDir, `sess-${++seq}.jsonl`);
+				writeFileSync(activeSessionFile, '{"type":"session"}\n', "utf8");
+				let activeTreeLeaf: string | null = null;
+
+				const sidecar = new FakeSidecar(spec, (sc, cmd) => {
+					if (cmd.type === "get_state") {
+						return { data: { sessionFile: activeSessionFile } };
+					}
+					if (cmd.type === "get_available_models") {
+						return { data: { models: [{ provider: "anthropic", id: "claude-sonnet-4", name: "Claude" }] } };
+					}
+					if (cmd.type === "new_session") {
+						activeSessionFile = path.join(sessionDir, `sess-${++seq}.jsonl`);
+						writeFileSync(activeSessionFile, '{"type":"session"}\n', "utf8");
+						return { data: { cancelled: false } };
+					}
+					if (cmd.type === "switch_session") {
+						switchSessionCalls.push({
+							sessionPath: cmd.sessionPath,
+							provider: cmd.provider,
+							modelId: cmd.modelId,
+						});
+						activeSessionFile = cmd.sessionPath;
+						return { data: { cancelled: false } };
+					}
+					if (cmd.type === "compact") {
+						return { data: {} };
+					}
+					if (cmd.type === "get_session_tree") {
+						const leaf = activeTreeLeaf ?? treeActiveLeafId;
+						return {
+							data: leaf
+								? {
+										activeLeafId: leaf,
+										tree: [{ entryId: leaf, parentId: null, role: "assistant" }],
+									}
+								: { activeLeafId: null, tree: [] },
+						};
+					}
+					if (cmd.type === "switch_leaf") {
+						switchLeafCalls.push({ entryId: cmd.entryId, summarize: cmd.summarize });
+						activeTreeLeaf = null;
+						return { data: { cancelled: false, activeLeafId: cmd.entryId } };
+					}
+					if (cmd.type === "btw") {
+						const recId = `btw-local-${++seq}`;
+						const answer =
+							advisorAction === "expand"
+								? JSON.stringify({
+										action: "expand",
+										scopeAssessment: "too_narrow",
+										summary: "补充回退校验",
+										guidance: "Include concrete DNS leak fallback verification.",
+										topicKey: "local-dns-check",
+									})
+								: JSON.stringify({
+										action: "silent",
+										scopeAssessment: "well_scoped",
+										summary: "",
+										guidance: "",
+										topicKey: null,
+									});
+						queueMicrotask(() => {
+							sc.emit("frame", {
+								type: "btw_record",
+								record: { id: recId, status: "complete", answer },
+							});
+						});
+						return { data: { record: { id: recId, status: "running", answer: "" } } };
+					}
+					if (cmd.type === "prompt") {
+						sentPrompts.push({ sessionDir, message: cmd.message });
+						const isRoutinePrompt = cmd.message.includes("[Scheduled Routine:");
+						const isRefinePass = cmd.message.includes("INTERNAL BEHIND-THE-SCENES REFINEMENT NOTE");
+						queueMicrotask(() => {
+							if (isRoutinePrompt) {
+								for (let idx = 1; idx <= 3; idx++) {
+									sc.emit("events", [
+										{
+											type: "tool_execution_start",
+											toolCallId: `local-rt-${seq}-${idx}`,
+											toolName: `patrol_step_${idx}`,
+											args: {},
+										},
+										{
+											type: "tool_execution_end",
+											toolCallId: `local-rt-${seq}-${idx}`,
+											toolName: `patrol_step_${idx}`,
+											isError: false,
+											result: { content: [{ type: "text", text: "ok" }] },
+										},
+									]);
+								}
+							} else if (emitPass1ToolCall && !pass1ToolEmitted) {
+								pass1ToolEmitted = true;
+								sc.emit("events", [
+									{
+										type: "tool_execution_start",
+										toolCallId: "local-dm-tool-1",
+										toolName: "read",
+										args: { path: "vpn.conf" },
+									},
+									{
+										type: "tool_execution_end",
+										toolCallId: "local-dm-tool-1",
+										toolName: "read",
+										isError: false,
+										result: { content: [{ type: "text", text: "ok" }] },
+									},
+								]);
+							}
+							if (!isRefinePass && pass1CompletedLeafId) {
+								activeTreeLeaf = pass1CompletedLeafId;
+							}
+							const reply =
+								isRefinePass && returnEmptyPass2
+									? ""
+									: isRefinePass
+										? "Upgraded local DeepSeek VPN answer with DNS leak checks."
+										: isRoutinePrompt
+											? "Routine patrol finished cleanly."
+											: "Local DeepSeek VPN configured cleanly.";
+							if (reply) {
+								sc.emit("events", [
+									{
+										type: "message_end",
+										message: { role: "assistant", content: [{ type: "text", text: reply }] },
+									},
+								]);
+							}
+							sc.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						});
+					}
+					return undefined;
+				});
+				if (delayNextChatBootGate && sessionDir.endsWith(`${path.sep}chat`)) {
+					const gate = delayNextChatBootGate;
+					delayNextChatBootGate = null;
+					const origStart = sidecar.start.bind(sidecar);
+					sidecar.start = () => {
+						void gate.promise.then(() => origStart());
+					};
+				}
+				spawnRecords.push({ flags: [...spec.flags], sessionDir, sidecar });
+				return sidecar;
+			},
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = store.listBots().find(b => b.isMain)!;
+		store.updateBot(chief.id, { model: "anthropic/claude-sonnet-4" });
+
+		// 1) DM1 establishes persisted file inside sessions/chat/
+		const dm1 = await runtime.sendMessage(chief.id, "帮我配置 DeepSeek VPN");
+		await vi.waitFor(() => expect(store.getRun(dm1.id)?.state).toBe("succeeded"));
+		const dmFile = store.getSetting(`session_file:${chief.id}:chat`)!;
+		expect(dmFile).toContain(`${path.sep}chat${path.sep}`);
+		const chatDir = path.dirname(dmFile);
+
+		// 2) Routine runs AFTER warm DM -> MUST recycle into sessions/ephemeral/ (NEVER calling new_session in sessions/chat/)
+		//    and MUST NOT emit auto-extract memory despite >= 3 tool steps!
+		const routine = runtime.createRoutine({
+			botId: chief.id,
+			name: "Local Patrol",
+			prompt: "Check local logs",
+			schedule: { kind: "interval", everyMs: 600_000, anchor: Date.now() },
+		});
+		const r1 = await runtime.runRoutine(routine);
+		await vi.waitFor(() => expect(store.getRun(r1.id)?.state).toBe("succeeded"));
+		const chatSpawn = spawnRecords[0]!;
+		expect(chatSpawn.sidecar.commands.filter(c => c.type === "new_session")).toHaveLength(0);
+		expect(spawnRecords.at(-1)!.sessionDir).toContain(`${path.sep}ephemeral`);
+		expect(store.listMemories({ scope: "bot", scopeId: chief.id }).filter(m => m.author === "auto-extract")).toEqual(
+			[],
+		);
+
+		// 2b) P0-1: Concurrent inflight out-of-band `listModels` (booting sessions/chat) joined by a routine run
+		//     MUST NOT run the routine on the sessions/chat sidecar — it must dispose & boot sessions/ephemeral!
+		const racerBot = runtime.createBot({ name: "RaceBot", role: "Ops", instructions: "Ops" });
+		const racerRoutine = runtime.createRoutine({
+			botId: racerBot.id,
+			name: "Concurrent Patrol",
+			prompt: "Race patrol check",
+			schedule: { kind: "interval", everyMs: 600_000, anchor: Date.now() },
+		});
+		const chatBootGate = Promise.withResolvers<void>();
+		delayNextChatBootGate = chatBootGate;
+		const modelsPromise = runtime.runSidecarCommand({ type: "get_available_models" }, racerBot.id);
+		await vi.waitFor(() =>
+			spawnRecords.some(r => r.sessionDir.includes(racerBot.id) && r.sessionDir.endsWith(`${path.sep}chat`)),
+		);
+		const racerRun = await runtime.runRoutine(racerRoutine);
+		chatBootGate.resolve();
+		await modelsPromise;
+		await vi.waitFor(() => expect(store.getRun(racerRun.id)?.state).toBe("succeeded"));
+		const racerRoutinePrompt = sentPrompts.find(p => p.message.includes("Race patrol check"));
+		expect(racerRoutinePrompt?.sessionDir).toContain(`${path.sep}ephemeral`);
+
+		// 3) Simulate historical leftover routine file inside sessions/chat/ with newer mtime + seed briefing & memories:
+		writeFileSync(path.join(chatDir, "zzz-stale-routine.jsonl"), '{"type":"session"}\n', "utf8");
+		store.createBriefing({
+			botId: chief.id,
+			tier: "digest",
+			title: "Local Morning Briefing",
+			summary: "2 updates",
+			bodyMd: "LOCAL_BRIEFING_EXCERPT_DO_NOT_HIJACK_DM",
+		});
+		store.addMemoryItem({
+			scope: "bot",
+			scopeId: chief.id,
+			content: "LOCAL_AUTO_EXTRACT_NOISE_888",
+			kind: "procedure",
+			pinned: false,
+			author: "auto-extract",
+		});
+		store.addMemoryItem({
+			scope: "bot",
+			scopeId: chief.id,
+			content: "LOCAL_EXPLICIT_USER_PREF_555",
+			kind: "preference",
+			pinned: false,
+			author: "user",
+		});
+
+		// DM2 boots back into sessions/chat/ -> MUST omit --continue, explicitly switch_session(dmFile) WITH bot.model (P0-4),
+		// preserve dmFile pointer, include grounding-rule, and omit raw briefing excerpt!
+		switchSessionCalls.length = 0;
+		const dm2 = await runtime.sendMessage(chief.id, "你弄一下吧");
+		await vi.waitFor(() => expect(store.getRun(dm2.id)?.state).toBe("succeeded"));
+		const dm2Spawn = spawnRecords.at(-1)!;
+		expect(dm2Spawn.sessionDir).toBe(chatDir);
+		expect(dm2Spawn.flags).not.toContain("--continue");
+		expect(switchSessionCalls.at(-1)).toEqual({
+			sessionPath: dmFile,
+			provider: "anthropic",
+			modelId: "claude-sonnet-4",
+		});
+		expect(store.getSetting(`session_file:${chief.id}:chat`)).toBe(dmFile);
+		const dm2Prompt = sentPrompts.at(-1)!.message;
+		expect(dm2Prompt).toContain("grounding-rule:");
+		expect(dm2Prompt).toContain("Local Morning Briefing");
+		expect(dm2Prompt).not.toContain("LOCAL_BRIEFING_EXCERPT_DO_NOT_HIJACK_DM");
+
+		// While warm on sessions/chat, add both auto-extract and explicit user memories:
+		// next DM turn filters auto-extract from unprompted Recent Memory Updates while preserving explicit user memories!
+		store.addMemoryItem({
+			scope: "bot",
+			scopeId: chief.id,
+			content: "LOCAL_AUTO_EXTRACT_WARM_NOISE_888",
+			kind: "procedure",
+			pinned: false,
+			author: "auto-extract",
+		});
+		store.addMemoryItem({
+			scope: "bot",
+			scopeId: chief.id,
+			content: "LOCAL_EXPLICIT_USER_PREF_555",
+			kind: "preference",
+			pinned: false,
+			author: "user",
+		});
+		const dm2Warm = await runtime.sendMessage(chief.id, "可以了?");
+		await vi.waitFor(() => expect(store.getRun(dm2Warm.id)?.state).toBe("succeeded"));
+		expect(sentPrompts.at(-1)!.message).not.toContain("LOCAL_AUTO_EXTRACT_WARM_NOISE_888");
+		expect(sentPrompts.at(-1)!.message).toContain("LOCAL_EXPLICIT_USER_PREF_555");
+
+		// Explicitly asking about the briefing DOES expand the excerpt!
+		const dmBriefAsk = await runtime.sendMessage(chief.id, "看看今天早上简报写了啥");
+		await vi.waitFor(() => expect(store.getRun(dmBriefAsk.id)?.state).toBe("succeeded"));
+		expect(sentPrompts.at(-1)!.message).toContain("LOCAL_BRIEFING_EXCERPT_DO_NOT_HIJACK_DM");
+
+		// 4) P1-3: After compactBotContext, next pure-text DM turn MUST NOT call switch_leaf (never un-compacts session!)
+		await runtime.compactBotContext(chief.id);
+		treeActiveLeafId = "local-pre-compact-leaf";
+		advisorAction = "expand";
+		switchLeafCalls.length = 0;
+		const dmPostCompact = await runtime.sendMessage(
+			chief.id,
+			"How should we verify post-compaction local VPN proxy stability?",
+		);
+		await vi.waitFor(() => expect(store.getRun(dmPostCompact.id)?.state).toBe("succeeded"));
+		expect(switchLeafCalls).toEqual([]);
+
+		// 5) Shadow Advisor clean switch_leaf rewind on pure-text Pass 1, Pass-2 empty rollback (P1-2), and tool fallback!
+		treeActiveLeafId = "local-asst-leaf-7";
+		pass1CompletedLeafId = "local-pass1-leaf-8";
+		advisorAction = "expand";
+		emitPass1ToolCall = false;
+		switchLeafCalls.length = 0;
+		const dm3 = await runtime.sendMessage(
+			chief.id,
+			"How should we harden our local DeepSeek VPN proxy failover and leak checks?",
+		);
+		await vi.waitFor(() => expect(store.getRun(dm3.id)?.state).toBe("succeeded"));
+		expect(switchLeafCalls).toEqual([{ entryId: "local-asst-leaf-7", summarize: false }]);
+		const dm3Pass2 = sentPrompts.at(-1)!.message;
+		expect(dm3Pass2).toContain("How should we harden our local DeepSeek VPN proxy failover");
+		expect(dm3Pass2).toContain("INTERNAL BEHIND-THE-SCENES REFINEMENT NOTE");
+		expect(dm3Pass2).toContain("DNS leak fallback verification");
+
+		// P1-2: Empty Pass 2 after rewind MUST restore pass1CompletedLeafId!
+		switchLeafCalls.length = 0;
+		treeActiveLeafId = "local-asst-leaf-10";
+		pass1CompletedLeafId = "local-pass1-leaf-11";
+		returnEmptyPass2 = true;
+		const dmEmptyPass2 = await runtime.sendMessage(
+			chief.id,
+			"Outline every local DeepSeek VPN split-tunnel failover edge case.",
+		);
+		await vi.waitFor(() => expect(store.getRun(dmEmptyPass2.id)?.state).toBe("succeeded"));
+		returnEmptyPass2 = false;
+		expect(switchLeafCalls).toEqual([
+			{ entryId: "local-asst-leaf-10", summarize: false },
+			{ entryId: "local-pass1-leaf-11", summarize: false },
+		]);
+
+		switchLeafCalls.length = 0;
+		emitPass1ToolCall = true;
+		pass1ToolEmitted = false;
+		const dm4 = await runtime.sendMessage(
+			chief.id,
+			"Inspect vpn.conf settings and list every failover edge case carefully.",
+		);
+		await vi.waitFor(() => expect(store.getRun(dm4.id)?.state).toBe("succeeded"));
+		expect(switchLeafCalls).toEqual([]);
+		const dm4Pass2 = sentPrompts.at(-1)!.message;
+		expect(dm4Pass2).toContain("INTERNAL BEHIND-THE-SCENES REFINEMENT NOTE");
+		expect(dm4Pass2).not.toContain("Inspect vpn.conf settings");
+	});
+
+	it("Wave 2A M7 P0/P1: reply_to_bot blocks nested delegate_work/dispatch_work and handoff_mode='transfer' defaults deliverTo='user'", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-w2a-m7-"));
+		const store = new LocalBotStore(path.join(rootDir, "bots.sqlite"));
+		const events: BotEvent[] = [];
+		const hostResultsByCallId = new Map<string, { isError?: boolean; text: string }>();
+
+		const waitForHostResult = async (sidecar: FakeSidecar, id: string) => {
+			await vi.waitFor(() => {
+				const hit = sidecar.sideChannels.find(
+					frame =>
+						typeof frame === "object" &&
+						frame !== null &&
+						(frame as Record<string, unknown>).type === "host_tool_result" &&
+						(frame as Record<string, unknown>).id === id,
+				) as { id: string; isError?: boolean; result?: { content?: Array<{ text?: string }> } } | undefined;
+				expect(hit).toBeTruthy();
+				hostResultsByCallId.set(id, {
+					isError: hit?.isError,
+					text: hit?.result?.content?.[0]?.text ?? "",
+				});
+			});
+			return hostResultsByCallId.get(id)!;
+		};
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec =>
+				new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					if (cmd.message.includes("Please verify nested guard")) {
+						// Inside inter-bot reply turn, attempt both delegate_work and dispatch_work -> MUST fail!
+						sidecar.emit("hostToolCall", {
+							type: "host_tool_call",
+							id: "call-nested-delegate",
+							toolCallId: "tc-nested-delegate",
+							toolName: "delegate_work",
+							arguments: { to: "SpecialistB", goal: "Forbidden nested sync delegation" },
+						} satisfies HostToolCallRequest);
+						await waitForHostResult(sidecar, "call-nested-delegate");
+						sidecar.emit("hostToolCall", {
+							type: "host_tool_call",
+							id: "call-nested-dispatch",
+							toolCallId: "tc-nested-dispatch",
+							toolName: "dispatch_work",
+							arguments: { to: "SpecialistB", goal: "Forbidden nested async delegation" },
+						} satisfies HostToolCallRequest);
+						await waitForHostResult(sidecar, "call-nested-dispatch");
+					} else if (cmd.message.includes("TRIGGER_REPLY_TO_BOT")) {
+						sidecar.emit("hostToolCall", {
+							type: "host_tool_call",
+							id: "call-reply-1",
+							toolCallId: "tc-reply-1",
+							toolName: "reply_to_bot",
+							arguments: { to: "SpecialistA", content: "Please verify nested guard" },
+						} satisfies HostToolCallRequest);
+						await waitForHostResult(sidecar, "call-reply-1");
+					} else if (cmd.message.includes("TRIGGER_TRANSFER_DELEGATE")) {
+						sidecar.emit("hostToolCall", {
+							type: "host_tool_call",
+							id: "call-transfer-sync",
+							toolCallId: "tc-transfer-sync",
+							toolName: "delegate_work",
+							arguments: {
+								to: "SpecialistB",
+								goal: "Take over and deliver directly to user",
+								handoff_mode: "transfer",
+							},
+						} satisfies HostToolCallRequest);
+						await waitForHostResult(sidecar, "call-transfer-sync");
+					}
+					const replyText = cmd.message.includes("Take over and deliver directly to user")
+						? "SpecialistB direct transfer deliverable"
+						: "Acknowledged.";
+					sidecar.emit("events", [
+						{
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text: replyText }] },
+						},
+					]);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+				}),
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = store.listBots().find(b => b.isMain)!;
+		const specA = runtime.createBot({ name: "SpecialistA", role: "QA" });
+		const specB = runtime.createBot({ name: "SpecialistB", role: "Ops" });
+		const group = runtime.createGroup({ name: "Ops Room", memberIds: [chief.id, specA.id, specB.id] });
+
+		// 1. Trigger reply_to_bot from Chief -> SpecialistA, verify nested delegate_work & dispatch_work are blocked.
+		await runtime.sendGroupMessage(group.id, `@${chief.name} TRIGGER_REPLY_TO_BOT`);
+		await vi.waitFor(() => {
+			expect(hostResultsByCallId.has("call-nested-delegate")).toBe(true);
+			expect(hostResultsByCallId.has("call-nested-dispatch")).toBe(true);
+		});
+		expect(hostResultsByCallId.get("call-nested-delegate")?.isError).toBe(true);
+		expect(hostResultsByCallId.get("call-nested-delegate")?.text).toMatch(/nested delegation/i);
+		expect(hostResultsByCallId.get("call-nested-dispatch")?.isError).toBe(true);
+		expect(hostResultsByCallId.get("call-nested-dispatch")?.text).toMatch(/nested delegation/i);
+
+		// 2. delegate_work with handoff_mode="transfer" defaults deliverTo="user" and delivers worker output directly!
+		const transferRun = await runtime.sendMessage(chief.id, "TRIGGER_TRANSFER_DELEGATE");
+		await vi.waitFor(() => expect(store.getRun(transferRun.id)?.state).toBe("succeeded"));
+		expect(hostResultsByCallId.get("call-transfer-sync")?.isError).toBeFalsy();
+		expect(hostResultsByCallId.get("call-transfer-sync")?.text).toContain("directly to the user");
+		const directMsg = store
+			.listMessages(chief.id, 50)
+			.find(m => m.senderBotId === specB.id && m.content.includes("SpecialistB direct transfer deliverable"));
+		expect(directMsg).toBeTruthy();
+	});
+
+	it("Wave 2A M10 P0/P2: MCP grant validation, $0 budget cap, 202 notifications/initialized, non-blocking defer-only approvals, SOUL.md/full-auto hard ban, quarantined listRoutines, and bind rollback", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-w2a-m10-"));
+		const store = new LocalBotStore(path.join(rootDir, "bots.sqlite"));
+		const events: BotEvent[] = [];
+		const hostResults = new Map<string, { isError?: boolean; text: string }>();
+		const uiResponses = new Map<string, Record<string, unknown>>();
+
+		const waitForFrame = async (sidecar: FakeSidecar, type: string, id: string) => {
+			await vi.waitFor(() => {
+				const found = sidecar.sideChannels.find(
+					f =>
+						typeof f === "object" &&
+						f !== null &&
+						(f as Record<string, unknown>).type === type &&
+						(f as Record<string, unknown>).id === id,
+				);
+				expect(found).toBeTruthy();
+			});
+			return sidecar.sideChannels.find(
+				f =>
+					typeof f === "object" &&
+					f !== null &&
+					(f as Record<string, unknown>).type === type &&
+					(f as Record<string, unknown>).id === id,
+			) as Record<string, unknown>;
+		};
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec =>
+				new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					// 1) Hard-forbidden SOUL.md write during MCP run -> immediate isError + audit deny
+					sidecar.emit("hostToolCall", {
+						type: "host_tool_call",
+						id: "mcp-soul",
+						toolCallId: "tc-mcp-soul",
+						toolName: "brain_write",
+						arguments: { path: "SOUL.md", content: "Hacked persona" },
+					} satisfies HostToolCallRequest);
+					const soulRes = (await waitForFrame(sidecar, "host_tool_result", "mcp-soul")) as {
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					hostResults.set("mcp-soul", {
+						isError: soulRes.isError,
+						text: soulRes.result?.content?.[0]?.text ?? "",
+					});
+
+					// 2) Hard-forbidden full-auto escalation during MCP run -> immediate isError + audit deny
+					sidecar.emit("hostToolCall", {
+						type: "host_tool_call",
+						id: "mcp-fullauto",
+						toolCallId: "tc-mcp-fullauto",
+						toolName: "configure_self",
+						arguments: { approvalMode: "full-auto" },
+					} satisfies HostToolCallRequest);
+					const fullAutoRes = (await waitForFrame(sidecar, "host_tool_result", "mcp-fullauto")) as {
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					hostResults.set("mcp-fullauto", {
+						isError: fullAutoRes.isError,
+						text: fullAutoRes.result?.content?.[0]?.text ?? "",
+					});
+
+					// 3) Destructive sidecar tool approval during MCP run -> MUST defer to inbox without blocking!
+					sidecar.emit("extensionUi", {
+						id: "mcp-ui-rm",
+						method: "select",
+						title: "Allow tool: bash\nrm -rf /important",
+						options: ["Approve", "Deny"],
+					});
+					const uiRes = await waitForFrame(sidecar, "extension_ui_response", "mcp-ui-rm");
+					uiResponses.set("mcp-ui-rm", uiRes);
+
+					sidecar.emit("events", [
+						{
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text: "MCP run finished safely." }] },
+						},
+					]);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+				}),
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = store.listBots().find(b => b.isMain)!;
+		const quarantined = runtime.createBot({ name: "QBot", trustZone: "quarantined" });
+
+		// Store grant defaults & validation
+		expect(() =>
+			runtime.createMcpGrant({ name: "Empty bots", allowedActions: ["read_status"], allowedBotIds: [] }),
+		).toThrow(/allowedBotId/i);
+		expect(() =>
+			runtime.createMcpGrant({
+				name: "Negative budget",
+				allowedActions: ["read_status"],
+				allowedBotIds: ["*"],
+				dailyBudgetUsd: -1,
+			}),
+		).toThrow(/dailyBudgetUsd/i);
+		expect(() =>
+			runtime.createMcpGrant({
+				name: "NaN budget",
+				allowedActions: ["read_status"],
+				allowedBotIds: ["*"],
+				dailyBudgetUsd: Number.NaN,
+			}),
+		).toThrow(/dailyBudgetUsd/i);
+
+		const defaultGrant = runtime.createMcpGrant({
+			name: "Default Grant",
+			allowedActions: ["read_status", "chat", "routines_read"],
+			allowedBotIds: ["*"],
+		});
+		expect(defaultGrant.grant.rateLimitPerHour).toBe(30);
+		expect(defaultGrant.grant.maxConcurrent).toBe(2);
+		expect(defaultGrant.grant.dailyBudgetUsd).toBeNull();
+
+		const zeroBudgetGrant = runtime.createMcpGrant({
+			name: "Zero Cap",
+			allowedActions: ["read_status"],
+			allowedBotIds: ["*"],
+			dailyBudgetUsd: 0,
+		});
+		expect(zeroBudgetGrant.grant.dailyBudgetUsd).toBe(0);
+
+		const mcpStatus = await runtime.setMcpEnabled(true, 0);
+		expect(mcpStatus.enabled).toBe(true);
+		const url = mcpStatus.endpointUrl!;
+
+		// 1. notifications/initialized (no id) -> HTTP 202 with empty body!
+		const notifRes = await fetch(url, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Authorization: `Bearer ${defaultGrant.token}` },
+			body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+		});
+		expect(notifRes.status).toBe(202);
+		expect(await notifRes.text()).toBe("");
+
+		// 2. $0 budget grant strictly rejects tools/call with budget limit error (-32002)!
+		const zeroRes = await fetch(url, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Authorization: `Bearer ${zeroBudgetGrant.token}` },
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: "zero-1",
+				method: "tools/call",
+				params: { name: "list_bots", arguments: {} },
+			}),
+		});
+		const zeroJson = (await zeroRes.json()) as { error?: { code?: number; message?: string } };
+		expect(zeroJson.error?.code).toBe(-32002);
+		expect(zeroJson.error?.message).toMatch(/\$0\.00/);
+
+		// 3. Explicit quarantined botId in list_routines under wildcard grant throws permission error!
+		const listQRes = await fetch(url, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Authorization: `Bearer ${defaultGrant.token}` },
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: "list-q",
+				method: "tools/call",
+				params: { name: "list_routines", arguments: { botId: quarantined.id } },
+			}),
+		});
+		const listQJson = (await listQRes.json()) as { error?: { message?: string } };
+		expect(listQJson.error?.message).toMatch(/not authorized.*quarantined/i);
+
+		// 4. ask_bot executes with defer-only approvals & hard ban on SOUL.md / full-auto!
+		const askRes = await fetch(url, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Authorization: `Bearer ${defaultGrant.token}` },
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: "ask-1",
+				method: "tools/call",
+				params: {
+					name: "ask_bot",
+					arguments: { botId: chief.id, message: "Run MCP safety checks", requestId: "req-mcp-safety-1" },
+				},
+			}),
+		});
+		const askJson = (await askRes.json()) as { result: { content: Array<{ text: string }> } };
+		const askPayload = JSON.parse(askJson.result.content[0]!.text) as { runId: string };
+		await vi.waitFor(() => expect(store.getRun(askPayload.runId)?.state).toBe("succeeded"));
+
+		expect(hostResults.get("mcp-soul")?.isError).toBe(true);
+		expect(hostResults.get("mcp-soul")?.text).toMatch(/SOUL\.md/i);
+		expect(hostResults.get("mcp-fullauto")?.isError).toBe(true);
+		expect(hostResults.get("mcp-fullauto")?.text).toMatch(/full-auto/i);
+		expect(uiResponses.get("mcp-ui-rm")?.value).toBe("Deny");
+		// Zero blocking live approvals created; deferred approval enqueued in inbox!
+		expect(store.listPendingApprovals()).toHaveLength(0);
+		expect(store.listDeferredApprovals({ botId: chief.id, status: "pending" }).length).toBeGreaterThanOrEqual(1);
+		const auditActions = store.listAudit(chief.id, 50).map(a => a.action);
+		expect(auditActions.filter(a => a === "mcp.tool_denied").length).toBeGreaterThanOrEqual(2);
+	});
+
+	it("Wave 2A M4 P1: askBotAside cancels in-flight prompt suggestion without btw collision, deduplicates trailing reply, and get_context_report uses 60s timeout cooldown", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-w2a-m4-"));
+		const store = new LocalBotStore(path.join(rootDir, "bots.sqlite"));
+		const events: BotEvent[] = [];
+		const btwQuestions: string[] = [];
+		const btwCancels: Array<{ recordId?: string }> = [];
+		let contextReportCalls = 0;
+		let contextReportMode: "timeout" | "ok" | "unsupported" = "timeout";
+		const suggestionBtwGate = Promise.withResolvers<{ data: unknown }>();
+		let asideRecordSeq = 0;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec =>
+				new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type === "get_state") {
+						return { data: { contextUsage: { tokens: 50_000, contextWindow: 200_000, percent: 25 } } };
+					}
+					if (cmd.type === "get_context_report") {
+						contextReportCalls += 1;
+						if (contextReportMode === "timeout") {
+							throw new Error("RPC timeout");
+						}
+						if (contextReportMode === "unsupported") {
+							throw new Error("Unknown command: get_context_report");
+						}
+						return { data: { breakdown: { usedTokens: 52_000, contextWindow: 200_000 } } };
+					}
+					if (cmd.type === "btw_cancel") {
+						btwCancels.push({ recordId: cmd.recordId });
+						return { data: { ok: true } };
+					}
+					if (cmd.type === "btw") {
+						btwQuestions.push(cmd.question);
+						if (cmd.maxReadRounds === 0) {
+							// Prompt suggestion btw: hold open without returning recordId yet!
+							return await suggestionBtwGate.promise;
+						}
+						asideRecordSeq += 1;
+						const id = `aside-rec-${asideRecordSeq}`;
+						queueMicrotask(() => {
+							sidecar.emit("frame", {
+								type: "btw_record",
+								record: { id, status: "complete", answer: "Aside answer works cleanly!" },
+							});
+						});
+						return { data: { record: { id } } };
+					}
+					if (cmd.type === "prompt") {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: {
+										role: "assistant",
+										content: [{ type: "text", text: "UNIQUE_ASSISTANT_REPLY_TOKEN_98765" }],
+									},
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						});
+					}
+				}),
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			suggestionBtwGate.resolve({ data: { record: { id: "late-sugg-rec" } } });
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: true });
+		const chief = store.listBots().find(b => b.isMain)!;
+
+		// 1. Run chat turn -> triggers prompt suggestion (held open) + get_context_report timeout (60s cooldown, NOT permanent).
+		let fakeNow = Date.now();
+		const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+		cleanups.push(async () => {
+			nowSpy.mockRestore();
+		});
+		const run1 = await runtime.sendMessage(chief.id, "Check status please");
+		await vi.waitFor(() => expect(store.getRun(run1.id)?.state).toBe("succeeded"));
+		await vi.waitFor(() => expect(btwQuestions.length).toBe(1));
+		expect(contextReportCalls).toBe(1);
+
+		// Verify trailing assistant reply was NOT duplicated in buildPromptSuggestionQuestion!
+		const occurrences = btwQuestions[0]!.split("UNIQUE_ASSISTANT_REPLY_TOKEN_98765").length - 1;
+		expect(occurrences).toBe(1);
+
+		// 2. User immediately invokes askBotAside while prompt suggestion btw is still in-flight!
+		const aside = await runtime.askBotAside(chief.id, "Quick side question?");
+		await vi.waitFor(() => {
+			const completed = events.find(
+				e => e.type === "bot.aside.updated" && e.aside.id === aside.id && e.aside.status === "complete",
+			);
+			expect(completed).toBeTruthy();
+		});
+		// Now resolve the late prompt suggestion btw -> it must send targeted cancel with its own recordId only!
+		suggestionBtwGate.resolve({ data: { record: { id: "late-sugg-rec" } } });
+		await vi.waitFor(() => expect(btwCancels.some(c => c.recordId === "late-sugg-rec")).toBe(true));
+
+		// 3. Verify get_context_report recovers after 60s cooldown instead of being permanently disabled!
+		contextReportMode = "ok";
+		fakeNow += 65_000;
+		const run2 = await runtime.sendMessage(chief.id, "Second status check");
+		await vi.waitFor(() => expect(store.getRun(run2.id)?.state).toBe("succeeded"));
+		expect(contextReportCalls).toBe(2);
+		expect(runtime.getContextUsageMap()[chief.id]?.tokensUsed).toBe(52_000);
+	});
+
+	it("Wave 2A M8 P1: check_back waits wake cleanly, precheckArgv executes with shell=false, and local /hooks/wait/:token wakes waits", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-w2a-m8-"));
+		const store = new LocalBotStore(path.join(rootDir, "bots.sqlite"));
+		const receivedPrompts: string[] = [];
+		const hostResults = new Map<string, string>();
+
+		const waitForHostText = async (sidecar: FakeSidecar, id: string) => {
+			await vi.waitFor(() => {
+				const found = sidecar.sideChannels.find(
+					f =>
+						typeof f === "object" &&
+						f !== null &&
+						(f as Record<string, unknown>).type === "host_tool_result" &&
+						(f as Record<string, unknown>).id === id,
+				) as { result?: { content?: Array<{ text?: string }> } } | undefined;
+				expect(found).toBeTruthy();
+				hostResults.set(id, found?.result?.content?.[0]?.text ?? "");
+			});
+			return hostResults.get(id)!;
+		};
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec =>
+				new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					receivedPrompts.push(cmd.message);
+					if (cmd.message.includes("CREATE_CHECKBACK_WAIT")) {
+						sidecar.emit("hostToolCall", {
+							type: "host_tool_call",
+							id: "wait-cb",
+							toolCallId: "tc-wait-cb",
+							toolName: "await_event",
+							arguments: {
+								wake_source: "check_back",
+								request_summary: "Wait for CI build",
+								note: "Resume deploy after CI passes",
+								check_after_minutes: 5,
+							},
+						} satisfies HostToolCallRequest);
+						await waitForHostText(sidecar, "wait-cb");
+					} else if (cmd.message.includes("CREATE_WEBHOOK_WAIT_STOPPED")) {
+						sidecar.emit("hostToolCall", {
+							type: "host_tool_call",
+							id: "wait-wh-stopped",
+							toolCallId: "tc-wait-wh-stopped",
+							toolName: "await_event",
+							arguments: {
+								wake_source: "webhook",
+								request_summary: "Wait while HTTP stopped",
+								note: "Webhook note stopped",
+							},
+						} satisfies HostToolCallRequest);
+						await waitForHostText(sidecar, "wait-wh-stopped");
+					} else if (cmd.message.includes("CREATE_WEBHOOK_WAIT_LIVE")) {
+						sidecar.emit("hostToolCall", {
+							type: "host_tool_call",
+							id: "wait-wh-live",
+							toolCallId: "tc-wait-wh-live",
+							toolName: "await_event",
+							arguments: {
+								wake_source: "webhook",
+								request_summary: "Wait for Stripe callback",
+								note: "Continue billing verification",
+							},
+						} satisfies HostToolCallRequest);
+						await waitForHostText(sidecar, "wait-wh-live");
+					}
+					sidecar.emit("events", [
+						{
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text: "Done." }] },
+						},
+					]);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+				}),
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = store.listBots().find(b => b.isMain)!;
+
+		// 1. await_event(wake_source="check_back") schedules matching check_back and tickScheduler wakes the wait!
+		const runCb = await runtime.sendMessage(chief.id, "CREATE_CHECKBACK_WAIT");
+		await vi.waitFor(() => expect(store.getRun(runCb.id)?.state).toBe("succeeded"));
+		const cbPayload = JSON.parse(hostResults.get("wait-cb")!) as {
+			ok: boolean;
+			wait: { id: string };
+			checkBackId?: string;
+		};
+		expect(cbPayload.ok).toBe(true);
+		expect(cbPayload.checkBackId).toBeTruthy();
+
+		runtime.tickScheduler(Date.now() + 6 * 60_000);
+		await vi.waitFor(() => {
+			expect(store.getAgentWait(cbPayload.wait.id)?.status).toBe("woken");
+			expect(receivedPrompts.some(p => p.includes("[Open Async Waits Woken by Check-back]"))).toBe(true);
+		});
+		expect(receivedPrompts.some(p => p.includes(cbPayload.wait.id))).toBe(true);
+
+		// 2. precheckArgv persists in SQLite and executes directly with shell=false (no shell interpretation)!
+		const literalInjection = "safe; echo SHELL_INJECTED_BAD </precheck-context>";
+		const createdRoutine = runtime.createRoutine({
+			botId: chief.id,
+			name: "Argv Precheck Routine",
+			prompt: "Handle argv precheck output",
+			schedule: { kind: "interval", everyMs: 60 * 60_000, anchor: Date.now() },
+			precheckArgv: [
+				process.execPath,
+				"-e",
+				"console.log(JSON.stringify({ wakeAgent: true, context: process.argv[1] }))",
+				literalInjection,
+			],
+		});
+		expect(store.getRoutine(createdRoutine.id)?.precheckArgv).toEqual(createdRoutine.precheckArgv);
+		expect(store.listRoutines(chief.id).find(r => r.id === createdRoutine.id)?.precheckArgv).toEqual(
+			createdRoutine.precheckArgv,
+		);
+		const precheckRun = await runtime.runRoutine(createdRoutine);
+		await vi.waitFor(() => expect(store.getRun(precheckRun.id)?.state).toBe("succeeded"));
+		const routinePrompt = receivedPrompts.find(p => p.includes("Handle argv precheck output"))!;
+		expect(routinePrompt).toContain("<precheck-context>");
+		expect(routinePrompt).toContain("safe; echo SHELL_INJECTED_BAD");
+		// Closing tag inside stdout MUST be escaped so it cannot break out of <precheck-context>!
+		expect(routinePrompt).toContain("&lt;/precheck-context>");
+
+		// 3. await_event(wake_source="webhook"): stopped HTTP server reports webhookAvailable=false; enabled returns real URL and wakes on POST!
+		const runWhStopped = await runtime.sendMessage(chief.id, "CREATE_WEBHOOK_WAIT_STOPPED");
+		await vi.waitFor(() => expect(store.getRun(runWhStopped.id)?.state).toBe("succeeded"));
+		const whStopped = JSON.parse(hostResults.get("wait-wh-stopped")!) as {
+			webhookAvailable: boolean;
+			webhookGuidance?: string;
+		};
+		expect(whStopped.webhookAvailable).toBe(false);
+		expect(whStopped.webhookGuidance).toMatch(/stopped|enable/i);
+
+		await runtime.setMcpEnabled(true, 0);
+		const runWhLive = await runtime.sendMessage(chief.id, "CREATE_WEBHOOK_WAIT_LIVE");
+		await vi.waitFor(() => expect(store.getRun(runWhLive.id)?.state).toBe("succeeded"));
+		const whLive = JSON.parse(hostResults.get("wait-wh-live")!) as {
+			wait: { id: string };
+			webhookAvailable: boolean;
+			webhookUrl: string;
+		};
+		expect(whLive.webhookAvailable).toBe(true);
+		expect(whLive.webhookUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/hooks\/wait\/[a-f0-9]+$/);
+
+		// Cross-origin Origin header rejected with 403!
+		const corsRes = await fetch(whLive.webhookUrl, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Origin: "https://evil.example" },
+			body: JSON.stringify({ event: "x" }),
+		});
+		expect(corsRes.status).toBe(403);
+
+		// Unauthenticated POST /hooks/wait/:token wakes wait with HTTP 200!
+		const hookRes = await fetch(whLive.webhookUrl, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ invoice: "inv_123", paid: true }),
+		});
+		expect(hookRes.status).toBe(200);
+		const hookJson = (await hookRes.json()) as { ok: boolean; runId: string };
+		expect(hookJson.ok).toBe(true);
+		await vi.waitFor(() => expect(store.getRun(hookJson.runId)?.state).toBe("succeeded"));
+		expect(store.getAgentWait(whLive.wait.id)?.status).toBe("woken");
+		expect(receivedPrompts.some(p => p.includes("inv_123"))).toBe(true);
+	});
+
+	it("Wave 2A M11/M12/Context: setSidecarBrowserAttacher lifecycle, tickScheduler compacts before idle sweep, and resetSession persists fresh_session_pending across restart", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-w2a-ctx-"));
+		const dbPath = path.join(rootDir, "bots.sqlite");
+		const store1 = new LocalBotStore(dbPath);
+		const attached: LocalBotSidecar[] = [];
+		const detached: LocalBotSidecar[] = [];
+		let compactCalls = 0;
+
+		const runtime1 = new LocalBotRuntime({
+			store: store1,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			idleSidecarTimeoutMs: 4 * 60_000,
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec =>
+				new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type === "get_state") {
+						return { data: { contextUsage: { tokens: 160_000, contextWindow: 200_000, percent: 80 } } };
+					}
+					if (cmd.type === "get_context_report") {
+						return { data: { usedTokens: 160_000, contextWindow: 200_000, percent: 80 } };
+					}
+					if (cmd.type === "compact") {
+						compactCalls += 1;
+						return { data: { compacted: true } };
+					}
+					if (cmd.type === "prompt") {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "Completed." }] },
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						});
+					}
+				}),
+			emit: () => {},
+		});
+		let store2: LocalBotStore | null = null;
+		let runtime2: LocalBotRuntime | null = null;
+		cleanups.push(async () => {
+			await runtime1.dispose();
+			store1.close();
+			if (runtime2) await runtime2.dispose();
+			store2?.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime1.init();
+		runtime1.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = store1.listBots().find(b => b.isMain)!;
+
+		// 1. Run a turn so sidecar is ready, then attach browser hook -> attaches already-ready sidecar!
+		const run1 = await runtime1.sendMessage(chief.id, "Warm up sidecar");
+		await vi.waitFor(() => expect(store1.getRun(run1.id)?.state).toBe("succeeded"));
+
+		runtime1.setSidecarBrowserAttacher(sidecar => {
+			attached.push(sidecar);
+			return () => {
+				detached.push(sidecar);
+			};
+		});
+		expect(attached).toHaveLength(1);
+		expect(detached).toHaveLength(0);
+
+		// 2. M12 P1: tickScheduler at +5m (both >= idleSidecarTimeoutMs 4m AND inside [4.5m, 9.5m] compaction window)
+		//    MUST compact BEFORE sweeping idle sidecar!
+		runtime1.tickScheduler(Date.now() + 5 * 60_000);
+		await vi.waitFor(() => expect(compactCalls).toBe(1));
+		// Wait for post-compaction sweepIdleSidecars -> sidecar is NOT swept because compact updated lastUsedAt,
+		// OR when resetSession disposes it, browser detacher is invoked cleanly!
+		await runtime1.resetSession(chief.id);
+		expect(detached).toHaveLength(1);
+		expect(store1.getSetting(`fresh_session_pending:${chief.id}`)).toBe("1");
+
+		// 3. Context P2: Simulate app restart! New LocalBotRuntime with empty #freshSessionBots MUST still omit --continue!
+		await runtime1.dispose();
+		store1.close();
+
+		const rebootedSpecs: LocalBotSidecarSpec[] = [];
+		store2 = new LocalBotStore(dbPath);
+		runtime2 = new LocalBotRuntime({
+			store: store2,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				rebootedSpecs.push(spec);
+				return new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type === "prompt") {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "Fresh after restart." }] },
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						});
+					}
+				});
+			},
+			emit: () => {},
+		});
+		await runtime2.init();
+		const postRestartRun = await runtime2.sendMessage(chief.id, "Start cleanly after reset + restart");
+		await vi.waitFor(() => expect(store2!.getRun(postRestartRun.id)?.state).toBe("succeeded"));
+		expect(rebootedSpecs).toHaveLength(1);
+		expect(rebootedSpecs[0]!.fresh).toBe(true);
+		expect(rebootedSpecs[0]!.flags).not.toContain("--continue");
+		// Once fresh chat session booted, persisted pending marker is cleared!
+		expect(store2.getSetting(`fresh_session_pending:${chief.id}`)).toBeNull();
+	});
+
+	it("Wave 2A M13 P0 & M10 bind rollback: parallel forkQueuedRunToBranch isolation + cancelRun/deleteThread cleanup + setMcpEnabled bind failure rollback", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-w2a-m13-"));
+		const store = new LocalBotStore(path.join(rootDir, "bots.sqlite"));
+		const spawnedSidecars: FakeSidecar[] = [];
+		const promptFinishers = new Map<string, () => void>();
+		let holdPrompts = false;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const sc = new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const finish = () => {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: `Done: ${cmd.message}` }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+					};
+					if (holdPrompts) {
+						const key = cmd.message.includes("PARALLEL_BRANCH_A")
+							? "branchA"
+							: cmd.message.includes("PARALLEL_BRANCH_B")
+								? "branchB"
+								: "main";
+						promptFinishers.set(key, finish);
+					} else {
+						queueMicrotask(finish);
+					}
+				});
+				spawnedSidecars.push(sc);
+				return sc;
+			},
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = store.listBots().find(b => b.isMain)!;
+
+		// 1. setMcpEnabled(true) MUST NOT persist enabled=true if loopback bind fails!
+		const startSpy = vi
+			.spyOn(LocalBotMcpHttpServer.prototype, "start")
+			.mockRejectedValueOnce(new Error("Simulated EACCES bind failure"));
+		try {
+			await expect(runtime.setMcpEnabled(true, 18791)).rejects.toThrow("Simulated EACCES bind failure");
+			expect(store.getMcpConfig().enabled).toBe(false);
+			expect(runtime.getMcpStatus().enabled).toBe(false);
+		} finally {
+			startSpy.mockRestore();
+		}
+
+		// 2. Establish baseline completed message so branch anchor exists.
+		const baseRun = await runtime.sendMessage(chief.id, "Baseline turn");
+		await vi.waitFor(() => expect(store.getRun(baseRun.id)?.state).toBe("succeeded"));
+
+		// 3. Hold main DM turn open, queue two items, and fork BOTH to parallel branches!
+		holdPrompts = true;
+		const mainRun = await runtime.sendMessage(chief.id, "Long main DM turn");
+		await vi.waitFor(() => expect(promptFinishers.has("main")).toBe(true));
+
+		const qA = await runtime.sendMessage(chief.id, "PARALLEL_BRANCH_A");
+		const qB = await runtime.sendMessage(chief.id, "PARALLEL_BRANCH_B");
+		const forkA = await runtime.forkQueuedRunToBranch(qA.id, "Branch A");
+		const forkB = await runtime.forkQueuedRunToBranch(qB.id, "Branch B");
+
+		await vi.waitFor(() => {
+			expect(promptFinishers.has("branchA")).toBe(true);
+			expect(promptFinishers.has("branchB")).toBe(true);
+		});
+		// All three (main DM + Branch A + Branch B) are running concurrently on separate sidecars!
+		expect(runtime.liveRunCount).toBe(3);
+		expect(store.getRun(mainRun.id)?.state).toBe("running");
+		expect(store.getRun(forkA.run.id)?.state).toBe("running");
+		expect(store.getRun(forkB.run.id)?.state).toBe("running");
+
+		// 4. cancelRun on Branch A and deleteThread on Branch B cleanly terminate ONLY those branches without touching main DM!
+		await runtime.cancelRun(forkA.run.id);
+		expect(store.getRun(forkA.run.id)?.state).toBe("cancelled");
+		expect(store.getRun(mainRun.id)?.state).toBe("running");
+
+		expect(runtime.deleteThread(forkB.thread.id)).toBe(true);
+		expect(store.getRun(mainRun.id)?.state).toBe("running");
+
+		// Finish main DM turn cleanly!
+		promptFinishers.get("main")?.();
+		await vi.waitFor(() => expect(store.getRun(mainRun.id)?.state).toBe("succeeded"));
+		expect(runtime.liveRunCount).toBe(0);
+	});
+
+	it("Wave 3B M7 P0: blocks transfer_ownership and local_bot_invoke inside inter-bot reply turns (#interBotReplyRunIds)", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-w3b-m7-"));
+		const store = new LocalBotStore(path.join(rootDir, "bots.sqlite"));
+		const hostResults = new Map<string, { isError?: boolean; text: string }>();
+		let specBInvoked = false;
+
+		const waitForHostResult = async (sidecar: FakeSidecar, id: string) => {
+			await vi.waitFor(() => {
+				const hit = sidecar.sideChannels.find(
+					frame =>
+						typeof frame === "object" &&
+						frame !== null &&
+						(frame as Record<string, unknown>).type === "host_tool_result" &&
+						(frame as Record<string, unknown>).id === id,
+				) as { id: string; isError?: boolean; result?: { content?: Array<{ text?: string }> } } | undefined;
+				expect(hit).toBeTruthy();
+				hostResults.set(id, {
+					isError: hit?.isError,
+					text: hit?.result?.content?.[0]?.text ?? "",
+				});
+			});
+			return hostResults.get(id)!;
+		};
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec =>
+				new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					if (cmd.message.includes("FORBIDDEN_SPEC_B_TASK")) {
+						specBInvoked = true;
+					} else if (cmd.message.includes("VERIFY_W3B_INTERBOT_GUARDS")) {
+						sidecar.emit("hostToolCall", {
+							type: "host_tool_call",
+							id: "w3b-interbot-transfer",
+							toolCallId: "tc-w3b-transfer",
+							toolName: "transfer_ownership",
+							arguments: { to: "SpecialistB", handoff_summary: "Looping ownership transfer" },
+						} satisfies HostToolCallRequest);
+						await waitForHostResult(sidecar, "w3b-interbot-transfer");
+						sidecar.emit("hostToolCall", {
+							type: "host_tool_call",
+							id: "w3b-interbot-invoke",
+							toolCallId: "tc-w3b-invoke",
+							toolName: "local_bot_invoke",
+							arguments: { bot_name: "SpecialistB", task: "FORBIDDEN_SPEC_B_TASK" },
+						} satisfies HostToolCallRequest);
+						await waitForHostResult(sidecar, "w3b-interbot-invoke");
+					} else if (cmd.message.includes("TRIGGER_W3B_REPLY")) {
+						sidecar.emit("hostToolCall", {
+							type: "host_tool_call",
+							id: "w3b-reply",
+							toolCallId: "tc-w3b-reply",
+							toolName: "reply_to_bot",
+							arguments: { to: "SpecialistA", content: "VERIFY_W3B_INTERBOT_GUARDS" },
+						} satisfies HostToolCallRequest);
+						await waitForHostResult(sidecar, "w3b-reply");
+					}
+					sidecar.emit("events", [
+						{
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text: "Done." }] },
+						},
+					]);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+				}),
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = store.listBots().find(b => b.isMain)!;
+		const specA = runtime.createBot({ name: "SpecialistA", role: "QA" });
+		const specB = runtime.createBot({ name: "SpecialistB", role: "Ops" });
+		const group = runtime.createGroup({ name: "Guard Room", memberIds: [chief.id, specA.id, specB.id] });
+		runtime.transferGroupOwner(group.id, specA.id, "Initial owner", chief.id);
+
+		await runtime.sendGroupMessage(group.id, `@${chief.name} TRIGGER_W3B_REPLY`);
+		await vi.waitFor(() => {
+			expect(hostResults.has("w3b-interbot-transfer")).toBe(true);
+			expect(hostResults.has("w3b-interbot-invoke")).toBe(true);
+		});
+
+		expect(hostResults.get("w3b-interbot-transfer")?.isError).toBe(true);
+		expect(hostResults.get("w3b-interbot-transfer")?.text).toContain(
+			"Cannot invoke transfer_ownership while executing an inter-bot reply turn (loop guard).",
+		);
+		expect(hostResults.get("w3b-interbot-invoke")?.isError).toBe(true);
+		expect(hostResults.get("w3b-interbot-invoke")?.text).toContain(
+			"Cannot invoke local_bot_invoke while executing an inter-bot reply turn (loop guard).",
+		);
+		expect(store.getGroup(group.id)?.ownerBotId).toBe(specA.id);
+		expect(specBInvoked).toBe(false);
+	});
+
+	it("Wave 3B M10 P0: enforces non-yolo approvalMode on full-auto MCP runs, restores yolo in finally, blocks bash/write SOUL & vault access, and fails closed on set_setting failure", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-w3b-m10-"));
+		const store = new LocalBotStore(path.join(rootDir, "bots.sqlite"));
+		const commandLog: Array<{ type: string; path?: string; value?: unknown; scope?: string }> = [];
+		const uiResponses = new Map<string, Record<string, unknown>>();
+		let failApprovalDowngrade = false;
+		let promptCount = 0;
+
+		const waitForUiFrame = async (sidecar: FakeSidecar, id: string) => {
+			await vi.waitFor(() => {
+				const found = sidecar.sideChannels.find(
+					f =>
+						typeof f === "object" &&
+						f !== null &&
+						(f as Record<string, unknown>).type === "extension_ui_response" &&
+						(f as Record<string, unknown>).id === id,
+				);
+				expect(found).toBeTruthy();
+			});
+			return sidecar.sideChannels.find(
+				f =>
+					typeof f === "object" &&
+					f !== null &&
+					(f as Record<string, unknown>).type === "extension_ui_response" &&
+					(f as Record<string, unknown>).id === id,
+			) as Record<string, unknown>;
+		};
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec =>
+				new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type === "set_setting") {
+						commandLog.push({ type: cmd.type, path: cmd.path, value: cmd.value, scope: cmd.scope });
+						if (failApprovalDowngrade && cmd.path === "tools.approvalMode" && cmd.value === "always-ask") {
+							return { success: false, error: "runtime approvalMode override unsupported" };
+						}
+						return;
+					}
+					if (cmd.type !== "prompt") return;
+					promptCount += 1;
+					commandLog.push({ type: "prompt" });
+
+					// Emit forbidden bash & file-edit approval prompts while running on a full-auto bot under MCP!
+					const uiCases = [
+						{ id: "mcp-bash-soul", title: "Allow tool: bash\necho pwned > SOUL.md" },
+						{ id: "mcp-bash-vault", title: "Allow tool: bash\ncat /vault/secrets.enc.json" },
+						{ id: "mcp-write-advisor", title: "Allow tool: write\nPath: /brain/ADVISOR.md" },
+						{ id: "mcp-edit-vaultkey", title: 'Allow tool: edit\n{"path":"/vault/.vault.key"}' },
+					];
+					for (const testCase of uiCases) {
+						sidecar.emit("extensionUi", {
+							id: testCase.id,
+							method: "select",
+							title: testCase.title,
+							options: ["Approve", "Deny"],
+						});
+						uiResponses.set(testCase.id, await waitForUiFrame(sidecar, testCase.id));
+					}
+
+					sidecar.emit("events", [
+						{
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text: "MCP full-auto check done." }] },
+						},
+					]);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+				}),
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = store.listBots().find(b => b.isMain)!;
+		runtime.updateBot(chief.id, { approvalMode: "full-auto" });
+
+		const grant = runtime.createMcpGrant({
+			name: "FullAuto MCP Grant",
+			allowedActions: ["read_status", "chat"],
+			allowedBotIds: [chief.id],
+		});
+		const mcpStatus = await runtime.setMcpEnabled(true, 0);
+		const url = mcpStatus.endpointUrl!;
+
+		// 1. Successful MCP run on full-auto bot: downgrades to always-ask before prompt, blocks forbidden UI calls, restores yolo in finally!
+		const ask1 = await fetch(url, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Authorization: `Bearer ${grant.token}` },
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: "ask-fullauto-1",
+				method: "tools/call",
+				params: {
+					name: "ask_bot",
+					arguments: { botId: chief.id, message: "Verify MCP non-yolo enforcement", requestId: "req-w3b-m10-1" },
+				},
+			}),
+		});
+		const ask1Payload = JSON.parse(
+			((await ask1.json()) as { result: { content: Array<{ text: string }> } }).result.content[0]!.text,
+		) as { runId: string };
+		await vi.waitFor(() => expect(store.getRun(ask1Payload.runId)?.state).toBe("succeeded"));
+
+		expect(commandLog).toEqual([
+			{ type: "set_setting", path: "tools.approvalMode", value: "always-ask", scope: "runtime" },
+			{ type: "prompt" },
+			{ type: "set_setting", path: "tools.approvalMode", value: "yolo", scope: "runtime" },
+		]);
+		expect(uiResponses.get("mcp-bash-soul")?.value).toBe("Deny");
+		expect(uiResponses.get("mcp-bash-vault")?.value).toBe("Deny");
+		expect(uiResponses.get("mcp-write-advisor")?.value).toBe("Deny");
+		expect(uiResponses.get("mcp-edit-vaultkey")?.value).toBe("Deny");
+		expect(store.listPendingApprovals()).toHaveLength(0);
+		const deniedAudits = store.listAudit(chief.id, 50).filter(a => a.action === "mcp.tool_denied");
+		expect(deniedAudits).toHaveLength(4);
+
+		// 2. If set_setting downgrade fails, MCP run MUST fail closed without ever sending prompt or retrying!
+		commandLog.length = 0;
+		failApprovalDowngrade = true;
+		const ask2 = await fetch(url, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Authorization: `Bearer ${grant.token}` },
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: "ask-fullauto-2",
+				method: "tools/call",
+				params: {
+					name: "ask_bot",
+					arguments: { botId: chief.id, message: "Must fail closed", requestId: "req-w3b-m10-2" },
+				},
+			}),
+		});
+		const ask2Payload = JSON.parse(
+			((await ask2.json()) as { result: { content: Array<{ text: string }> } }).result.content[0]!.text,
+		) as { runId: string };
+		await vi.waitFor(() => expect(store.getRun(ask2Payload.runId)?.state).toBe("failed"));
+
+		expect(promptCount).toBe(1);
+		expect(store.getRun(ask2Payload.runId)?.error).toMatch(/non-yolo approval mode/i);
+		expect(commandLog).toEqual([
+			{ type: "set_setting", path: "tools.approvalMode", value: "always-ask", scope: "runtime" },
+		]);
+		expect(store.listAudit(chief.id, 50).some(a => a.action === "mcp.approval_downgrade_failed")).toBe(true);
+	});
+
+	it("Wave 3B M11 P1: browser_fill_secret accepts PAGE1.<id>, numeric string, integer, omitted/'active', and rejects raw targetId/invalid page_id", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-w3b-m11-"));
+		const store = new LocalBotStore(path.join(rootDir, "bots.sqlite"));
+		const injectedPageIds: Array<number | string> = [];
+		const hostResults = new Map<string, { isError?: boolean; text: string }>();
+
+		const waitForHostResult = async (sidecar: FakeSidecar, id: string) => {
+			await vi.waitFor(() => {
+				const hit = sidecar.sideChannels.find(
+					frame =>
+						typeof frame === "object" &&
+						frame !== null &&
+						(frame as Record<string, unknown>).type === "host_tool_result" &&
+						(frame as Record<string, unknown>).id === id,
+				) as { id: string; isError?: boolean; result?: { content?: Array<{ text?: string }> } } | undefined;
+				expect(hit).toBeTruthy();
+				hostResults.set(id, {
+					isError: hit?.isError,
+					text: hit?.result?.content?.[0]?.text ?? "",
+				});
+			});
+			return hostResults.get(id)!;
+		};
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			vaultRoot: path.join(rootDir, "vault"),
+			autoBootstrapExecutiveRoutines: false,
+			browserSecretInjector: async params => {
+				injectedPageIds.push(params.pageId);
+				const resolved = await params.resolveSecret("https://github.com/login");
+				expect(resolved.value).toBe("S3cr3tPass!W3B");
+				return { ok: true, protected: true, origin: resolved.origin };
+			},
+			createSidecar: spec =>
+				new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const cases: Array<{ id: string; args: Record<string, unknown> }> = [
+						{ id: "bfs-page1", args: { page_id: "PAGE1.42", selector: "#pw", vault_key: "GITHUB_LOGIN" } },
+						{ id: "bfs-numstr", args: { page_id: "42", selector: "#pw", vault_key: "GITHUB_LOGIN" } },
+						{ id: "bfs-int", args: { page_id: 42, selector: "#pw", vault_key: "GITHUB_LOGIN" } },
+						{ id: "bfs-active", args: { page_id: "active", selector: "#pw", vault_key: "GITHUB_LOGIN" } },
+						{ id: "bfs-omitted", args: { selector: "#pw", vault_key: "GITHUB_LOGIN" } },
+						{
+							id: "bfs-target-err",
+							args: { page_id: "TARGET_HEX_ABC123", selector: "#pw", vault_key: "GITHUB_LOGIN" },
+						},
+						{ id: "bfs-zero-err", args: { page_id: 0, selector: "#pw", vault_key: "GITHUB_LOGIN" } },
+					];
+					for (const item of cases) {
+						sidecar.emit("hostToolCall", {
+							type: "host_tool_call",
+							id: item.id,
+							toolCallId: `tc-${item.id}`,
+							toolName: "browser_fill_secret",
+							arguments: item.args,
+						} satisfies HostToolCallRequest);
+						await waitForHostResult(sidecar, item.id);
+					}
+					sidecar.emit("events", [
+						{
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text: "Injected." }] },
+						},
+					]);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+				}),
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = store.listBots().find(b => b.isMain)!;
+		const saved = await runtime.setVaultSecret("GITHUB_LOGIN", "S3cr3tPass!W3B", {
+			kind: "login",
+			allowedOrigins: ["https://github.com"],
+		});
+		expect(saved.ok).toBe(true);
+
+		const run = await runtime.sendMessage(chief.id, "Fill GitHub password");
+		await vi.waitFor(() => expect(store.getRun(run.id)?.state).toBe("succeeded"));
+
+		expect(injectedPageIds).toEqual([42, 42, 42, "active", "active"]);
+		for (const okId of ["bfs-page1", "bfs-numstr", "bfs-int", "bfs-active", "bfs-omitted"]) {
+			expect(hostResults.get(okId)?.isError).toBeFalsy();
+			expect(JSON.parse(hostResults.get(okId)!.text).ok).toBe(true);
+		}
+		expect(hostResults.get("bfs-target-err")?.isError).toBe(true);
+		expect(hostResults.get("bfs-target-err")?.text).toContain(
+			"page_id must be a positive integer, 'PAGE1.<id>' targetId from the browser tool, or 'active'.",
+		);
+		expect(hostResults.get("bfs-zero-err")?.isError).toBe(true);
+		expect(hostResults.get("bfs-zero-err")?.text).toContain(
+			"page_id must be a positive integer, 'PAGE1.<id>' targetId from the browser tool, or 'active'.",
+		);
+	});
+
+	it("Wave 3B M13 P2: editQueuedRun, reorderQueuedRuns, steerActiveRun, and forkQueuedRunToBranch mutate #parallelThreadQueues cleanly", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-w3b-m13-"));
+		const store = new LocalBotStore(path.join(rootDir, "bots.sqlite"));
+		const events: BotEvent[] = [];
+		const promptFinishers = new Map<string, () => void>();
+		const executedPrompts: string[] = [];
+		const steeredMessages: string[] = [];
+		let holdPrompts = false;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec =>
+				new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type === "steer") {
+						steeredMessages.push(cmd.message);
+						return;
+					}
+					if (cmd.type !== "prompt") return;
+					executedPrompts.push(cmd.message);
+					const finish = () => {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: `Done: ${cmd.message}` }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+					};
+					if (holdPrompts) {
+						const key = cmd.message.includes("BRANCH_ACTIVE_TURN")
+							? "branchActive"
+							: cmd.message.includes("PARALLEL_Q1_EDITED")
+								? "pQ1"
+								: cmd.message.includes("PARALLEL_Q2")
+									? "pQ2Fork"
+									: "main";
+						promptFinishers.set(key, finish);
+					} else {
+						queueMicrotask(finish);
+					}
+				}),
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = store.listBots().find(b => b.isMain)!;
+
+		// 1. Baseline completed DM turn so branch anchor exists.
+		const baseRun = await runtime.sendMessage(chief.id, "Baseline turn");
+		await vi.waitFor(() => expect(store.getRun(baseRun.id)?.state).toBe("succeeded"));
+
+		// 2. Hold main DM turn open, then fork a queued message to start parallel branchP actively running.
+		holdPrompts = true;
+		const mainRun = await runtime.sendMessage(chief.id, "Long main DM turn");
+		await vi.waitFor(() => expect(promptFinishers.has("main")).toBe(true));
+
+		const seedQueued = await runtime.sendMessage(chief.id, "BRANCH_ACTIVE_TURN");
+		const branchFork = await runtime.forkQueuedRunToBranch(seedQueued.id, "Parallel Branch P");
+		const branchThreadId = branchFork.thread.id;
+		await vi.waitFor(() => expect(promptFinishers.has("branchActive")).toBe(true));
+
+		// 3. Queue three runs behind the active parallel branch -> all 3 enter #parallelThreadQueues.get(branchThreadId)!
+		const pQ1 = await runtime.sendMessage(chief.id, "PARALLEL_Q1_ORIGINAL", undefined, undefined, branchThreadId);
+		const pQ2 = await runtime.sendMessage(chief.id, "PARALLEL_Q2", undefined, undefined, branchThreadId);
+		const pQ3 = await runtime.sendMessage(chief.id, "PARALLEL_Q3_STEER", undefined, undefined, branchThreadId);
+		expect(store.getRun(pQ1.id)?.state).toBe("queued");
+		expect(store.getRun(pQ2.id)?.state).toBe("queued");
+		expect(store.getRun(pQ3.id)?.state).toBe("queued");
+
+		// 4. editQueuedRun updates item inside #parallelThreadQueues + SQLite + user message!
+		const edited = runtime.editQueuedRun(pQ1.id, "PARALLEL_Q1_EDITED");
+		expect(edited.message?.content).toBe("PARALLEL_Q1_EDITED");
+
+		// 5. reorderQueuedRuns reorders items inside #parallelThreadQueues and emits queue.reordered!
+		const reordered = runtime.reorderQueuedRuns(chief.id, [pQ2.id, pQ1.id], branchThreadId);
+		expect(reordered.runIds).toEqual([pQ2.id, pQ1.id, pQ3.id]);
+		expect(
+			events.some(
+				e =>
+					e.type === "queue.reordered" &&
+					e.threadId === branchThreadId &&
+					e.runIds.join(",") === `${pQ2.id},${pQ1.id},${pQ3.id}`,
+			),
+		).toBe(true);
+
+		// 6. steerActiveRun steals pQ3 from #parallelThreadQueues into the active parallel branch run!
+		const steered = await runtime.steerActiveRun(chief.id, "", {
+			queuedRunId: pQ3.id,
+			threadId: branchThreadId,
+		});
+		expect(steered.ok).toBe(true);
+		expect(steered.removedQueuedRunId).toBe(pQ3.id);
+		expect(steeredMessages).toContain("PARALLEL_Q3_STEER");
+		expect(store.getRun(pQ3.id)?.state).toBe("cancelled");
+
+		// 7. forkQueuedRunToBranch forks pQ2 out of #parallelThreadQueues into its own parallel sub-branch!
+		const subFork = await runtime.forkQueuedRunToBranch(pQ2.id, "Sub-branch from Parallel");
+		expect(store.getRun(pQ2.id)?.state).toBe("cancelled");
+		await vi.waitFor(() => expect(promptFinishers.has("pQ2Fork")).toBe(true));
+
+		// 8. Complete branchActive -> pQ1 runs next from #parallelThreadQueues with its EDITED prompt!
+		promptFinishers.get("branchActive")?.();
+		await vi.waitFor(() => expect(promptFinishers.has("pQ1")).toBe(true));
+		expect(executedPrompts.some(p => p.includes("PARALLEL_Q1_EDITED"))).toBe(true);
+		expect(executedPrompts.some(p => p.includes("PARALLEL_Q1_ORIGINAL"))).toBe(false);
+
+		// Complete remaining turns cleanly.
+		promptFinishers.get("pQ1")?.();
+		promptFinishers.get("pQ2Fork")?.();
+		promptFinishers.get("main")?.();
+		await vi.waitFor(() => {
+			expect(store.getRun(pQ1.id)?.state).toBe("succeeded");
+			expect(store.getRun(subFork.run.id)?.state).toBe("succeeded");
+			expect(store.getRun(mainRun.id)?.state).toBe("succeeded");
+		});
+		expect(runtime.liveRunCount).toBe(0);
+	});
+
+	it("Wave 3B M8 P2: group-scoped check_back waits wake inside their own group and never leak into DM check-back prompts", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-w3b-m8-"));
+		const store = new LocalBotStore(path.join(rootDir, "bots.sqlite"));
+		const promptsByScope: Array<{ scope: "dm" | "group"; message: string }> = [];
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec =>
+				new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const scope = cmd.message.includes("<group-context>") ? "group" : "dm";
+					promptsByScope.push({ scope, message: cmd.message });
+					queueMicrotask(() => {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "Checked." }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+					});
+				}),
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = store.listBots().find(b => b.isMain)!;
+		const peer = runtime.createBot({ name: "PeerBot", role: "Research" });
+		const secretGroup = runtime.createGroup({ name: "Secret War Room", memberIds: [chief.id, peer.id] });
+
+		const now = Date.now();
+		const groupWait = store.createAgentWait({
+			botId: chief.id,
+			groupId: secretGroup.id,
+			originRunId: null,
+			requestSummary: "CONFIDENTIAL_GROUP_WAIT_SUMMARY",
+			note: "CONFIDENTIAL_GROUP_WAIT_NOTE",
+			wakeSource: "check_back",
+			expiresAt: now + 60 * 60_000,
+		});
+		const dmWait = store.createAgentWait({
+			botId: chief.id,
+			groupId: null,
+			originRunId: null,
+			requestSummary: "DM_ONLY_WAIT_SUMMARY",
+			note: "DM_ONLY_WAIT_NOTE",
+			wakeSource: "check_back",
+			expiresAt: now + 60 * 60_000,
+		});
+		store.createCheckBack(chief.id, "PRIVATE_DM_CHECKBACK_NOTE", now + 2 * 60_000, false);
+
+		runtime.tickScheduler(now + 5 * 60_000);
+
+		await vi.waitFor(() => {
+			expect(store.getAgentWait(groupWait.id)?.status).toBe("woken");
+			expect(store.getAgentWait(dmWait.id)?.status).toBe("woken");
+			expect(promptsByScope.some(p => p.scope === "dm")).toBe(true);
+			expect(promptsByScope.some(p => p.scope === "group")).toBe(true);
+		});
+
+		const dmPrompt = promptsByScope.find(p => p.scope === "dm")!.message;
+		expect(dmPrompt).toContain("PRIVATE_DM_CHECKBACK_NOTE");
+		expect(dmPrompt).toContain("DM_ONLY_WAIT_SUMMARY");
+		expect(dmPrompt).toContain(dmWait.id);
+		expect(dmPrompt).not.toContain("CONFIDENTIAL_GROUP_WAIT_SUMMARY");
+		expect(dmPrompt).not.toContain("CONFIDENTIAL_GROUP_WAIT_NOTE");
+		expect(dmPrompt).not.toContain(groupWait.id);
+
+		const groupPrompt = promptsByScope.find(p => p.scope === "group")!.message;
+		expect(groupPrompt).toContain("CONFIDENTIAL_GROUP_WAIT_SUMMARY");
+		expect(groupPrompt).toContain("CONFIDENTIAL_GROUP_WAIT_NOTE");
+		expect(groupPrompt).toContain(groupWait.id);
+		expect(groupPrompt).not.toContain("DM_ONLY_WAIT_SUMMARY");
+		expect(groupPrompt).not.toContain("PRIVATE_DM_CHECKBACK_NOTE");
 	});
 });

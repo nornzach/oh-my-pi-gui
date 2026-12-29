@@ -116,6 +116,11 @@ export function ConversationNavigator({ activeIndex, anchors, onNavigate }: Conv
 										</div>
 									) : null}
 									<p>{preview}</p>
+									{anchor.replyPreview ? (
+										<p className="mt-1 line-clamp-1 text-omp-xxs text-(--omp-muted)">
+											↳ {anchor.replyPreview}
+										</p>
+									) : null}
 									<span className="omp-conversation-nav-preview-hint">{t("chat.navigator.hint")}</span>
 								</div>
 							) : null}

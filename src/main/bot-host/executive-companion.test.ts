@@ -4013,6 +4013,8 @@ exit 0
 		};
 
 		// 1. Silent verdict: zero advisor tool steps, single message committed.
+		// Disable post-run warm-cache prompt suggestions so btwSeq counts Shadow Advisor turns exclusively.
+		fx.store.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
 		btwMode = "silent";
 		btwSeq = 0;
 		const r1 = await fx.runtime.sendMessage(

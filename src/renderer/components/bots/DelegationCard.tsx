@@ -8,6 +8,7 @@ import {
 	GitBranch,
 	HelpCircle,
 	Loader2,
+	PanelRightOpen,
 	ShieldAlert,
 	X,
 	XCircle,
@@ -33,6 +34,7 @@ export interface DelegationCardProps {
 	onResolveApproval?: (approvalId: string, approved: boolean, choice?: string) => void | Promise<void>;
 	onAnswerDelegation?: (workRef: string, answer: string) => void | Promise<unknown>;
 	onSelectBot?: (botId: string) => void;
+	onInspectTeammate?: (botId: string) => void;
 }
 
 export const DelegationCard = memo(function DelegationCard({
@@ -45,6 +47,7 @@ export const DelegationCard = memo(function DelegationCard({
 	onResolveApproval,
 	onAnswerDelegation,
 	onSelectBot,
+	onInspectTeammate,
 }: DelegationCardProps) {
 	const t = useT();
 	const workspaceActive = useBotWorkspaceActive();
@@ -299,6 +302,22 @@ export const DelegationCard = memo(function DelegationCard({
 					<span title={stampTitle} className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)">
 						{stampText}
 					</span>
+					{onInspectTeammate && toBot && (
+						<>
+							<span className="h-3 w-px shrink-0 bg-(--omp-border-muted)" />
+							<button
+								type="button"
+								data-bot-inspect-teammate={toBot.id}
+								onClick={() => onInspectTeammate(toBot.id)}
+								title={t("bots.teammate.watchInSplit", { name: toBot.name })}
+								aria-label={t("bots.teammate.watchInSplit", { name: toBot.name })}
+								className="inline-flex shrink-0 items-center gap-0.5 text-omp-xxs font-medium text-(--omp-muted) hover:text-(--omp-accent)"
+							>
+								<PanelRightOpen size={11} />
+								<span className="hidden sm:inline">{t("bots.teammate.splitShort")}</span>
+							</button>
+						</>
+					)}
 					{onSelectBot && toBot && (
 						<>
 							<span className="h-3 w-px shrink-0 bg-(--omp-border-muted)" />
@@ -351,6 +370,18 @@ export const DelegationCard = memo(function DelegationCard({
 					)}
 				</div>
 				<div className="flex shrink-0 items-center gap-2">
+					{onInspectTeammate && toBot && (
+						<button
+							type="button"
+							data-bot-inspect-teammate={toBot.id}
+							onClick={() => onInspectTeammate(toBot.id)}
+							title={t("bots.teammate.watchInSplit", { name: toBot.name })}
+							className="inline-flex items-center gap-1 rounded-md border border-(--omp-border-muted) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-muted) transition-colors hover:border-(--omp-accent)/40 hover:text-(--omp-accent)"
+						>
+							<PanelRightOpen size={11} />
+							<span>{t("bots.teammate.splitShort")}</span>
+						</button>
+					)}
 					<span title={stampTitle} className="text-omp-xxs tabular-nums text-(--omp-dim)">
 						{stampText}
 					</span>

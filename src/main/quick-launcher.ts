@@ -7,6 +7,8 @@
 import * as path from "node:path";
 import { BrowserWindow, nativeTheme, screen, shell } from "electron";
 import { IPC_EVENTS } from "../shared/ipc-types";
+import type { ImageContent } from "../shared/rpc-types";
+import { isScreenAskWindow } from "./screen-ask";
 import type { SpawnWindow, WindowManager } from "./window";
 
 const LAUNCHER_WIDTH = 620;
@@ -16,6 +18,7 @@ interface PendingQuickPrompt {
 	action: "quick-prompt";
 	prompt: string;
 	autoSend: boolean;
+	images?: ImageContent[];
 }
 
 let launcherWin: BrowserWindow | null = null;
@@ -172,7 +175,9 @@ export function destroyQuickLauncher(): void {
  * delivering any queued cold-start quick prompt cleanly without arbitrary delays.
  */
 export function markMainWindowReadyForQuickPrompt(win: BrowserWindow): void {
-	if (win.isDestroyed() || win.webContents.isDestroyed() || isQuickLauncherWindow(win)) return;
+	if (win.isDestroyed() || win.webContents.isDestroyed() || isQuickLauncherWindow(win) || isScreenAskWindow(win)) {
+		return;
+	}
 	ensureWebContentsTracked(win);
 	const id = win.webContents.id;
 	bootedWebContents.add(id);
@@ -189,11 +194,12 @@ export function markMainWindowReadyForQuickPrompt(win: BrowserWindow): void {
 export function submitQuickLauncherPrompt(
 	windowManager: WindowManager,
 	spawnWindow: SpawnWindow,
-	payload: { prompt: string; cwd?: string; autoSend?: boolean },
+	payload: { prompt: string; cwd?: string; autoSend?: boolean; images?: ImageContent[] },
 ): void {
 	hideQuickLauncher();
 	const prompt = typeof payload?.prompt === "string" ? payload.prompt.trim() : "";
-	if (!prompt) return;
+	const images = Array.isArray(payload?.images) && payload.images.length > 0 ? payload.images : undefined;
+	if (!prompt && !images) return;
 
 	let target = windowManager.getTargetWindow();
 	if (!target || target.isDestroyed()) {
@@ -208,6 +214,7 @@ export function submitQuickLauncherPrompt(
 		action: "quick-prompt",
 		prompt,
 		autoSend: payload?.autoSend !== false,
+		...(images ? { images } : {}),
 	};
 	const id = target.webContents.id;
 	if (bootedWebContents.has(id) && !target.webContents.isLoading()) {

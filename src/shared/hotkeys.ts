@@ -18,8 +18,12 @@ export interface NativeChord {
 	readonly labelKey: string;
 	/** Canonical chord as the shortcuts dialog displays it (⌥⇧⌃⌘ order). */
 	readonly chord: string;
+	/** Optional non-macOS default chord displayed in the shortcuts dialog. */
+	readonly offMacChord?: string;
 	/** Electron accelerator spelling for the same keys. */
 	readonly accelerator: string;
+	/** Optional non-macOS default Electron accelerator. */
+	readonly offMacAccelerator?: string;
 }
 
 export const NATIVE_CHORDS = [
@@ -28,6 +32,14 @@ export const NATIVE_CHORDS = [
 		labelKey: "hotkeys.row.windowToggle",
 		chord: "⇧⌘O",
 		accelerator: "CommandOrControl+Shift+O",
+	},
+	{
+		id: "screenAsk.capture",
+		labelKey: "hotkeys.row.screenAsk",
+		chord: "⌥␣",
+		offMacChord: "⌥Q",
+		accelerator: "Alt+Space",
+		offMacAccelerator: "Alt+Q",
 	},
 	{ id: "session.new", labelKey: "hotkeys.row.newSession", chord: "⌘N", accelerator: "CmdOrCtrl+N" },
 	{ id: "session.exportHtml", labelKey: "hotkeys.row.exportHtml", chord: "⌘E", accelerator: "CmdOrCtrl+E" },
@@ -72,5 +84,6 @@ export function nativeAccelerator(
 		const accelerator = typeof first === "string" ? chordToAccelerator(first, mac) : null;
 		if (accelerator) return accelerator;
 	}
-	return nativeChordById[id].accelerator;
+	const entry = nativeChordById[id] as NativeChord;
+	return !mac && entry.offMacAccelerator ? entry.offMacAccelerator : entry.accelerator;
 }

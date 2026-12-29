@@ -11,7 +11,6 @@ import {
 	BrowserWindow,
 	desktopCapturer,
 	globalShortcut,
-	ipcMain,
 	Notification,
 	nativeImage,
 	net,
@@ -23,8 +22,9 @@ import {
 	webContents,
 } from "electron";
 import { formatConcludedSessionSummary, isMidSessionGroupMessage } from "../shared/bot-core/group-war-room";
+import { NewerDatabaseSchemaError } from "../shared/bot-db-version";
 import type { BotEvent } from "../shared/bot-protocol";
-import { type BotOpenTarget, IPC_COMMANDS, IPC_EVENTS, type SessionKind } from "../shared/ipc-types";
+import { type BotOpenTarget, IPC_EVENTS, type SessionKind } from "../shared/ipc-types";
 import { agentDir as resolveAgentDir } from "./agent-paths";
 import { approveSystemShutdown, installQuitGuard, isQuitting } from "./app-quit";
 import { createFileBackedEncryption } from "./bot-credentials";
@@ -57,10 +57,11 @@ import { dropUnsupportedProxies, type ProxyResolution, resolveProxyForSpawn } fr
 import { destroyQuickLauncher, toggleQuickLauncher } from "./quick-launcher";
 import { writeRuntimeLog } from "./runtime-log";
 import { registerDeferredSchedulerIpc, SchedulerHost } from "./scheduler/host";
+import { destroyScreenAsk, getScreenAskWindow, openScreenAsk } from "./screen-ask";
 import { SessionIndex } from "./session-index";
 import { SessionPrivateProxyBypassController } from "./session-proxy-bypass";
 import { resolveLoginShellEnv, shellSpawnEnv } from "./shell-env";
-import { bindQuickLauncher, bindWindowToggle } from "./shortcuts";
+import { bindQuickLauncher, bindScreenAsk, bindWindowToggle } from "./shortcuts";
 import { SidecarManager, type SidecarOptions } from "./sidecar";
 import { attachSidecarHealthCheck } from "./sidecar-health";
 import { SidecarPool } from "./sidecar-pool";
@@ -412,6 +413,13 @@ async function ensureSessionBypassesPrivateNetworks(): Promise<void> {
 /** A tab's own startup and transcript load go first; the warm spare boots after. */
 const WARM_SPARE_DELAY_MS = process.platform === "win32" ? 8_000 : 3_000;
 
+export interface LocalBotSchemaDowngradeWarning {
+	readonly dbSchemaVersion: number;
+	readonly supportedSchemaVersion: number;
+	readonly dbPath: string;
+	readonly message: string;
+}
+
 // Module-level instances (alive for app lifetime)
 let windowManager: WindowManager;
 let sidecarPool: SidecarPool;
@@ -426,10 +434,17 @@ let conversationIndex: ConversationIndex | null = null;
 let schedulerHost: SchedulerHost | null = null;
 let localBotRuntime: LocalBotRuntime | null = null;
 let localBotStore: LocalBotStore | null = null;
+let localBotSchemaWarning: LocalBotSchemaDowngradeWarning | null = null;
+let localBotSchemaNotified = false;
+let botSidecarBrowserSeq = 0;
 let localDocker: LocalDockerManager | null = null;
 let remoteDeployer: SshBotDeployer | null = null;
 let botEventCoalescer: BotEventCoalescer | null = null;
 let unregisterSchedulerIpc: (() => void) | null = null;
+
+export function getLocalBotSchemaWarning(): LocalBotSchemaDowngradeWarning | null {
+	return localBotSchemaWarning;
+}
 
 function errorMessage(value: unknown): { message: string; stack?: string } {
 	if (value instanceof Error) return { message: value.message, stack: value.stack };
@@ -556,6 +571,7 @@ function runMainTeardown(): void {
 	customThemesWatcher?.stop();
 	conversationIndex?.close();
 	destroyQuickLauncher();
+	destroyScreenAsk();
 	globalShortcut.unregisterAll();
 	destroyTray();
 	// Persist any debounced prefs/window-state/keyboard-layout mutations before exit.
@@ -819,6 +835,10 @@ if (gotLock) {
 			for (const win of windows) {
 				win.webContents.send(IPC_EVENTS.BOT_EVENT, event);
 			}
+			const screenAskWin = getScreenAskWindow();
+			if (screenAskWin && !screenAskWin.isDestroyed() && !screenAskWin.webContents.isDestroyed()) {
+				screenAskWin.webContents.send(IPC_EVENTS.BOT_EVENT, event);
+			}
 			// When running headless (macOS Dock or close-to-tray with no live windows),
 			// surface critical bot events through native OS notifications so approvals,
 			// failures, and replies are not silently dropped (#20).
@@ -940,11 +960,17 @@ if (gotLock) {
 					// Always use LocalSecretEnvelope's atomic 0o600 AES-256-GCM key file so
 					// secrets remain decryptable across Linux keyring/desktop backend flips.
 					localBotStore = new LocalBotStore(join(userData, "local-bots.db"));
+					localBotSchemaWarning = null;
 					const coalescer = new BotEventCoalescer(deliverBotEvent, {
-						isBackgrounded: () =>
-							!windowManager
+						isBackgrounded: () => {
+							const sa = getScreenAskWindow();
+							if (sa && !sa.isDestroyed() && !sa.webContents.isDestroyed() && sa.isVisible()) {
+								return false;
+							}
+							return !windowManager
 								.getAllWindows()
-								.some(win => !win.isDestroyed() && !win.webContents.isDestroyed() && isWindowShown(win)),
+								.some(win => !win.isDestroyed() && !win.webContents.isDestroyed() && isWindowShown(win));
+						},
 					});
 					botEventCoalescer = coalescer;
 					const collectRegisteredWorkspaces = (): string[] => {
@@ -1131,6 +1157,13 @@ if (gotLock) {
 							},
 						},
 					});
+					runtime.setBrowserSecretInjector(params => host.fillSecretOnPage(params));
+					runtime.setSidecarBrowserAttacher(sidecar =>
+						host.attachExternalSidecar(sidecar, {
+							tabId: `bot-sidecar-${++botSidecarBrowserSeq}`,
+							win: () => windowManager.getTargetWindow(),
+						}),
+					);
 					runtime.init();
 					localBotRuntime = runtime;
 					const savedCompanionConfigs = localBotStore.getCompanionBridgeConfigs();
@@ -1168,7 +1201,42 @@ if (gotLock) {
 					});
 					return runtime;
 				} catch (error) {
-					writeRuntimeLog({ source: "local-bots", ...errorMessage(error) });
+					if (error instanceof NewerDatabaseSchemaError) {
+						const warningMessage =
+							`Local Bots database uses schema v${error.dbSchemaVersion}, which is newer than this version of omp supports (up to v${error.supportedSchemaVersion}). ` +
+							"Local Bots have been paused without modifying your database. Upgrade omp to resume.";
+						localBotSchemaWarning = {
+							dbSchemaVersion: error.dbSchemaVersion,
+							supportedSchemaVersion: error.supportedSchemaVersion,
+							dbPath: error.dbPath,
+							message: warningMessage,
+						};
+						writeRuntimeLog({
+							source: "local-bots",
+							message: warningMessage,
+							stack: error.stack,
+							details: {
+								code: "newer-database-schema",
+								dbSchemaVersion: error.dbSchemaVersion,
+								supportedSchemaVersion: error.supportedSchemaVersion,
+								dbPath: error.dbPath,
+							},
+						});
+						if (!localBotSchemaNotified && Notification.isSupported()) {
+							localBotSchemaNotified = true;
+							try {
+								const notification = new Notification({
+									title: "Local Bots paused · Upgrade required",
+									body: `Database schema v${error.dbSchemaVersion} is newer than this build supports (v${error.supportedSchemaVersion}). Your data was left untouched—upgrade omp to resume.`,
+								});
+								notification.show();
+							} catch {
+								// Best-effort OS notification; structured log and IPC error still surface the warning.
+							}
+						}
+					} else {
+						writeRuntimeLog({ source: "local-bots", ...errorMessage(error) });
+					}
 					botEventCoalescer?.dispose();
 					botEventCoalescer = null;
 					localBotRuntime = null;
@@ -1228,29 +1296,12 @@ if (gotLock) {
 			localBots: null,
 			ensureBotsReady,
 			getLocalBots: () => localBotRuntime,
+			getLocalBotsUnavailableReason: () => localBotSchemaWarning?.message ?? null,
 			localDocker: null,
 			getLocalDocker: () => localDocker,
 			remoteDeployer: null,
 			getRemoteDeployer: () => remoteDeployer,
 			ensurePrivateProxyBypass: ensureSessionBypassesPrivateNetworks,
-		});
-		ipcMain.handle(
-			IPC_COMMANDS.BOTS_LOCAL_LIST_GROUP_SESSIONS,
-			async (_event, options?: { groupId?: string; limit?: number }) => {
-				const runtime = await ensureBotsReady();
-				if (!runtime) throw new Error("Local bot runtime is unavailable.");
-				return runtime.listGroupSessions(options);
-			},
-		);
-		ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_CANCEL_GROUP_SESSION, async (_event, sessionId: string) => {
-			const runtime = await ensureBotsReady();
-			if (!runtime) throw new Error("Local bot runtime is unavailable.");
-			return runtime.cancelGroupSession(sessionId);
-		});
-		ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_ARCHIVE_GROUP, async (_event, groupId: string, archived: boolean) => {
-			const runtime = await ensureBotsReady();
-			if (!runtime) throw new Error("Local bot runtime is unavailable.");
-			return runtime.archiveGroup(groupId, archived);
 		});
 
 		// /record: renderer getDisplayMedia resolves to the window that asked, so a
@@ -1332,9 +1383,13 @@ if (gotLock) {
 			}
 		});
 		bindQuickLauncher(() => toggleQuickLauncher());
+		bindScreenAsk(() => {
+			void openScreenAsk();
+		});
 		windowManager.subscribeWindowClosed(() => {
 			if (windowManager.getAllWindows().length === 0) {
 				destroyQuickLauncher();
+				destroyScreenAsk();
 			}
 		});
 

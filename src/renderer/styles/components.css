@@ -716,16 +716,18 @@
 	font-weight: 500;
 }
 
-.omp-conversation-nav-preview p {
-	display: -webkit-box;
-	margin: 0;
-	overflow: hidden;
-	color: var(--omp-text);
-	font-size: calc(var(--gui-font-size, 15px) * 14 / 15);
-	font-weight: 580;
-	line-height: 1.55;
-	-webkit-box-orient: vertical;
-	-webkit-line-clamp: 4;
+@layer components {
+	.omp-conversation-nav-preview > p:first-of-type {
+		display: -webkit-box;
+		margin: 0;
+		overflow: hidden;
+		color: var(--omp-text);
+		font-size: calc(var(--gui-font-size, 15px) * 14 / 15);
+		font-weight: 580;
+		line-height: 1.55;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 4;
+	}
 }
 
 .omp-conversation-nav-preview-hint {
@@ -2803,6 +2805,16 @@
 		border: 1px solid color-mix(in srgb, var(--omp-border) 84%, transparent);
 		border-radius: 14px;
 		box-shadow: var(--omp-shadow-sm);
+	}
+
+	.omp-bot-card-actions > :is([data-bot-card-primary], .bg-\(--omp-accent\)) {
+		order: 1;
+	}
+
+	@container (min-width: 300px) {
+		.omp-bot-card-actions > :is([data-bot-card-primary], .bg-\(--omp-accent\)) {
+			order: 0;
+		}
 	}
 
 	.omp-bot-surface-subtle {

@@ -27,6 +27,24 @@ afterEach(async () => {
 	}
 });
 
+function readDiskData<T extends Record<string, unknown>>(filePath: string): T {
+	const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+	expect(raw.schemaVersion).toBe(1);
+	expect(typeof raw.updatedAt).toBe("number");
+	return raw.data as T;
+}
+
+async function readDiskDataAsync<T extends Record<string, unknown>>(filePath: string): Promise<T> {
+	const raw = JSON.parse(await fsp.readFile(filePath, "utf8")) as Record<string, unknown>;
+	expect(raw.schemaVersion).toBe(1);
+	expect(typeof raw.updatedAt).toBe("number");
+	return raw.data as T;
+}
+
+async function listSorted(dir: string): Promise<string[]> {
+	return (await fsp.readdir(dir)).sort();
+}
+
 describe("MainPrefsCache", () => {
 	it("loads from disk once and serves subsequent reads from O(1) memory until reloadFromDisk()", async () => {
 		const dir = await makeTempDir();
@@ -71,12 +89,21 @@ describe("MainPrefsCache", () => {
 		const mtimeAfterNoop = (await fsp.stat(filePath)).mtimeMs;
 		expect(mtimeAfterNoop).toBe(mtimeBefore);
 
-		// Mutating a single field triggers a debounced async atomic write.
+		// Mutating a single field triggers a debounced async atomic write with `.last-good` backup.
 		cache.set("captionColors", { color: "#ffffff", symbolColor: "#0d0d0d" });
 		await expect
-			.poll(async () => JSON.parse(await fsp.readFile(filePath, "utf8")).captionColors, { timeout: 1000 })
+			.poll(
+				async () => {
+					const raw = JSON.parse(await fsp.readFile(filePath, "utf8")) as {
+						schemaVersion?: number;
+						data?: { captionColors?: unknown };
+					};
+					return raw.schemaVersion === 1 ? raw.data?.captionColors : undefined;
+				},
+				{ timeout: 1000 },
+			)
 			.toEqual({ color: "#ffffff", symbolColor: "#0d0d0d" });
-		expect(await fsp.readdir(dir)).toEqual(["window-state.json"]);
+		expect(await listSorted(dir)).toEqual(["window-state.json", "window-state.json.last-good"]);
 	});
 
 	it("coalesces rapid mutations into debounced async atomic writes and preserves dot-notation keys", async () => {
@@ -101,20 +128,21 @@ describe("MainPrefsCache", () => {
 		expect(({} as Record<string, unknown>).polluted).toBeUndefined();
 
 		await expect.poll(() => fs.existsSync(filePath), { timeout: 1000 }).toBe(true);
+		await expect.poll(() => fs.existsSync(`${filePath}.last-good`), { timeout: 1000 }).toBe(true);
 
-		const onDisk = JSON.parse(await fsp.readFile(filePath, "utf8")) as Record<string, unknown>;
+		const onDisk = await readDiskDataAsync<Record<string, unknown>>(filePath);
 		expect(onDisk).toEqual({
 			displayPreferences: { showTokenUsage: false, hideThinkingBlock: true },
 			gui: { panelWidth: 460 },
 		});
 		// Atomic rename leaves zero temp files behind.
-		expect(await fsp.readdir(dir)).toEqual(["prefs.json"]);
+		expect(await listSorted(dir)).toEqual(["prefs.json", "prefs.json.last-good"]);
 
 		// Deleting a nested key persists cleanly.
 		cache.delete("displayPreferences.hideThinkingBlock");
 		expect(cache.has("displayPreferences.hideThinkingBlock")).toBe(false);
 		await cache.flush();
-		const afterDelete = JSON.parse(await fsp.readFile(filePath, "utf8")) as Record<string, unknown>;
+		const afterDelete = await readDiskDataAsync<Record<string, unknown>>(filePath);
 		expect(afterDelete.displayPreferences).toEqual({ showTokenUsage: false });
 	});
 
@@ -132,34 +160,31 @@ describe("MainPrefsCache", () => {
 
 		cache.flushSync();
 		expect(fs.existsSync(filePath)).toBe(true);
-		const saved = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+		const saved = readDiskData<Record<string, unknown>>(filePath);
 		expect(saved).toEqual({
 			lastProject: "/work/demo",
 			tabLayouts: [{ tabs: [{ cwd: "/work/demo" }], activeIndex: 0 }],
 		});
-		expect(await fsp.readdir(dir)).toEqual(["prefs.json"]);
+		expect(await listSorted(dir)).toEqual(["prefs.json", "prefs.json.last-good"]);
 	});
 
 	it("shares one coherent cache across callers for the same store name and flushes all on quit", async () => {
 		const dir = await makeTempDir();
-		const originalHome = process.env.HOME;
-		process.env.HOME = dir;
-		try {
-			const writer = getSharedStoreCache<{ language?: string }>("prefs", { debounceMs: 10_000 });
-			const reader = getSharedStoreCache<{ language?: string }>("prefs");
-			expect(reader).toBe(writer);
+		const isolatedFile = path.join(dir, "prefs.json");
+		const writer = getSharedStoreCache<{ language?: string }>("prefs-shared-test", {
+			debounceMs: 10_000,
+			filePath: isolatedFile,
+		});
+		const reader = getSharedStoreCache<{ language?: string }>("prefs-shared-test");
+		expect(reader).toBe(writer);
 
-			writer.set("language", "ko");
-			expect(reader.get("language")).toBe("ko");
+		writer.set("language", "ko");
+		expect(reader.get("language")).toBe("ko");
 
-			flushAllPrefsCachesSync();
-			expect(writer.path).toBeTruthy();
-			const onDisk = JSON.parse(await fsp.readFile(writer.path!, "utf8")) as { language?: string };
-			expect(onDisk.language).toBe("ko");
-		} finally {
-			resetSharedStoreCachesForTest();
-			process.env.HOME = originalHome;
-		}
+		flushAllPrefsCachesSync();
+		expect(writer.path).toBe(isolatedFile);
+		const onDisk = await readDiskDataAsync<{ language?: string }>(writer.path!);
+		expect(onDisk.language).toBe("ko");
 	});
 
 	it("never overwrites newer flushSync() state when an older async write completes later", async () => {
@@ -188,14 +213,14 @@ describe("MainPrefsCache", () => {
 		// While the older async write is paused, a newer mutation + flushSync() commits synchronously.
 		cache.set("theme", "fresh-theme");
 		cache.flushSync();
-		expect(JSON.parse(fs.readFileSync(filePath, "utf8"))).toEqual({ theme: "fresh-theme" });
+		expect(readDiskData<{ theme?: string }>(filePath)).toEqual({ theme: "fresh-theme" });
 
 		// Release the superseded async write — epoch guard + synchronous rename must discard it.
 		releaseWrite.resolve();
 		await flushPromise;
 
-		expect(JSON.parse(await fsp.readFile(filePath, "utf8"))).toEqual({ theme: "fresh-theme" });
-		expect(await fsp.readdir(dir)).toEqual(["prefs.json"]);
+		expect(await readDiskDataAsync<{ theme?: string }>(filePath)).toEqual({ theme: "fresh-theme" });
+		expect(await listSorted(dir)).toEqual(["prefs.json", "prefs.json.last-good"]);
 	});
 
 	it("retries transient EPERM/EBUSY rename failures with bounded backoff and persists cleanly once lock clears", async () => {
@@ -223,7 +248,11 @@ describe("MainPrefsCache", () => {
 			.poll(
 				async () => {
 					try {
-						return (JSON.parse(await fsp.readFile(filePath, "utf8")) as { fontSize?: number }).fontSize;
+						const raw = JSON.parse(await fsp.readFile(filePath, "utf8")) as {
+							schemaVersion?: number;
+							data?: { fontSize?: number };
+						};
+						return raw.schemaVersion === 1 ? raw.data?.fontSize : undefined;
 					} catch {
 						return undefined;
 					}
@@ -233,7 +262,7 @@ describe("MainPrefsCache", () => {
 			.toBe(16);
 
 		expect(renameCalls).toBe(3);
-		expect(await fsp.readdir(dir)).toEqual(["prefs.json"]);
+		await expect.poll(async () => listSorted(dir), { timeout: 1000 }).toEqual(["prefs.json", "prefs.json.last-good"]);
 	});
 
 	it("caps transient EPERM retries at 5 attempts and retains dirty state for flushSync()", async () => {
@@ -264,7 +293,76 @@ describe("MainPrefsCache", () => {
 		// Once lock clears, dirty flag is still set so flushSync() succeeds immediately.
 		locked = false;
 		cache.flushSync();
-		expect(JSON.parse(await fsp.readFile(filePath, "utf8"))).toEqual({ language: "ja" });
-		expect(await fsp.readdir(dir)).toEqual(["prefs.json"]);
+		expect(await readDiskDataAsync<{ language?: string }>(filePath)).toEqual({ language: "ja" });
+		expect(await listSorted(dir)).toEqual(["prefs.json", "prefs.json.last-good"]);
+	});
+
+	it("preserves newer schemaVersion: 99 prefs untouched and routes async & sync writes to .v1.json sidecar (M9)", async () => {
+		const dir = await makeTempDir();
+		const filePath = path.join(dir, "prefs.json");
+		const sidecarPath = path.join(dir, "prefs.v1.json");
+		const futurePayload = `${JSON.stringify(
+			{
+				schemaVersion: 99,
+				updatedAt: 1_900_000_000_000,
+				data: { language: "fr", futureFlag: true },
+			},
+			null,
+			2,
+		)}\n`;
+		await fsp.writeFile(filePath, futurePayload, "utf8");
+
+		const cache = new MainPrefsCache<{ language?: string; fontSize?: number }>(filePath, { debounceMs: 15 });
+		// Starts clean on v1 sidecar without touching the newer primary file.
+		expect(cache.get("language")).toBeUndefined();
+		expect(cache.activeWritePath).toBe(sidecarPath);
+
+		// Async debounced write routes to .v1.json + .v1.json.last-good.
+		cache.set("language", "en");
+		await cache.flush();
+		expect(await fsp.readFile(filePath, "utf8")).toBe(futurePayload);
+		expect(await readDiskDataAsync<{ language?: string }>(sidecarPath)).toEqual({ language: "en" });
+		expect(fs.existsSync(`${sidecarPath}.last-good`)).toBe(true);
+		expect((await fsp.readdir(dir)).some(name => name.includes(".corrupt"))).toBe(false);
+
+		// Sync flush also routes to .v1.json while preserving the primary byte-for-byte.
+		cache.set("fontSize", 17);
+		cache.flushSync();
+		expect(await fsp.readFile(filePath, "utf8")).toBe(futurePayload);
+		expect(readDiskData<{ language?: string; fontSize?: number }>(sidecarPath)).toEqual({
+			language: "en",
+			fontSize: 17,
+		});
+
+		// Re-opening reads back the v1 sidecar cleanly.
+		const reopened = new MainPrefsCache<{ language?: string; fontSize?: number }>(filePath);
+		expect(reopened.get("language")).toBe("en");
+		expect(reopened.get("fontSize")).toBe(17);
+		expect(await fsp.readFile(filePath, "utf8")).toBe(futurePayload);
+	});
+
+	it("recovers automatically from .last-good when primary prefs.json is corrupted (M9)", async () => {
+		const dir = await makeTempDir();
+		const targetPath = path.join(dir, "prefs.json");
+		const writer = getSharedStoreCache<{ language?: string; fontSize?: number }>("prefs-recover-test", {
+			debounceMs: 10_000,
+			filePath: targetPath,
+		});
+		writer.set("language", "zh");
+		writer.set("fontSize", 15);
+		writer.flushSync();
+
+		expect(fs.existsSync(`${targetPath}.last-good`)).toBe(true);
+
+		// Corrupt the primary file to simulate a sudden power loss mid-write.
+		await fsp.writeFile(targetPath, "{ truncated-corrupt", "utf8");
+		resetSharedStoreCachesForTest();
+
+		// Re-opening through getSharedStoreCache must NOT crash in electron-store and must recover from .last-good.
+		const recovered = getSharedStoreCache<{ language?: string; fontSize?: number }>("prefs-recover-test", {
+			filePath: targetPath,
+		});
+		expect(recovered.get("language")).toBe("zh");
+		expect(recovered.get("fontSize")).toBe(15);
 	});
 });

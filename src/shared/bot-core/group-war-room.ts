@@ -18,6 +18,8 @@ export const GROUP_CONVENE_MIN_ROUNDS = 1;
 export const GROUP_CONVENE_MEMBER_TIMEOUT_MS = 180_000;
 export const GROUP_READ_DEFAULT_LIMIT = 30;
 export const GROUP_READ_MAX_LIMIT = 100;
+/** Hard per-user-cycle cap on direct inter-bot follow-up replies inside a group (M7). */
+export const MAX_GROUP_INTER_BOT_REPLIES = 2;
 
 export const COMPANION_PARTICIPANT_PREFIX = "companion:";
 
@@ -215,11 +217,16 @@ export function buildGroupContextBlock(params: {
 		})
 		.join(", ");
 
+	const ownerBotId = activeSession?.ownerBotId ?? group.ownerBotId ?? group.adminBotId ?? null;
+	const ownerBot = ownerBotId ? members.find(m => m.id === ownerBotId) : null;
 	const lines: string[] = [
 		"<group-context>",
 		`  group: ${group.name} (${group.kind ?? "persistent"}, mode=${group.mode})`,
 		`  members: ${memberList}`,
 	];
+	if (ownerBot) {
+		lines.push(`  owner: ${ownerBot.name}${ownerBot.id === actor.id ? " (you)" : ""}`);
+	}
 	if (group.notice.trim()) {
 		lines.push(`  notice: ${group.notice.replace(/\s+/g, " ").trim().slice(0, 320)}`);
 	}

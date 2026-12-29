@@ -40,6 +40,7 @@ import { toBlockquote } from "../../lib/quote-selection";
 import { useBotHostStore } from "../../stores/bot-host";
 import { Button } from "../common";
 import { BotAvatar } from "./avatar/BotAvatar";
+import { BotCardActions, BotChatCard } from "./BotChatCard";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
 import { formatBotExactDateTime, formatBotMessageTimestamp } from "./bot-time";
 import { useBotWorkspaceActive } from "./bot-workspace-context";
@@ -56,12 +57,20 @@ export interface BotInlineBriefingMessageProps {
 export interface BotInlineDeferredApprovalCardProps {
 	item: BotDeferredApproval;
 	sourceBotName?: string;
+	/** When true, resolved items collapse into a compact 1-line settled summary pill instead of unmounting. */
+	showSettled?: boolean;
+	/** Tighter top corner when attached immediately beneath a bot message bubble. */
+	attached?: boolean;
 }
 
 export interface BotInlineHumanRequestCardProps {
 	item: BotHumanRequest;
 	sourceBotName?: string;
 	workspaceActive?: boolean;
+	/** When true, resolved items collapse into a compact 1-line settled summary pill instead of unmounting. */
+	showSettled?: boolean;
+	/** Tighter top corner when attached immediately beneath a bot message bubble. */
+	attached?: boolean;
 }
 
 function sanitizeSafeHttpUrl(raw?: string | null): string | null {
@@ -590,6 +599,8 @@ export const BotInlineBriefingMessage = memo(function BotInlineBriefingMessage({
 export const BotInlineDeferredApprovalCard = memo(function BotInlineDeferredApprovalCard({
 	item,
 	sourceBotName,
+	showSettled = false,
+	attached = false,
 }: BotInlineDeferredApprovalCardProps) {
 	const t = useT();
 	const workspaceActive = useBotWorkspaceActive();
@@ -621,7 +632,34 @@ export const BotInlineDeferredApprovalCard = memo(function BotInlineDeferredAppr
 
 	const timeLabels = useMemo(() => ({ yesterday: t("bots.yesterday"), justNow: t("bots.justNow") }), [t]);
 
-	if (item.status !== "pending") return null;
+	if (item.status !== "pending") {
+		if (!showSettled) return null;
+		const outcome = item.status === "approved" ? "approved" : item.status === "expired" ? "expired" : "rejected";
+		const outcomeLabel =
+			item.status === "approved"
+				? t("bots.card.approved")
+				: item.status === "expired"
+					? t("bots.card.expired")
+					: t("bots.card.rejected");
+		return (
+			<BotChatCard
+				title={item.title}
+				timestamp={
+					<span title={formatBotExactDateTime(item.resolvedAt ?? item.createdAt)}>
+						{formatBotMessageTimestamp(item.resolvedAt ?? item.createdAt, now, timeLabels)}
+					</span>
+				}
+				dataAttrs={{ "data-bot-card-settled": item.id }}
+				settled={{
+					outcome,
+					outcomeLabel,
+					detail: item.actionSummary ? (
+						<p className="whitespace-pre-wrap break-words">{item.actionSummary}</p>
+					) : undefined,
+				}}
+			/>
+		);
+	}
 
 	const handleDecision = async (approved: boolean) => {
 		if (!canQuery || busyRef.current) return;
@@ -641,51 +679,74 @@ export const BotInlineDeferredApprovalCard = memo(function BotInlineDeferredAppr
 	const busy = busyAction !== null;
 
 	return (
-		<div
-			role="region"
-			aria-label={item.title}
-			data-inline-deferred-approval={item.id}
-			data-tainted={item.tainted ? "true" : "false"}
-			className="omp-bot-card omp-msg-enter flex flex-col gap-2 border-(--omp-warning)/35 px-3.5 py-3 text-omp-xs"
-		>
-			<div className="flex items-start justify-between gap-2">
-				<div className="flex min-w-0 flex-1 items-start gap-2">
-					<ShieldAlert size={15} className="mt-0.5 shrink-0 text-(--omp-warning)" />
-					<div className="min-w-0 flex-1">
-						<div className="flex flex-wrap items-center gap-1.5">
-							<span className="break-words text-omp-sm font-semibold text-(--omp-text)">{item.title}</span>
-							{sourceBotName?.trim() && (
-								<span
-									data-inline-card-source-bot={sourceBotName.trim()}
-									className="inline-flex items-center rounded-full border border-(--omp-border-muted) bg-(--omp-surface-subtle) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-muted)"
-								>
-									{t("bots.inlineCard.fromBot", { name: sourceBotName.trim() })}
-								</span>
-							)}
-							{item.speculativeBranch && (
-								<span
-									data-deferred-branch={item.speculativeBranch}
-									className="inline-flex items-center gap-1 rounded-full bg-(--omp-accent-dim) px-2 py-0.5 font-mono text-omp-xxs font-medium text-(--omp-accent)"
-								>
-									<GitBranch size={10} />
-									{item.speculativeBranch}
-								</span>
-							)}
-						</div>
-						{item.actionSummary && (
-							<p className="mt-1 whitespace-pre-wrap break-words text-omp-xs leading-relaxed text-(--omp-text-secondary)">
-								{item.actionSummary}
-							</p>
-						)}
-					</div>
-				</div>
-				<span
-					title={formatBotExactDateTime(item.createdAt)}
-					className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)"
-				>
+		<BotChatCard
+			title={item.title}
+			icon={<ShieldAlert size={15} className="text-(--omp-warning)" />}
+			tone="warning"
+			attached={attached}
+			dataAttrs={{
+				"data-inline-deferred-approval": item.id,
+				"data-tainted": item.tainted ? "true" : "false",
+			}}
+			badges={
+				<>
+					{sourceBotName?.trim() && (
+						<span
+							data-inline-card-source-bot={sourceBotName.trim()}
+							className="inline-flex items-center rounded-full border border-(--omp-border-muted) bg-(--omp-surface-subtle) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-muted)"
+						>
+							{t("bots.inlineCard.fromBot", { name: sourceBotName.trim() })}
+						</span>
+					)}
+					{item.speculativeBranch && (
+						<span
+							data-deferred-branch={item.speculativeBranch}
+							className="inline-flex items-center gap-1 rounded-full bg-(--omp-accent-dim) px-2 py-0.5 font-mono text-omp-xxs font-medium text-(--omp-accent)"
+						>
+							<GitBranch size={10} />
+							{item.speculativeBranch}
+						</span>
+					)}
+				</>
+			}
+			timestamp={
+				<span title={formatBotExactDateTime(item.createdAt)}>
 					{formatBotMessageTimestamp(item.createdAt, now, timeLabels)}
 				</span>
-			</div>
+			}
+			actions={
+				<BotCardActions>
+					<Button
+						type="button"
+						size="sm"
+						variant="ghost"
+						data-deferred-reject={item.id}
+						loading={busyAction === "reject"}
+						disabled={busy || !canQuery}
+						onClick={() => void handleDecision(false)}
+					>
+						{t("bots.inlineApproval.skipForNow")}
+					</Button>
+					<Button
+						type="button"
+						size="sm"
+						variant="primary"
+						data-deferred-approve={item.id}
+						loading={busyAction === "approve"}
+						disabled={busy || !canQuery}
+						icon={busyAction === "approve" ? undefined : <Check size={12} />}
+						onClick={() => void handleDecision(true)}
+					>
+						{t("bots.inlineApproval.approveExecute")}
+					</Button>
+				</BotCardActions>
+			}
+		>
+			{item.actionSummary && (
+				<p className="whitespace-pre-wrap break-words text-omp-xs leading-relaxed text-(--omp-text-secondary)">
+					{item.actionSummary}
+				</p>
+			)}
 
 			{item.tainted && (
 				<div
@@ -701,33 +762,7 @@ export const BotInlineDeferredApprovalCard = memo(function BotInlineDeferredAppr
 			)}
 
 			{error && <BotActionError message={error} onDismiss={() => setError(null)} />}
-
-			<div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
-				<Button
-					type="button"
-					size="sm"
-					variant="ghost"
-					data-deferred-reject={item.id}
-					loading={busyAction === "reject"}
-					disabled={busy || !canQuery}
-					onClick={() => void handleDecision(false)}
-				>
-					{t("bots.inlineApproval.skipForNow")}
-				</Button>
-				<Button
-					type="button"
-					size="sm"
-					variant="primary"
-					data-deferred-approve={item.id}
-					loading={busyAction === "approve"}
-					disabled={busy || !canQuery}
-					icon={busyAction === "approve" ? undefined : <Check size={12} />}
-					onClick={() => void handleDecision(true)}
-				>
-					{t("bots.inlineApproval.approveExecute")}
-				</Button>
-			</div>
-		</div>
+		</BotChatCard>
 	);
 });
 
@@ -735,6 +770,8 @@ export const BotInlineHumanRequestCard = memo(function BotInlineHumanRequestCard
 	item,
 	sourceBotName,
 	workspaceActive: workspaceActiveProp,
+	showSettled = false,
+	attached = false,
 }: BotInlineHumanRequestCardProps) {
 	const t = useT();
 	const contextWorkspaceActive = useBotWorkspaceActive();
@@ -787,7 +824,34 @@ export const BotInlineHumanRequestCard = memo(function BotInlineHumanRequestCard
 		[item.alternativesTried],
 	);
 
-	if (item.status !== "pending") return null;
+	if (item.status !== "pending") {
+		if (!showSettled) return null;
+		const outcome = item.status === "fulfilled" ? "approved" : item.status === "expired" ? "expired" : "rejected";
+		const outcomeLabel =
+			item.status === "fulfilled"
+				? isSecret
+					? t("bots.card.secretSaved")
+					: t("bots.card.fulfilled")
+				: item.status === "expired"
+					? t("bots.card.expired")
+					: t("bots.card.declined");
+		return (
+			<BotChatCard
+				title={item.title}
+				timestamp={
+					<span title={formatBotExactDateTime(item.resolvedAt ?? item.createdAt)}>
+						{formatBotMessageTimestamp(item.resolvedAt ?? item.createdAt, now, timeLabels)}
+					</span>
+				}
+				dataAttrs={{ "data-bot-card-settled": item.id }}
+				settled={{
+					outcome,
+					outcomeLabel,
+					detail: item.reason ? <p className="whitespace-pre-wrap break-words">{item.reason}</p> : undefined,
+				}}
+			/>
+		);
+	}
 
 	const KindIcon = humanRequestKindIcon(item.kind);
 	const kindLabel = t(`bots.inlineHumanRequest.kind.${item.kind}`);
@@ -850,60 +914,78 @@ export const BotInlineHumanRequestCard = memo(function BotInlineHumanRequestCard
 	const accentTone = item.kind === "secret" || item.kind === "decision";
 
 	return (
-		<div
-			role="region"
-			aria-label={item.title}
-			data-inline-human-request={item.id}
-			data-human-request-kind={item.kind}
-			className={cx(
-				"omp-bot-card omp-msg-enter flex flex-col gap-2.5 px-3.5 py-3 text-omp-xs",
-				accentTone ? "border-(--omp-accent)/35" : "border-(--omp-warning)/35",
-			)}
-		>
-			{/* Header: icon + kind badge + title + timestamp */}
-			<div className="flex items-start justify-between gap-2">
-				<div className="flex min-w-0 flex-1 items-start gap-2">
-					<KindIcon
-						size={15}
-						className={cx("mt-0.5 shrink-0", accentTone ? "text-(--omp-accent)" : "text-(--omp-warning)")}
-					/>
-					<div className="min-w-0 flex-1">
-						<div className="flex flex-wrap items-center gap-1.5">
-							<span
-								data-human-request-kind-badge={item.kind}
-								className={cx(
-									"inline-flex items-center rounded-full px-2 py-0.5 text-omp-xxs font-medium",
-									accentTone
-										? "bg-(--omp-accent-dim) text-(--omp-accent)"
-										: "bg-(--omp-warning-dim) text-(--omp-warning)",
-								)}
-							>
-								{kindLabel}
-							</span>
-							{sourceBotName?.trim() && (
-								<span
-									data-inline-card-source-bot={sourceBotName.trim()}
-									className="inline-flex items-center rounded-full border border-(--omp-border-muted) bg-(--omp-surface-subtle) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-muted)"
-								>
-									{t("bots.inlineCard.fromBot", { name: sourceBotName.trim() })}
-								</span>
-							)}
-							<span className="break-words text-omp-sm font-semibold text-(--omp-text)">{item.title}</span>
-						</div>
-						{item.reason && (
-							<p className="mt-1 whitespace-pre-wrap break-words text-omp-xs leading-relaxed text-(--omp-text-secondary)">
-								{item.reason}
-							</p>
+		<BotChatCard
+			title={item.title}
+			icon={<KindIcon size={15} className={cx(accentTone ? "text-(--omp-accent)" : "text-(--omp-warning)")} />}
+			tone={accentTone ? "accent" : "warning"}
+			attached={attached}
+			dataAttrs={{
+				"data-inline-human-request": item.id,
+				"data-human-request-kind": item.kind,
+			}}
+			badges={
+				<>
+					<span
+						data-human-request-kind-badge={item.kind}
+						className={cx(
+							"inline-flex items-center rounded-full px-2 py-0.5 text-omp-xxs font-medium",
+							accentTone
+								? "bg-(--omp-accent-dim) text-(--omp-accent)"
+								: "bg-(--omp-warning-dim) text-(--omp-warning)",
 						)}
-					</div>
-				</div>
-				<span
-					title={formatBotExactDateTime(item.createdAt)}
-					className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)"
-				>
+					>
+						{kindLabel}
+					</span>
+					{sourceBotName?.trim() && (
+						<span
+							data-inline-card-source-bot={sourceBotName.trim()}
+							className="inline-flex items-center rounded-full border border-(--omp-border-muted) bg-(--omp-surface-subtle) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-muted)"
+						>
+							{t("bots.inlineCard.fromBot", { name: sourceBotName.trim() })}
+						</span>
+					)}
+				</>
+			}
+			timestamp={
+				<span title={formatBotExactDateTime(item.createdAt)}>
 					{formatBotMessageTimestamp(item.createdAt, now, timeLabels)}
 				</span>
-			</div>
+			}
+			actions={
+				<BotCardActions>
+					<Button
+						type="button"
+						size="sm"
+						variant="ghost"
+						data-human-request-decline={item.id}
+						loading={busyAction === "decline"}
+						disabled={busy || !canQuery}
+						onClick={() => void handleDecline()}
+					>
+						{t("bots.inlineHumanRequest.decline")}
+					</Button>
+					<Button
+						type="button"
+						size="sm"
+						variant="primary"
+						data-human-request-fulfill={item.id}
+						loading={busyAction === "fulfill"}
+						disabled={!canFulfill}
+						icon={busyAction === "fulfill" ? undefined : isSecret ? <Lock size={12} /> : <Check size={12} />}
+						onClick={() => void handleFulfill()}
+					>
+						{isSecret
+							? t("bots.inlineHumanRequest.saveSecretAndContinue")
+							: t("bots.inlineHumanRequest.doneContinue")}
+					</Button>
+				</BotCardActions>
+			}
+		>
+			{item.reason && (
+				<p className="whitespace-pre-wrap break-words text-omp-xs leading-relaxed text-(--omp-text-secondary)">
+					{item.reason}
+				</p>
+			)}
 
 			{/* Optional concise metadata pills (minimalScope / estimatedCost / alternativesTried) */}
 			{hasMetadata && (
@@ -1032,34 +1114,6 @@ export const BotInlineHumanRequestCard = memo(function BotInlineHumanRequestCard
 			)}
 
 			{error && <BotActionError message={error} onDismiss={() => setError(null)} />}
-
-			<div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
-				<Button
-					type="button"
-					size="sm"
-					variant="ghost"
-					data-human-request-decline={item.id}
-					loading={busyAction === "decline"}
-					disabled={busy || !canQuery}
-					onClick={() => void handleDecline()}
-				>
-					{t("bots.inlineHumanRequest.decline")}
-				</Button>
-				<Button
-					type="button"
-					size="sm"
-					variant="primary"
-					data-human-request-fulfill={item.id}
-					loading={busyAction === "fulfill"}
-					disabled={!canFulfill}
-					icon={busyAction === "fulfill" ? undefined : isSecret ? <Lock size={12} /> : <Check size={12} />}
-					onClick={() => void handleFulfill()}
-				>
-					{isSecret
-						? t("bots.inlineHumanRequest.saveSecretAndContinue")
-						: t("bots.inlineHumanRequest.doneContinue")}
-				</Button>
-			</div>
-		</div>
+		</BotChatCard>
 	);
 });

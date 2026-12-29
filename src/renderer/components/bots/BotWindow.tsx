@@ -1,4 +1,19 @@
-import { Activity, ArrowLeft, CalendarClock, Cpu, Monitor, Plus, RotateCcw, Settings, Users, X } from "lucide-react";
+import {
+	Activity,
+	ArrowLeft,
+	CalendarClock,
+	ChevronLeft,
+	ChevronRight,
+	Cpu,
+	MessageCircleQuestion,
+	Monitor,
+	PanelRightOpen,
+	Plus,
+	RotateCcw,
+	Settings,
+	Users,
+	X,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { isSilentBackgroundBotRun, isSilentBackgroundFailureRun } from "../../../shared/bot-core/background-runs";
@@ -9,7 +24,7 @@ import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { MarkdownDisableLocalPathsProvider } from "../../lib/markdown";
-import { useBotHostStore } from "../../stores/bot-host";
+import { resolveActiveHostKey, useBotHostStore } from "../../stores/bot-host";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Button, ConfirmDialog, Spinner } from "../common";
@@ -22,9 +37,11 @@ import { BotActivityPanel } from "./BotActivityPanel";
 import { BotAutonomyMonitor } from "./BotAutonomyMonitor";
 import { BotChatPanel, type BotDrawerTab } from "./BotChatPanel";
 import { BotComputerPanel } from "./BotComputerPanel";
-import { BotConnectionBadge, BotConnectionBanner, botErrorMessage } from "./BotFeedback";
+import { BotConnectionBadge, BotConnectionBanner, BotSafeModeBanner, botErrorMessage } from "./BotFeedback";
 import { BotRosterSidebar } from "./BotRosterSidebar";
 import { BotSettingsPanel } from "./BotSettingsPanel";
+import { BotSideQuestionPanel } from "./BotSideQuestionPanel";
+import { BotTeammateSplitPanel } from "./BotTeammateSplitPanel";
 import type { BotDrawerFocus } from "./bot-chat-helpers";
 import { BotWorkspaceActiveContext } from "./bot-workspace-context";
 import { CreateBotDialog } from "./CreateBotDialog";
@@ -58,6 +75,10 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 	const connected = useBotHostStore(s => s.connected);
 	const connecting = useBotHostStore(s => s.connecting);
 	const hostError = useBotHostStore(s => s.error);
+	const hostSafeMode = useBotHostStore(s => s.hostSafeMode);
+	const remoteUpgradingHostId = useBotHostStore(s => s.remoteUpgradingHostId);
+	const upgradeRemoteHost = useBotHostStore(s => s.upgradeRemoteHost);
+	const clearBotAside = useBotHostStore(s => s.clearBotAside);
 	const savedRemoteHosts = useBotHostStore(s => s.savedRemoteHosts);
 	const localHostProfile = useBotHostStore(s => s.localHostProfile);
 	const restoreAttempted = useBotHostStore(s => s.restoreAttempted);
@@ -78,8 +99,45 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 	const cancelGroupSession = useBotHostStore(s => s.cancelGroupSession);
 	const setActiveTarget = useBotHostStore(s => s.setActiveTarget);
 	const selectHostTarget = useBotHostStore(s => s.selectHostTarget);
+	const navHistory = useBotHostStore(s => s.navHistory);
+	const navIndex = useBotHostStore(s => s.navIndex);
+	const navigateHistory = useBotHostStore(s => s.navigateHistory);
+	const { canGoBack, canGoForward } = useMemo(() => {
+		if (navHistory.length === 0 || navIndex < 0) return { canGoBack: false, canGoForward: false };
+		const activeKey = resolveActiveHostKey({ hostMode, connection, savedRemoteHosts });
+		const isEntryValid = (entry: (typeof navHistory)[number] | undefined): boolean => {
+			if (!entry) return false;
+			const hostReachable =
+				entry.hostKey === "local" ||
+				entry.hostKey === "local-docker" ||
+				entry.hostKey === activeKey ||
+				(entry.hostKey.startsWith("remote:") && savedRemoteHosts.some(h => `remote:${h.id}` === entry.hostKey));
+			if (!hostReachable) return false;
+			if (entry.hostKey !== activeKey) return true;
+			return entry.target.kind === "group"
+				? groups.some(g => g.id === entry.target.id)
+				: bots.some(b => b.id === entry.target.id);
+		};
+		let back = false;
+		for (let i = navIndex - 1; i >= 0; i -= 1) {
+			if (isEntryValid(navHistory[i])) {
+				back = true;
+				break;
+			}
+		}
+		let forward = false;
+		for (let i = navIndex + 1; i < navHistory.length; i += 1) {
+			if (isEntryValid(navHistory[i])) {
+				forward = true;
+				break;
+			}
+		}
+		return { canGoBack: back, canGoForward: forward };
+	}, [navHistory, navIndex, hostMode, connection, savedRemoteHosts, groups, bots]);
 
 	const [drawerTab, setDrawerTab] = useState<BotDrawerTab | null>(null);
+	const [sideQuestionSeed, setSideQuestionSeed] = useState<string | null>(null);
+	const [teammateSplitBotId, setTeammateSplitBotId] = useState<string | null>(null);
 	const [activityInitialTab, setActivityInitialTab] = useState<"logs" | undefined>(undefined);
 	const [activityLogsNonce, setActivityLogsNonce] = useState(0);
 	const [hostSettingsOpen, setHostSettingsOpen] = useState(false);
@@ -117,6 +175,10 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 			const normalizedTab: BotDrawerTab | null = tab === "computer" && !isDockerHost ? "settings" : tab;
 			const apply = () => {
 				setDrawerTab(normalizedTab);
+				if (normalizedTab === null) {
+					setSideQuestionSeed(null);
+					setTeammateSplitBotId(null);
+				}
 				if (normalizedTab === "activity") {
 					if (focus === "logs") {
 						setActivityInitialTab("logs");
@@ -152,12 +214,29 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 	useEffect(() => {
 		const unsubscribe = window.omp?.bots?.onOpenTarget?.(target => {
 			const state = useBotHostStore.getState();
+			if (target.hostMode) {
+				const activeHostKey = resolveActiveHostKey(state);
+				const targetHostKey =
+					target.hostMode === "local"
+						? "local"
+						: target.hostMode === "remote" && target.hostId
+							? `remote:${target.hostId}`
+							: null;
+				if (
+					(targetHostKey !== null && targetHostKey !== activeHostKey) ||
+					(targetHostKey === null && target.hostMode !== state.hostMode)
+				) {
+					return;
+				}
+			}
 			const alreadySameTarget = state.activeTarget?.kind === target.kind && state.activeTarget?.id === target.id;
 			const apply = () => {
 				if (!alreadySameTarget) {
 					setActiveTarget({ kind: target.kind, id: target.id });
 				}
 				setDrawerTab(null);
+				setSideQuestionSeed(null);
+				setTeammateSplitBotId(null);
 			};
 			if (settingsDirtyRef.current || computerDirtyRef.current) {
 				runWithUnsavedGuard(apply);
@@ -245,6 +324,41 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 	);
 
 	const activeBotIdResolved = activeBot?.id ?? null;
+	const activeAside = useBotHostStore(s => (activeBotIdResolved ? (s.asideByBot[activeBotIdResolved] ?? null) : null));
+	const teammateSplitBot = useMemo(
+		() => (teammateSplitBotId ? (bots.find(b => b.id === teammateSplitBotId) ?? null) : null),
+		[teammateSplitBotId, bots],
+	);
+	const handleOpenSideQuestion = useCallback(
+		(initialQuestion?: string) => {
+			if (!activeBot) return;
+			const trimmed = initialQuestion?.trim() || "";
+			// When auto-submitting via askBotAside, clear seed so the panel draft is not prefilled with the same question.
+			setSideQuestionSeed(null);
+			openDrawer("aside");
+			if (trimmed) {
+				void useBotHostStore
+					.getState()
+					.askBotAside(activeBot.id, trimmed)
+					.catch(err => {
+						toast({ variant: "error", title: t("bots.actionFailed"), message: botErrorMessage(err) });
+					});
+			}
+		},
+		[activeBot, openDrawer, t],
+	);
+	const handleInspectTeammate = useCallback(
+		(botId: string) => {
+			if (activeBot?.id === botId) {
+				setTeammateSplitBotId(null);
+				setDrawerTab(prev => (prev === "teammate" ? null : prev));
+				return;
+			}
+			setTeammateSplitBotId(botId);
+			openDrawer("teammate");
+		},
+		[activeBot?.id, openDrawer],
+	);
 	const activeBotRuns = useBotHostStore(
 		useShallow(s =>
 			active && activeBotIdResolved ? s.runs.filter(r => r.botId === activeBotIdResolved && !r.groupId) : EMPTY_RUNS,
@@ -339,6 +453,21 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 
 	const localHostDisplayLabel = localHostProfile.name.trim() || t("bots.mode.local");
 
+	const prevHostKeyRef = useRef<string>(executiveConnectionKey);
+	useEffect(() => {
+		if (prevHostKeyRef.current === executiveConnectionKey) return;
+		prevHostKeyRef.current = executiveConnectionKey;
+		setSideQuestionSeed(null);
+		setTeammateSplitBotId(null);
+	}, [executiveConnectionKey]);
+
+	useEffect(() => {
+		if (teammateSplitBotId && activeBot?.id === teammateSplitBotId) {
+			setTeammateSplitBotId(null);
+			setDrawerTab(prev => (prev === "teammate" ? null : prev));
+		}
+	}, [activeBot?.id, teammateSplitBotId]);
+
 	const currentBotScopeKey = `${executiveConnectionKey}:${activeBot?.id ?? ""}`;
 	const prevBotScopeRef = useRef<string>(currentBotScopeKey);
 	useEffect(() => {
@@ -349,6 +478,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 		setResetting(false);
 		setResetError(null);
 		setConfirmReset(false);
+		setSideQuestionSeed(null);
 	}, [currentBotScopeKey]);
 
 	useEffect(() => {
@@ -416,19 +546,41 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 					},
 				]
 			: []),
+		...(activeBot && (drawerTab === "aside" || Boolean(activeAside))
+			? [
+					{
+						id: "aside" as const,
+						label: t("bots.aside.tab"),
+						icon: MessageCircleQuestion,
+						requiresBot: true,
+					},
+				]
+			: []),
+		...(teammateSplitBot
+			? [
+					{
+						id: "teammate" as const,
+						label: teammateSplitBot.name,
+						icon: PanelRightOpen,
+					},
+				]
+			: []),
 	];
 	const visibleDrawerTabs = activeGroup ? drawerTabs.filter(tab => !tab.requiresBot) : drawerTabs;
 
 	const effectiveDrawerTab: BotDrawerTab | null = useMemo(() => {
 		if (!drawerTab) return null;
-		if (!activeBot && (drawerTab === "computer" || drawerTab === "routines")) {
+		if (!activeBot && (drawerTab === "computer" || drawerTab === "routines" || drawerTab === "aside")) {
 			return "settings";
+		}
+		if (drawerTab === "teammate" && !teammateSplitBot) {
+			return null;
 		}
 		if (drawerTab === "computer" && !isDockerHost) {
 			return "settings";
 		}
 		return drawerTab;
-	}, [drawerTab, activeBot, isDockerHost]);
+	}, [drawerTab, activeBot, isDockerHost, teammateSplitBot]);
 
 	const drawerOpen = Boolean(effectiveDrawerTab);
 	const { mounted: drawerMounted } = useOverlayPresence(drawerOpen);
@@ -457,10 +609,38 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 		}
 	};
 
-	// Bots-scoped keyboard shortcuts: Esc chain (close drawer -> stop active run) & Cmd/Ctrl+K quick focus roster search.
+	const lastNavTriggerRef = useRef<{ dir: -1 | 1; at: number }>({ dir: -1, at: 0 });
+	const handleNavigateHistory = useCallback(
+		(direction: -1 | 1) => {
+			const now = Date.now();
+			if (lastNavTriggerRef.current.dir === direction && now - lastNavTriggerRef.current.at < 100) {
+				return;
+			}
+			lastNavTriggerRef.current = { dir: direction, at: now };
+			const run = () => {
+				void navigateHistory(direction).catch(err => {
+					toast({ variant: "error", title: t("bots.actionFailed"), message: botErrorMessage(err) });
+				});
+			};
+			if (settingsDirtyRef.current || computerDirtyRef.current) {
+				runWithUnsavedGuard(run);
+				return;
+			}
+			run();
+		},
+		[navigateHistory, runWithUnsavedGuard, t],
+	);
+
+	// Bots-scoped keyboard shortcuts: Esc chain (close drawer -> stop active run), Cmd/Ctrl+K search,
+	// and browser-style cross-host/cross-bot back/forward (Cmd+[/], Alt+Left/Right, mouse side buttons, macOS swipe).
 	// Read `runs` lazily from store state so run progress updates never rebind the global keydown listener (#28).
 	useEffect(() => {
 		if (!active) return;
+		const isEditableElement = (target: EventTarget | null): boolean => {
+			if (!(target instanceof HTMLElement)) return false;
+			const tag = target.tagName;
+			return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+		};
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (event.repeat || isImeKeyEvent(event)) return;
 			if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k" && !event.shiftKey && !event.altKey) {
@@ -468,6 +648,37 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 				event.preventDefault();
 				window.dispatchEvent(new CustomEvent("omp:bots-focus-search"));
 				return;
+			}
+			// Cmd+[ / Cmd+] or Alt+ArrowLeft / Alt+ArrowRight (skip Alt+Arrow while typing in inputs)
+			if (!document.querySelector('[role="dialog"]')) {
+				const isCmdBracketBack =
+					event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && event.key === "[";
+				const isCmdBracketForward =
+					event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && event.key === "]";
+				const isAltArrowBack =
+					event.altKey &&
+					!event.metaKey &&
+					!event.ctrlKey &&
+					!event.shiftKey &&
+					event.key === "ArrowLeft" &&
+					!isEditableElement(event.target);
+				const isAltArrowForward =
+					event.altKey &&
+					!event.metaKey &&
+					!event.ctrlKey &&
+					!event.shiftKey &&
+					event.key === "ArrowRight" &&
+					!isEditableElement(event.target);
+				if (isCmdBracketBack || isAltArrowBack) {
+					event.preventDefault();
+					handleNavigateHistory(-1);
+					return;
+				}
+				if (isCmdBracketForward || isAltArrowForward) {
+					event.preventDefault();
+					handleNavigateHistory(1);
+					return;
+				}
 			}
 			if (event.key !== "Escape" || event.defaultPrevented) return;
 			if (document.querySelector('[role="dialog"]')) return;
@@ -528,9 +739,41 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 				}
 			}
 		};
+		const onMouseUp = (event: MouseEvent) => {
+			// On Windows/Linux Electron emits app-command -> onNavigateHistory for Mouse 4/5;
+			// avoid double-stepping by letting onNavigateHistory handle non-macOS side buttons.
+			if (window.omp?.platform && window.omp.platform !== "darwin") return;
+			if (document.querySelector('[role="dialog"]')) return;
+			if (event.button === 3) {
+				event.preventDefault();
+				handleNavigateHistory(-1);
+			} else if (event.button === 4) {
+				event.preventDefault();
+				handleNavigateHistory(1);
+			}
+		};
+		const unsubNativeHistory = window.omp?.windowChrome?.onNavigateHistory?.(direction => {
+			if (document.querySelector('[role="dialog"]')) return;
+			handleNavigateHistory(direction);
+		});
 		window.addEventListener("keydown", onKeyDown);
-		return () => window.removeEventListener("keydown", onKeyDown);
-	}, [active, effectiveDrawerTab, activeGroup, activeBot, cancelRun, cancelGroupSession, openDrawer, t]);
+		window.addEventListener("mouseup", onMouseUp);
+		return () => {
+			window.removeEventListener("keydown", onKeyDown);
+			window.removeEventListener("mouseup", onMouseUp);
+			unsubNativeHistory?.();
+		};
+	}, [
+		active,
+		effectiveDrawerTab,
+		activeGroup,
+		activeBot,
+		cancelRun,
+		cancelGroupSession,
+		openDrawer,
+		handleNavigateHistory,
+		t,
+	]);
 
 	const overlayActive = active && drawerOpen && isNarrowOverlay;
 	useEffect(() => {
@@ -592,6 +835,31 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 								<ArrowLeft size={14} className="shrink-0" />
 								<span className="hidden xl:inline">{t("bots.backToCode")}</span>
 							</button>
+
+							<div className="flex shrink-0 items-center gap-0.5">
+								<button
+									type="button"
+									data-bot-nav-back=""
+									disabled={!canGoBack}
+									onClick={() => handleNavigateHistory(-1)}
+									aria-label={t("bots.nav.back")}
+									title={t("bots.nav.back")}
+									className="omp-bot-row omp-pressable flex size-6 items-center justify-center text-(--omp-muted) hover:text-(--omp-text) disabled:cursor-not-allowed disabled:opacity-30"
+								>
+									<ChevronLeft size={14} />
+								</button>
+								<button
+									type="button"
+									data-bot-nav-forward=""
+									disabled={!canGoForward}
+									onClick={() => handleNavigateHistory(1)}
+									aria-label={t("bots.nav.forward")}
+									title={t("bots.nav.forward")}
+									className="omp-bot-row omp-pressable flex size-6 items-center justify-center text-(--omp-muted) hover:text-(--omp-text) disabled:cursor-not-allowed disabled:opacity-30"
+								>
+									<ChevronRight size={14} />
+								</button>
+							</div>
 
 							<div className="h-4 w-px bg-(--omp-border-muted)" />
 
@@ -713,6 +981,39 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 
 					<BotConnectionBanner onOpenSettings={() => openHostSettings("overview")} />
 
+					{hostSafeMode?.active && (
+						<div className="shrink-0 border-b border-(--omp-warning)/30 px-4 py-2 sm:px-6">
+							<BotSafeModeBanner
+								info={hostSafeMode}
+								upgrading={remoteUpgradingHostId !== null}
+								onUpgrade={() => {
+									void upgradeRemoteHost(matchedSavedHostId ?? undefined)
+										.then(res => {
+											if (res.ok) {
+												toast({
+													variant: "success",
+													title: t("bots.safeMode.badge"),
+													message: res.message,
+												});
+											} else if (res.status === "needs_ssh") {
+												if (matchedSavedHostId) openHostSettings({ editSshHostId: matchedSavedHostId });
+												else openHostSettings("overview");
+											} else if (res.status !== "cancelled") {
+												toast({ variant: "error", title: t("bots.actionFailed"), message: res.message });
+											}
+										})
+										.catch(err => {
+											toast({
+												variant: "error",
+												title: t("bots.actionFailed"),
+												message: botErrorMessage(err),
+											});
+										});
+								}}
+							/>
+						</div>
+					)}
+
 					{/* 3-Column Body */}
 					<div className="relative flex min-h-0 flex-1 overflow-hidden">
 						<BotRosterSidebar
@@ -831,12 +1132,15 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 									group={activeGroup}
 									onOpenDrawer={openDrawer}
 									onSelectBot={id => runWithUnsavedGuard(() => setActiveTarget({ kind: "bot", id }))}
+									onInspectTeammate={handleInspectTeammate}
 								/>
 							) : activeBot ? (
 								<BotChatPanel
 									key={`${executiveConnectionKey}:bot:${activeBot.id}`}
 									bot={activeBot}
 									onOpenDrawer={openDrawer}
+									onOpenSideQuestion={handleOpenSideQuestion}
+									onInspectTeammate={handleInspectTeammate}
 									onSelectBot={id => {
 										if (activeBot.id === id) {
 											setActiveTarget({ kind: "bot", id });
@@ -964,7 +1268,12 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 										<button
 											type="button"
 											aria-label={t("common.close")}
-											onClick={() => openDrawer(null)}
+											onClick={() => {
+												if (effectiveDrawerTab === "aside" && activeBot) {
+													clearBotAside(activeBot.id);
+												}
+												openDrawer(null);
+											}}
 											className="omp-bot-row omp-pressable shrink-0 p-1 text-(--omp-muted) hover:text-(--omp-text)"
 										>
 											<X size={14} />
@@ -975,7 +1284,24 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 										key={`${executiveConnectionKey}:${renderedDrawerTab}`}
 										className="flex min-h-0 flex-1 flex-col overflow-hidden"
 									>
-										{renderedDrawerTab === "computer" && activeBot && isDockerHost ? (
+										{renderedDrawerTab === "aside" && activeBot ? (
+											<BotSideQuestionPanel
+												key={`${executiveConnectionKey}:aside:${activeBot.id}`}
+												bot={activeBot}
+												initialQuestion={sideQuestionSeed}
+												onClose={() => openDrawer(null)}
+											/>
+										) : renderedDrawerTab === "teammate" && teammateSplitBot ? (
+											<BotTeammateSplitPanel
+												key={`${executiveConnectionKey}:teammate:${teammateSplitBot.id}`}
+												bot={teammateSplitBot}
+												onOpenInMain={id => {
+													setTeammateSplitBotId(null);
+													openDrawer(null);
+													runWithUnsavedGuard(() => setActiveTarget({ kind: "bot", id }));
+												}}
+											/>
+										) : renderedDrawerTab === "computer" && activeBot && isDockerHost ? (
 											<BotComputerPanel
 												key={`${executiveConnectionKey}:${activeBot.id}:${discardNonce}`}
 												bot={activeBot}

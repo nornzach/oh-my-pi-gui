@@ -8,6 +8,7 @@ import type {
 	SavedRemoteHost,
 	UpdateSavedRemoteHostPatch,
 } from "../shared/bot-protocol";
+import { VersionedJsonStore } from "../shared/versioned-json-store";
 
 export interface BotHostCredential {
 	baseUrl: string;
@@ -112,6 +113,72 @@ export interface BotHostCredentialStorage {
 	set(key: "savedHosts", value: StoredSavedRemoteHost[]): void;
 	delete(key: "botHost"): void;
 	delete(key: "savedHosts"): void;
+}
+
+/**
+ * Downgrade-safe, atomic `VersionedJsonStore`-backed credential storage (M9):
+ * - Migrates legacy unversioned (`electron-store`) JSON files transparently as schemaVersion 0 -> 1.
+ * - Preserves primary files untouched if written by a newer schema version (`> 1`) and routes I/O
+ *   to `<file>.v1.json` sidecar instead.
+ * - Maintains an atomic `0o600` `.last-good` backup for crash recovery.
+ */
+export function createVersionedBotCredentialStorage(filePath: string): BotHostCredentialStorage {
+	const store = new VersionedJsonStore<CredentialSchema>({
+		filePath,
+		currentVersion: 1,
+		mode: 0o600,
+		defaultValue: () => ({}),
+		migrate: (raw): CredentialSchema => {
+			if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+			const rec = raw as Record<string, unknown>;
+			const out: CredentialSchema = {};
+			if (rec.botHost && typeof rec.botHost === "object" && !Array.isArray(rec.botHost)) {
+				out.botHost = rec.botHost as StoredBotHostCredential;
+			}
+			if (Array.isArray(rec.savedHosts)) {
+				out.savedHosts = rec.savedHosts as StoredSavedRemoteHost[];
+			}
+			return out;
+		},
+	});
+
+	const readCurrent = (): CredentialSchema => {
+		const raw = store.read().value;
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+		return { ...raw };
+	};
+
+	function get(key: "botHost"): StoredBotHostCredential | undefined;
+	function get(key: "savedHosts"): StoredSavedRemoteHost[] | undefined;
+	function get(key: "botHost" | "savedHosts"): StoredBotHostCredential | StoredSavedRemoteHost[] | undefined {
+		return readCurrent()[key];
+	}
+
+	function set(key: "botHost", value: StoredBotHostCredential): void;
+	function set(key: "savedHosts", value: StoredSavedRemoteHost[]): void;
+	function set(key: "botHost" | "savedHosts", value: StoredBotHostCredential | StoredSavedRemoteHost[]): void {
+		const current = readCurrent();
+		if (key === "botHost") {
+			current.botHost = value as StoredBotHostCredential;
+		} else {
+			current.savedHosts = value as StoredSavedRemoteHost[];
+		}
+		store.write(current);
+	}
+
+	function del(key: "botHost"): void;
+	function del(key: "savedHosts"): void;
+	function del(key: "botHost" | "savedHosts"): void {
+		const current = readCurrent();
+		if (key === "botHost") {
+			delete current.botHost;
+		} else {
+			delete current.savedHosts;
+		}
+		store.write(current);
+	}
+
+	return { get, set, delete: del };
 }
 
 function defaultHostName(baseUrl: string, sshHost?: string | null): string {

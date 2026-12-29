@@ -18,7 +18,9 @@ import {
 	mergeBriefingSummaryIntoTargets,
 	mergeGroupMessages,
 	mergeMessages,
+	readLocalHostProfile,
 	useBotHostStore,
+	writeLocalHostProfile,
 } from "./bot-host";
 import { useToastStore } from "./toast";
 import { useUiStore } from "./ui";
@@ -4838,5 +4840,505 @@ describe("Plan 25 Chief of Staff executive store state, actions, events & compan
 
 		expect(useBotHostStore.getState().deferredApprovals).toEqual([]);
 		expect(useBotHostStore.getState().humanRequests).toEqual([]);
+	});
+
+	it("Wave 1D: guards dismissed running /btw resurrection, enforces remote capability gates, forwards closeAgentWait note, and forwards M11 vault metadata", async () => {
+		const chief = { ...bot("chief"), name: "Chief", isMain: true };
+		const listenerState: { handler: ((event: unknown) => void) | null } = { handler: null };
+		const closeWaitSpy = vi.fn(async (waitId: string, note?: string) => ({
+			id: waitId,
+			botId: chief.id,
+			requestSummary: "Wait",
+			wakeSource: "manual" as const,
+			status: "closed" as const,
+			resolutionNote: note ?? null,
+			createdAt: 1000,
+			updatedAt: 2000,
+		}));
+		const setVaultSecretSpy = vi.fn(async (keyName: string, _val: string, meta?: Record<string, unknown>) => ({
+			ok: true,
+			secret: {
+				keyName,
+				description: String(meta?.description ?? ""),
+				scope: "default",
+				kind: meta?.kind,
+				username: meta?.username,
+				allowedOrigins: meta?.allowedOrigins,
+				hasTotp: Boolean(meta?.totpSecret),
+				maskedHint: "••••12",
+				createdAt: 1,
+				updatedAt: 2,
+			},
+		}));
+		const askAsideSpy = vi.fn(async (botId: string, question: string) => ({
+			id: "aside-new",
+			botId,
+			question,
+			answer: "",
+			status: "running" as const,
+			createdAt: 3000,
+			updatedAt: 3000,
+		}));
+
+		(globalThis as Record<string, unknown>).window = {
+			...(typeof originalWindow === "object" && originalWindow ? originalWindow : {}),
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([chief])),
+					onEvent: vi.fn((cb: (event: unknown) => void) => {
+						listenerState.handler = cb;
+						return () => {
+							listenerState.handler = null;
+						};
+					}),
+					loadMessages: vi.fn(async () => []),
+					loadGroupMessages: vi.fn(async () => []),
+					getComputer: vi.fn(async () => null),
+					askAside: askAsideSpy,
+					cancelAside: vi.fn(async () => {}),
+					closeWait: closeWaitSpy,
+					setVaultSecret: setVaultSecretSpy,
+				},
+			},
+		};
+
+		await useBotHostStore.getState().switchHostMode("local");
+
+		// M6: Dismissed running /btw aside must NEVER resurrect on subsequent bot.aside.updated (including cancelled)
+		listenerState.handler?.({
+			type: "bot.aside.updated",
+			botId: chief.id,
+			aside: {
+				id: "aside-1",
+				botId: chief.id,
+				question: "Old side Q",
+				answer: "Streaming...",
+				status: "running",
+				createdAt: 1000,
+				updatedAt: 1000,
+			},
+		});
+		expect(useBotHostStore.getState().asideByBot[chief.id]?.id).toBe("aside-1");
+		useBotHostStore.getState().clearBotAside(chief.id);
+		expect(useBotHostStore.getState().asideByBot[chief.id]).toBeUndefined();
+
+		listenerState.handler?.({
+			type: "bot.aside.updated",
+			botId: chief.id,
+			aside: {
+				id: "aside-1",
+				botId: chief.id,
+				question: "Old side Q",
+				answer: "More streaming...",
+				status: "running",
+				createdAt: 1000,
+				updatedAt: 1100,
+			},
+		});
+		expect(useBotHostStore.getState().asideByBot[chief.id]).toBeUndefined();
+
+		listenerState.handler?.({
+			type: "bot.aside.updated",
+			botId: chief.id,
+			aside: {
+				id: "aside-1",
+				botId: chief.id,
+				question: "Old side Q",
+				answer: "Cancelled",
+				status: "cancelled",
+				createdAt: 1000,
+				updatedAt: 1200,
+			},
+		});
+		expect(useBotHostStore.getState().asideByBot[chief.id]).toBeUndefined();
+
+		// Starting a NEW askBotAside clears the bot's dismissed entry and renders normally
+		await useBotHostStore.getState().askBotAside(chief.id, "Fresh side Q");
+		expect(useBotHostStore.getState().asideByBot[chief.id]?.id).toBe("aside-new");
+
+		// M8/M14: closeAgentWait forwards note in Local mode (and calls 1-arg when omitted)
+		await useBotHostStore.getState().closeAgentWait("wait-note-1", "Done via email");
+		expect(closeWaitSpy).toHaveBeenCalledWith("wait-note-1", "Done via email");
+		await useBotHostStore.getState().closeAgentWait("wait-no-note");
+		expect(closeWaitSpy).toHaveBeenLastCalledWith("wait-no-note");
+
+		// M11: Local IPC setVaultSecret forwards kind, username, allowedOrigins, totpSecret
+		await useBotHostStore.getState().setVaultSecret("GH_LOGIN", "pw-123", {
+			description: "GitHub",
+			kind: "login",
+			username: "dev@example.com",
+			allowedOrigins: ["https://github.com"],
+			totpSecret: "JBSWY3DPEHPK3PXP",
+		});
+		expect(setVaultSecretSpy).toHaveBeenCalledWith("GH_LOGIN", "pw-123", {
+			description: "GitHub",
+			kind: "login",
+			username: "dev@example.com",
+			allowedOrigins: ["https://github.com"],
+			totpSecret: "JBSWY3DPEHPK3PXP",
+		});
+
+		// M6 & M11 on Remote mode: capability gates block 404 requests; setVaultSecret forwards full metadata
+		const remoteCalls: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const method = init?.method ?? "GET";
+			const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+			remoteCalls.push({ url, method, body });
+			if (url.endsWith("/api/vault/secrets") && method === "POST") {
+				return jsonResponse({
+					ok: true,
+					secret: {
+						keyName: "GH_LOGIN",
+						description: "GitHub",
+						scope: "default",
+						kind: "login",
+						username: "dev@example.com",
+						allowedOrigins: ["https://github.com"],
+						hasTotp: true,
+						maskedHint: "••••12",
+						createdAt: 1,
+						updatedAt: 2,
+					},
+				});
+			}
+			return jsonResponse({}, 404);
+		}) as unknown as typeof fetch;
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection,
+			connected: true,
+			connectionState: "connected",
+			hostBootstrapLoaded: true,
+			hostCapabilities: ["smart-auto"],
+		});
+
+		await expect(useBotHostStore.getState().askBotAside(chief.id, "Side question")).rejects.toThrow(
+			/does not support side questions/i,
+		);
+		expect(await useBotHostStore.getState().listAgentWaits()).toEqual([]);
+		expect(remoteCalls).toHaveLength(0);
+
+		await useBotHostStore.getState().setVaultSecret("GH_LOGIN", "pw-123", {
+			description: "GitHub",
+			kind: "login",
+			username: "dev@example.com",
+			allowedOrigins: ["https://github.com"],
+			totpSecret: "JBSWY3DPEHPK3PXP",
+		});
+		expect(remoteCalls[0]).toEqual({
+			url: `${connection.baseUrl}/api/vault/secrets`,
+			method: "POST",
+			body: {
+				keyName: "GH_LOGIN",
+				value: "pw-123",
+				description: "GitHub",
+				kind: "login",
+				username: "dev@example.com",
+				allowedOrigins: ["https://github.com"],
+				totpSecret: "JBSWY3DPEHPK3PXP",
+			},
+		});
+	});
+
+	it("Wave 1D (M9 & M2): version-tags localProfile with downgrade sidecar, detects post-upgrade Safe Mode, and refreshes inactive local-docker pending attention", async () => {
+		const storageMap = new Map<string, string>();
+		const mockStorage = {
+			getItem: (k: string) => storageMap.get(k) ?? null,
+			setItem: (k: string, v: string) => storageMap.set(k, v),
+			removeItem: (k: string) => storageMap.delete(k),
+		};
+		Object.defineProperty(globalThis, "localStorage", { value: mockStorage, configurable: true });
+
+		// M9: writeLocalHostProfile wraps JSON with schemaVersion: 1
+		writeLocalHostProfile({ name: "My Mac", description: "Primary laptop" });
+		const savedPrimary = JSON.parse(storageMap.get("omp.botHost.localProfile") ?? "{}") as {
+			schemaVersion?: number;
+			data?: { name?: string; description?: string };
+		};
+		expect(savedPrimary.schemaVersion).toBe(1);
+		expect(savedPrimary.data).toEqual({ name: "My Mac", description: "Primary laptop" });
+		expect(readLocalHostProfile()).toEqual({ name: "My Mac", description: "Primary laptop" });
+
+		// M9 downgrade protection: if primary has schemaVersion > 1, read/write uses sidecar ".v1" and NEVER overwrites primary
+		const v2Payload = JSON.stringify({
+			schemaVersion: 2,
+			data: { name: "Future v2 Host", description: "Do not clobber", extraV2Field: true },
+		});
+		storageMap.set("omp.botHost.localProfile", v2Payload);
+		expect(readLocalHostProfile()).toEqual({ name: "", description: "" });
+
+		writeLocalHostProfile({ name: "Downgraded v1", description: "Sidecar write" });
+		expect(storageMap.get("omp.botHost.localProfile")).toBe(v2Payload);
+		expect(readLocalHostProfile()).toEqual({ name: "Downgraded v1", description: "Sidecar write" });
+		expect(storageMap.get("omp.botHost.localProfile.v1")).toContain('"schemaVersion":1');
+
+		// M9: upgradeRemoteHost detects safeMode: true after bootChanged -> updates hostSafeMode & returns status: "safe_mode"
+		vi.useFakeTimers();
+		let healthPollCount = 0;
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith("/health")) {
+				healthPollCount += 1;
+				if (healthPollCount === 1) {
+					return jsonResponse({ ok: true, bootId: "boot-old", capabilities: ["host-upgrade"] });
+				}
+				return jsonResponse({
+					ok: true,
+					bootId: "boot-new",
+					safeMode: true,
+					safeModeReason: "Database schema v99 is newer than host v12",
+					dbSchemaVersion: 99,
+					hostSchemaVersion: 12,
+					recoveryHint: "Install a newer host binary",
+				});
+			}
+			if (url.endsWith("/api/host/upgrade") && init?.method === "POST") {
+				return jsonResponse({ ok: true, status: "restarting", message: "Restarting" });
+			}
+			return jsonResponse({});
+		}) as unknown as typeof fetch;
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection,
+			connected: true,
+			connectionState: "connected",
+			hostBootstrapLoaded: true,
+			hostCapabilities: ["smart-auto", "host-upgrade"],
+			savedRemoteHosts: [{ id: "h-up-safe", name: "VPS", baseUrl: connection.baseUrl, lastConnectedAt: 1 }],
+			hostSafeMode: null,
+			remoteUpgradingHostId: null,
+		});
+
+		const upgradePromise = useBotHostStore.getState().upgradeRemoteHost("h-up-safe");
+		await vi.advanceTimersByTimeAsync(5_000);
+		const upgradeRes = await upgradePromise;
+		vi.useRealTimers();
+
+		expect(upgradeRes).toEqual({
+			ok: false,
+			status: "safe_mode",
+			message: "Database schema v99 is newer than host v12",
+			error: "Database schema v99 is newer than host v12",
+		});
+		expect(useBotHostStore.getState().hostSafeMode).toMatchObject({
+			active: true,
+			reason: "Database schema v99 is newer than host v12",
+			dbSchemaVersion: 99,
+			hostSchemaVersion: 12,
+		});
+
+		// M2: loadAllHostRosters refreshes inactive configured/paired local-docker and populates pendingAttentionCount
+		const dockerStatusMock = vi.fn(async () => ({
+			available: true,
+			running: true,
+			runtime: "docker" as const,
+			hostUrl: "http://127.0.0.1:18780",
+			pairingCode: "PAIR-DOC",
+			imageReady: true,
+			error: null,
+		}));
+		(globalThis as Record<string, unknown>).window = {
+			...(typeof originalWindow === "object" && originalWindow ? originalWindow : {}),
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([bot("local-chief")])),
+					dockerStatus: dockerStatusMock,
+					onEvent: vi.fn(() => () => {}),
+				},
+				botHost: {
+					listSavedHosts: vi.fn(async () => []),
+					getCredential: vi.fn(async () => ({
+						baseUrl: "http://127.0.0.1:18780",
+						token: "tok-docker",
+						saveToSavedHosts: false,
+					})),
+				},
+			},
+		};
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:18780/health") {
+				return jsonResponse({
+					ok: true,
+					hostBackend: "docker",
+					hostVersion: "2",
+					appVersion: "1.11.0",
+					capabilities: ["smart-auto"],
+					pendingAttentionCount: 3,
+				});
+			}
+			if (url === "http://127.0.0.1:18780/api/bots") {
+				return jsonResponse({ bots: [bot("docker-chief")] });
+			}
+			if (url === "http://127.0.0.1:18780/api/groups") {
+				return jsonResponse({ groups: [] });
+			}
+			return jsonResponse({});
+		}) as unknown as typeof fetch;
+
+		useBotHostStore.setState({
+			hostMode: "local",
+			connection: null,
+			connected: true,
+			connectionState: "connected",
+			hostBootstrapLoaded: true,
+			savedRemoteHosts: [],
+			hostRostersByKey: {},
+			dockerStatus: null,
+			sync: vi.fn(async () => {}),
+		});
+
+		await useBotHostStore.getState().loadAllHostRosters();
+		expect(dockerStatusMock).toHaveBeenCalledTimes(1);
+		const dockerRoster = useBotHostStore.getState().hostRostersByKey["local-docker"];
+		expect(dockerRoster?.status).toBe("online");
+		expect(dockerRoster?.pendingAttentionCount).toBe(3);
+		expect(dockerRoster?.bots.map(b => b.id)).toEqual(["docker-chief"]);
+	});
+
+	it("isolates Main DM streaming from concurrent parallel branch runs on completion and retry (P1 M13)", async () => {
+		const listeners = new Set<(event: unknown) => void>();
+		const emitLocalEvent = (event: unknown) => {
+			for (const listener of listeners) listener(event);
+		};
+		const chief = { ...bot("chief-m13"), name: "Chief", isMain: true };
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([chief])),
+					loadMessages: vi.fn(async () => []),
+					dockerStatus: vi.fn(async () => ({
+						available: false,
+						running: false,
+						runtime: null,
+						hostUrl: null,
+						pairingCode: null,
+						imageReady: false,
+						error: null,
+					})),
+					onEvent: (cb: (event: unknown) => void) => {
+						listeners.add(cb);
+						return () => listeners.delete(cb);
+					},
+				},
+			},
+		};
+
+		await useBotHostStore.getState().switchHostMode("local");
+
+		// Start both a Main DM run and a forked parallel branch run concurrently
+		emitLocalEvent({
+			type: "run.updated",
+			run: {
+				id: "r-main",
+				botId: chief.id,
+				routineId: null,
+				threadId: null,
+				trigger: "message",
+				state: "running",
+				createdAt: 10,
+				startedAt: 10,
+				endedAt: null,
+				error: null,
+			},
+		});
+		emitLocalEvent({
+			type: "run.updated",
+			run: {
+				id: "r-branch",
+				botId: chief.id,
+				routineId: null,
+				threadId: "t-branch",
+				trigger: "message",
+				state: "running",
+				createdAt: 11,
+				startedAt: 11,
+				endedAt: null,
+				error: null,
+			},
+		});
+
+		emitLocalEvent({ type: "message.delta", botId: chief.id, runId: "r-main", delta: "Main answer draft" });
+		emitLocalEvent({
+			type: "message.delta",
+			botId: chief.id,
+			runId: "r-branch",
+			threadId: "t-branch",
+			delta: "Branch partial draft",
+		});
+		expect(useBotHostStore.getState().streaming[chief.id]).toBe("Main answer draft");
+		expect(useBotHostStore.getState().streamingByThread["t-branch"]).toBe("Branch partial draft");
+
+		// (b) Parallel branch retrying clears ONLY streamingByThread["t-branch"] and leaves Main DM streaming untouched
+		emitLocalEvent({
+			type: "run.updated",
+			run: {
+				id: "r-branch",
+				botId: chief.id,
+				routineId: null,
+				threadId: "t-branch",
+				trigger: "message",
+				state: "running",
+				createdAt: 11,
+				startedAt: 11,
+				endedAt: null,
+				error: null,
+				retryAttempt: 1,
+				retryMaxAttempts: 3,
+				retryReason: "429 rate limit",
+			},
+		});
+		expect(useBotHostStore.getState().streamingByThread["t-branch"]).toBeUndefined();
+		expect(useBotHostStore.getState().streaming[chief.id]).toBe("Main answer draft");
+
+		// Branch resumes streaming while Main DM finishes
+		emitLocalEvent({
+			type: "message.delta",
+			botId: chief.id,
+			runId: "r-branch",
+			threadId: "t-branch",
+			delta: "Branch retry stream",
+		});
+		expect(useBotHostStore.getState().streamingByThread["t-branch"]).toBe("Branch retry stream");
+
+		// (a) Main DM message.created + run.updated(succeeded) clears Main DM streaming even while t-branch is still running
+		emitLocalEvent({
+			type: "message.created",
+			message: {
+				id: "m-main-done",
+				botId: chief.id,
+				runId: "r-main",
+				threadId: null,
+				role: "assistant",
+				content: "Main final answer",
+				createdAt: 20,
+			},
+		});
+		expect(useBotHostStore.getState().streaming[chief.id]).toBeUndefined();
+		expect(useBotHostStore.getState().streamingByThread["t-branch"]).toBe("Branch retry stream");
+
+		// Simulate trailing Main DM streaming delta before terminal run.updated — run.updated(succeeded) must also clear it
+		emitLocalEvent({ type: "message.delta", botId: chief.id, runId: "r-main", delta: "Stale main tail" });
+		expect(useBotHostStore.getState().streaming[chief.id]).toBe("Stale main tail");
+		emitLocalEvent({
+			type: "run.updated",
+			run: {
+				id: "r-main",
+				botId: chief.id,
+				routineId: null,
+				threadId: null,
+				trigger: "message",
+				state: "succeeded",
+				createdAt: 10,
+				startedAt: 10,
+				endedAt: 25,
+				error: null,
+			},
+		});
+		expect(useBotHostStore.getState().streaming[chief.id]).toBeUndefined();
+		expect(useBotHostStore.getState().streamingByThread["t-branch"]).toBe("Branch retry stream");
 	});
 });

@@ -162,11 +162,15 @@ export function useComposerSubmit({
 	}, [pendingRestores, runtimeTabId, setImages, setText, t]);
 	const send = useCallback(
 		// `overrideText` sends a freshly computed value (voice dictation submit
-		// trigger or Quick Launcher) instead of the rendered `text` state.
-		// `options.isolated` sends `overrideText` on its own without sweeping up
-		// or clearing the composer's existing draft/attachments.
+		// trigger, Quick Launcher, or Screen Ask) instead of the rendered `text` state.
+		// `options.isolated` sends `overrideText` (and optional `options.images`) on its own
+		// without sweeping up or clearing the composer's existing draft/attachments.
 		// Returns `true` if the submission was accepted/dispatched, `false` if blocked.
-		(overrideText?: string, mode: ComposerSendMode = "steer", options?: { isolated?: boolean }): boolean => {
+		(
+			overrideText?: string,
+			mode: ComposerSendMode = "steer",
+			options?: { isolated?: boolean; images?: ComposerImage[] },
+		): boolean => {
 			const isolated = options?.isolated === true;
 			const message = (overrideText ?? text).trim();
 			if (sending || !routeReady || !runtimeTabId) return false;
@@ -176,7 +180,7 @@ export function useComposerSubmit({
 			const composerState = originComposer.getState();
 			const files = isolated ? [] : composerState.files;
 			const audios = isolated ? [] : composerState.audios;
-			const activeImages = isolated ? [] : images;
+			const activeImages = isolated ? (options?.images ?? []) : images;
 			const { sending: inFlight, submissionUncertain } = composerState;
 			const emptyDraft = !message && activeImages.length === 0 && audios.length === 0 && files.length === 0;
 			// Second Enter on an empty composer within DIRECT_DOUBLE_ENTER_MS promotes
@@ -228,13 +232,24 @@ export function useComposerSubmit({
 			) => {
 				if (isolated) {
 					// Write directly to the origin tab's composer store so a failed Quick Launcher
-					// prompt is preserved even if the user switched tabs and unmounted InputArea.
+					// or Screen Ask prompt (and its images) are preserved even if the user switched
+					// tabs and unmounted InputArea, without clobbering any existing draft/attachments.
 					if (originSession) {
-						originComposer.getState().setDraft(current => (current.trim() ? `${draft}\n\n${current}` : draft));
+						if (draft) {
+							originComposer.getState().setDraft(current => (current.trim() ? `${draft}\n\n${current}` : draft));
+						}
+						if (attachments.length > 0) {
+							originComposer.getState().setImages(current => [...current, ...attachments]);
+						}
 					} else {
 						window.dispatchEvent(
 							new CustomEvent("omp:fill-composer", {
-								detail: { text: draft, prepend: true, tabId: originTabId },
+								detail: {
+									...(draft ? { text: draft } : {}),
+									...(attachments.length > 0 ? { images: attachments.map(image => image.content) } : {}),
+									prepend: true,
+									tabId: originTabId,
+								},
 							}),
 						);
 					}

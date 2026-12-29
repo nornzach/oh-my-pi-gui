@@ -59,6 +59,7 @@ import { BotAvatar, type BotAvatarState, RoomAvatar } from "./avatar/BotAvatar";
 import { BotCallPulseOverlay } from "./BotCallPulseOverlay";
 import { botErrorMessage } from "./BotFeedback";
 import { BotHostActionMenu } from "./BotHostActionMenu";
+import { BotWaitingPopover, type OtherHostWaitingItem } from "./BotWaitingPopover";
 import { formatBotExactDateTime, formatBotRosterTime } from "./bot-time";
 import { useBotWorkspaceActive } from "./bot-workspace-context";
 import { WorkingDots } from "./ToolRunGroup";
@@ -405,7 +406,7 @@ interface HostTreeNode {
 	displayName: string;
 	description: string;
 	subtitleFallback: string;
-	status: "online" | "offline" | "connecting" | "loading" | "needs-repair" | "error";
+	status: "online" | "offline" | "connecting" | "loading" | "needs-repair" | "error" | "safe-mode";
 	versionLabel: string | null;
 	needsUpgrade: boolean;
 	canUpgrade: boolean;
@@ -435,6 +436,7 @@ export function BotRosterSidebar({
 	const connected = useBotHostStore(s => (workspaceActive ? s.connected : false));
 	const connecting = useBotHostStore(s => (workspaceActive ? s.connecting : false));
 	const connectionError = useBotHostStore(s => (workspaceActive ? s.error : null));
+	const hostSafeMode = useBotHostStore(s => (workspaceActive ? s.hostSafeMode : null));
 	const hostVersion = useBotHostStore(s => (workspaceActive ? s.hostVersion : null));
 	const hostAppVersion = useBotHostStore(s => (workspaceActive ? s.hostAppVersion : null));
 	const hostBootstrapLoaded = useBotHostStore(s => (workspaceActive ? s.hostBootstrapLoaded : false));
@@ -492,8 +494,9 @@ export function BotRosterSidebar({
 	);
 
 	const isHostReady = hostMode === "local" || connectionState === "connected" || connected;
-	const connectionDotClass =
-		connectionError && connectionState !== "reconnecting"
+	const connectionDotClass = hostSafeMode?.active
+		? "bg-(--omp-warning)"
+		: connectionError && connectionState !== "reconnecting"
 			? "bg-(--omp-error)"
 			: connectionState === "connecting" || connectionState === "reconnecting"
 				? "bg-(--omp-warning)"
@@ -1193,13 +1196,15 @@ export function BotRosterSidebar({
 				description: saved.description?.trim() ?? "",
 				subtitleFallback,
 				status: isActive
-					? connectionError && connectionState !== "reconnecting"
-						? "error"
-						: connectionState === "connected" || connected
-							? "online"
-							: connectionState === "connecting" || connectionState === "reconnecting" || connecting
-								? "connecting"
-								: "offline"
+					? hostSafeMode?.active
+						? "safe-mode"
+						: connectionError && connectionState !== "reconnecting"
+							? "error"
+							: connectionState === "connected" || connected
+								? "online"
+								: connectionState === "connecting" || connectionState === "reconnecting" || connecting
+									? "connecting"
+									: "offline"
 					: saved.needsRepair
 						? "needs-repair"
 						: (cached?.status ?? "offline"),
@@ -1258,8 +1263,9 @@ export function BotRosterSidebar({
 				displayName: hostAddr || t("bots.mode.remote"),
 				description: "",
 				subtitleFallback: versionLabel ?? "",
-				status:
-					connectionError && connectionState !== "reconnecting"
+				status: hostSafeMode?.active
+					? "safe-mode"
+					: connectionError && connectionState !== "reconnecting"
 						? "error"
 						: connectionState === "connected" || connected
 							? "online"
@@ -1287,6 +1293,7 @@ export function BotRosterSidebar({
 		connected,
 		connecting,
 		connectionError,
+		hostSafeMode,
 		connectionBaseUrl,
 		localHostProfile,
 		savedRemoteHosts,
@@ -1298,6 +1305,18 @@ export function BotRosterSidebar({
 		groups,
 		t,
 	]);
+
+	const otherHostsWaiting = useMemo<OtherHostWaitingItem[]>(() => {
+		const out: OtherHostWaitingItem[] = [];
+		for (const node of hostNodes) {
+			if (node.isActive) continue;
+			const count = hostRostersByKey[node.hostKey]?.pendingAttentionCount ?? 0;
+			if (count > 0) {
+				out.push({ hostKey: node.hostKey, displayName: node.displayName, count });
+			}
+		}
+		return out;
+	}, [hostNodes, hostRostersByKey]);
 
 	const selectTarget = useCallback(
 		(target: { kind: "bot" | "group"; id: string }) => {
@@ -1521,6 +1540,7 @@ export function BotRosterSidebar({
 		if (node.isSwitching || node.status === "connecting" || node.status === "loading") {
 			return "animate-pulse bg-(--omp-warning)";
 		}
+		if (node.status === "safe-mode") return "bg-(--omp-warning)";
 		if (node.status === "error" || node.status === "needs-repair") return "bg-(--omp-error)";
 		if (node.status === "online") return "bg-(--omp-success)";
 		return "bg-(--omp-border-strong)";
@@ -1560,8 +1580,14 @@ export function BotRosterSidebar({
 						{subBots.map(bot => renderActiveBotRow(bot, "sub"))}
 						{bots.length === 0 && !hasSearchQuery && !connecting && (
 							<div className="rounded-xl border border-dashed border-(--omp-border) p-3 text-center text-omp-xs text-(--omp-muted)">
-								<p>{isHostReady ? t("bots.empty") : t("bots.connectBody")}</p>
-								{isHostReady ? (
+								<p>
+									{hostSafeMode?.active
+										? t("bots.safeMode.title")
+										: isHostReady
+											? t("bots.empty")
+											: t("bots.connectBody")}
+								</p>
+								{isHostReady && !hostSafeMode?.active ? (
 									<Button className="mt-2" size="sm" variant="secondary" onClick={onOpenCreateBot}>
 										<Plus size={13} className="mr-1" />
 										{t("bots.create")}
@@ -2100,6 +2126,22 @@ export function BotRosterSidebar({
 				</div>
 			)}
 
+			{/* Cross-bot & cross-host Waiting Inbox Popover */}
+			{!collapsed && (
+				<BotWaitingPopover
+					bots={bots}
+					groups={groups}
+					approvals={approvals}
+					deferredApprovals={deferredApprovals}
+					humanRequests={humanRequests}
+					routineProposals={routineProposals}
+					delegations={delegations}
+					otherHostsWaiting={otherHostsWaiting}
+					onSelectTarget={selectTarget}
+					onSelectHost={hostKey => handleSelectHostTarget(hostKey, null)}
+				/>
+			)}
+
 			{/* Collapsed Icon Rail vs Expanded Multi-Machine Tree */}
 			{collapsed ? (
 				<div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-2 py-1.5">
@@ -2115,7 +2157,13 @@ export function BotRosterSidebar({
 									data-collapsed-host={node.hostKey}
 									aria-label={node.displayName}
 									aria-current={node.isActive ? "true" : undefined}
-									title={node.description ? `${node.displayName} · ${node.description}` : node.displayName}
+									title={
+										node.status === "safe-mode"
+											? `${node.displayName} · ${t("bots.safeMode.badge")}`
+											: node.description
+												? `${node.displayName} · ${node.description}`
+												: node.displayName
+									}
 									onClick={() => handleSelectHostTarget(node.hostKey, null)}
 									className={cx(
 										"omp-bot-row relative flex size-9 shrink-0 items-center justify-center rounded-lg transition-colors",
@@ -2295,6 +2343,17 @@ export function BotRosterSidebar({
 													{node.displayName}
 												</span>
 											</button>
+
+											{node.status === "safe-mode" && (
+												<span
+													data-host-safe-mode-badge={node.hostKey}
+													data-safe-mode-badge=""
+													title={hostSafeMode?.reason || t("bots.safeMode.title")}
+													className="shrink-0 rounded-full border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-1.5 py-px text-omp-xxs font-medium text-(--omp-warning)"
+												>
+													{t("bots.safeMode.badge")}
+												</span>
+											)}
 
 											{/* Inline 1-click upgrade indicator when remote host needs upgrade */}
 											{node.hostKind === "remote" && (node.needsUpgrade || node.isUpgrading) && (

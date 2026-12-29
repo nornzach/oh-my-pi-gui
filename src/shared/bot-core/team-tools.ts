@@ -107,6 +107,12 @@ const QUARANTINED_STRIPPED_TOOLS = new Set<string>([
 	"post_to_group",
 	"group_convene",
 	"manage_group",
+	"transfer_ownership",
+	"reply_to_bot",
+	"await_event",
+	"close_wait",
+	"vault_list_logins",
+	"browser_fill_secret",
 	"workspace_exec_bg",
 ]);
 
@@ -929,7 +935,28 @@ export interface SituationalBriefInput {
 		lastActivityAt?: number | null;
 	}>;
 	recalledMemory?: string;
+	/** Conversation surface used to calibrate situational grounding and briefing verbosity. */
+	surface?: "dm" | "routine" | "group";
+	/**
+	 * Whether to embed up to 600-char body excerpts for the latest 2 recent briefings.
+	 * Defaults to `true` for backward compatibility; DM turns pass `false` unless the user
+	 * explicitly asks about briefings/reports/patrols so background text never hijacks short replies.
+	 */
+	includeBriefingExcerpts?: boolean;
 	maxChars?: number;
+}
+
+const BRIEFING_EXCERPT_MENTION_RE =
+	/\b(status|overview|check(?:-?in)?|briefings?|digests?|reports?|patrols?|radars?|pulses?|summaries?|summary|morning\s+brief|daily\s+brief|open\s+loops?)\b|简报|晨报|早报|晚报|日报|周报|巡检|雷达|汇总|总结|预研|待办|近况|进展|状态/i;
+
+/**
+ * Decide whether `<situational-brief>` should include full 600-char briefing body excerpts.
+ * Routines always receive excerpts; DM/group turns keep the 1-line briefing index and only
+ * expand full excerpts when the prompt explicitly references briefings/reports/patrols/status.
+ */
+export function shouldIncludeBriefingExcerpts(prompt: string, surface: "dm" | "routine" | "group"): boolean {
+	if (surface === "routine") return true;
+	return BRIEFING_EXCERPT_MENTION_RE.test(prompt);
 }
 
 function formatShortAge(targetMs: number, nowMs: number): string {
@@ -971,6 +998,12 @@ export function buildSituationalBrief(input: SituationalBriefInput): string {
 	const nowMs = nowDate.getTime();
 	const maxChars = Math.max(400, Number.isFinite(input.maxChars) ? Math.floor(input.maxChars ?? 6_400) : 6_400);
 	const lines: string[] = [`  now: ${formatLocalNow(nowDate, input.timezone)}`];
+
+	if (input.surface === "dm") {
+		lines.push(
+			'  grounding-rule: Passive background telemetry only. Short replies, confirmations, or pronouns (e.g. "ok", "do it", "你弄一下吧", "继续", "可以了?") MUST bind to the immediately preceding conversation turn — NEVER to recent-briefings, open-loops, or sleep-precompute unless the user explicitly references them (or a pending-confirmation explicitly awaits approval).',
+		);
+	}
 
 	if (input.hostSourceRepo?.trim()) {
 		lines.push(`  host-source-repo: ${input.hostSourceRepo.trim()}`);
@@ -1075,14 +1108,16 @@ export function buildSituationalBrief(input: SituationalBriefInput): string {
 	}
 
 	if (input.recentBriefings && input.recentBriefings.length > 0) {
-		const briefings = input.recentBriefings.slice(0, 5);
+		const includeExcerpts = input.includeBriefingExcerpts !== false;
+		const maxBriefings = input.surface === "dm" && !includeExcerpts ? 3 : 5;
+		const briefings = input.recentBriefings.slice(0, maxBriefings);
 		lines.push(`  recent-briefings (${briefings.length}):`);
 		for (let idx = 0; idx < briefings.length; idx++) {
 			const b = briefings[idx]!;
 			const branch = b.speculativeBranch ? ` [branch=${b.speculativeBranch}]` : "";
 			const sum = b.summary?.replace(/\s+/g, " ").trim().slice(0, 120);
 			lines.push(`    - [${b.id.slice(0, 8)}] (${b.tier}) ${b.title}${branch}${sum ? ` — ${sum}` : ""}`);
-			const rawBody = idx < 2 ? (b.bodyExcerpt ?? b.bodyMd) : undefined;
+			const rawBody = includeExcerpts && idx < 2 ? (b.bodyExcerpt ?? b.bodyMd) : undefined;
 			if (rawBody?.trim()) {
 				const cleaned = rawBody
 					.replace(/\r\n/g, "\n")
@@ -1343,6 +1378,21 @@ export function botHostToolDefinitions(
 						description:
 							"Return result to caller ('me', default) or deliver directly to the user thread ('user').",
 					},
+					handoff_mode: {
+						type: "string",
+						enum: ["assign", "transfer"],
+						description:
+							"'assign' (default) keeps you as owner and returns results to you; 'transfer' hands channel/task ownership to the target specialist so they converge directly.",
+					},
+					resource_workspace: {
+						type: "string",
+						description:
+							"Optional workspace directory path to lock exclusively across bots while this delegation runs (skipped when speculativeWorktree is enabled).",
+					},
+					resource_browser_profile: {
+						type: "string",
+						description: "Optional shared browser profile key to lock exclusively while this delegation runs.",
+					},
 					executionMode: EXECUTION_MODE_SCHEMA,
 					trustZone: {
 						type: "string",
@@ -1376,6 +1426,21 @@ export function botHostToolDefinitions(
 						enum: ["me", "user"],
 						description:
 							"Return result to caller ('me', default) or deliver directly to the user thread ('user').",
+					},
+					handoff_mode: {
+						type: "string",
+						enum: ["assign", "transfer"],
+						description:
+							"'assign' (default) keeps you as owner and returns results to you; 'transfer' hands channel/task ownership to the target specialist so they converge directly.",
+					},
+					resource_workspace: {
+						type: "string",
+						description:
+							"Optional workspace directory path to lock exclusively across bots while this delegation runs (skipped when speculativeWorktree is enabled).",
+					},
+					resource_browser_profile: {
+						type: "string",
+						description: "Optional shared browser profile key to lock exclusively while this delegation runs.",
 					},
 					executionMode: EXECUTION_MODE_SCHEMA,
 					trustZone: {
@@ -2139,6 +2204,147 @@ export function botHostToolDefinitions(
 					},
 				},
 				required: ["note"],
+			},
+		},
+		{
+			name: "transfer_ownership",
+			label: "Transfer channel ownership",
+			description:
+				"Hand single-owner responsibility for a collaboration group/task cleanly to another specialist member (instead of fighting over who synthesizes or summarizes).",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					group: { type: "string", description: "Group name or ID (optional if invoked inside a group turn)." },
+					to: { type: "string", description: "Target member bot name or ID receiving ownership." },
+					reason: { type: "string", description: "Brief rationale for transferring ownership." },
+					handoff_summary: {
+						type: "string",
+						description: "Optional concise context/status summary posted into the group for the new owner.",
+					},
+				},
+				required: ["to"],
+			},
+		},
+		{
+			name: "reply_to_bot",
+			label: "Send bounded inter-bot follow-up",
+			description:
+				"Ask a targeted follow-up question or issue a brief correction to one teammate inside a group without launching a full roundtable. Hard-capped at 2 inter-bot replies per user request cycle and cannot nest.",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					group: { type: "string", description: "Group name or ID (optional if invoked inside a group turn)." },
+					to: { type: "string", description: "Target teammate bot name or ID in the group." },
+					content: { type: "string", description: "Focused follow-up question, verification check, or critique." },
+				},
+				required: ["to", "content"],
+			},
+		},
+		{
+			name: "await_event",
+			label: "Park task on persistent async wait",
+			description:
+				"Park a long-running task (>15 min) on a persistent SQLite wait (survives restarts) instead of burning retries or polling. Wakes you automatically when a linked routine triggers, an external webhook calls `/hooks/wait/:token`, or the wait expires.",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					request_summary: {
+						type: "string",
+						description: "Short 1-line summary of the user/task objective being parked.",
+					},
+					note: {
+						type: "string",
+						description: "Self-contained continuation instructions injected when the wait wakes up.",
+					},
+					wake_source: {
+						type: "string",
+						enum: ["routine", "webhook", "check_back", "manual"],
+						description:
+							"Trigger source that will wake this wait ('routine', 'webhook', 'check_back', or 'manual').",
+					},
+					routine_id: {
+						type: "string",
+						description: "Optional routine ID to link when wake_source='routine'.",
+					},
+					expires_in_hours: {
+						type: "number",
+						minimum: 0.1,
+						maximum: 720,
+						description: "Optional expiry timeout in hours (defaults to 24h for check_back, 72h otherwise).",
+					},
+				},
+				required: ["note", "wake_source"],
+			},
+		},
+		{
+			name: "list_waits",
+			label: "List persistent async waits",
+			description: "List your open, woken, or recently closed persistent async waits.",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					include_closed: { type: "boolean", description: "Include closed/expired waits (default false)." },
+				},
+			},
+		},
+		{
+			name: "close_wait",
+			label: "Close persistent async wait",
+			description: "Mark an open or woken async wait as closed once its external condition has been resolved.",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					wait_id: { type: "string", description: "Wait ID returned by await_event or list_waits." },
+					note: { type: "string", description: "Optional resolution note." },
+				},
+				required: ["wait_id"],
+			},
+		},
+		{
+			name: "vault_list_logins",
+			label: "List vault logins for origin",
+			description:
+				"Discover opaque login metadata (keyName, username, hasTotp) permitted for a given website origin. NEVER returns plaintext passwords or TOTP secrets.",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					origin: { type: "string", description: "Website URL or origin (e.g. 'https://github.com')." },
+				},
+				required: ["origin"],
+			},
+		},
+		{
+			name: "browser_fill_secret",
+			label: "Inject vault secret into browser input",
+			description:
+				"Host-side zero-plaintext secret injection into a browser input element. Verifies origin eTLD+1 match and locks the tab inside a Secret Protection Bubble (blocking eval/screenshots) until login navigation completes.",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					page_id: {
+						type: "string",
+						description:
+							"Optional target browser page reference: e.g. 'PAGE1.42' from omp's browser tool, a CDP targetId string, a numeric built-in page ID like '42', or omitted / 'active' to use the active browser tab.",
+					},
+					selector: {
+						type: "string",
+						description: "CSS selector of the input field (e.g. 'input[type=password]').",
+					},
+					vault_key: { type: "string", description: "Vault secret keyName returned by vault_list_logins." },
+					field: {
+						type: "string",
+						enum: ["password", "totp", "username"],
+						description: "Credential field to inject (default 'password').",
+					},
+				},
+				required: ["selector", "vault_key"],
 			},
 		},
 	];

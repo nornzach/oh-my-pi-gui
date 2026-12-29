@@ -11,12 +11,26 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type FSWatcher, watch } from "chokidar";
 import type { IpcCustomThemeFile, IpcCustomThemes, IpcSaveCustomThemeRequest } from "../shared/ipc-types";
+import { type VersionedEnvelope, VersionedJsonStore } from "../shared/versioned-json-store";
 import { agentDir } from "./agent-paths";
 
+const THEME_SCHEMA_VERSION = 1;
+const THEME_FILE_MODE = 0o600;
+const VERSIONED_SIDECAR_RE = /^(.+)\.v1(\.json)$/i;
 const SETTLE_MS = 250;
 /** A theme is a short token map; anything larger is not one. */
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_FILES = 100;
+
+function createThemeStore(filePath: string): VersionedJsonStore<unknown> {
+	return new VersionedJsonStore<unknown>({
+		filePath,
+		currentVersion: THEME_SCHEMA_VERSION,
+		mode: THEME_FILE_MODE,
+		defaultValue: () => undefined,
+		migrate: raw => raw,
+	});
+}
 
 export function customThemesDir(): string {
 	return path.join(agentDir(), "..", "gui", "themes");
@@ -25,11 +39,21 @@ export function customThemesDir(): string {
 export async function readCustomThemes(dir: string = customThemesDir()): Promise<IpcCustomThemes> {
 	let names: string[];
 	try {
-		names = (await fs.readdir(dir, { withFileTypes: true }))
+		const jsonNames = (await fs.readdir(dir, { withFileTypes: true }))
 			// A symlink (dotfile managers link themes in) is read through; one to a
 			// folder is reported, not dropped.
 			.filter(entry => (entry.isFile() || entry.isSymbolicLink()) && entry.name.toLowerCase().endsWith(".json"))
-			.map(entry => entry.name)
+			.map(entry => entry.name);
+		const lowerNameSet = new Set(jsonNames.map(name => name.toLowerCase()));
+		names = jsonNames
+			.filter(name => {
+				// Hide VersionedJsonStore `.v1.json` sidecar files when their primary theme file
+				// is present in the folder — `readThemeFile()` reads the sidecar transparently.
+				const match = VERSIONED_SIDECAR_RE.exec(name);
+				if (!match) return true;
+				const primaryCandidate = `${match[1]}${match[2]}`.toLowerCase();
+				return !lowerNameSet.has(primaryCandidate);
+			})
 			.sort((a, b) => a.localeCompare(b))
 			.slice(0, MAX_FILES);
 	} catch {
@@ -56,6 +80,20 @@ async function readThemeFile(dir: string, fileName: string, id: string): Promise
 		const stats = await fs.stat(filePath);
 		if (!stats.isFile()) return { id, fileName, error: "Not a file" };
 		if (stats.size > MAX_FILE_BYTES) return { id, fileName, error: "File is larger than 256 KB" };
+		const store = createThemeStore(filePath);
+		const result = store.read();
+		if (result.source === "primary" || result.source === "last-good" || result.source === "sidecar") {
+			return { id, fileName, data: result.value };
+		}
+		if (result.newerSchemaDetected) {
+			return {
+				id,
+				fileName,
+				error: `Theme requires a newer schema version (v${result.primarySchemaVersion ?? "?"})`,
+			};
+		}
+		// Primary exists on disk as corrupt/unparseable JSON with no compatible `.last-good` or sidecar:
+		// surface the exact JSON parse error without modifying the user's file.
 		const text = await fs.readFile(filePath, "utf8");
 		try {
 			return { id, fileName, data: JSON.parse(text) as unknown };
@@ -85,11 +123,8 @@ function themeFilePath(dir: string, fileName: string): string {
 	return path.join(dir, fileName);
 }
 
-let themeTmpCounter = 0;
-
-/** Atomically replace a theme file so watchers never observe a half-written JSON document. */
-async function writeThemeFileAtomic(targetPath: string, text: string): Promise<void> {
-	// Refuse overwriting through a symlink pointing outside the themes directory.
+/** Refuse overwriting through a symlink pointing outside the themes directory. */
+async function assertNotSymlink(targetPath: string): Promise<void> {
 	try {
 		const stats = await fs.lstat(targetPath);
 		if (stats.isSymbolicLink()) {
@@ -98,14 +133,18 @@ async function writeThemeFileAtomic(targetPath: string, text: string): Promise<v
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
 	}
-	const tmp = `${targetPath}.tmp-${process.pid}-${themeTmpCounter++}`;
-	try {
-		await fs.writeFile(tmp, text, "utf8");
-		await fs.rename(tmp, targetPath);
-	} catch (err) {
-		await fs.rm(tmp, { force: true }).catch(() => {});
-		throw err;
-	}
+}
+
+/**
+ * Atomically replace a theme file via `VersionedJsonStore` (`schemaVersion: 1`,
+ * `fsyncSync`, `.last-good` backup, and `.v1.json` sidecar for higher-version primaries).
+ */
+async function writeThemeFileVersioned(targetPath: string, theme: Record<string, unknown>): Promise<void> {
+	const store = createThemeStore(targetPath);
+	await assertNotSymlink(targetPath);
+	await assertNotSymlink(store.sidecarPath);
+	await assertNotSymlink(store.lastGoodPath);
+	store.write(theme);
 }
 
 const WINDOWS_RESERVED_THEME_STEM = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
@@ -126,23 +165,40 @@ export function themeFileStem(name: string): string {
 /**
  * Writes a theme made in the editor and returns its file name. A new theme
  * gets a file named after it, numbered when the name is taken; an edited one
- * replaces its own file.
+ * replaces its own file (via downgrade-safe `VersionedJsonStore`).
  */
 export async function saveCustomTheme(dir: string, request: IpcSaveCustomThemeRequest): Promise<string> {
 	const { theme } = request;
 	if (typeof theme !== "object" || theme === null || Array.isArray(theme)) throw new Error("A theme is a JSON object");
-	const text = `${JSON.stringify(theme, null, 2)}\n`;
+	const envelope: VersionedEnvelope<Record<string, unknown>> = {
+		schemaVersion: THEME_SCHEMA_VERSION,
+		updatedAt: Date.now(),
+		data: theme,
+	};
+	const text = `${JSON.stringify(envelope, null, 2)}\n`;
 	if (Buffer.byteLength(text) > MAX_FILE_BYTES) throw new Error("Theme is larger than 256 KB");
 	await fs.mkdir(dir, { recursive: true });
 	if (request.fileName !== undefined) {
-		await writeThemeFileAtomic(themeFilePath(dir, request.fileName), text);
+		await writeThemeFileVersioned(themeFilePath(dir, request.fileName), theme);
 		return request.fileName;
 	}
 	const stem = themeFileStem(typeof theme.name === "string" ? theme.name : "");
 	for (let n = 1; n <= MAX_FILES; n++) {
 		const fileName = n === 1 ? `${stem}.json` : `${stem}-${n}.json`;
+		const targetPath = path.join(dir, fileName);
 		try {
-			await fs.writeFile(path.join(dir, fileName), text, { encoding: "utf8", flag: "wx" });
+			const handle = await fs.open(targetPath, "wx", THEME_FILE_MODE);
+			try {
+				await handle.writeFile(text, "utf8");
+				await handle.sync();
+			} catch (writeErr) {
+				await handle.close().catch(() => {});
+				await fs.rm(targetPath, { force: true }).catch(() => {});
+				throw writeErr;
+			}
+			await handle.close();
+			// Mirror through VersionedJsonStore so `.last-good` is durably persisted atomically.
+			createThemeStore(targetPath).write(theme);
 			return fileName;
 		} catch (err) {
 			if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;

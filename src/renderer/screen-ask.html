@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="UTF-8" />
+		<meta
+			http-equiv="Content-Security-Policy"
+			content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https: http: wss: ws:; frame-src 'none'; worker-src 'self' blob:"
+		/>
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<title>omp Screen Ask</title>
+		<script src="./pre-paint.js"></script>
+		<style>
+			html,
+			body,
+			#root {
+				background: transparent !important;
+				margin: 0;
+				padding: 0;
+				width: 100%;
+				height: 100%;
+				overflow: hidden;
+			}
+		</style>
+	</head>
+	<body>
+		<div id="root"></div>
+		<script type="module" src="./screen-ask.tsx"></script>
+	</body>
+</html>

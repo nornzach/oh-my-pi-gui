@@ -3,6 +3,7 @@ import { STREAM_FORMAT_FLUSH_MS, useThrottledText } from "../../hooks/use-thrott
 import { MarkdownRenderer, setCodeLineNumbersPref, useCodeLineNumbers } from "../../lib/markdown";
 import { PREVIEW_SCROLL_CODE } from "../../lib/preview";
 import { presentStreamingTail, segmentStreamingMarkdown } from "../../lib/streaming-markdown";
+import { useSmoothStreamReveal } from "../../lib/streaming-reveal";
 import { useMessagesStore } from "../../stores/messages";
 import { CodeBlock } from "./CodeBlock";
 
@@ -82,17 +83,24 @@ function lastTextElement(root: Element): Element | null {
 export const StreamingMarkdown = memo(function StreamingMarkdown({
 	content,
 	throttle = true,
+	smoothReveal = true,
 	disableLocalPaths,
 }: {
 	content: string;
 	throttle?: boolean;
+	/** Smoothly paces large bursts along word / CJK segment boundaries (auto-disabled under reduced-motion). */
+	smoothReveal?: boolean;
 	disableLocalPaths?: boolean;
 }) {
 	const showLineNumbers = useCodeLineNumbers();
 	const tailLength = useRef(0);
 	const interval = tailLength.current > LARGE_TAIL_CHARS ? LARGE_TAIL_FLUSH_MS : STREAM_FORMAT_FLUSH_MS;
-	const throttled = useThrottledText(content, throttle ? interval : 0);
-	const text = throttle ? throttled : content;
+	const activeSmoothReveal = smoothReveal && throttle;
+	const revealed = useSmoothStreamReveal(content, activeSmoothReveal);
+	// When smoothReveal owns display-rate word/CJK pacing, bypass useThrottledText's secondary char-slicer
+	// so there is only a single rAF loop and Intl.Segmenter boundaries remain intact.
+	const throttled = useThrottledText(revealed, !activeSmoothReveal && throttle ? interval : 0);
+	const text = !activeSmoothReveal && throttle ? throttled : revealed;
 	const segments = useMemo(() => segmentStreamingMarkdown(text), [text]);
 	const openFence = useMemo(() => parsePureOpenCodeFence(segments.tail), [segments.tail]);
 	const tail = useMemo(
@@ -160,5 +168,5 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
 
 export function StreamingText() {
 	const content = useMessagesStore(s => s.streamingText);
-	return <StreamingMarkdown content={content} />;
+	return <StreamingMarkdown content={content} smoothReveal />;
 }

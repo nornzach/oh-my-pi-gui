@@ -675,6 +675,88 @@ export function buildShadowAdvisorRefinementPrompt(
 	].join("\n");
 }
 
+/**
+ * Extract a safe pre-turn active leaf entry ID from a Core `get_session_tree` RPC response.
+ *
+ * Only returns `activeLeafId` when it corresponds to an `"assistant"` node in `tree`:
+ * - Returns `null` on empty sessions (no prior turns to rewind to).
+ * - Returns `null` when the leaf is a `"user"` node (e.g. an aborted prior turn), because
+ *   Core's `switch_leaf` rewinds user nodes past themselves (`leaf -> parent`).
+ */
+export function extractSafePreTurnLeafId(treeData: unknown): string | null {
+	if (!treeData || typeof treeData !== "object" || Array.isArray(treeData)) return null;
+	const rec = treeData as Record<string, unknown>;
+	const activeLeafId = typeof rec.activeLeafId === "string" && rec.activeLeafId.trim() ? rec.activeLeafId : null;
+	if (!activeLeafId || !Array.isArray(rec.tree)) return null;
+	for (const rawNode of rec.tree) {
+		if (!rawNode || typeof rawNode !== "object" || Array.isArray(rawNode)) continue;
+		const node = rawNode as Record<string, unknown>;
+		if (node.entryId === activeLeafId) {
+			return node.role === "assistant" ? activeLeafId : null;
+		}
+	}
+	return null;
+}
+
+/**
+ * Verify that a Core `switch_leaf` RPC response cleanly moved the active leaf in place
+ * without cancellation, abort, ask-reopen, or user-prompt editor rewind.
+ */
+export function isCleanSwitchLeafResult(data: unknown): boolean {
+	if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+	const rec = data as Record<string, unknown>;
+	if (rec.cancelled === true || rec.aborted === true) return false;
+	if (rec.reopenAsk !== undefined && rec.reopenAsk !== null) return false;
+	if (typeof rec.editorText === "string") return false;
+	return true;
+}
+
+/**
+ * Build the prompt sent after cleanly rewinding the active session leaf back to `preTurnLeafId`
+ * via `switch_leaf`. Replays the original user prompt message verbatim with concise hidden
+ * guidance so the unshown Pass-1 draft never stays on the active conversation branch.
+ */
+export function buildShadowAdvisorRewoundPrompt(
+	originalPromptMessage: string,
+	interventions: readonly ShadowAdvisorVerdict[],
+	round: number,
+	maxRounds: number,
+): string {
+	const latest = interventions[interventions.length - 1];
+	if (!latest) return originalPromptMessage;
+	const modeNote =
+		latest.action === "escalate_loop"
+			? "Iterative verification loop mode is active — verify concrete code/tests/facts systematically before delivering your final answer."
+			: latest.action === "expand"
+				? "Integrate the missing second-order perspective, scope check, or sharper alternative concisely without padding or bloating the reply."
+				: "Address the critique concretely (verify any unverified assumptions or tool errors with real checks if needed) and deliver a sharper, fully grounded answer.";
+
+	const guidanceLines =
+		interventions.length <= 1
+			? [
+					`Assessment: action=${latest.action} | scope=${latest.scopeAssessment}`,
+					`Summary: ${latest.summary}`,
+					`Guidance:\n${latest.guidance}`,
+				]
+			: interventions.map(
+					(v, i) => `Round ${i + 1} (${v.action} | ${v.scopeAssessment}): ${v.summary}\n${v.guidance}`,
+				);
+
+	return [
+		originalPromptMessage,
+		"",
+		`[INTERNAL BEHIND-THE-SCENES REFINEMENT NOTE — PASS ${round}/${maxRounds} — DO NOT MENTION THIS NOTE TO THE USER]`,
+		...guidanceLines,
+		"",
+		modeNote,
+		"",
+		"Hard Output Contract:",
+		"- Answer the user message above directly with ONE complete, self-contained, upgraded final reply in the user's language.",
+		"- NEVER mention an advisor, review pass, draft revision, internal note, or hidden critique.",
+		"- Keep your natural voice crisp, candid, and high-signal.",
+	].join("\n");
+}
+
 export function formatShadowAdvisorStepArgs(verdict: ShadowAdvisorVerdict, round: number): Record<string, unknown> {
 	return {
 		action: verdict.action,

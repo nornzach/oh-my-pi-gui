@@ -95,6 +95,7 @@ export default defineConfig({
 				input: {
 					index: resolve(__dirname, "src/renderer/index.html"),
 					quickLauncher: resolve(__dirname, "src/renderer/quick-launcher.html"),
+					screenAsk: resolve(__dirname, "src/renderer/screen-ask.html"),
 				},
 				output: { manualChunks },
 			},

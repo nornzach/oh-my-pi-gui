@@ -12,7 +12,7 @@
  * fail the build immediately if they ever diverge.
  */
 
-export const BOT_HOST_APP_VERSION = "1.11.0";
+export const BOT_HOST_APP_VERSION = "1.12.0-rc.1";
 
 export const HOST_PROTOCOL_VERSION = "2";
 
@@ -35,6 +35,19 @@ export const HOST_CAPABILITIES = [
 	"channels",
 	"model-catalog-sync",
 	"autonomy-monitor",
+	"bot-compact",
+	"prompt-suggestions",
+	"bot-aside",
+	"bot-threads",
+	"bot-resource-locks",
+	"group-ownership",
+	"agent-waits",
+	"structured-precheck",
+	"safe-mode",
+	"mcp-server",
+	"vault-browser-bubble",
+	"cache-expiry-compaction",
+	"queue-controls",
 ] as const;
 
 export const REQUIRED_HOST_CAPABILITIES = [

@@ -84,6 +84,7 @@ export function ShortcutsSettingsPage() {
 	const [confirmingReset, setConfirmingReset] = useState(false);
 	const [resettingAll, setResettingAll] = useState(false);
 	const [toggleStatus, setToggleStatus] = useState<IpcWindowToggleStatus | null>(null);
+	const [screenAskStatus, setScreenAskStatus] = useState<IpcWindowToggleStatus | null>(null);
 
 	const label = (id: string) => {
 		const key = shortcutLabelKey(id);
@@ -121,22 +122,32 @@ export function ShortcutsSettingsPage() {
 		return () => window.removeEventListener("keydown", onKey, true);
 	}, [recording, effective]);
 
-	// The show/hide shortcut works system-wide, so another app may already hold it.
+	// System-wide shortcuts (window.toggle + screenAsk.capture) can be held by another app.
 	const toggleKeys = actionChords(shortcutEntry("window.toggle") ?? { id: "", defaults: [] }, effective).join();
-	// biome-ignore lint/correctness/useExhaustiveDependencies: re-read whenever the shortcut's keys change.
+	const screenAskKeys = actionChords(shortcutEntry("screenAsk.capture") ?? { id: "", defaults: [] }, effective).join();
+	// biome-ignore lint/correctness/useExhaustiveDependencies: re-read whenever either global shortcut's keys or enabled state change.
 	useEffect(() => {
-		const read = window.omp?.prefs?.windowToggleStatus;
-		if (typeof read !== "function") return;
+		const readToggle = window.omp?.prefs?.windowToggleStatus;
+		const readScreenAsk = window.omp?.prefs?.screenAskShortcutStatus;
 		let current = true;
-		read()
-			.then(status => {
-				if (current) setToggleStatus(status);
-			})
-			.catch(() => {});
+		if (typeof readToggle === "function") {
+			readToggle()
+				.then(status => {
+					if (current) setToggleStatus(status);
+				})
+				.catch(() => {});
+		}
+		if (typeof readScreenAsk === "function") {
+			readScreenAsk()
+				.then(status => {
+					if (current) setScreenAskStatus(status);
+				})
+				.catch(() => {});
+		}
 		return () => {
 			current = false;
 		};
-	}, [toggleKeys]);
+	}, [toggleKeys, screenAskKeys]);
 
 	const sections = useMemo(() => {
 		const q = query.trim().toLowerCase();
@@ -190,14 +201,15 @@ export function ShortcutsSettingsPage() {
 		// A turned-off shortcut still shows its chord, struck through, so turning it back on is predictable.
 		const keys = actionChords(entry, saved).join(" / ");
 		const active = recording?.id === entry.id ? recording : null;
-		const hint =
-			entry.id === "window.toggle"
-				? t("shortcuts.globalHint")
-				: entry.kind === "composer"
-					? t("shortcuts.composerHint")
-					: null;
-		const globalTaken =
-			entry.id === "window.toggle" && on && toggleStatus?.accelerator !== undefined && !toggleStatus.registered;
+		const isGlobalShortcut = entry.id === "window.toggle" || entry.id === "screenAsk.capture";
+		const hint = isGlobalShortcut
+			? t("shortcuts.globalHint")
+			: entry.kind === "composer"
+				? t("shortcuts.composerHint")
+				: null;
+		const globalStatus =
+			entry.id === "window.toggle" ? toggleStatus : entry.id === "screenAsk.capture" ? screenAskStatus : null;
+		const globalTaken = isGlobalShortcut && on && globalStatus?.accelerator !== undefined && !globalStatus.registered;
 		return (
 			<div className="px-3 py-2" key={entry.id}>
 				<div className="flex items-center gap-3">

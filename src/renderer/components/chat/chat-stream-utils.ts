@@ -37,6 +37,8 @@ export interface ConversationAnchor {
 	key: string;
 	rowIndex: number;
 	preview: string;
+	/** Optional first-line snippet of the assistant's reply following this turn. */
+	replyPreview?: string;
 	timestamp?: number | string;
 	entryId?: string;
 	label?: string;

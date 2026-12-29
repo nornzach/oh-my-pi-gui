@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useState } from "react";
-import type { MenuAction, MenuActionPayload, RunProgressState } from "../shared/ipc-types";
+import type { BotOpenTarget, MenuAction, MenuActionPayload, RunProgressState } from "../shared/ipc-types";
 import { nextLanguage } from "../shared/languages";
 import { AgentHoverCardLayer } from "./components/agents/AgentHoverCard";
 import { FloatingActivity } from "./components/chat/dock/WorkspaceDock";
@@ -212,7 +212,9 @@ const WorktreeCloseDialog = lazy(() =>
 
 interface LazyBotHostState {
 	restoreConnection: () => Promise<void>;
-	setActiveTarget: (target: { kind: "bot" | "group"; id: string } | null) => void;
+	loadSavedRemoteHosts: () => Promise<unknown>;
+	selectHostTarget: (hostKey: string, target?: BotOpenTarget | null) => Promise<void>;
+	setActiveTarget: (target: BotOpenTarget | null) => void;
 }
 
 interface LazyBotHostModule {
@@ -338,13 +340,35 @@ export function App() {
 		} else {
 			timeoutId = window.setTimeout(bootBots, 1200);
 		}
+		let openTargetSeq = 0;
 		const unsubscribeOpen = window.omp?.bots?.onOpenTarget?.(target => {
+			const seq = ++openTargetSeq;
+			const navTarget: BotOpenTarget = {
+				kind: target.kind,
+				id: target.id,
+				...(target.drawer ? { drawer: target.drawer } : {}),
+			};
 			useUiStore.getState().openBots();
 			void loadBotHostModule()
-				.then(mod => {
+				.then(async mod => {
+					if (cancelled || seq !== openTargetSeq) return;
 					const store = mod.useBotHostStore.getState();
-					store.setActiveTarget(target);
-					return store.restoreConnection();
+					if (target.hostMode) {
+						await store.restoreConnection();
+						if (cancelled || seq !== openTargetSeq) return;
+						if (target.hostMode === "local") {
+							await store.selectHostTarget("local", navTarget);
+						} else if (target.hostMode === "remote" && target.hostId) {
+							await store.loadSavedRemoteHosts();
+							if (cancelled || seq !== openTargetSeq) return;
+							await store.selectHostTarget(`remote:${target.hostId}`, navTarget);
+						} else {
+							store.setActiveTarget(navTarget);
+						}
+						return;
+					}
+					store.setActiveTarget(navTarget);
+					await store.restoreConnection();
 				})
 				.catch(() => undefined);
 		});
@@ -1042,6 +1066,68 @@ export function App() {
 				else ui.requestBrowserFind(command);
 				return;
 			}
+			if (action === "quick-prompt") {
+				const text = payload?.prompt?.trim() ?? "";
+				const images = Array.isArray(payload?.images) && payload.images.length > 0 ? payload.images : undefined;
+				if (!text && !images) return;
+				useUiStore.getState().returnToConversation();
+				const autoSubmit = payload?.autoSend === true;
+				const deliverToTab = (targetTabId: string) => {
+					let attempts = 0;
+					const tryDispatch = () => {
+						const hasComposerTextarea = document.querySelector(".omp-composer-box textarea") !== null;
+						if (hasComposerTextarea) {
+							window.dispatchEvent(
+								new CustomEvent("omp:fill-composer", {
+									detail: { text, ...(images ? { images } : {}), tabId: targetTabId, autoSubmit },
+								}),
+							);
+							return;
+						}
+						if (attempts < 12) {
+							attempts += 1;
+							requestAnimationFrame(tryDispatch);
+							return;
+						}
+						// Fallback: preserve the prompt directly in the tab's composer store if InputArea still hasn't mounted.
+						const composer = sessionRuntimeStore<ComposerStore>(targetTabId, "composer");
+						if (text) {
+							composer?.getState().setDraft(current => (current.trim() ? `${text}\n\n${current}` : text));
+						}
+						if (images && images.length > 0) {
+							const mapped = images.map(content => ({
+								content,
+								preview: `data:${content.mimeType};base64,${content.data}`,
+							}));
+							composer?.getState().setImages(current => [...current, ...mapped]);
+						}
+					};
+					requestAnimationFrame(tryDispatch);
+				};
+				const routeToActiveOrNewTab = () => {
+					const currentTabId = useTabsStore.getState().activeTabId;
+					if (currentTabId) {
+						deliverToTab(currentTabId);
+					} else {
+						void useTabsStore
+							.getState()
+							.openTab()
+							.then(openedId => {
+								if (openedId) deliverToTab(openedId);
+							});
+					}
+				};
+				if (useTabsStore.getState().reconciled) {
+					routeToActiveOrNewTab();
+				} else {
+					const unsubscribe = useTabsStore.subscribe(state => {
+						if (!state.reconciled) return;
+						unsubscribe();
+						routeToActiveOrNewTab();
+					});
+				}
+				return;
+			}
 			// While inside Bots, ignore Coding-only menu commands so Cmd+N / Export / Sidecar
 			// actions never silently mutate hidden Coding tabs behind the Bots workspace.
 			if (ui.botsOpen) {
@@ -1179,58 +1265,6 @@ export function App() {
 			}
 			if (action === "open-debug") {
 				ui.openDebug();
-				return;
-			}
-			if (action === "quick-prompt") {
-				const text = payload?.prompt?.trim();
-				if (!text) return;
-				useUiStore.getState().returnToConversation();
-				const autoSubmit = payload?.autoSend === true;
-				const deliverToTab = (targetTabId: string) => {
-					let attempts = 0;
-					const tryDispatch = () => {
-						const hasComposerTextarea = document.querySelector(".omp-composer-box textarea") !== null;
-						if (hasComposerTextarea) {
-							window.dispatchEvent(
-								new CustomEvent("omp:fill-composer", {
-									detail: { text, tabId: targetTabId, autoSubmit },
-								}),
-							);
-							return;
-						}
-						if (attempts < 12) {
-							attempts += 1;
-							requestAnimationFrame(tryDispatch);
-							return;
-						}
-						// Fallback: preserve the prompt directly in the tab's composer store if InputArea still hasn't mounted.
-						const composer = sessionRuntimeStore<ComposerStore>(targetTabId, "composer");
-						composer?.getState().setDraft(current => (current.trim() ? `${text}\n\n${current}` : text));
-					};
-					requestAnimationFrame(tryDispatch);
-				};
-				const routeToActiveOrNewTab = () => {
-					const currentTabId = useTabsStore.getState().activeTabId;
-					if (currentTabId) {
-						deliverToTab(currentTabId);
-					} else {
-						void useTabsStore
-							.getState()
-							.openTab()
-							.then(openedId => {
-								if (openedId) deliverToTab(openedId);
-							});
-					}
-				};
-				if (useTabsStore.getState().reconciled) {
-					routeToActiveOrNewTab();
-				} else {
-					const unsubscribe = useTabsStore.subscribe(state => {
-						if (!state.reconciled) return;
-						unsubscribe();
-						routeToActiveOrNewTab();
-					});
-				}
 				return;
 			}
 			// Menu commands below read or mutate the selected sidecar. Ignore the

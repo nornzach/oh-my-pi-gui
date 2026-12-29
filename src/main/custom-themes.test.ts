@@ -99,7 +99,17 @@ test("an edited theme replaces its own file, and only a file in the folder is wr
 	try {
 		await fs.writeFile(path.join(dir, "mine.json"), '{ "name": "Old" }');
 		expect(await saveCustomTheme(dir, { fileName: "mine.json", theme: { name: "New" } })).toBe("mine.json");
-		expect(JSON.parse(await fs.readFile(path.join(dir, "mine.json"), "utf8"))).toEqual({ name: "New" });
+		const savedEnvelope = JSON.parse(await fs.readFile(path.join(dir, "mine.json"), "utf8")) as {
+			schemaVersion?: number;
+			updatedAt?: number;
+			data?: unknown;
+		};
+		expect(savedEnvelope.schemaVersion).toBe(1);
+		expect(typeof savedEnvelope.updatedAt).toBe("number");
+		expect(savedEnvelope.data).toEqual({ name: "New" });
+		expect((await readCustomThemes(dir)).files.find(file => file.fileName === "mine.json")?.data).toEqual({
+			name: "New",
+		});
 
 		for (const fileName of ["../escape.json", "sub/mine.json", "sub\\mine.json", ".json", "mine.txt"]) {
 			await expect(saveCustomTheme(dir, { fileName, theme: {} })).rejects.toThrow("Not a theme file name");
@@ -143,6 +153,68 @@ test("stopping the watcher before ready resolves cleanly without firing callback
 		await fs.writeFile(path.join(dir, "late.json"), '{"extends":"dark"}');
 		await new Promise(resolve => setTimeout(resolve, 350));
 		expect(calls).toBe(0);
+	} finally {
+		await fs.rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("preserves newer schemaVersion: 99 theme files untouched and routes v1 edits to .v1.json sidecar (M9)", async () => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-themes-m9-"));
+	try {
+		const primaryPath = path.join(dir, "aurora.json");
+		const sidecarPath = path.join(dir, "aurora.v1.json");
+		const futureEnvelope = `${JSON.stringify(
+			{
+				schemaVersion: 99,
+				updatedAt: 1_900_000_000_000,
+				data: { name: "Aurora Future", extends: "dark", futureLayer: true },
+			},
+			null,
+			2,
+		)}\n`;
+		await fs.writeFile(primaryPath, futureEnvelope, "utf8");
+
+		// Reading an unseen future theme reports newer-schema error without modifying or renaming the file.
+		const before = await readCustomThemes(dir);
+		expect(before.files).toHaveLength(1);
+		expect(before.files[0]?.error).toMatch(/schema version/i);
+		expect(await fs.readFile(primaryPath, "utf8")).toBe(futureEnvelope);
+
+		// Saving from v1 preserves the future primary byte-for-byte and writes to aurora.v1.json + .last-good.
+		expect(
+			await saveCustomTheme(dir, { fileName: "aurora.json", theme: { name: "Aurora v1", extends: "nord" } }),
+		).toBe("aurora.json");
+		expect(await fs.readFile(primaryPath, "utf8")).toBe(futureEnvelope);
+		expect(await fs.stat(sidecarPath)).toBeTruthy();
+		expect(await fs.stat(`${sidecarPath}.last-good`)).toBeTruthy();
+		expect((await fs.readdir(dir)).some(name => name.includes(".corrupt"))).toBe(false);
+
+		// readCustomThemes transparently returns the v1 sidecar data under aurora.json without duplicating aurora.v1.json.
+		const after = await readCustomThemes(dir);
+		expect(after.files).toHaveLength(1);
+		expect(after.files[0]).toEqual({
+			id: "aurora",
+			fileName: "aurora.json",
+			data: { name: "Aurora v1", extends: "nord" },
+		});
+	} finally {
+		await fs.rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("recovers a saved custom theme automatically from .last-good when primary JSON is corrupted (M9)", async () => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-themes-recover-"));
+	try {
+		const theme = { name: "Forest", extends: "dark", tokens: { accent: "#22c55e" } };
+		const fileName = await saveCustomTheme(dir, { theme });
+		expect(fileName).toBe("forest.json");
+		expect(await fs.stat(path.join(dir, "forest.json.last-good"))).toBeTruthy();
+
+		// Simulate truncated crash write on the primary theme file.
+		await fs.writeFile(path.join(dir, "forest.json"), "{ corrupted", "utf8");
+
+		const { files } = await readCustomThemes(dir);
+		expect(files).toEqual([{ id: "forest", fileName: "forest.json", data: theme }]);
 	} finally {
 		await fs.rm(dir, { recursive: true, force: true });
 	}

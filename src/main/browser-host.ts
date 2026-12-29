@@ -33,7 +33,7 @@
  */
 import {
 	app,
-	type BrowserWindow,
+	BrowserWindow,
 	type ContextMenuParams,
 	clipboard,
 	Menu,
@@ -46,6 +46,13 @@ import {
 	WebContentsView,
 	webContents,
 } from "electron";
+import {
+	BrowserSecretProtectionBubble,
+	buildZeroPlaintextFillScript,
+	normalizeVaultOrigin,
+	parseBrowserPageRef,
+} from "../shared/bot-core/browser-secret-bubble";
+import { redactBotSecrets, redactBotSecretsDeep } from "../shared/bot-core/secrets";
 import { chromeUserAgent, isPageUrl, normalizeAddress } from "../shared/browser-address";
 import {
 	IPC_EVENTS,
@@ -54,7 +61,13 @@ import {
 	type IpcBrowserPage,
 	type IpcBrowserState,
 } from "../shared/ipc-types";
-import type { RpcBrowserHostInfo } from "../shared/rpc-types";
+import type {
+	RpcBrowserHostInfo,
+	RpcCommand,
+	RpcResponse,
+	SidecarStatus,
+	SidecarStatusPayload,
+} from "../shared/rpc-types";
 import { type PageKeyCommand, pageKeyCommand } from "./browser-keys";
 import {
 	DISCARDED_TABS_PROTOCOL_VERSION,
@@ -96,6 +109,24 @@ export interface BrowserRect {
 	y: number;
 	width: number;
 	height: number;
+}
+
+export interface BrowserExternalSidecarRpcClient {
+	command(cmd: RpcCommand, timeoutMs?: number): Promise<RpcResponse>;
+}
+
+export interface BrowserExternalSidecar {
+	readonly status?: SidecarStatus;
+	readonly rpcClient: BrowserExternalSidecarRpcClient | null;
+	on(event: "status", listener: (payload: SidecarStatusPayload) => void): unknown;
+	off(event: "status", listener: (payload: SidecarStatusPayload) => void): unknown;
+}
+
+export interface AttachExternalSidecarOptions {
+	/** Optional stable tab/relay key (auto-generated when omitted). */
+	tabId?: string;
+	/** Optional BrowserWindow (or lazy resolver) to host WebContentsViews; defaults to a shared hidden host window. */
+	win?: BrowserWindow | (() => BrowserWindow | null | undefined);
 }
 
 let browserSessionInstance: Session | null = null;
@@ -144,6 +175,11 @@ interface BrowserPage {
 	/** The latest find request; results of older ones are stale. */
 	findRequest?: number;
 	find?: { active: number; matches: number };
+	/** Pathname & hash captured when secret protection mode was entered (for SPA navigation release). */
+	protectedPathname?: string;
+	protectedHash?: string;
+	/** Monotonic counter invalidating stale async visible-text echo scans across navigations. */
+	secretNavSeq: number;
 }
 
 function emptyState(tabId: string): IpcBrowserState {
@@ -195,6 +231,8 @@ class TabBrowser {
 	#disposed = false;
 	/** Covers the corner pixel parked pages show through; present while any page is parked. */
 	#cover: View | null = null;
+	/** Zero-plaintext login secret protection bubble (M11). */
+	readonly #secretBubble = new BrowserSecretProtectionBubble();
 	/** Parked pages follow the window's corner. */
 	readonly #onWindowResize = (): void => this.#layout();
 	readonly #onWindowShown = (): void => {
@@ -202,6 +240,7 @@ class TabBrowser {
 	};
 
 	readonly #appChords: () => ReadonlySet<string>;
+	#canReconnect: (() => boolean) | null = null;
 
 	constructor(tabId: string, win: BrowserWindow, appChords: () => ReadonlySet<string>) {
 		this.tabId = tabId;
@@ -217,10 +256,12 @@ class TabBrowser {
 		for (const page of this.#pages.values()) {
 			const contents = page.view.webContents;
 			if (contents.isDestroyed()) continue;
+			const url = this.#scrubPageUrl(page.id, contents.getURL());
+			const rawTitle = contents.getTitle();
 			pages.push({
 				pageId: page.id,
-				url: contents.getURL(),
-				title: contents.getTitle(),
+				url,
+				title: rawTitle ? redactBotSecrets(rawTitle) : "",
 				loading: contents.isLoading(),
 				canGoBack: contents.navigationHistory.canGoBack(),
 				canGoForward: contents.navigationHistory.canGoForward(),
@@ -312,6 +353,81 @@ class TabBrowser {
 		return this.#pages.get(contents.id)?.view.webContents === contents;
 	}
 
+	hasPage(pageId: number): boolean {
+		const page = this.#pages.get(pageId);
+		return Boolean(page && !page.view.webContents.isDestroyed());
+	}
+
+	isPageProtected(pageId: number): boolean {
+		return this.#secretBubble.isProtected(pageId);
+	}
+
+	/**
+	 * Host-side zero-plaintext vault secret injection (M11):
+	 * - Reads the live page URL directly from Electron Main's `WebContents`.
+	 * - Calls `resolveSecret(currentUrl)` to enforce strict origin eTLD+1 matching BEFORE decrypting.
+	 * - Enters the Secret Protection Bubble BEFORE executing the DOM fill script.
+	 * - Executes directly via `webContents.executeJavaScript(...)` (NEVER over CDP) and NEVER returns plaintext.
+	 */
+	async fillSecretOnPage(params: {
+		pageId: number;
+		selector: string;
+		resolveSecret: (currentUrl: string) => Promise<{ value: string; origin: string; keyName: string }>;
+	}): Promise<{ ok: boolean; protected: boolean; origin: string }> {
+		const page = this.#pages.get(params.pageId);
+		if (!page || page.view.webContents.isDestroyed()) {
+			throw new Error(`No active browser page with id: ${params.pageId}`);
+		}
+		const contents = page.view.webContents;
+		const currentUrl = contents.getURL();
+		const resolved = await params.resolveSecret(currentUrl);
+		if (contents.isDestroyed()) {
+			throw new Error(`Browser page ${params.pageId} was closed before secret injection.`);
+		}
+		const postResolveUrl = contents.getURL();
+		if (normalizeVaultOrigin(postResolveUrl) !== resolved.origin) {
+			throw new Error("Page navigated to a different origin before secret injection.");
+		}
+		const wasAlreadyProtected = this.#secretBubble.isProtected(page.id);
+		this.#secretBubble.enter(page.id, {
+			keyName: resolved.keyName,
+			origin: resolved.origin,
+			secretValues: [resolved.value],
+		});
+		let filled = false;
+		try {
+			const script = buildZeroPlaintextFillScript(params.selector, resolved.value, resolved.origin);
+			const rawResult = (await contents.executeJavaScript(script, true)) as
+				| { ok?: boolean; error?: string }
+				| null
+				| undefined;
+			if (rawResult?.ok !== true) {
+				const reason =
+					typeof rawResult?.error === "string" && rawResult.error.trim()
+						? rawResult.error.trim()
+						: "Target input element not found for selector.";
+				throw new Error(redactBotSecrets(reason));
+			}
+			filled = true;
+			try {
+				const parsed = new URL(postResolveUrl);
+				page.protectedPathname = parsed.pathname;
+				page.protectedHash = parsed.hash;
+			} catch {
+				page.protectedPathname = undefined;
+				page.protectedHash = undefined;
+			}
+			return { ok: true, protected: true, origin: resolved.origin };
+		} catch (error) {
+			if (!filled && !wasAlreadyProtected) {
+				this.#secretBubble.clearPage(page.id);
+				page.protectedPathname = undefined;
+				page.protectedHash = undefined;
+			}
+			throw new Error(redactBotSecrets(errorText(error)));
+		}
+	}
+
 	/** The panel shows one of this tab's pages. */
 	get showing(): boolean {
 		return this.#viewport !== null && this.#activePageId !== null;
@@ -334,6 +450,7 @@ class TabBrowser {
 	async capture(): Promise<string | null> {
 		const page = this.#activePageId === null ? undefined : this.#pages.get(this.#activePageId);
 		if (!page || page.view.webContents.isDestroyed()) return null;
+		if (this.#secretBubble.isProtected(page.id)) return null;
 		const image = await page.view.webContents.capturePage();
 		if (image.isEmpty()) return null;
 		return `data:image/jpeg;base64,${image.toJPEG(CAPTURE_JPEG_QUALITY).toString("base64")}`;
@@ -342,8 +459,9 @@ class TabBrowser {
 	// ── relay link ───────────────────────────────────────────────────────────
 
 	/** Dial the tab sidecar's relay (a restarted sidecar serves a new one). */
-	link(extensionUrl: string): void {
+	link(extensionUrl: string, canReconnect?: () => boolean): void {
 		if (this.#disposed) return;
+		this.#canReconnect = canReconnect ?? null;
 		if (this.#extensionUrl === extensionUrl && this.#socket) return;
 		this.#dropSocket();
 		this.#extensionUrl = extensionUrl;
@@ -354,6 +472,7 @@ class TabBrowser {
 	/** The sidecar stopped serving: hang up and release every page's debugger. Pages stay. */
 	unlink(): void {
 		this.#extensionUrl = null;
+		this.#canReconnect = null;
 		if (this.#reconnect) clearTimeout(this.#reconnect);
 		this.#reconnect = null;
 		this.#dropSocket();
@@ -361,6 +480,7 @@ class TabBrowser {
 
 	dispose(): void {
 		this.#disposed = true;
+		this.#secretBubble.dispose();
 		this.unlink();
 		for (const page of [...this.#pages.values()]) this.#closePage(page.id);
 		if (!this.win.isDestroyed()) {
@@ -407,10 +527,12 @@ class TabBrowser {
 
 	#scheduleReconnect(): void {
 		if (this.#disposed || !this.#extensionUrl || this.#reconnect) return;
+		if (this.#canReconnect && !this.#canReconnect()) return;
 		const delay = this.#reconnectDelay;
 		this.#reconnectDelay = Math.min(delay * 2, RECONNECT_MAX_MS);
 		this.#reconnect = setTimeout(() => {
 			this.#reconnect = null;
+			if (this.#canReconnect && !this.#canReconnect()) return;
 			this.#connect();
 		}, delay);
 	}
@@ -428,6 +550,9 @@ class TabBrowser {
 		this.#ping = null;
 		if (socket && socket.readyState !== WebSocket.CLOSED && socket.readyState !== WebSocket.CLOSING) socket.close();
 		for (const page of this.#pages.values()) {
+			this.#secretBubble.clearPage(page.id);
+			page.protectedPathname = undefined;
+			page.protectedHash = undefined;
 			// The relay's groups end with its connection, and the agent's work with them.
 			page.driven = false;
 			page.activeUntil = 0;
@@ -487,6 +612,11 @@ class TabBrowser {
 			case "send": {
 				const page = this.#requirePage(request.tabId);
 				if (!page.attached) throw new Error(`Debugger is not attached to tab ${request.tabId}`);
+				if (this.#secretBubble.isBlockedCdpMethod(page.id, request.method)) {
+					throw new Error(
+						`Secret protection mode is active on tab ${page.id}; "${request.method}" is blocked until login navigation completes.`,
+					);
+				}
 				// The relay's client sends to every page; only one the agent drives is worked in.
 				if (page.driven) this.#agentWorks(page);
 				// Bringing a page to the front focuses it, pulling keyboard focus out
@@ -647,13 +777,25 @@ class TabBrowser {
 		this.#changed();
 	}
 
+	#scrubPageUrl(pageId: number, rawUrl: string): string {
+		if (!rawUrl) return rawUrl;
+		const scrubbed = this.#secretBubble.isProtected(pageId)
+			? this.#secretBubble.scrubUrlIfNeeded(pageId, rawUrl).scrubbedUrl
+			: rawUrl;
+		return redactBotSecrets(scrubbed);
+	}
+
 	#snapshot(page: BrowserPage): RelayTabSnapshot {
 		const contents = page.view.webContents;
 		const destroyed = contents.isDestroyed();
+		const rawUrl = destroyed ? "" : contents.getURL();
+		const url = destroyed ? "" : this.#scrubPageUrl(page.id, rawUrl);
+		const rawTitle = destroyed ? "" : contents.getTitle();
+		const title = rawTitle ? redactBotSecrets(rawTitle) : "";
 		return {
 			tabId: page.id,
-			url: destroyed ? "" : contents.getURL(),
-			title: destroyed ? "" : contents.getTitle(),
+			url,
+			title,
 			active: page.id === this.#activePageId,
 			discarded: false,
 			windowId: this.win.isDestroyed() ? -1 : this.win.id,
@@ -708,6 +850,7 @@ class TabBrowser {
 			throttled: contents.getBackgroundThrottling(),
 			blind: false,
 			focusEmulation: new Set(),
+			secretNavSeq: 0,
 		};
 		this.#pages.set(page.id, page);
 		this.#wirePage(page);
@@ -720,6 +863,83 @@ class TabBrowser {
 		return page;
 	}
 
+	async #waitForDomReadyIfLoading(contents: WebContents): Promise<void> {
+		if (contents.isDestroyed() || !contents.isLoading()) return;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		let settled = false;
+		const done = (): void => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			contents.off("dom-ready", done);
+			contents.off("did-stop-loading", done);
+			contents.off("destroyed", done);
+			resolve();
+		};
+		const timer = setTimeout(done, 2_000);
+		timer.unref?.();
+		contents.once("dom-ready", done);
+		contents.once("did-stop-loading", done);
+		contents.once("destroyed", done);
+		await promise;
+	}
+
+	async #checkVisibleTextSecretEcho(page: BrowserPage): Promise<boolean> {
+		const contents = page.view.webContents;
+		if (contents.isDestroyed()) return false;
+		const visibleText = await contents.executeJavaScript('document.body?.innerText?.slice(0, 8192) ?? ""', false);
+		if (typeof visibleText !== "string" || visibleText.length === 0) return false;
+		const scrubbed = redactBotSecrets(visibleText);
+		if (scrubbed !== visibleText) {
+			console.warn(
+				`[browser-host] keeping secret protection active on tab ${page.id}: secret echoed in visible page text (${scrubbed.slice(0, 200)})`,
+			);
+			return true;
+		}
+		return false;
+	}
+
+	async #maybeReleaseProtectionAfterNavigation(
+		page: BrowserPage,
+		navUrl: string,
+		navSeq: number,
+		expectedEnteredAt: number | undefined,
+		waitForDomReady: boolean,
+	): Promise<void> {
+		const contents = page.view.webContents;
+		try {
+			if (waitForDomReady) await this.#waitForDomReadyIfLoading(contents);
+			if (contents.isDestroyed() || this.#pages.get(page.id) !== page) return;
+			if (page.secretNavSeq !== navSeq) return;
+			const current = this.#secretBubble.getProtection(page.id);
+			if (!current || (expectedEnteredAt !== undefined && current.enteredAt !== expectedEnteredAt)) return;
+			const echoed = await this.#checkVisibleTextSecretEcho(page);
+			if (contents.isDestroyed() || this.#pages.get(page.id) !== page) return;
+			if (page.secretNavSeq !== navSeq) return;
+			const stillCurrent = this.#secretBubble.getProtection(page.id);
+			if (!stillCurrent || (expectedEnteredAt !== undefined && stillCurrent.enteredAt !== expectedEnteredAt)) return;
+			const effectiveUrl = contents.getURL() || navUrl;
+			if (echoed) {
+				try {
+					const parsed = new URL(effectiveUrl);
+					page.protectedPathname = parsed.pathname;
+					page.protectedHash = parsed.hash;
+				} catch {
+					page.protectedPathname = undefined;
+					page.protectedHash = undefined;
+				}
+				this.#pageUpdated(page);
+				return;
+			}
+			page.protectedPathname = undefined;
+			page.protectedHash = undefined;
+			this.#secretBubble.onDidNavigate(page.id, effectiveUrl);
+			this.#pageUpdated(page);
+		} catch {
+			// Fail-closed: keep protection active if the visible-text echo scan throws.
+		}
+	}
+
 	#wirePage(page: BrowserPage): void {
 		const contents = page.view.webContents;
 		contents.on("did-start-loading", () => {
@@ -727,19 +947,79 @@ class TabBrowser {
 			this.#changed();
 		});
 		contents.on("did-stop-loading", () => this.#changed());
-		contents.on("did-navigate", () => {
+		contents.on("did-navigate", (_event, url) => {
 			// A new document: the old matches are gone.
 			page.find = undefined;
 			page.findRequest = undefined;
+			const navUrl = url || contents.getURL();
+			if (!this.#secretBubble.isProtected(page.id)) {
+				page.protectedPathname = undefined;
+				page.protectedHash = undefined;
+				this.#pageUpdated(page);
+				return;
+			}
+			const navSeq = ++page.secretNavSeq;
+			const enteredAt = this.#secretBubble.getProtection(page.id)?.enteredAt;
 			this.#pageUpdated(page);
+			void this.#maybeReleaseProtectionAfterNavigation(page, navUrl, navSeq, enteredAt, true);
 		});
 		contents.on("found-in-page", (_event, result) => {
 			if (result.requestId !== page.findRequest) return;
 			page.find = { active: Math.max(0, result.activeMatchOrdinal), matches: result.matches };
 			this.#changed();
 		});
-		contents.on("did-navigate-in-page", (_event, _url, isMainFrame) => {
-			if (isMainFrame) this.#pageUpdated(page);
+		contents.on("did-navigate-in-page", (_event, url, isMainFrame) => {
+			if (!isMainFrame) return;
+			if (this.#secretBubble.isProtected(page.id)) {
+				const nextUrl = url || contents.getURL();
+				const protection = this.#secretBubble.getProtection(page.id);
+				const nextOrigin = normalizeVaultOrigin(nextUrl);
+				if (protection && nextOrigin !== protection.origin) {
+					const navSeq = ++page.secretNavSeq;
+					this.#pageUpdated(page);
+					void this.#maybeReleaseProtectionAfterNavigation(page, nextUrl, navSeq, protection.enteredAt, false);
+					return;
+				}
+				let pathnameChanged = false;
+				let hashChanged = false;
+				try {
+					const parsed = new URL(nextUrl);
+					pathnameChanged = page.protectedPathname !== undefined && parsed.pathname !== page.protectedPathname;
+					hashChanged =
+						page.protectedHash !== undefined &&
+						parsed.hash !== page.protectedHash &&
+						(page.protectedHash.startsWith("#/") || parsed.hash.startsWith("#/"));
+				} catch {
+					// keep protected on malformed URL
+				}
+				if (pathnameChanged || hashChanged) {
+					const navSeq = ++page.secretNavSeq;
+					const enteredAt = protection?.enteredAt;
+					this.#pageUpdated(page);
+					void contents
+						.executeJavaScript(
+							`(() => {
+								const inputs = document.querySelectorAll('input[type="password"]');
+								for (const el of inputs) {
+									if (el instanceof HTMLInputElement && el.value && el.value.length > 0) return true;
+								}
+								return false;
+							})()`,
+							false,
+						)
+						.then(hasFilledPassword => {
+							if (contents.isDestroyed() || this.#pages.get(page.id) !== page) return;
+							if (page.secretNavSeq !== navSeq) return;
+							if (!this.#secretBubble.isProtected(page.id)) return;
+							if (hasFilledPassword === false) {
+								void this.#maybeReleaseProtectionAfterNavigation(page, nextUrl, navSeq, enteredAt, false);
+							}
+						})
+						.catch(() => {});
+					return;
+				}
+			}
+			this.#pageUpdated(page);
 		});
 		contents.on("page-title-updated", () => this.#pageUpdated(page));
 		contents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
@@ -784,12 +1064,16 @@ class TabBrowser {
 		});
 		contents.debugger.on("message", (_event, method, params, sessionId) => {
 			if (!page.attached) return;
+			if (this.#secretBubble.isBlockedCdpEvent(page.id, method)) return;
+			const safeParams = this.#secretBubble.isRetainingRedaction(page.id)
+				? (redactBotSecretsDeep(params) as Record<string, unknown> | undefined)
+				: (params as Record<string, unknown> | undefined);
 			this.#post({
 				t: "cdpEvent",
 				tabId: page.id,
 				...(sessionId ? { sessionId } : {}),
 				method,
-				params: params as Record<string, unknown> | undefined,
+				params: safeParams,
 			});
 		});
 		contents.debugger.on("detach", (_event, reason) => this.#debuggerDetached(page, reason));
@@ -861,6 +1145,9 @@ class TabBrowser {
 	#forget(page: BrowserPage): void {
 		if (this.#pages.get(page.id) !== page) return;
 		this.#pages.delete(page.id);
+		this.#secretBubble.clearPage(page.id);
+		page.protectedPathname = undefined;
+		page.protectedHash = undefined;
 		if (page.idleTimer) clearTimeout(page.idleTimer);
 		page.idleTimer = null;
 		if (!this.win.isDestroyed()) this.win.contentView.removeChildView(page.view);
@@ -1065,16 +1352,76 @@ class TabBrowser {
 /** Every tab's built-in browser. */
 export class BrowserHost {
 	#tabs = new Map<string, TabBrowser>();
-	#clients = new Map<string, NonNullable<SidecarManager["rpcClient"]>>();
+	#clients = new Map<string, BrowserExternalSidecarRpcClient>();
 	/** Chords the app keymap dispatches (the renderer reports them; prefs can remap). */
 	#appChords: ReadonlySet<string> = new Set();
 	/** Bumped whenever a tab's sidecar comes up or goes down, so a stale link attempt drops its result. */
 	#linkGeneration = new Map<string, number>();
+	#externalSeq = 0;
+	#externalHostWin: BrowserWindow | null = null;
+	#externalDetachHandlers = new Set<() => void>();
 
 	/** The tab's sidecar is serving: have it host a relay for this tab's pages, then dial in. */
 	async link(tab: { tabId: string; win: BrowserWindow; sidecar: SidecarManager }): Promise<void> {
-		const generation = this.#bump(tab.tabId);
-		const client = tab.sidecar.rpcClient;
+		await this.#linkClient(tab.tabId, tab.win, tab.sidecar.rpcClient);
+	}
+
+	/**
+	 * Wire an external sidecar (e.g. a LocalBotRuntime bot sidecar) directly into
+	 * BrowserHost so the bot can open built-in browser pages and invoke `browser_fill_secret`
+	 * end-to-end. Returns an idempotent detach callback that unsubscribes and releases resources.
+	 */
+	attachExternalSidecar(sidecar: BrowserExternalSidecar, options?: AttachExternalSidecarOptions): () => void {
+		const tabId = options?.tabId?.trim() || `external-sidecar-${++this.#externalSeq}`;
+		let detached = false;
+
+		const linkNow = (): void => {
+			if (detached) return;
+			const client = sidecar.rpcClient;
+			if (!client) return;
+			const win = this.#resolveExternalWindow(options?.win);
+			if (!win || win.isDestroyed()) return;
+			void this.#linkClient(tabId, win, client, () => {
+				if (detached || !sidecar.rpcClient) {
+					detach();
+					return false;
+				}
+				return true;
+			});
+		};
+
+		const onStatus = (payload: SidecarStatusPayload): void => {
+			if (detached) return;
+			if (payload.status === "ready") {
+				linkNow();
+			} else {
+				this.unlink(tabId);
+			}
+		};
+
+		const detach = (): void => {
+			if (detached) return;
+			detached = true;
+			this.#externalDetachHandlers.delete(detach);
+			sidecar.off("status", onStatus);
+			this.release(tabId);
+		};
+
+		this.#externalDetachHandlers.add(detach);
+		sidecar.on("status", onStatus);
+		if (sidecar.status === "ready" && sidecar.rpcClient) {
+			linkNow();
+		}
+		return detach;
+	}
+
+	async #linkClient(
+		tabId: string,
+		win: BrowserWindow,
+		client: BrowserExternalSidecarRpcClient | null,
+		canReconnect?: () => boolean,
+	): Promise<void> {
+		const generation = this.#bump(tabId);
 		if (!client) return;
 		let info: RpcBrowserHostInfo;
 		try {
@@ -1085,9 +1432,33 @@ export class BrowserHost {
 		} catch {
 			return;
 		}
-		if (this.#linkGeneration.get(tab.tabId) !== generation || tab.win.isDestroyed()) return;
-		this.#clients.set(tab.tabId, client);
-		this.#ensure(tab.tabId, tab.win).link(info.extensionUrl);
+		if (this.#linkGeneration.get(tabId) !== generation || win.isDestroyed()) return;
+		this.#clients.set(tabId, client);
+		this.#ensure(tabId, win).link(info.extensionUrl, canReconnect);
+	}
+
+	#resolveExternalWindow(provider?: BrowserWindow | (() => BrowserWindow | null | undefined)): BrowserWindow {
+		const provided = typeof provider === "function" ? provider() : provider;
+		if (provided && !provided.isDestroyed()) return provided;
+		if (this.#externalHostWin && !this.#externalHostWin.isDestroyed()) return this.#externalHostWin;
+		const hostWin = new BrowserWindow({
+			show: false,
+			width: DESKTOP_PAGE_SIZE.width,
+			height: DESKTOP_PAGE_SIZE.height,
+			skipTaskbar: true,
+			focusable: false,
+			backgroundColor: "#ffffff",
+			webPreferences: {
+				sandbox: true,
+				contextIsolation: true,
+				nodeIntegration: false,
+			},
+		});
+		hostWin.on("closed", () => {
+			if (this.#externalHostWin === hostWin) this.#externalHostWin = null;
+		});
+		this.#externalHostWin = hostWin;
+		return hostWin;
 	}
 
 	/** The tab's sidecar stopped (restart, crash, exit). Its pages stay open for the next one. */
@@ -1174,14 +1545,92 @@ export class BrowserHost {
 		return (await this.#tabs.get(tabId)?.capture()) ?? null;
 	}
 
+	isPageProtected(pageId: number): boolean {
+		for (const tab of this.#tabs.values()) {
+			if (tab.hasPage(pageId)) return tab.isPageProtected(pageId);
+		}
+		return false;
+	}
+
+	async fillSecretOnPage(params: {
+		pageId?: number | string;
+		selector: string;
+		resolveSecret: (currentUrl: string) => Promise<{ value: string; origin: string; keyName: string }>;
+	}): Promise<{ ok: boolean; protected: boolean; origin: string }> {
+		const parsed = parseBrowserPageRef(params.pageId === undefined ? "active" : params.pageId);
+		if (!parsed || parsed.kind === "target") {
+			throw new Error(
+				`Unsupported browser page_id "${redactBotSecrets(String(params.pageId ?? ""))}". Built-in Electron browser expects a page ID like "PAGE1.<id>", a numeric page ID, or "active".`,
+			);
+		}
+		if (parsed.kind === "numeric") {
+			for (const tab of this.#tabs.values()) {
+				if (tab.hasPage(parsed.pageId)) {
+					return await tab.fillSecretOnPage({
+						pageId: parsed.pageId,
+						selector: params.selector,
+						resolveSecret: params.resolveSecret,
+					});
+				}
+			}
+			throw new Error(`No open built-in browser page found with id ${parsed.pageId}.`);
+		}
+		const activeEntries: Array<{ tab: TabBrowser; pageId: number; isBotSidecar: boolean }> = [];
+		for (const tab of this.#tabs.values()) {
+			const activeId = tab.state.activePageId;
+			if (activeId !== null && tab.hasPage(activeId)) {
+				activeEntries.push({
+					tab,
+					pageId: activeId,
+					isBotSidecar: tab.tabId.startsWith("bot-sidecar-"),
+				});
+			}
+		}
+		if (activeEntries.length === 0) {
+			throw new Error("No open built-in browser page is available for secret injection.");
+		}
+		if (activeEntries.length === 1) {
+			const only = activeEntries[0]!;
+			return await only.tab.fillSecretOnPage({
+				pageId: only.pageId,
+				selector: params.selector,
+				resolveSecret: params.resolveSecret,
+			});
+		}
+		const botSidecarEntries = activeEntries.filter(entry => entry.isBotSidecar);
+		if (botSidecarEntries.length === 1) {
+			const onlyBot = botSidecarEntries[0]!;
+			return await onlyBot.tab.fillSecretOnPage({
+				pageId: onlyBot.pageId,
+				selector: params.selector,
+				resolveSecret: params.resolveSecret,
+			});
+		}
+		const available = activeEntries.map(entry => `PAGE1.${entry.pageId} (${entry.pageId})`).join(", ");
+		throw new Error(
+			`Multiple built-in browser pages are active (${available}). Pass an explicit page_id such as "PAGE1.${activeEntries[0]!.pageId}" or "${activeEntries[0]!.pageId}".`,
+		);
+	}
+
 	disposeAll(): void {
+		for (const detach of [...this.#externalDetachHandlers]) detach();
+		this.#externalDetachHandlers.clear();
 		for (const tabId of [...this.#tabs.keys()]) this.release(tabId);
+		if (this.#externalHostWin && !this.#externalHostWin.isDestroyed()) {
+			this.#externalHostWin.destroy();
+		}
+		this.#externalHostWin = null;
 		this.#clients.clear();
 		this.#linkGeneration.clear();
 	}
 
 	#ensure(tabId: string, win: BrowserWindow): TabBrowser {
 		let tab = this.#tabs.get(tabId);
+		if (tab?.win.isDestroyed()) {
+			tab.dispose();
+			this.#tabs.delete(tabId);
+			tab = undefined;
+		}
 		if (!tab) {
 			tab = new TabBrowser(tabId, win, () => this.#appChords);
 			this.#tabs.set(tabId, tab);

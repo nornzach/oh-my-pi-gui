@@ -38,6 +38,7 @@ import {
 	parseExecutionModeArg,
 	parseRelativeOrIsoSince,
 	STATIC_TEAM_RULES,
+	shouldIncludeBriefingExcerpts,
 	wrapRoutinePrompt,
 } from "./team-tools";
 
@@ -779,5 +780,72 @@ You are not a passive Q&A utility or a template-filling report generator. You ar
 		expect(parseRelativeOrIsoSince("2026-12-20T00:00:00.000Z", now)).toBe(Date.parse("2026-12-20T00:00:00.000Z"));
 		expect(parseRelativeOrIsoSince("not-valid", now)).toBeUndefined();
 		expect(parseRelativeOrIsoSince(undefined, now)).toBeUndefined();
+	});
+
+	it("calibrates DM situational-brief with grounding-rule and gates briefing excerpts by prompt intent", () => {
+		expect(shouldIncludeBriefingExcerpts("你弄一下吧", "dm")).toBe(false);
+		expect(shouldIncludeBriefingExcerpts("可以了?", "dm")).toBe(false);
+		expect(shouldIncludeBriefingExcerpts("DeepSeek VPN 配置好了吗", "dm")).toBe(false);
+		expect(shouldIncludeBriefingExcerpts("早上简报说了什么", "dm")).toBe(true);
+		expect(shouldIncludeBriefingExcerpts("Status check", "dm")).toBe(true);
+		expect(shouldIncludeBriefingExcerpts("巡检报告有异常吗", "dm")).toBe(true);
+		expect(shouldIncludeBriefingExcerpts("anything", "routine")).toBe(true);
+
+		const briefings = [1, 2, 3, 4].map(i => ({
+			id: `brief-${i}0000000`,
+			tier: "digest",
+			title: `Morning Report ${i}`,
+			summary: `Summary ${i}`,
+			bodyMd: `Long raw body excerpt ${i} about unrelated ClickHouse patrol.`,
+		}));
+
+		const dmBrief = buildSituationalBrief({
+			now: Date.parse("2026-12-29T10:00:00.000Z"),
+			timezone: "Asia/Shanghai",
+			surface: "dm",
+			includeBriefingExcerpts: false,
+			recentBriefings: briefings,
+		});
+		expect(dmBrief).toContain("grounding-rule:");
+		expect(dmBrief).toContain("MUST bind to the immediately preceding conversation turn");
+		expect(dmBrief).toContain("recent-briefings (3):");
+		expect(dmBrief).toContain("Morning Report 1");
+		expect(dmBrief).toContain("Morning Report 3");
+		expect(dmBrief).not.toContain("Morning Report 4");
+		expect(dmBrief).not.toContain("excerpt:");
+		expect(dmBrief).not.toContain("Long raw body excerpt 1");
+
+		const routineBrief = buildSituationalBrief({
+			now: Date.parse("2026-12-29T10:00:00.000Z"),
+			timezone: "Asia/Shanghai",
+			surface: "routine",
+			includeBriefingExcerpts: true,
+			recentBriefings: briefings,
+		});
+		expect(routineBrief).not.toContain("grounding-rule:");
+		expect(routineBrief).toContain("recent-briefings (4):");
+		expect(routineBrief).toContain("excerpt: Long raw body excerpt 1");
+	});
+
+	it("strips vault_list_logins and browser_fill_secret from quarantined bot tool surfaces and aligns browser_fill_secret page_id schema (M11)", () => {
+		const chiefTools = botHostToolDefinitions(true);
+		const workerTools = botHostToolDefinitions(false);
+		expect(chiefTools.map(t => t.name)).toContain("vault_list_logins");
+		expect(chiefTools.map(t => t.name)).toContain("browser_fill_secret");
+		expect(workerTools.map(t => t.name)).toContain("vault_list_logins");
+		expect(workerTools.map(t => t.name)).toContain("browser_fill_secret");
+
+		const fillTool = chiefTools.find(t => t.name === "browser_fill_secret");
+		const fillParams = fillTool?.parameters as
+			| { properties?: Record<string, { type?: string }>; required?: string[] }
+			| undefined;
+		expect(fillParams?.properties?.page_id?.type).toBe("string");
+		expect(fillParams?.required).toEqual(["selector", "vault_key"]);
+
+		for (const tools of [chiefTools, workerTools]) {
+			const quarantinedNames = filterToolsForTrustZone(tools, "quarantined").map(t => t.name);
+			expect(quarantinedNames).not.toContain("vault_list_logins");
+			expect(quarantinedNames).not.toContain("browser_fill_secret");
+		}
 	});
 });

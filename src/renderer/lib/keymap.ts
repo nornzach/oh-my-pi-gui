@@ -352,6 +352,7 @@ export const SHORTCUT_ENTRIES: readonly ShortcutEntry[] = [
 			kind: "native",
 			group: "native",
 			defaults: [entry.chord],
+			...("offMacChord" in entry && entry.offMacChord ? { offMacDefaults: [entry.offMacChord] } : {}),
 		}),
 	),
 ];

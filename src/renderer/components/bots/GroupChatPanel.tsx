@@ -7,10 +7,13 @@ import {
 	Check,
 	ChevronDown,
 	ChevronRight,
+	Crown,
 	GitBranch,
 	Hand,
 	Laptop,
+	Lock,
 	Mic,
+	PanelRightOpen,
 	Paperclip,
 	Pause,
 	Plug,
@@ -62,11 +65,14 @@ import { useTabRpc } from "../../lib/tab-rpc";
 import { useBotHostStore } from "../../stores/bot-host";
 import { useInputHistoryStore } from "../../stores/input-history";
 import { useTabsStore } from "../../stores/tabs";
+import { useToastStore } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
+import { ConversationNavigator } from "../chat/ConversationNavigator";
 import { StreamingMarkdown } from "../chat/StreamingText";
 import { TranscriptQuoteAction } from "../chat/TranscriptQuoteAction";
 import { Button, Spinner } from "../common";
 import { Collapse } from "../common/Collapse";
+import { isTopmostFloatingLayer, registerFloatingLayer } from "../common/dialog-layer";
 import { DictationStrip } from "../layout/DictationStrip";
 import { BotAvatar, RoomAvatar } from "./avatar/BotAvatar";
 import {
@@ -77,6 +83,7 @@ import {
 	readBotAttachmentsFromFiles,
 	revokeAttachmentBlobUrls,
 } from "./BotAttachments";
+import { BotCardActions, BotChatCard, type BotChatCardSettledOutcome } from "./BotChatCard";
 import type { BotDrawerTab } from "./BotChatPanel";
 import { BotConnectorOAuthBar } from "./BotConnectorCard";
 import { BotConnectorPopover } from "./BotConnectorPopover";
@@ -89,6 +96,7 @@ import {
 	ApprovalCountdown,
 	type BotDrawerFocus,
 	botChatWidthClass,
+	buildGroupConversationAnchors,
 	type LocalDraftComposerHandle,
 	UserMessageText,
 	useBotDictation,
@@ -112,6 +120,7 @@ export interface GroupChatPanelProps {
 	group: BotGroup;
 	onOpenDrawer?: (tab: BotDrawerTab, focus?: BotDrawerFocus) => void;
 	onSelectBot?: (botId: string) => void;
+	onInspectTeammate?: (botId: string) => void;
 }
 
 const SCROLL_BOTTOM_THRESHOLD = 24;
@@ -311,6 +320,7 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 	showToolSteps,
 	cancellingRunIds,
 	onCancelRun,
+	onInspectTeammate,
 }: {
 	groupId: string;
 	memberBots: BotProfile[];
@@ -319,6 +329,7 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 	showToolSteps: boolean;
 	cancellingRunIds: ReadonlySet<string>;
 	onCancelRun: (runId: string) => void;
+	onInspectTeammate?: (botId: string) => void;
 }) {
 	const t = useT();
 	const workspaceActive = useBotWorkspaceActive();
@@ -409,6 +420,19 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 										{member.role.trim()}
 									</span>
 								)}
+								{member && onInspectTeammate && (
+									<button
+										type="button"
+										data-bot-inspect-teammate={member.id}
+										onClick={() => onInspectTeammate(member.id)}
+										title={t("bots.teammate.watchInSplit", { name: member.name })}
+										aria-label={t("bots.teammate.watchInSplit", { name: member.name })}
+										className="omp-bot-row inline-flex items-center gap-1 px-1.5 py-0.5 text-omp-xxs text-(--omp-muted) hover:text-(--omp-accent)"
+									>
+										<PanelRightOpen size={11} className="shrink-0" />
+										<span className="hidden sm:inline">{t("bots.teammate.splitShort")}</span>
+									</button>
+								)}
 								<button
 									type="button"
 									disabled={isCancelling}
@@ -494,6 +518,19 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 										{senderBot.role.trim()}
 									</span>
 								)}
+								{senderBot && onInspectTeammate && (
+									<button
+										type="button"
+										data-bot-inspect-teammate={senderBot.id}
+										onClick={() => onInspectTeammate(senderBot.id)}
+										title={t("bots.teammate.watchInSplit", { name: senderBot.name })}
+										aria-label={t("bots.teammate.watchInSplit", { name: senderBot.name })}
+										className="omp-bot-row inline-flex items-center gap-1 px-1.5 py-0.5 text-omp-xxs text-(--omp-muted) hover:text-(--omp-accent)"
+									>
+										<PanelRightOpen size={11} className="shrink-0" />
+										<span className="hidden sm:inline">{t("bots.teammate.splitShort")}</span>
+									</button>
+								)}
 								{activeRunId && (
 									<button
 										type="button"
@@ -509,7 +546,7 @@ const GroupLiveTurns = memo(function GroupLiveTurns({
 							</div>
 							{visibleStreamSteps.length > 0 && <ToolRunGroup steps={visibleStreamSteps} />}
 							<div className="omp-streaming omp-bot-prose min-w-0 break-words text-omp-md text-(--omp-text)">
-								<StreamingMarkdown content={text} />
+								<StreamingMarkdown content={text} smoothReveal />
 							</div>
 						</div>
 					</div>
@@ -536,6 +573,7 @@ interface GroupMessageRowProps {
 	onEdit: (text: string) => void;
 	onRetryBotMessage: (prompt: BotGroupMessage, botName?: string) => void;
 	onViewCardAction: (messageId: string, value: string, options?: { dismissed?: boolean }) => Promise<void>;
+	onInspectTeammate?: (botId: string) => void;
 }
 
 const GroupMessageRow = memo(function GroupMessageRow({
@@ -555,6 +593,7 @@ const GroupMessageRow = memo(function GroupMessageRow({
 	onEdit,
 	onRetryBotMessage,
 	onViewCardAction,
+	onInspectTeammate,
 }: GroupMessageRowProps) {
 	const t = useT();
 	const settledClass = !animateItem && !isHighlighted ? "omp-bot-settled-row" : "";
@@ -621,6 +660,19 @@ const GroupMessageRow = memo(function GroupMessageRow({
 					/>
 					{!showTimeGap && (
 						<GroupRelativeTime ts={msg.createdAt} className="text-omp-xxs tabular-nums text-(--omp-dim)" />
+					)}
+					{senderBot && onInspectTeammate && (
+						<button
+							type="button"
+							data-bot-inspect-teammate={senderBot.id}
+							onClick={() => onInspectTeammate(senderBot.id)}
+							title={t("bots.teammate.watchInSplit", { name: senderBot.name })}
+							aria-label={t("bots.teammate.watchInSplit", { name: senderBot.name })}
+							className="omp-bot-row inline-flex items-center gap-1 px-1.5 py-0.5 text-omp-xxs text-(--omp-dim) opacity-0 transition-opacity hover:text-(--omp-accent) group-hover:opacity-100 focus-visible:opacity-100"
+						>
+							<PanelRightOpen size={11} className="shrink-0" />
+							<span className="hidden sm:inline">{t("bots.teammate.splitShort")}</span>
+						</button>
 					)}
 				</div>
 			</div>
@@ -716,6 +768,19 @@ const GroupMessageRow = memo(function GroupMessageRow({
 					) : null}
 					{!showTimeGap && (
 						<GroupRelativeTime ts={msg.createdAt} className="text-omp-xxs tabular-nums text-(--omp-dim)" />
+					)}
+					{senderBot && onInspectTeammate && (
+						<button
+							type="button"
+							data-bot-inspect-teammate={senderBot.id}
+							onClick={() => onInspectTeammate(senderBot.id)}
+							title={t("bots.teammate.watchInSplit", { name: senderBot.name })}
+							aria-label={t("bots.teammate.watchInSplit", { name: senderBot.name })}
+							className="omp-bot-row inline-flex items-center gap-1 px-1.5 py-0.5 text-omp-xxs text-(--omp-dim) opacity-0 transition-opacity hover:text-(--omp-accent) group-hover:opacity-100 focus-visible:opacity-100"
+						>
+							<PanelRightOpen size={11} className="shrink-0" />
+							<span className="hidden sm:inline">{t("bots.teammate.splitShort")}</span>
+						</button>
 					)}
 				</div>
 				{showMsgSteps && <ToolRunGroup steps={msgSteps} />}
@@ -1424,7 +1489,7 @@ const GroupComposerInput = memo(function GroupComposerInput({
 	);
 });
 
-export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPanelProps) {
+export function GroupChatPanel({ group, onOpenDrawer, onSelectBot, onInspectTeammate }: GroupChatPanelProps) {
 	const t = useT();
 	const workspaceActive = useBotWorkspaceActive();
 	const workspaceActiveRef = useRef(workspaceActive);
@@ -1493,9 +1558,8 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 			return picked;
 		}),
 	);
-	const approvals = useBotHostStore(
-		useShallow(s => (workspaceActive ? s.approvals.filter(a => a.state === "pending") : EMPTY_APPROVALS)),
-	);
+	const allApprovals = useBotHostStore(s => (workspaceActive ? s.approvals : EMPTY_APPROVALS));
+	const approvals = useMemo(() => allApprovals.filter(a => a.state === "pending"), [allApprovals]);
 	const resolveApproval = useBotHostStore(s => s.resolveApproval);
 	const answerDelegation = useBotHostStore(s => s.answerDelegation);
 	const setActiveBotId = useBotHostStore(s => s.setActiveBotId);
@@ -1514,6 +1578,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		return false;
 	});
 	const hostMode = useBotHostStore(s => s.hostMode);
+	const hostCapabilities = useBotHostStore(s => s.hostCapabilities);
 	const companionNodes = useBotHostStore(s => (s.hostMode === "remote" ? s.companionNodes : EMPTY_COMPANION_NODES));
 	const connected = useBotHostStore(s => s.connected);
 	const connecting = useBotHostStore(s => s.connecting);
@@ -1540,6 +1605,8 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const cancelRun = useBotHostStore(s => s.cancelRun);
 	const cancelGroupSession = useBotHostStore(s => s.cancelGroupSession);
 	const archiveGroup = useBotHostStore(s => s.archiveGroup);
+	const transferGroupOwner = useBotHostStore(s => s.transferGroupOwner);
+	const storeGroupOwnerId = useBotHostStore(s => s.groups.find(g => g.id === group.id)?.ownerBotId ?? null);
 	const setTargetDraft = useBotHostStore(s => s.setTargetDraft);
 	const clearTargetDraft = useBotHostStore(s => s.clearTargetDraft);
 	const lateConfirmedSend = useBotHostStore(s => s.lateConfirmedSendsByTarget[targetKey]);
@@ -1573,12 +1640,23 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const [stopping, setStopping] = useState(false);
 	const [stoppingSession, setStoppingSession] = useState(false);
 	const [restoringArchive, setRestoringArchive] = useState(false);
+	const [ownerMenuOpen, setOwnerMenuOpen] = useState(false);
+	const [transferringOwner, setTransferringOwner] = useState(false);
+	const [localOwnerOverride, setLocalOwnerOverride] = useState<{
+		groupId: string;
+		baseOwnerId: string | null;
+		ownerBotId: string;
+	} | null>(null);
 	const [cancellingRunIds, setCancellingRunIds] = useState<Set<string>>(() => new Set());
 	const sendingCountRef = useRef(0);
 	const composerSendingRef = useRef(false);
 	const stoppingRef = useRef(false);
 	const stoppingSessionRef = useRef(false);
 	const restoringArchiveRef = useRef(false);
+	const transferringOwnerRef = useRef(false);
+	const ownerMenuRef = useRef<HTMLDivElement>(null);
+	const ownerTriggerRef = useRef<HTMLButtonElement>(null);
+	const ownerPopoverRef = useRef<HTMLDivElement>(null);
 	const cancellingRunIdsRef = useRef<Set<string>>(new Set());
 	const mountedRef = useRef(true);
 	const dragDepthRef = useRef(0);
@@ -1618,6 +1696,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const pinnedToBottomRef = useRef(true);
 	const textareaRef = useRef<HTMLTextAreaElement>(null);
 	const seenMessageIdsRef = useRef<Set<string>>(new Set());
+	const seenPendingApprovalIdsRef = useRef<Set<string>>(new Set());
 	const hydratedRef = useRef(false);
 	const recentLiveRunIdsRef = useRef<Set<string>>(new Set());
 	const scrolledUnreadIdRef = useRef<string | null>(null);
@@ -1651,6 +1730,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		stoppingRef.current = false;
 		setStopping(false);
 		seenMessageIdsRef.current.clear();
+		seenPendingApprovalIdsRef.current.clear();
 		hydratedRef.current = false;
 		recentLiveRunIdsRef.current.clear();
 		pinnedToBottomRef.current = true;
@@ -1881,6 +1961,106 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 				run => (run.state === "running" || run.state === "queued") && !isSilentBackgroundBotRun(run, routines),
 			),
 		[groupRuns, routines],
+	);
+
+	const waitingLockRuns = useMemo(() => {
+		const out: Array<{ run: BotRun; lock: NonNullable<BotRun["waitingOnResource"]>; botName: string }> = [];
+		const seen = new Set<string>();
+		for (const run of activeGroupRuns) {
+			if (!run.waitingOnResource || seen.has(run.id)) continue;
+			seen.add(run.id);
+			out.push({
+				run,
+				lock: run.waitingOnResource,
+				botName: botById.get(run.botId)?.name ?? run.botId,
+			});
+		}
+		return out;
+	}, [activeGroupRuns, botById]);
+
+	const rawOwnerBotId = activeSession?.ownerBotId ?? group.ownerBotId ?? storeGroupOwnerId ?? group.adminBotId ?? null;
+	const ownerBotId =
+		localOwnerOverride && localOwnerOverride.groupId === group.id && localOwnerOverride.baseOwnerId === rawOwnerBotId
+			? localOwnerOverride.ownerBotId
+			: rawOwnerBotId;
+	const ownerBot = useMemo(
+		() => (ownerBotId ? (memberBots.find(m => m.id === ownerBotId) ?? botById.get(ownerBotId) ?? null) : null),
+		[ownerBotId, memberBots, botById],
+	);
+	const hasOwnerBot = Boolean(ownerBot);
+	const canReassignOwner =
+		memberBots.length > 1 && (hostMode === "local" || hostCapabilities.includes("group-ownership"));
+
+	const closeOwnerMenu = useCallback(() => setOwnerMenuOpen(false), []);
+
+	useEffect(() => {
+		if (!workspaceActive || !canReassignOwner || !hasOwnerBot) closeOwnerMenu();
+	}, [workspaceActive, canReassignOwner, hasOwnerBot, closeOwnerMenu]);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: close owner popover when switching groups
+	useEffect(() => {
+		closeOwnerMenu();
+	}, [group.id, closeOwnerMenu]);
+
+	useEffect(() => {
+		if (!ownerMenuOpen || !canReassignOwner || !hasOwnerBot) return;
+		const unregister = registerFloatingLayer(ownerPopoverRef.current, ownerTriggerRef.current, closeOwnerMenu);
+		const onMouseDown = (event: MouseEvent) => {
+			if (ownerMenuRef.current && !ownerMenuRef.current.contains(event.target as Node)) {
+				closeOwnerMenu();
+			}
+		};
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.key === "Escape" && !isImeKeyEvent(event)) {
+				if (ownerPopoverRef.current && !isTopmostFloatingLayer(ownerPopoverRef.current)) return;
+				event.preventDefault();
+				event.stopImmediatePropagation();
+				event.stopPropagation();
+				closeOwnerMenu();
+				ownerTriggerRef.current?.focus();
+			}
+		};
+		document.addEventListener("mousedown", onMouseDown);
+		document.addEventListener("keydown", onKeyDown, true);
+		return () => {
+			unregister();
+			document.removeEventListener("mousedown", onMouseDown);
+			document.removeEventListener("keydown", onKeyDown, true);
+		};
+	}, [ownerMenuOpen, canReassignOwner, hasOwnerBot, closeOwnerMenu]);
+
+	const handleTransferOwner = useCallback(
+		async (nextOwnerId: string) => {
+			setOwnerMenuOpen(false);
+			if (!canReassignOwner || nextOwnerId === ownerBotId || transferringOwnerRef.current) return;
+			transferringOwnerRef.current = true;
+			setTransferringOwner(true);
+			setActionError(null);
+			const baseOwnerId = rawOwnerBotId;
+			try {
+				const updated = await transferGroupOwner(group.id, nextOwnerId);
+				if (mountedRef.current && updated) {
+					const resolvedOwnerId = updated.ownerBotId ?? nextOwnerId;
+					setLocalOwnerOverride({
+						groupId: group.id,
+						baseOwnerId,
+						ownerBotId: resolvedOwnerId,
+					});
+					const resolvedName = botById.get(resolvedOwnerId)?.name ?? resolvedOwnerId;
+					useToastStore.getState().push({
+						variant: "info",
+						title: group.name,
+						message: t("bots.group.ownerTransferred", { name: resolvedName }),
+					});
+				}
+			} catch (err) {
+				if (mountedRef.current) setActionError(botErrorMessage(err));
+			} finally {
+				transferringOwnerRef.current = false;
+				if (mountedRef.current) setTransferringOwner(false);
+			}
+		},
+		[botById, canReassignOwner, group.id, group.name, ownerBotId, rawOwnerBotId, t, transferGroupOwner],
 	);
 
 	const hasActiveMemberRun = activeRunByBotId.size > 0;
@@ -2284,6 +2464,20 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		);
 	}, [approvals, group.id, groupDelegations]);
 
+	useEffect(() => {
+		for (const ap of groupPendingApprovals) {
+			seenPendingApprovalIdsRef.current.add(ap.id);
+		}
+	}, [groupPendingApprovals]);
+
+	const displayedGroupApprovals = useMemo(() => {
+		const pendingIds = new Set(groupPendingApprovals.map(a => a.id));
+		const settled = allApprovals.filter(
+			a => a.state !== "pending" && !pendingIds.has(a.id) && seenPendingApprovalIdsRef.current.has(a.id),
+		);
+		return [...groupPendingApprovals, ...settled];
+	}, [allApprovals, groupPendingApprovals]);
+
 	const lastTailVisibleIdRef = useRef<string | null>(
 		visibleGroupMsgs.length > 0 ? visibleGroupMsgs[visibleGroupMsgs.length - 1]!.id : null,
 	);
@@ -2416,12 +2610,43 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		);
 	}, [mergedGroupTimeline.length, effectiveWindowCount]);
 
+	const groupAnchors = useMemo(
+		() => buildGroupConversationAnchors(visibleGroupMsgs, silentGroupRunIds),
+		[visibleGroupMsgs, silentGroupRunIds],
+	);
+	const [activeAnchorIndex, setActiveAnchorIndex] = useState(0);
+	useEffect(() => {
+		if (groupAnchors.length === 0) {
+			setActiveAnchorIndex(0);
+		} else if (pinnedToBottomRef.current) {
+			setActiveAnchorIndex(groupAnchors.length - 1);
+		} else {
+			setActiveAnchorIndex(prev => Math.min(prev, groupAnchors.length - 1));
+		}
+	}, [groupAnchors.length]);
+
+	const handleNavigateAnchor = useCallback(
+		(rowIndex: number) => {
+			const idx = groupAnchors.findIndex(a => a.rowIndex === rowIndex);
+			if (idx === -1) return;
+			const anchor = groupAnchors[idx]!;
+			setActiveAnchorIndex(idx);
+			if (!anchor.entryId) return;
+			pinnedToBottomRef.current = false;
+			jumpSuppressAutoPinUntilRef.current = Date.now() + 650;
+			setPendingJumpTarget({ runId: null, messageId: anchor.entryId });
+		},
+		[groupAnchors],
+	);
+
 	const jumpSuppressAutoPinUntilRef = useRef(0);
 	const handleScroll = () => {
 		const el = scrollContainerRef.current;
 		if (!el || !workspaceActive || el.clientHeight <= 0) return;
 		savedScrollTopRef.current = el.scrollTop;
+		const jumpSuppressed = Date.now() < jumpSuppressAutoPinUntilRef.current;
 		if (
+			!jumpSuppressed &&
 			hiddenEarlierCount > 0 &&
 			el.scrollTop <= TOP_EXPAND_SCROLL_THRESHOLD &&
 			!pendingWindowScrollAnchorRef.current
@@ -2431,7 +2656,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		}
 		const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
 		const nearBottom = distanceFromBottom <= SCROLL_BOTTOM_THRESHOLD;
-		if (Date.now() < jumpSuppressAutoPinUntilRef.current) {
+		if (jumpSuppressed) {
 			if (nearBottom) {
 				setShowJumpToLatest(false);
 				setUnseenBelowCount(0);
@@ -2439,6 +2664,30 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 				setShowJumpToLatest(true);
 			}
 			return;
+		}
+		if (groupAnchors.length >= 3) {
+			if (nearBottom) {
+				setActiveAnchorIndex(groupAnchors.length - 1);
+			} else {
+				const viewportAnchor = el.getBoundingClientRect().top + Math.min(el.clientHeight * 0.52, 260);
+				let bestIdx = -1;
+				let firstMountedIdx = -1;
+				for (let i = 0; i < groupAnchors.length; i += 1) {
+					const entryId = groupAnchors[i]?.entryId;
+					if (!entryId) continue;
+					const node = el.querySelector<HTMLElement>(`[data-bot-message-id="${escapeAttrSelector(entryId)}"]`);
+					if (!node) continue;
+					if (firstMountedIdx === -1) firstMountedIdx = i;
+					if (node.getBoundingClientRect().top <= viewportAnchor) {
+						bestIdx = i;
+					} else {
+						break;
+					}
+				}
+				if (bestIdx >= 0 || firstMountedIdx >= 0) {
+					setActiveAnchorIndex(bestIdx >= 0 ? bestIdx : firstMountedIdx);
+				}
+			}
 		}
 		pinnedToBottomRef.current = nearBottom;
 		if (nearBottom) {
@@ -3101,6 +3350,157 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 				</div>
 			)}
 
+			{/* Compact group metadata & owner bar */}
+			{(ownerBot || group.notice?.trim() || memberBots.length > 0) && (
+				<div
+					data-group-header-bar=""
+					className="shrink-0 border-b border-(--omp-border-muted) px-5 py-1.5 text-omp-xxs"
+				>
+					<div className={`mx-auto flex w-full ${colWidthClass} flex-wrap items-center justify-between gap-2`}>
+						<div className="flex min-w-0 flex-1 items-center gap-2 text-(--omp-muted)">
+							<span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-(--omp-selected-bg) px-2 py-0.5 font-medium tabular-nums text-(--omp-text-secondary)">
+								<Users size={11} className="shrink-0" />
+								<span>{memberBots.length}</span>
+							</span>
+							{group.notice?.trim() && (
+								<span className="min-w-0 truncate text-(--omp-muted)" title={group.notice.trim()}>
+									{group.notice.trim()}
+								</span>
+							)}
+						</div>
+
+						{ownerBot && (
+							<div ref={ownerMenuRef} className="relative shrink-0">
+								{canReassignOwner ? (
+									<>
+										<button
+											ref={ownerTriggerRef}
+											type="button"
+											data-group-owner-badge=""
+											disabled={transferringOwner}
+											aria-haspopup="menu"
+											aria-expanded={ownerMenuOpen}
+											aria-label={`${t("bots.group.ownerLabel")}: ${ownerBot.name} — ${t("bots.group.reassignOwner")}`}
+											title={t("bots.group.reassignOwner")}
+											onClick={() => setOwnerMenuOpen(prev => !prev)}
+											className="omp-bot-surface-subtle inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-omp-xxs transition-colors hover:border-(--omp-border) hover:text-(--omp-text) disabled:cursor-not-allowed disabled:opacity-55"
+										>
+											<Crown size={11} className="shrink-0 text-(--omp-accent)" />
+											<span className="text-(--omp-muted)">{t("bots.group.ownerLabel")}:</span>
+											<BotAvatar
+												botId={ownerBot.id}
+												color={ownerBot.avatarColor}
+												interactive={false}
+												shape={ownerBot.avatarShape}
+												size={15}
+												still
+											/>
+											<span className="max-w-[120px] truncate font-medium text-(--omp-text)">
+												{ownerBot.name}
+											</span>
+											{transferringOwner ? (
+												<RotateCw size={11} className="shrink-0 animate-spin text-(--omp-accent)" />
+											) : (
+												<ChevronDown size={11} className="shrink-0 text-(--omp-dim)" />
+											)}
+										</button>
+
+										{ownerMenuOpen && (
+											<div
+												ref={ownerPopoverRef}
+												role="menu"
+												aria-label={t("bots.group.reassignOwner")}
+												data-group-owner-popover=""
+												onKeyDown={e => {
+													const items = Array.from(
+														e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]'),
+													);
+													if (items.length === 0) return;
+													const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+													if (e.key === "ArrowDown") {
+														e.preventDefault();
+														items[(idx + 1) % items.length]?.focus();
+													} else if (e.key === "ArrowUp") {
+														e.preventDefault();
+														items[(idx - 1 + items.length) % items.length]?.focus();
+													} else if (e.key === "Home") {
+														e.preventDefault();
+														items[0]?.focus();
+													} else if (e.key === "End") {
+														e.preventDefault();
+														items[items.length - 1]?.focus();
+													}
+												}}
+												className="absolute top-full right-0 z-30 mt-1 min-w-[190px] rounded-xl border border-(--omp-border) bg-(--omp-bg-elevated) p-1 shadow-(--omp-shadow-md)"
+											>
+												<div className="px-2 py-1 text-omp-xxs font-medium text-(--omp-dim)">
+													{t("bots.group.reassignOwner")}
+												</div>
+												{memberBots.map(member => {
+													const isCurrent = member.id === ownerBotId;
+													return (
+														<button
+															key={member.id}
+															type="button"
+															role="menuitemradio"
+															aria-checked={isCurrent}
+															data-group-owner-option={member.id}
+															onClick={() => void handleTransferOwner(member.id)}
+															className={cx(
+																"flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-omp-xs transition-colors hover:bg-(--omp-selected-bg)",
+																isCurrent
+																	? "font-semibold text-(--omp-text)"
+																	: "text-(--omp-text-secondary)",
+															)}
+														>
+															<BotAvatar
+																botId={member.id}
+																color={member.avatarColor}
+																interactive={false}
+																shape={member.avatarShape}
+																size={18}
+																still
+															/>
+															<span className="min-w-0 flex-1 truncate">{member.name}</span>
+															{member.role?.trim() && (
+																<span className="max-w-[72px] shrink-0 truncate text-omp-xxs text-(--omp-dim)">
+																	{member.role.trim()}
+																</span>
+															)}
+															{isCurrent && <Check size={12} className="shrink-0 text-(--omp-accent)" />}
+														</button>
+													);
+												})}
+											</div>
+										)}
+									</>
+								) : (
+									<span
+										data-group-owner-badge=""
+										data-readonly="true"
+										className="omp-bot-surface-subtle inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-omp-xxs"
+									>
+										<Crown size={11} className="shrink-0 text-(--omp-accent)" />
+										<span className="text-(--omp-muted)">{t("bots.group.ownerLabel")}:</span>
+										<BotAvatar
+											botId={ownerBot.id}
+											color={ownerBot.avatarColor}
+											interactive={false}
+											shape={ownerBot.avatarShape}
+											size={15}
+											still
+										/>
+										<span className="max-w-[120px] truncate font-medium text-(--omp-text)">
+											{ownerBot.name}
+										</span>
+									</span>
+								)}
+							</div>
+						)}
+					</div>
+				</div>
+			)}
+
 			{/* Archived war-room notice banner */}
 			{group.archived && (
 				<div
@@ -3206,15 +3606,8 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 										pid,
 									);
 									const hasSpoken = activeSessionSpokenIds.has(pid);
-									return (
-										<div
-											key={pid}
-											title={`${displayName}${participant?.role ? ` · ${participant.role}` : isCompanion ? ` · ${t("bots.groupSession.localCompanionBadge")}` : ""}`}
-											className={cx(
-												"inline-flex items-center gap-1.5 rounded-full bg-(--omp-bg-elevated)/80 pr-2 pl-1 py-0.5 text-omp-xxs",
-												isPassed && "opacity-55",
-											)}
-										>
+									const chipInner = (
+										<>
 											<span
 												className={cx(
 													"relative inline-flex shrink-0 rounded-full",
@@ -3248,6 +3641,35 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 											<span className="max-w-[120px] truncate font-medium text-(--omp-text-secondary)">
 												{displayName}
 											</span>
+										</>
+									);
+									if (participant && onInspectTeammate) {
+										return (
+											<button
+												key={pid}
+												type="button"
+												data-bot-inspect-teammate={participant.id}
+												onClick={() => onInspectTeammate(participant.id)}
+												title={t("bots.teammate.watchInSplit", { name: displayName })}
+												className={cx(
+													"inline-flex items-center gap-1.5 rounded-full bg-(--omp-bg-elevated)/80 py-0.5 pr-2 pl-1 text-omp-xxs transition-colors hover:bg-(--omp-selected-bg)",
+													isPassed && "opacity-55",
+												)}
+											>
+												{chipInner}
+											</button>
+										);
+									}
+									return (
+										<div
+											key={pid}
+											title={`${displayName}${participant?.role ? ` · ${participant.role}` : isCompanion ? ` · ${t("bots.groupSession.localCompanionBadge")}` : ""}`}
+											className={cx(
+												"inline-flex items-center gap-1.5 rounded-full bg-(--omp-bg-elevated)/80 py-0.5 pr-2 pl-1 text-omp-xxs",
+												isPassed && "opacity-55",
+											)}
+										>
+											{chipInner}
 										</div>
 									);
 								})}
@@ -3263,6 +3685,36 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 								</span>
 							)}
 						</div>
+					</div>
+				</div>
+			)}
+
+			{/* Live resource lock waiting strip — mounted strictly while any group run waits on a lock */}
+			{waitingLockRuns.length > 0 && (
+				<div
+					data-group-lock-wait-strip=""
+					className="shrink-0 border-b border-(--omp-warning)/25 bg-(--omp-warning-dim)/45 px-5 py-1.5 text-omp-xxs"
+				>
+					<div className={`mx-auto flex w-full ${colWidthClass} flex-wrap items-center gap-1.5`}>
+						{waitingLockRuns.map(({ run, lock, botName }) => {
+							const lockLabel = t(
+								lock.kind === "browser" ? "bots.lock.waitingBrowser" : "bots.lock.waitingWorkspace",
+								{ holder: lock.holderBotName },
+							);
+							return (
+								<span
+									key={`lock-wait-${run.id}`}
+									data-resource-lock-wait={lock.kind}
+									title={lock.target}
+									className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-2.5 py-0.5 text-omp-xxs font-medium text-(--omp-warning)"
+								>
+									<Lock size={11} className="shrink-0" />
+									<span className="shrink-0 font-semibold">{botName}</span>
+									<span className="opacity-60">·</span>
+									<span className="truncate">{lockLabel}</span>
+								</span>
+							);
+						})}
 					</div>
 				</div>
 			)}
@@ -3381,6 +3833,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 														onResolveApproval={handleResolveApproval}
 														onAnswerDelegation={handleAnswerDelegation}
 														onSelectBot={handleSelectBot}
+														onInspectTeammate={onInspectTeammate}
 													/>
 												</div>
 											</Fragment>
@@ -3406,6 +3859,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 														onResolveApproval={handleResolveApproval}
 														onAnswerDelegation={handleAnswerDelegation}
 														onSelectBot={handleSelectBot}
+														onInspectTeammate={onInspectTeammate}
 													/>
 												</div>
 											</Fragment>
@@ -3550,6 +4004,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 												onEdit={handleEditResend}
 												onRetryBotMessage={handleRetryBotMessage}
 												onViewCardAction={handleViewCardAction}
+												onInspectTeammate={onInspectTeammate}
 											/>
 											{msg.sessionId &&
 												roundAnnotation?.afterBlocks.map(chip => (
@@ -3624,6 +4079,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 								showToolSteps={displayPrefs.showToolSteps}
 								cancellingRunIds={cancellingRunIds}
 								onCancelRun={handleCancelMemberRun}
+								onInspectTeammate={onInspectTeammate}
 							/>
 
 							{queuedGroupRuns.map(run => {
@@ -3719,6 +4175,13 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 						)}
 				</div>
 
+				{/* Minimap turn navigator (appears automatically once 3+ user turns exist) */}
+				<ConversationNavigator
+					activeIndex={activeAnchorIndex}
+					anchors={groupAnchors}
+					onNavigate={handleNavigateAnchor}
+				/>
+
 				<div
 					data-visible={showJumpToLatest ? "true" : "false"}
 					aria-hidden={!showJumpToLatest}
@@ -3749,51 +4212,74 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 			<div className="omp-bot-dock-pad relative pt-2 pb-5">
 				<div className={`relative mx-auto flex w-full ${colWidthClass} flex-col gap-2`}>
 					<BotActionError message={actionError} onDismiss={() => setActionError(null)} />
-					{groupPendingApprovals.map(approval => {
+					{displayedGroupApprovals.map(approval => {
+						const hasBody = Boolean(approval.body.trim());
+						if (approval.state !== "pending") {
+							const outcome: BotChatCardSettledOutcome =
+								approval.state === "approved"
+									? "approved"
+									: approval.state === "timed_out"
+										? "expired"
+										: "rejected";
+							const outcomeLabel =
+								approval.state === "approved"
+									? t("bots.card.approved")
+									: approval.state === "timed_out"
+										? t("bots.card.expired")
+										: t("bots.card.declined");
+							return (
+								<BotChatCard
+									key={approval.id}
+									title={approval.title}
+									timestamp={<GroupRelativeTime ts={approval.resolvedAt ?? approval.createdAt} />}
+									dataAttrs={{ "data-bot-card-settled": approval.id }}
+									settled={{
+										outcome,
+										outcomeLabel,
+										detail: hasBody ? (
+											<pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-omp-xxs text-(--omp-text-secondary)">
+												{approval.body}
+											</pre>
+										) : undefined,
+									}}
+								/>
+							);
+						}
 						const requestingBot = botById.get(approval.botId);
 						const expanded = Boolean(expandedApprovals[approval.id]);
-						const hasBody = Boolean(approval.body.trim());
 						const riskLabel = formatRiskReasonLabel(approval.riskReason, t);
 						const { allowOptions, denyLabel, hasExplicitOptions } = partitionApprovalOptions(
 							approval.options,
 							t("bots.allow"),
 							t("bots.deny"),
 						);
+						const primaryAllowOption = allowOptions[0];
+						const secondaryAllowOptions = allowOptions.slice(1);
 						return (
-							<div
+							<BotChatCard
 								key={approval.id}
-								role="region"
-								aria-label={approval.title}
-								className="omp-bot-card omp-msg-enter flex flex-col border-(--omp-warning)/30 px-3.5 py-2.5 text-omp-xs"
-							>
-								<div className="flex flex-wrap items-center justify-between gap-2">
-									<div className="flex min-w-0 flex-1 items-center gap-2">
-										<ShieldAlert size={15} className="shrink-0 text-(--omp-warning)" />
-										<div className="min-w-0 flex-1">
-											<div className="flex flex-wrap items-center gap-1.5">
-												{requestingBot && (
-													<span className="omp-bot-surface-subtle shrink-0 rounded-full px-2 py-0.5 text-omp-xxs font-medium text-(--omp-accent)">
-														{requestingBot.name}
-													</span>
-												)}
-												<span className="max-w-full truncate font-semibold text-(--omp-text)">
-													{approval.title}
-												</span>
-												{riskLabel && (
-													<span className="inline-flex shrink-0 items-center rounded-full border border-(--omp-warning)/30 px-2 py-0.5 text-omp-xxs font-medium text-(--omp-warning)">
-														{riskLabel}
-													</span>
-												)}
-												{typeof approval.expiresAt === "number" && (
-													<ApprovalCountdown expiresAt={approval.expiresAt} />
-												)}
-											</div>
-											{hasBody && !expanded && (
-												<div className="truncate text-omp-xxs text-(--omp-muted)">{approval.body}</div>
-											)}
-										</div>
-									</div>
-									<div className="flex flex-wrap items-center gap-1.5">
+								title={approval.title}
+								icon={<ShieldAlert size={15} className="text-(--omp-warning)" />}
+								tone="warning"
+								badges={
+									<>
+										{requestingBot && (
+											<span className="omp-bot-surface-subtle shrink-0 rounded-full px-2 py-0.5 text-omp-xxs font-medium text-(--omp-accent)">
+												{requestingBot.name}
+											</span>
+										)}
+										{riskLabel && (
+											<span className="inline-flex shrink-0 items-center rounded-full border border-(--omp-warning)/30 px-2 py-0.5 text-omp-xxs font-medium text-(--omp-warning)">
+												{riskLabel}
+											</span>
+										)}
+										{typeof approval.expiresAt === "number" && (
+											<ApprovalCountdown expiresAt={approval.expiresAt} />
+										)}
+									</>
+								}
+								actions={
+									<BotCardActions>
 										{hasBody && (
 											<button
 												type="button"
@@ -3822,11 +4308,11 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 											<X size={12} className="mr-1" />
 											{denyLabel}
 										</Button>
-										{allowOptions.map((option, index) => (
+										{secondaryAllowOptions.map(option => (
 											<Button
 												key={option}
 												size="sm"
-												variant={index === 0 ? "primary" : "secondary"}
+												variant="secondary"
 												disabled={Boolean(resolvingApprovals[approval.id])}
 												onClick={() =>
 													void handleResolveApproval(
@@ -3836,22 +4322,42 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 													)
 												}
 											>
-												{index === 0 && <Check size={12} className="mr-1" />}
 												{option}
 											</Button>
 										))}
-									</div>
-								</div>
+										{primaryAllowOption && (
+											<Button
+												key={primaryAllowOption}
+												size="sm"
+												variant="primary"
+												data-bot-card-primary=""
+												disabled={Boolean(resolvingApprovals[approval.id])}
+												onClick={() =>
+													void handleResolveApproval(
+														approval.id,
+														true,
+														hasExplicitOptions ? primaryAllowOption : undefined,
+													)
+												}
+											>
+												<Check size={12} className="mr-1" />
+												{primaryAllowOption}
+											</Button>
+										)}
+									</BotCardActions>
+								}
+							>
+								{hasBody && !expanded && (
+									<div className="truncate text-omp-xxs text-(--omp-muted)">{approval.body}</div>
+								)}
 								{hasBody && (
 									<Collapse open={expanded}>
-										<div className="pt-2">
-											<pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-2 font-mono text-omp-xxs text-(--omp-text-secondary)">
-												{approval.body}
-											</pre>
-										</div>
+										<pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-2 font-mono text-omp-xxs text-(--omp-text-secondary)">
+											{approval.body}
+										</pre>
 									</Collapse>
 								)}
-							</div>
+							</BotChatCard>
 						);
 					})}
 					<GroupComposerInput

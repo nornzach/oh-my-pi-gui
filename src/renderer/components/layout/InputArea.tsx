@@ -1005,7 +1005,9 @@ export function InputArea() {
 		return () => clearTimeout(timer);
 	}, [text, cwd, routeReady, runtimeTabId]);
 
-	const sendRef = useRef<(overrideText?: string, options?: { isolated?: boolean }) => boolean>(() => false);
+	const sendRef = useRef<
+		(overrideText?: string, options?: { isolated?: boolean; images?: ComposerImage[] }) => boolean
+	>(() => false);
 
 	useEffect(() => {
 		const onInsertMention = (event: Event) => {
@@ -1060,20 +1062,29 @@ export function InputArea() {
 			// during a session branch or switch.
 			const liveComposer =
 				(runtimeTabId ? sessionRuntimeStore<ComposerStore>(runtimeTabId, "composer") : null) ?? useComposerStore;
-			if (detail?.autoSubmit && next) {
+			if (detail?.autoSubmit && (next || restoredImages.length > 0)) {
+				const mappedImages: ComposerImage[] = restoredImages.map(content => ({
+					content,
+					preview: `data:${content.mimeType};base64,${content.data}`,
+				}));
 				const liveSession =
 					(runtimeTabId ? sessionRuntimeStore<SessionStore>(runtimeTabId, "session")?.getState() : null) ??
 					useSessionStore.getState();
 				if (liveSession.status === "ready" && !liveSession.isStreaming && !liveSession.collab?.readOnly) {
-					if (sendRef.current(next, { isolated: true })) return;
+					if (sendRef.current(next ?? "", { isolated: true, images: mappedImages })) return;
 				}
-				// Sidecar busy/connecting or composer in-flight: preserve both any existing draft and the prompt.
-				liveComposer.getState().setDraft(current => (current.trim() ? `${next}\n\n${current}` : next));
+				// Sidecar busy/connecting or composer in-flight: preserve both any existing draft/images and the incoming prompt/images.
+				if (next) {
+					liveComposer.getState().setDraft(current => (current.trim() ? `${next}\n\n${current}` : next));
+				}
+				if (mappedImages.length > 0) {
+					liveComposer.getState().setImages(current => [...current, ...mappedImages]);
+				}
 				requestAnimationFrame(() => {
 					const el = textareaRef.current;
 					if (!el) return;
 					el.focus();
-					el.setSelectionRange(next.length, next.length);
+					if (next) el.setSelectionRange(next.length, next.length);
 				});
 				return;
 			}

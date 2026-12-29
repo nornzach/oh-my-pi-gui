@@ -918,12 +918,17 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		const validatedEnv = validateCommandEnv(normalized.env);
 		const stdin = normalized.stdin;
 		const { workspaceDir, sessionDir } = await this.#ensureDirs(botId);
-		const isShellWrapper =
+		const isPosixShellWrapper =
 			(args[0] === "sh" || args[0] === "bash" || args[0] === "/bin/sh" || args[0] === "/bin/bash") &&
 			(args[1] === "-c" || args[1] === "-lc");
+		const winCmdFlagIdx =
+			args.length >= 2 && /(?:^|[/\\])cmd(?:\.exe)?$/i.test(args[0]!)
+				? args.findIndex(item => item.toLowerCase() === "/c")
+				: -1;
+		const winCmdScriptIdx = winCmdFlagIdx >= 0 ? winCmdFlagIdx + 1 : -1;
 		let rewriteSessions = false;
 		const mappedArgs = args.map((arg, index) => {
-			if (isShellWrapper && index === 2) {
+			if ((isPosixShellWrapper && index === 2) || (winCmdScriptIdx >= 0 && index === winCmdScriptIdx)) {
 				const rewritten = rewriteVirtualPathsInShellScript(arg, {
 					sessionDir,
 					agentDir: this.#agentDir,
@@ -1196,7 +1201,6 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			workspaceDir,
 			"--session-dir",
 			sessionDir,
-			"--continue",
 			"--approval-mode",
 			approvalMode,
 		];

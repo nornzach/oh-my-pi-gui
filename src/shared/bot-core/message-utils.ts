@@ -139,6 +139,21 @@ export function extractBriefMission(instructions: string): string {
 	return `${safeSlice(first, 95)}…`;
 }
 
+export const TRANSIENT_SESSION_SWITCH_ERROR_RE = /\b(busy|streaming|timeout|timed out|closed|disconnect|aborted)\b/i;
+
+export const UNSUPPORTED_RPC_COMMAND_RE =
+	/unknown(?:\s+command)?|unsupported(?:\s+command)?|not supported|not implemented|invalid command|unrecognized/i;
+
+export const MODEL_SWITCH_FALLBACK_ERROR_RE = /unknown|unexpected|additional|not found|provider|modelId/i;
+
+/**
+ * Core `switch_session`, `new_session`, and `open_session` return `{ success: true, data: { cancelled: true } }`
+ * (NOT `success: false`) whenever a cwd-mismatch guard or `session_before_switch` hook vetoes the transition.
+ */
+export function isRpcSessionChangeCancelled(res: { success?: boolean; data?: unknown } | null | undefined): boolean {
+	return Boolean(res && isRecord(res.data) && res.data.cancelled === true);
+}
+
 export function buildSubBotCheckInMessage(bot: BotProfile, creatorName?: string): string {
 	const zh = CJK_CHAR_RE.test(`${bot.name} ${bot.role ?? ""} ${bot.instructions}`);
 	const brief = extractBriefMission(bot.instructions);

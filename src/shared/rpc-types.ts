@@ -115,6 +115,14 @@ export type RpcCommand =
 	| { id?: string; type: "get_session_stats" }
 	| { id?: string; type: "export_html"; outputPath?: string }
 	| { id?: string; type: "switch_session"; sessionPath: string; provider?: string; modelId?: string }
+	| {
+			id?: string;
+			type: "open_session";
+			sessionDir?: string;
+			sessionId?: string;
+			provider?: string;
+			modelId?: string;
+	  }
 	| { id?: string; type: "branch"; entryId: string; interrupt?: boolean }
 	| { id?: string; type: "fork" }
 	| { id?: string; type: "get_branch_messages" }

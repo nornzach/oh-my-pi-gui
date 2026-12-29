@@ -19,6 +19,61 @@ const FIXED_PREFIX_PATTERNS: readonly RegExp[] = [
 	/sk-(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{16,}/g,
 ];
 
+interface DynamicSecretEntry {
+	id: number;
+	needle: string;
+	encodedNeedle: string | null;
+	formEncodedNeedle: string | null;
+	label: string;
+}
+
+let dynamicSecretSeq = 0;
+const dynamicSecrets = new Map<number, DynamicSecretEntry>();
+
+/**
+ * Registers an ephemeral plaintext secret (e.g. from zero-plaintext browser vault injection)
+ * into synchronous `redactBotSecrets()` scrubbing until the returned unregister handle is called.
+ */
+export function registerDynamicSecret(value: string, label = "SECRET"): () => void {
+	const trimmed = typeof value === "string" ? value : "";
+	if (trimmed.length < 4) return () => {};
+	const id = ++dynamicSecretSeq;
+	const encoded = encodeURIComponent(trimmed);
+	const formEncoded = trimmed.includes(" ") ? encoded.replaceAll("%20", "+") : null;
+	dynamicSecrets.set(id, {
+		id,
+		needle: trimmed,
+		encodedNeedle: encoded !== trimmed && encoded.length >= 4 ? encoded : null,
+		formEncodedNeedle:
+			formEncoded && formEncoded !== trimmed && formEncoded !== encoded && formEncoded.length >= 4
+				? formEncoded
+				: null,
+		label: label.replace(/[^A-Z0-9_]/gi, "_").toUpperCase() || "SECRET",
+	});
+	return () => {
+		dynamicSecrets.delete(id);
+	};
+}
+
+function redactDynamicSecrets(input: string): string {
+	if (!input || dynamicSecrets.size === 0) return input;
+	const ordered = [...dynamicSecrets.values()].sort((a, b) => b.needle.length - a.needle.length);
+	let out = input;
+	for (const entry of ordered) {
+		const token = `[VAULT:${entry.label}]`;
+		if (out.includes(entry.needle)) {
+			out = out.replaceAll(entry.needle, token);
+		}
+		if (entry.encodedNeedle && out.includes(entry.encodedNeedle)) {
+			out = out.replaceAll(entry.encodedNeedle, token);
+		}
+		if (entry.formEncodedNeedle && out.includes(entry.formEncodedNeedle)) {
+			out = out.replaceAll(entry.formEncodedNeedle, token);
+		}
+	}
+	return out;
+}
+
 const PEM_PRIVATE_KEY_PATTERN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 const PEM_TRUNCATED_KEY_PATTERN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g;
 
@@ -179,7 +234,7 @@ export function redactBotSecrets(input: string): string {
 	for (const pattern of FIXED_PREFIX_PATTERNS) {
 		out = out.replace(pattern, "[REDACTED]");
 	}
-	return out;
+	return redactDynamicSecrets(out);
 }
 
 function redactBotSecretsDeepInner<T>(value: T, ancestors: WeakSet<object>): T {

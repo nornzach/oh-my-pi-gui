@@ -11,6 +11,7 @@ import {
 	Eye,
 	FlaskConical,
 	GitCommitHorizontal,
+	Hourglass,
 	Network,
 	Play,
 	Puzzle,
@@ -18,11 +19,15 @@ import {
 	ShieldAlert,
 	Sparkles,
 	Terminal,
+	X,
+	Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { resolveActiveHostDisplayName, resolveRemoteUrlDisplayName } from "../../../shared/bot-host-display";
 import type {
 	ActivitySourceHealth,
+	BotAgentWait,
+	BotAgentWaitWakeSource,
 	BotAutonomyCallCategory,
 	BotAutonomyCallItem,
 	BotAutonomyCallStatus,
@@ -31,6 +36,7 @@ import type {
 	BotAutonomyTrackStatus,
 	BotEvolutionEntry,
 	BotManagedExtensionInfo,
+	BotProfile,
 } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -51,6 +57,8 @@ export interface BotAutonomyMonitorProps {
 const POLL_INTERVAL_MS = 45_000;
 const EVENT_DEBOUNCE_MS = 1_200;
 const INITIAL_CALLS_LIMIT = 8;
+const EMPTY_WAITS: BotAgentWait[] = [];
+const EMPTY_BOTS: BotProfile[] = [];
 
 const CALL_CATEGORIES: ReadonlyArray<"all" | BotAutonomyCallCategory> = [
 	"all",
@@ -167,6 +175,19 @@ function sourceHealthDot(item: ActivitySourceHealth): string {
 	return "bg-(--omp-warning)";
 }
 
+function waitSourceTone(source: BotAgentWaitWakeSource): string {
+	switch (source) {
+		case "webhook":
+			return "bg-(--omp-accent-dim) text-(--omp-accent)";
+		case "routine":
+			return "bg-(--omp-success-dim) text-(--omp-success)";
+		case "check_back":
+			return "bg-(--omp-warning-dim) text-(--omp-warning)";
+		default:
+			return "bg-(--omp-selected-bg) text-(--omp-text-secondary)";
+	}
+}
+
 const CALL_NAME_LABEL_KEYS: Readonly<Record<string, string>> = {
 	"track:heartbeat": "bots.autonomy.track.heartbeat",
 	"track:sleep_dream": "bots.autonomy.track.sleep_dream",
@@ -250,8 +271,11 @@ export function BotAutonomyMonitor({ botId, onClose }: BotAutonomyMonitorProps) 
 	const storeError = useBotHostStore(s => (workspaceActive ? s.autonomySnapshotError : null));
 	const messagesByBot = useBotHostStore(s => (workspaceActive ? s.messages : null));
 	const groupMessagesById = useBotHostStore(s => (workspaceActive ? s.groupMessages : null));
+	const bots = useBotHostStore(s => (workspaceActive ? s.bots : EMPTY_BOTS));
+	const storeAgentWaits = useBotHostStore(s => (workspaceActive ? s.agentWaits : EMPTY_WAITS));
 	const loadAutonomySnapshot = useBotHostStore(s => s.loadAutonomySnapshot);
 	const triggerBackgroundTrack = useBotHostStore(s => s.triggerBackgroundTrack);
+	const closeAgentWait = useBotHostStore(s => s.closeAgentWait);
 	const requestJumpToRun = useBotHostStore(s => s.requestJumpToRun);
 
 	// Lightweight scalar event signature so live WS/IPC run/audit/tool completions trigger a debounced refresh.
@@ -259,8 +283,9 @@ export function BotAutonomyMonitor({ botId, onClose }: BotAutonomyMonitorProps) 
 		if (!workspaceActive) return "";
 		const topRun = s.runs[0];
 		const topAudit = s.audit[0];
+		const topWait = s.agentWaits[0];
 		const stepRunCount = Object.keys(s.toolSteps).length;
-		return `${topRun?.id ?? ""}:${topRun?.state ?? ""}:${topAudit?.id ?? ""}:${stepRunCount}:${s.deferredApprovals.length}:${s.humanRequests.length}`;
+		return `${topRun?.id ?? ""}:${topRun?.state ?? ""}:${topAudit?.id ?? ""}:${stepRunCount}:${s.deferredApprovals.length}:${s.humanRequests.length}:${s.agentWaits.length}:${topWait?.id ?? ""}:${topWait?.status ?? ""}`;
 	});
 
 	const [scopeMode, setScopeMode] = useState<"all" | "bot">("all");
@@ -278,7 +303,9 @@ export function BotAutonomyMonitor({ botId, onClose }: BotAutonomyMonitorProps) 
 	}>({});
 	const [triggeringTrack, setTriggeringTrack] = useState<BotAutonomyTrackId | null>(null);
 	const [justTriggeredTrack, setJustTriggeredTrack] = useState<BotAutonomyTrackId | null>(null);
+	const [closingWaitIds, setClosingWaitIds] = useState<Record<string, boolean>>({});
 	const [actionError, setActionError] = useState<string | null>(null);
+	const closingWaitIdsRef = useRef<Set<string>>(new Set());
 	const mountedRef = useRef(true);
 	const subconsciousSectionRef = useRef<HTMLElement>(null);
 	const prevEventSigRef = useRef(liveEventSignature);
@@ -350,10 +377,39 @@ export function BotAutonomyMonitor({ botId, onClose }: BotAutonomyMonitorProps) 
 		[t],
 	);
 
+	const botNameById = useMemo(() => {
+		const map = new Map<string, string>();
+		for (const bot of bots) map.set(bot.id, bot.name);
+		return map;
+	}, [bots]);
+
+	const activeWaits = useMemo(() => {
+		const byId = new Map<string, BotAgentWait>();
+		for (const wait of snapshot?.activeWaits ?? EMPTY_WAITS) {
+			byId.set(wait.id, wait);
+		}
+		for (const wait of storeAgentWaits) {
+			const existing = byId.get(wait.id);
+			if (!existing || wait.updatedAt >= existing.updatedAt) {
+				byId.set(wait.id, wait);
+			}
+		}
+		const filtered: BotAgentWait[] = [];
+		for (const wait of byId.values()) {
+			if (wait.status !== "open" && wait.status !== "woken") continue;
+			if (effectiveBotId && wait.botId !== effectiveBotId) continue;
+			filtered.push(wait);
+		}
+		filtered.sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
+		return filtered;
+	}, [snapshot?.activeWaits, storeAgentWaits, effectiveBotId]);
+
 	const needsLiveClock = useMemo(() => {
 		if (!snapshot) return false;
-		return snapshot.tracks.some(tr => tr.running || tr.nextRunAt !== null);
-	}, [snapshot]);
+		return (
+			snapshot.tracks.some(tr => tr.running || tr.nextRunAt !== null) || activeWaits.some(w => w.expiresAt !== null)
+		);
+	}, [snapshot, activeWaits]);
 	const liveNow = useNowTick(workspaceActive && needsLiveClock);
 
 	const categoryCounts = useMemo(() => {
@@ -481,6 +537,31 @@ export function BotAutonomyMonitor({ botId, onClose }: BotAutonomyMonitorProps) 
 		}
 	};
 
+	const handleCloseWait = useCallback(
+		async (waitId: string) => {
+			if (isRemoteDisconnected || closingWaitIdsRef.current.has(waitId)) return;
+			closingWaitIdsRef.current.add(waitId);
+			setClosingWaitIds(prev => ({ ...prev, [waitId]: true }));
+			setActionError(null);
+			try {
+				await closeAgentWait(waitId);
+			} catch (err) {
+				if (mountedRef.current) setActionError(botErrorMessage(err));
+			} finally {
+				closingWaitIdsRef.current.delete(waitId);
+				if (mountedRef.current) {
+					setClosingWaitIds(prev => {
+						if (!(waitId in prev)) return prev;
+						const next = { ...prev };
+						delete next[waitId];
+						return next;
+					});
+				}
+			}
+		},
+		[closeAgentWait, isRemoteDisconnected],
+	);
+
 	const jumpToRun = (targetBotId: string | null, groupId: string | null, runId: string | null) => {
 		if (!runId) return;
 		if (groupId) {
@@ -529,6 +610,7 @@ export function BotAutonomyMonitor({ botId, onClose }: BotAutonomyMonitorProps) 
 	}
 
 	const brainCommits = snapshot.brainCommits ?? [];
+	const precheckSkips24h = snapshot.precheckZeroTokenSkips24h ?? 0;
 	const pendingDeferred = snapshot.subconscious.pendingDeferred ?? [];
 	const pendingHumanRequests = snapshot.subconscious.pendingHumanRequests ?? [];
 	const pendingTotal = snapshot.subconscious.pendingDeferredCount + snapshot.subconscious.pendingHumanRequestsCount;
@@ -736,10 +818,123 @@ export function BotAutonomyMonitor({ botId, onClose }: BotAutonomyMonitorProps) 
 					</button>
 				</div>
 
+				{/* Compact 0-token precheck skip telemetry strip (M8) */}
+				<div
+					data-autonomy-precheck-skips=""
+					className="omp-bot-surface-subtle mt-1.5 flex items-center justify-between gap-2 px-2.5 py-1.5 text-omp-xxs"
+				>
+					<span className="flex min-w-0 items-center gap-1.5 text-(--omp-dim)">
+						<Zap
+							size={11}
+							className={cx("shrink-0", precheckSkips24h > 0 ? "text-(--omp-success)" : "text-(--omp-dim)")}
+						/>
+						<span className="truncate">{t("bots.autonomy.precheckSkips24h")}</span>
+					</span>
+					<span
+						data-precheck-skip-count={String(precheckSkips24h)}
+						className={cx(
+							"shrink-0 font-mono font-semibold tabular-nums",
+							precheckSkips24h > 0 ? "text-(--omp-success)" : "text-(--omp-muted)",
+						)}
+					>
+						{precheckSkips24h}
+					</span>
+				</div>
+
 				{snapshot.partial && (
 					<div className="mt-2 flex items-center gap-1.5 rounded-md bg-(--omp-warning-dim) px-2 py-1 text-omp-xxs text-(--omp-warning)">
 						<AlertTriangle size={11} className="shrink-0" />
 						<span>{t("bots.autonomy.partialNotice")}</span>
+					</div>
+				)}
+			</section>
+
+			{/* Active Persistent Async Waits (M8) */}
+			<section className="omp-bot-card p-3" data-autonomy-waits="">
+				<div className="flex items-center justify-between gap-2">
+					<div className="flex min-w-0 items-center gap-1.5 text-omp-xs font-semibold text-(--omp-text)">
+						<Hourglass size={13} className="shrink-0 text-(--omp-accent)" />
+						<span className="truncate">{t("bots.autonomy.waitsTitle")}</span>
+						<span className="rounded-full bg-(--omp-selected-bg) px-1.5 py-0.5 font-mono text-omp-xxs text-(--omp-muted) tabular-nums">
+							{activeWaits.length}
+						</span>
+					</div>
+				</div>
+
+				{activeWaits.length === 0 ? (
+					<div className="mt-1.5 text-omp-xxs text-(--omp-dim)">{t("bots.autonomy.waitsEmpty")}</div>
+				) : (
+					<div className="mt-2 flex flex-col gap-1.5">
+						{activeWaits.map(wait => {
+							const botLabel = botNameById.get(wait.botId) ?? wait.botId;
+							const isClosing = Boolean(closingWaitIds[wait.id]);
+							return (
+								<div
+									key={wait.id}
+									data-agent-wait-id={wait.id}
+									className="omp-bot-surface-subtle px-2.5 py-2 text-omp-xxs"
+								>
+									<div className="flex items-start justify-between gap-2">
+										<div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+											<span className="max-w-[110px] truncate rounded bg-(--omp-selected-bg) px-1.5 py-0.5 font-medium text-(--omp-text)">
+												{botLabel}
+											</span>
+											<span
+												className={cx(
+													"rounded-full px-1.5 py-0.5 font-medium",
+													waitSourceTone(wait.wakeSource),
+												)}
+											>
+												{t(`bots.autonomy.waitSource.${wait.wakeSource}` as Parameters<typeof t>[0])}
+											</span>
+											{wait.wakeCount > 0 && (
+												<span className="rounded-full bg-(--omp-accent-dim) px-1.5 py-0.5 font-mono text-(--omp-accent) tabular-nums">
+													{t("bots.autonomy.waitWakeCount", { count: wait.wakeCount })}
+												</span>
+											)}
+										</div>
+										<button
+											type="button"
+											data-close-agent-wait={wait.id}
+											disabled={isClosing || isRemoteDisconnected}
+											aria-label={t("bots.autonomy.waitClose")}
+											title={t("bots.autonomy.waitClose")}
+											onClick={() => void handleCloseWait(wait.id)}
+											className="inline-flex shrink-0 items-center gap-1 rounded-md border border-(--omp-border-muted) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-muted) transition-colors hover:border-(--omp-error)/40 hover:text-(--omp-error) disabled:cursor-not-allowed disabled:opacity-45"
+										>
+											<X size={10} className="shrink-0" />
+											<span>{t("bots.autonomy.waitClose")}</span>
+										</button>
+									</div>
+
+									<div className="mt-1 break-words font-medium text-(--omp-text)">{wait.requestSummary}</div>
+									{wait.note.trim() && (
+										<div title={wait.note} className="mt-0.5 line-clamp-2 break-words text-(--omp-muted)">
+											{wait.note}
+										</div>
+									)}
+
+									{(wait.expiresAt !== null || wait.webhookTokenPreview) && (
+										<div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-(--omp-dim)">
+											{wait.expiresAt !== null && (
+												<span
+													title={formatBotExactDateTime(wait.expiresAt)}
+													className="inline-flex items-center gap-0.5 font-mono tabular-nums"
+												>
+													<Clock3 size={10} className="shrink-0" />
+													{t("bots.autonomy.waitExpiresIn", {
+														time: formatRelativeFuture(wait.expiresAt, liveNow),
+													})}
+												</span>
+											)}
+											{wait.webhookTokenPreview && (
+												<span className="truncate font-mono">{wait.webhookTokenPreview}</span>
+											)}
+										</div>
+									)}
+								</div>
+							);
+						})}
 					</div>
 				)}
 			</section>

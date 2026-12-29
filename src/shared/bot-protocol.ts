@@ -15,6 +15,25 @@ export interface BotQuietHours {
 export type BotDelegationDisplayMode = "compact" | "detailed" | "hidden";
 export interface BotWorkspaceSettings {
 	defaultApprovalMode: BotGlobalApprovalPolicy;
+	/** Warm-cache next-message Tab ghost prompt suggestions in Bot DM composer (default: true). */
+	promptSuggestionsEnabled?: boolean;
+}
+
+export interface BotContextUsageSnapshot {
+	botId: string;
+	tokensUsed: number;
+	contextWindow: number;
+	percent: number;
+	breakdown?: {
+		systemPrompt?: number;
+		memory?: number;
+		tools?: number;
+		messages?: number;
+	};
+	compacting?: boolean;
+	lastCompactedAt?: number | null;
+	lastSavedTokens?: number | null;
+	updatedAt: number;
 }
 export type BotActMode = "auto" | "on" | "off";
 export type BotComputerTakeover = "fallback" | "foreground" | "always" | "refuse";
@@ -232,9 +251,32 @@ export interface BotSkillItem {
 	path?: string;
 }
 
+export interface BotThread {
+	id: string;
+	botId: string;
+	title: string;
+	parentThreadId: string | null;
+	branchMessageId: string | null;
+	archived: boolean;
+	createdAt: number;
+	updatedAt: number;
+}
+
+export interface BotAsideSnapshot {
+	id: string;
+	botId: string;
+	question: string;
+	answer: string;
+	status: "running" | "complete" | "error" | "cancelled";
+	error?: string | null;
+	createdAt: number;
+	updatedAt: number;
+}
+
 export interface BotMessage {
 	id: string;
 	botId: string;
+	threadId?: string | null;
 	runId: string | null;
 	role: "user" | "assistant" | "system";
 	content: string;
@@ -252,6 +294,7 @@ export interface BotToolStep {
 	id: string;
 	botId: string;
 	groupId?: string | null;
+	threadId?: string | null;
 	runId: string;
 	toolName: string;
 	args: Record<string, unknown>;
@@ -277,6 +320,8 @@ export interface BotRoutine {
 	mode?: BotRoutineMode;
 	model?: string | null;
 	precheckCommand?: string | null;
+	/** Optional no-shell argv vector for direct process precheck execution (M8). */
+	precheckArgv?: string[] | null;
 	gateModel?: string | null;
 	suppressNoop?: boolean;
 	misfirePolicy?: BotRoutineMisfirePolicy;
@@ -308,6 +353,7 @@ export interface BotRoutineProposal {
 	mode?: BotRoutineMode | null;
 	suppressNoop?: boolean | null;
 	precheckCommand?: string | null;
+	precheckArgv?: string[] | null;
 	model?: string | null;
 	gateModel?: string | null;
 	misfirePolicy?: BotRoutineMisfirePolicy | null;
@@ -336,10 +382,18 @@ export interface BotExecutionMode {
 	speculativeWorktree?: BotSpeculativeWorktreeConfig;
 }
 
+export interface BotResourceLockWaitInfo {
+	kind: "workspace" | "browser";
+	target: string;
+	holderBotId: string;
+	holderBotName: string;
+}
+
 export interface BotRun {
 	id: string;
 	botId: string;
 	groupId?: string | null;
+	threadId?: string | null;
 	routineId: string | null;
 	trigger: "message" | "routine" | "manual";
 	state: BotRunState;
@@ -350,6 +404,9 @@ export interface BotRun {
 	retryAttempt?: number | null;
 	retryMaxAttempts?: number | null;
 	retryReason?: string | null;
+	waitingOnResource?: BotResourceLockWaitInfo | null;
+	/** Explicit foreground queue position when reordered (M13). */
+	queueOrder?: number | null;
 	model?: string | null;
 	provider?: string | null;
 	inputTokens?: number;
@@ -606,13 +663,29 @@ export interface BotEvolutionEntry {
 	reviewedAt?: number | null;
 }
 
+export type BotVaultSecretKind = "api_key" | "login" | "totp" | "env";
+
 export interface BotVaultSecretMeta {
 	keyName: string;
 	description: string;
 	scope: string;
+	kind?: BotVaultSecretKind;
+	username?: string | null;
+	allowedOrigins?: string[];
+	hasTotp?: boolean;
 	maskedHint: string;
 	createdAt: number;
 	updatedAt: number;
+}
+
+export interface BotSecretMetaInput {
+	description?: string;
+	scope?: string;
+	kind?: BotVaultSecretKind;
+	username?: string | null;
+	allowedOrigins?: string[];
+	/** Optional Base32 TOTP seed stored encrypted alongside login credentials. */
+	totpSecret?: string | null;
 }
 
 export interface BotManagedExtensionInfo {
@@ -872,6 +945,8 @@ export interface BotGroup {
 	notice: string;
 	memberIds: string[];
 	adminBotId: string | null;
+	/** Explicit single responsible owner for this group channel (defaults to adminBotId when null/unset). */
+	ownerBotId?: string | null;
 	mode: "admin" | "everyone";
 	workDir: string | null;
 	kind?: BotGroupKind;
@@ -889,6 +964,8 @@ export interface BotGroupSession {
 	groupId: string;
 	groupName: string;
 	initiatedByBotId: string | null;
+	/** Active owner bot responsible for converging/summarizing this session. */
+	ownerBotId?: string | null;
 	originRunId: string | null;
 	topic: string;
 	status: BotGroupSessionStatus;
@@ -903,6 +980,8 @@ export interface BotGroupSession {
 	humanIntervened: boolean;
 	/** True when Chief is actively awaiting this session synchronously in a DM turn. */
 	syncWithOrigin?: boolean;
+	/** Count of bounded inter-bot replies used in this session cycle. */
+	interBotReplyCount?: number;
 	startedAt: number;
 	endedAt: number | null;
 }
@@ -937,10 +1016,45 @@ export interface BotDelegation {
 	groupId?: string | null;
 	fromRunId?: string | null;
 	parentWorkRef?: string | null;
+	handoffMode?: "assign" | "transfer";
 	state: "queued" | "running" | "waiting" | "done" | "failed" | "cancelled";
 	result: string | null;
 	createdAt: number;
 	updatedAt: number;
+}
+
+export type BotAgentWaitWakeSource = "routine" | "webhook" | "check_back" | "manual";
+export type BotAgentWaitStatus = "open" | "woken" | "closed" | "expired";
+
+export interface BotAgentWait {
+	id: string;
+	botId: string;
+	groupId: string | null;
+	originRunId: string | null;
+	requestSummary: string;
+	note: string;
+	wakeSource: BotAgentWaitWakeSource;
+	routineId: string | null;
+	/** Masked preview or null (raw webhook token is only returned once on creation). */
+	webhookTokenPreview?: string | null;
+	status: BotAgentWaitStatus;
+	wakeCount: number;
+	expiresAt: number | null;
+	lastWokenAt: number | null;
+	createdAt: number;
+	updatedAt: number;
+}
+
+export interface CreateBotAgentWaitInput {
+	botId: string;
+	groupId?: string | null;
+	originRunId?: string | null;
+	requestSummary: string;
+	note: string;
+	wakeSource: BotAgentWaitWakeSource;
+	routineId?: string | null;
+	webhookToken?: string | null;
+	expiresAt?: number | null;
 }
 
 export interface BotMessageSearchHit {
@@ -1039,7 +1153,15 @@ export type BotEvent =
 	| { type: "bot.deleted"; botId: string }
 	| { type: "message.created"; message: BotMessage }
 	| { type: "message.updated"; message: BotMessage }
-	| { type: "message.delta"; botId: string; runId: string; delta: string; replace?: boolean }
+	| { type: "message.deleted"; botId: string; messageId: string; threadId?: string | null; runId?: string | null }
+	| {
+			type: "message.delta";
+			botId: string;
+			runId: string;
+			threadId?: string | null;
+			delta: string;
+			replace?: boolean;
+	  }
 	| {
 			type: "tool.started";
 			botId: string;
@@ -1048,6 +1170,7 @@ export type BotEvent =
 			toolName: string;
 			args: Record<string, unknown>;
 			groupId?: string | null;
+			threadId?: string | null;
 	  }
 	| {
 			type: "tool.ended";
@@ -1058,6 +1181,7 @@ export type BotEvent =
 			ok: boolean;
 			outputPreview: string | null;
 			groupId?: string | null;
+			threadId?: string | null;
 	  }
 	| { type: "run.updated"; run: BotRun }
 	| { type: "routine.updated"; routine: BotRoutine }
@@ -1132,6 +1256,28 @@ export type BotEvent =
 			ok?: boolean;
 			at: number;
 	  }
+	| {
+			type: "bot.context.updated";
+			botId: string;
+			usage: BotContextUsageSnapshot;
+	  }
+	| {
+			type: "bot.suggestion.updated";
+			botId: string;
+			suggestion: string | null;
+			runId?: string | null;
+	  }
+	| {
+			type: "bot.aside.updated";
+			botId: string;
+			aside: BotAsideSnapshot;
+	  }
+	| { type: "thread.created"; thread: BotThread }
+	| { type: "thread.updated"; thread: BotThread }
+	| { type: "thread.deleted"; botId: string; threadId: string }
+	| { type: "wait.updated"; wait: BotAgentWait }
+	| { type: "wait.deleted"; waitId: string; botId: string }
+	| { type: "queue.reordered"; botId: string; threadId?: string | null; runIds: string[] }
 	| {
 			type: "log";
 			botId: string;
@@ -1218,7 +1364,17 @@ export interface CreateGroupInput {
 export type UpdateGroupInput = Partial<
 	Pick<
 		BotGroup,
-		"name" | "notice" | "memberIds" | "adminBotId" | "mode" | "workDir" | "kind" | "archived" | "section" | "pinned"
+		| "name"
+		| "notice"
+		| "memberIds"
+		| "adminBotId"
+		| "ownerBotId"
+		| "mode"
+		| "workDir"
+		| "kind"
+		| "archived"
+		| "section"
+		| "pinned"
 	>
 >;
 
@@ -1231,6 +1387,8 @@ export interface CreateRoutineInput {
 	mode?: BotRoutineMode;
 	model?: string | null;
 	precheckCommand?: string | null;
+	/** Optional no-shell argv vector for direct process precheck execution (M8). */
+	precheckArgv?: string[] | null;
 	gateModel?: string | null;
 	suppressNoop?: boolean;
 	misfirePolicy?: BotRoutineMisfirePolicy;
@@ -1238,6 +1396,26 @@ export interface CreateRoutineInput {
 	ownerBotId?: string;
 	targetGroupId?: string | null;
 }
+
+export type UpdateRoutineInput = Partial<
+	Pick<
+		BotRoutine,
+		| "name"
+		| "prompt"
+		| "schedule"
+		| "enabled"
+		| "mode"
+		| "model"
+		| "precheckCommand"
+		| "precheckArgv"
+		| "gateModel"
+		| "suppressNoop"
+		| "misfirePolicy"
+		| "track"
+		| "ownerBotId"
+		| "targetGroupId"
+	>
+>;
 
 export interface PairingInfo {
 	code: string;
@@ -1287,6 +1465,9 @@ export interface BotBootstrapSnapshot {
 	companionNodes?: CompanionNodeInfo[];
 	companionLocalStatus?: CompanionBridgeStatus | null;
 	executiveSettings?: BotExecutiveSettings;
+	contextUsageByBot?: Record<string, BotContextUsageSnapshot>;
+	threads?: BotThread[];
+	agentWaits?: BotAgentWait[];
 }
 
 export type RemoteExposureMode = "cloudflare-tunnel" | "direct";
@@ -1373,6 +1554,54 @@ export interface RemoteHostUpgradeStatus {
 	error?: string | null;
 }
 
+export type BotMcpGrantAction =
+	"read_status" | "chat" | "delegate" | "memory_read" | "routines_read" | "routines_trigger" | "files_read";
+
+export interface BotMcpGrantPublic {
+	id: string;
+	name: string;
+	allowedActions: BotMcpGrantAction[];
+	allowedBotIds: string[];
+	rateLimitPerHour: number;
+	maxConcurrent: number;
+	dailyBudgetUsd: number | null;
+	revokedAt: number | null;
+	createdAt: number;
+	lastUsedAt: number | null;
+}
+
+export interface CreateBotMcpGrantInput {
+	name: string;
+	allowedActions: BotMcpGrantAction[];
+	allowedBotIds: string[];
+	rateLimitPerHour?: number;
+	maxConcurrent?: number;
+	dailyBudgetUsd?: number | null;
+}
+
+export interface CreateBotMcpGrantResult {
+	grant: BotMcpGrantPublic;
+	/** Raw Bearer token shown ONCE on creation (only SHA-256 hash is stored). */
+	token: string;
+}
+
+export interface BotMcpServerStatus {
+	enabled: boolean;
+	endpointUrl: string | null;
+	port?: number | null;
+	grants: BotMcpGrantPublic[];
+}
+
+export interface BotHostSafeModeInfo {
+	active: true;
+	reason: string;
+	dbSchemaVersion?: number | null;
+	hostSchemaVersion?: number | null;
+	crashCount?: number;
+	recoveryHint: string;
+	enteredAt: number;
+}
+
 export interface RemoteHostInfo {
 	hostVersion: string;
 	appVersion?: string;
@@ -1386,6 +1615,11 @@ export interface RemoteHostInfo {
 	canSelfUpgrade: boolean;
 	upgradeHint?: string;
 	upgradeStatus?: RemoteHostUpgradeStatus;
+	safeMode?: boolean;
+	safeModeReason?: string;
+	dbSchemaVersion?: number | null;
+	hostSchemaVersion?: number | null;
+	recoveryHint?: string;
 }
 
 export interface RemoteHostUpgradeResult {
@@ -1461,6 +1695,7 @@ export interface BotMigrationRoutineRecord {
 	mode?: BotRoutineMode;
 	model?: string | null;
 	precheckCommand?: string | null;
+	precheckArgv?: string[] | null;
 	gateModel?: string | null;
 	suppressNoop?: boolean;
 	misfirePolicy?: BotRoutineMisfirePolicy;
@@ -1720,4 +1955,8 @@ export interface BotAutonomySnapshot {
 		pendingDeferred?: BotDeferredApproval[];
 		pendingHumanRequests?: BotHumanRequest[];
 	};
+	/** Active persistent async waits (M8). */
+	activeWaits?: BotAgentWait[];
+	/** Count of 0-token precheck skips in the last 24h (M8). */
+	precheckZeroTokenSkips24h?: number;
 }

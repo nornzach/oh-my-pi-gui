@@ -10,6 +10,7 @@ import {
 	HelpCircle,
 	Loader2,
 	Network,
+	PanelRightOpen,
 	ShieldAlert,
 	X,
 	XCircle,
@@ -148,6 +149,7 @@ export interface DelegationChainCardProps {
 	onResolveApproval?: (approvalId: string, approved: boolean, choice?: string) => void | Promise<void>;
 	onAnswerDelegation?: (workRef: string, answer: string) => void | { ok: boolean; error?: string } | Promise<unknown>;
 	onSelectBot?: (botId: string) => void;
+	onInspectTeammate?: (botId: string) => void;
 }
 
 function InlineAskBackInput({
@@ -358,6 +360,7 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 	onResolveApproval,
 	onAnswerDelegation,
 	onSelectBot,
+	onInspectTeammate,
 }: DelegationChainCardProps) {
 	const t = useT();
 	const hasLive = delegations.some(d => isDelegationLive(d.state));
@@ -468,6 +471,18 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 									</button>
 								) : (
 									<span className="truncate text-omp-xs font-semibold text-(--omp-text)">{targetName}</span>
+								)}
+								{onInspectTeammate && toBot && (
+									<button
+										type="button"
+										data-bot-inspect-teammate={toBot.id}
+										onClick={() => onInspectTeammate(toBot.id)}
+										title={t("bots.teammate.watchInSplit", { name: toBot.name })}
+										className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-(--omp-border-muted) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-muted) hover:border-(--omp-accent)/40 hover:text-(--omp-accent)"
+									>
+										<PanelRightOpen size={10} />
+										<span className="hidden sm:inline">{t("bots.teammate.splitShort")}</span>
+									</button>
 								)}
 								{delegation.state === "running" && <LiveToolBadge botId={delegation.toBotId} />}
 							</div>
