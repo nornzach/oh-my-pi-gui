@@ -106,6 +106,12 @@ export type CompanionBotInvokeParams = {
 	executionMode?: unknown;
 	/** Optional correlation key allowing remote host to cancel an in-flight local invoke cleanly. */
 	invokeKey?: string;
+	/** Optional caller provenance for cross-machine pulse rendering and auditability. */
+	fromBotId?: string;
+	fromBotName?: string;
+	groupId?: string | null;
+	/** True when invoked from a silent background run (T1-T4 / scheduled routine) so the local bot stays silent. */
+	silentBackground?: boolean;
 };
 
 export type CompanionBotInvokeResult = {

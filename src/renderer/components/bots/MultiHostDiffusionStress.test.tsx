@@ -1,0 +1,1059 @@
+import { parseHTML } from "linkedom";
+import { act, type ReactElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { isSilentBackgroundFailureRun } from "../../../shared/bot-core/background-runs";
+import { isHiddenBotStubMessage } from "../../../shared/bot-message-preview";
+import type {
+	BotCrossCallLink,
+	BotGroup,
+	BotProfile,
+	BotRoutine,
+	BotRun,
+	SavedRemoteHost,
+} from "../../../shared/bot-protocol";
+import { I18nProvider } from "../../lib/i18n";
+import { countGroupUnreadMessages, useBotHostStore } from "../../stores/bot-host";
+import { BotCallPulseOverlay } from "./BotCallPulseOverlay";
+import { BotChatPanel } from "./BotChatPanel";
+import { BotHostActionMenu } from "./BotHostActionMenu";
+import { BotRosterSidebar } from "./BotRosterSidebar";
+import { BotWorkspaceActiveContext } from "./bot-workspace-context";
+import { GroupChatPanel } from "./GroupChatPanel";
+import { HostSettingsModal } from "./HostSettingsModal";
+
+const { document, window, Event, HTMLElement, HTMLInputElement, Element, Node } =
+	parseHTML("<html><body></body></html>");
+const storageMap = new Map<string, string>();
+const mockLocalStorage = {
+	getItem: (k: string) => storageMap.get(k) ?? null,
+	setItem: (k: string, v: string) => storageMap.set(k, v),
+	removeItem: (k: string) => storageMap.delete(k),
+	clear: () => storageMap.clear(),
+	get length() {
+		return storageMap.size;
+	},
+	key: (i: number) => [...storageMap.keys()][i] ?? null,
+};
+const globals = globalThis as Record<string, unknown>;
+globals.document = document;
+globals.window = window;
+globals.Event = Event;
+globals.HTMLElement = HTMLElement;
+globals.HTMLInputElement = HTMLInputElement;
+globals.Element = Element;
+globals.Node = Node;
+globals.localStorage = mockLocalStorage;
+globals.IS_REACT_ACT_ENVIRONMENT = true;
+globals.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(performance.now()), 0);
+globals.cancelAnimationFrame = (id: number) => clearTimeout(id);
+
+const initialBotState = useBotHostStore.getState();
+let root: Root | null = null;
+let container: HTMLDivElement | null = null;
+
+async function mount(node: ReactElement): Promise<void> {
+	if (!container) {
+		container = document.createElement("div");
+		document.body.appendChild(container);
+	}
+	if (!root) {
+		root = createRoot(container);
+	}
+	await act(async () => {
+		root!.render(
+			<I18nProvider>
+				<BotWorkspaceActiveContext.Provider value={true}>{node}</BotWorkspaceActiveContext.Provider>
+			</I18nProvider>,
+		);
+	});
+}
+
+beforeEach(() => {
+	vi.restoreAllMocks();
+	storageMap.clear();
+	useBotHostStore.setState(initialBotState, true);
+});
+
+afterEach(async () => {
+	if (root) {
+		await act(async () => {
+			root!.unmount();
+		});
+		root = null;
+	}
+	container?.remove();
+	container = null;
+	useBotHostStore.setState(initialBotState, true);
+});
+
+function makeBot(id: string, name: string, isMain = false): BotProfile {
+	return {
+		id,
+		name,
+		avatar: name.slice(0, 2).toUpperCase(),
+		role: isMain ? "Orchestrator" : "Specialist",
+		isMain,
+		instructions: "",
+		model: "anthropic/claude-sonnet-4-5",
+		engine: "omp",
+		status: "ready",
+		createdAt: 100,
+		updatedAt: 200,
+	};
+}
+
+function makeGroup(id: string, name: string, memberIds: string[]): BotGroup {
+	return {
+		id,
+		name,
+		notice: "",
+		memberIds,
+		adminBotId: memberIds[0] ?? null,
+		mode: "admin",
+		workDir: null,
+		kind: "persistent",
+		createdAt: 100,
+		updatedAt: 200,
+	};
+}
+
+function makeHost(id: string, name: string, baseUrl: string): SavedRemoteHost {
+	return {
+		id,
+		name,
+		baseUrl,
+		sshHost: "100.90.1.2",
+		sshUser: "root",
+		backend: "native",
+		appVersion: "1.10.2",
+		lastConnectedAt: 500,
+	};
+}
+
+function PulseOverlayTestHarness({ links }: { links: readonly BotCrossCallLink[] }) {
+	const ref = { current: null as HTMLDivElement | null };
+	return (
+		<div
+			ref={el => {
+				ref.current = el;
+			}}
+			data-test-overlay-root=""
+		>
+			<div data-host-anchor="remote:h1" data-test-y="10" />
+			<div data-bot-anchor="remote:h1:remote-chief" data-bot-chief-anchor="remote:h1" data-test-y="60" />
+			<div data-bot-anchor="remote:h1:remote-worker-a" data-test-y="110" />
+			<div data-group-anchor="remote:h1:grp-1" data-test-y="170" />
+			<div data-host-anchor="local" data-test-y="250" />
+			<div data-bot-anchor="local:local-chief" data-bot-chief-anchor="local" data-test-y="310" />
+			<div data-bot-anchor="local:local-scout" data-test-y="370" />
+			<BotCallPulseOverlay containerRef={ref} links={links} layoutVersion="v1" />
+		</div>
+	);
+}
+
+describe("Multi-Host, Pulse Overlay & Silent Background Diffusion Stress Tests", () => {
+	it("hides standalone [HEARTBEAT_OK] / [NOOP] / [PASS] assistant replies while preserving real messages mentioning them", () => {
+		expect(isHiddenBotStubMessage({ role: "assistant", content: "[HEARTBEAT_OK]" })).toBe(true);
+		expect(isHiddenBotStubMessage({ role: "assistant", content: "  **[NOOP]**  " })).toBe(true);
+		expect(isHiddenBotStubMessage({ senderKind: "bot", content: "[PASS]." })).toBe(true);
+		expect(isHiddenBotStubMessage({ role: "assistant", content: "Explaining how [NOOP] works in routines." })).toBe(
+			false,
+		);
+		expect(
+			isHiddenBotStubMessage({
+				role: "assistant",
+				content: "[NOOP]",
+				viewCard: { id: "vc1", kind: "callout", data: { body: "Alert" } },
+			}),
+		).toBe(false);
+	});
+
+	it("anchors group-triggered companion.call onto data-group-anchor, avoids hijacking filtered same-machine delegations onto Chief, and fans parallel arcs cleanly", async () => {
+		const rectSpy = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+			if (this.hasAttribute("data-test-overlay-root")) {
+				return {
+					top: 0,
+					left: 0,
+					right: 260,
+					bottom: 500,
+					width: 260,
+					height: 500,
+					x: 0,
+					y: 0,
+					toJSON: () => ({}),
+				} as DOMRect;
+			}
+			const yAttr = this.getAttribute("data-test-y");
+			const y = yAttr ? Number(yAttr) : 0;
+			return {
+				top: y,
+				left: 0,
+				right: 240,
+				bottom: y + 36,
+				width: 240,
+				height: 36,
+				x: 0,
+				y,
+				toJSON: () => ({}),
+			} as DOMRect;
+		});
+
+		const links: BotCrossCallLink[] = [
+			{
+				id: "grp-call-1",
+				fromHostKey: "remote:h1",
+				fromBotId: "",
+				fromBotName: "War Room",
+				toHostKey: "local",
+				toBotId: "local-scout",
+				toBotName: "Scout",
+				groupId: "grp-1",
+				crossMachine: true,
+				state: "active",
+				startedAt: 1,
+			},
+			{
+				id: "grp-call-2",
+				fromHostKey: "remote:h1",
+				fromBotId: "remote-chief",
+				fromBotName: "Chief",
+				toHostKey: "local",
+				toBotId: "local-chief",
+				toBotName: "Chief",
+				crossMachine: true,
+				state: "active",
+				startedAt: 2,
+			},
+			// Filtered same-machine delegation whose target `remote-worker-hidden` is NOT rendered in DOM -> must NOT hijack onto Chief!
+			{
+				id: "filtered-same-machine",
+				fromHostKey: "remote:h1",
+				fromBotId: "remote-worker-a",
+				toHostKey: "remote:h1",
+				toBotId: "remote-worker-hidden",
+				crossMachine: false,
+				state: "active",
+				startedAt: 3,
+			},
+		];
+
+		await mount(<PulseOverlayTestHarness links={links} />);
+
+		// Group call originates from y = 170 + 18 = 188 (group row), NOT host header (28) or Chief (78)!
+		const grpArc = document.querySelector<SVGGElement>('[data-call-link-id="grp-call-1"]');
+		expect(grpArc).not.toBeNull();
+		const grpPathD = grpArc?.querySelector("path")?.getAttribute("d") ?? "";
+		expect(grpPathD).toContain("M 7.0 188.0");
+		expect(grpPathD).toContain("7.0 388.0");
+
+		// Second parallel cross-machine arc gets fanned onto a distinct lane (strictly different cx!) with staggered animationDelay!
+		const secondArc = document.querySelector<SVGGElement>('[data-call-link-id="grp-call-2"]');
+		expect(secondArc).not.toBeNull();
+		const secondPathD = secondArc?.querySelector("path")?.getAttribute("d") ?? "";
+		const cx1 = grpPathD.match(/Q\s+([-\d.]+)/)?.[1];
+		const cx2 = secondPathD.match(/Q\s+([-\d.]+)/)?.[1];
+		expect(cx1).toBeTruthy();
+		expect(cx2).toBeTruthy();
+		expect(cx1).not.toBe(cx2);
+		const secondPulsePath = secondArc?.querySelector<SVGPathElement>(".omp-bot-call-pulse-path");
+		expect(secondPulsePath?.style.animationDelay).toBe("-280ms");
+
+		// Filtered same-machine delegation MUST NOT hijack onto Chief or Host header!
+		expect(document.querySelector('[data-call-link-id="filtered-same-machine"]')).toBeNull();
+		rectSpy.mockRestore();
+	});
+
+	it("renders collapsed rail multi-machine switcher, inline upgrade progress + Cancel, global upgradeBusy, and safe fallback for failedAttention", async () => {
+		const origWidth = window.innerWidth;
+		Object.defineProperty(window, "innerWidth", { value: 1200, configurable: true, writable: true });
+
+		const cancelRemoteUpgrade = vi.fn();
+		const selectHostTarget = vi.fn(async () => undefined);
+		const chief = makeBot("b1", "Chief", true);
+		const h1 = makeHost("h1", "Tokyo Node", "http://100.90.1.1:18780");
+		const h2 = makeHost("h2", "Frankfurt Node", "http://100.90.1.2:18780");
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connected: true,
+			connectionState: "connected",
+			connection: { baseUrl: h1.baseUrl, token: "tok1" },
+			savedRemoteHosts: [h1, h2],
+			bots: [chief],
+			failedAttention: { "bot:b1": "raw-run-uuid-should-never-appear" },
+			remoteUpgradingHostId: "h1",
+			cancelRemoteUpgrade,
+			selectHostTarget,
+			loadAllHostRosters: vi.fn(async () => undefined),
+		});
+
+		await mount(<BotRosterSidebar onOpenCreateBot={vi.fn()} onOpenCreateGroup={vi.fn()} onOpenSettings={vi.fn()} />);
+
+		// Raw run UUID in failedAttention must NEVER render in sidebar text!
+		expect(document.body.textContent).not.toContain("raw-run-uuid-should-never-appear");
+
+		// Upgrading host h1 displays inline progress + Cancel button that invokes cancelRemoteUpgrade().
+		const progressBar = document.querySelector('[data-host-upgrade-progress="remote:h1"]');
+		expect(progressBar).not.toBeNull();
+		const cancelBtn = progressBar?.querySelector<HTMLButtonElement>("button");
+		await act(async () => {
+			cancelBtn?.click();
+		});
+		expect(cancelRemoteUpgrade).toHaveBeenCalledTimes(1);
+
+		// Second host's quick-upgrade button is disabled while h1 is upgrading!
+		const h2UpgradeBtn = document.querySelector<HTMLButtonElement>('[data-host-quick-upgrade="remote:h2"]');
+		expect(h2UpgradeBtn?.disabled).toBe(true);
+
+		// Collapse sidebar -> collapsed rail shows multi-machine switcher strip!
+		const collapseBtn = document.querySelector<HTMLButtonElement>(
+			'button[aria-label*="Collapse"], button[title*="Collapse"]',
+		);
+		expect(collapseBtn).not.toBeNull();
+		await act(async () => {
+			collapseBtn?.click();
+		});
+		const collapsedStrip = document.querySelector("[data-collapsed-host-strip]");
+		expect(collapsedStrip).not.toBeNull();
+		const h2CollapsedBtn = collapsedStrip?.querySelector<HTMLButtonElement>('[data-collapsed-host="remote:h2"]');
+		expect(h2CollapsedBtn).not.toBeNull();
+		await act(async () => {
+			h2CollapsedBtn?.click();
+		});
+		expect(selectHostTarget).toHaveBeenCalledWith("remote:h2", null);
+
+		Object.defineProperty(window, "innerWidth", { value: origWidth, configurable: true, writable: true });
+	});
+
+	it("disables Save on empty remote name and respects IME composition on Escape in BotHostActionMenu", async () => {
+		const onSaveMeta = vi.fn(async () => undefined);
+		await mount(
+			<BotHostActionMenu
+				hostKey="remote:h1"
+				hostKind="remote"
+				isActive
+				isReady
+				currentName="Tokyo"
+				currentDescription="GPU box"
+				onSaveMeta={onSaveMeta}
+			/>,
+		);
+
+		const trigger = document.querySelector<HTMLButtonElement>('[data-host-menu-trigger="remote:h1"]');
+		await act(async () => {
+			trigger?.click();
+		});
+
+		const editItem = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find(
+			b => b.textContent?.toLowerCase().includes("name") || b.textContent?.toLowerCase().includes("edit"),
+		);
+		await act(async () => {
+			editItem?.click();
+		});
+
+		// Pressing Escape during IME composition must NOT close the editor!
+		await act(async () => {
+			const imeEsc = new Event("keydown", { bubbles: true });
+			Object.assign(imeEsc, { key: "Escape", isComposing: true });
+			document.dispatchEvent(imeEsc);
+		});
+		expect(document.querySelector('[data-host-menu-popover="remote:h1"]')).not.toBeNull();
+
+		// Clearing remote name disables submit button so whitespace-only save is prevented.
+		const nameInput = document.querySelector<HTMLInputElement>('[data-host-menu-popover="remote:h1"] input');
+		expect(nameInput).not.toBeNull();
+		const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(nameInput!), "value");
+		descriptor?.set?.call(nameInput, "   ");
+		const inputRec = nameInput as unknown as Record<string, unknown>;
+		const propsKey = Object.getOwnPropertyNames(inputRec).find(k => k.startsWith("__reactProps$"));
+		const inputProps = propsKey ? (inputRec[propsKey] as { onChange?: (ev: object) => void } | undefined) : undefined;
+		await act(async () => {
+			inputProps?.onChange?.({ target: nameInput, currentTarget: nameInput });
+		});
+		const submitBtn = document.querySelector<HTMLButtonElement>('button[type="submit"]');
+		expect(submitBtn?.disabled).toBe(true);
+
+		// Real non-IME Escape closes the popover cleanly.
+		await act(async () => {
+			const realEsc = new Event("keydown", { bubbles: true });
+			Object.assign(realEsc, { key: "Escape", isComposing: false });
+			document.dispatchEvent(realEsc);
+		});
+		expect(document.querySelector('[data-host-menu-popover="remote:h1"]')).toBeNull();
+	});
+
+	it("closes HostSettingsModal cleanly when direct editSshHostId target no longer exists (no ghost deadlock)", async () => {
+		const onClose = vi.fn();
+		const loadSavedRemoteHosts = vi.fn(async () => [makeHost("h-other", "Other", "http://100.90.1.9:18780")]);
+		useBotHostStore.setState({
+			savedRemoteHosts: [],
+			loadSavedRemoteHosts,
+		});
+
+		await mount(<HostSettingsModal open initialIntent={{ editSshHostId: "h-deleted" }} onClose={onClose} />);
+		await vi.waitFor(() => {
+			expect(onClose).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it("promotes foreground queued user message cleanly behind a running silent T3 track and hides silent delegations/sessions in BotChatPanel", async () => {
+		const chief = makeBot("chief", "Chief", true);
+		const worker = makeBot("worker", "Watchtower");
+		const cancelRun = vi.fn(async () => undefined);
+		const t3Run: BotRun = {
+			id: "run-t3",
+			botId: chief.id,
+			routineId: "track:proactive_exec",
+			trigger: "routine",
+			state: "running",
+			createdAt: 1000,
+			startedAt: 1000,
+			endedAt: null,
+			error: null,
+		};
+		const userQueuedRun: BotRun = {
+			id: "run-user-queued",
+			botId: chief.id,
+			routineId: null,
+			trigger: "message",
+			state: "queued",
+			createdAt: 2000,
+			startedAt: null,
+			endedAt: null,
+			error: null,
+		};
+		useBotHostStore.setState({
+			hostMode: "local",
+			connected: true,
+			connectionState: "connected",
+			bots: [chief, worker],
+			runs: [t3Run, userQueuedRun],
+			messages: {
+				[chief.id]: [
+					{
+						id: "m-user-1",
+						botId: chief.id,
+						runId: userQueuedRun.id,
+						role: "user",
+						source: "chat",
+						content: "Explain the latency spike",
+						createdAt: 2000,
+					},
+				],
+			},
+			messagesLoadedByBot: { [chief.id]: true },
+			delegations: [
+				{
+					id: "del-silent",
+					workRef: "w-silent",
+					fromBotId: chief.id,
+					toBotId: worker.id,
+					fromRunId: t3Run.id,
+					goal: "Secret background T3 delegation",
+					state: "running",
+					result: null,
+					createdAt: 1100,
+					updatedAt: 1100,
+				},
+			],
+			groupSessions: [
+				{
+					id: "gs-silent",
+					groupId: "g-bg",
+					groupName: "Silent Mission Room",
+					initiatedByBotId: chief.id,
+					originRunId: t3Run.id,
+					topic: "Silent T3 roundtable",
+					status: "running",
+					currentRound: 1,
+					maxRounds: 2,
+					participantIds: [worker.id],
+					activeSpeakerIds: [worker.id],
+					passedByRound: {},
+					conclusionSummary: null,
+					humanIntervened: false,
+					startedAt: 1200,
+					endedAt: null,
+				},
+			],
+			cancelRun,
+		});
+
+		await mount(<BotChatPanel bot={chief} onOpenDrawer={vi.fn()} />);
+
+		// User message is promoted cleanly out of dashed queued box and shows normal text + live thinking + Stop button!
+		expect(document.querySelector('[data-bot-queued-run="run-user-queued"]')).toBeNull();
+		expect(document.body.textContent).toContain("Explain the latency spike");
+
+		// Silent T3 delegation & war-room session MUST NOT leak into foreground chat!
+		expect(document.body.textContent).not.toContain("Secret background T3 delegation");
+		expect(document.body.textContent).not.toContain("Silent T3 roundtable");
+
+		// Clicking Stop targets the foreground queued run, NOT the silent T3 run!
+		const stopBtn = document.querySelector<HTMLButtonElement>('button[aria-label*="Stop"], button[title*="Stop"]');
+		expect(stopBtn).not.toBeNull();
+		await act(async () => {
+			stopBtn?.click();
+		});
+		expect(cancelRun).toHaveBeenCalledWith("run-user-queued");
+	});
+
+	it("suppresses silent group routine unattached toolSteps and silent group sessions in GroupChatPanel", async () => {
+		const chief = makeBot("chief", "Chief", true);
+		const worker = makeBot("worker", "Watchtower");
+		const grp = makeGroup("grp-quiet", "Ops Standup", [chief.id, worker.id]);
+		const silentGroupRoutine: BotRoutine = {
+			id: "r-grp-hb",
+			botId: chief.id,
+			name: "Standup Heartbeat",
+			prompt: "Check quietly",
+			schedule: { kind: "interval", everyMs: 3600_000, anchor: 1000 },
+			enabled: true,
+			nextRunAt: 5000,
+			mode: "heartbeat",
+			suppressNoop: true,
+			targetGroupId: grp.id,
+			createdAt: 100,
+			updatedAt: 100,
+		};
+		const silentGroupRun: BotRun = {
+			id: "run-grp-silent",
+			botId: chief.id,
+			groupId: grp.id,
+			routineId: silentGroupRoutine.id,
+			trigger: "routine",
+			state: "succeeded",
+			createdAt: 1000,
+			startedAt: 1000,
+			endedAt: 1500,
+			error: null,
+		};
+
+		useBotHostStore.setState({
+			hostMode: "local",
+			connected: true,
+			connectionState: "connected",
+			bots: [chief, worker],
+			groups: [grp],
+			routines: [silentGroupRoutine],
+			runs: [silentGroupRun],
+			groupMessages: { [grp.id]: [] },
+			groupMessagesLoaded: { [grp.id]: true },
+			toolSteps: {
+				[silentGroupRun.id]: [
+					{
+						id: "step-silent-grp-1",
+						botId: chief.id,
+						groupId: grp.id,
+						runId: silentGroupRun.id,
+						toolName: "local_activity_query",
+						args: {},
+						state: "succeeded",
+						outputPreview: "No alerts",
+						startedAt: 1100,
+						endedAt: 1200,
+					},
+				],
+			},
+			groupSessions: [
+				{
+					id: "gs-grp-silent",
+					groupId: grp.id,
+					groupName: grp.name,
+					initiatedByBotId: chief.id,
+					originRunId: silentGroupRun.id,
+					topic: "Hidden silent standup",
+					status: "running",
+					currentRound: 1,
+					maxRounds: 2,
+					participantIds: [worker.id],
+					activeSpeakerIds: [worker.id],
+					passedByRound: {},
+					conclusionSummary: null,
+					humanIntervened: false,
+					startedAt: 1100,
+					endedAt: null,
+				},
+			],
+		});
+
+		await mount(<GroupChatPanel group={grp} onOpenDrawer={vi.fn()} />);
+
+		expect(document.body.textContent).not.toContain("local_activity_query");
+		expect(document.body.textContent).not.toContain("Hidden silent standup");
+	});
+
+	it("enforces store diffusion contracts: runId:null & handoff unread silence, empty-toolId pulse fade, ws:// fromRemoteUrl matching, incoming: dedupe, group.deleted pruning, and inactive upgrade isolation", async () => {
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		const origFetch = globalThis.fetch;
+		const listeners: Array<(ev: unknown) => void> = [];
+		const h1 = makeHost("h1", "Tokyo Node", "http://100.90.162.47:18780");
+		const h2 = makeHost("h2", "Berlin Node", "http://100.109.33.119:18780");
+		const chief = makeBot("local-chief", "Chief", true);
+		const scout = makeBot("local-scout", "Scout");
+		const grp = makeGroup("grp-1", "Ops Room", [chief.id, scout.id]);
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				botHost: {
+					listSavedHosts: vi.fn(async () => [h1, h2]),
+					selectSavedHost: vi.fn(async (id: string) =>
+						id === "h2" ? { baseUrl: h2.baseUrl, token: "tok-h2", host: h2 } : null,
+					),
+				},
+				bots: {
+					bootstrap: vi.fn(async () => ({
+						bots: [chief, scout],
+						routines: [],
+						runs: [],
+						approvals: [],
+						audit: [],
+						groups: [grp],
+						groupMessages: [],
+						groupSessions: [],
+						toolSteps: [],
+						delegations: [],
+						computers: {},
+						targetSummaries: {},
+						companionLocalStatus: {
+							connected: true,
+							remoteUrl: h1.baseUrl,
+							nodeId: "mac-1",
+							lastSyncAt: null,
+							error: null,
+							peers: [
+								{ remoteUrl: h1.baseUrl, connected: true, lastSyncAt: null, error: null },
+								{ remoteUrl: h2.baseUrl, connected: true, lastSyncAt: null, error: null },
+							],
+						},
+					})),
+					onEvent: vi.fn((cb: (ev: unknown) => void) => {
+						listeners.push(cb);
+						return () => {
+							const idx = listeners.indexOf(cb);
+							if (idx >= 0) listeners.splice(idx, 1);
+						};
+					}),
+					listMessages: vi.fn(async () => []),
+					markRead: vi.fn(async () => undefined),
+				},
+			},
+		};
+
+		try {
+			await useBotHostStore.getState().switchHostMode("local");
+			useBotHostStore.setState({
+				savedRemoteHosts: [h1, h2],
+				activeTarget: { kind: "bot", id: chief.id },
+				activeBotId: chief.id,
+			});
+
+			const emitLocal = (ev: unknown) => {
+				for (const fn of [...listeners]) fn(ev);
+			};
+
+			// 1. Bootstrap hydrated companionLocalStatus with multi-peer list!
+			expect(useBotHostStore.getState().companionLocalStatus?.peers).toHaveLength(2);
+
+			// 2. Synthetic create_bot greeting (runId: null) and internal handoff (senderBotId: null) MUST NOT increment unread!
+			emitLocal({
+				type: "message.created",
+				message: {
+					id: "m-greeting",
+					botId: scout.id,
+					runId: null,
+					role: "assistant",
+					source: "chat",
+					content: "Hello I am Scout!",
+					createdAt: Date.now(),
+				},
+			});
+			emitLocal({
+				type: "message.created",
+				message: {
+					id: "m-handoff",
+					botId: scout.id,
+					runId: "run-worker-1",
+					role: "assistant",
+					source: "handoff",
+					senderBotId: null,
+					content: "Internal delegation result",
+					createdAt: Date.now() + 1,
+				},
+			});
+			expect(useBotHostStore.getState().unreadCounts[`bot:${scout.id}`] ?? 0).toBe(0);
+
+			// 3. tool.started (local_bot_invoke) -> tool.ended with empty toolId "" still fades toolcall: pulse link cleanly!
+			emitLocal({
+				type: "tool.started",
+				botId: chief.id,
+				runId: "run-fg-1",
+				toolId: "step-invoke-77",
+				toolName: "local_bot_invoke",
+				args: { bot_name: "Scout", task: "Check repo" },
+				groupId: grp.id,
+			});
+			expect(
+				useBotHostStore
+					.getState()
+					.crossCallLinks.some(l => l.id === "toolcall:step-invoke-77" && l.state === "active"),
+			).toBe(true);
+
+			emitLocal({
+				type: "tool.ended",
+				botId: chief.id,
+				runId: "run-fg-1",
+				toolId: "",
+				toolName: "local_bot_invoke",
+				ok: true,
+				outputPreview: "done",
+				groupId: grp.id,
+			});
+			expect(useBotHostStore.getState().crossCallLinks.find(l => l.id === "toolcall:step-invoke-77")?.state).toBe(
+				"fading",
+			);
+
+			// 4. companion.call with ws://.../api/companion-bridge resolves to remote:h1 & deduplicates incoming:<id> vs <id>!
+			emitLocal({
+				type: "companion.call",
+				callId: "incoming:inv-99",
+				phase: "start",
+				fromRemoteUrl: "ws://100.90.162.47:18780/api/companion-bridge",
+				fromBotId: "remote-chief",
+				fromBotName: "Chief",
+				toHostKey: "local",
+				toBotId: scout.id,
+				toBotName: "Scout",
+				groupId: grp.id,
+				at: Date.now(),
+			});
+			const incomingLink = useBotHostStore.getState().crossCallLinks.find(l => l.id === "incoming:inv-99");
+			expect(incomingLink?.fromHostKey).toBe("remote:h1");
+			// Authoritative bare invokeKey replaces incoming: alias cleanly without duplicate!
+			emitLocal({
+				type: "companion.call",
+				callId: "inv-99",
+				phase: "start",
+				fromHostKey: "remote:h1",
+				fromBotId: "remote-chief",
+				fromBotName: "Chief",
+				toHostKey: "local",
+				toBotId: scout.id,
+				toBotName: "Scout",
+				groupId: grp.id,
+				at: Date.now(),
+			});
+			expect(useBotHostStore.getState().crossCallLinks.some(l => l.id === "incoming:inv-99")).toBe(false);
+			expect(useBotHostStore.getState().crossCallLinks.some(l => l.id === "inv-99")).toBe(true);
+
+			// 5. group.deleted prunes crossCallLinks belonging to that groupId!
+			emitLocal({ type: "group.deleted", groupId: grp.id });
+			expect(useBotHostStore.getState().crossCallLinks.some(l => l.groupId === grp.id)).toBe(false);
+
+			// 6. Inactive host upgrade failure does NOT pollute the active Local host's error banner!
+			globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+				const url = String(input);
+				if (url === `${h2.baseUrl}/health`) {
+					return new Response(JSON.stringify({ ok: true, bootId: "b1", capabilities: ["host-upgrade"] }), {
+						status: 200,
+					});
+				}
+				if (url === `${h2.baseUrl}/api/host/upgrade`) {
+					return new Response(JSON.stringify({ ok: false, error: "Disk full on Berlin" }), { status: 200 });
+				}
+				return new Response("{}", { status: 404 });
+			}) as unknown as typeof fetch;
+
+			const upRes = await useBotHostStore.getState().upgradeRemoteHost("h2");
+			expect(upRes.ok).toBe(false);
+			expect(upRes.message).toContain("Disk full on Berlin");
+			// Active connected host's error banner remains completely clean!
+			expect(useBotHostStore.getState().error).toBeNull();
+		} finally {
+			globalThis.fetch = origFetch;
+			(globalThis as Record<string, unknown>).window = origWindow;
+		}
+	});
+
+	it("prevents HostSettingsModal render loop with inline onClose, preserves multi-peer companion status + per-peer disconnect, queues 2nd DM behind queued 1st DM, merges incoming/bare pulse aliases, and silences routineId:null failures", async () => {
+		const h1 = makeHost("h1", "Tokyo Node", "http://100.90.162.47:18780");
+		const h2 = makeHost("h2", "Berlin Node", "http://100.109.33.119:18780");
+		const chief = makeBot("local-chief", "Chief", true);
+		const scout = makeBot("local-scout", "Scout");
+
+		// 1. P0-1: Unmemoized parent inline onClose + loadSavedRemoteHosts setting savedRemoteHosts MUST NOT loop!
+		const loadSavedRemoteHosts = vi.fn(async () => {
+			useBotHostStore.setState({ savedRemoteHosts: [h1, h2] });
+			return [h1, h2];
+		});
+		const disconnectCompanionBridge = vi.fn(async () => undefined);
+		useBotHostStore.setState({
+			hostMode: "local",
+			connected: true,
+			connectionState: "connected",
+			savedRemoteHosts: [h1],
+			companionLocalStatus: {
+				connected: true,
+				remoteUrl: h1.baseUrl,
+				nodeId: "mac-1",
+				lastSyncAt: null,
+				error: null,
+				peers: [
+					{ remoteUrl: h1.baseUrl, connected: true, lastSyncAt: null, error: null },
+					{ remoteUrl: h2.baseUrl, connected: false, lastSyncAt: null, error: "Network unreachable" },
+				],
+			},
+			loadSavedRemoteHosts,
+			disconnectCompanionBridge,
+			loadCompanionNodes: vi.fn(async () => []),
+		});
+
+		await mount(<UnmemoizedHostSettingsParent />);
+		await act(async () => {
+			await new Promise(r => setTimeout(r, 30));
+		});
+		expect(loadSavedRemoteHosts).toHaveBeenCalledTimes(1);
+
+		// 2. P1-6 & Round-3 P2-4: Multi-peer Companion Bridge renders both friendly peer rows, inline peer error detail, & per-peer Disconnect!
+		expect(document.querySelector("[data-companion-peer-list]")).not.toBeNull();
+		expect(document.body.textContent).toContain("Tokyo Node");
+		expect(document.body.textContent).toContain("Berlin Node");
+		expect(document.querySelector(`[data-companion-peer-error="${h2.baseUrl}"]`)?.textContent).toContain(
+			"Network unreachable",
+		);
+		const disconnectH2Btn = document.querySelector<HTMLButtonElement>(
+			`[data-companion-peer-disconnect="${h2.baseUrl}"]`,
+		);
+		expect(disconnectH2Btn).not.toBeNull();
+		await act(async () => {
+			disconnectH2Btn?.click();
+		});
+		expect(disconnectCompanionBridge).toHaveBeenCalledWith(h2.baseUrl);
+
+		// 3. P0-2 + P1-7 + P2 alias merge via real store actions (first disconnect() to prove ensureLocalSubscription re-attaches!)
+		useBotHostStore.getState().disconnect();
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		const listeners: Array<(ev: unknown) => void> = [];
+		const sendMessageIpc = vi.fn(async () => undefined);
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => ({
+						bots: [chief, scout],
+						routines: [],
+						runs: [],
+						approvals: [],
+						audit: [],
+						groups: [],
+						groupMessages: [],
+						groupSessions: [],
+						toolSteps: [],
+						delegations: [],
+						computers: {},
+						targetSummaries: {},
+					})),
+					onEvent: vi.fn((cb: (ev: unknown) => void) => {
+						listeners.push(cb);
+						return () => {
+							const idx = listeners.indexOf(cb);
+							if (idx >= 0) listeners.splice(idx, 1);
+						};
+					}),
+					getCompanionStatus: vi.fn(async () => ({
+						connected: true,
+						remoteUrl: h1.baseUrl,
+						nodeId: "mac-1",
+						lastSyncAt: null,
+						error: null,
+						peers: [
+							{ remoteUrl: h1.baseUrl, connected: true, lastSyncAt: null, error: null },
+							{ remoteUrl: h2.baseUrl, connected: true, lastSyncAt: null, error: null },
+						],
+					})),
+					sendMessage: sendMessageIpc,
+					listMessages: vi.fn(async () => []),
+					markRead: vi.fn(async () => undefined),
+				},
+			},
+		};
+		try {
+			// P0-2: refreshCompanionLocalStatus preserves peers[] through unwrapCompanionLocalStatus!
+			const refreshed = await useBotHostStore.getState().refreshCompanionLocalStatus();
+			expect(refreshed?.peers).toHaveLength(2);
+
+			// P1-7: sendMessage behind a QUEUED foreground DM sets optimisticQueuedIds immediately!
+			useBotHostStore.setState({
+				hostMode: "local",
+				connected: true,
+				bots: [chief, scout],
+				runs: [
+					{
+						id: "run-queued-1",
+						botId: chief.id,
+						routineId: null,
+						trigger: "message",
+						state: "queued",
+						createdAt: 1000,
+						startedAt: null,
+						endedAt: null,
+						error: null,
+					},
+				],
+				optimisticQueuedIds: {},
+				messages: { [chief.id]: [] },
+			});
+			await useBotHostStore.getState().sendMessage(chief.id, "Second follow-up while first is queued");
+			expect(Object.keys(useBotHostStore.getState().optimisticQueuedIds)).toHaveLength(1);
+
+			// P2: incoming: arrived AFTER bare start enriches missing toBotId; bare end fades incoming:-only link!
+			await useBotHostStore.getState().switchHostMode("local");
+			useBotHostStore.setState({ savedRemoteHosts: [h1, h2], bots: [chief, scout] });
+			const emitLocal = (ev: unknown) => {
+				for (const fn of [...listeners]) fn(ev);
+			};
+			emitLocal({
+				type: "companion.call",
+				callId: "inv-merge-1",
+				phase: "start",
+				fromHostKey: "remote:h1",
+				fromBotId: "remote-chief",
+				fromBotName: "Chief",
+				toHostKey: "local",
+				toBotName: "Scout",
+				at: Date.now(),
+			});
+			emitLocal({
+				type: "companion.call",
+				callId: "incoming:inv-merge-1",
+				phase: "start",
+				fromRemoteUrl: h1.baseUrl,
+				fromBotId: "remote-chief",
+				fromBotName: "Chief",
+				toHostKey: "local",
+				toBotId: scout.id,
+				toBotName: "Scout",
+				at: Date.now(),
+			});
+			const mergedLink = useBotHostStore.getState().crossCallLinks.find(l => l.id === "inv-merge-1");
+			expect(mergedLink?.toBotId).toBe(scout.id);
+
+			emitLocal({
+				type: "companion.call",
+				callId: "incoming:inv-only-2",
+				phase: "start",
+				fromRemoteUrl: h1.baseUrl,
+				fromBotId: "remote-chief",
+				fromBotName: "Chief",
+				toHostKey: "local",
+				toBotId: scout.id,
+				toBotName: "Scout",
+				at: Date.now(),
+			});
+			emitLocal({
+				type: "companion.call",
+				callId: "inv-only-2",
+				phase: "end",
+				fromHostKey: "remote:h1",
+				fromBotId: "remote-chief",
+				toHostKey: "local",
+				at: Date.now(),
+			});
+			expect(useBotHostStore.getState().crossCallLinks.find(l => l.id === "incoming:inv-only-2")?.state).toBe(
+				"fading",
+			);
+
+			// P1-5: check_back/file_watch/webhook failure (trigger: "routine", routineId: null) stays silent,
+			// while custom user routine failure still surfaces!
+			expect(
+				isSilentBackgroundFailureRun({
+					trigger: "routine",
+					routineId: null,
+					groupId: null,
+				}),
+			).toBe(true);
+			expect(
+				isSilentBackgroundFailureRun({ trigger: "routine", routineId: "custom-daily", groupId: null }, [
+					{ id: "custom-daily", track: "custom", suppressNoop: false, targetGroupId: null },
+				]),
+			).toBe(false);
+
+			// Round-3 P1-1: countGroupUnreadMessages excludes silent background group messages & silent concluded sessions!
+			const silentBgRun: BotRun = {
+				id: "run-silent-grp-origin",
+				botId: chief.id,
+				routineId: "track:proactive_exec",
+				trigger: "routine",
+				state: "succeeded",
+				createdAt: 1000,
+				startedAt: 1000,
+				endedAt: 1500,
+				error: null,
+			};
+			expect(
+				countGroupUnreadMessages(
+					[
+						{
+							id: "gm-silent-1",
+							groupId: "g-1",
+							runId: silentBgRun.id,
+							senderKind: "bot",
+							senderBotId: chief.id,
+							content: "Silent routine update",
+							mentions: [],
+							intent: "visible",
+							createdAt: 2000,
+						},
+						{
+							id: "gm-silent-comp",
+							groupId: "g-1",
+							runId: null,
+							senderKind: "bot",
+							senderBotId: null,
+							companionLabel: "Mac · Scout",
+							sessionId: "gs-silent-concluded",
+							content: "Silent companion input",
+							mentions: [],
+							intent: "visible",
+							createdAt: 2100,
+						},
+					],
+					500,
+					{
+						groupId: "g-1",
+						runs: [silentBgRun],
+						routines: [],
+						groupSessions: [
+							{
+								id: "gs-silent-concluded",
+								groupId: "g-1",
+								groupName: "Ops",
+								initiatedByBotId: chief.id,
+								originRunId: silentBgRun.id,
+								topic: "Silent T3 huddle",
+								status: "concluded",
+								currentRound: 1,
+								maxRounds: 1,
+								participantIds: [chief.id],
+								activeSpeakerIds: [],
+								passedByRound: {},
+								conclusionSummary: "Done quietly",
+								humanIntervened: false,
+								startedAt: 1900,
+								endedAt: 2200,
+							},
+						],
+					},
+				),
+			).toBe(0);
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = origWindow;
+		}
+	});
+});
+
+function UnmemoizedHostSettingsParent() {
+	const hosts = useBotHostStore(s => s.savedRemoteHosts);
+	return <HostSettingsModal open initialIntent="overview" onClose={() => void hosts.length} />;
+}

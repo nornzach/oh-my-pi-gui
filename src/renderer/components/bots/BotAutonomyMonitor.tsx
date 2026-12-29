@@ -20,6 +20,7 @@ import {
 	Terminal,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { resolveActiveHostDisplayName, resolveRemoteUrlDisplayName } from "../../../shared/bot-host-display";
 import type {
 	ActivitySourceHealth,
 	BotAutonomyCallCategory,
@@ -239,6 +240,8 @@ export function BotAutonomyMonitor({ botId, onClose }: BotAutonomyMonitorProps) 
 
 	const hostMode = useBotHostStore(s => s.hostMode);
 	const connectionUrl = useBotHostStore(s => s.connection?.baseUrl ?? null);
+	const savedRemoteHosts = useBotHostStore(s => s.savedRemoteHosts);
+	const localHostProfile = useBotHostStore(s => s.localHostProfile);
 	const connected = useBotHostStore(s => (workspaceActive ? s.connected : false));
 	const connectionState = useBotHostStore(s => (workspaceActive ? s.connectionState : "disconnected"));
 	const isRemoteDisconnected = hostMode !== "local" && !connected && connectionState !== "connected";
@@ -429,13 +432,18 @@ export function BotAutonomyMonitor({ botId, onClose }: BotAutonomyMonitorProps) 
 	);
 
 	const formatHostLabel = useCallback(
-		(snap: BotAutonomySnapshot): string => {
-			if (snap.hostMode === "local") return t("bots.autonomy.hostLocal");
-			if (snap.hostMode === "local-docker") return t("bots.autonomy.hostLocalDocker");
-			if (snap.hostBackend === "docker") return t("bots.autonomy.hostRemoteDocker");
-			return t("bots.autonomy.hostRemote");
-		},
-		[t],
+		(snap: BotAutonomySnapshot): string =>
+			resolveActiveHostDisplayName({
+				hostMode: snap.hostMode,
+				connectionBaseUrl: connectionUrl,
+				savedRemoteHosts,
+				localHostName: localHostProfile.name,
+				localFallback: t("bots.autonomy.hostLocal"),
+				dockerFallback: t("bots.autonomy.hostLocalDocker"),
+				remoteFallback:
+					snap.hostBackend === "docker" ? t("bots.autonomy.hostRemoteDocker") : t("bots.autonomy.hostRemote"),
+			}),
+		[connectionUrl, savedRemoteHosts, localHostProfile.name, t],
 	);
 
 	const handleTriggerTrack = async (track: BotAutonomyTrackStatus) => {
@@ -1459,28 +1467,57 @@ export function BotAutonomyMonitor({ botId, onClose }: BotAutonomyMonitorProps) 
 									{snapshot.companionNodes.filter(n => n.online).length}/{snapshot.companionNodes.length}
 								</span>
 							</div>
-							{snapshot.companionLocalStatus && (
-								<div className="omp-bot-surface-subtle mb-1 flex items-center justify-between gap-2 px-2 py-1 text-omp-xxs">
-									<span className="truncate text-(--omp-text-secondary)">
-										{t("bots.autonomy.localBridge")}
-										{snapshot.companionLocalStatus.remoteUrl
-											? ` · ${snapshot.companionLocalStatus.remoteUrl}`
-											: ""}
-									</span>
-									<span
-										className={cx(
-											"shrink-0 rounded-full px-1.5 py-0.5 font-medium",
-											snapshot.companionLocalStatus.connected
-												? "bg-(--omp-success-dim) text-(--omp-success)"
-												: "bg-(--omp-selected-bg) text-(--omp-muted)",
-										)}
-									>
-										{snapshot.companionLocalStatus.connected
-											? t("bots.autonomy.online")
-											: t("bots.autonomy.offline")}
-									</span>
-								</div>
-							)}
+							{snapshot.companionLocalStatus &&
+								(snapshot.companionLocalStatus.peers && snapshot.companionLocalStatus.peers.length > 1 ? (
+									<div className="mb-1 flex flex-col gap-1" data-autonomy-companion-peers="">
+										{snapshot.companionLocalStatus.peers.map(peer => (
+											<div
+												key={peer.remoteUrl}
+												data-autonomy-companion-peer={peer.remoteUrl}
+												className="omp-bot-surface-subtle flex items-center justify-between gap-2 px-2 py-1 text-omp-xxs"
+											>
+												<span title={peer.remoteUrl} className="truncate text-(--omp-text-secondary)">
+													{t("bots.autonomy.localBridge")} ·{" "}
+													{resolveRemoteUrlDisplayName(peer.remoteUrl, savedRemoteHosts, peer.remoteUrl)}
+												</span>
+												<span
+													className={cx(
+														"shrink-0 rounded-full px-1.5 py-0.5 font-medium",
+														peer.connected
+															? "bg-(--omp-success-dim) text-(--omp-success)"
+															: "bg-(--omp-selected-bg) text-(--omp-muted)",
+													)}
+												>
+													{peer.connected ? t("bots.autonomy.online") : t("bots.autonomy.offline")}
+												</span>
+											</div>
+										))}
+									</div>
+								) : (
+									<div className="omp-bot-surface-subtle mb-1 flex items-center justify-between gap-2 px-2 py-1 text-omp-xxs">
+										<span
+											title={snapshot.companionLocalStatus.remoteUrl ?? undefined}
+											className="truncate text-(--omp-text-secondary)"
+										>
+											{t("bots.autonomy.localBridge")}
+											{snapshot.companionLocalStatus.remoteUrl
+												? ` · ${resolveRemoteUrlDisplayName(snapshot.companionLocalStatus.remoteUrl, savedRemoteHosts, snapshot.companionLocalStatus.remoteUrl)}`
+												: ""}
+										</span>
+										<span
+											className={cx(
+												"shrink-0 rounded-full px-1.5 py-0.5 font-medium",
+												snapshot.companionLocalStatus.connected
+													? "bg-(--omp-success-dim) text-(--omp-success)"
+													: "bg-(--omp-selected-bg) text-(--omp-muted)",
+											)}
+										>
+											{snapshot.companionLocalStatus.connected
+												? t("bots.autonomy.online")
+												: t("bots.autonomy.offline")}
+										</span>
+									</div>
+								))}
 							{snapshot.companionNodes.length === 0 ? (
 								<div className="text-omp-xxs text-(--omp-dim)">{t("bots.autonomy.noNodes")}</div>
 							) : (

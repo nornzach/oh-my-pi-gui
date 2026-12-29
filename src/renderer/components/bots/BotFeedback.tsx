@@ -67,6 +67,7 @@ export function BotConnectionBadge() {
 	const hostMode = useBotHostStore(state => state.hostMode);
 	const connection = useBotHostStore(state => state.connection);
 	const savedRemoteHosts = useBotHostStore(state => state.savedRemoteHosts);
+	const localHostProfile = useBotHostStore(state => state.localHostProfile);
 	const connected = useBotHostStore(state => state.connected);
 	const connecting = useBotHostStore(state => state.connecting);
 	const connectionState = useBotHostStore(state => state.connectionState);
@@ -84,6 +85,7 @@ export function BotConnectionBadge() {
 			return clean;
 		}
 	})();
+	const activeLocalLabel = hostMode === "local" ? localHostProfile.name.trim() || null : null;
 	const statusLabel =
 		error && !reconnecting
 			? t("bots.connection.error")
@@ -93,8 +95,11 @@ export function BotConnectionBadge() {
 					? t("bots.connection.connected")
 					: t("bots.connection.offline");
 	const displayLabel =
-		connected && !isConnecting && !reconnecting && !error && activeRemoteLabel ? activeRemoteLabel : statusLabel;
-	const quietLocalHealthy = hostMode === "local" && connected && !isConnecting && !reconnecting && !error;
+		connected && !isConnecting && !reconnecting && !error && (activeRemoteLabel || activeLocalLabel)
+			? (activeRemoteLabel ?? activeLocalLabel ?? statusLabel)
+			: statusLabel;
+	const quietLocalHealthy =
+		hostMode === "local" && !activeLocalLabel && connected && !isConnecting && !reconnecting && !error;
 	const tone =
 		error && !reconnecting
 			? "border border-(--omp-error)/30 bg-(--omp-error-dim) px-2.5 py-0.5 text-(--omp-error)"
@@ -115,7 +120,12 @@ export function BotConnectionBadge() {
 		<span
 			aria-label={statusLabel}
 			className={`flex shrink-0 items-center gap-1.5 rounded-full text-omp-xxs ${tone}`}
-			title={error ?? (activeRemoteLabel && connected ? `${statusLabel} · ${activeRemoteLabel}` : statusLabel)}
+			title={
+				error ??
+				((activeRemoteLabel || activeLocalLabel) && connected
+					? `${statusLabel} · ${activeRemoteLabel ?? activeLocalLabel}`
+					: statusLabel)
+			}
 		>
 			<span className={`size-1.5 rounded-full ${dot}`} />
 			{!quietLocalHealthy && <span className="hidden max-w-32 truncate md:inline">{displayLabel}</span>}
@@ -126,6 +136,8 @@ export function BotConnectionBadge() {
 export function BotConnectionBanner({ onOpenSettings }: { onOpenSettings?: () => void }) {
 	const t = useT();
 	const hostMode = useBotHostStore(state => state.hostMode);
+	const connection = useBotHostStore(state => state.connection);
+	const localHostProfile = useBotHostStore(state => state.localHostProfile);
 	const connected = useBotHostStore(state => state.connected);
 	const connecting = useBotHostStore(state => state.connecting);
 	const connectionState = useBotHostStore(state => state.connectionState);
@@ -136,6 +148,8 @@ export function BotConnectionBanner({ onOpenSettings }: { onOpenSettings?: () =>
 	const isConnecting = connecting || connectionState === "connecting";
 	const reconnecting = connectionState === "reconnecting";
 	if (connected && !isConnecting && !reconnecting && !error) return null;
+	const canRetryConnection = hostMode === "local" || connection !== null;
+	const localLabel = localHostProfile.name.trim() || t("bots.mode.local");
 	const failed = !!error && !reconnecting;
 	const Icon = failed ? AlertTriangle : isConnecting || reconnecting ? LoaderCircle : WifiOff;
 	const message = error
@@ -166,7 +180,7 @@ export function BotConnectionBanner({ onOpenSettings }: { onOpenSettings?: () =>
 			<span className="line-clamp-3 min-w-0 flex-1 break-words" title={message}>
 				{message}
 			</span>
-			{!isConnecting && (
+			{!isConnecting && canRetryConnection && (
 				<button
 					type="button"
 					onClick={() => void reconnectNow().catch(() => undefined)}
@@ -181,7 +195,7 @@ export function BotConnectionBanner({ onOpenSettings }: { onOpenSettings?: () =>
 					onClick={() => void switchHostMode("local").catch(() => undefined)}
 					className="shrink-0 rounded-md border border-(--omp-border) bg-(--omp-bg-elevated) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-text) hover:bg-(--omp-selected-bg)"
 				>
-					{t("bots.mode.local")}
+					{localLabel}
 				</button>
 			)}
 			{onOpenSettings && (

@@ -1,7 +1,9 @@
 import { Activity, ArrowLeft, CalendarClock, Cpu, Monitor, Plus, RotateCcw, Settings, Users, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import type { BotMessage, BotRun } from "../../../shared/bot-protocol";
+import { isSilentBackgroundBotRun, isSilentBackgroundFailureRun } from "../../../shared/bot-core/background-runs";
+import { findMatchingSavedRemoteHost } from "../../../shared/bot-host-url";
+import type { BotMessage, BotRoutine, BotRun } from "../../../shared/bot-protocol";
 import { useOverlayPresence } from "../../hooks/use-overlay-presence";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -28,7 +30,7 @@ import { BotWorkspaceActiveContext } from "./bot-workspace-context";
 import { CreateBotDialog } from "./CreateBotDialog";
 import { CreateGroupDialog } from "./CreateGroupDialog";
 import { GroupChatPanel } from "./GroupChatPanel";
-import { HostSettingsModal } from "./HostSettingsModal";
+import { type HostSettingsIntent, HostSettingsModal } from "./HostSettingsModal";
 import { RoutinesPanel } from "./RoutinesPanel";
 
 export interface BotWindowProps {
@@ -37,6 +39,7 @@ export interface BotWindowProps {
 }
 
 const EMPTY_RUNS: BotRun[] = [];
+const EMPTY_ROUTINES: BotRoutine[] = [];
 const EMPTY_TRUE_MAP: Record<string, true> = {};
 
 export function BotWindow({ active = true }: BotWindowProps = {}) {
@@ -44,6 +47,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 	const closeBots = useUiStore(s => s.closeBots);
 
 	const hostMode = useBotHostStore(s => s.hostMode);
+	const hostSessionEpoch = useBotHostStore(s => s.hostSessionEpoch);
 	const hostBackend = useBotHostStore(s => s.hostBackend);
 	const hostCapabilities = useBotHostStore(s => s.hostCapabilities);
 	const isNativeRemote =
@@ -54,6 +58,8 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 	const connected = useBotHostStore(s => s.connected);
 	const connecting = useBotHostStore(s => s.connecting);
 	const hostError = useBotHostStore(s => s.error);
+	const savedRemoteHosts = useBotHostStore(s => s.savedRemoteHosts);
+	const localHostProfile = useBotHostStore(s => s.localHostProfile);
 	const restoreAttempted = useBotHostStore(s => s.restoreAttempted);
 	const switchHostMode = useBotHostStore(s => s.switchHostMode);
 	const bots = useBotHostStore(s => s.bots);
@@ -71,11 +77,13 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 	const cancelRun = useBotHostStore(s => s.cancelRun);
 	const cancelGroupSession = useBotHostStore(s => s.cancelGroupSession);
 	const setActiveTarget = useBotHostStore(s => s.setActiveTarget);
+	const selectHostTarget = useBotHostStore(s => s.selectHostTarget);
 
 	const [drawerTab, setDrawerTab] = useState<BotDrawerTab | null>(null);
 	const [activityInitialTab, setActivityInitialTab] = useState<"logs" | undefined>(undefined);
 	const [activityLogsNonce, setActivityLogsNonce] = useState(0);
 	const [hostSettingsOpen, setHostSettingsOpen] = useState(false);
+	const [hostSettingsIntent, setHostSettingsIntent] = useState<HostSettingsIntent | null>(null);
 	const [createBotOpen, setCreateBotOpen] = useState(false);
 	const [createGroupOpen, setCreateGroupOpen] = useState(false);
 	const [confirmReset, setConfirmReset] = useState(false);
@@ -132,7 +140,14 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 
 	const initialRestoreRanRef = useRef(false);
 	const executiveHydratedKeyRef = useRef<string | null>(null);
-	const executiveConnectionKey = `${hostMode}:${connection?.baseUrl ?? "local"}`;
+	const matchedSavedHostId = useMemo(
+		() =>
+			hostMode === "remote" && connection?.baseUrl
+				? (findMatchingSavedRemoteHost(savedRemoteHosts, connection.baseUrl)?.id ?? null)
+				: null,
+		[hostMode, connection?.baseUrl, savedRemoteHosts],
+	);
+	const executiveConnectionKey = `${hostMode}:${hostSessionEpoch}:${matchedSavedHostId ?? connection?.baseUrl ?? "local"}`;
 
 	useEffect(() => {
 		const unsubscribe = window.omp?.bots?.onOpenTarget?.(target => {
@@ -280,16 +295,22 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 		return count;
 	});
 
+	const routines = useBotHostStore(s => (active ? s.routines : EMPTY_ROUTINES));
 	const activeBotWorking = useMemo(() => {
 		if (!activeBot) return false;
-		return activeBot.status === "provisioning" || activeBotRuns.some(run => run.state === "running");
-	}, [activeBot, activeBotRuns]);
+		return (
+			activeBot.status === "provisioning" ||
+			activeBotRuns.some(
+				run => (run.state === "running" || run.state === "queued") && !isSilentBackgroundBotRun(run, routines),
+			)
+		);
+	}, [activeBot, activeBotRuns, routines]);
 
 	const activeBotHasError = useMemo(() => {
 		if (!activeBot) return false;
 		if (activeBot.status === "error") return true;
 		const botRuns = activeBotRuns
-			.filter(run => run.state !== "skipped_overlap")
+			.filter(run => run.state !== "skipped_overlap" && !isSilentBackgroundFailureRun(run, routines))
 			.sort((a, b) => (b.endedAt ?? b.createdAt) - (a.endedAt ?? a.createdAt));
 		const latest = botRuns[0];
 		if (latest?.state !== "failed" || dismissedFailedRunIds[latest.id]) return false;
@@ -304,32 +325,54 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 		}
 		if (lastAssistant && lastAssistant.createdAt > (latest.endedAt ?? latest.createdAt)) return false;
 		return true;
-	}, [activeBot, activeBotRuns, activeBotMessages, dismissedFailedRunIds]);
+	}, [activeBot, activeBotRuns, activeBotMessages, dismissedFailedRunIds, routines]);
 
-	const currentBotId = activeBot?.id;
-	const prevBotIdRef = useRef<string | undefined>(currentBotId);
+	const openHostSettings = useCallback((intent: HostSettingsIntent = "overview") => {
+		setHostSettingsIntent(intent);
+		setHostSettingsOpen(true);
+	}, []);
+
+	const closeHostSettings = useCallback(() => {
+		setHostSettingsOpen(false);
+		setHostSettingsIntent(null);
+	}, []);
+
+	const localHostDisplayLabel = localHostProfile.name.trim() || t("bots.mode.local");
+
+	const currentBotScopeKey = `${executiveConnectionKey}:${activeBot?.id ?? ""}`;
+	const prevBotScopeRef = useRef<string>(currentBotScopeKey);
 	useEffect(() => {
-		if (prevBotIdRef.current === currentBotId) return;
-		prevBotIdRef.current = currentBotId;
+		if (prevBotScopeRef.current === currentBotScopeKey) return;
+		prevBotScopeRef.current = currentBotScopeKey;
 		resetSeqRef.current += 1;
 		resettingRef.current = false;
 		setResetting(false);
 		setResetError(null);
 		setConfirmReset(false);
-	}, [currentBotId]);
+	}, [currentBotScopeKey]);
 
 	useEffect(() => {
 		if (!active) return;
 		if (
 			hostMode !== "local" &&
 			bots.length === 0 &&
+			savedRemoteHosts.length === 0 &&
 			connectionState === "disconnected" &&
 			!connecting &&
 			!connected
 		) {
-			setHostSettingsOpen(true);
+			openHostSettings("overview");
 		}
-	}, [active, hostMode, bots.length, connectionState, connecting, connected]);
+	}, [
+		active,
+		hostMode,
+		bots.length,
+		savedRemoteHosts.length,
+		connectionState,
+		connecting,
+		connected,
+		openHostSettings,
+	]);
 
 	const drawerTabs: Array<{
 		id: BotDrawerTab;
@@ -436,17 +479,39 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 			const latestState = useBotHostStore.getState();
 			const latestRuns = latestState.runs;
 			const runningSession = activeGroup
-				? (latestState.groupSessions.find(s => s.groupId === activeGroup.id && s.status === "running") ?? null)
+				? (latestState.groupSessions.find(s => {
+						if (s.groupId !== activeGroup.id || s.status !== "running") return false;
+						const originRun = s.originRunId ? latestRuns.find(r => r.id === s.originRunId) : undefined;
+						return !(originRun && isSilentBackgroundBotRun(originRun, latestState.routines));
+					}) ?? null)
 				: null;
 			const runningForTarget = activeGroup
-				? latestRuns.filter(r => r.groupId === activeGroup.id && (r.state === "running" || r.state === "queued"))
+				? latestRuns.filter(
+						r =>
+							r.groupId === activeGroup.id &&
+							(r.state === "running" || r.state === "queued") &&
+							!isSilentBackgroundBotRun(r, latestState.routines),
+					)
 				: activeBot
 					? (() => {
 							const botRunning = latestRuns.filter(
-								r => r.botId === activeBot.id && !r.groupId && r.state === "running",
+								r =>
+									r.botId === activeBot.id &&
+									!r.groupId &&
+									r.state === "running" &&
+									!isSilentBackgroundBotRun(r, latestState.routines),
 							);
 							if (botRunning.length > 0) return botRunning;
-							return latestRuns.filter(r => r.botId === activeBot.id && !r.groupId && r.state === "queued");
+							const botQueued = latestRuns
+								.filter(
+									r =>
+										r.botId === activeBot.id &&
+										!r.groupId &&
+										r.state === "queued" &&
+										!isSilentBackgroundBotRun(r, latestState.routines),
+								)
+								.sort((a, b) => a.createdAt - b.createdAt);
+							return botQueued.length > 0 ? [botQueued[0]] : [];
 						})()
 					: [];
 			if (runningSession || runningForTarget.length > 0) {
@@ -587,7 +652,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 						<div className="no-drag flex shrink-0 items-center gap-2">
 							<button
 								type="button"
-								onClick={() => setHostSettingsOpen(true)}
+								onClick={() => openHostSettings("overview")}
 								title={t("bots.hostSettings")}
 								className="rounded-full transition-opacity hover:opacity-85"
 							>
@@ -646,14 +711,33 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 						</div>
 					</header>
 
-					<BotConnectionBanner onOpenSettings={() => setHostSettingsOpen(true)} />
+					<BotConnectionBanner onOpenSettings={() => openHostSettings("overview")} />
 
 					{/* 3-Column Body */}
 					<div className="relative flex min-h-0 flex-1 overflow-hidden">
 						<BotRosterSidebar
 							onOpenCreateBot={() => setCreateBotOpen(true)}
 							onOpenCreateGroup={() => setCreateGroupOpen(true)}
-							onOpenSettings={() => setHostSettingsOpen(true)}
+							onOpenSettings={() => openHostSettings("overview")}
+							onOpenAddRemoteHost={() => openHostSettings("add-remote")}
+							onOpenSyncLocalBots={() => openHostSettings("sync-local")}
+							onOpenEditHostSsh={host => openHostSettings({ editSshHostId: host.id })}
+							onSelectHostTarget={(targetHostKey, target) => {
+								const apply = () => {
+									void selectHostTarget(targetHostKey, target).catch(err => {
+										toast({
+											variant: "error",
+											title: t("bots.actionFailed"),
+											message: botErrorMessage(err),
+										});
+									});
+								};
+								if (settingsDirtyRef.current || computerDirtyRef.current) {
+									runWithUnsavedGuard(apply);
+									return;
+								}
+								apply();
+							}}
 							onSelectTarget={target => {
 								const resolvedActiveTarget = activeGroup
 									? ({ kind: "group", id: activeGroup.id } as const)
@@ -719,7 +803,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 									<span>{t("bots.connection.connecting")}</span>
 									{hostMode !== "local" && (
 										<div className="mt-1 flex flex-wrap items-center justify-center gap-2">
-											<Button size="sm" variant="secondary" onClick={() => setHostSettingsOpen(true)}>
+											<Button size="sm" variant="secondary" onClick={() => openHostSettings("overview")}>
 												<Settings size={12} className="mr-1.5" />
 												{t("bots.hostSettings")}
 											</Button>
@@ -736,21 +820,21 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 													})
 												}
 											>
-												{t("bots.mode.local")}
+												{localHostDisplayLabel}
 											</Button>
 										</div>
 									)}
 								</div>
 							) : activeGroup ? (
 								<GroupChatPanel
-									key={activeGroup.id}
+									key={`${executiveConnectionKey}:group:${activeGroup.id}`}
 									group={activeGroup}
 									onOpenDrawer={openDrawer}
 									onSelectBot={id => runWithUnsavedGuard(() => setActiveTarget({ kind: "bot", id }))}
 								/>
 							) : activeBot ? (
 								<BotChatPanel
-									key={activeBot.id}
+									key={`${executiveConnectionKey}:bot:${activeBot.id}`}
 									bot={activeBot}
 									onOpenDrawer={openDrawer}
 									onSelectBot={id => {
@@ -790,10 +874,10 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 													})
 												}
 											>
-												{t("bots.mode.local")}
+												{localHostDisplayLabel}
 											</Button>
 										)}
-										<Button variant="secondary" onClick={() => setHostSettingsOpen(true)}>
+										<Button variant="secondary" onClick={() => openHostSettings("overview")}>
 											<Settings size={14} className="mr-1.5" />
 											{t("bots.hostSettings")}
 										</Button>
@@ -887,21 +971,28 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 										</button>
 									</div>
 
-									<div key={renderedDrawerTab} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+									<div
+										key={`${executiveConnectionKey}:${renderedDrawerTab}`}
+										className="flex min-h-0 flex-1 flex-col overflow-hidden"
+									>
 										{renderedDrawerTab === "computer" && activeBot && isDockerHost ? (
 											<BotComputerPanel
-												key={`${activeBot.id}:${discardNonce}`}
+												key={`${executiveConnectionKey}:${activeBot.id}:${discardNonce}`}
 												bot={activeBot}
-												onOpenSettings={() => setHostSettingsOpen(true)}
+												onOpenSettings={() => openHostSettings("overview")}
 												onDirtyChange={dirty => {
 													computerDirtyRef.current = dirty;
 												}}
 											/>
 										) : renderedDrawerTab === "routines" && activeBot ? (
-											<RoutinesPanel key={activeBot.id} bot={activeBot} onClose={() => openDrawer(null)} />
+											<RoutinesPanel
+												key={`${executiveConnectionKey}:${activeBot.id}`}
+												bot={activeBot}
+												onClose={() => openDrawer(null)}
+											/>
 										) : renderedDrawerTab === "activity" ? (
 											<BotActivityPanel
-												key={activeGroup?.id ?? activeBot?.id ?? "all"}
+												key={`${executiveConnectionKey}:${activeGroup?.id ?? activeBot?.id ?? "all"}`}
 												botId={activeBot?.id}
 												groupId={activeGroup?.id}
 												groupMemberIds={activeGroup?.memberIds}
@@ -911,14 +1002,18 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 											/>
 										) : renderedDrawerTab === "autonomy" ? (
 											<div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-3">
-												<BotAutonomyMonitor botId={activeBot?.id} onClose={() => openDrawer(null)} />
+												<BotAutonomyMonitor
+													key={`${executiveConnectionKey}:${activeBot?.id ?? "all"}`}
+													botId={activeBot?.id}
+													onClose={() => openDrawer(null)}
+												/>
 											</div>
 										) : (
 											<BotSettingsPanel
-												key={`${activeGroup?.id ?? activeBot?.id ?? "settings"}:${discardNonce}`}
+												key={`${executiveConnectionKey}:${activeGroup?.id ?? activeBot?.id ?? "settings"}:${discardNonce}`}
 												activeBot={activeBot}
 												activeGroup={activeGroup}
-												onOpenHostSettings={() => setHostSettingsOpen(true)}
+												onOpenHostSettings={() => openHostSettings("overview")}
 												onDirtyChange={dirty => {
 													settingsDirtyRef.current = dirty;
 												}}
@@ -930,9 +1025,21 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 						</aside>
 					</div>
 
-					<HostSettingsModal open={active && hostSettingsOpen} onClose={() => setHostSettingsOpen(false)} />
-					<CreateBotDialog open={active && createBotOpen} onClose={() => setCreateBotOpen(false)} />
-					<CreateGroupDialog open={active && createGroupOpen} onClose={() => setCreateGroupOpen(false)} />
+					<HostSettingsModal
+						open={active && hostSettingsOpen}
+						initialIntent={hostSettingsIntent}
+						onClose={closeHostSettings}
+					/>
+					<CreateBotDialog
+						key={`${executiveConnectionKey}:create-bot`}
+						open={active && createBotOpen}
+						onClose={() => setCreateBotOpen(false)}
+					/>
+					<CreateGroupDialog
+						key={`${executiveConnectionKey}:create-group`}
+						open={active && createGroupOpen}
+						onClose={() => setCreateGroupOpen(false)}
+					/>
 					<ConfirmDialog
 						open={active && pendingSettingsAction !== null}
 						title={t("bots.unsavedChangesTitle")}

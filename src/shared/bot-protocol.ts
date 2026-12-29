@@ -708,12 +708,21 @@ export interface CompanionNodeInfo {
 	workspaceRoots?: string[];
 }
 
+export interface CompanionBridgePeerStatus {
+	remoteUrl: string;
+	connected: boolean;
+	lastSyncAt: string | null;
+	error: string | null;
+}
+
 export interface CompanionBridgeStatus {
 	connected: boolean;
 	remoteUrl: string | null;
 	nodeId: string;
 	lastSyncAt: string | null;
 	error: string | null;
+	/** Snapshot of all concurrently linked remote companion peers (multi-remote support). */
+	peers?: CompanionBridgePeerStatus[];
 }
 
 export type MessagingChannelKind = "telegram" | "feishu" | "discord" | "slack" | "webhook";
@@ -1107,6 +1116,23 @@ export type BotEvent =
 	| ({ type: "oauth.pending" } & BotConnectorOAuthPrompt)
 	| { type: "oauth.resolved"; requestId?: string; botId: string; connectorId?: string; cancelled?: boolean }
 	| {
+			type: "companion.call";
+			callId: string;
+			phase: "start" | "end";
+			fromHostKey?: string | null;
+			fromRemoteUrl?: string | null;
+			fromBotId: string;
+			fromBotName?: string | null;
+			toHostKey?: string | null;
+			toNodeId?: string | null;
+			toBotId?: string | null;
+			toBotName?: string | null;
+			groupId?: string | null;
+			label?: string | null;
+			ok?: boolean;
+			at: number;
+	  }
+	| {
 			type: "log";
 			botId: string;
 			level: "info" | "warn" | "error";
@@ -1259,6 +1285,7 @@ export interface BotBootstrapSnapshot {
 	deferredApprovals?: BotDeferredApproval[];
 	humanRequests?: BotHumanRequest[];
 	companionNodes?: CompanionNodeInfo[];
+	companionLocalStatus?: CompanionBridgeStatus | null;
 	executiveSettings?: BotExecutiveSettings;
 }
 
@@ -1299,6 +1326,7 @@ export interface RemoteDeployRequest {
 export interface SavedRemoteHost {
 	id: string;
 	name: string;
+	description?: string | null;
 	baseUrl: string;
 	lastPairingCode?: string | null;
 	sshHost?: string | null;
@@ -1322,6 +1350,7 @@ export interface SavedRemoteHost {
 
 export interface UpdateSavedRemoteHostPatch {
 	name?: string;
+	description?: string | null;
 	baseUrl?: string;
 	sshHost?: string | null;
 	sshPort?: number | null;
@@ -1628,6 +1657,27 @@ export interface BotAutonomyLabScriptItem {
 	description: string;
 	size: number;
 	updatedAt: number;
+}
+
+export interface LocalHostProfile {
+	name: string;
+	description: string;
+}
+
+export interface BotCrossCallLink {
+	id: string;
+	fromHostKey: string;
+	fromBotId: string;
+	fromBotName?: string | null;
+	toHostKey: string;
+	toBotId?: string | null;
+	toBotName?: string | null;
+	groupId?: string | null;
+	label?: string | null;
+	crossMachine: boolean;
+	state: "active" | "fading";
+	startedAt: number;
+	endedAt?: number | null;
 }
 
 export interface BotAutonomySnapshot {

@@ -432,4 +432,41 @@ describe("BotHostCredentialStore", () => {
 		});
 		expect(current.store.listSavedHosts()).toEqual([]);
 	});
+
+	it("persists, trims, preserves across replace, and clears host description cleanly", () => {
+		const current = fixture();
+		current.store.write({
+			baseUrl: "http://100.90.162.47:18780",
+			token: "tok-desc-1",
+			name: "Prod Patrol",
+			description: "   ClickHouse & Stripe monitoring node   ",
+		});
+
+		const initial = current.store.listSavedHosts();
+		expect(initial).toHaveLength(1);
+		expect(initial[0]?.name).toBe("Prod Patrol");
+		expect(initial[0]?.description).toBe("ClickHouse & Stripe monitoring node");
+		const hostId = initial[0]!.id;
+
+		// Updating baseUrl/token in place via replaceSavedHostId keeps existing description when omitted.
+		current.store.write({
+			baseUrl: "http://100.90.162.47:18781",
+			token: "tok-desc-2",
+			replaceSavedHostId: hostId,
+		});
+		expect(current.store.listSavedHosts()[0]?.description).toBe("ClickHouse & Stripe monitoring node");
+
+		// updateSavedHost updates name & description and enforces 240-char cap.
+		const longDesc = "x".repeat(300);
+		const updated = current.store.updateSavedHost(hostId, {
+			name: "Tokyo VPS",
+			description: longDesc,
+		});
+		expect(updated[0]?.name).toBe("Tokyo VPS");
+		expect(updated[0]?.description?.length).toBe(240);
+
+		// Clearing with null resets description to null.
+		const cleared = current.store.updateSavedHost(hostId, { description: null });
+		expect(cleared[0]?.description).toBeNull();
+	});
 });

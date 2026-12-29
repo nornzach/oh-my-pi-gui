@@ -891,6 +891,48 @@ kbd,
 	contain: paint;
 }
 
+@keyframes omp-bot-call-pulse-flow {
+	0% {
+		stroke-dashoffset: 100;
+	}
+	100% {
+		stroke-dashoffset: 0;
+	}
+}
+
+@keyframes omp-bot-call-node-ripple {
+	0% {
+		transform: scale(1);
+		opacity: 0.75;
+	}
+	100% {
+		transform: scale(2.8);
+		opacity: 0;
+	}
+}
+
+.omp-bot-call-pulse-path {
+	stroke-dasharray: 24 76;
+	animation: omp-bot-call-pulse-flow 1.65s linear infinite;
+}
+
+.omp-bot-call-node-ring {
+	transform-box: fill-box;
+	transform-origin: center;
+	animation: omp-bot-call-node-ripple 1.9s ease-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.omp-bot-call-pulse-path {
+		stroke-dasharray: 4 5;
+		animation: none;
+	}
+	.omp-bot-call-node-ring {
+		animation: none;
+		opacity: 0;
+	}
+}
+
 .omp-lift {
 	transition:
 		border-color var(--omp-motion-instant) var(--omp-ease),

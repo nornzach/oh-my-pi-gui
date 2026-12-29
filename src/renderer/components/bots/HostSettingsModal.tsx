@@ -24,6 +24,7 @@ import {
 	Unplug,
 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { resolveRemoteUrlDisplayName } from "../../../shared/bot-host-display";
 import {
 	DEFAULT_BOT_HOST_PORT,
 	findMatchingSavedRemoteHost,
@@ -54,9 +55,12 @@ import { SwitchTrack } from "../common/SwitchTrack";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
 import { RemoteDeployModal } from "./RemoteDeployModal";
 
+export type HostSettingsIntent = "overview" | "add-remote" | "sync-local" | { editSshHostId: string };
+
 export interface HostSettingsModalProps {
 	open: boolean;
 	onClose: () => void;
+	initialIntent?: HostSettingsIntent | null;
 }
 
 const CHANNEL_KINDS: readonly MessagingChannelKind[] = ["telegram", "feishu", "discord", "slack", "webhook"];
@@ -165,7 +169,7 @@ export function HostSettingsModal(props: HostSettingsModalProps) {
 	return <HostSettingsModalBody {...props} />;
 }
 
-function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
+function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsModalProps) {
 	const t = useT();
 	const fieldId = useId();
 	const hostMode = useBotHostStore(s => s.hostMode);
@@ -178,6 +182,8 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 	const hostCapabilities = useBotHostStore(s => s.hostCapabilities);
 	const hasHostCapability = (cap: string) => hostMode === "local" || hostCapabilities.includes(cap);
 	const savedRemoteHosts = useBotHostStore(s => s.savedRemoteHosts);
+	const localHostProfile = useBotHostStore(s => s.localHostProfile);
+	const updateLocalHostProfile = useBotHostStore(s => s.updateLocalHostProfile);
 	const activePairingCode = useBotHostStore(s => s.activePairingCode);
 	const connected = useBotHostStore(s => s.connected);
 	const connectionState = useBotHostStore(s => s.connectionState);
@@ -225,6 +231,12 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 	const [addTab, setAddTab] = useState<"deploy" | "pair">("deploy");
 	const [remoteUrl, setRemoteUrl] = useState("");
 	const [pairingCode, setPairingCode] = useState("");
+	const [remoteName, setRemoteName] = useState("");
+	const [remoteDescription, setRemoteDescription] = useState("");
+	const [editingMetaHostId, setEditingMetaHostId] = useState<string | null>(null);
+	const [metaDraftName, setMetaDraftName] = useState("");
+	const [metaDraftDesc, setMetaDraftDesc] = useState("");
+	const [savingMeta, setSavingMeta] = useState(false);
 	const [pairingBusy, setPairingBusy] = useState(false);
 	const [connectingHostId, setConnectingHostId] = useState<string | null>(null);
 	const [copiedPairingCode, setCopiedPairingCode] = useState(false);
@@ -383,6 +395,9 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 		}
 	}, [refreshDockerStatus]);
 
+	const onCloseRef = useRef(onClose);
+	onCloseRef.current = onClose;
+
 	useEffect(() => {
 		const sessionId = ++modalSessionRef.current;
 		if (!open) {
@@ -402,6 +417,9 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 			setNotice(null);
 			setPairingCode("");
 			setRemoteUrl("");
+			setRemoteName("");
+			setRemoteDescription("");
+			setEditingMetaHostId(null);
 			setAddOpen(false);
 			setAddTab("deploy");
 			setDeployModalOpen(false);
@@ -417,10 +435,47 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 			setCompanionFeedback(null);
 			return;
 		}
-		void loadSavedRemoteHosts().then(hosts => {
-			if (sessionId !== modalSessionRef.current) return;
-			runHostHealthProbes(hosts);
-		});
+		const isDirectEditSsh = Boolean(
+			initialIntent && typeof initialIntent === "object" && "editSshHostId" in initialIntent,
+		);
+		let resolvedImmediateEditHost = false;
+		if (initialIntent === "add-remote") {
+			setAddOpen(true);
+			setAddTab("deploy");
+		} else if (initialIntent === "sync-local") {
+			setSyncResult(null);
+			setSyncOpen(true);
+		} else if (
+			isDirectEditSsh &&
+			initialIntent &&
+			typeof initialIntent === "object" &&
+			"editSshHostId" in initialIntent
+		) {
+			const immediate = useBotHostStore.getState().savedRemoteHosts.find(h => h.id === initialIntent.editSshHostId);
+			if (immediate) {
+				resolvedImmediateEditHost = true;
+				setDeployInitialHost(immediate);
+				setDeployModalOpen(true);
+			}
+		}
+		if (!resolvedImmediateEditHost) {
+			void loadSavedRemoteHosts().then(hosts => {
+				if (sessionId !== modalSessionRef.current) return;
+				if (!isDirectEditSsh) {
+					runHostHealthProbes(hosts);
+					return;
+				}
+				if (initialIntent && typeof initialIntent === "object" && "editSshHostId" in initialIntent) {
+					const target = hosts.find(h => h.id === initialIntent.editSshHostId) ?? null;
+					if (target) {
+						setDeployInitialHost(target);
+						setDeployModalOpen(true);
+					} else {
+						onCloseRef.current();
+					}
+				}
+			});
+		}
 		const versionFn = typeof window !== "undefined" ? window.omp?.updater?.version : undefined;
 		if (typeof versionFn === "function") {
 			void versionFn()
@@ -431,7 +486,7 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 				})
 				.catch(() => undefined);
 		}
-	}, [open, loadSavedRemoteHosts, runHostHealthProbes]);
+	}, [open, initialIntent, loadSavedRemoteHosts, runHostHealthProbes]);
 
 	useEffect(() => {
 		if (!open) return;
@@ -488,10 +543,21 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 		setError(null);
 		setNotice(null);
 		try {
-			await connect(remoteUrl, pairingCode, "remote");
+			const trimmedName = remoteName.trim();
+			const trimmedDesc = remoteDescription.trim();
+			if (trimmedName || trimmedDesc) {
+				await connect(remoteUrl, pairingCode, "remote", {
+					...(trimmedName ? { name: trimmedName } : {}),
+					...(trimmedDesc ? { description: trimmedDesc } : {}),
+				});
+			} else {
+				await connect(remoteUrl, pairingCode, "remote");
+			}
 			if (attemptGen !== connectAttemptGenRef.current) return;
 			setPairingCode("");
 			setRemoteUrl("");
+			setRemoteName("");
+			setRemoteDescription("");
 			setAddOpen(false);
 			setSyncOpen(false);
 			setSyncResult(null);
@@ -502,6 +568,40 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 			if (attemptGen === connectAttemptGenRef.current) {
 				setPairingBusy(false);
 			}
+		}
+	};
+
+	const startEditingHostMeta = (hostId: string, name: string, description: string) => {
+		setEditingMetaHostId(hostId);
+		setMetaDraftName(name);
+		setMetaDraftDesc(description);
+	};
+
+	const handleSaveHostMeta = async (event: FormEvent, hostId: string) => {
+		event.preventDefault();
+		if (savingMeta) return;
+		const sessionId = modalSessionRef.current;
+		setSavingMeta(true);
+		setError(null);
+		try {
+			if (hostId === "local") {
+				updateLocalHostProfile({
+					name: metaDraftName.trim(),
+					description: metaDraftDesc.trim(),
+				});
+			} else {
+				await updateSavedRemoteHost(hostId, {
+					...(metaDraftName.trim() ? { name: metaDraftName.trim() } : {}),
+					description: metaDraftDesc.trim() || null,
+				});
+			}
+			if (sessionId === modalSessionRef.current) {
+				setEditingMetaHostId(null);
+			}
+		} catch (err) {
+			if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
+		} finally {
+			if (sessionId === modalSessionRef.current) setSavingMeta(false);
 		}
 	};
 
@@ -714,10 +814,13 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 			if (sessionId !== modalSessionRef.current) return;
 			if (res.ok) {
 				const targetHost = savedRemoteHosts.find(host => host.id === targetHostId);
+				const friendlyTarget =
+					targetHost?.name?.trim() ||
+					resolveRemoteUrlDisplayName(res.remoteUrl, savedRemoteHosts, res.remoteUrl || "");
 				setCompanionFeedback({
 					ok: true,
 					message: t("bots.executive.companion.linked", {
-						url: res.remoteUrl || targetHost?.baseUrl || targetHost?.name || "",
+						url: friendlyTarget,
 					}),
 				});
 			} else {
@@ -732,14 +835,14 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 		}
 	};
 
-	const handleDisconnectCompanion = async () => {
+	const handleDisconnectCompanion = async (targetRemoteUrl?: string) => {
 		if (disconnectingCompanion) return;
 		const sessionId = modalSessionRef.current;
 		setDisconnectingCompanion(true);
 		setCompanionFeedback(null);
 		setError(null);
 		try {
-			await disconnectCompanionBridge();
+			await disconnectCompanionBridge(targetRemoteUrl);
 			if (sessionId !== modalSessionRef.current) return;
 			if (hostMode === "local") {
 				await loadCompanionNodes().catch(() => undefined);
@@ -1046,9 +1149,13 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 		</div>
 	);
 
+	const isDirectEditSshIntent = Boolean(
+		initialIntent && typeof initialIntent === "object" && "editSshHostId" in initialIntent,
+	);
+
 	return (
 		<>
-			<Modal open={open} onClose={onClose} title={t("bots.hostSettings")} size="md">
+			<Modal open={open && !isDirectEditSshIntent} onClose={onClose} title={t("bots.hostSettings")} size="md">
 				<div className="flex flex-col gap-3">
 					{error && <BotActionError message={error} onDismiss={() => setError(null)} />}
 					{notice && (
@@ -1161,35 +1268,98 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 						</div>
 					)}
 
-					{/* 1. Local Machine Row — always clickable as an escape hatch */}
-					<button
-						type="button"
-						aria-pressed={isLocalActive}
-						onClick={handleSwitchToLocal}
+					{/* 1. Local Machine Row — always clickable as an escape hatch, with editable name & description */}
+					<div
 						className={cx(
-							"flex items-center gap-2.5 rounded-xl border p-2.5 text-left transition-colors",
+							"flex flex-col gap-2 rounded-xl border p-2.5 transition-colors",
 							isLocalActive
 								? "border-(--omp-accent) bg-(--omp-accent-dim)"
 								: "border-(--omp-border-muted) bg-(--omp-input-bg) hover:border-(--omp-border)",
 						)}
 					>
-						<Cpu
-							size={15}
-							className={cx("shrink-0", isLocalActive ? "text-(--omp-accent)" : "text-(--omp-muted)")}
-						/>
-						<div className="min-w-0 flex-1">
-							<div className="flex items-center gap-1.5 text-omp-xs font-medium text-(--omp-text)">
-								<span>{t("bots.mode.local")}</span>
-								{isLocalActive && (
-									<span className="inline-flex items-center gap-1 rounded-full bg-(--omp-success-dim) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-success)">
-										<span className="size-1.5 rounded-full bg-(--omp-success)" />
-										{t("bots.hostSwitcher.connected")}
-									</span>
-								)}
-							</div>
-							<div className="text-omp-xxs text-(--omp-muted)">{t("bots.mode.localDesc")}</div>
+						<div className="flex items-center justify-between gap-2">
+							<button
+								type="button"
+								aria-pressed={isLocalActive}
+								onClick={handleSwitchToLocal}
+								className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+							>
+								<Cpu
+									size={15}
+									className={cx("shrink-0", isLocalActive ? "text-(--omp-accent)" : "text-(--omp-muted)")}
+								/>
+								<div className="min-w-0 flex-1">
+									<div className="flex items-center gap-1.5 text-omp-xs font-medium text-(--omp-text)">
+										<span className="truncate">{localHostProfile.name.trim() || t("bots.mode.local")}</span>
+										{isLocalActive && (
+											<span className="inline-flex items-center gap-1 rounded-full bg-(--omp-success-dim) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-success)">
+												<span className="size-1.5 rounded-full bg-(--omp-success)" />
+												{t("bots.hostSwitcher.connected")}
+											</span>
+										)}
+									</div>
+									<div className="truncate text-omp-xxs text-(--omp-muted)">
+										{localHostProfile.description.trim() || t("bots.mode.localDesc")}
+									</div>
+								</div>
+							</button>
+							<button
+								type="button"
+								data-edit-host-meta="local"
+								aria-label={t("bots.hostTree.editMeta")}
+								title={t("bots.hostTree.editMeta")}
+								onClick={() =>
+									editingMetaHostId === "local"
+										? setEditingMetaHostId(null)
+										: startEditingHostMeta("local", localHostProfile.name, localHostProfile.description)
+								}
+								className="shrink-0 rounded-md p-1 text-(--omp-muted) hover:text-(--omp-text)"
+							>
+								<Pencil size={12} />
+							</button>
 						</div>
-					</button>
+						{editingMetaHostId === "local" && (
+							<form
+								data-edit-host-meta-form="local"
+								onSubmit={event => void handleSaveHostMeta(event, "local")}
+								className="flex flex-col gap-2 border-t border-(--omp-border-muted)/60 pt-2"
+							>
+								<div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+									<Input
+										compact
+										autoFocus
+										maxLength={120}
+										label={t("bots.hostTree.nameLabel")}
+										value={metaDraftName}
+										onChange={event => setMetaDraftName(event.target.value)}
+										placeholder={t("bots.hostTree.namePlaceholder")}
+									/>
+									<Input
+										compact
+										maxLength={240}
+										label={t("bots.hostTree.descLabel")}
+										value={metaDraftDesc}
+										onChange={event => setMetaDraftDesc(event.target.value)}
+										placeholder={t("bots.hostTree.descPlaceholder")}
+									/>
+								</div>
+								<div className="flex items-center justify-end gap-1.5">
+									<Button
+										type="button"
+										size="sm"
+										variant="ghost"
+										disabled={savingMeta}
+										onClick={() => setEditingMetaHostId(null)}
+									>
+										{t("common.cancel")}
+									</Button>
+									<Button type="submit" size="sm" variant="primary" disabled={savingMeta}>
+										{t("common.save")}
+									</Button>
+								</div>
+							</form>
+						)}
+					</div>
 
 					{/* Legacy host notice with 1-click upgrade */}
 					{showLegacyHostBanner && (
@@ -1532,6 +1702,11 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 															</span>
 														)}
 													</div>
+													{item.description && (
+														<div className="truncate text-omp-xxs text-(--omp-text-secondary)">
+															{item.description}
+														</div>
+													)}
 													<div className="truncate font-mono text-omp-xxs text-(--omp-muted)">
 														{item.baseUrl}
 													</div>
@@ -1689,6 +1864,21 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 													)}
 													<button
 														type="button"
+														data-edit-host-meta={item.id}
+														aria-label={t("bots.hostTree.editMeta")}
+														title={t("bots.hostTree.editMeta")}
+														disabled={removingHost || remoteActionBusy}
+														onClick={() =>
+															editingMetaHostId === item.id
+																? setEditingMetaHostId(null)
+																: startEditingHostMeta(item.id, item.name, item.description ?? "")
+														}
+														className="rounded-md p-1 text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-50"
+													>
+														<Pencil size={12} />
+													</button>
+													<button
+														type="button"
 														aria-label={t("bots.hostSwitcher.editSsh")}
 														title={t("bots.hostSwitcher.editSsh")}
 														disabled={removingHost || remoteActionBusy}
@@ -1712,6 +1902,53 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 													</button>
 												</div>
 											</div>
+
+											{editingMetaHostId === item.id && (
+												<form
+													data-edit-host-meta-form={item.id}
+													onSubmit={event => void handleSaveHostMeta(event, item.id)}
+													className="flex flex-col gap-2 border-t border-(--omp-border-muted)/60 pt-2"
+												>
+													<div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+														<Input
+															compact
+															autoFocus
+															maxLength={120}
+															label={t("bots.hostTree.nameLabel")}
+															value={metaDraftName}
+															onChange={event => setMetaDraftName(event.target.value)}
+															placeholder={t("bots.hostTree.namePlaceholder")}
+														/>
+														<Input
+															compact
+															maxLength={240}
+															label={t("bots.hostTree.descLabel")}
+															value={metaDraftDesc}
+															onChange={event => setMetaDraftDesc(event.target.value)}
+															placeholder={t("bots.hostTree.descPlaceholder")}
+														/>
+													</div>
+													<div className="flex items-center justify-end gap-1.5">
+														<Button
+															type="button"
+															size="sm"
+															variant="ghost"
+															disabled={savingMeta}
+															onClick={() => setEditingMetaHostId(null)}
+														>
+															{t("common.cancel")}
+														</Button>
+														<Button
+															type="submit"
+															size="sm"
+															variant="primary"
+															disabled={savingMeta || !metaDraftName.trim()}
+														>
+															{t("common.save")}
+														</Button>
+													</div>
+												</form>
+											)}
 
 											{/* Selected/active host pairing code + reconnect/disconnect row */}
 											{isSelected && (
@@ -1849,6 +2086,26 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 									</div>
 								) : (
 									<form className="flex flex-col gap-2" onSubmit={event => void handleRemotePair(event)}>
+										<div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+											<Input
+												compact
+												maxLength={120}
+												label={t("bots.hostTree.nameOptional")}
+												disabled={pairingBusy || remoteActionBusy || switchingHostId !== null}
+												value={remoteName}
+												onChange={event => setRemoteName(event.target.value)}
+												placeholder={t("bots.hostTree.namePlaceholder")}
+											/>
+											<Input
+												compact
+												maxLength={240}
+												label={t("bots.hostTree.descOptional")}
+												disabled={pairingBusy || remoteActionBusy || switchingHostId !== null}
+												value={remoteDescription}
+												onChange={event => setRemoteDescription(event.target.value)}
+												placeholder={t("bots.hostTree.descPlaceholder")}
+											/>
+										</div>
 										<Input
 											compact
 											label={t("bots.hostUrl")}
@@ -2072,15 +2329,24 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 
 					{/* 5. Compact Companion Bridge row (always visible whenever configured/connected/reconnecting/error, or in Local mode with saved hosts) */}
 					{(() => {
-						const companionRemoteUrl = companionLocalStatus?.remoteUrl?.trim() || null;
-						const hasConfiguredCompanion = Boolean(companionRemoteUrl);
+						const companionPeers = companionLocalStatus?.peers ?? [];
+						const isMultiPeerCompanion = companionPeers.length > 1;
+						const companionRemoteUrl =
+							companionLocalStatus?.remoteUrl?.trim() || companionPeers[0]?.remoteUrl?.trim() || null;
+						const hasConfiguredCompanion = Boolean(companionRemoteUrl) || companionPeers.length > 0;
 						const showLocalLinkControls = hostMode === "local" && savedRemoteHosts.length > 0;
 						if (!hasConfiguredCompanion && !showLocalLinkControls) return null;
+						const anyPeerConnected =
+							Boolean(companionLocalStatus?.connected) || companionPeers.some(p => p.connected);
+						const firstPeerError =
+							companionLocalStatus?.error?.trim() ||
+							companionPeers.find(p => p.error?.trim())?.error?.trim() ||
+							null;
 						const companionState: "connected" | "reconnecting" | "error" | "idle" = !hasConfiguredCompanion
 							? "idle"
-							: companionLocalStatus?.connected
+							: anyPeerConnected
 								? "connected"
-								: companionLocalStatus?.error?.trim()
+								: firstPeerError
 									? "error"
 									: "reconnecting";
 						const statusBadgeLabel =
@@ -2116,15 +2382,25 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 											title={companionRemoteUrl ?? undefined}
 											className="truncate text-(--omp-text-secondary)"
 										>
-											{companionState === "connected"
-												? t("bots.executive.companion.linked", {
-														url: companionRemoteUrl || "",
-													})
-												: hasConfiguredCompanion
-													? t("bots.executive.companion.bridgeTarget", {
-															url: companionRemoteUrl || "",
+											{isMultiPeerCompanion
+												? `${t("bots.executive.companion.title")} (${companionPeers.filter(p => p.connected).length}/${companionPeers.length})`
+												: companionState === "connected"
+													? t("bots.executive.companion.linked", {
+															url: resolveRemoteUrlDisplayName(
+																companionRemoteUrl,
+																savedRemoteHosts,
+																companionRemoteUrl || "",
+															),
 														})
-													: t("bots.hostSettings.companionBridgeHint")}
+													: hasConfiguredCompanion
+														? t("bots.executive.companion.bridgeTarget", {
+																url: resolveRemoteUrlDisplayName(
+																	companionRemoteUrl,
+																	savedRemoteHosts,
+																	companionRemoteUrl || "",
+																),
+															})
+														: t("bots.hostSettings.companionBridgeHint")}
 										</span>
 										{statusBadgeLabel && (
 											<span
@@ -2193,12 +2469,98 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 										)}
 									</div>
 								</div>
-								{companionState === "error" && companionLocalStatus?.error && (
+								{isMultiPeerCompanion && (
+									<div
+										data-companion-peer-list=""
+										className="flex flex-col gap-1 border-t border-(--omp-border-muted)/60 pt-1.5"
+									>
+										{companionPeers.map(peer => {
+											const peerState: "connected" | "reconnecting" | "error" = peer.connected
+												? "connected"
+												: peer.error?.trim()
+													? "error"
+													: "reconnecting";
+											const peerLabel = resolveRemoteUrlDisplayName(
+												peer.remoteUrl,
+												savedRemoteHosts,
+												peer.remoteUrl,
+											);
+											const peerBadge =
+												peerState === "connected"
+													? t("bots.executive.companion.statusConnected")
+													: peerState === "reconnecting"
+														? t("bots.executive.companion.statusReconnecting")
+														: t("bots.executive.companion.statusError");
+											return (
+												<div
+													key={peer.remoteUrl}
+													data-companion-peer-row={peer.remoteUrl}
+													className="flex flex-col gap-1 rounded-lg bg-(--omp-surface)/60 px-2 py-1"
+												>
+													<div className="flex items-center justify-between gap-2">
+														<div className="flex min-w-0 flex-1 items-center gap-1.5">
+															<span
+																aria-hidden="true"
+																className={cx(
+																	"size-1.5 shrink-0 rounded-full",
+																	peerState === "connected"
+																		? "bg-(--omp-success)"
+																		: peerState === "reconnecting"
+																			? "animate-pulse bg-(--omp-warning)"
+																			: "bg-(--omp-error)",
+																)}
+															/>
+															<span
+																title={peer.remoteUrl}
+																className="truncate text-(--omp-text-secondary)"
+															>
+																{peerLabel}
+															</span>
+															<span
+																title={peer.error ?? undefined}
+																className={cx(
+																	"shrink-0 rounded-full px-1.5 py-0.5 text-omp-xxs font-medium",
+																	peerState === "connected"
+																		? "bg-(--omp-success-dim) text-(--omp-success)"
+																		: peerState === "reconnecting"
+																			? "bg-(--omp-warning-dim) text-(--omp-warning)"
+																			: "bg-(--omp-error-dim) text-(--omp-error)",
+																)}
+															>
+																{peerBadge}
+															</span>
+														</div>
+														<button
+															type="button"
+															data-companion-peer-disconnect={peer.remoteUrl}
+															disabled={disconnectingCompanion}
+															onClick={() => void handleDisconnectCompanion(peer.remoteUrl)}
+															className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:opacity-50"
+														>
+															<Unplug size={10} />
+															<span>{t("bots.executive.companion.disconnect")}</span>
+														</button>
+													</div>
+													{peerState === "error" && peer.error?.trim() && (
+														<div
+															data-companion-peer-error={peer.remoteUrl}
+															title={peer.error}
+															className="truncate pl-3 text-omp-xxs text-(--omp-error)"
+														>
+															{peer.error}
+														</div>
+													)}
+												</div>
+											);
+										})}
+									</div>
+								)}
+								{companionState === "error" && firstPeerError && (
 									<div
 										data-companion-error=""
 										className="truncate rounded-md bg-(--omp-error-dim) px-2 py-1 text-omp-xxs text-(--omp-error)"
 									>
-										{companionLocalStatus.error}
+										{firstPeerError}
 									</div>
 								)}
 								{companionFeedback && (
@@ -2665,6 +3027,7 @@ function HostSettingsModalBody({ open, onClose }: HostSettingsModalProps) {
 				onClose={() => {
 					setDeployModalOpen(false);
 					setDeployInitialHost(null);
+					if (isDirectEditSshIntent) onClose();
 				}}
 				onDeployed={() => {
 					const sessionId = modalSessionRef.current;

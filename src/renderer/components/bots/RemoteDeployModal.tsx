@@ -78,6 +78,8 @@ export function RemoteDeployModal({ open, onClose, onDeployed, initialHost }: Re
 	const resetRemoteDeploy = useBotHostStore(s => s.resetRemoteDeploy);
 
 	const [sshTarget, setSshTarget] = useState("");
+	const [hostName, setHostName] = useState("");
+	const [hostDescription, setHostDescription] = useState("");
 	const [backend, setBackend] = useState<RemoteDeployBackendChoice>("auto");
 	const [identityFile, setIdentityFile] = useState("");
 	const [exposureMode, setExposureMode] = useState<RemoteExposureMode>("cloudflare-tunnel");
@@ -144,6 +146,8 @@ export function RemoteDeployModal({ open, onClose, onDeployed, initialHost }: Re
 		setCheckedFingerprint(null);
 		if (initialHost) {
 			setSshTarget(formatSshTarget(initialHost.sshUser, initialHost.sshHost, initialHost.sshPort));
+			setHostName(initialHost.name ?? "");
+			setHostDescription(initialHost.description ?? "");
 			setBackend(initialHost.backend ?? "auto");
 			setIdentityFile(initialHost.sshIdentityFile ?? "");
 			setExposureMode(initialHost.exposureMode ?? "cloudflare-tunnel");
@@ -152,6 +156,8 @@ export function RemoteDeployModal({ open, onClose, onDeployed, initialHost }: Re
 			setRemoteDir(initialHost.remoteDir ?? "");
 		} else {
 			setSshTarget("");
+			setHostName("");
+			setHostDescription("");
 			setBackend("auto");
 			setIdentityFile("");
 			setExposureMode("cloudflare-tunnel");
@@ -278,7 +284,11 @@ export function RemoteDeployModal({ open, onClose, onDeployed, initialHost }: Re
 		const sessionId = modalSessionRef.current;
 		setSavingSshOnly(true);
 		try {
+			const trimmedName = hostName.trim();
+			const trimmedDesc = hostDescription.trim();
 			await updateSavedRemoteHost(initialHost.id, {
+				...(trimmedName ? { name: trimmedName } : {}),
+				description: trimmedDesc || null,
 				sshHost: request.host,
 				sshPort: request.port ?? 22,
 				sshUser: request.username,
@@ -316,13 +326,21 @@ export function RemoteDeployModal({ open, onClose, onDeployed, initialHost }: Re
 		deployCancelledRef.current = false;
 		setDeploySubmitting(true);
 		try {
+			const trimmedName = hostName.trim();
+			const trimmedDesc = hostDescription.trim();
 			const meta = initialHost
 				? {
-						name: initialHost.name,
+						name: trimmedName || initialHost.name,
+						description: trimmedDesc || null,
 						replaceSavedHostId: initialHost.id,
 						...(clearFields.length > 0 ? { clearFields } : {}),
 					}
-				: undefined;
+				: trimmedName || trimmedDesc
+					? {
+							...(trimmedName ? { name: trimmedName } : {}),
+							...(trimmedDesc ? { description: trimmedDesc } : {}),
+						}
+					: undefined;
 			const result = meta ? await deployRemoteHost(request, meta) : await deployRemoteHost(request);
 			onDeployed?.(result.hostUrl);
 			if (sessionId === modalSessionRef.current) {
@@ -435,6 +453,28 @@ export function RemoteDeployModal({ open, onClose, onDeployed, initialHost }: Re
 						placeholder={t("bots.remoteDeploy.targetPlaceholder")}
 					/>
 					<span className="text-(--omp-muted)">{t("bots.remoteDeploy.targetHint")}</span>
+				</div>
+
+				{/* Optional Machine Name & Description */}
+				<div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+					<Input
+						compact
+						label={t("bots.hostTree.nameOptional")}
+						maxLength={120}
+						disabled={busy}
+						value={hostName}
+						onChange={event => setHostName(event.target.value)}
+						placeholder={t("bots.hostTree.namePlaceholder")}
+					/>
+					<Input
+						compact
+						label={t("bots.hostTree.descOptional")}
+						maxLength={240}
+						disabled={busy}
+						value={hostDescription}
+						onChange={event => setHostDescription(event.target.value)}
+						placeholder={t("bots.hostTree.descPlaceholder")}
+					/>
 				</div>
 
 				{/* Runtime mode pills */}

@@ -2780,4 +2780,184 @@ describe("bot-host store remote upgrade & migration flows", () => {
 			(globalThis as Record<string, unknown>).window = origWindow;
 		}
 	});
+
+	it("probes failover candidate URLs, syncs active host, prevents stale writes after removal, and clears crossCallLinks on disconnect", async () => {
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		const origFetch = globalThis.fetch;
+		const slowGate = Promise.withResolvers<Response>();
+		let syncedActive = false;
+
+		const savedHosts = [
+			{
+				id: "h-failover",
+				name: "Failover Host",
+				baseUrl: "https://dead-tunnel.trycloudflare.com",
+				sshHost: "100.64.0.9",
+				hostPort: 18780,
+				lastConnectedAt: 2,
+			},
+			{
+				id: "h-deleted",
+				name: "Soon Deleted",
+				baseUrl: "http://100.64.0.10:18780",
+				lastConnectedAt: 1,
+			},
+		];
+
+		const listSavedHostsMock = vi.fn(async () => useBotHostStore.getState().savedRemoteHosts);
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				botHost: {
+					listSavedHosts: listSavedHostsMock,
+					selectSavedHost: vi.fn(async (id: string) => {
+						const found = savedHosts.find(h => h.id === id);
+						return found ? { baseUrl: found.baseUrl, token: `tok-${id}`, host: found } : null;
+					}),
+					removeSavedHost: vi.fn(async (id: string) =>
+						useBotHostStore.getState().savedRemoteHosts.filter(h => h.id !== id),
+					),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.startsWith("https://dead-tunnel.trycloudflare.com")) {
+				throw new Error("tunnel dead");
+			}
+			if (url === "http://100.64.0.9:18780/health") {
+				return new Response(JSON.stringify({ ok: true, appVersion: "1.11.0", capabilities: ["host-upgrade"] }), {
+					status: 200,
+				});
+			}
+			if (url === "http://100.64.0.9:18780/api/bots") {
+				return new Response(
+					JSON.stringify({
+						bots: [
+							{
+								id: "b-fallback",
+								name: "FallbackBot",
+								avatar: "FB",
+								instructions: "",
+								model: "",
+								engine: "omp",
+								status: "ready",
+								createdAt: 1,
+								updatedAt: 1,
+							},
+						],
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url === "http://100.64.0.9:18780/api/groups") {
+				return new Response(JSON.stringify({ groups: [] }), { status: 200 });
+			}
+			if (url.startsWith("http://100.64.0.10:18780")) {
+				return await slowGate.promise;
+			}
+			return new Response("not found", { status: 404 });
+		}) as unknown as typeof fetch;
+
+		try {
+			useBotHostStore.setState({
+				hostMode: "local",
+				connected: true,
+				connectionState: "connected",
+				hostBootstrapLoaded: true,
+				savedRemoteHosts: [...savedHosts],
+				crossCallLinks: [
+					{
+						id: "stuck-call-1",
+						fromHostKey: "local",
+						fromBotId: "b1",
+						toHostKey: "remote:h-deleted",
+						crossMachine: true,
+						state: "active",
+						startedAt: Date.now(),
+					},
+				],
+				sync: vi.fn(async () => {
+					syncedActive = true;
+				}),
+			});
+
+			const loadPromise = useBotHostStore.getState().loadAllHostRosters();
+			// Delete h-deleted while its slow probe is still in flight.
+			await useBotHostStore.getState().removeSavedRemoteHost("h-deleted");
+			// Cross-call link referencing deleted host must be pruned immediately.
+			expect(useBotHostStore.getState().crossCallLinks).toEqual([]);
+
+			slowGate.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+			await loadPromise;
+
+			// Active host sync was invoked by loadAllHostRosters.
+			expect(syncedActive).toBe(true);
+			// Failover host succeeded via http://100.64.0.9:18780 despite dead primary tunnel URL!
+			const failoverRoster = useBotHostStore.getState().hostRostersByKey["remote:h-failover"];
+			expect(failoverRoster?.status).toBe("online");
+			expect(failoverRoster?.bots.map(b => b.name)).toEqual(["FallbackBot"]);
+			// Deleted host was NOT resurrected into hostRostersByKey by its late-resolving fetch.
+			expect(useBotHostStore.getState().hostRostersByKey["remote:h-deleted"]).toBeUndefined();
+
+			// disconnect() clears all remaining crossCallLinks cleanly.
+			useBotHostStore.setState({
+				crossCallLinks: [
+					{
+						id: "call-before-dc",
+						fromHostKey: "remote:h-failover",
+						fromBotId: "b-fallback",
+						toHostKey: "local",
+						crossMachine: true,
+						state: "active",
+						startedAt: Date.now(),
+					},
+				],
+			});
+			useBotHostStore.getState().disconnect();
+			expect(useBotHostStore.getState().crossCallLinks).toEqual([]);
+
+			// P1-B: when connected to a remote host BEFORE savedRemoteHosts hydrates, loadAllHostRosters recomputes
+			// liveActiveKey after loadSavedRemoteHosts() so active writeback lands on remote:h-cold without stuck "loading".
+			const coldHost = {
+				id: "h-cold",
+				name: "Cold Remote",
+				baseUrl: "http://100.64.0.9:18780",
+				lastConnectedAt: 3,
+			};
+			listSavedHostsMock.mockImplementationOnce(async () => [coldHost]);
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connected: true,
+				connectionState: "connected",
+				hostBootstrapLoaded: true,
+				connection: { baseUrl: "http://100.64.0.9:18780", token: "tok-cold" },
+				savedRemoteHosts: [],
+				hostRostersByKey: {},
+				bots: [
+					{
+						id: "b-cold-chief",
+						name: "ColdChief",
+						avatar: "CC",
+						instructions: "",
+						model: "",
+						engine: "omp",
+						status: "ready",
+						createdAt: 1,
+						updatedAt: 1,
+					},
+				],
+				sync: vi.fn(async () => {}),
+			});
+			await useBotHostStore.getState().loadAllHostRosters();
+			const coldEntry = useBotHostStore.getState().hostRostersByKey["remote:h-cold"];
+			expect(coldEntry?.status).toBe("online");
+			expect(coldEntry?.bots.map(b => b.name)).toEqual(["ColdChief"]);
+		} finally {
+			useBotHostStore.getState().disconnect();
+			globalThis.fetch = origFetch;
+			(globalThis as Record<string, unknown>).window = origWindow;
+		}
+	});
 });

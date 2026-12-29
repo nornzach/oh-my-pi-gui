@@ -35,6 +35,7 @@ import {
 } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { partitionApprovalOptions } from "../../../shared/approval-prompt";
+import { isSilentBackgroundBotRun, isSilentBackgroundFailureRun } from "../../../shared/bot-core/background-runs";
 import { isCompanionParticipantId, parseCompanionParticipantRef } from "../../../shared/bot-core/group-war-room";
 import { SHADOW_ADVISOR_TOOL_NAME } from "../../../shared/bot-core/shadow-advisor";
 import { isHiddenBotStubMessage } from "../../../shared/bot-message-preview";
@@ -46,6 +47,7 @@ import type {
 	BotGroupMessage,
 	BotGroupSession,
 	BotProfile,
+	BotRoutine,
 	BotRun,
 	BotToolStep,
 	CompanionNodeInfo,
@@ -123,6 +125,7 @@ const EMPTY_GROUP_MESSAGES: BotGroupMessage[] = [];
 const EMPTY_STREAMING_MAP: Record<string, string> = {};
 const EMPTY_STEPS: BotToolStep[] = [];
 const EMPTY_RUNS: BotRun[] = [];
+const EMPTY_ROUTINES: BotRoutine[] = [];
 const EMPTY_APPROVALS: BotApproval[] = [];
 const EMPTY_DELEGATIONS: BotDelegation[] = [];
 const EMPTY_GROUP_SESSIONS: BotGroupSession[] = [];
@@ -131,10 +134,15 @@ const EMPTY_TOOL_STEPS_MAP: Record<string, BotToolStep[]> = {};
 const EMPTY_PHRASES_MAP: Record<string, string> = {};
 
 /** O(D) parent-adjacency BFS replacing O(D²) repeated linear scans. */
-function collectGroupDelegations(allDelegations: readonly BotDelegation[], groupId: string): BotDelegation[] {
+function collectGroupDelegations(
+	allDelegations: readonly BotDelegation[],
+	groupId: string,
+	silentRunIds?: ReadonlySet<string>,
+): BotDelegation[] {
 	const roots: BotDelegation[] = [];
 	const childrenByParentRef = new Map<string, BotDelegation[]>();
 	for (const d of allDelegations) {
+		if (d.fromRunId && silentRunIds?.has(d.fromRunId)) continue;
 		if (d.groupId === groupId && roots.length < 20) {
 			roots.push(d);
 		}
@@ -1426,9 +1434,23 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const colWidthClass = botChatWidthClass(chatWidth);
 	const targetKey = `group:${group.id}`;
 	const bots = useBotHostStore(s => s.bots);
-	const groupRuns = useBotHostStore(
-		useShallow(s => (workspaceActive ? s.runs.filter(r => r.groupId === group.id) : EMPTY_RUNS)),
-	);
+	const routines = useBotHostStore(s => (workspaceActive ? s.routines : EMPTY_ROUTINES));
+	const allRuns = useBotHostStore(s => (workspaceActive ? s.runs : EMPTY_RUNS));
+	const groupRuns = useMemo(() => allRuns.filter(r => r.groupId === group.id), [allRuns, group.id]);
+	const silentAllRunIds = useMemo(() => {
+		const set = new Set<string>();
+		for (const run of allRuns) {
+			if (isSilentBackgroundBotRun(run, routines)) set.add(run.id);
+		}
+		return set;
+	}, [allRuns, routines]);
+	const silentGroupRunIds = useMemo(() => {
+		const set = new Set<string>();
+		for (const run of groupRuns) {
+			if (isSilentBackgroundBotRun(run, routines)) set.add(run.id);
+		}
+		return set;
+	}, [groupRuns, routines]);
 	const groupSessions = useBotHostStore(
 		useShallow(s =>
 			workspaceActive
@@ -1436,7 +1458,13 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 				: EMPTY_GROUP_SESSIONS,
 		),
 	);
-	const activeSession = useMemo(() => groupSessions.find(gs => gs.status === "running") ?? null, [groupSessions]);
+	const activeSession = useMemo(
+		() =>
+			groupSessions.find(
+				gs => gs.status === "running" && !(gs.originRunId && silentAllRunIds.has(gs.originRunId)),
+			) ?? null,
+		[groupSessions, silentAllRunIds],
+	);
 	const sessionsById = useMemo(() => {
 		const map = new Map<string, BotGroupSession>();
 		for (const gs of groupSessions) map.set(gs.id, gs);
@@ -1446,7 +1474,10 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const rawDelegations = useBotHostStore(s =>
 		workspaceActive && s.displayPrefs.delegationDisplay !== "hidden" ? s.delegations : EMPTY_DELEGATIONS,
 	);
-	const delegations = useMemo(() => collectGroupDelegations(rawDelegations, group.id), [rawDelegations, group.id]);
+	const delegations = useMemo(
+		() => collectGroupDelegations(rawDelegations, group.id, silentAllRunIds),
+		[rawDelegations, group.id, silentAllRunIds],
+	);
 	const runningDelegationBotIds = useMemo(
 		() => [...new Set(delegations.filter(d => d.state === "running").map(d => d.toBotId))],
 		[delegations],
@@ -1777,12 +1808,12 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	const activeRunByBotId = useMemo(() => {
 		const map = new Map<string, BotRun>();
 		for (const run of groupRuns) {
-			if (run.state === "running" && !map.has(run.botId)) {
+			if (run.state === "running" && !isSilentBackgroundBotRun(run, routines) && !map.has(run.botId)) {
 				map.set(run.botId, run);
 			}
 		}
 		return map;
-	}, [groupRuns]);
+	}, [groupRuns, routines]);
 	const activeRunIds = useMemo(() => new Set([...activeRunByBotId.values()].map(r => r.id)), [activeRunByBotId]);
 	const settledGroupToolSteps = useBotHostStore(
 		useShallow(s => {
@@ -1791,7 +1822,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 			let hasAny = false;
 			const picked: Record<string, BotToolStep[]> = {};
 			for (const [runId, steps] of Object.entries(s.toolSteps)) {
-				if (steps.length === 0 || activeRunIds.has(runId)) continue;
+				if (steps.length === 0 || activeRunIds.has(runId) || silentGroupRunIds.has(runId)) continue;
 				if (steps[0]?.groupId === group.id || steps.some(step => step.groupId === group.id)) {
 					if (showAll || steps.some(step => step.toolName === SHADOW_ADVISOR_TOOL_NAME)) {
 						picked[runId] = steps;
@@ -1837,13 +1868,19 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	}, [visibleGroupMsgs]);
 
 	const queuedGroupRuns = useMemo(
-		() => groupRuns.filter(run => run.state === "queued").sort((a, b) => a.createdAt - b.createdAt),
-		[groupRuns],
+		() =>
+			groupRuns
+				.filter(run => run.state === "queued" && !isSilentBackgroundBotRun(run, routines))
+				.sort((a, b) => a.createdAt - b.createdAt),
+		[groupRuns, routines],
 	);
 
 	const activeGroupRuns = useMemo(
-		() => groupRuns.filter(run => run.state === "running" || run.state === "queued"),
-		[groupRuns],
+		() =>
+			groupRuns.filter(
+				run => (run.state === "running" || run.state === "queued") && !isSilentBackgroundBotRun(run, routines),
+			),
+		[groupRuns, routines],
 	);
 
 	const hasActiveMemberRun = activeRunByBotId.size > 0;
@@ -2153,7 +2190,9 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 	}, [activeSession, visibleGroupMsgs]);
 
 	const failedGroupRuns = useMemo(() => {
-		const nonSkipped = groupRuns.filter(run => run.state !== "skipped_overlap");
+		const nonSkipped = groupRuns.filter(
+			run => run.state !== "skipped_overlap" && !isSilentBackgroundFailureRun(run, routines),
+		);
 		if (nonSkipped.length === 0) return [];
 		let latestUser: BotGroupMessage | undefined;
 		for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -2187,7 +2226,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 			failed.push(run);
 		}
 		return failed.sort((a, b) => (b.endedAt ?? b.createdAt) - (a.endedAt ?? a.createdAt));
-	}, [groupRuns, messages, dismissedFailedRunIds]);
+	}, [groupRuns, routines, messages, dismissedFailedRunIds]);
 
 	const promptByGroupMsgId = useMemo(() => {
 		const result = new Map<string, BotGroupMessage>();
@@ -2220,6 +2259,9 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		for (const run of activeRunByBotId.values()) {
 			attachedRunIds.add(run.id);
 		}
+		for (const silentId of silentGroupRunIds) {
+			attachedRunIds.add(silentId);
+		}
 		const extras: Array<{ runId: string; botId: string; steps: BotToolStep[] }> = [];
 		for (const [runId, steps] of groupStepsByRun) {
 			if (attachedRunIds.has(runId)) continue;
@@ -2228,7 +2270,7 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 		}
 		extras.sort((a, b) => (a.steps[0]?.startedAt ?? 0) - (b.steps[0]?.startedAt ?? 0));
 		return extras.slice(-5);
-	}, [groupStepsByRun, messages, activeRunByBotId]);
+	}, [groupStepsByRun, messages, activeRunByBotId, silentGroupRunIds]);
 
 	const subApprovals = useMemo(() => approvals.filter(a => !a.groupId), [approvals]);
 
@@ -3625,53 +3667,56 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot }: GroupChatPa
 						</div>
 					)}
 
-					{failedGroupRuns.length > 0 && !hasActiveMemberRun && !hasGroupStreaming && (
-						<div
-							role="alert"
-							className={`mx-auto mt-4 flex w-full ${colWidthClass} items-center gap-2.5 rounded-xl border border-(--omp-error)/30 bg-(--omp-error-dim) px-3.5 py-2.5 text-omp-xs text-(--omp-text)`}
-						>
-							<AlertTriangle size={14} className="shrink-0 text-(--omp-error)" />
-							<div className="min-w-0 flex-1 space-y-1 break-words">
-								{failedGroupRuns.map(run => {
-									const failedBotName = botById.get(run.botId)?.name;
-									const failedAt = run.endedAt ?? run.createdAt;
-									return (
-										<div key={run.id}>
-											{failedBotName && <span className="mr-1.5 font-semibold">{failedBotName}:</span>}
-											<span>{run.error}</span>
-											<GroupRelativeTime
-												ts={failedAt}
-												className="ml-2 text-omp-xxs tabular-nums text-(--omp-muted)"
-											/>
-										</div>
-									);
-								})}
-							</div>
-							{retryableGroupUserMessage && (
-								<Button
-									size="sm"
-									variant="secondary"
-									disabled={sending}
-									onClick={handleRetryFailedGroupRuns}
-									className="shrink-0"
-								>
-									<RotateCw size={12} className="mr-1" />
-									{t("bots.retry")}
-								</Button>
-							)}
-							<button
-								type="button"
-								aria-label={t("common.close")}
-								title={t("common.close")}
-								onClick={() => {
-									for (const run of failedGroupRuns) dismissFailedRun(run.id, targetKey);
-								}}
-								className="shrink-0 rounded-md p-1 text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+					{failedGroupRuns.length > 0 &&
+						!hasActiveMemberRun &&
+						queuedGroupRuns.length === 0 &&
+						!hasGroupStreaming && (
+							<div
+								role="alert"
+								className={`mx-auto mt-4 flex w-full ${colWidthClass} items-center gap-2.5 rounded-xl border border-(--omp-error)/30 bg-(--omp-error-dim) px-3.5 py-2.5 text-omp-xs text-(--omp-text)`}
 							>
-								<X size={13} />
-							</button>
-						</div>
-					)}
+								<AlertTriangle size={14} className="shrink-0 text-(--omp-error)" />
+								<div className="min-w-0 flex-1 space-y-1 break-words">
+									{failedGroupRuns.map(run => {
+										const failedBotName = botById.get(run.botId)?.name;
+										const failedAt = run.endedAt ?? run.createdAt;
+										return (
+											<div key={run.id}>
+												{failedBotName && <span className="mr-1.5 font-semibold">{failedBotName}:</span>}
+												<span>{run.error}</span>
+												<GroupRelativeTime
+													ts={failedAt}
+													className="ml-2 text-omp-xxs tabular-nums text-(--omp-muted)"
+												/>
+											</div>
+										);
+									})}
+								</div>
+								{retryableGroupUserMessage && (
+									<Button
+										size="sm"
+										variant="secondary"
+										disabled={sending}
+										onClick={handleRetryFailedGroupRuns}
+										className="shrink-0"
+									>
+										<RotateCw size={12} className="mr-1" />
+										{t("bots.retry")}
+									</Button>
+								)}
+								<button
+									type="button"
+									aria-label={t("common.close")}
+									title={t("common.close")}
+									onClick={() => {
+										for (const run of failedGroupRuns) dismissFailedRun(run.id, targetKey);
+									}}
+									className="shrink-0 rounded-md p-1 text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+								>
+									<X size={13} />
+								</button>
+							</div>
+						)}
 				</div>
 
 				<div

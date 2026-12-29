@@ -343,6 +343,7 @@ export interface PersistedRemoteQueuedRun {
 	depth: number;
 	rootKey: string;
 	scheduledFor: number | null;
+	suppressNoop?: boolean | null;
 	attachments?: BotAttachment[];
 	createdAt: number;
 }
@@ -358,6 +359,7 @@ interface QueuedRunRow {
 	depth: number;
 	root_key: string;
 	scheduled_for: number | null;
+	suppress_noop: number | null;
 	attachments_json: string | null;
 	created_at: number;
 }
@@ -1441,6 +1443,7 @@ export class BotStore {
 		this.#ensureColumn("group_messages", "stance", "TEXT");
 		this.#ensureColumn("group_messages", "companion_label", "TEXT");
 		this.#ensureColumn("bot_group_sessions", "participant_labels", "TEXT NOT NULL DEFAULT '{}'");
+		this.#ensureColumn("queued_runs", "suppress_noop", "INTEGER");
 		this.#db.exec(
 			"CREATE INDEX IF NOT EXISTS group_messages_session_idx ON group_messages(session_id, created_at ASC);",
 		);
@@ -2668,21 +2671,39 @@ export class BotStore {
 			"SELECT COALESCE(MAX(created_at), 0) AS ts FROM messages WHERE bot_id = ? AND role = 'user' AND COALESCE(source, 'chat') = 'chat'",
 		);
 		const botUnreadWithCursorStmt = this.#db.query(
-			`SELECT COUNT(*) AS cnt FROM messages
-			WHERE bot_id = ? AND role = 'assistant' AND created_at > ?
+			`SELECT COUNT(*) AS cnt FROM messages m
+			LEFT JOIN runs r ON r.id = m.run_id
+			LEFT JOIN routines rt ON rt.id = r.routine_id
+			WHERE m.bot_id = ? AND m.role = 'assistant' AND m.run_id IS NOT NULL AND m.created_at > ?
+				AND NOT (COALESCE(m.source, 'chat') = 'handoff' AND m.sender_bot_id IS NULL)
+				AND COALESCE(r.trigger, '') != 'routine'
+				AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
+				AND COALESCE(rt.track, 'custom') = 'custom'
+				AND COALESCE(rt.suppress_noop, 0) != 1
+				AND COALESCE(rt.mode, '') != 'heartbeat'
+				AND NOT (rt.target_group_id IS NOT NULL AND COALESCE(rt.suppress_noop, 1) != 0)
 				AND (
-					view_card_json IS NOT NULL
-					OR (attachments_json IS NOT NULL AND attachments_json != '[]' AND attachments_json != 'null')
-					OR TRIM(content, ?) != ''
+					m.view_card_json IS NOT NULL
+					OR (m.attachments_json IS NOT NULL AND m.attachments_json != '[]' AND m.attachments_json != 'null')
+					OR TRIM(m.content, ?) != ''
 				)`,
 		);
 		const botUnreadNoCursorStmt = this.#db.query(
-			`SELECT COUNT(*) AS cnt FROM messages
-			WHERE bot_id = ? AND role = 'assistant' AND run_id IS NOT NULL AND created_at > ?
+			`SELECT COUNT(*) AS cnt FROM messages m
+			LEFT JOIN runs r ON r.id = m.run_id
+			LEFT JOIN routines rt ON rt.id = r.routine_id
+			WHERE m.bot_id = ? AND m.role = 'assistant' AND m.run_id IS NOT NULL AND m.created_at > ?
+				AND NOT (COALESCE(m.source, 'chat') = 'handoff' AND m.sender_bot_id IS NULL)
+				AND COALESCE(r.trigger, '') != 'routine'
+				AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
+				AND COALESCE(rt.track, 'custom') = 'custom'
+				AND COALESCE(rt.suppress_noop, 0) != 1
+				AND COALESCE(rt.mode, '') != 'heartbeat'
+				AND NOT (rt.target_group_id IS NOT NULL AND COALESCE(rt.suppress_noop, 1) != 0)
 				AND (
-					view_card_json IS NOT NULL
-					OR (attachments_json IS NOT NULL AND attachments_json != '[]' AND attachments_json != 'null')
-					OR TRIM(content, ?) != ''
+					m.view_card_json IS NOT NULL
+					OR (m.attachments_json IS NOT NULL AND m.attachments_json != '[]' AND m.attachments_json != 'null')
+					OR TRIM(m.content, ?) != ''
 				)`,
 		);
 		for (const bot of this.listBots()) {
@@ -2723,21 +2744,55 @@ export class BotStore {
 			"SELECT COALESCE(MAX(created_at), 0) AS ts FROM group_messages WHERE group_id = ? AND sender_kind = 'user'",
 		);
 		const groupUnreadWithCursorStmt = this.#db.query(
-			`SELECT COUNT(*) AS cnt FROM group_messages
-			WHERE group_id = ? AND sender_kind = 'bot' AND created_at > ?
+			`SELECT COUNT(*) AS cnt FROM group_messages m
+			LEFT JOIN runs r ON r.id = m.run_id
+			LEFT JOIN routines rt ON rt.id = r.routine_id
+			LEFT JOIN bot_group_sessions gs ON gs.id = m.session_id
+			LEFT JOIN runs osr ON osr.id = gs.origin_run_id
+			LEFT JOIN routines osrt ON osrt.id = osr.routine_id
+			WHERE m.group_id = ? AND m.sender_kind = 'bot' AND m.created_at > ?
+				AND COALESCE(r.trigger, '') != 'routine'
+				AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
+				AND COALESCE(rt.track, 'custom') = 'custom'
+				AND COALESCE(rt.suppress_noop, 0) != 1
+				AND COALESCE(rt.mode, '') != 'heartbeat'
+				AND NOT (rt.target_group_id IS NOT NULL AND COALESCE(rt.suppress_noop, 1) != 0)
+				AND COALESCE(osr.trigger, '') != 'routine'
+				AND COALESCE(osr.routine_id, '') NOT LIKE 'track:%'
+				AND COALESCE(osrt.track, 'custom') = 'custom'
+				AND COALESCE(osrt.suppress_noop, 0) != 1
+				AND COALESCE(osrt.mode, '') != 'heartbeat'
+				AND NOT (osrt.target_group_id IS NOT NULL AND COALESCE(osrt.suppress_noop, 1) != 0)
 				AND (
-					view_card_json IS NOT NULL
-					OR (attachments_json IS NOT NULL AND attachments_json != '[]' AND attachments_json != 'null')
-					OR TRIM(content, ?) != ''
+					m.view_card_json IS NOT NULL
+					OR (m.attachments_json IS NOT NULL AND m.attachments_json != '[]' AND m.attachments_json != 'null')
+					OR TRIM(m.content, ?) != ''
 				)`,
 		);
 		const groupUnreadNoCursorStmt = this.#db.query(
-			`SELECT COUNT(*) AS cnt FROM group_messages
-			WHERE group_id = ? AND sender_kind = 'bot' AND run_id IS NOT NULL AND created_at > ?
+			`SELECT COUNT(*) AS cnt FROM group_messages m
+			LEFT JOIN runs r ON r.id = m.run_id
+			LEFT JOIN routines rt ON rt.id = r.routine_id
+			LEFT JOIN bot_group_sessions gs ON gs.id = m.session_id
+			LEFT JOIN runs osr ON osr.id = gs.origin_run_id
+			LEFT JOIN routines osrt ON osrt.id = osr.routine_id
+			WHERE m.group_id = ? AND m.sender_kind = 'bot' AND (m.run_id IS NOT NULL OR m.companion_label IS NOT NULL) AND m.created_at > ?
+				AND COALESCE(r.trigger, '') != 'routine'
+				AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
+				AND COALESCE(rt.track, 'custom') = 'custom'
+				AND COALESCE(rt.suppress_noop, 0) != 1
+				AND COALESCE(rt.mode, '') != 'heartbeat'
+				AND NOT (rt.target_group_id IS NOT NULL AND COALESCE(rt.suppress_noop, 1) != 0)
+				AND COALESCE(osr.trigger, '') != 'routine'
+				AND COALESCE(osr.routine_id, '') NOT LIKE 'track:%'
+				AND COALESCE(osrt.track, 'custom') = 'custom'
+				AND COALESCE(osrt.suppress_noop, 0) != 1
+				AND COALESCE(osrt.mode, '') != 'heartbeat'
+				AND NOT (osrt.target_group_id IS NOT NULL AND COALESCE(osrt.suppress_noop, 1) != 0)
 				AND (
-					view_card_json IS NOT NULL
-					OR (attachments_json IS NOT NULL AND attachments_json != '[]' AND attachments_json != 'null')
-					OR TRIM(content, ?) != ''
+					m.view_card_json IS NOT NULL
+					OR (m.attachments_json IS NOT NULL AND m.attachments_json != '[]' AND m.attachments_json != 'null')
+					OR TRIM(m.content, ?) != ''
 				)`,
 		);
 		for (const group of this.listGroups()) {
@@ -3329,8 +3384,8 @@ export class BotStore {
 		this.#db
 			.query(
 				`INSERT OR REPLACE INTO queued_runs(
-					run_id, bot_id, prompt, source, routine_name, group_id, work_ref, depth, root_key, scheduled_for, attachments_json, created_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					run_id, bot_id, prompt, source, routine_name, group_id, work_ref, depth, root_key, scheduled_for, suppress_noop, attachments_json, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				item.runId,
@@ -3343,6 +3398,7 @@ export class BotStore {
 				item.depth,
 				item.rootKey,
 				item.scheduledFor,
+				item.suppressNoop == null ? null : item.suppressNoop ? 1 : 0,
 				item.attachments && item.attachments.length > 0 ? JSON.stringify(item.attachments) : null,
 				item.createdAt,
 			);
@@ -3371,6 +3427,7 @@ export class BotStore {
 				depth: row.depth,
 				rootKey: row.root_key,
 				scheduledFor: row.scheduled_for,
+				...(row.suppress_noop != null ? { suppressNoop: row.suppress_noop === 1 } : {}),
 				...(attachments ? { attachments } : {}),
 				createdAt: row.created_at,
 			};

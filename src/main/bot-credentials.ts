@@ -13,6 +13,7 @@ export interface BotHostCredential {
 	baseUrl: string;
 	token: string;
 	name?: string;
+	description?: string | null;
 	lastPairingCode?: string | null;
 	sshHost?: string | null;
 	sshPort?: number | null;
@@ -80,6 +81,7 @@ export interface StoredBotHostCredential {
 export interface StoredSavedRemoteHost {
 	id: string;
 	name: string;
+	description?: string | null;
 	baseUrl: string;
 	encryptedToken: string;
 	lastPairingCode?: string | null;
@@ -125,6 +127,7 @@ function toPublicSavedHost(entry: StoredSavedRemoteHost, needsRepair = false): S
 	return {
 		id: entry.id,
 		name: entry.name,
+		description: entry.description ?? null,
 		baseUrl: entry.baseUrl,
 		lastPairingCode: null,
 		sshHost: entry.sshHost ?? null,
@@ -245,6 +248,7 @@ export class BotHostCredentialStore {
 		const safeHostVersion = sanitizeOptionalShortText(credential.hostVersion, 64);
 		const safeAppVersion = sanitizeOptionalShortText(credential.appVersion, 64);
 		const safeGitCommit = sanitizeOptionalShortText(credential.gitCommit, 40);
+		const safeDescription = sanitizeOptionalShortText(credential.description, 240);
 
 		const nextEntry: StoredSavedRemoteHost = {
 			id: prev?.id ?? randomUUID(),
@@ -252,6 +256,7 @@ export class BotHostCredentialStore {
 				sanitizeOptionalShortText(credential.name, 120) ||
 				prev?.name ||
 				defaultHostName(normalizedUrl, safeSshHost),
+			description: safeDescription !== undefined ? safeDescription : (prev?.description ?? null),
 			baseUrl: normalizedUrl,
 			encryptedToken,
 			// Pairing codes are short-lived one-time secrets and must never be persisted in plaintext.
@@ -344,6 +349,7 @@ export class BotHostCredentialStore {
 		const saved = this.#readSavedRaw();
 		const target = saved.find(item => item.id === id);
 		const safeName = sanitizeOptionalShortText(patch.name, 120);
+		const safeDescription = sanitizeOptionalShortText(patch.description, 240);
 		const safeBaseUrl = sanitizeOptionalHttpUrl(patch.baseUrl);
 		const nextBaseUrl = typeof safeBaseUrl === "string" && safeBaseUrl ? safeBaseUrl : undefined;
 		const nextEncryptedToken =
@@ -366,6 +372,7 @@ export class BotHostCredentialStore {
 			return {
 				...entry,
 				...(safeName ? { name: safeName } : {}),
+				...(safeDescription !== undefined ? { description: safeDescription } : {}),
 				...(nextBaseUrl ? { baseUrl: nextBaseUrl } : {}),
 				...(nextEncryptedToken ? { encryptedToken: nextEncryptedToken } : {}),
 				...(safeSshHost !== undefined ? { sshHost: safeSshHost } : {}),

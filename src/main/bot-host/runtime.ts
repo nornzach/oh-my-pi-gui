@@ -12,6 +12,7 @@ import {
 	resolveApprovalChoice,
 } from "../../shared/approval-prompt";
 import { AUTONOMY_TOOL_NAMES, buildAutonomySnapshot } from "../../shared/bot-core/autonomy-snapshot";
+import { isSilentBackgroundBotRun } from "../../shared/bot-core/background-runs";
 import { BotLab, type BotLabRunScriptResult } from "../../shared/bot-core/bot-lab";
 import { BotBrainFs, isCoreBrainPromptFile } from "../../shared/bot-core/brain-fs";
 import {
@@ -868,11 +869,14 @@ interface ActiveRun {
 	runId: string;
 	promptId: string;
 	pending: PendingPrompt;
+	trigger: BotRun["trigger"];
+	routineId: string | null;
 	source: "chat" | "routine" | "manual" | "handoff";
 	routineName: string | null;
 	groupId: string | null;
 	workRef?: string | null;
 	suppressNoop?: boolean;
+	pendingStepIdsByTool?: Map<string, string[]>;
 	usage: BotRunUsageAccumulator;
 	depth: number;
 	rootKey: string;
@@ -2149,6 +2153,17 @@ export class BotRuntime {
 				if (resumable && persisted) {
 					const queue = this.#queues.get(run.botId) ?? [];
 					const routine = run.routineId ? this.#store.getRoutine(run.routineId) : null;
+					const restoredSuppressNoop =
+						typeof persisted.suppressNoop === "boolean"
+							? persisted.suppressNoop
+							: routine
+								? routine.mode === "heartbeat" ||
+									routine.track === "heartbeat" ||
+									(routine.targetGroupId ? (routine.suppressNoop ?? true) : routine.suppressNoop === true)
+								: Boolean(
+										run.routineId?.startsWith("track:") ||
+											(run.trigger === "routine" && persisted.source === "routine"),
+									);
 					const item: QueuedRun = {
 						run,
 						prompt: persisted.prompt,
@@ -2158,12 +2173,9 @@ export class BotRuntime {
 						groupId: persisted.groupId,
 						workRef: persisted.workRef,
 						scheduledFor: persisted.scheduledFor,
+						suppressNoop: restoredSuppressNoop,
 						...(routine
 							? {
-									suppressNoop:
-										routine.mode === "heartbeat" ||
-										routine.track === "heartbeat" ||
-										(routine.targetGroupId ? (routine.suppressNoop ?? true) : routine.suppressNoop === true),
 									modelOverride: routine.gateModel?.trim() || routine.model?.trim() || null,
 									...(run.trigger === "routine"
 										? {
@@ -4040,11 +4052,27 @@ export class BotRuntime {
 						.catch(() => undefined);
 				};
 				const unregisterCancel = this.#registerGroupCompanionCancel(groupId, dispatchCompanionCancel);
+				this.#events.emit({
+					type: "companion.call",
+					callId: invokeKey,
+					phase: "start",
+					fromBotId: "",
+					fromBotName: latestGroup.name,
+					toHostKey: "local",
+					toNodeId: spec.nodeId ?? null,
+					toBotName: spec.botName ?? null,
+					groupId,
+					label: latestGroup.name,
+					at: Date.now(),
+				});
 				const callPromise = this.#companionHub.callNode(
 					"bot.invoke",
 					{
 						prompt: companionPrompt,
 						...(spec.botName ? { botName: spec.botName } : {}),
+						fromBotId: "",
+						fromBotName: latestGroup.name,
+						groupId,
 						timeoutMs: GROUP_CONVENE_MEMBER_TIMEOUT_MS,
 						invokeKey,
 					},
@@ -4065,6 +4093,18 @@ export class BotRuntime {
 					outcome = await Promise.race([callPromise, cancelWaiter.promise]);
 				} finally {
 					unregisterCancel();
+					this.#events.emit({
+						type: "companion.call",
+						callId: invokeKey,
+						phase: "end",
+						fromBotId: "",
+						fromBotName: latestGroup.name,
+						toHostKey: "local",
+						toNodeId: spec.nodeId ?? null,
+						toBotName: spec.botName ?? null,
+						groupId,
+						at: Date.now(),
+					});
 				}
 				if (
 					outcome === "__cancelled__" ||
@@ -4311,6 +4351,7 @@ export class BotRuntime {
 				depth: lineage?.depth ?? 0,
 				rootKey,
 				scheduledFor: extra?.scheduledFor ?? null,
+				suppressNoop: extra?.suppressNoop ?? null,
 				attachments: extra?.attachments,
 				createdAt: run.createdAt,
 			});
@@ -8021,11 +8062,14 @@ export class BotRuntime {
 			runId,
 			promptId,
 			pending,
+			trigger: meta?.run.trigger ?? "message",
+			routineId: meta?.run.routineId ?? null,
 			source: meta?.source ?? "chat",
 			routineName: meta?.routineName ?? null,
 			groupId: meta?.groupId ?? null,
 			workRef: meta?.workRef ?? null,
 			suppressNoop: meta?.suppressNoop,
+			pendingStepIdsByTool: new Map(),
 			usage,
 			depth: meta?.depth ?? 0,
 			rootKey: meta?.rootKey ?? randomUUID(),
@@ -9164,7 +9208,7 @@ export class BotRuntime {
 				active.runId,
 				(this.#streamedTexts.get(active.runId) ?? "") + frame.assistantMessageEvent.delta,
 			);
-			if (!active.suppressNoop && frame.assistantMessageEvent.delta.length > 0) {
+			if (!active.suppressNoop && active.trigger !== "routine" && frame.assistantMessageEvent.delta.length > 0) {
 				const replace = active.replaceNextStreamDelta === true;
 				let outgoing = frame.assistantMessageEvent.delta;
 				if (replace) {
@@ -9203,7 +9247,7 @@ export class BotRuntime {
 				const prior = this.#streamedTexts.get(active.runId) ?? "";
 				const chunk = prior.length > 0 ? `\n\n${narrationText}` : narrationText;
 				this.#streamedTexts.set(active.runId, prior + chunk);
-				if (!active.suppressNoop) {
+				if (!active.suppressNoop && active.trigger !== "routine") {
 					const replace = active.replaceNextStreamDelta === true;
 					let outgoing = chunk;
 					if (replace) {
@@ -9374,9 +9418,13 @@ export class BotRuntime {
 			}
 			const args = redactSensitiveToolArgs(frame.toolName, isRecord(frame.args) ? frame.args : {});
 			const step = this.#store.createToolStep(bot.id, active.runId, frame.toolName, args, active.groupId);
-			if (typeof frame.toolCallId === "string") {
+			if (typeof frame.toolCallId === "string" && frame.toolCallId.trim()) {
 				this.#toolStepIds.set(frame.toolCallId, step.id);
 				active.toolArgsByCallId?.set(frame.toolCallId, JSON.stringify(args).slice(0, 120));
+			} else {
+				const pending = active.pendingStepIdsByTool?.get(frame.toolName) ?? [];
+				pending.push(step.id);
+				active.pendingStepIdsByTool?.set(frame.toolName, pending);
 			}
 			this.#events.emit({
 				type: "tool.started",
@@ -9391,8 +9439,12 @@ export class BotRuntime {
 			return;
 		}
 		if (frame.type === "tool_execution_end" && typeof frame.toolName === "string") {
-			const callId = typeof frame.toolCallId === "string" ? frame.toolCallId : "";
-			const stepId = this.#toolStepIds.get(callId) ?? callId;
+			const callId = typeof frame.toolCallId === "string" ? frame.toolCallId.trim() : "";
+			let stepId = (callId ? this.#toolStepIds.get(callId) : undefined) ?? "";
+			if (!stepId) {
+				const fallbackQueue = active.pendingStepIdsByTool?.get(frame.toolName);
+				stepId = fallbackQueue?.shift() ?? callId;
+			}
 			const argsPreview = callId ? active.toolArgsByCallId?.get(callId) : undefined;
 			if (callId) {
 				this.#toolStepIds.delete(callId);
@@ -10188,12 +10240,32 @@ export class BotRuntime {
 										});
 										const companionExecMode = parseExecutionModeArg(args);
 										const invokeKey = randomUUID();
+										const silentParent = this.#isSilentActiveRun(active, liveActor.id);
 										activeCompanionInvokes.set(invokeKey, { nodeId: spec.nodeId });
+										if (!silentParent) {
+											this.#events.emit({
+												type: "companion.call",
+												callId: invokeKey,
+												phase: "start",
+												fromBotId: liveActor.id,
+												fromBotName: liveActor.name,
+												toHostKey: "local",
+												toNodeId: spec.nodeId ?? null,
+												toBotName: spec.botName ?? null,
+												groupId: group.id,
+												label: group.name,
+												at: Date.now(),
+											});
+										}
 										const callPromise = this.#companionHub.callNode(
 											"bot.invoke",
 											{
 												prompt: companionPrompt,
 												...(spec.botName ? { botName: spec.botName } : {}),
+												fromBotId: liveActor.id,
+												fromBotName: liveActor.name,
+												groupId: group.id,
+												...(silentParent ? { silentBackground: true } : {}),
 												timeoutMs: GROUP_CONVENE_MEMBER_TIMEOUT_MS,
 												...(companionExecMode ? { executionMode: companionExecMode } : {}),
 												invokeKey,
@@ -10219,6 +10291,20 @@ export class BotRuntime {
 											outcome = await Promise.race(racers);
 										} finally {
 											activeCompanionInvokes.delete(invokeKey);
+											if (!silentParent) {
+												this.#events.emit({
+													type: "companion.call",
+													callId: invokeKey,
+													phase: "end",
+													fromBotId: liveActor.id,
+													fromBotName: liveActor.name,
+													toHostKey: "local",
+													toNodeId: spec.nodeId ?? null,
+													toBotName: spec.botName ?? null,
+													groupId: group.id,
+													at: Date.now(),
+												});
+											}
 										}
 										if (outcome === "__cancelled__" || cancelled || this.#disposed) {
 											void this.#companionHub
@@ -10272,7 +10358,7 @@ export class BotRuntime {
 											substantiveCount += 1;
 											const companionUntrusted =
 												outcome.result?.tainted === true || outcome.result?.trustZone === "quarantined";
-											let companionRunId: string | null = null;
+											let companionRunId: string | null = silentParent ? active.runId : null;
 											if (companionUntrusted) {
 												untrustedSpokeThisRound = true;
 												untrustedSpokeInSession = true;
@@ -10352,16 +10438,21 @@ export class BotRuntime {
 										targetZone === "quarantined"
 											? undefined
 											: parseExecutionModeArg(args, target.workDir ?? this.workspaceDirFor(target.id));
+									const silentParent = this.#isSilentActiveRun(active, liveActor.id);
 									const replyWaiter = Promise.withResolvers<string>();
 									replyWaiter.promise.catch(() => {});
 									const run = await this.#enqueue(
 										target.id,
 										prompt,
-										"message",
-										null,
+										silentParent ? "routine" : "message",
+										silentParent
+											? active.routineId?.startsWith("track:")
+												? active.routineId
+												: "track:background"
+											: null,
 										"queue",
 										"handoff",
-										null,
+										silentParent ? active.routineName : null,
 										group.id,
 										replyWaiter.resolve,
 										replyWaiter.reject,
@@ -10371,6 +10462,7 @@ export class BotRuntime {
 											ancestors: [...active.ancestors, target.id],
 										},
 										{
+											...(silentParent ? { suppressNoop: true } : {}),
 											...(targetExecMode ? { executionMode: targetExecMode } : {}),
 											...(active.originChannel ? { originChannel: active.originChannel } : {}),
 											...(roundTaintLevel !== "none"
@@ -10723,14 +10815,15 @@ export class BotRuntime {
 						: undefined;
 			const effectiveWorkerTrustZone: BotTrustZone = requestedTrustZone ?? target.trustZone ?? "privileged";
 			const handoffPrompt = `[Delegated Work #${delegation.workRef} from ${bot.name}]\n${goal}`;
+			const silentParent = this.#isSilentActiveRun(active, bot.id);
 			const run = await this.#enqueue(
 				target.id,
 				handoffPrompt,
-				"message",
-				null,
+				silentParent ? "routine" : "message",
+				silentParent ? (active.routineId?.startsWith("track:") ? active.routineId : "track:background") : null,
 				"queue",
 				"handoff",
-				null,
+				silentParent ? active.routineName : null,
 				null,
 				waiter.resolve,
 				waiter.reject,
@@ -10741,6 +10834,7 @@ export class BotRuntime {
 				},
 				{
 					workRef: delegation.workRef,
+					...(silentParent ? { suppressNoop: true } : {}),
 					...(executionMode ? { executionMode } : {}),
 					...(requestedTrustZone ? { trustZoneOverride: requestedTrustZone } : {}),
 					...(active.originChannel ? { originChannel: active.originChannel } : {}),
@@ -11897,6 +11991,23 @@ export class BotRuntime {
 					if (invokeActive) dispatchRemoteCancel();
 				});
 				active.pending.pauseTimeout();
+				const silentParent = this.#isSilentActiveRun(active, bot.id);
+				if (!silentParent) {
+					this.#events.emit({
+						type: "companion.call",
+						callId: invokeKey,
+						phase: "start",
+						fromBotId: bot.id,
+						fromBotName: bot.name,
+						toHostKey: "local",
+						toNodeId: nodeId ?? null,
+						toBotName: botName ?? null,
+						groupId: active.groupId ?? null,
+						label: task.slice(0, 80),
+						at: Date.now(),
+					});
+				}
+				let invokeOk = false;
 				try {
 					if (this.#disposed || this.#cancelledRuns.has(active.runId)) {
 						throw new Error("Run cancelled.");
@@ -11906,6 +12017,10 @@ export class BotRuntime {
 						{
 							prompt: task,
 							...(botName ? { botName } : {}),
+							fromBotId: bot.id,
+							fromBotName: bot.name,
+							groupId: active.groupId ?? null,
+							...(silentParent ? { silentBackground: true } : {}),
 							timeoutMs,
 							...(executionMode ? { executionMode } : {}),
 							invokeKey,
@@ -11940,6 +12055,7 @@ export class BotRuntime {
 						active.tainted = true;
 						active.taintProvenance = `local_bot_invoke:${res.nodeId}:${botName ?? "Chief"}`;
 					}
+					invokeOk = true;
 					return JSON.stringify({
 						online: true,
 						nodeId: res.nodeId,
@@ -11948,6 +12064,21 @@ export class BotRuntime {
 					});
 				} finally {
 					invokeActive = false;
+					if (!silentParent) {
+						this.#events.emit({
+							type: "companion.call",
+							callId: invokeKey,
+							phase: "end",
+							fromBotId: bot.id,
+							fromBotName: bot.name,
+							toHostKey: "local",
+							toNodeId: nodeId ?? null,
+							toBotName: botName ?? null,
+							groupId: active.groupId ?? null,
+							ok: invokeOk,
+							at: Date.now(),
+						});
+					}
 					active.cancelCallbacks?.delete(dispatchRemoteCancel);
 					active.pending.resumeTimeout();
 				}
@@ -12524,9 +12655,11 @@ export class BotRuntime {
 					computerEnabled: parsed.computerEnabled,
 					containerProfile: parsed.containerProfile,
 				});
-				const greeting = buildSubBotCheckInMessage(created, liveActor.name);
-				const greetingMsg = this.#store.addMessage(created.id, "assistant", greeting, null, { source: "chat" });
-				this.#events.emit({ type: "message.created", message: greetingMsg });
+				if (!this.#isSilentActiveRun(active, liveActor.id)) {
+					const greeting = buildSubBotCheckInMessage(created, liveActor.name);
+					const greetingMsg = this.#store.addMessage(created.id, "assistant", greeting, null, { source: "chat" });
+					this.#events.emit({ type: "message.created", message: greetingMsg });
+				}
 				return JSON.stringify({
 					id: created.id,
 					name: created.name,
@@ -12939,6 +13072,7 @@ export class BotRuntime {
 									return;
 								}
 								const invokeKey = randomUUID();
+								const silentParent = this.#isSilentActiveRun(active, liveActor.id);
 								activeCompanionInvokes.set(invokeKey, { nodeId: spec.nodeId });
 								const timeoutWaiter = Promise.withResolvers<"__timeout__">();
 								const timeoutTimer = setTimeout(
@@ -12946,12 +13080,31 @@ export class BotRuntime {
 									GROUP_CONVENE_MEMBER_TIMEOUT_MS,
 								);
 								timeoutTimer.unref?.();
+								if (!silentParent) {
+									this.#events.emit({
+										type: "companion.call",
+										callId: invokeKey,
+										phase: "start",
+										fromBotId: liveActor.id,
+										fromBotName: liveActor.name,
+										toHostKey: "local",
+										toNodeId: spec.nodeId ?? null,
+										toBotName: spec.botName ?? null,
+										groupId: group.id,
+										label: group.name,
+										at: Date.now(),
+									});
+								}
 								try {
 									const callPromise = this.#companionHub.callNode(
 										"bot.invoke",
 										{
 											prompt: companionPrompt,
 											...(spec.botName ? { botName: spec.botName } : {}),
+											fromBotId: liveActor.id,
+											fromBotName: liveActor.name,
+											groupId: group.id,
+											...(silentParent ? { silentBackground: true } : {}),
 											timeoutMs: GROUP_CONVENE_MEMBER_TIMEOUT_MS,
 											invokeKey,
 										},
@@ -13034,10 +13187,12 @@ export class BotRuntime {
 									} else {
 										const companionUntrusted =
 											outcome.result?.tainted === true || outcome.result?.trustZone === "quarantined";
-										let companionRunId: string | null = null;
+										let companionRunId: string | null = silentParent ? active.runId : null;
 										if (companionUntrusted) {
 											untrustedReplied = true;
-											companionRunId = `companion-run:${outcome.result?.runId || randomUUID()}`;
+											companionRunId = silentParent
+												? active.runId
+												: `companion-run:${outcome.result?.runId || randomUUID()}`;
 											this.#recordTaintedTerminalRun(companionRunId);
 										}
 										if (this.#store.getGroup(group.id)) {
@@ -13076,6 +13231,20 @@ export class BotRuntime {
 								} finally {
 									clearTimeout(timeoutTimer);
 									activeCompanionInvokes.delete(invokeKey);
+									if (!silentParent) {
+										this.#events.emit({
+											type: "companion.call",
+											callId: invokeKey,
+											phase: "end",
+											fromBotId: liveActor.id,
+											fromBotName: liveActor.name,
+											toHostKey: "local",
+											toNodeId: spec.nodeId ?? null,
+											toBotName: spec.botName ?? null,
+											groupId: group.id,
+											at: Date.now(),
+										});
+									}
 								}
 								return;
 							}
@@ -13094,16 +13263,21 @@ export class BotRuntime {
 									active.taintLevel,
 									hasUntrustedData ? "external_untrusted" : "none",
 								);
+								const silentParent = this.#isSilentActiveRun(active, liveActor.id);
 								const replyWaiter = Promise.withResolvers<string>();
 								void replyWaiter.promise.catch(() => undefined);
 								const run = await this.#enqueue(
 									target.id,
 									triggerPrompt,
-									"message",
-									null,
+									silentParent ? "routine" : "message",
+									silentParent
+										? active.routineId?.startsWith("track:")
+											? active.routineId
+											: "track:background"
+										: null,
 									"queue",
 									"handoff",
-									null,
+									silentParent ? active.routineName : null,
 									group.id,
 									replyWaiter.resolve,
 									replyWaiter.reject,
@@ -13113,6 +13287,7 @@ export class BotRuntime {
 										ancestors: [...active.ancestors, target.id],
 									},
 									{
+										...(silentParent ? { suppressNoop: true } : {}),
 										...(active.originChannel ? { originChannel: active.originChannel } : {}),
 										...(targetInitialTaint !== "none"
 											? {
@@ -13297,15 +13472,35 @@ export class BotRuntime {
 											)
 											.catch(() => undefined);
 									};
+									const silentParent = this.#isSilentActiveRun(active, liveActor.id);
 									const unregisterCancel = this.#registerGroupCompanionCancel(
 										group.id,
 										dispatchCompanionCancel,
 									);
+									if (!silentParent) {
+										this.#events.emit({
+											type: "companion.call",
+											callId: invokeKey,
+											phase: "start",
+											fromBotId: liveActor.id,
+											fromBotName: liveActor.name,
+											toHostKey: "local",
+											toNodeId: spec.nodeId ?? null,
+											toBotName: spec.botName ?? null,
+											groupId: group.id,
+											label: group.name,
+											at: Date.now(),
+										});
+									}
 									const callPromise = this.#companionHub.callNode(
 										"bot.invoke",
 										{
 											prompt: companionPrompt,
 											...(spec.botName ? { botName: spec.botName } : {}),
+											fromBotId: liveActor.id,
+											fromBotName: liveActor.name,
+											groupId: group.id,
+											...(silentParent ? { silentBackground: true } : {}),
 											timeoutMs: GROUP_CONVENE_MEMBER_TIMEOUT_MS,
 											invokeKey,
 										},
@@ -13330,6 +13525,20 @@ export class BotRuntime {
 										outcome = await Promise.race([callPromise, cancelWaiter.promise]);
 									} finally {
 										unregisterCancel();
+										if (!silentParent) {
+											this.#events.emit({
+												type: "companion.call",
+												callId: invokeKey,
+												phase: "end",
+												fromBotId: liveActor.id,
+												fromBotName: liveActor.name,
+												toHostKey: "local",
+												toNodeId: spec.nodeId ?? null,
+												toBotName: spec.botName ?? null,
+												groupId: group.id,
+												at: Date.now(),
+											});
+										}
 									}
 									if (
 										outcome === "__cancelled__" ||
@@ -13357,9 +13566,11 @@ export class BotRuntime {
 									if (clean && !isPassReply(clean)) {
 										const companionUntrusted =
 											outcome.result?.tainted === true || outcome.result?.trustZone === "quarantined";
-										let companionRunId: string | null = null;
+										let companionRunId: string | null = silentParent ? active.runId : null;
 										if (companionUntrusted) {
-											companionRunId = `companion-run:${outcome.result?.runId || randomUUID()}`;
+											companionRunId = silentParent
+												? active.runId
+												: `companion-run:${outcome.result?.runId || randomUUID()}`;
 											this.#recordTaintedTerminalRun(companionRunId);
 										}
 										const replyMsg = this.#store.addGroupMessage(
@@ -13404,16 +13615,21 @@ export class BotRuntime {
 									active.taintLevel,
 									hasUntrustedData ? "external_untrusted" : "none",
 								);
+								const silentParent = this.#isSilentActiveRun(active, liveActor.id);
 								const replyWaiter = Promise.withResolvers<string>();
 								void replyWaiter.promise.catch(() => undefined);
 								const run = await this.#enqueue(
 									target.id,
 									triggerPrompt,
-									"message",
-									null,
+									silentParent ? "routine" : "message",
+									silentParent
+										? active.routineId?.startsWith("track:")
+											? active.routineId
+											: "track:background"
+										: null,
 									"queue",
 									"handoff",
-									null,
+									silentParent ? active.routineName : null,
 									group.id,
 									replyWaiter.resolve,
 									replyWaiter.reject,
@@ -13423,6 +13639,7 @@ export class BotRuntime {
 										ancestors: [...active.ancestors, target.id],
 									},
 									{
+										...(silentParent ? { suppressNoop: true } : {}),
 										...(active.originChannel ? { originChannel: active.originChannel } : {}),
 										...(targetInitialTaint !== "none"
 											? {
@@ -18052,6 +18269,16 @@ export class BotRuntime {
 		}
 	}
 
+	#isSilentActiveRun(active: ActiveRun, botId: string): boolean {
+		return Boolean(
+			active.suppressNoop ||
+				isSilentBackgroundBotRun(
+					{ trigger: active.trigger, routineId: active.routineId, groupId: active.groupId },
+					this.#store.listRoutines(botId),
+				),
+		);
+	}
+
 	async triggerBackgroundTrack(botId: string, track: Exclude<BotRoutineTrack, "custom">): Promise<BotRun> {
 		const bot = this.#store.getBot(botId);
 		if (!bot) throw new Error("Bot not found.");
@@ -18083,7 +18310,7 @@ export class BotRuntime {
 		const run = await this.#enqueue(
 			botId,
 			prompt,
-			"manual",
+			"routine",
 			existing?.id ?? trackRoutine.id,
 			"queue",
 			"routine",

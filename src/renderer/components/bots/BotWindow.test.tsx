@@ -2,7 +2,14 @@ import { parseHTML } from "linkedom";
 import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BotMessage, BotProfile, BotRoutine, BotRoutineProposal, BotRun } from "../../../shared/bot-protocol";
+import type {
+	BotGroup,
+	BotMessage,
+	BotProfile,
+	BotRoutine,
+	BotRoutineProposal,
+	BotRun,
+} from "../../../shared/bot-protocol";
 import { I18nProvider } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
 import { useToastStore } from "../../stores/toast";
@@ -1808,5 +1815,94 @@ describe("BotWindow", () => {
 		} finally {
 			Object.defineProperty(window, "omp", { configurable: true, value: prevOmp });
 		}
+	});
+
+	it("keeps foreground chat dialog idle (no Thinking banner, no Stop button, Escape ignored) during silent background self-evolution runs", async () => {
+		const chief = makeBot({ id: "bot-1", name: "Chief", isMain: true, role: "Executive" });
+		const cancelRun = vi.fn(async () => {});
+		seedBot(chief);
+		useBotHostStore.setState({
+			hostMode: "local",
+			connectionState: "connected",
+			connected: true,
+			bots: [chief],
+			activeBotId: chief.id,
+			activeTarget: { kind: "bot", id: chief.id },
+			messages: { [chief.id]: [] },
+			messagesLoadedByBot: { [chief.id]: true },
+			routines: [
+				{
+					id: "rtn-t4",
+					botId: chief.id,
+					name: "T4 Weekly Evolution",
+					prompt: "Self-improve",
+					track: "weekly_evolution",
+					schedule: { kind: "interval", everyMs: 60_000, anchor: 1 },
+					enabled: true,
+					createdAt: 1,
+					updatedAt: 1,
+					nextRunAt: null,
+				},
+			],
+			runs: [
+				{
+					...makeRun("bg-evo-1", "running", Date.now()),
+					routineId: "rtn-t4",
+					trigger: "routine",
+				},
+				{
+					...makeRun("bg-hb-2", "queued", Date.now() + 1),
+					routineId: "track:heartbeat",
+					trigger: "manual",
+				},
+			],
+			cancelRun,
+			restoreConnection: vi.fn(async () => {}),
+			loadMessages: vi.fn(async () => {}),
+		});
+
+		await mount(<BotWindow active />);
+
+		// Foreground chat area must NOT display "Thinking…" or Stop button while background evolution runs.
+		const mainText = document.querySelector("main")?.textContent ?? "";
+		expect(mainText).not.toContain("Thinking…");
+		expect(document.querySelector('main button[aria-label="Stop"]')).toBeNull();
+
+		// Pressing Escape in the foreground chat MUST NOT cancel the silent background run.
+		await act(async () => {
+			const esc = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), { key: "Escape" });
+			window.dispatchEvent(esc);
+			await Promise.resolve();
+		});
+		expect(cancelRun).not.toHaveBeenCalled();
+
+		// Switching warm-mounted BotWindow to active={false} while viewing a GroupChatPanel MUST NOT infinite-loop (P0-A).
+		const group: BotGroup = {
+			id: "grp-warm",
+			name: "Warm Room",
+			notice: "",
+			memberIds: [chief.id],
+			adminBotId: chief.id,
+			mode: "admin",
+			workDir: null,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		await act(async () => {
+			useBotHostStore.setState({
+				groups: [group],
+				activeTarget: { kind: "group", id: group.id },
+				groupMessages: { [group.id]: [] },
+				groupMessagesLoaded: { [group.id]: true },
+			});
+		});
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<BotWindow active={false} />
+				</I18nProvider>,
+			);
+		});
+		expect(document.querySelector("[data-bots-overlay]")).toBeNull();
 	});
 });

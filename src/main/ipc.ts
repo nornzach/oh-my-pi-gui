@@ -617,7 +617,13 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		new Store<CredentialSchema>({ name: "bot-host-credentials" }),
 		botHostEncryption,
 	);
-	ipcMain.handle(IPC_COMMANDS.BOT_HOST_CREDENTIAL_GET, () => botHostCredentials.read());
+	ipcMain.handle(IPC_COMMANDS.BOT_HOST_CREDENTIAL_GET, async () => {
+		const cred = botHostCredentials.read();
+		if (cred) {
+			await deps.ensurePrivateProxyBypass?.();
+		}
+		return cred;
+	});
 	ipcMain.handle(IPC_COMMANDS.BOT_HOST_CREDENTIAL_SET, async (_event, credential: unknown) => {
 		if (
 			typeof credential !== "object" ||
@@ -635,6 +641,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			baseUrl: credential.baseUrl,
 			token: credential.token,
 			name: typeof rec.name === "string" ? rec.name : undefined,
+			description: rec.description === null || typeof rec.description === "string" ? rec.description : undefined,
 			lastPairingCode:
 				rec.lastPairingCode === null || typeof rec.lastPairingCode === "string" ? rec.lastPairingCode : undefined,
 			sshHost: rec.sshHost === null || typeof rec.sshHost === "string" ? rec.sshHost : undefined,
@@ -708,6 +715,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		}
 		const updated = botHostCredentials.updateSavedHost(id.trim(), {
 			...(typeof rec.name === "string" ? { name: rec.name } : {}),
+			...(rec.description === null || typeof rec.description === "string" ? { description: rec.description } : {}),
 			...(safeBaseUrl !== undefined ? { baseUrl: safeBaseUrl } : {}),
 			...(rec.sshHost === null || typeof rec.sshHost === "string" ? { sshHost: rec.sshHost } : {}),
 			...(rec.sshPort === null || (typeof rec.sshPort === "number" && Number.isFinite(rec.sshPort))

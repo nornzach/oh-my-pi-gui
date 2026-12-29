@@ -35,6 +35,7 @@ import {
 } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { partitionApprovalOptions } from "../../../shared/approval-prompt";
+import { isSilentBackgroundBotRun, isSilentBackgroundFailureRun } from "../../../shared/bot-core/background-runs";
 import { SHADOW_ADVISOR_TOOL_NAME } from "../../../shared/bot-core/shadow-advisor";
 import { isHiddenBotStubMessage } from "../../../shared/bot-message-preview";
 import type {
@@ -48,6 +49,7 @@ import type {
 	BotHumanRequest,
 	BotMessage,
 	BotProfile,
+	BotRoutine,
 	BotRoutineProposal,
 	BotRun,
 	BotToolStep,
@@ -140,6 +142,7 @@ const EMPTY_STEPS: BotToolStep[] = [];
 const EMPTY_RUNS: BotRun[] = [];
 const EMPTY_APPROVALS: BotApproval[] = [];
 const EMPTY_PROPOSALS: BotRoutineProposal[] = [];
+const EMPTY_ROUTINES: BotRoutine[] = [];
 const EMPTY_DELEGATIONS: BotDelegation[] = [];
 const EMPTY_BRIEFINGS: BotBriefing[] = [];
 const EMPTY_DEFERRED_APPROVALS: BotDeferredApproval[] = [];
@@ -156,10 +159,15 @@ function isDocumentWindowFocused(): boolean {
 }
 
 /** O(D) parent-adjacency BFS replacing O(D²) repeated linear scans. */
-function collectBotDelegations(allDelegations: readonly BotDelegation[], botId: string): BotDelegation[] {
+function collectBotDelegations(
+	allDelegations: readonly BotDelegation[],
+	botId: string,
+	silentRunIds?: ReadonlySet<string>,
+): BotDelegation[] {
 	const roots: BotDelegation[] = [];
 	const childrenByParentRef = new Map<string, BotDelegation[]>();
 	for (const d of allDelegations) {
+		if (d.fromRunId && silentRunIds?.has(d.fromRunId)) continue;
 		if (d.fromBotId === botId && !d.groupId && roots.length < 20) {
 			roots.push(d);
 		}
@@ -1111,7 +1119,18 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot, onSelectGroup }: 
 	const rawDelegations = useBotHostStore(s =>
 		workspaceActive && s.displayPrefs.delegationDisplay !== "hidden" ? s.delegations : EMPTY_DELEGATIONS,
 	);
-	const botDelegations = useMemo(() => collectBotDelegations(rawDelegations, bot.id), [rawDelegations, bot.id]);
+	const routines = useBotHostStore(s => (workspaceActive ? s.routines : EMPTY_ROUTINES));
+	const silentBotRunIds = useMemo(() => {
+		const set = new Set<string>();
+		for (const run of botRuns) {
+			if (isSilentBackgroundBotRun(run, routines)) set.add(run.id);
+		}
+		return set;
+	}, [botRuns, routines]);
+	const botDelegations = useMemo(
+		() => collectBotDelegations(rawDelegations, bot.id, silentBotRunIds),
+		[rawDelegations, bot.id, silentBotRunIds],
+	);
 	const runningDelegationBotIds = useMemo(
 		() => [...new Set(botDelegations.filter(d => d.state === "running").map(d => d.toBotId))],
 		[botDelegations],
@@ -1246,8 +1265,22 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot, onSelectGroup }: 
 		return () => useInputHistoryStore.getState().resetNav();
 	}, [targetKey]);
 
-	const activeRun = useMemo(() => botRuns.find(run => run.state === "running") ?? null, [botRuns]);
-	const activeRunId = activeRun?.id ?? null;
+	const activeRun = useMemo(
+		() => botRuns.find(run => run.state === "running" && !isSilentBackgroundBotRun(run, routines)) ?? null,
+		[botRuns, routines],
+	);
+	const queuedRuns = useMemo(
+		() =>
+			botRuns
+				.filter(run => run.state === "queued" && !isSilentBackgroundBotRun(run, routines))
+				.sort((a, b) => a.createdAt - b.createdAt),
+		[botRuns, routines],
+	);
+	// When no foreground run is active (e.g. a silent background track holds the bot lock),
+	// promote the first queued foreground run into the live slot so the user's message renders normally with a Stop button.
+	const effectiveActiveRun = activeRun ?? (queuedRuns.length > 0 ? queuedRuns[0]! : null);
+	const waitingQueuedRuns = useMemo(() => (activeRun ? queuedRuns : queuedRuns.slice(1)), [activeRun, queuedRuns]);
+	const activeRunId = effectiveActiveRun?.id ?? null;
 	const toolSteps = useBotHostStore(
 		useShallow(s => {
 			if (!workspaceActive) return EMPTY_TOOL_STEPS_MAP;
@@ -1255,7 +1288,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot, onSelectGroup }: 
 			let hasAny = false;
 			const picked: Record<string, BotToolStep[]> = {};
 			for (const [runId, steps] of Object.entries(s.toolSteps)) {
-				if (runId === activeRunId || steps.length === 0) continue;
+				if (runId === activeRunId || silentBotRunIds.has(runId) || steps.length === 0) continue;
 				const first = steps[0]!;
 				if (first.botId !== bot.id || first.groupId) continue;
 				if (showAll || steps.some(step => step.toolName === SHADOW_ADVISOR_TOOL_NAME)) {
@@ -1266,11 +1299,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot, onSelectGroup }: 
 			return hasAny ? picked : EMPTY_TOOL_STEPS_MAP;
 		}),
 	);
-	const queuedRuns = useMemo(
-		() => botRuns.filter(run => run.state === "queued").sort((a, b) => a.createdAt - b.createdAt),
-		[botRuns],
-	);
-	const queuedRunIdSet = useMemo(() => new Set(queuedRuns.map(run => run.id)), [queuedRuns]);
+	const queuedRunIdSet = useMemo(() => new Set(waitingQueuedRuns.map(run => run.id)), [waitingQueuedRuns]);
 
 	const cleanedMessages = useMemo(() => messages.filter(m => !isHiddenBotStubMessage(m)), [messages]);
 	const optimisticQueuedMessages = useMemo(
@@ -1279,7 +1308,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot, onSelectGroup }: 
 	);
 	const queuedUserMessages = useMemo(
 		() => [
-			...queuedRuns
+			...waitingQueuedRuns
 				.filter(run => run.trigger === "message" && !run.routineId)
 				.map(run => ({
 					key: `queued-${run.id}`,
@@ -1292,7 +1321,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot, onSelectGroup }: 
 				message,
 			})),
 		],
-		[queuedRuns, cleanedMessages, optimisticQueuedMessages],
+		[waitingQueuedRuns, cleanedMessages, optimisticQueuedMessages],
 	);
 	const nonQueuedMessages = useMemo(
 		() =>
@@ -1320,10 +1349,16 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot, onSelectGroup }: 
 
 	const latestSettledRun = useMemo(() => {
 		const sorted = botRuns
-			.filter(run => run.state !== "skipped_overlap" && run.state !== "queued" && run.state !== "running")
+			.filter(
+				run =>
+					run.state !== "skipped_overlap" &&
+					run.state !== "queued" &&
+					run.state !== "running" &&
+					!isSilentBackgroundFailureRun(run, routines),
+			)
 			.sort((a, b) => (b.endedAt ?? b.createdAt) - (a.endedAt ?? a.createdAt));
 		return sorted[0] ?? null;
-	}, [botRuns]);
+	}, [botRuns, routines]);
 	const latestFailedRun = useMemo(() => {
 		const latest = latestSettledRun;
 		if (latest?.state !== "failed" || !latest.error || dismissedFailedRunIds[latest.id]) return null;
@@ -1401,7 +1436,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot, onSelectGroup }: 
 	const proposalsPresence = useOverlayPresence(hasVisibleProposals);
 
 	const hasActiveRunSteps = useBotHostStore(s =>
-		Boolean(workspaceActive && activeRun && (s.toolSteps[activeRun.id]?.length ?? 0) > 0),
+		Boolean(workspaceActive && effectiveActiveRun && (s.toolSteps[effectiveActiveRun.id]?.length ?? 0) > 0),
 	);
 	const { firstAssistantMsgIdByRun, lastAssistantMsgIdByRun } = useMemo(() => {
 		const first = new Map<string, string>();
@@ -1442,6 +1477,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot, onSelectGroup }: 
 
 		const filtered: BotGroupSession[] = [];
 		for (const gs of botGroupSessions) {
+			if (gs.originRunId && silentBotRunIds.has(gs.originRunId)) continue;
 			const isRunning = gs.status === "running";
 			if (!isRunning) {
 				// Prevent stale historical sessions from resurfacing as ghost cards after /reset.
@@ -1459,7 +1495,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot, onSelectGroup }: 
 		}
 		filtered.sort((a, b) => (a.startedAt !== b.startedAt ? a.startedAt - b.startedAt : a.id.localeCompare(b.id)));
 		return filtered;
-	}, [botGroupSessions, nonQueuedMessages, botRuns, transcriptFilter]);
+	}, [botGroupSessions, nonQueuedMessages, botRuns, silentBotRunIds, transcriptFilter]);
 
 	const timelineItems = useMemo(() => {
 		type RawTimelineItem =
@@ -1700,9 +1736,9 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot, onSelectGroup }: 
 	}, [timelineItems]);
 	const botsById = useMemo(() => new Map(bots.map(item => [item.id, item])), [bots]);
 
-	const isWorking = Boolean(activeRun) || bot.status === "provisioning";
+	const isWorking = Boolean(effectiveActiveRun) || bot.status === "provisioning";
 	const rawShowLiveTurn = isWorking || hasStreamingText || hasActiveRunSteps;
-	const activeRunIsRoutine = Boolean(activeRun?.routineId);
+	const activeRunIsRoutine = Boolean(effectiveActiveRun?.routineId);
 	const showLiveTurn =
 		rawShowLiveTurn &&
 		(transcriptFilter === "all" || (transcriptFilter === "routines" ? activeRunIsRoutine : !activeRunIsRoutine));
@@ -1723,8 +1759,8 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot, onSelectGroup }: 
 			? latestCancelledRun
 			: null;
 
-	if (activeRun?.id) {
-		recentLiveRunIdsRef.current.add(activeRun.id);
+	if (effectiveActiveRun?.id) {
+		recentLiveRunIdsRef.current.add(effectiveActiveRun.id);
 	}
 	const shouldAnimateNew = hydratedRef.current;
 	const retryTargetRun = visibleFailedRun ?? visibleCancelledRun;
@@ -3245,7 +3281,7 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot, onSelectGroup }: 
 							{showLiveTurn && (
 								<BotLiveTurn
 									bot={bot}
-									activeRun={activeRun}
+									activeRun={effectiveActiveRun}
 									showToolSteps={displayPrefs.showToolSteps}
 									hasPendingApproval={pendingApprovals.length > 0}
 									hasError={Boolean(visibleFailedRun)}
@@ -3542,8 +3578,8 @@ export function BotChatPanel({ bot, onOpenDrawer, onSelectBot, onSelectGroup }: 
 						targetKey={targetKey}
 						textareaRef={textareaRef}
 						composerHandleRef={composerHandleRef}
-						activeRun={activeRun}
-						cancellingActiveRun={Boolean(activeRun && cancellingRunIds[activeRun.id])}
+						activeRun={effectiveActiveRun}
+						cancellingActiveRun={Boolean(effectiveActiveRun && cancellingRunIds[effectiveActiveRun.id])}
 						sending={sending}
 						sendingRef={sendingRef}
 						shiftEnterToSend={shiftEnterToSend}

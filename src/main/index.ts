@@ -25,7 +25,6 @@ import {
 import { formatConcludedSessionSummary, isMidSessionGroupMessage } from "../shared/bot-core/group-war-room";
 import type { BotEvent } from "../shared/bot-protocol";
 import { type BotOpenTarget, IPC_COMMANDS, IPC_EVENTS, type SessionKind } from "../shared/ipc-types";
-import { ELECTRON_LOCAL_PROXY_BYPASS, proxyRulesFromSystemPac } from "../shared/proxy";
 import { agentDir as resolveAgentDir } from "./agent-paths";
 import { approveSystemShutdown, installQuitGuard, isQuitting } from "./app-quit";
 import { createFileBackedEncryption } from "./bot-credentials";
@@ -59,6 +58,7 @@ import { destroyQuickLauncher, toggleQuickLauncher } from "./quick-launcher";
 import { writeRuntimeLog } from "./runtime-log";
 import { registerDeferredSchedulerIpc, SchedulerHost } from "./scheduler/host";
 import { SessionIndex } from "./session-index";
+import { SessionPrivateProxyBypassController } from "./session-proxy-bypass";
 import { resolveLoginShellEnv, shellSpawnEnv } from "./shell-env";
 import { bindQuickLauncher, bindWindowToggle } from "./shortcuts";
 import { SidecarManager, type SidecarOptions } from "./sidecar";
@@ -302,9 +302,24 @@ function currentProxyPrefSignature(): string {
 	return `${String(store.get("proxyUrl") ?? "")}\u0000${store.get("proxyDirect") === true ? "1" : "0"}`;
 }
 
+let sessionProxyBypassController: SessionPrivateProxyBypassController | null = null;
+
+function getSessionProxyBypassController(): SessionPrivateProxyBypassController {
+	if (!sessionProxyBypassController) {
+		sessionProxyBypassController = new SessionPrivateProxyBypassController({
+			resolveProxy: url => session.defaultSession.resolveProxy(url),
+			setProxy: config => session.defaultSession.setProxy(config),
+		});
+	}
+	return sessionProxyBypassController;
+}
+
 function invalidateProxyCache(): void {
 	cachedProxyResolution = null;
 	inFlightProxyResolution = null;
+	if (app.isReady()) {
+		void getSessionProxyBypassController().invalidateAndResync();
+	}
 }
 
 function resolveSystemPacBounded(
@@ -391,18 +406,7 @@ async function resolveProxyEnvForSpawn(): Promise<Record<string, string>> {
  * direct Bot Host requests into HTTP 503/timeouts from the local proxy.
  */
 async function ensureSessionBypassesPrivateNetworks(): Promise<void> {
-	try {
-		const tailscalePac = await session.defaultSession.resolveProxy("http://100.64.0.1:8080");
-		const proxyRules = proxyRulesFromSystemPac(tailscalePac);
-		if (!proxyRules) return;
-		await session.defaultSession.setProxy({
-			mode: "fixed_servers",
-			proxyRules,
-			proxyBypassRules: ELECTRON_LOCAL_PROXY_BYPASS,
-		});
-	} catch {
-		// Best effort: never block startup or remote pairing if proxy inspection fails.
-	}
+	await getSessionProxyBypassController().ensure();
 }
 
 /** A tab's own startup and transcript load go first; the warm spare boots after. */
@@ -1129,8 +1133,8 @@ if (gotLock) {
 					});
 					runtime.init();
 					localBotRuntime = runtime;
-					const savedCompanionConfig = localBotStore.getCompanionBridgeConfig();
-					if (savedCompanionConfig) {
+					const savedCompanionConfigs = localBotStore.getCompanionBridgeConfigs();
+					for (const savedCompanionConfig of savedCompanionConfigs) {
 						void runtime.connectCompanionBridge(savedCompanionConfig).catch(() => {});
 					}
 					const composeCandidate = [

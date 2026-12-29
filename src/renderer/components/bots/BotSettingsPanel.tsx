@@ -12,6 +12,7 @@ import {
 	Trash2,
 } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { resolveActiveHostDisplayName } from "../../../shared/bot-host-display";
 import {
 	BOT_ROLE_PRESETS,
 	type BotRolePreset,
@@ -84,6 +85,9 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	const fieldId = useId();
 	const isZh = isChineseLocale(lang);
 	const hostMode = useBotHostStore(s => s.hostMode);
+	const connectionUrl = useBotHostStore(s => s.connection?.baseUrl ?? null);
+	const savedRemoteHosts = useBotHostStore(s => s.savedRemoteHosts);
+	const localHostProfile = useBotHostStore(s => s.localHostProfile);
 	const hostBackend = useBotHostStore(s => s.hostBackend);
 	const hostCapabilities = useBotHostStore(s => s.hostCapabilities);
 	const connected = useBotHostStore(s => s.connected);
@@ -694,12 +698,15 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	const isOverDailyBudget =
 		Number.isFinite(parsedDailyBudget) && parsedDailyBudget > 0 && todaySpend >= parsedDailyBudget;
 
-	const hostModeLabel =
-		hostMode === "local-docker"
-			? t("bots.mode.docker")
-			: hostMode === "remote"
-				? t("bots.mode.remote")
-				: t("bots.mode.local");
+	const hostModeLabel = resolveActiveHostDisplayName({
+		hostMode,
+		connectionBaseUrl: connectionUrl,
+		savedRemoteHosts,
+		localHostName: localHostProfile.name,
+		localFallback: t("bots.mode.local"),
+		dockerFallback: t("bots.mode.docker"),
+		remoteFallback: t("bots.mode.remote"),
+	});
 
 	return (
 		<div className="@container flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-3">

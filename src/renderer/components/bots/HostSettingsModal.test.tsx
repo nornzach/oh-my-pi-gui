@@ -1695,4 +1695,87 @@ describe("Wave 3B + 4B UI regressions: inline briefing curate & hybrid group @lo
 		});
 		expect(loadRemoteModels).not.toHaveBeenCalled();
 	});
+
+	it("supports inline name and description editing for Local and Saved Remote Hosts inside HostSettingsModal", async () => {
+		const updateLocalHostProfile = vi.fn();
+		const updateSavedRemoteHost = vi.fn(async () => []);
+		useBotHostStore.setState({
+			hostMode: "local",
+			connected: true,
+			connectionState: "connected",
+			localHostProfile: { name: "", description: "" },
+			savedRemoteHosts: [
+				{
+					id: "host-a",
+					name: "100.90.162.47",
+					description: "Primary production patrol",
+					baseUrl: "http://100.90.162.47:18780",
+					lastConnectedAt: Date.now(),
+				},
+			],
+			loadSavedRemoteHosts: vi.fn(async () => useBotHostStore.getState().savedRemoteHosts),
+			updateLocalHostProfile,
+			updateSavedRemoteHost,
+		});
+
+		await mount(<HostSettingsModal open onClose={vi.fn()} />);
+
+		expect(document.body.textContent).toContain("Primary production patrol");
+
+		// Edit Local host name & description inline.
+		const localEditBtn = document.querySelector<HTMLButtonElement>('[data-edit-host-meta="local"]');
+		expect(localEditBtn).not.toBeNull();
+		await act(async () => {
+			localEditBtn?.click();
+		});
+		const localForm = document.querySelector<HTMLFormElement>('[data-edit-host-meta-form="local"]');
+		expect(localForm).not.toBeNull();
+		const localInputs = localForm ? [...localForm.querySelectorAll<HTMLInputElement>("input")] : [];
+		expect(localInputs).toHaveLength(2);
+		for (const [el, val] of [
+			[localInputs[0]!, "My MacBook"],
+			[localInputs[1]!, "Local workstation"],
+		] as const) {
+			const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value");
+			descriptor?.set?.call(el, val);
+			const record = el as unknown as Record<string, unknown>;
+			const propsKey = Object.getOwnPropertyNames(record).find(k => k.startsWith("__reactProps$"));
+			const props = propsKey ? (record[propsKey] as { onChange?: (e: object) => void } | undefined) : undefined;
+			await act(async () => props?.onChange?.({ target: el, currentTarget: el }));
+		}
+		await act(async () => {
+			localForm?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+		});
+		expect(updateLocalHostProfile).toHaveBeenCalledWith({
+			name: "My MacBook",
+			description: "Local workstation",
+		});
+
+		// Edit Saved Remote Host name & description inline.
+		const remoteEditBtn = document.querySelector<HTMLButtonElement>('[data-edit-host-meta="host-a"]');
+		expect(remoteEditBtn).not.toBeNull();
+		await act(async () => {
+			remoteEditBtn?.click();
+		});
+		const remoteForm = document.querySelector<HTMLFormElement>('[data-edit-host-meta-form="host-a"]');
+		const remoteInputs = remoteForm ? [...remoteForm.querySelectorAll<HTMLInputElement>("input")] : [];
+		for (const [el, val] of [
+			[remoteInputs[0]!, "Prod Singapore"],
+			[remoteInputs[1]!, "24/7 executive cluster"],
+		] as const) {
+			const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value");
+			descriptor?.set?.call(el, val);
+			const record = el as unknown as Record<string, unknown>;
+			const propsKey = Object.getOwnPropertyNames(record).find(k => k.startsWith("__reactProps$"));
+			const props = propsKey ? (record[propsKey] as { onChange?: (e: object) => void } | undefined) : undefined;
+			await act(async () => props?.onChange?.({ target: el, currentTarget: el }));
+		}
+		await act(async () => {
+			remoteForm?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+		});
+		expect(updateSavedRemoteHost).toHaveBeenCalledWith("host-a", {
+			name: "Prod Singapore",
+			description: "24/7 executive cluster",
+		});
+	});
 });

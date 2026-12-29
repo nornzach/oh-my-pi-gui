@@ -358,6 +358,7 @@ export interface PersistedQueuedRun {
 	depth: number;
 	rootKey: string;
 	scheduledFor: number | null;
+	suppressNoop?: boolean | null;
 	attachments?: BotAttachment[];
 	createdAt: number;
 }
@@ -372,6 +373,7 @@ interface QueuedRunRow {
 	depth: number;
 	root_key: string;
 	scheduled_for: number | null;
+	suppress_noop: number | null;
 	attachments_json: string | null;
 	created_at: number;
 }
@@ -1209,6 +1211,7 @@ export class LocalBotStore {
 		this.#ensureColumn("routines", "owner_bot_id", "TEXT");
 		this.#ensureColumn("routines", "target_group_id", "TEXT");
 		this.#ensureColumn("queued_runs", "attachments_json", "TEXT");
+		this.#ensureColumn("queued_runs", "suppress_noop", "INTEGER");
 		this.#ensureColumn("approvals", "expires_at", "INTEGER");
 		this.#ensureColumn("approvals", "group_id", "TEXT");
 		this.#ensureColumn("approvals", "risk_reason", "TEXT");
@@ -1760,6 +1763,58 @@ export class LocalBotStore {
 			"companion_bridge_config",
 			this.#secretEnvelope.encrypt(JSON.stringify({ remoteUrl: config.remoteUrl.trim(), token: config.token })),
 		);
+	}
+
+	getCompanionBridgeConfigs(): CompanionBridgeStoredConfig[] {
+		const raw = this.getSetting("companion_bridge_configs");
+		if (raw) {
+			const decrypted = this.#secretEnvelope.decrypt(raw);
+			if (decrypted) {
+				try {
+					const parsed = JSON.parse(decrypted) as unknown;
+					if (Array.isArray(parsed)) {
+						const valid: CompanionBridgeStoredConfig[] = [];
+						for (const item of parsed) {
+							if (
+								item &&
+								typeof item === "object" &&
+								typeof (item as Partial<CompanionBridgeStoredConfig>).remoteUrl === "string" &&
+								(item as Partial<CompanionBridgeStoredConfig>).remoteUrl!.trim() &&
+								typeof (item as Partial<CompanionBridgeStoredConfig>).token === "string" &&
+								(item as Partial<CompanionBridgeStoredConfig>).token
+							) {
+								valid.push({
+									remoteUrl: (item as CompanionBridgeStoredConfig).remoteUrl.trim(),
+									token: (item as CompanionBridgeStoredConfig).token,
+								});
+							}
+						}
+						if (!this.#secretEnvelope.isEncrypted(raw) && valid.length > 0) {
+							this.setSetting("companion_bridge_configs", this.#secretEnvelope.encrypt(JSON.stringify(valid)));
+						}
+						if (valid.length > 0) return valid;
+					}
+				} catch {
+					// fall through to single-config migration fallback
+				}
+			}
+		}
+		const legacy = this.getCompanionBridgeConfig();
+		return legacy ? [legacy] : [];
+	}
+
+	setCompanionBridgeConfigs(configs: CompanionBridgeStoredConfig[]): void {
+		if (this.#closed) return;
+		const normalized = configs
+			.filter(item => item.remoteUrl.trim().length > 0 && item.token.length > 0)
+			.map(item => ({ remoteUrl: item.remoteUrl.trim(), token: item.token }));
+		if (normalized.length === 0) {
+			this.deleteSetting("companion_bridge_configs");
+			this.deleteSetting("companion_bridge_config");
+			return;
+		}
+		this.setSetting("companion_bridge_configs", this.#secretEnvelope.encrypt(JSON.stringify(normalized)));
+		this.setCompanionBridgeConfig(normalized[normalized.length - 1]!);
 	}
 
 	getOrCreateCompanionNodeId(): string {
@@ -2335,21 +2390,39 @@ export class LocalBotStore {
 			"SELECT COALESCE(MAX(created_at), 0) AS ts FROM messages WHERE bot_id = ? AND role = 'user' AND COALESCE(source, 'chat') = 'chat'",
 		);
 		const botUnreadWithCursorStmt = this.#stmt(
-			`SELECT COUNT(*) AS cnt FROM messages
-			WHERE bot_id = ? AND role = 'assistant' AND created_at > ?
+			`SELECT COUNT(*) AS cnt FROM messages m
+			LEFT JOIN runs r ON r.id = m.run_id
+			LEFT JOIN routines rt ON rt.id = r.routine_id
+			WHERE m.bot_id = ? AND m.role = 'assistant' AND m.run_id IS NOT NULL AND m.created_at > ?
+				AND NOT (COALESCE(m.source, 'chat') = 'handoff' AND m.sender_bot_id IS NULL)
+				AND COALESCE(r.trigger, '') != 'routine'
+				AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
+				AND COALESCE(rt.track, 'custom') = 'custom'
+				AND COALESCE(rt.suppress_noop, 0) != 1
+				AND COALESCE(rt.mode, '') != 'heartbeat'
+				AND NOT (rt.target_group_id IS NOT NULL AND COALESCE(rt.suppress_noop, 1) != 0)
 				AND (
-					view_card_json IS NOT NULL
-					OR (attachments_json IS NOT NULL AND attachments_json != '[]' AND attachments_json != 'null')
-					OR TRIM(content, ?) != ''
+					m.view_card_json IS NOT NULL
+					OR (m.attachments_json IS NOT NULL AND m.attachments_json != '[]' AND m.attachments_json != 'null')
+					OR TRIM(m.content, ?) != ''
 				)`,
 		);
 		const botUnreadNoCursorStmt = this.#stmt(
-			`SELECT COUNT(*) AS cnt FROM messages
-			WHERE bot_id = ? AND role = 'assistant' AND run_id IS NOT NULL AND created_at > ?
+			`SELECT COUNT(*) AS cnt FROM messages m
+			LEFT JOIN runs r ON r.id = m.run_id
+			LEFT JOIN routines rt ON rt.id = r.routine_id
+			WHERE m.bot_id = ? AND m.role = 'assistant' AND m.run_id IS NOT NULL AND m.created_at > ?
+				AND NOT (COALESCE(m.source, 'chat') = 'handoff' AND m.sender_bot_id IS NULL)
+				AND COALESCE(r.trigger, '') != 'routine'
+				AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
+				AND COALESCE(rt.track, 'custom') = 'custom'
+				AND COALESCE(rt.suppress_noop, 0) != 1
+				AND COALESCE(rt.mode, '') != 'heartbeat'
+				AND NOT (rt.target_group_id IS NOT NULL AND COALESCE(rt.suppress_noop, 1) != 0)
 				AND (
-					view_card_json IS NOT NULL
-					OR (attachments_json IS NOT NULL AND attachments_json != '[]' AND attachments_json != 'null')
-					OR TRIM(content, ?) != ''
+					m.view_card_json IS NOT NULL
+					OR (m.attachments_json IS NOT NULL AND m.attachments_json != '[]' AND m.attachments_json != 'null')
+					OR TRIM(m.content, ?) != ''
 				)`,
 		);
 		for (const bot of this.listBots()) {
@@ -2390,21 +2463,55 @@ export class LocalBotStore {
 			"SELECT COALESCE(MAX(created_at), 0) AS ts FROM group_messages WHERE group_id = ? AND sender_kind = 'user'",
 		);
 		const groupUnreadWithCursorStmt = this.#stmt(
-			`SELECT COUNT(*) AS cnt FROM group_messages
-			WHERE group_id = ? AND sender_kind = 'bot' AND created_at > ?
+			`SELECT COUNT(*) AS cnt FROM group_messages m
+			LEFT JOIN runs r ON r.id = m.run_id
+			LEFT JOIN routines rt ON rt.id = r.routine_id
+			LEFT JOIN bot_group_sessions gs ON gs.id = m.session_id
+			LEFT JOIN runs osr ON osr.id = gs.origin_run_id
+			LEFT JOIN routines osrt ON osrt.id = osr.routine_id
+			WHERE m.group_id = ? AND m.sender_kind = 'bot' AND m.created_at > ?
+				AND COALESCE(r.trigger, '') != 'routine'
+				AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
+				AND COALESCE(rt.track, 'custom') = 'custom'
+				AND COALESCE(rt.suppress_noop, 0) != 1
+				AND COALESCE(rt.mode, '') != 'heartbeat'
+				AND NOT (rt.target_group_id IS NOT NULL AND COALESCE(rt.suppress_noop, 1) != 0)
+				AND COALESCE(osr.trigger, '') != 'routine'
+				AND COALESCE(osr.routine_id, '') NOT LIKE 'track:%'
+				AND COALESCE(osrt.track, 'custom') = 'custom'
+				AND COALESCE(osrt.suppress_noop, 0) != 1
+				AND COALESCE(osrt.mode, '') != 'heartbeat'
+				AND NOT (osrt.target_group_id IS NOT NULL AND COALESCE(osrt.suppress_noop, 1) != 0)
 				AND (
-					view_card_json IS NOT NULL
-					OR (attachments_json IS NOT NULL AND attachments_json != '[]' AND attachments_json != 'null')
-					OR TRIM(content, ?) != ''
+					m.view_card_json IS NOT NULL
+					OR (m.attachments_json IS NOT NULL AND m.attachments_json != '[]' AND m.attachments_json != 'null')
+					OR TRIM(m.content, ?) != ''
 				)`,
 		);
 		const groupUnreadNoCursorStmt = this.#stmt(
-			`SELECT COUNT(*) AS cnt FROM group_messages
-			WHERE group_id = ? AND sender_kind = 'bot' AND run_id IS NOT NULL AND created_at > ?
+			`SELECT COUNT(*) AS cnt FROM group_messages m
+			LEFT JOIN runs r ON r.id = m.run_id
+			LEFT JOIN routines rt ON rt.id = r.routine_id
+			LEFT JOIN bot_group_sessions gs ON gs.id = m.session_id
+			LEFT JOIN runs osr ON osr.id = gs.origin_run_id
+			LEFT JOIN routines osrt ON osrt.id = osr.routine_id
+			WHERE m.group_id = ? AND m.sender_kind = 'bot' AND (m.run_id IS NOT NULL OR m.companion_label IS NOT NULL) AND m.created_at > ?
+				AND COALESCE(r.trigger, '') != 'routine'
+				AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
+				AND COALESCE(rt.track, 'custom') = 'custom'
+				AND COALESCE(rt.suppress_noop, 0) != 1
+				AND COALESCE(rt.mode, '') != 'heartbeat'
+				AND NOT (rt.target_group_id IS NOT NULL AND COALESCE(rt.suppress_noop, 1) != 0)
+				AND COALESCE(osr.trigger, '') != 'routine'
+				AND COALESCE(osr.routine_id, '') NOT LIKE 'track:%'
+				AND COALESCE(osrt.track, 'custom') = 'custom'
+				AND COALESCE(osrt.suppress_noop, 0) != 1
+				AND COALESCE(osrt.mode, '') != 'heartbeat'
+				AND NOT (osrt.target_group_id IS NOT NULL AND COALESCE(osrt.suppress_noop, 1) != 0)
 				AND (
-					view_card_json IS NOT NULL
-					OR (attachments_json IS NOT NULL AND attachments_json != '[]' AND attachments_json != 'null')
-					OR TRIM(content, ?) != ''
+					m.view_card_json IS NOT NULL
+					OR (m.attachments_json IS NOT NULL AND m.attachments_json != '[]' AND m.attachments_json != 'null')
+					OR TRIM(m.content, ?) != ''
 				)`,
 		);
 		for (const group of this.listGroups()) {
@@ -4320,8 +4427,8 @@ export class LocalBotStore {
 	saveQueuedRun(item: PersistedQueuedRun): void {
 		this.#db
 			.prepare(
-				`INSERT OR REPLACE INTO queued_runs(run_id, bot_id, prompt, source, routine_name, group_id, depth, root_key, scheduled_for, attachments_json, created_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT OR REPLACE INTO queued_runs(run_id, bot_id, prompt, source, routine_name, group_id, depth, root_key, scheduled_for, suppress_noop, attachments_json, created_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				item.runId,
@@ -4333,6 +4440,7 @@ export class LocalBotStore {
 				item.depth,
 				item.rootKey,
 				item.scheduledFor,
+				item.suppressNoop == null ? null : item.suppressNoop ? 1 : 0,
 				item.attachments && item.attachments.length > 0 ? JSON.stringify(item.attachments) : null,
 				item.createdAt,
 			);
@@ -4358,6 +4466,7 @@ export class LocalBotStore {
 				depth: row.depth,
 				rootKey: row.root_key,
 				scheduledFor: row.scheduled_for,
+				...(row.suppress_noop != null ? { suppressNoop: row.suppress_noop === 1 } : {}),
 				...(attachments ? { attachments } : {}),
 				createdAt: row.created_at,
 			};

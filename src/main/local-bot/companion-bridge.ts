@@ -61,6 +61,12 @@ export interface CompanionBridgeStatus {
 	nodeId: string;
 	lastSyncAt: string | null;
 	error: string | null;
+	peers?: Array<{
+		remoteUrl: string;
+		connected: boolean;
+		lastSyncAt: string | null;
+		error: string | null;
+	}>;
 }
 
 export interface CompanionSocketLike {
@@ -111,6 +117,7 @@ export interface CompanionBridgeDeps {
 	snapshotIntervalMs?: number;
 	connectTimeoutMs?: number;
 	reconnectDelaysMs?: readonly number[];
+	watermarkKey?: string;
 }
 
 export type CompanionBridgeOptions = CompanionBridgeDeps;
@@ -851,6 +858,7 @@ export class CompanionBridgeClient {
 	readonly #connectTimeoutMs: number;
 	readonly #reconnectDelaysMs: readonly number[];
 	readonly #socketFactory: CompanionSocketFactory;
+	readonly #watermarkKey: string;
 
 	#socket: CompanionSocketLike | null = null;
 	#peer: CompanionRpcPeer | null = null;
@@ -881,7 +889,8 @@ export class CompanionBridgeClient {
 				? deps.reconnectDelaysMs
 				: DEFAULT_RECONNECT_DELAYS_MS;
 		this.#socketFactory = deps.webSocketFactory ?? defaultWebSocketFactory;
-		this.#lastSyncAt = deps.store.getWatermark("companion_sync")?.cursor ?? null;
+		this.#watermarkKey = deps.watermarkKey?.trim() || "companion_sync";
+		this.#lastSyncAt = deps.store.getWatermark(this.#watermarkKey)?.cursor ?? null;
 	}
 
 	getStatus(): CompanionBridgeStatus {
@@ -1164,7 +1173,7 @@ export class CompanionBridgeClient {
 
 			const nowIso = new Date().toISOString();
 			this.#lastSyncAt = nowIso;
-			this.#deps.store.setWatermark("companion_sync", nowIso);
+			this.#deps.store.setWatermark(this.#watermarkKey, nowIso);
 			this.#emitStatus();
 			return {
 				ok: true,
@@ -1539,7 +1548,7 @@ export class CompanionBridgeClient {
 			});
 			const nowIso = new Date().toISOString();
 			this.#lastSyncAt = nowIso;
-			this.#deps.store.setWatermark("companion_sync", nowIso);
+			this.#deps.store.setWatermark(this.#watermarkKey, nowIso);
 			this.#emitStatus();
 			return {
 				applied:

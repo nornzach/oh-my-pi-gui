@@ -14,6 +14,7 @@ import {
 	resolveApprovalChoice,
 } from "../../shared/approval-prompt";
 import { AUTONOMY_TOOL_NAMES, buildAutonomySnapshot } from "../../shared/bot-core/autonomy-snapshot";
+import { isSilentBackgroundBotRun } from "../../shared/bot-core/background-runs";
 import { BotLab } from "../../shared/bot-core/bot-lab";
 import { BotBrainFs, isCoreBrainPromptFile } from "../../shared/bot-core/brain-fs";
 import {
@@ -160,6 +161,7 @@ import {
 	type BotVaultSecretMeta,
 	type BotViewCard,
 	type BotWorkspaceSettings,
+	type CompanionBridgePeerStatus,
 	type CompanionNodeInfo,
 	type CreateBotFileWatchInput,
 	type CreateBotInput,
@@ -1293,7 +1295,13 @@ export class LocalBotRuntime {
 	readonly #hostSourceRepo: string | null;
 	readonly #activityHub: ActivityHub;
 	readonly #channelManager: ChannelManager;
-	readonly #companionBridge: CompanionBridgeClient;
+	readonly #companionNodeId: string;
+	readonly #companionProxyEnv?: () => Promise<Record<string, string>>;
+	readonly #companionSocketFactory?: CompanionSocketFactory;
+	readonly #companionBridges = new Map<string, { remoteUrl: string; client: CompanionBridgeClient }>();
+	#primaryCompanionKey: string | null = null;
+	#companionDisconnectEpoch = 0;
+	readonly #companionBridgeOps = new Map<string, Promise<{ ok: boolean; error?: string }>>();
 	readonly #appVersion?: string;
 	readonly #getRegisteredWorkspaces?: () => string[];
 	readonly #autoBootstrapExecutiveRoutines: boolean;
@@ -1427,56 +1435,9 @@ export class LocalBotRuntime {
 					onAction: action => this.#handleInboundChannelAction(action),
 				},
 			});
-		const nodeId = deps.store.getOrCreateCompanionNodeId();
-		this.#companionBridge = new CompanionBridgeClient({
-			nodeId,
-			appVersion: deps.appVersion,
-			getCapabilities: () => this.#buildLocalCapabilities(),
-			activityHub: this.#activityHub,
-			brainFs: this.#brainFs,
-			store: this.#store,
-			invokeLocalBot: params => this.invokeForCompanion(params),
-			cancelLocalBotInvoke: invokeKey => this.cancelCompanionInvoke(invokeKey),
-			refreshWorkspaces: () => {
-				if (this.#getRegisteredWorkspaces) {
-					this.#activityHub.updateConfig(
-						toHubActivityConfig(this.#store.getExecutiveSettings(), this.#getRegisteredWorkspaces()),
-					);
-				}
-			},
-			getChiefBotId: () => this.#store.listBots().find(b => b.isMain)?.id ?? null,
-			queryOmpMemory: async params => {
-				try {
-					const bridge = this.#createOmpBridge();
-					const data = await bridge.queryMemory(params.action === "report" ? "report" : "overview", {
-						cwd: params.cwd,
-					});
-					const content = typeof data === "string" ? data : JSON.stringify(data, null, 2);
-					return { ok: true, content };
-				} catch (error) {
-					return { ok: false, error: error instanceof Error ? error.message : String(error) };
-				}
-			},
-			...(deps.proxyEnv ? { proxyEnv: deps.proxyEnv } : {}),
-			onWarn: (message, details) => {
-				const chief = this.#store.listBots().find(b => b.isMain) ?? this.#store.listBots()[0];
-				if (chief) {
-					this.#recordLog(chief.id, "warn", details ? `${message} ${JSON.stringify(details)}` : message);
-				}
-			},
-			onStatusChange: status => {
-				if (!this.#disposed) {
-					this.#emit({ type: "companion.status", status });
-					this.#emit({ type: "companion.nodes", nodes: this.#buildLocalCompanionNodes() });
-				}
-			},
-			onBrainUpdated: paths => {
-				for (const relPath of paths) {
-					this.#markCoreBrainChanged(relPath);
-				}
-			},
-			...(deps.companionSocketFactory ? { webSocketFactory: deps.companionSocketFactory } : {}),
-		});
+		this.#companionNodeId = deps.store.getOrCreateCompanionNodeId();
+		this.#companionProxyEnv = deps.proxyEnv;
+		this.#companionSocketFactory = deps.companionSocketFactory;
 		this.#createSidecar = deps.createSidecar;
 		this.#emit = deps.emit;
 		this.#ompEcosystem = deps.ompEcosystem;
@@ -1836,7 +1797,7 @@ export class LocalBotRuntime {
 	}
 
 	#buildLocalCompanionNodes(): CompanionNodeInfo[] {
-		const status = this.#companionBridge.getStatus();
+		const status = this.getCompanionStatus();
 		return [
 			{
 				deviceId: status.nodeId,
@@ -1851,6 +1812,81 @@ export class LocalBotRuntime {
 				...(this.#getRegisteredWorkspaces ? { workspaceRoots: this.#getRegisteredWorkspaces() } : {}),
 			},
 		];
+	}
+
+	#normalizeCompanionPeerKey(rawUrl: string): string {
+		const trimmed = rawUrl.trim();
+		const httpLike = trimmed
+			.replace(/^ws:/i, "http:")
+			.replace(/^wss:/i, "https:")
+			.replace(/\/api\/companion-bridge\/?$/i, "")
+			.replace(/\/+$/, "");
+		try {
+			const parsed = new URL(httpLike);
+			return `${parsed.protocol}//${parsed.host}${parsed.pathname}`.replace(/\/+$/, "").toLowerCase();
+		} catch {
+			return httpLike.toLowerCase();
+		}
+	}
+
+	#createCompanionBridgeClient(peerRemoteUrl: string): CompanionBridgeClient {
+		const peerKey = this.#normalizeCompanionPeerKey(peerRemoteUrl);
+		return new CompanionBridgeClient({
+			nodeId: this.#companionNodeId,
+			appVersion: this.#appVersion,
+			watermarkKey: `companion_sync:${peerKey}`,
+			getCapabilities: () => this.#buildLocalCapabilities(),
+			activityHub: this.#activityHub,
+			brainFs: this.#brainFs,
+			store: this.#store,
+			invokeLocalBot: params => this.invokeForCompanion(params, { sourceRemoteUrl: peerRemoteUrl }),
+			cancelLocalBotInvoke: invokeKey => this.cancelCompanionInvoke(invokeKey),
+			refreshWorkspaces: () => {
+				if (this.#getRegisteredWorkspaces) {
+					this.#activityHub.updateConfig(
+						toHubActivityConfig(this.#store.getExecutiveSettings(), this.#getRegisteredWorkspaces()),
+					);
+				}
+			},
+			getChiefBotId: () => this.#store.listBots().find(b => b.isMain)?.id ?? null,
+			queryOmpMemory: async params => {
+				try {
+					const bridge = this.#createOmpBridge();
+					const data = await bridge.queryMemory(params.action === "report" ? "report" : "overview", {
+						cwd: params.cwd,
+					});
+					const content = typeof data === "string" ? data : JSON.stringify(data, null, 2);
+					return { ok: true, content };
+				} catch (error) {
+					return { ok: false, error: error instanceof Error ? error.message : String(error) };
+				}
+			},
+			...(this.#companionProxyEnv ? { proxyEnv: this.#companionProxyEnv } : {}),
+			onWarn: (message, details) => {
+				const chief = this.#store.listBots().find(b => b.isMain) ?? this.#store.listBots()[0];
+				if (chief) {
+					this.#recordLog(chief.id, "warn", details ? `${message} ${JSON.stringify(details)}` : message);
+				}
+			},
+			onStatusChange: () => {
+				if (!this.#disposed) {
+					this.#emit({ type: "companion.status", status: this.getCompanionStatus() });
+					this.#emit({ type: "companion.nodes", nodes: this.#buildLocalCompanionNodes() });
+				}
+			},
+			onBrainUpdated: paths => {
+				for (const relPath of paths) {
+					this.#markCoreBrainChanged(relPath);
+				}
+			},
+			...(this.#companionSocketFactory ? { webSocketFactory: this.#companionSocketFactory } : {}),
+		});
+	}
+
+	#isSilentQueuedRun(queued: QueuedRun): boolean {
+		return Boolean(
+			queued.suppressNoop || isSilentBackgroundBotRun(queued.run, this.#store.listRoutines(queued.run.botId)),
+		);
 	}
 
 	#markRunTainted(
@@ -2061,7 +2097,11 @@ export class LocalBotRuntime {
 		this.#flushCoalescedStderrBroadcasts();
 		this.#store.flushLogs();
 		this.#fileWatcher.dispose();
-		this.#companionBridge.disconnect();
+		for (const entry of this.#companionBridges.values()) {
+			entry.client.disconnect();
+		}
+		this.#companionBridges.clear();
+		this.#primaryCompanionKey = null;
 		const channelDispose = this.#channelManager.dispose().catch(() => undefined);
 		this.#runTainted.clear();
 		this.#taintedTerminalRuns.clear();
@@ -2164,6 +2204,17 @@ export class LocalBotRuntime {
 				if (resumable && persisted) {
 					const queue = this.#queues.get(run.botId) ?? [];
 					const routine = run.routineId ? this.#store.getRoutine(run.routineId) : null;
+					const restoredSuppressNoop =
+						typeof persisted.suppressNoop === "boolean"
+							? persisted.suppressNoop
+							: routine
+								? routine.mode === "heartbeat" ||
+									routine.track === "heartbeat" ||
+									(routine.targetGroupId ? routine.suppressNoop !== false : routine.suppressNoop === true)
+								: Boolean(
+										run.routineId?.startsWith("track:") ||
+											(run.trigger === "routine" && persisted.source === "routine"),
+									);
 					const item: QueuedRun = {
 						run,
 						prompt: persisted.prompt,
@@ -2175,12 +2226,9 @@ export class LocalBotRuntime {
 						rootKey: persisted.rootKey,
 						ancestors: [run.botId],
 						scheduledFor: persisted.scheduledFor,
+						suppressNoop: restoredSuppressNoop,
 						...(routine
 							? {
-									suppressNoop:
-										routine.mode === "heartbeat" ||
-										routine.track === "heartbeat" ||
-										routine.suppressNoop === true,
 									modelOverride: routine.gateModel?.trim() || routine.model?.trim() || null,
 									executionMode: defaultExecutionModeForTrack(routine.track),
 									...(run.trigger === "routine"
@@ -2532,6 +2580,7 @@ export class LocalBotRuntime {
 			deferredApprovals: this.#store.listDeferredApprovals({ limit: 100 }),
 			humanRequests: this.#store.listHumanRequests({ limit: 100 }),
 			companionNodes: this.#buildLocalCompanionNodes(),
+			companionLocalStatus: this.getCompanionStatus(),
 			executiveSettings: this.#store.getExecutiveSettings(),
 		};
 	}
@@ -4569,6 +4618,7 @@ export class LocalBotRuntime {
 			depth: meta.depth,
 			rootKey: meta.rootKey,
 			scheduledFor: meta.scheduledFor ?? null,
+			suppressNoop: meta.suppressNoop ?? null,
 			attachments: meta.attachments,
 			createdAt: run.createdAt,
 		});
@@ -6380,7 +6430,7 @@ export class LocalBotRuntime {
 				if (!batchedDelta) return;
 				let delta = batchedDelta;
 				batchedDelta = "";
-				if (queued.suppressNoop) return;
+				if (queued.suppressNoop || queued.run.trigger === "routine") return;
 				const replace = replaceNextStreamDelta;
 				if (replace) {
 					replaceNextStreamDelta = false;
@@ -8858,7 +8908,7 @@ export class LocalBotRuntime {
 			case "mesh_list_nodes": {
 				return JSON.stringify({
 					nodes: this.#buildLocalCompanionNodes(),
-					bridgeStatus: this.#companionBridge.getStatus(),
+					bridgeStatus: this.getCompanionStatus(),
 				});
 			}
 			case "local_activity_query": {
@@ -8873,7 +8923,7 @@ export class LocalBotRuntime {
 						: {}),
 				});
 				return JSON.stringify({
-					nodeId: this.#companionBridge.getStatus().nodeId,
+					nodeId: this.#companionNodeId,
 					online: true,
 					summary: this.#activityHub.formatDigestForPrompt(digest),
 					digest,
@@ -8918,6 +8968,23 @@ export class LocalBotRuntime {
 				void callerExitPromise.then(onCallerExit);
 				this.#addWaitEdge(bot.id, target.id);
 				runTimer?.pause();
+				const silentParent = this.#isSilentQueuedRun(queued);
+				if (!silentParent) {
+					this.#emit({
+						type: "companion.call",
+						callId: invokeKey,
+						phase: "start",
+						fromHostKey: "local",
+						fromBotId: bot.id,
+						fromBotName: bot.name,
+						toHostKey: "local",
+						toBotId: target.id,
+						toBotName: target.name,
+						groupId: queued.groupId ?? null,
+						label: task.slice(0, 80),
+						at: Date.now(),
+					});
+				}
 				try {
 					const callerTaint = this.#getRunTaintLevel(queued.run.id);
 					const invokePromise = this.invokeForCompanion(
@@ -8925,11 +8992,16 @@ export class LocalBotRuntime {
 							botName: target.id,
 							prompt: task,
 							invokeKey,
+							fromBotId: bot.id,
+							fromBotName: bot.name,
+							groupId: queued.groupId ?? null,
+							...(silentParent ? { silentBackground: true } : {}),
 							...(executionMode ? { executionMode } : {}),
 							...(timeoutMs !== undefined ? { timeoutMs } : {}),
 						},
 						{
 							isCompanionInvoke: Boolean(queued.isCompanionInvoke),
+							emitIncomingCallEvent: false,
 							...(queued.originChannel ? { originChannel: queued.originChannel } : {}),
 							...(callerTaint !== "none" ? { tainted: callerTaint } : {}),
 							onRunCreated: id => {
@@ -8958,12 +9030,27 @@ export class LocalBotRuntime {
 					return JSON.stringify(invoked);
 				} finally {
 					invokedDone = true;
+					if (!silentParent) {
+						this.#emit({
+							type: "companion.call",
+							callId: invokeKey,
+							phase: "end",
+							fromHostKey: "local",
+							fromBotId: bot.id,
+							fromBotName: bot.name,
+							toHostKey: "local",
+							toBotId: target.id,
+							toBotName: target.name,
+							groupId: queued.groupId ?? null,
+							at: Date.now(),
+						});
+					}
 					this.#removeWaitEdge(bot.id, target.id);
 					runTimer?.resume();
 				}
 			}
 			case "local_memory_sync": {
-				const status = this.#companionBridge.getStatus();
+				const status = this.getCompanionStatus();
 				if (!status.connected) {
 					return JSON.stringify({
 						ok: true,
@@ -9629,14 +9716,16 @@ export class LocalBotRuntime {
 					approvalMode: parsed.approvalMode,
 					trustZone: parsed.trustZone,
 				});
-				const checkIn = this.#store.addMessage(
-					created.id,
-					"assistant",
-					buildSubBotCheckInMessage(created, liveActor.name),
-					null,
-					{ source: "handoff", senderBotId: liveActor.id },
-				);
-				this.#emit({ type: "message.created", message: checkIn });
+				if (!this.#isSilentQueuedRun(queued)) {
+					const checkIn = this.#store.addMessage(
+						created.id,
+						"assistant",
+						buildSubBotCheckInMessage(created, liveActor.name),
+						null,
+						{ source: "handoff", senderBotId: liveActor.id },
+					);
+					this.#emit({ type: "message.created", message: checkIn });
+				}
 				return JSON.stringify({ bot: created });
 			}
 			case "configure_self":
@@ -9882,6 +9971,13 @@ export class LocalBotRuntime {
 
 				const wait = args.wait === true;
 				const callerTaint = this.#getRunTaintLevel(queued.run.id);
+				const silentParent = this.#isSilentQueuedRun(queued);
+				const childTrigger: BotRun["trigger"] = silentParent ? "routine" : "message";
+				const childRoutineId = silentParent
+					? queued.run.routineId?.startsWith("track:")
+						? queued.run.routineId
+						: "track:background"
+					: null;
 
 				if (!wait) {
 					const turnId = randomUUID();
@@ -9913,17 +10009,18 @@ export class LocalBotRuntime {
 									const { run, promise } = await this.#enqueue(
 										target.id,
 										targetPrompt,
-										"message",
-										null,
+										childTrigger,
+										childRoutineId,
 										"queue",
 										{
-											source: "chat",
-											routineName: null,
+											source: silentParent ? "handoff" : "chat",
+											routineName: silentParent ? queued.routineName : null,
 											groupId: group.id,
 											depth: queued.depth + 1,
 											rootKey: queued.rootKey,
 											ancestors: [...queued.ancestors, target.id],
 											tainted: targetTaint,
+											...(silentParent ? { suppressNoop: true } : {}),
 											...(hasUntrustedData
 												? { provenance: `post_to_group:${group.id}:untrusted_history` }
 												: {}),
@@ -10045,18 +10142,26 @@ export class LocalBotRuntime {
 									hasUntrustedData ? "external_untrusted" : "none",
 								),
 							);
-							const { run, promise } = await this.#enqueue(target.id, targetPrompt, "message", null, "queue", {
-								source: "chat",
-								routineName: null,
-								groupId: group.id,
-								depth: queued.depth + 1,
-								rootKey: queued.rootKey,
-								ancestors: [...queued.ancestors, target.id],
-								tainted: targetTaint,
-								...(hasUntrustedData ? { provenance: `post_to_group:${group.id}:untrusted_history` } : {}),
-								...(queued.isCompanionInvoke ? { isCompanionInvoke: true } : {}),
-								...(queued.originChannel ? { originChannel: queued.originChannel } : {}),
-							});
+							const { run, promise } = await this.#enqueue(
+								target.id,
+								targetPrompt,
+								childTrigger,
+								childRoutineId,
+								"queue",
+								{
+									source: silentParent ? "handoff" : "chat",
+									routineName: silentParent ? queued.routineName : null,
+									groupId: group.id,
+									depth: queued.depth + 1,
+									rootKey: queued.rootKey,
+									ancestors: [...queued.ancestors, target.id],
+									tainted: targetTaint,
+									...(silentParent ? { suppressNoop: true } : {}),
+									...(hasUntrustedData ? { provenance: `post_to_group:${group.id}:untrusted_history` } : {}),
+									...(queued.isCompanionInvoke ? { isCompanionInvoke: true } : {}),
+									...(queued.originChannel ? { originChannel: queued.originChannel } : {}),
+								},
+							);
 							childRunId = run.id;
 							activeChildRunIds.add(childRunId);
 							timeoutHandle = setTimeout(() => {
@@ -11890,21 +11995,34 @@ export class LocalBotRuntime {
 				parentTaint,
 				trustZoneOverride === "quarantined" || target.trustZone === "quarantined" ? "external_untrusted" : "none",
 			);
+			const silentParent = this.#isSilentQueuedRun(queued);
 			try {
-				const enqueued = await this.#enqueue(target.id, handoffPrompt, "message", null, "queue", {
-					source: "handoff",
-					routineName: null,
-					groupId: null,
-					workRef: delegation.workRef,
-					depth: queued.depth + 1,
-					rootKey: queued.rootKey,
-					ancestors: [...queued.ancestors, target.id],
-					executionMode,
-					trustZoneOverride,
-					tainted: childTaint,
-					...(queued.isCompanionInvoke ? { isCompanionInvoke: true } : {}),
-					...(queued.originChannel ? { originChannel: queued.originChannel } : {}),
-				});
+				const enqueued = await this.#enqueue(
+					target.id,
+					handoffPrompt,
+					silentParent ? "routine" : "message",
+					silentParent
+						? queued.run.routineId?.startsWith("track:")
+							? queued.run.routineId
+							: "track:background"
+						: null,
+					"queue",
+					{
+						source: "handoff",
+						routineName: silentParent ? queued.routineName : null,
+						groupId: null,
+						workRef: delegation.workRef,
+						depth: queued.depth + 1,
+						rootKey: queued.rootKey,
+						ancestors: [...queued.ancestors, target.id],
+						executionMode,
+						trustZoneOverride,
+						tainted: childTaint,
+						...(silentParent ? { suppressNoop: true } : {}),
+						...(queued.isCompanionInvoke ? { isCompanionInvoke: true } : {}),
+						...(queued.originChannel ? { originChannel: queued.originChannel } : {}),
+					},
+				);
 				workerRunId = enqueued.run.id;
 				workerPromise = enqueued.promise;
 			} catch (error) {
@@ -12424,19 +12542,32 @@ export class LocalBotRuntime {
 									roundTaint,
 									targetIsQuarantined ? "external_untrusted" : "none",
 								);
-								const { run, promise } = await this.#enqueue(target.id, prompt, "message", null, "queue", {
-									source: "handoff",
-									routineName: null,
-									groupId: group.id,
-									depth: queued.depth + 1,
-									rootKey: queued.rootKey,
-									ancestors: [...queued.ancestors, target.id],
-									executionMode: participantExecutionMode,
-									tainted: participantTaint,
-									provenance: participantTaint !== "none" ? `group_convene:${session.id}:r${round}` : null,
-									...(queued.isCompanionInvoke ? { isCompanionInvoke: true } : {}),
-									...(queued.originChannel ? { originChannel: queued.originChannel } : {}),
-								});
+								const silentParent = this.#isSilentQueuedRun(queued);
+								const { run, promise } = await this.#enqueue(
+									target.id,
+									prompt,
+									silentParent ? "routine" : "message",
+									silentParent
+										? queued.run.routineId?.startsWith("track:")
+											? queued.run.routineId
+											: "track:background"
+										: null,
+									"queue",
+									{
+										source: "handoff",
+										routineName: silentParent ? queued.routineName : null,
+										groupId: group.id,
+										depth: queued.depth + 1,
+										rootKey: queued.rootKey,
+										ancestors: [...queued.ancestors, target.id],
+										executionMode: participantExecutionMode,
+										tainted: participantTaint,
+										provenance: participantTaint !== "none" ? `group_convene:${session.id}:r${round}` : null,
+										...(silentParent ? { suppressNoop: true } : {}),
+										...(queued.isCompanionInvoke ? { isCompanionInvoke: true } : {}),
+										...(queued.originChannel ? { originChannel: queued.originChannel } : {}),
+									},
+								);
 								childRunId = run.id;
 								sessionRunIds.add(childRunId);
 								timeoutHandle = setTimeout(() => {
@@ -14229,35 +14360,197 @@ export class LocalBotRuntime {
 	}
 
 	getCompanionStatus(): CompanionBridgeStatus {
-		return this.#companionBridge.getStatus();
+		const peers: CompanionBridgePeerStatus[] = [];
+		let latestSyncAt: string | null = null;
+		for (const entry of this.#companionBridges.values()) {
+			const s = entry.client.getStatus();
+			const url = s.remoteUrl?.trim() || entry.remoteUrl;
+			peers.push({
+				remoteUrl: url,
+				connected: s.connected,
+				lastSyncAt: s.lastSyncAt,
+				error: s.error,
+			});
+			if (s.lastSyncAt && (!latestSyncAt || s.lastSyncAt > latestSyncAt)) {
+				latestSyncAt = s.lastSyncAt;
+			}
+		}
+		const preferredPrimary = this.#primaryCompanionKey
+			? this.#companionBridges.get(this.#primaryCompanionKey)
+			: undefined;
+		const primaryEntry =
+			(preferredPrimary?.client.getStatus().connected ? preferredPrimary : undefined) ??
+			[...this.#companionBridges.values()].find(e => e.client.getStatus().connected) ??
+			preferredPrimary ??
+			[...this.#companionBridges.values()][0];
+		if (!primaryEntry) {
+			return {
+				connected: false,
+				remoteUrl: null,
+				nodeId: this.#companionNodeId,
+				lastSyncAt: null,
+				error: null,
+			};
+		}
+		const primaryStatus = primaryEntry.client.getStatus();
+		return {
+			...primaryStatus,
+			nodeId: this.#companionNodeId,
+			lastSyncAt: latestSyncAt ?? primaryStatus.lastSyncAt,
+			...(peers.length > 0 ? { peers } : {}),
+		};
 	}
 
 	resumeCompanionBridgeFromWake(): void {
 		if (this.#disposed) return;
-		this.#companionBridge.resumeFromWake();
+		for (const entry of this.#companionBridges.values()) {
+			entry.client.resumeFromWake();
+		}
 	}
 
 	async connectCompanionBridge(
-		config: { remoteUrl?: string | null; token?: string | null; disconnect?: boolean; enabled?: boolean } | null,
+		config: {
+			remoteUrl?: string | null;
+			targetRemoteUrl?: string | null;
+			token?: string | null;
+			disconnect?: boolean;
+			enabled?: boolean;
+		} | null,
 	): Promise<{
 		ok: boolean;
 		error?: string;
 	}> {
-		if (!config || config.disconnect === true || config.enabled === false || !config.remoteUrl?.trim()) {
-			this.#store.setCompanionBridgeConfig(null);
-			this.#companionBridge.disconnect();
+		const isDisconnect = !config || config.disconnect === true || config.enabled === false;
+		const explicitTarget = config?.targetRemoteUrl?.trim() || (isDisconnect ? config?.remoteUrl?.trim() : "") || "";
+		if (isDisconnect) {
+			if (explicitTarget) {
+				const targetKey = this.#normalizeCompanionPeerKey(explicitTarget);
+				const prev = this.#companionBridgeOps.get(targetKey);
+				const run = (async () => {
+					if (prev) await prev.catch(() => undefined);
+					const existing = this.#companionBridges.get(targetKey);
+					if (existing) {
+						this.#companionBridges.delete(targetKey);
+						existing.client.disconnect();
+					}
+					const remainingConfigs = this.#store
+						.getCompanionBridgeConfigs()
+						.filter(cfg => this.#normalizeCompanionPeerKey(cfg.remoteUrl) !== targetKey);
+					this.#store.setCompanionBridgeConfigs(remainingConfigs);
+					if (this.#primaryCompanionKey === targetKey) {
+						const nextEntry =
+							[...this.#companionBridges.entries()].find(([, e]) => e.client.getStatus().connected) ??
+							[...this.#companionBridges.entries()][0];
+						this.#primaryCompanionKey = nextEntry ? nextEntry[0] : null;
+					}
+					if (!this.#disposed) {
+						this.#emit({ type: "companion.status", status: this.getCompanionStatus() });
+						this.#emit({ type: "companion.nodes", nodes: this.#buildLocalCompanionNodes() });
+					}
+					return { ok: true };
+				})().finally(() => {
+					if (this.#companionBridgeOps.get(targetKey) === run) {
+						this.#companionBridgeOps.delete(targetKey);
+					}
+				});
+				this.#companionBridgeOps.set(targetKey, run);
+				return await run;
+			}
+			// Disconnect ALL peers when no targetRemoteUrl is specified.
+			this.#companionDisconnectEpoch += 1;
+			for (const entry of this.#companionBridges.values()) {
+				entry.client.disconnect();
+			}
+			this.#companionBridges.clear();
+			this.#primaryCompanionKey = null;
+			this.#store.setCompanionBridgeConfigs([]);
 			if (!this.#disposed) {
-				this.#emit({ type: "companion.status", status: this.#companionBridge.getStatus() });
+				this.#emit({ type: "companion.status", status: this.getCompanionStatus() });
+				this.#emit({ type: "companion.nodes", nodes: this.#buildLocalCompanionNodes() });
 			}
 			return { ok: true };
 		}
-		const remoteUrl = config.remoteUrl.trim();
-		const stored = this.#store.getCompanionBridgeConfig();
-		const suppliedToken = typeof config.token === "string" ? config.token.trim() : "";
-		const token = suppliedToken || (stored && stored.remoteUrl === remoteUrl ? stored.token : "");
-		const normalized = { remoteUrl, token };
-		this.#store.setCompanionBridgeConfig(normalized);
-		return await this.#companionBridge.connect(normalized);
+
+		const remoteUrl = config.remoteUrl?.trim() || "";
+		if (!remoteUrl) {
+			this.#companionDisconnectEpoch += 1;
+			for (const entry of this.#companionBridges.values()) {
+				entry.client.disconnect();
+			}
+			this.#companionBridges.clear();
+			this.#primaryCompanionKey = null;
+			this.#store.setCompanionBridgeConfigs([]);
+			if (!this.#disposed) {
+				this.#emit({ type: "companion.status", status: this.getCompanionStatus() });
+				this.#emit({ type: "companion.nodes", nodes: this.#buildLocalCompanionNodes() });
+			}
+			return { ok: true };
+		}
+
+		const peerKey = this.#normalizeCompanionPeerKey(remoteUrl);
+		const connectEpoch = this.#companionDisconnectEpoch;
+		const prev = this.#companionBridgeOps.get(peerKey);
+		const run = (async () => {
+			if (prev) await prev.catch(() => undefined);
+			if (this.#disposed || connectEpoch !== this.#companionDisconnectEpoch) {
+				return { ok: false, error: "Companion bridge connection cancelled." };
+			}
+			// Validate URL scheme and token BEFORE mutating store or companion registry.
+			try {
+				const parsed = new URL(remoteUrl);
+				if (
+					parsed.protocol !== "http:" &&
+					parsed.protocol !== "https:" &&
+					parsed.protocol !== "ws:" &&
+					parsed.protocol !== "wss:"
+				) {
+					return { ok: false, error: `Unsupported companion bridge URL protocol: ${parsed.protocol}` };
+				}
+			} catch {
+				return { ok: false, error: "Invalid companion remote URL." };
+			}
+			const storedList = this.#store.getCompanionBridgeConfigs();
+			const existingStored = storedList.find(item => this.#normalizeCompanionPeerKey(item.remoteUrl) === peerKey);
+			const suppliedToken = typeof config.token === "string" ? config.token.trim() : "";
+			const token = suppliedToken || existingStored?.token || "";
+			if (!token) {
+				return { ok: false, error: "Companion bridge token is required." };
+			}
+			const normalized = { remoteUrl, token };
+
+			const nextConfigs = [
+				...storedList.filter(item => this.#normalizeCompanionPeerKey(item.remoteUrl) !== peerKey),
+				normalized,
+			];
+			this.#store.setCompanionBridgeConfigs(nextConfigs);
+
+			let entry = this.#companionBridges.get(peerKey);
+			if (!entry) {
+				entry = {
+					remoteUrl,
+					client: this.#createCompanionBridgeClient(remoteUrl),
+				};
+				this.#companionBridges.set(peerKey, entry);
+			} else {
+				entry.remoteUrl = remoteUrl;
+			}
+			this.#primaryCompanionKey = peerKey;
+			const result = await entry.client.connect(normalized);
+			if (this.#disposed || connectEpoch !== this.#companionDisconnectEpoch) {
+				entry.client.disconnect();
+				if (this.#companionBridges.get(peerKey) === entry) {
+					this.#companionBridges.delete(peerKey);
+				}
+				return { ok: false, error: "Companion bridge connection cancelled." };
+			}
+			return result;
+		})().finally(() => {
+			if (this.#companionBridgeOps.get(peerKey) === run) {
+				this.#companionBridgeOps.delete(peerKey);
+			}
+		});
+		this.#companionBridgeOps.set(peerKey, run);
+		return await run;
 	}
 
 	async syncCompanionNow(): Promise<{
@@ -14268,7 +14561,39 @@ export class LocalBotRuntime {
 		openLoopsSynced?: number;
 		error?: string;
 	}> {
-		return await this.#companionBridge.syncNow();
+		const connectedEntries = [...this.#companionBridges.values()].filter(e => e.client.getStatus().connected);
+		const targets =
+			connectedEntries.length > 0
+				? connectedEntries
+				: this.#primaryCompanionKey && this.#companionBridges.has(this.#primaryCompanionKey)
+					? [this.#companionBridges.get(this.#primaryCompanionKey)!]
+					: [...this.#companionBridges.values()].slice(0, 1);
+		if (targets.length === 0) {
+			return { ok: false, error: "Companion bridge is not connected." };
+		}
+		const results = await Promise.all(targets.map(entry => entry.client.syncNow()));
+		let anyOk = false;
+		let applied = 0;
+		let memoriesSynced = 0;
+		let openLoopsSynced = 0;
+		let syncedAt: string | null = null;
+		let firstError: string | undefined;
+		for (const res of results) {
+			if (res.ok) {
+				anyOk = true;
+				applied += res.applied ?? 0;
+				memoriesSynced += res.memoriesSynced ?? 0;
+				openLoopsSynced += res.openLoopsSynced ?? 0;
+				if (res.syncedAt && (!syncedAt || res.syncedAt > syncedAt)) {
+					syncedAt = res.syncedAt;
+				}
+			} else if (!firstError && res.error) {
+				firstError = res.error;
+			}
+		}
+		return anyOk
+			? { ok: true, applied, syncedAt, memoriesSynced, openLoopsSynced }
+			: { ok: false, error: firstError ?? "Companion sync failed." };
 	}
 
 	async triggerBackgroundTrack(
@@ -14298,7 +14623,7 @@ export class LocalBotRuntime {
 			const { run } = await this.#enqueue(
 				bot.id,
 				wrapRoutinePrompt(syntheticRoutine),
-				"manual",
+				"routine",
 				existing?.id ?? syntheticRoutine.id,
 				"queue",
 				{
@@ -14355,6 +14680,8 @@ export class LocalBotRuntime {
 		params: CompanionBotInvokeParams,
 		options?: {
 			isCompanionInvoke?: boolean;
+			emitIncomingCallEvent?: boolean;
+			sourceRemoteUrl?: string | null;
 			originChannel?: { channelId: string; chatId: string } | null;
 			tainted?: BotTaintLevel;
 			onRunCreated?: (runId: string) => void;
@@ -14367,18 +14694,27 @@ export class LocalBotRuntime {
 			throw new Error("Companion bot.invoke was cancelled.");
 		}
 		const isCompanionInvoke = options?.isCompanionInvoke ?? true;
+		const silentBackground = params.silentBackground === true;
 		const executionMode = parseExecutionModeArg(params.executionMode);
-		const { run, promise } = await this.#enqueue(target.id, params.prompt.trim(), "message", null, "queue", {
-			source: "handoff",
-			routineName: null,
-			groupId: null,
-			depth: 0,
-			rootKey: randomUUID(),
-			executionMode,
-			...(isCompanionInvoke ? { isCompanionInvoke: true } : {}),
-			...(options?.originChannel ? { originChannel: options.originChannel } : {}),
-			...(options?.tainted && options.tainted !== "none" ? { tainted: options.tainted } : {}),
-		});
+		const { run, promise } = await this.#enqueue(
+			target.id,
+			params.prompt.trim(),
+			silentBackground ? "routine" : "message",
+			silentBackground ? "track:background" : null,
+			"queue",
+			{
+				source: "handoff",
+				routineName: null,
+				groupId: null,
+				depth: 0,
+				rootKey: randomUUID(),
+				executionMode,
+				...(silentBackground ? { suppressNoop: true } : {}),
+				...(isCompanionInvoke ? { isCompanionInvoke: true } : {}),
+				...(options?.originChannel ? { originChannel: options.originChannel } : {}),
+				...(options?.tainted && options.tainted !== "none" ? { tainted: options.tainted } : {}),
+			},
+		);
 		options?.onRunCreated?.(run.id);
 		if (invokeKey) {
 			if (this.#cancelledCompanionInvokeKeys.delete(invokeKey)) {
@@ -14397,6 +14733,31 @@ export class LocalBotRuntime {
 			timeout.reject(new Error(`Companion bot.invoke timed out after ${timeoutMs}ms`));
 		}, timeoutMs);
 		timer.unref?.();
+		const shouldEmitIncomingCall = !silentBackground && isCompanionInvoke && options?.emitIncomingCallEvent !== false;
+		const companionRemoteUrl = shouldEmitIncomingCall
+			? options?.sourceRemoteUrl?.trim() || this.getCompanionStatus().remoteUrl?.trim() || null
+			: null;
+		const callId = invokeKey ? `incoming:${invokeKey}` : `incoming:${run.id}`;
+		const callerBotId = typeof params.fromBotId === "string" ? params.fromBotId.trim() : "";
+		const callerBotName =
+			typeof params.fromBotName === "string" && params.fromBotName.trim() ? params.fromBotName.trim() : null;
+		const callerGroupId = typeof params.groupId === "string" && params.groupId.trim() ? params.groupId.trim() : null;
+		if (shouldEmitIncomingCall && companionRemoteUrl) {
+			this.#emit({
+				type: "companion.call",
+				callId,
+				phase: "start",
+				fromRemoteUrl: companionRemoteUrl,
+				fromBotId: callerBotId,
+				fromBotName: callerBotName,
+				toHostKey: "local",
+				toBotId: target.id,
+				toBotName: target.name,
+				groupId: callerGroupId,
+				label: params.prompt.trim().slice(0, 80) || null,
+				at: Date.now(),
+			});
+		}
 		try {
 			const reply = await Promise.race([promise, timeout.promise]);
 			const targetZone: BotTrustZone = target.trustZone ?? "privileged";
@@ -14404,6 +14765,21 @@ export class LocalBotRuntime {
 			return { reply, botId: target.id, runId: run.id, tainted, trustZone: targetZone };
 		} finally {
 			clearTimeout(timer);
+			if (shouldEmitIncomingCall && companionRemoteUrl) {
+				this.#emit({
+					type: "companion.call",
+					callId,
+					phase: "end",
+					fromRemoteUrl: companionRemoteUrl,
+					fromBotId: callerBotId,
+					fromBotName: callerBotName,
+					toHostKey: "local",
+					toBotId: target.id,
+					toBotName: target.name,
+					groupId: callerGroupId,
+					at: Date.now(),
+				});
+			}
 			if (invokeKey && this.#activeCompanionInvokeRuns.get(invokeKey) === run.id) {
 				this.#activeCompanionInvokeRuns.delete(invokeKey);
 			}

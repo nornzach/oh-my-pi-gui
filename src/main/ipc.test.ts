@@ -75,6 +75,9 @@ vi.mock("electron-store", () => ({
 		set(key: string, value: unknown) {
 			this.store[key] = value;
 		}
+		delete(key: string) {
+			delete this.store[key];
+		}
 	},
 }));
 
@@ -626,5 +629,44 @@ describe("registerIpcHandlers security & lifecycle fixes", () => {
 
 		expect(await p1).toEqual([]);
 		expect(await p2).toEqual([{ path: "/sessions/a.jsonl" }]);
+	});
+
+	it("preserves host description across BOT_HOST_CREDENTIAL_SET and BOT_HOST_SAVED_UPDATE IPC handlers", async () => {
+		const setCred = handleMap.get(IPC_COMMANDS.BOT_HOST_CREDENTIAL_SET)!;
+		const listSaved = handleMap.get(IPC_COMMANDS.BOT_HOST_SAVED_LIST)!;
+		const updateSaved = handleMap.get(IPC_COMMANDS.BOT_HOST_SAVED_UPDATE)!;
+		const removeSaved = handleMap.get(IPC_COMMANDS.BOT_HOST_SAVED_REMOVE)!;
+
+		await setCred(
+			{ sender },
+			{
+				baseUrl: "http://100.90.162.47:18780",
+				token: "secret-tok",
+				name: "Tokyo VPS",
+				description: "Log patrol & automation",
+			},
+		);
+
+		const listed = (await listSaved({ sender })) as Array<{ id: string; name: string; description?: string | null }>;
+		const host = listed.find(h => h.name === "Tokyo VPS");
+		expect(host).toBeDefined();
+		expect(host?.description).toBe("Log patrol & automation");
+
+		const updated = (await updateSaved({ sender }, host!.id, {
+			name: "Tokyo Primary",
+			description: "Updated ops description",
+		})) as Array<{ id: string; name: string; description?: string | null }>;
+		expect(updated.find(h => h.id === host!.id)).toMatchObject({
+			name: "Tokyo Primary",
+			description: "Updated ops description",
+		});
+
+		const cleared = (await updateSaved({ sender }, host!.id, { description: null })) as Array<{
+			id: string;
+			description?: string | null;
+		}>;
+		expect(cleared.find(h => h.id === host!.id)?.description).toBeNull();
+
+		await removeSaved({ sender }, host!.id);
 	});
 });

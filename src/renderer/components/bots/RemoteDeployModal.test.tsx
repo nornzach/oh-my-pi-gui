@@ -426,4 +426,46 @@ describe("RemoteDeployModal", () => {
 			Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNavigator });
 		}
 	});
+
+	it("forwards optional machine name and description on SSH deploy and Save SSH Info", async () => {
+		const deployRemoteHost = vi.fn(async () => ({
+			hostUrl: "https://named-vps.example.com",
+			pairingCode: "PAIR-99",
+			exposureMode: "cloudflare-tunnel" as const,
+			backend: "native" as const,
+		}));
+		const updateSavedRemoteHost = vi.fn(async () => []);
+		useBotHostStore.setState({
+			deployRemoteHost,
+			updateSavedRemoteHost,
+			remotePreflighting: false,
+			remotePreflightReport: null,
+			remoteDeploying: false,
+		});
+
+		await mount(<RemoteDeployModal open onClose={vi.fn()} />);
+
+		const targetInput = document.querySelector('input[placeholder*="203.0.113.10"]') as HTMLInputElement | null;
+		const nameInput = document.querySelector('input[placeholder*="Prod VPS"]') as HTMLInputElement | null;
+		const descInput = document.querySelector('input[placeholder*="Log monitoring"]') as HTMLInputElement | null;
+		expect(targetInput).not.toBeNull();
+		expect(nameInput).not.toBeNull();
+		expect(descInput).not.toBeNull();
+
+		await act(async () => {
+			setReactInputValue(targetInput!, "root@203.0.113.88");
+			setReactInputValue(nameInput!, "Tokyo Node");
+			setReactInputValue(descInput!, "Nightly monitoring cluster");
+		});
+
+		const form = document.querySelector("form");
+		await act(async () => {
+			form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+		});
+
+		expect(deployRemoteHost).toHaveBeenCalledWith(
+			expect.objectContaining({ host: "203.0.113.88", username: "root" }),
+			{ name: "Tokyo Node", description: "Nightly monitoring cluster" },
+		);
+	});
 });

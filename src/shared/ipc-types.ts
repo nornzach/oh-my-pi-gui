@@ -1651,6 +1651,7 @@ export interface BotHostCredential {
 	baseUrl: string;
 	token: string;
 	name?: string;
+	description?: string | null;
 	lastPairingCode?: string | null;
 	sshHost?: string | null;
 	sshPort?: number | null;
@@ -2058,9 +2059,21 @@ export interface OmpApi {
 			nodeId: string;
 			lastSyncAt: string | null;
 			error: string | null;
+			peers?: Array<{
+				remoteUrl: string;
+				connected: boolean;
+				lastSyncAt: string | null;
+				error: string | null;
+			}>;
 		}>;
 		connectCompanionBridge(
-			config: { remoteUrl?: string | null; token?: string | null; disconnect?: boolean; enabled?: boolean } | null,
+			config: {
+				remoteUrl?: string | null;
+				targetRemoteUrl?: string | null;
+				token?: string | null;
+				disconnect?: boolean;
+				enabled?: boolean;
+			} | null,
 		): Promise<{
 			ok: boolean;
 			error?: string;
