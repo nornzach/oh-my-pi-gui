@@ -88,6 +88,8 @@ function globalMatcherFor(word: string): RegExp {
 
 const TAG_NAME = /[A-Za-z][A-Za-z0-9-]*/y;
 const FENCE_RE = /^( {0,3})([`~]{3,})/;
+/** Very large pastes skip the glow scan entirely (bounded per-keystroke cost). */
+export const MAX_MAGIC_KEYWORD_TEXT_LENGTH = 50_000;
 
 function backtickRunEnd(text: string, i: number, n: number): number {
 	let j = i;
@@ -170,7 +172,7 @@ function findMatchingClose(text: string, start: number, n: number, name: string,
 	return -1;
 }
 
-function maskTagAt(text: string, i: number, n: number, masked: Uint8Array): number {
+function maskTagAt(text: string, i: number, n: number, masked: Uint8Array, unmatchedTagNames: Set<string>): number {
 	if (text.startsWith("<!--", i)) {
 		const end = text.indexOf("-->", i + 4);
 		const stop = end < 0 ? n : end + 3;
@@ -192,8 +194,13 @@ function maskTagAt(text: string, i: number, n: number, masked: Uint8Array): numb
 	const selfClosing = text[gt - 1] === "/";
 	for (let p = i; p < tagEnd; p++) masked[p] = 1;
 	if (closing || selfClosing) return tagEnd;
+	const name = nm[0].toLowerCase();
+	if (unmatchedTagNames.has(name)) return tagEnd;
 	const close = findMatchingClose(text, tagEnd, n, nm[0], masked);
-	if (close < 0) return tagEnd;
+	if (close < 0) {
+		unmatchedTagNames.add(name);
+		return tagEnd;
+	}
 	for (let p = tagEnd; p < close; p++) masked[p] = 1;
 	return close;
 }
@@ -250,6 +257,8 @@ export function maskNonProse(text: string): string {
 	}
 
 	// Phase 2: inline code spans and HTML/XML, over not-yet-masked regions.
+	const unmatchedBacktickWidths = new Set<number>();
+	const unmatchedTagNames = new Set<string>();
 	let i = 0;
 	while (i < n) {
 		if (masked[i]) {
@@ -259,17 +268,23 @@ export function maskNonProse(text: string): string {
 		const c = text[i];
 		if (c === "`") {
 			const runEnd = backtickRunEnd(text, i, n);
+			const width = runEnd - i;
+			if (unmatchedBacktickWidths.has(width)) {
+				i = runEnd;
+				continue;
+			}
 			const close = findBacktickClose(text, runEnd, n, runEnd - i, masked);
 			if (close >= 0) {
 				for (let p = i; p < close; p++) masked[p] = 1;
 				i = close;
 			} else {
+				unmatchedBacktickWidths.add(width);
 				i = runEnd;
 			}
 			continue;
 		}
 		if (c === "<") {
-			const end = maskTagAt(text, i, n, masked);
+			const end = maskTagAt(text, i, n, masked, unmatchedTagNames);
 			i = end > i ? end : i + 1;
 			continue;
 		}
@@ -291,6 +306,7 @@ export function magicKeywordRanges(
 	text: string,
 	words: readonly string[],
 ): { readonly from: number; readonly to: number; readonly word: string }[] {
+	if (text.length > MAX_MAGIC_KEYWORD_TEXT_LENGTH) return [];
 	const ranges: { from: number; to: number; word: string }[] = [];
 	let masked: string | undefined;
 	for (const word of words) {

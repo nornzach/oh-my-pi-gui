@@ -128,10 +128,8 @@ describe("composerSyntaxTokens", () => {
 	it("keeps in-progress code literal and ignores escaped delimiters", () => {
 		expect(painted("~~~\n#42 /stats @file")).toEqual([["code", "~~~\n#42 /stats @file"]]);
 		expect(painted("~~~")).toEqual([["code", "~~~"]]);
-		expect(painted("Start `\n#42")).toEqual([
-			["code", "`"],
-			["reference", "#42"],
-		]);
+		expect(painted("Start `\n#42")).toEqual([["reference", "#42"]]);
+		expect(painted("see ` @real")).toEqual([["mention", "@real"]]);
 		expect(painted("Show \\` @real \\`")).toEqual([["mention", "@real"]]);
 	});
 });

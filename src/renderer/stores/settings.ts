@@ -325,8 +325,14 @@ async function syncDisplaySettings(
 			}
 			const magicKeywordsEnabled = values?.["magicKeywords.enabled"];
 			if (typeof magicKeywordsEnabled === "boolean") partial.magicKeywordsEnabled = magicKeywordsEnabled;
-			const magicOff = MAGIC_KEYWORD_IDS.filter(id => values?.[`magicKeywords.${id}`] === false);
-			if (magicOff.length > 0) partial.magicKeywordsOff = new Set(magicOff);
+			const hasMagicKeywordValue = MAGIC_KEYWORD_IDS.some(
+				id => typeof values?.[`magicKeywords.${id}`] === "boolean",
+			);
+			if (hasMagicKeywordValue) {
+				partial.magicKeywordsOff = new Set(
+					MAGIC_KEYWORD_IDS.filter(id => values?.[`magicKeywords.${id}`] === false),
+				);
+			}
 			const continueShortcuts = values?.["input.continueShortcuts"];
 			if (Array.isArray(continueShortcuts) && continueShortcuts.every(item => typeof item === "string")) {
 				partial.continueShortcuts = continueShortcuts;

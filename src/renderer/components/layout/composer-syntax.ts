@@ -77,13 +77,13 @@ function codeFenceEnd(text: string, from: number, endOfRun: number, promptStart:
 	return text.length;
 }
 
-function codeSpanEnd(text: string, endOfRun: number, width: number): number {
+function codeSpanEnd(text: string, endOfRun: number, width: number): number | undefined {
 	SPAN_END.lastIndex = endOfRun;
 	for (let close = SPAN_END.exec(text); close && close[0][0] === "`"; close = SPAN_END.exec(text)) {
 		if (close[0].length === width) return SPAN_END.lastIndex;
 	}
-	// An unfinished span stays literal on its current draft line.
-	return matchAt(LINE_END, text, endOfRun)?.index ?? text.length;
+	// An unmatched backtick stays literal prose (Core `maskNonProse` parity).
+	return undefined;
 }
 
 function quotedMentionEnd(text: string, quoteAt: number): { end: number; closed: boolean } {
@@ -137,9 +137,17 @@ export function composerSyntaxTokens(
 			let runEnd = to;
 			while (text[runEnd] === char) runEnd++;
 			const fenceEnd = codeFenceEnd(text, from, runEnd, promptStart);
-			if (fenceEnd !== undefined || char === "`") {
-				to = fenceEnd ?? codeSpanEnd(text, runEnd, runEnd - from);
+			if (fenceEnd !== undefined) {
+				to = fenceEnd;
 				kind = "code";
+			} else if (char === "`") {
+				const spanEnd = codeSpanEnd(text, runEnd, runEnd - from);
+				if (spanEnd !== undefined) {
+					to = spanEnd;
+					kind = "code";
+				} else {
+					to = runEnd;
+				}
 			} else {
 				to = runEnd;
 			}

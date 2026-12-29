@@ -237,6 +237,10 @@ export function InputArea() {
 	// TUI parity: the toggles are read on every render, so a settings change applies at the next edit.
 	const magicKeywordsEnabled = useSettingsStore(s => s.magicKeywordsEnabled);
 	const magicKeywordsOff = useSettingsStore(s => s.magicKeywordsOff);
+	const magicKeywords = useMemo(
+		() => enabledMagicKeywords({ magicKeywordsEnabled, magicKeywordsOff }),
+		[magicKeywordsEnabled, magicKeywordsOff],
+	);
 	const steeringTarget = useSettingsStore(s => s.steeringTarget);
 	const collabGuest = useSessionStore(s => s.collab?.role === "guest");
 	/** Agent `paste.largeMenuThreshold` setting: line count that triggers the paste menu. */
@@ -2175,7 +2179,7 @@ export function InputArea() {
 									<ComposerSyntaxHighlight
 										text={text}
 										commands={commands}
-										magicKeywords={enabledMagicKeywords({ magicKeywordsEnabled, magicKeywordsOff })}
+										magicKeywords={magicKeywords}
 										textareaRef={textareaRef}
 									/>
 								)}

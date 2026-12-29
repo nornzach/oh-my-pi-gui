@@ -1697,29 +1697,13 @@
 .omp-composer-syntax-token[data-kind="mode"] { --composer-token-tint: var(--omp-success); }
 .omp-composer-syntax-token[data-kind="code"] { --composer-token-tint: var(--omp-syntax-string); }
 
-/* Magic keywords (ultrathink, …): the keyword's own HSL gradient sweeps across the word on the
-   same 1800 ms clock as the TUI glow. Reduced motion keeps the gradient painted but still. */
+/* Magic keywords (ultrathink, …): the keyword's own static HSL gradient paints the word.
+   Paint-only and compositor-safe: no background-position keyframes. */
 .omp-composer-magic-keyword {
 	background-size: 300% 100%;
 	-webkit-background-clip: text;
 	background-clip: text;
 	color: transparent;
-	animation: omp-magic-keyword-sweep 1800ms linear infinite;
-}
-
-@keyframes omp-magic-keyword-sweep {
-	from {
-		background-position: 0% 0%;
-	}
-	to {
-		background-position: 100% 0%;
-	}
-}
-
-@media (prefers-reduced-motion: reduce) {
-	.omp-composer-magic-keyword {
-		animation: none;
-	}
 }
 
 .omp-composer-skill-label {

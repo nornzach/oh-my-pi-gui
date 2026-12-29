@@ -1,6 +1,7 @@
 import { Lightbulb } from "lucide-react";
 import { Fragment, type RefObject, useLayoutEffect, useMemo, useRef } from "react";
 import type { AvailableCommand } from "../../../shared/rpc-types";
+import { parseComposerMode } from "../../lib/input-modes";
 import { type ComposerSyntaxToken, composerSyntaxTokens } from "./composer-syntax";
 import { keywordPalette, type MagicKeyword, magicKeywordRanges } from "./magic-keywords";
 
@@ -37,6 +38,9 @@ export function ComposerSyntaxHighlight({
 	// A glowing word never sits inside a painted token: like the TUI decorator, it stands as prose.
 	const magicSegments = useMemo(() => {
 		if (magicKeywords.length === 0) return [];
+		const mode = parseComposerMode(text);
+		// Bash/Python drafts run locally and are never sent to the LLM: no magic-keyword glow.
+		if (mode && (mode.mode === "bash" || mode.mode === "python")) return [];
 		const byWord = new Map(magicKeywords.map(keyword => [keyword.word, keyword]));
 		const covered = (from: number, to: number) =>
 			tokens.some(token => token.kind !== "mode" && token.from < to && token.to > from);
@@ -44,13 +48,26 @@ export function ComposerSyntaxHighlight({
 			.filter(({ from, to }) => !covered(from, to))
 			.map(({ from, to, word }) => ({ from, to, keyword: byWord.get(word)! }));
 	}, [text, tokens, magicKeywords]);
+	const tokensRef = useRef(tokens);
+	tokensRef.current = tokens;
+	const hasMirror = tokens.length > 0 || magicSegments.length > 0;
 	const mirrorRef = useRef<HTMLDivElement>(null);
+	const apiRef = useRef<{ syncLayout: () => void; syncSelection: () => void } | null>(null);
 
+	// Register listeners/observers once per mirror lifetime, independent of tokens so typing does
+	// not tear them down and re-attach on every keystroke.
 	useLayoutEffect(() => {
+		if (!hasMirror) {
+			apiRef.current = null;
+			return;
+		}
 		const textarea = textareaRef.current;
 		const mirror = mirrorRef.current;
-		if (!textarea || !mirror) return;
-		const skillLabels = mirror.querySelectorAll<HTMLSpanElement>(".omp-composer-skill-label");
+		if (!textarea || !mirror) {
+			apiRef.current = null;
+			return;
+		}
+		let observer: ResizeObserver | null = null;
 		const syncScroll = () => {
 			if (mirror.hidden) return;
 			mirror.scrollTop = textarea.scrollTop;
@@ -60,7 +77,8 @@ export function ComposerSyntaxHighlight({
 			if (mirror.hidden || !textarea.clientWidth) return;
 			mirror.style.insetInlineEnd = `${textarea.offsetWidth - textarea.clientWidth}px`;
 			// Never make skills atomic: render the literal text if it wraps or cannot fit a label.
-			for (const label of skillLabels) {
+			for (const label of mirror.querySelectorAll<HTMLSpanElement>(".omp-composer-skill-label")) {
+				observer?.observe(label);
 				const fragments = label.previousElementSibling?.getClientRects();
 				const fits = fragments?.length === 1 && fragments[0].width >= label.getBoundingClientRect().width + 2;
 				label.parentElement?.toggleAttribute("data-compact", fits);
@@ -72,7 +90,9 @@ export function ComposerSyntaxHighlight({
 			return (
 				textarea.ownerDocument.activeElement === textarea &&
 				(selectionStart !== selectionEnd ||
-					tokens.some(({ from, to, kind }) => kind === "skill" && selectionStart > from && selectionStart < to))
+					tokensRef.current.some(
+						({ from, to, kind }) => kind === "skill" && selectionStart > from && selectionStart < to,
+					))
 			);
 		};
 		const syncSelection = () => {
@@ -81,12 +101,12 @@ export function ComposerSyntaxHighlight({
 			mirror.hidden = hidden;
 			if (!hidden) syncLayout();
 		};
+		apiRef.current = { syncLayout, syncSelection };
 		mirror.hidden = shouldHide();
 		syncLayout();
 
-		const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(syncLayout);
+		observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(syncLayout);
 		observer?.observe(textarea);
-		for (const label of skillLabels) observer?.observe(label);
 		textarea.addEventListener("scroll", syncScroll);
 		textarea.addEventListener("selectionchange", syncSelection);
 		textarea.addEventListener("focus", syncSelection);
@@ -97,10 +117,18 @@ export function ComposerSyntaxHighlight({
 			textarea.removeEventListener("selectionchange", syncSelection);
 			textarea.removeEventListener("focus", syncSelection);
 			textarea.removeEventListener("blur", syncSelection);
+			apiRef.current = null;
 		};
-	}, [tokens, textareaRef]);
+	}, [hasMirror, textareaRef]);
 
-	if (!tokens.length && !magicSegments.length) return null;
+	// Re-sync layout/selection when painted content changes (including magic-only drafts).
+	useLayoutEffect(() => {
+		if (!tokens.length && !magicSegments.length) return;
+		apiRef.current?.syncSelection();
+		apiRef.current?.syncLayout();
+	}, [tokens, magicSegments]);
+
+	if (!hasMirror) return null;
 	let end = 0;
 	const segments: Array<ComposerSyntaxToken | (typeof magicSegments)[number]> = [...tokens, ...magicSegments].sort(
 		(a, b) => a.from - b.from,
