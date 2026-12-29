@@ -12,7 +12,7 @@
  * fail the build immediately if they ever diverge.
  */
 
-export const BOT_HOST_APP_VERSION = "1.12.0-rc.1";
+export const BOT_HOST_APP_VERSION = "1.12.0";
 
 export const HOST_PROTOCOL_VERSION = "2";
 

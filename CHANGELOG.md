@@ -2,6 +2,38 @@
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-30
+
+### Added
+
+- **Multi-Machine Bot Host Tree, Live Delegation Pulse & Multi-Peer Mesh**:
+  - Upgraded `BotRosterSidebar` into a unified multi-machine tree (Local + named Remote hosts with custom descriptions, live status/version pills, quick-action icons, and one-click jumping across machines) with a subtle animated cross-machine delegation pulse overlay when a bot on one machine invokes a bot on another, backed by multi-peer Companion Mesh support and silent background-run status isolation.
+- **Bot Experience & Chat Quality Suite (M1–M4)**:
+  - **Unified Interactive Cards & Auto-Collapse (`BotChatCard`)**: Unified approval, human-request, and routine-proposal cards with automatic 1-line settled pill collapse and expandable history.
+  - **Cross-Host Needs-Attention Popover (`BotWaitingPopover`)**: Top-level sidebar counter and unified popover surfacing pending approvals, human requests, routine proposals, and waiting delegations across Local, Local Docker, and all saved Remote hosts.
+  - **Smooth Streaming, Bookmark Rail & Browser-Style Navigation**: Added word-paced smooth streaming reveal (`streaming-reveal.ts`) with UTF-16 surrogate-pair safety and resilient incremental Markdown closing, a Bot conversation anchor rail, and Back/Forward history navigation.
+  - **Live Context Ring, True RPC `/compact` & Ghost Prompt Suggestions**: Added `BotContextRing` with real Core RPC compaction + saved-token feedback, `/compact` slash interception, and prompt-cache-warm `Tab` next-prompt ghost suggestions (toggleable in Bot settings, mutex-protected against `/btw`).
+- **Desktop Zero-Friction Integration & Multi-Agent Coordination (M5–M8)**:
+  - **Global `Option+Space` Screen Ask (`ScreenAskOverlay`)**: System-wide region capture with built-in redaction brush and annotation canvas, 60s blur draft preservation, active-host Chief targeting across up to 12 saved hosts, and live streaming floating reply card.
+  - **Side-Question Drawer (`/btw`), Live Teammate Split & In-Place Branch Threads**: Added `BotSideQuestionPanel` (capability-gated, promote-to-DM support), `BotTeammateSplitPanel` for live delegation and group-chat teammate observation, and in-place conversation branches (`ThreadTabStrip`) with summary handoff back to Main DM.
+  - **Group War-Room Ownership, Resource Locks & Bounded Inter-Bot Replies**: Added single-owner tracking and `transfer_ownership` handoffs, cross-bot resource mutex locks (`resource-locks.ts`), and strict `#interBotReplyRunIds` loop containment across `delegate_work`, `dispatch_work`, `reply_to_bot`, `group_convene`, `post_to_group`, `transfer_ownership`, and `local_bot_invoke`.
+  - **Persistent Async Waits (`agent_waits`) & Structured Zero-Token Prechecks**: Added durable `webhook` (including local loopback `/hooks/wait/:token`) and `check_back` async waits with group-scoped wakeups, plus shell-free `precheckArgv` routine prechecks and Windows Native `cmd.exe` support.
+- **Production Hardening, Controlled MCP Server & Zero-Plaintext Browser Secret Bubble (M9–M11)**:
+  - **Remote Host Safe Mode & Downgrade-Safe Storage**: Added `BotHostSafeModeServer` with boot-crash tracking (auto-reset on version/commit change), `upgradeStatus` reporting, workspace Safe Mode banner, SQLite `PRAGMA user_version` downgrade guard (`NewerDatabaseSchemaError`), and `VersionedJsonStore` (`.last-good` recovery + downgrade sidecars) across credentials, prefs, custom themes, and local host profile.
+  - **Scoped `omp-bot` MCP Server (`mcp-server-core.ts`, `mcp-http.ts`, `server.ts`)**: Exposes local and remote bots over Streamable HTTP MCP with per-grant Bearer tokens, rate/concurrency/strict `$0.00` daily budget caps, idempotency keys, HTTP `202` `notifications/initialized`, non-blocking defer-only approvals, automatic non-`yolo` enforcement on `full-auto` bots, delegation `mcpGrantId` propagation, and hard blocks against modifying `SOUL.md`/`ADVISOR.md`, mutating `SecretVault`, or escalating to `full-auto`.
+  - **Zero-Plaintext Browser Credential Injection & Secret Protection Bubble**: Added encrypted login metadata (`kind`, `username`, `allowedOrigins`, `totpSecret`) in `SecretVault` & `HostSettingsModal`, `vault_list_logins` (blocked for quarantined bots), and host-side `browser_fill_secret` across both Local Electron `BrowserHost` (external sidecar attach/detach, screenshot blocking, title redaction, navigation echo scan) and Remote Native/Docker Chromium CDP (per-bot container stdin injection with zero plaintext in argv/env, atomic `targetId` pinning, and 30s dynamic redaction retention).
+- **Warm-Cache Pre-Compaction, Foreground Queue Controls & Single-Source IPC Contract (M12–M14)**:
+  - **Provider-Aware Cache-Expiry Pre-Compaction**: Added provider TTL tiers (`anthropic-5m`, `anthropic-1h`, `openai`, `gemini`, `default`) executing silent pre-compaction before idle sidecar eviction.
+  - **Foreground Queue Mastery & True Parallel Branch Forking**: Added queued DM steering, inline editing, drag-and-drop reordering, and true concurrent `forkQueuedRunToBranch` execution on isolated per-thread sidecars/ephemeral sessions with strict Main DM vs branch streaming isolation.
+  - **Compile-Time Single-Source `BOT_IPC_CONTRACT`**: Unified all 135 Bot/Host/Screen Ask IPC commands and events across `src/shared/bot-ipc-contract.ts`, `src/preload/index.ts`, and `src/main/ipc.ts` with bidirectional compile-time parity verification.
+
+### Fixed
+
+- **Bot DM Context Isolation & Noise-Cleanup**:
+  - Eliminated cold-start / idle-eviction `--continue` hijacking of DM sessions by background routines across both Remote (`bot-host`) and Local (`local-bot`) runtimes (`currentScope: null` until explicitly scoped via `session_file:<botId>:<scope>`, isolated routine session directories, `fresh_session_pending` persistence across restarts, `#withScopeSwitchLock` serialization, Windows `path.win32.dirname` handling, and legacy `open_session` model fallback).
+  - Reduced per-turn `<situational-brief>` and auto-extracted memory noise on short DM turns, and prevented Shadow Advisor behind-the-scenes refinement passes from polluting main conversation transcripts.
+  - Fixed `closeWait(waitId, note)` preload parameter forwarding, `get_context_report` 1-strike timeout blacklisting (now 60s transient cooldown), and full 5-locale (`en`, `zh`, `ko`, `ru`, `th`) key parity across all 6,497 keys.
+
 ## [1.11.0] - 2026-12-29
 
 ### Added
