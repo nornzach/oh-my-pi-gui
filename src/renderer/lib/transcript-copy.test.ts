@@ -43,6 +43,29 @@ describe("formatTranscriptMarkdown", () => {
 		expect(markdown).toContain("```\nexit 1\n```");
 	});
 
+	it("keeps tool result truncation on code point boundaries", () => {
+		const render = (content: string) =>
+			formatTranscriptMarkdown([{ role: "toolResult", toolName: "read", content }]);
+		const prefix = "a".repeat(1199);
+		expect(render(`${prefix}😀cd`)).toContain(`\n${prefix}… [truncated 4 chars]\n`);
+		expect(render(`${"a".repeat(1198)}😀z`)).toContain(`\n${"a".repeat(1198)}😀… [truncated 1 chars]\n`);
+		expect(render(`${"a".repeat(1198)}😀`)).toContain(`\n${"a".repeat(1198)}😀\n`);
+		expect(render("-12")).toContain("\n-12\n");
+		expect(render(`${"a".repeat(1200)}z`)).toContain(`\n${"a".repeat(1200)}… [truncated 1 chars]\n`);
+		expect(render(`${prefix}😀${"z".repeat(10000)}`)).toContain(`\n${prefix}… [truncated 10002 chars]\n`);
+	});
+
+	it("keeps tool argument truncation on code point boundaries", () => {
+		const prefix = `{"text":"${"a".repeat(590)}`;
+		const markdown = formatTranscriptMarkdown([
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "t1", name: "read", arguments: { text: `${"a".repeat(590)}😀` } }],
+			},
+		]);
+		expect(markdown).toContain(`${prefix}… [truncated 4 chars]`);
+	});
+
 	it("skips content-less messages", () => {
 		const markdown = formatTranscriptMarkdown([{ role: "assistant" }]);
 		expect(markdown).toBe("# Session Transcript");
