@@ -1510,4 +1510,11 @@ export const ZH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Dark arrow with a light tip and a bright inner edge": "深色箭头配浅色尖端与亮色内描边",
 	"whiskers-latest": "whiskers-latest",
 	"whiskers-1.0.0": "whiskers-1.0.0",
+	Inception: "Inception",
+	"Inception shut down the Mercury API after 2026-12-28.": "Inception 已于 2026-12-28 之后关停 Mercury API。",
+	"Enabled when a native judge is available (default)": "存在原生 judge 模型时启用（默认）",
+	"Always classify text-only stops in interactive TUI sessions": "在交互式 TUI 会话中始终对纯文本停止进行分类",
+	"Images: any available vision model. Recordings: only the active model or one you configured.":
+		"图片：任意可用视觉模型；录音：仅当前模型或你手动配置的模型。",
+	"Never send images or recordings to another model or provider.": "绝不将图片或录音发送给其他模型或提供商。",
 };

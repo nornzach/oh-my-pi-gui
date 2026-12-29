@@ -103,7 +103,9 @@ describe("MainPrefsCache", () => {
 				{ timeout: 1000 },
 			)
 			.toEqual({ color: "#ffffff", symbolColor: "#0d0d0d" });
-		expect(await listSorted(dir)).toEqual(["window-state.json", "window-state.json.last-good"]);
+		await expect
+			.poll(() => listSorted(dir), { timeout: 1000 })
+			.toEqual(["window-state.json", "window-state.json.last-good"]);
 	});
 
 	it("coalesces rapid mutations into debounced async atomic writes and preserves dot-notation keys", async () => {

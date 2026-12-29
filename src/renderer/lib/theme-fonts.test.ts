@@ -1,6 +1,6 @@
 import { parseHTML } from "linkedom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { applyFontFamilies, normalizeFontFamily } from "./theme";
+import { applyFontFamilies, applyFontSize, FONT_SIZE_STORAGE_KEY, normalizeFontFamily } from "./theme";
 
 const { document, window } = parseHTML("<html><head></head><body></body></html>");
 const localStorageDescriptor = Object.getOwnPropertyDescriptor(window, "localStorage");
@@ -46,5 +46,27 @@ describe("font family preferences", () => {
 	it("limits font names and removes control characters before applying them", () => {
 		expect(normalizeFontFamily("  Noto\n Sans\u0000JP  ")).toBe("Noto SansJP");
 		expect(normalizeFontFamily("x".repeat(200))).toHaveLength(120);
+	});
+
+	it("updates --gui-font-size without clobbering body inline fontSize", () => {
+		const values = new Map<string, string>();
+		Object.defineProperty(window, "localStorage", {
+			configurable: true,
+			value: {
+				getItem: (key: string) => values.get(key) ?? null,
+				setItem: (key: string, value: string) => values.set(key, value),
+				removeItem: (key: string) => values.delete(key),
+			},
+		});
+
+		applyFontSize(15);
+		expect(document.documentElement.style.getPropertyValue("--gui-font-size")).toBe("15px");
+		expect(document.body.style.fontSize).toBe("");
+		expect(values.get(FONT_SIZE_STORAGE_KEY)).toBe("15");
+
+		applyFontSize(13);
+		expect(document.documentElement.style.getPropertyValue("--gui-font-size")).toBe("13px");
+		expect(document.body.style.fontSize).toBe("");
+		expect(values.get(FONT_SIZE_STORAGE_KEY)).toBe("13");
 	});
 });

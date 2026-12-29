@@ -767,7 +767,7 @@ function EditorDialog({
 							"&": {
 								backgroundColor: "var(--omp-code-bg)",
 								color: "var(--omp-text)",
-								fontSize: "12px",
+								fontSize: "var(--text-omp-xs)",
 								height: "100%",
 							},
 							"&.cm-focused": { outline: "none" },

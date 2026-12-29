@@ -8,7 +8,7 @@ import { parseHTML } from "linkedom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { UsageLimit, UsageReport } from "../../../shared/rpc-types";
+import type { UsageCredits, UsageLimit, UsageReport } from "../../../shared/rpc-types";
 import { I18nProvider } from "../../lib/i18n";
 import { useQuotaStore } from "../../stores/quotas";
 import { useUiStore } from "../../stores/ui";
@@ -33,8 +33,8 @@ function limit(label: string, windowLabel: string, figures: Partial<UsageLimit>)
 	return { id: label, label, windowLabel, ...figures };
 }
 
-function report(provider: string, limits: UsageLimit[], account?: string): UsageReport {
-	return { provider, fetchedAt: 0, limits, account };
+function report(provider: string, limits: UsageLimit[], account?: string, credits?: UsageCredits): UsageReport {
+	return { provider, fetchedAt: 0, limits, account, ...(credits ? { credits } : {}) };
 }
 
 async function mount(reports: UsageReport[], enabled = true): Promise<void> {
@@ -150,5 +150,51 @@ describe("SidebarQuotas", () => {
 		await act(async () => button("Open Usage & quotas").click());
 		expect(useUiStore.getState().usageOpen).toBe(true);
 		expect(document.querySelector('[role="menu"]')).toBeNull();
+	});
+
+	it("surfaces subtle credit pills for overage paying and cap/blocked states without affecting included accounts", async () => {
+		await mount([
+			report("openai-codex", [limit("5h", "5 Hour", { usedFraction: 0.2 })], "included@example.com", {
+				balance: "20",
+				unit: "credits",
+				hasCredits: true,
+				funding: "included",
+			}),
+			report("openai-codex", [limit("5h", "5 Hour", { usedFraction: 1 })], "paying@example.com", {
+				balance: "18.50",
+				unit: "credits",
+				hasCredits: true,
+				funding: "credits",
+			}),
+			report("openai-codex", [limit("5h", "5 Hour", { usedFraction: 1 })], "capped@example.com", {
+				balance: "5.00",
+				unit: "credits",
+				hasCredits: true,
+				overageLimitReached: true,
+				funding: "blocked",
+			}),
+			report("openai-codex", [limit("5h", "5 Hour", { usedFraction: 1 })], "spend@example.com", {
+				balance: null,
+				unit: "credits",
+				spendCapReached: true,
+				funding: "blocked",
+			}),
+		]);
+
+		const [includedRow, payingRow, overageRow, spendRow] = rows();
+		expect(includedRow?.querySelector("[data-quota-credits]")).toBeNull();
+
+		const payingPill = payingRow?.querySelector("[data-quota-credits]");
+		expect(payingPill?.getAttribute("data-quota-credits")).toBe("warning");
+		expect(payingPill?.textContent).toBe("Paying from credits");
+		expect(payingRow?.getAttribute("title")).toContain("18.50 credits · Paying from credits");
+
+		const overagePill = overageRow?.querySelector("[data-quota-credits]");
+		expect(overagePill?.getAttribute("data-quota-credits")).toBe("error");
+		expect(overagePill?.textContent).toBe("Overage cap reached");
+
+		const spendPill = spendRow?.querySelector("[data-quota-credits]");
+		expect(spendPill?.getAttribute("data-quota-credits")).toBe("error");
+		expect(spendPill?.textContent).toBe("Spend cap reached");
 	});
 });

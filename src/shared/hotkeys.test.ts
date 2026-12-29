@@ -13,6 +13,8 @@ describe("nativeAccelerator", () => {
 		expect(nativeAccelerator("window.toggle", { "window.toggle": ["shift+o"] }, [], true)).toBe(
 			"CommandOrControl+Shift+O",
 		);
+		expect(nativeAccelerator("screenAsk.capture", undefined, undefined, true)).toBe("Alt+Shift+S");
+		expect(nativeAccelerator("screenAsk.capture", undefined, undefined, false)).toBe("Alt+Shift+S");
 	});
 
 	it("registers nothing for a shortcut the user turned off", () => {

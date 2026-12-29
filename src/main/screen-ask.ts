@@ -114,6 +114,9 @@ function ensureScreenAskWindow(bounds: Rectangle): BrowserWindow {
 		skipTaskbar: true,
 		alwaysOnTop: true,
 		show: false,
+		// macOS: panel windows float over fullscreen Spaces natively without triggering
+		// Electron's UIElement process-type transform (which hides the Dock icon).
+		...(process.platform === "darwin" ? { type: "panel" } : {}),
 		backgroundColor: "#00000000",
 		webPreferences: {
 			contextIsolation: true,
@@ -124,7 +127,9 @@ function ensureScreenAskWindow(bounds: Rectangle): BrowserWindow {
 		},
 	});
 
-	win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+	// Always pass `skipTransformProcessType: true` on macOS — omitting it calls
+	// TransformProcessType(kProcessTransformToUIElementApplication), removing omp from the Dock.
+	win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
 	win.setAlwaysOnTop(true, "screen-saver");
 
 	win.webContents.setWindowOpenHandler(({ url }) => {

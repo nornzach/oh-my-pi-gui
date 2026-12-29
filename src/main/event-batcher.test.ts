@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BotEvent } from "../shared/bot-protocol";
-import type { AgentSessionEvent } from "../shared/rpc-types";
-import { BotEventCoalescer, EventBatcher } from "./event-batcher";
+import type { AgentProgress, AgentSessionEvent, SubagentFrame } from "../shared/rpc-types";
+import { BotEventCoalescer, EventBatcher, SidecarFrameCoalescer } from "./event-batcher";
 
 afterEach(() => {
 	vi.useRealTimers();
@@ -214,6 +214,104 @@ describe("BotEventCoalescer", () => {
 			{ type: "message.delta", botId: "b1", runId: "r1", delta: "Refined answer.", replace: true },
 			{ type: "group.delta", groupId: "g1", botId: "b1", runId: "r2", delta: "New!", replace: true },
 		]);
+		coalescer.dispose();
+	});
+});
+
+function makeSubagentProgress(id: string, overrides: Partial<AgentProgress> = {}): AgentProgress {
+	return {
+		index: 0,
+		id,
+		agent: "explore",
+		agentSource: "bundled",
+		status: "running",
+		task: "Inspect files",
+		recentTools: [],
+		recentOutput: [],
+		toolCount: 0,
+		requests: 1,
+		tokens: 100,
+		cost: 0,
+		durationMs: 10,
+		...overrides,
+	};
+}
+
+describe("SidecarFrameCoalescer", () => {
+	it("preserves compactionBoundaries when omitted in newer subagent_progress frames and clears on explicit null", () => {
+		vi.useFakeTimers();
+		const subagentFrames: SubagentFrame[] = [];
+		const coalescer = new SidecarFrameCoalescer({
+			isBackgrounded: () => false,
+			onTerminalFrame: () => {},
+			onBtwFrame: () => {},
+			onSubagentFrame: frame => subagentFrames.push(frame),
+			onLiveFrame: () => {},
+		});
+
+		const initialBoundaries = { thresholdPercent: 80, speculationPercent: 65 };
+		coalescer.pushSubagent({
+			type: "subagent_progress",
+			payload: {
+				index: 0,
+				agent: "explore",
+				agentSource: "bundled",
+				task: "Inspect files",
+				compactionBoundaries: initialBoundaries,
+				progress: makeSubagentProgress("sub-1", { tokens: 100 }),
+			},
+		});
+		// Newer frame omits compactionBoundaries — must keep previous boundaries.
+		coalescer.pushSubagent({
+			type: "subagent_progress",
+			payload: {
+				index: 0,
+				agent: "explore",
+				agentSource: "bundled",
+				task: "Inspect files",
+				progress: makeSubagentProgress("sub-1", { tokens: 250 }),
+			},
+		});
+
+		vi.advanceTimersByTime(16);
+		expect(subagentFrames).toHaveLength(1);
+		expect(subagentFrames[0]?.type).toBe("subagent_progress");
+		if (subagentFrames[0]?.type === "subagent_progress") {
+			expect(subagentFrames[0].payload.compactionBoundaries).toEqual(initialBoundaries);
+			expect(subagentFrames[0].payload.progress.tokens).toBe(250);
+		}
+
+		// Explicit null clears previous boundaries within the same coalescing window.
+		coalescer.pushSubagent({
+			type: "subagent_progress",
+			payload: {
+				index: 0,
+				agent: "explore",
+				agentSource: "bundled",
+				task: "Inspect files",
+				compactionBoundaries: initialBoundaries,
+				progress: makeSubagentProgress("sub-1", { tokens: 300 }),
+			},
+		});
+		coalescer.pushSubagent({
+			type: "subagent_progress",
+			payload: {
+				index: 0,
+				agent: "explore",
+				agentSource: "bundled",
+				task: "Inspect files",
+				compactionBoundaries: null,
+				progress: makeSubagentProgress("sub-1", { tokens: 350 }),
+			},
+		});
+
+		vi.advanceTimersByTime(16);
+		expect(subagentFrames).toHaveLength(2);
+		if (subagentFrames[1]?.type === "subagent_progress") {
+			expect(subagentFrames[1].payload.compactionBoundaries).toBeNull();
+			expect(subagentFrames[1].payload.progress.tokens).toBe(350);
+		}
+
 		coalescer.dispose();
 	});
 });

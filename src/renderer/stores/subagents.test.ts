@@ -347,4 +347,100 @@ describe("subagents store refresh", () => {
 			expect(useSubagentsStore.getState().subagents).not.toBe(mapBefore);
 		}
 	});
+
+	it("preserves compactionBoundaries across progress frames, lifecycle frames, and roster polls", async () => {
+		const progressPayload = {
+			index: 1,
+			id: "sub-b",
+			agent: "scout",
+			agentSource: "bundled" as const,
+			status: "running" as const,
+			task: "scan",
+			recentTools: [],
+			recentOutput: [],
+			toolCount: 1,
+			requests: 1,
+			tokens: 500,
+			contextTokens: 50_000,
+			contextWindow: 200_000,
+			cost: 0.01,
+			durationMs: 1_000,
+		};
+		useSubagentsStore.getState().applyFrame({
+			type: "subagent_progress",
+			payload: {
+				index: 1,
+				agent: "scout",
+				agentSource: "bundled",
+				task: "scan",
+				progress: progressPayload,
+				compactionBoundaries: { thresholdPercent: 85, speculationPercent: 75 },
+			},
+		});
+		expect(useSubagentsStore.getState().subagents.get("sub-b")?.compactionBoundaries).toEqual({
+			thresholdPercent: 85,
+			speculationPercent: 75,
+		});
+
+		// A bare poll lacking compactionBoundaries keeps the frame-delivered value.
+		getSubagents.mockResolvedValueOnce(
+			ok([snap({ id: "sub-b", status: "running", lastUpdate: 1000, progress: progressPayload })]),
+		);
+		await useSubagentsStore.getState().refresh();
+		expect(useSubagentsStore.getState().subagents.get("sub-b")?.compactionBoundaries).toEqual({
+			thresholdPercent: 85,
+			speculationPercent: 75,
+		});
+
+		// Identical deserialized compactionBoundaries keeps reference identity.
+		const beforeSame = useSubagentsStore.getState().subagents;
+		getSubagents.mockResolvedValueOnce(
+			ok([
+				snap({
+					id: "sub-b",
+					status: "running",
+					lastUpdate: 1000,
+					progress: { ...progressPayload },
+					compactionBoundaries: { thresholdPercent: 85, speculationPercent: 75 },
+				}),
+			]),
+		);
+		await useSubagentsStore.getState().refresh();
+		expect(useSubagentsStore.getState().subagents).toBe(beforeSame);
+
+		// Explicit null from a progress frame clears boundaries cleanly.
+		useSubagentsStore.getState().applyFrame({
+			type: "subagent_progress",
+			payload: {
+				index: 1,
+				agent: "scout",
+				agentSource: "bundled",
+				task: "scan",
+				progress: progressPayload,
+				compactionBoundaries: null,
+			},
+		});
+		expect(useSubagentsStore.getState().subagents.get("sub-b")?.compactionBoundaries).toBeNull();
+
+		// A lifecycle frame keeps whatever compactionBoundaries the subagent already held.
+		useSubagentsStore.getState().applyFrame({
+			type: "subagent_progress",
+			payload: {
+				index: 1,
+				agent: "scout",
+				agentSource: "bundled",
+				task: "scan",
+				progress: progressPayload,
+				compactionBoundaries: { thresholdPercent: 80, speculationPercent: null },
+			},
+		});
+		useSubagentsStore.getState().applyFrame({
+			type: "subagent_lifecycle",
+			payload: { id: "sub-b", index: 1, agent: "scout", agentSource: "bundled", status: "completed" },
+		});
+		expect(useSubagentsStore.getState().subagents.get("sub-b")?.compactionBoundaries).toEqual({
+			thresholdPercent: 80,
+			speculationPercent: null,
+		});
+	});
 });

@@ -379,7 +379,7 @@ describe("MessageBubble user content", () => {
 		expect(html).not.toContain("katex");
 	});
 
-	it("renders user bubble prose at text-omp-lg and avoids duplicating assistant timestamps inside UsageRow", () => {
+	it("renders user bubble prose at text-omp-md and avoids duplicating assistant timestamps inside UsageRow", () => {
 		const userHtml = renderToStaticMarkup(
 			<I18nProvider>
 				<MessageBubble
@@ -391,7 +391,8 @@ describe("MessageBubble user content", () => {
 				/>
 			</I18nProvider>,
 		);
-		expect(userHtml).toContain("text-omp-lg");
+		expect(userHtml).toContain("text-omp-md");
+		expect(userHtml).not.toContain("text-omp-lg");
 		expect(userHtml).not.toContain("text-omp-xl");
 
 		const initialSettings = useSettingsStore.getInitialState();

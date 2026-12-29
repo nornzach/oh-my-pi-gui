@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import {
 	type ClipboardEvent,
+	type CSSProperties,
 	type DragEvent,
 	Fragment,
 	memo,
@@ -860,6 +861,7 @@ const GroupComposerInput = memo(function GroupComposerInput({
 	const workspaceActive = useBotWorkspaceActive();
 	const rpc = useTabRpc();
 	const activeTabId = useTabsStore(s => s.activeTabId);
+	const composerFontScale = useUiStore(s => s.composerFontScale);
 	const hostMode = useBotHostStore(s => s.hostMode);
 	const displayPrefs = useBotHostStore(s => s.displayPrefs);
 	const setDisplayPrefs = useBotHostStore(s => s.setDisplayPrefs);
@@ -1203,7 +1205,10 @@ const GroupComposerInput = memo(function GroupComposerInput({
 				/>
 			)}
 
-			<div className="omp-bot-composer flex flex-col">
+			<div
+				className="omp-bot-composer flex flex-col"
+				style={{ "--composer-font-scale": composerFontScale / 100 } as CSSProperties}
+			>
 				{dictation.view && (
 					<div className="px-2 pt-2">
 						<DictationStrip view={dictation.view} onDone={dictation.stop} onCancel={dictation.cancel} />
@@ -1398,7 +1403,7 @@ const GroupComposerInput = memo(function GroupComposerInput({
 							}
 						}}
 						className={cx(
-							"max-h-40 min-h-[36px] flex-1 resize-none bg-transparent py-[7px] pl-1 text-omp-md leading-[22px] text-(--omp-text) placeholder:text-(--omp-dim) [field-sizing:content] focus:outline-none",
+							"omp-bot-composer-text max-h-40 min-h-[36px] flex-1 resize-none bg-transparent py-[7px] pl-1 leading-[1.55] text-(--omp-text) placeholder:text-(--omp-dim) [field-sizing:content] focus:outline-none",
 						)}
 					/>
 					{canDictate && (

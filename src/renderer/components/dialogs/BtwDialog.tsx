@@ -259,7 +259,7 @@ export function BtwDialog() {
 					) : record && latest ? (
 						<div className="space-y-4">
 							<div className="flex flex-col items-end gap-1">
-								<div className="max-w-[85%] rounded-xl border border-[var(--omp-user-msg-border)] bg-[var(--omp-user-msg-bg)] px-3.5 py-3 text-omp-lg leading-[1.6] text-[var(--omp-text)]">
+								<div className="max-w-[85%] rounded-xl border border-[var(--omp-user-msg-border)] bg-[var(--omp-user-msg-bg)] px-3.5 py-3 text-omp-md leading-[1.6] text-[var(--omp-text)]">
 									{latest.images && latest.images.length > 0 ? (
 										<div className="mb-2 flex flex-wrap gap-1.5">
 											{latest.images.map((image, imgIdx) => (

@@ -1662,7 +1662,7 @@ function QueuedMessageBubble({ item, lane }: { item: RpcQueuedMessage; lane: Que
 					<div className="mb-0.5 text-omp-xs font-semibold text-[var(--omp-dim)]">
 						{t(lane === "steering" ? "pendingBubble.steering" : "pendingBubble.followUp")}
 					</div>
-					<div className="whitespace-pre-wrap break-words text-omp-lg leading-snug text-[var(--omp-muted)]">
+					<div className="whitespace-pre-wrap break-words text-omp-md leading-snug text-[var(--omp-muted)]">
 						{item.text || "…"}
 					</div>
 				</div>

@@ -1575,4 +1575,14 @@ export const RU_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Dark arrow with a light tip and a bright inner edge": "Тёмная стрелка со светлым остриём и яркой внутренней гранью",
 	"whiskers-latest": "whiskers-latest",
 	"whiskers-1.0.0": "whiskers-1.0.0",
+	Inception: "Inception",
+	"Inception shut down the Mercury API after 2026-12-28.": "Inception закрыла Mercury API после 2026-12-28.",
+	"Enabled when a native judge is available (default)":
+		"Включено, когда доступна нативная модель-судья (по умолчанию)",
+	"Always classify text-only stops in interactive TUI sessions":
+		"Всегда классифицировать остановки только с текстом в интерактивных TUI-сессиях",
+	"Images: any available vision model. Recordings: only the active model or one you configured.":
+		"Изображения: любая доступная модель со зрением. Записи: только текущая или настроенная вами модель.",
+	"Never send images or recordings to another model or provider.":
+		"Никогда не отправлять изображения или записи другой модели или провайдеру.",
 };

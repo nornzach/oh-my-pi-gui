@@ -11,6 +11,7 @@
 import { Check, ChevronRight, Layers, RotateCcw } from "lucide-react";
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import type { RpcSessionState } from "../../../shared/rpc-types";
 import { useCompactionConfig } from "../../hooks/use-compaction-config";
 import { useOverlayPresence } from "../../hooks/use-overlay-presence";
 import {
@@ -171,6 +172,7 @@ export function ContextStrategyBar() {
 	const ready = useSessionStore(state => state.status) === "ready";
 	const sessionId = useSessionStore(state => state.sessionId);
 	const contextUsage = useSessionStore(state => state.contextUsage);
+	const compactionBoundaries = useSessionStore(state => state.compactionBoundaries);
 	const openSettings = useUiStore(state => state.openSettings);
 	const { config, saving, overridden, write, resetOverrides } = useCompactionConfig();
 	const [open, setOpen] = useState(false);
@@ -221,7 +223,7 @@ export function ContextStrategyBar() {
 	const strategy = detectStrategy(config);
 	const recommended = recommendStrategy(profile);
 	const method = expectedMethod(config, profile);
-	const threshold = compactionThreshold(config, profile);
+	const threshold = compactionThreshold(config, profile, compactionBoundaries);
 	const modelName = model.name ?? model.id;
 	const methodName = t(`contextStrategy.method.${methodKey(method)}`);
 	const atText = threshold !== null ? t("contextStrategy.at", { tokens: formatTokens(threshold) }) : null;
@@ -234,7 +236,11 @@ export function ContextStrategyBar() {
 		const state = await rpc.getState();
 		if (session.getState().sessionId !== originSession) return;
 		if (state.success && state.data) {
-			settings.getState().setFromState(state.data as Parameters<SettingsStore["setFromState"]>[0]);
+			const wireState = state.data as RpcSessionState;
+			settings.getState().setFromState(wireState);
+			if (wireState.compactionBoundaries !== undefined) {
+				session.setState({ compactionBoundaries: wireState.compactionBoundaries });
+			}
 		}
 	};
 	const applyStrategy = async (id: StrategyId) => {
@@ -330,7 +336,10 @@ export function ContextStrategyBar() {
 					/>
 				)}
 			</button>
-			<ContextUsagePopover autoCompactAt={effectiveAutoCompaction ? threshold : null} />
+			<ContextUsagePopover
+				autoCompactAt={effectiveAutoCompaction ? threshold : null}
+				boundaries={effectiveAutoCompaction ? compactionBoundaries : null}
+			/>
 
 			{mounted &&
 				pos &&
@@ -389,7 +398,15 @@ export function ContextStrategyBar() {
 								format={value => `${value}%`}
 								autoLabel={t("contextStrategy.auto")}
 								disabled={saving}
-								onChange={value => void write([{ path: CONTEXT_SETTING_PATHS.thresholdPercent, value }])}
+								onChange={value => {
+									const session = sessionRuntimeStore<SessionStore>(tabId, "session") ?? useSessionStore;
+									const originSession = session.getState().sessionId;
+									void write([{ path: CONTEXT_SETTING_PATHS.thresholdPercent, value }]).then(ok => {
+										if (ok && session.getState().sessionId === originSession) {
+											void syncAutoCompactionState(originSession).catch(() => {});
+										}
+									});
+								}}
 							/>
 							<Segmented
 								label={t("contextStrategy.keepRecent")}

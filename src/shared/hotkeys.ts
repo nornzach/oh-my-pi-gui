@@ -36,10 +36,8 @@ export const NATIVE_CHORDS = [
 	{
 		id: "screenAsk.capture",
 		labelKey: "hotkeys.row.screenAsk",
-		chord: "⌥␣",
-		offMacChord: "⌥Q",
-		accelerator: "Alt+Space",
-		offMacAccelerator: "Alt+Q",
+		chord: "⌥⇧S",
+		accelerator: "Alt+Shift+S",
 	},
 	{ id: "session.new", labelKey: "hotkeys.row.newSession", chord: "⌘N", accelerator: "CmdOrCtrl+N" },
 	{ id: "session.exportHtml", labelKey: "hotkeys.row.exportHtml", chord: "⌘E", accelerator: "CmdOrCtrl+E" },

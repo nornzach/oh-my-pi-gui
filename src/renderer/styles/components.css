@@ -137,7 +137,7 @@
  * Markdown body typography — strong hierarchy, readable measure
  * ------------------------------------------------------------------------- */
 .markdown-body {
-	font-size: calc(var(--gui-font-size, 15px) * 15 / 15);
+	font-size: inherit;
 	line-height: 1.65;
 	color: var(--omp-text);
 	word-break: break-word;
@@ -706,7 +706,7 @@
 	gap: 12px;
 	margin-bottom: 7px;
 	color: var(--omp-dim);
-	font-size: calc(var(--gui-font-size, 15px) * 11 / 15);
+	font-size: var(--text-omp-xxs);
 	font-weight: 650;
 	letter-spacing: 0.02em;
 }
@@ -722,7 +722,7 @@
 		margin: 0;
 		overflow: hidden;
 		color: var(--omp-text);
-		font-size: calc(var(--gui-font-size, 15px) * 14 / 15);
+		font-size: var(--text-omp-md);
 		font-weight: 580;
 		line-height: 1.55;
 		-webkit-box-orient: vertical;
@@ -734,7 +734,7 @@
 	display: block;
 	margin-top: 8px;
 	color: var(--omp-muted);
-	font-size: calc(var(--gui-font-size, 15px) * 11 / 15);
+	font-size: var(--text-omp-xxs);
 }
 
 .omp-transcript-editorial .omp-transcript-row {
@@ -963,7 +963,7 @@
 }
 
 .omp-transcript-editorial .omp-tool-summary {
-	font-size: calc(var(--gui-font-size, 15px) * 12 / 15);
+	font-size: var(--text-omp-xs);
 	color: var(--omp-muted);
 }
 
@@ -984,7 +984,7 @@
 	background: color-mix(in srgb, var(--omp-text) 4.5%, transparent);
 	padding: 1px 6px;
 	text-align: right;
-	font-size: calc(var(--gui-font-size, 15px) * 11 / 15);
+	font-size: var(--text-omp-xxs);
 	color: var(--omp-dim);
 }
 
@@ -1268,7 +1268,7 @@
 	margin-top: 3px;
 	border-left: 2px solid color-mix(in srgb, var(--omp-border) 80%, transparent);
 	padding: 3px 0 6px 12px;
-	font-size: calc(var(--gui-font-size, 15px) * 13 / 15);
+	font-size: var(--text-omp-sm);
 	line-height: 1.58;
 }
 
@@ -1284,7 +1284,7 @@
 	border-radius: 5px;
 	background: color-mix(in srgb, var(--omp-text) 4.5%, transparent);
 	padding: 1px 6px;
-	font-size: calc(var(--gui-font-size, 15px) * 11 / 15);
+	font-size: var(--text-omp-xxs);
 	color: var(--omp-dim);
 }
 
@@ -1308,7 +1308,7 @@
 .omp-transcript-editorial .omp-assistant-turn .markdown-body,
 .omp-transcript-editorial .omp-assistant-turn .omp-streaming-tail,
 .omp-transcript-editorial .omp-streaming-turn > .markdown-body {
-	font-size: calc(var(--gui-font-size, 15px) * 15 / 15);
+	font-size: var(--text-omp-md);
 	line-height: var(--omp-reply-leading);
 	color: var(--omp-text);
 }
@@ -1332,7 +1332,7 @@
 
 /* Reasoning stays visually subordinate to the assistant response. */
 .omp-transcript-editorial .omp-thinking-body .markdown-body {
-	font-size: calc(var(--gui-font-size, 15px) * 13 / 15);
+	font-size: var(--text-omp-sm);
 	line-height: 1.55;
 	color: var(--omp-dim);
 }
@@ -1638,14 +1638,14 @@
 	box-shadow: var(--omp-shadow-md);
 }
 
-.omp-composer-text, .omp-composer-prediction {
-	font-size: calc(var(--text-omp-md) * var(--composer-font-scale));
+.omp-composer-text, .omp-composer-prediction, .omp-bot-composer-text {
+	font-size: calc(var(--text-omp-md) * var(--composer-font-scale, 1));
 }
 .omp-composer-text {
 	min-height: min(calc(var(--composer-rows) * 1lh), 40cqh);
 }
-.omp-composer-text::placeholder {
-	font-size: calc(var(--text-omp-xs) * var(--composer-font-scale));
+.omp-composer-text::placeholder, .omp-bot-composer-text::placeholder {
+	font-size: calc(var(--text-omp-xs) * var(--composer-font-scale, 1));
 }
 
 /* Dictation line: sits in the composer between the text and the toolbar while the
@@ -2288,7 +2288,7 @@
 
 /* Fade the assignment after three lines until expanded. */
 .omp-assignment-clamp {
-	max-height: calc(3 * 1.6 * var(--text-omp-lg));
+	max-height: calc(3 * 1.6 * var(--text-omp-md));
 	overflow: hidden;
 }
 
@@ -3261,7 +3261,7 @@
 
 .omp-session-sidebar .omp-session-model-badge {
 	padding: 0 5px;
-	font-size: calc(var(--gui-font-size, 15px) * 10 / 15);
+	font-size: var(--text-omp-xxs);
 	line-height: 1.35;
 }
 

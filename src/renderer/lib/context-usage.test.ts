@@ -4,8 +4,13 @@
  */
 
 import { describe, expect, it } from "vitest";
-import type { RpcContextUsageBreakdown } from "../../shared/rpc-types";
-import { contextSegments, contextUsageView } from "./context-usage";
+import type { ContextCategoryBreakdown, RpcContextUsageBreakdown } from "../../shared/rpc-types";
+import {
+	contextCategorySegments,
+	contextSegments,
+	contextUsageView,
+	isContextCategoryBreakdown,
+} from "./context-usage";
 
 const breakdown: RpcContextUsageBreakdown = {
 	anchored: true,
@@ -59,5 +64,68 @@ describe("contextSegments", () => {
 			"systemTools",
 			"systemPrompt",
 		]);
+	});
+});
+
+const richBreakdown: ContextCategoryBreakdown = {
+	contextWindow: 200_000,
+	usedTokens: 100_000,
+	autoCompactBufferTokens: 30_000,
+	freeTokens: 70_000,
+	thresholdTokens: 170_000,
+	categories: [
+		{ id: "system-prompt", label: "System Prompt", tokens: 4_000 },
+		{ id: "instruction-files", label: "Instruction Files", tokens: 2_000 },
+		{ id: "skills", label: "Skills", tokens: 0 },
+		{ id: "built-in-tools", label: "Built-in Tools", tokens: 10_000 },
+		{ id: "custom-tools", label: "Custom Tools", tokens: 0 },
+		{ id: "user-messages", label: "User / Developer Messages", tokens: 14_000 },
+		{ id: "assistant-messages", label: "Assistant Messages", tokens: 20_000 },
+		{ id: "assistant-thinking", label: "Assistant Thinking", tokens: 10_000 },
+		{ id: "tool-calls", label: "Tool Calls", tokens: 15_000 },
+		{ id: "tool-output", label: "Tool Output", tokens: 25_000 },
+	],
+};
+
+describe("contextCategorySegments and isContextCategoryBreakdown", () => {
+	it("omits zero-token categories in compact mode and appends buffer and free space", () => {
+		expect(contextCategorySegments(richBreakdown, { compact: true })).toEqual([
+			{ key: "system-prompt", tokens: 4_000 },
+			{ key: "instruction-files", tokens: 2_000 },
+			{ key: "built-in-tools", tokens: 10_000 },
+			{ key: "user-messages", tokens: 14_000 },
+			{ key: "assistant-messages", tokens: 20_000 },
+			{ key: "assistant-thinking", tokens: 10_000 },
+			{ key: "tool-calls", tokens: 15_000 },
+			{ key: "tool-output", tokens: 25_000 },
+			{ key: "buffer", tokens: 30_000 },
+			{ key: "free", tokens: 70_000 },
+		]);
+	});
+
+	it("keeps all 10 categories in full mode and omits zero buffer/free segments", () => {
+		const full = contextCategorySegments(
+			{ ...richBreakdown, autoCompactBufferTokens: 0, freeTokens: 100_000 },
+			{ compact: false },
+		);
+		expect(full.map(segment => segment.key)).toEqual([
+			"system-prompt",
+			"instruction-files",
+			"skills",
+			"built-in-tools",
+			"custom-tools",
+			"user-messages",
+			"assistant-messages",
+			"assistant-thinking",
+			"tool-calls",
+			"tool-output",
+			"free",
+		]);
+	});
+
+	it("validates 10-category payloads and rejects legacy get_context_report shapes", () => {
+		expect(isContextCategoryBreakdown(richBreakdown)).toBe(true);
+		expect(isContextCategoryBreakdown({ contextWindow: 200_000, model: "x", breakdown })).toBe(false);
+		expect(isContextCategoryBreakdown(null)).toBe(false);
 	});
 });

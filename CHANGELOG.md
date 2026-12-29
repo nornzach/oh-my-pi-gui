@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+## [1.12.1] - 2026-12-30
+
+### Added
+
+- **OMP Core `v19.8.16` Sync & GUI Feature Parity (`0b0ebd8c0d75804f5e238497e682531a4e7365cf`)**:
+  - **10-Category Context Breakdown & Authoritative Compaction Boundaries**: Wired Core's `get_context_breakdown` (10 categories: system prompt, instruction files, skills, built-in tools, custom tools, user/assistant messages, assistant thinking, tool calls, tool output, plus auto-compact buffer & free space, with seamless `get_context_report` fallback for unknown windows and older sidecars) and `compactionBoundaries` (authoritative auto-compact & background pre-summary tick markers) across `ContextBreakdown`, `ContextUsagePopover`, `ContextReportDialog`, `ContextStrategyBar`, `OverviewPanel`, `SessionInfoDialog`, and `AgentHubWindow` subagent progress bars.
+  - **New StepFun Providers & Claude OAuth Login Expiry Warnings**: Added `stepfun-cn`, `stepfun-plan`, and `stepfun-plan-cn` with dedicated `"SF"` brand marks in `ProvidersWindow`, and exposed OAuth grant expiry notices (`loginExpiry`, 3-day warning window + expired state) with a one-click **Renew login** action.
+  - **Codex Purchased Credits & `cacheReadMissing` Accuracy**: Forwarded `UsageReport.credits` over RPC to display credit balances and paying/overage/spend-cap/blocked pills in `UsageWindow` and `SidebarQuotas`; handled `Usage.cacheReadMissing` in `UsageRow` and `session-metrics` so unreported cache reads are never misrepresented as `0%` cache hits.
+  - **Quick Model Presets & Extension Hot-Reload**: Surfaced `modelPresets` from `get_state` for one-click preset chips in `ModelPicker` and read-only host preset visibility in `CollabDialog`; wired `/reload` and `reload_plugins` to Core's `session.reloadSources(true)` for real extension & standalone custom-tool hot-reload without duplicate refreshes.
+  - **Full 5-Locale Coverage**: Added all 64 new Core setting & option translations across `zh`, `ko`, `ru`, and `th` (`735/735` bundled settings covered) plus 27 new GUI locale keys (`6,524` keys synced across all 5 languages), hid inert TUI/Tern-only settings (`btw.ternActions`, `features.yieldToAsk`) in Electron Settings, and removed deprecated `aside.holdLatest`.
+
+### Changed
+
+- **Conflict-Free Default Screen Ask Shortcut**: Changed the default global Screen Ask shortcut from `Option+Space` (`Alt+Q` off macOS) to `⌥⇧S` (`Alt+Shift+S` across all platforms) to avoid conflicting with Spotlight, Raycast, input method switchers, and editor shortcuts.
+
+### Fixed
+
+- **macOS Dock Disappearance on Screen Ask / Quick Launcher**: Created Screen Ask and Quick Launcher overlay windows on macOS as `type: "panel"` and passed `skipTransformProcessType: true` to `setVisibleOnAllWorkspaces`, preventing Electron from switching `omp` into `UIElement` mode and hiding it from the macOS Dock and `⌘Tab`.
+- **Unified App Font Scale & `btw:frame` React Error #185 ([#153](https://github.com/nornzach/oh-my-pi-gui/issues/153))**:
+  - Keyed `InlineAsideDock`'s `foldOverrides` cleanup effect on a stable `asideIdsKey` so streaming `btw_aside_delta` bursts never trigger cascading React 19 `SyncLane` updates (`Minified React error #185`).
+  - Removed the conflicting `document.body.style.fontSize` override in `theme.ts`, harmonized `--text-omp-*` chrome-to-chat multipliers, unified main chat prose/user bubbles with Bot chat and composer (`--text-omp-md`), made `.markdown-body` inherit its container size, synced Bot/Group composers with `composerFontScale`, and replaced hardcoded pixel sizes in editor/extension dialogs.
+- **Keep Emoji Whole When Copying Long Transcripts ([#150](https://github.com/nornzach/oh-my-pi-gui/pull/150))**: Backed off `truncate()` by one UTF-16 code unit when a truncation boundary splits a surrogate pair so copied transcripts never end with broken emoji characters. Thanks [@monlex13](https://github.com/monlex13)!
+
 ## [1.12.0] - 2026-12-30
 
 ### Added

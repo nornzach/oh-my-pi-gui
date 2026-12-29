@@ -163,7 +163,7 @@ export function bindQuickLauncher(handler: () => void): void {
 	applyGlobalShortcuts();
 }
 
-/** Re-register the global Screen Ask shortcut under the saved prefs (defaults: Option+Space macOS, Alt+Q Win/Linux). */
+/** Re-register the global Screen Ask shortcut under the saved prefs (default: Option+Shift+S macOS, Alt+Shift+S Win/Linux). */
 export function applyScreenAsk(): IpcWindowToggleStatus {
 	return applyGlobalShortcuts().screenAsk;
 }

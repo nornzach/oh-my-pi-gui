@@ -13,6 +13,7 @@ export interface MessageUsage {
 	output: number;
 	cacheRead: number;
 	cacheWrite: number;
+	cacheReadMissing?: boolean;
 	costTotal: number | undefined;
 }
 
@@ -48,6 +49,7 @@ export function readUsage(message: UsageSource): MessageUsage | null {
 	const output = read("output");
 	const cacheRead = read("cacheRead");
 	const cacheWrite = read("cacheWrite");
+	const cacheReadMissing = record.cacheReadMissing === true;
 	let costTotal: number | undefined;
 	const cost = record.cost;
 	if (cost != null && typeof cost === "object") {
@@ -55,7 +57,7 @@ export function readUsage(message: UsageSource): MessageUsage | null {
 		if (typeof total === "number" && Number.isFinite(total) && total > 0) costTotal = total;
 	}
 	if (input + output + cacheRead + cacheWrite <= 0 && costTotal === undefined) return null;
-	return { input, output, cacheRead, cacheWrite, costTotal };
+	return { input, output, cacheRead, cacheWrite, ...(cacheReadMissing ? { cacheReadMissing: true } : {}), costTotal };
 }
 
 /** Output tok/s of a turn; null below the duration floor where the rate is nonsense. */
@@ -111,13 +113,22 @@ export function UsageRow({ message, hideTimestamp = false }: { message: UsageSou
 	const showInput = showItem("request.input");
 	const showOutput = showItem("request.output");
 	const showCache = showItem("request.cache") && usage.cacheRead > 0;
+	const showCacheUnreported = showItem("request.cache") && usage.cacheReadMissing === true && usage.cacheRead === 0;
 	const showCost = showItem("request.cost") && usage.costTotal !== undefined;
 	const showDuration = showItem("request.duration") && durationMs > 0;
 	const showTtft = showItem("request.ttft") && ttftMs > 0;
 	const showRate = showItem("request.rate") && tokPerSec > 0;
 	const showStamp = !hideTimestamp && showItem("request.stamp") && Boolean(timeText);
 	const hasAnyMetric =
-		showInput || showOutput || showCache || showCost || showDuration || showTtft || showRate || showStamp;
+		showInput ||
+		showOutput ||
+		showCache ||
+		showCacheUnreported ||
+		showCost ||
+		showDuration ||
+		showTtft ||
+		showRate ||
+		showStamp;
 	if (useGranularItems && !hasAnyMetric) return null;
 
 	return (
@@ -144,6 +155,11 @@ export function UsageRow({ message, hideTimestamp = false }: { message: UsageSou
 			{showCache && (
 				<span title={t("chat.usage.cachedTokens", { count: usage.cacheRead.toLocaleString() })}>
 					{t("chat.usage.cached", { tokens: formatTokens(usage.cacheRead) })}
+				</span>
+			)}
+			{showCacheUnreported && (
+				<span data-cache-unreported="" title={t("usage.cacheUnreported")}>
+					{t("usage.cacheUnreported")}
 				</span>
 			)}
 			{showCost && usage.costTotal !== undefined && (

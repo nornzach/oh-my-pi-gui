@@ -1,7 +1,7 @@
-import { Copy, ExternalLink, LogOut, Radio, Users } from "lucide-react";
+import { Copy, ExternalLink, Layers, LogOut, Radio, Users } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useStore } from "zustand";
-import type { RpcCollabState } from "../../../shared/rpc-types";
+import type { ModelPresetsState, RpcCollabState } from "../../../shared/rpc-types";
 import { hydrateSession, hydrateTabSession } from "../../hooks/use-rpc-events";
 import { describeError } from "../../lib/errors";
 import { copyText } from "../../lib/format";
@@ -11,15 +11,28 @@ import { type SessionStore, useSessionStore } from "../../stores/session";
 import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
-import { Button, Input, Modal, Spinner } from "../common";
+import { Badge, Button, Input, Modal, Spinner } from "../common";
 
 const EMPTY: RpcCollabState = { role: null, readOnly: false, participants: [] };
+
+function readCollabModelPresets(
+	collabState: RpcCollabState,
+	sessionPresets: ModelPresetsState | null | undefined,
+): ModelPresetsState | null {
+	const candidate =
+		"modelPresets" in collabState
+			? (collabState as RpcCollabState & { modelPresets?: ModelPresetsState | null }).modelPresets
+			: undefined;
+	const presets = candidate ?? sessionPresets ?? null;
+	return presets && Array.isArray(presets.names) && presets.names.length > 0 ? presets : null;
+}
 
 export function CollabDialog() {
 	const tabRpc = useTabRpc();
 	const originTabId = useRuntimeTabId();
 	const sessionStore = originTabId ? sessionRuntimeStore<SessionStore>(originTabId, "session") : null;
 	const sidecarReady = useStore(sessionStore ?? useSessionStore, state => state.status) === "ready";
+	const sessionModelPresets = useStore(sessionStore ?? useSessionStore, state => state.modelPresets);
 	const generation = useRef(0);
 	const mutation = useRef(0);
 	const busyRef = useRef(false);
@@ -156,6 +169,7 @@ export function CollabDialog() {
 		if (await copyText(value)) toast({ variant: "success", message: t("collab.copied") });
 		else toast({ variant: "error", message: t("collab.copyFailed") });
 	};
+	const hostPresets = readCollabModelPresets(state, sessionModelPresets);
 
 	return (
 		<Modal
@@ -223,6 +237,25 @@ export function CollabDialog() {
 							))}
 						</div>
 					</div>
+					{state.role === "guest" && hostPresets ? (
+						<div data-collab-presets="">
+							<div className="mb-2 flex items-center gap-2 text-omp-xs font-semibold text-(--omp-text)">
+								<Layers size={14} /> {t("collab.presetsLabel")}
+							</div>
+							<div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-(--omp-border-muted) px-3 py-2">
+								{hostPresets.names.map(name => {
+									const isActive = hostPresets.active === name;
+									return (
+										<span key={name} data-collab-preset={name} data-active={isActive ? "true" : undefined}>
+											<Badge variant={isActive ? "info" : "muted"} dot={isActive}>
+												{name}
+											</Badge>
+										</span>
+									);
+								})}
+							</div>
+						</div>
+					) : null}
 					{error ? <div className="text-omp-md text-(--omp-error)">{error}</div> : null}
 				</div>
 			) : (

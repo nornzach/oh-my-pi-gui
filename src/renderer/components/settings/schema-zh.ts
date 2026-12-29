@@ -97,6 +97,10 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		label: "交接文档生成时限",
 		description: "单位为秒，0 表示不限时。超时后自动压缩会尝试下一个方法。",
 	},
+	"compaction.snapcompactReminder": {
+		label: "SnapCompact 恢复提醒",
+		description: "执行 SnapCompact 后，提醒模型可在 history://current/archive 中搜索和读取早先的工具调用与输出。",
+	},
 	"find.timeoutMs": {
 		label: "查找时限",
 		description: "一次查找可用的毫秒数（1000 至 600000）。到期后返回已验证的结果。",
@@ -114,8 +118,9 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		description: "让助手访问 GitLab 项目、文件、议题、合并请求和 CI 流水线。",
 	},
 	"images.questionRouting": {
-		label: "图片问题的模型选择",
-		description: "自动模式可使用其他服务商的视觉模型；仅用当前模型时，不支持图片的模型将报错。",
+		label: "图片提问与录音转录路由",
+		description:
+			"指定由哪个模型回答 read 的 ?q= 图片提问并生成录音的 :transcript 转录。自动模式会按视觉角色、默认角色、当前模型、其他可用视觉模型（可能跨提供商）的顺序处理图片；录音则优先用当前模型，否则仅使用你为视觉或默认角色配置的模型。仅用当前模型时若不支持则直接失败。",
 	},
 	"codexResets.expirySalvage": {
 		label: "兑换即将过期的 Codex 重置额度",
@@ -801,6 +806,10 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		label: "检测意外停止",
 		description: "使用小模型检测助手声称要继续却没有调用工具就停止的情况；自动提示它继续。",
 	},
+	"features.yieldToAsk": {
+		label: "文本询问转交互表单",
+		description: "检测助手以纯文本结束回合来请求确认或选择的情况，并在标记回合完成前打开交互式询问表单。",
+	},
 
 	// ── context ─────────────────────────────────────────────────────────────
 	"workspace.additionalDirectories": {
@@ -1194,8 +1203,9 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 	"computer.maxWidth": { label: "截图宽度上限", description: "合成截图的最大宽度（像素）" },
 	"computer.maxHeight": { label: "截图高度上限", description: "合成截图的最大高度（像素）" },
 	"images.questionTimeoutMs": {
-		label: "图片提问超时",
-		description: "read 工具通过 ?q= 向视觉模型提问时的单次请求超时（毫秒）。提供商卡顿时快速失败；设为 0 禁用超时。",
+		label: "图片提问与转录超时",
+		description:
+			"read 工具执行 ?q= 图片提问与 :transcript 录音转录时的单次模型调用超时（毫秒）。提供商卡顿时快速返回超时错误，而不会一直阻塞到手动中止。设为 0 禁用超时。",
 	},
 	"checkpoint.enabled": { label: "检查点/回退", description: "启用 checkpoint 与 rewind 工具进行上下文检查点管理" },
 	"fetch.enabled": { label: "读取 URL", description: "允许 read 工具抓取并处理 URL" },
@@ -1297,6 +1307,15 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		label: "后台 CPU 采样",
 		description:
 			"代理运行期间，每隔一段随机时间对所有线程做 5–20 秒的 CPU 采样；守护进程会把 CPU 热点和事件循环卡顿汇总到 agent 目录下的 perf/perf.db",
+	},
+	"dev.perfPush.endpoint": {
+		label: "CPU 采样摘要推送端点",
+		description:
+			"开启后台 CPU 采样时，每 12 小时接收一次 CPU 采样摘要的完整 URL；还需同时配置摘要令牌。摘要仅包含 omp 自身的函数、线程与耗时，绝不包含你的项目、提示词或命令。",
+	},
+	"dev.perfPush.token": {
+		label: "CPU 采样摘要令牌",
+		description: "发送到 CPU 采样摘要端点的 Bearer 令牌。",
 	},
 	"dev.autoqaPush.endpoint": {
 		label: "自动 QA 推送端点",
@@ -2239,15 +2258,15 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		description:
 			"当 /btw 收到针对主会话的可执行请求、纠正或偏好时，在 <inject> 标签中提供起草好的引导提示，可点击发送或按 Alt+I（app.btw.inject）发送到主会话。",
 	},
+	"btw.ternActions": {
+		label: "/btw 与侧边回复的 Tern 操作",
+		description:
+			"在 Tern 中，允许 /btw 和侧边回复按你的要求打开新区块、标签页、会话和文件。它们绝不会在其中启动命令，也不会向区块输入内容、移动或关闭区块。",
+	},
 	steeringTarget: {
 		label: "引导目标",
 		description:
 			"代理工作时按 Enter 的行为：steer 将消息直接发给代理；aside 在当前运行的侧边对话中立即以代理口吻回复，仅将必须处理的请求转发为引导消息（快速连按两次 Enter 可直接发给代理）。",
-	},
-	"aside.holdLatest": {
-		label: "保留最新侧边回复",
-		description:
-			"在折叠、收到新侧边回复或代理回复前，将最新的侧边回复（引导目标为 aside）保持在对话底部；关闭后每条侧边回复留在发送位置。",
 	},
 	"task.agentSpotlightOverrides": {
 		label: "子代理 Spotlight 覆盖",
@@ -2613,8 +2632,8 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 		description: "回复长时间无进展时，等待多少秒后在其下方显示当前提供商请求状态（等待中、重试中或无数据返回）。",
 	},
 	"paste.autoFileThreshold": {
-		label: "大段粘贴自动存为文件阈值",
-		description: "超过该行数的粘贴将跳过大文本粘贴菜单，直接保存为 local:// 文件。设为 0 关闭自动保存。",
+		label: "大段粘贴优先存为文件",
+		description: "超过该行数的粘贴会在大段粘贴菜单中将「作为本地文件附加」置顶并默认选中。设为 0 保持常规顺序。",
 	},
 	thinkingTitles: {
 		label: "以思考标题替代摘要",

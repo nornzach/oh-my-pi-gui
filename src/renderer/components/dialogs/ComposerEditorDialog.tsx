@@ -102,7 +102,7 @@ export function ComposerEditorDialog() {
 					"&": {
 						backgroundColor: "var(--omp-code-bg)",
 						color: "var(--omp-text)",
-						fontSize: "13px",
+						fontSize: "var(--text-omp-sm)",
 						height: "100%",
 					},
 					"&.cm-focused": { outline: "none" },

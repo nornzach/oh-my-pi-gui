@@ -1,11 +1,11 @@
 import { parseHTML } from "linkedom";
-import { act } from "react";
+import { act, Profiler } from "react";
+import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { splitBtwInject, stripBtwInjectMarkup } from "../../../shared/rpc-types";
 import { I18nProvider } from "../../lib/i18n";
 import { useBtwStore } from "../../stores/btw";
-import { useSettingsStore } from "../../stores/settings";
 import { useUiStore } from "../../stores/ui";
 import { CustomMessageCard, isCustomMessageCardType } from "./CustomMessageCard";
 import { InlineAsideDock, splitAsideAnswer } from "./InlineAsideDock";
@@ -433,8 +433,7 @@ describe("InlineAsideDock & BtwToMainCard", () => {
 		delete (window as unknown as { omp?: unknown }).omp;
 	});
 
-	it("keeps finished cards expanded when aside.holdLatest is false and reconciles delivery on btw_record", async () => {
-		useSettingsStore.setState({ asideHoldLatest: false });
+	it("auto-folds earlier settled cards, offers Retry steer only on the latest card per recordId, and reconciles delivery on btw_record", async () => {
 		useBtwStore.getState().applyFrame({
 			type: "btw_aside",
 			aside: {
@@ -471,10 +470,16 @@ describe("InlineAsideDock & BtwToMainCard", () => {
 
 		const firstCard = document.body.querySelector('[data-aside-id="aside-keep-1"]');
 		const secondCard = document.body.querySelector('[data-aside-id="aside-keep-2"]');
-		expect(firstCard?.getAttribute("data-aside-folded")).toBeNull();
+		expect(firstCard?.getAttribute("data-aside-folded")).toBe("true");
 		expect(secondCard?.getAttribute("data-aside-folded")).toBeNull();
+		// Expand the earlier card to confirm only the latest card sharing recordId offers Retry steer.
+		const expandBtn = firstCard?.querySelector('button[aria-expanded="false"]') ?? null;
+		expect(expandBtn).toBeTruthy();
+		await act(async () => {
+			reactProps(expandBtn).onClick?.();
+		});
+		expect(firstCard?.getAttribute("data-aside-folded")).toBeNull();
 		expect(firstCard?.textContent).toContain("First body visible");
-		// Only the latest card sharing recordId offers Retry steer.
 		expect(firstCard?.textContent).not.toContain("Retry steer");
 		expect(secondCard?.textContent).toContain("Retry steer");
 
@@ -497,6 +502,82 @@ describe("InlineAsideDock & BtwToMainCard", () => {
 		});
 		expect(secondCard?.getAttribute("data-aside-passed")).toBe("true");
 		expect(secondCard?.textContent).not.toContain("Retry steer");
-		useSettingsStore.getState().reset();
+	});
+
+	it("handles 100 consecutive streaming btw_aside_delta frames without re-triggering fold pruning or React #185, and prunes removed IDs", async () => {
+		useBtwStore.getState().applyFrame({
+			type: "btw_aside",
+			aside: { id: "aside-older", question: "Older", answer: "Older answer", status: "complete" },
+		});
+		useBtwStore.getState().applyFrame({
+			type: "btw_aside",
+			aside: { id: "aside-live", question: "Streaming", answer: "Start", status: "running" },
+		});
+
+		let commitCount = 0;
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			root?.render(
+				<I18nProvider>
+					<Profiler
+						id="inline-aside-dock"
+						onRender={() => {
+							commitCount++;
+						}}
+					>
+						<InlineAsideDock />
+					</Profiler>
+				</I18nProvider>,
+			);
+		});
+
+		// Manually expand the older completed aside so `foldOverrides` is non-empty.
+		const older = document.body.querySelector('[data-aside-id="aside-older"]');
+		expect(older?.getAttribute("data-aside-folded")).toBe("true");
+		const expandBtn = older?.querySelector('button[aria-label="Expand aside"]') ?? null;
+		expect(expandBtn).toBeTruthy();
+		await act(async () => {
+			reactProps(expandBtn).onClick?.();
+		});
+		expect(older?.getAttribute("data-aside-folded")).toBeNull();
+
+		// Stream 100 consecutive deltas via synchronous SyncLane flushes with unchanged aside IDs:
+		// each delta must commit exactly once (never re-triggering `setFoldOverrides` or tripping #185).
+		commitCount = 0;
+		for (let i = 0; i < 100; i++) {
+			await act(async () => {
+				flushSync(() => {
+					useBtwStore.getState().applyFrame({ type: "btw_aside_delta", asideId: "aside-live", delta: ` ${i}` });
+				});
+			});
+		}
+		expect(commitCount).toBe(100);
+		const liveText = document.body.querySelector('[data-aside-id="aside-live"]')?.textContent ?? "";
+		expect(liveText).toContain("Start 0");
+		expect(liveText).toContain("99");
+		expect(
+			document.body.querySelector('[data-aside-id="aside-older"]')?.getAttribute("data-aside-folded"),
+		).toBeNull();
+
+		// Clearing settled asides removes "aside-older" and prunes its fold override, so
+		// re-adding the same ID as an older completed card restores default auto-folding.
+		await act(async () => {
+			useBtwStore.getState().clearSettledAsides();
+		});
+		expect(document.body.querySelector('[data-aside-id="aside-older"]')).toBeNull();
+
+		await act(async () => {
+			useBtwStore.getState().applyFrame({
+				type: "btw_aside",
+				aside: { id: "aside-older", question: "Older again", answer: "Body", status: "complete" },
+			});
+			useBtwStore.getState().applyFrame({
+				type: "btw_aside",
+				aside: { id: "aside-newest", question: "Newest", answer: "Latest body", status: "complete" },
+			});
+		});
+		expect(document.body.querySelector('[data-aside-id="aside-older"]')?.getAttribute("data-aside-folded")).toBe(
+			"true",
+		);
 	});
 });

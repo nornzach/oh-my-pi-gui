@@ -12,7 +12,13 @@ import { useAutoCompactAt } from "../../hooks/use-compaction-config";
 import { useContextReport } from "../../hooks/use-context-report";
 import { useGitStatus } from "../../hooks/use-git-status";
 import { useWorkingTreeChanges } from "../../hooks/use-working-tree-changes";
-import { contextSegments, contextUsageView, formatContextUsage } from "../../lib/context-usage";
+import { boundaryThresholdTokens } from "../../lib/context-strategy";
+import {
+	contextCategorySegments,
+	contextSegments,
+	contextUsageView,
+	formatContextUsage,
+} from "../../lib/context-usage";
 import { describeError } from "../../lib/errors";
 import { basename, cx, dirname, shortenPath } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -90,10 +96,16 @@ function Row({ label, value, title }: { label: string; value: ReactNode; title?:
 function ContextCard() {
 	const t = useT();
 	const openContextReport = useUiStore(state => state.openContextReport);
-	const { contextUsage, breakdown, loading, error, retry } = useContextReport(true);
-	const view = contextUsageView(contextUsage, breakdown);
+	const compactionBoundaries = useSessionStore(state => state.compactionBoundaries);
+	const { contextUsage, breakdown, report, loading, error, retry } = useContextReport(true);
+	const view = contextUsageView(contextUsage, breakdown ?? report?.breakdown);
 	const autoCompactAt = useAutoCompactAt(view.contextWindow);
-	const segments = breakdown ? contextSegments(breakdown, view, autoCompactAt) : [];
+	const effectiveAutoCompactAt = boundaryThresholdTokens(compactionBoundaries, view.contextWindow) ?? autoCompactAt;
+	const segments = breakdown
+		? contextCategorySegments(breakdown, { compact: true })
+		: report?.breakdown
+			? contextSegments(report.breakdown, view, effectiveAutoCompactAt)
+			: [];
 
 	return (
 		<Card
@@ -111,7 +123,7 @@ function ContextCard() {
 						</span>
 						<span className="shrink-0 font-mono tabular-nums text-(--omp-dim)">{formatContextUsage(view)}</span>
 					</div>
-					<ContextBreakdown approximate segments={segments} view={view} />
+					<ContextBreakdown approximate boundaries={compactionBoundaries} segments={segments} view={view} />
 					{loading && segments.length === 0 ? (
 						<div className="mt-2 flex items-center gap-2 text-omp-md text-(--omp-dim)">
 							<Spinner size="sm" /> {t("contextUsage.loading")}

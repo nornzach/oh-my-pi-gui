@@ -31,8 +31,7 @@ function truncate(text: string, limit: number): string {
 	if (text.length <= limit) return text;
 	const before = text.charCodeAt(limit - 1);
 	const after = text.charCodeAt(limit);
-	const end =
-		before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff ? limit - 1 : limit;
+	const end = before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff ? limit - 1 : limit;
 	return `${text.slice(0, end)}… [truncated ${text.length - end} chars]`;
 }
 

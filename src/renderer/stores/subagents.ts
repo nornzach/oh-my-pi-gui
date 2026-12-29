@@ -1,5 +1,11 @@
 import { createStore } from "zustand/vanilla";
-import type { AgentProgress, SubagentFrame, SubagentSnapshot, SubagentSubscriptionLevel } from "../../shared/rpc-types";
+import type {
+	AgentProgress,
+	CompactionBoundaries,
+	SubagentFrame,
+	SubagentSnapshot,
+	SubagentSubscriptionLevel,
+} from "../../shared/rpc-types";
 import { describeError } from "../lib/errors";
 import { activeTabCommand, createScopedStoreHook, type TabCommand } from "./session-runtime-context";
 
@@ -70,7 +76,18 @@ function mergeFetchedSnapshot(fresh: SubagentNode, prev: SubagentNode): Subagent
 		progress: fresh.progress ?? prev.progress,
 		sessionFile: fresh.sessionFile ?? prev.sessionFile,
 		spawnedAt: fresh.spawnedAt ?? prev.spawnedAt,
+		compactionBoundaries:
+			fresh.compactionBoundaries !== undefined ? fresh.compactionBoundaries : prev.compactionBoundaries,
 	};
+}
+
+function compactionBoundariesEqual(
+	a: CompactionBoundaries | null | undefined,
+	b: CompactionBoundaries | null | undefined,
+): boolean {
+	if (a === b) return true;
+	if (!a || !b) return false;
+	return a.thresholdPercent === b.thresholdPercent && a.speculationPercent === b.speculationPercent;
 }
 
 function recentToolEqual(
@@ -170,6 +187,7 @@ function snapshotShallowEqual(a: SubagentNode, b: SubagentNode): boolean {
 		a.parentToolCallId === b.parentToolCallId &&
 		a.parentSubagentId === b.parentSubagentId &&
 		a.kind === b.kind &&
+		compactionBoundariesEqual(a.compactionBoundaries, b.compactionBoundaries) &&
 		progressShallowEqual(a.progress, b.progress)
 	);
 }
@@ -206,6 +224,7 @@ export const createSubagentsStore = (command: TabCommand = activeTabCommand) => 
 						parentToolCallId: p.parentToolCallId ?? existing?.parentToolCallId,
 						parentSubagentId: p.parentSubagentId ?? existing?.parentSubagentId,
 						progress: existing?.progress,
+						compactionBoundaries: existing?.compactionBoundaries,
 						kind: existing?.kind ?? "sub",
 					});
 					break;
@@ -234,6 +253,10 @@ export const createSubagentsStore = (command: TabCommand = activeTabCommand) => 
 						parentSubagentId: frame.payload.parentSubagentId ?? existing?.parentSubagentId,
 						kind: existing?.kind ?? "sub",
 						progress,
+						compactionBoundaries:
+							frame.payload.compactionBoundaries !== undefined
+								? frame.payload.compactionBoundaries
+								: existing?.compactionBoundaries,
 					});
 					break;
 				}

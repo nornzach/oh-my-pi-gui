@@ -42,6 +42,11 @@ const electronMocks = vi.hoisted(() => {
 		bounds: { x: number; y: number; width: number; height: number };
 		visible: boolean;
 		destroyed: boolean;
+		windowType: string | undefined;
+		visibleOnAllWorkspacesCalls: Array<{
+			visible: boolean;
+			options?: { visibleOnFullScreen?: boolean; skipTransformProcessType?: boolean };
+		}>;
 		sentEvents: Array<{ channel: string; args: unknown[] }>;
 		emit: (event: string, ...args: unknown[]) => boolean;
 		isVisible: () => boolean;
@@ -254,6 +259,11 @@ vi.mock("electron", () => {
 		bounds = { x: 0, y: 0, width: 1280, height: 800 };
 		visible = false;
 		destroyed = false;
+		readonly windowType: string | undefined;
+		readonly visibleOnAllWorkspacesCalls: Array<{
+			visible: boolean;
+			options?: { visibleOnFullScreen?: boolean; skipTransformProcessType?: boolean };
+		}> = [];
 		readonly sentEvents: Array<{ channel: string; args: unknown[] }> = [];
 		readonly contentView = {
 			addChildView: () => {},
@@ -270,8 +280,9 @@ vi.mock("electron", () => {
 			},
 		};
 
-		constructor(opts?: { x?: number; y?: number; width?: number; height?: number; show?: boolean }) {
+		constructor(opts?: { x?: number; y?: number; width?: number; height?: number; show?: boolean; type?: string }) {
 			super();
+			this.windowType = opts?.type;
 			this.bounds = {
 				x: opts?.x ?? 0,
 				y: opts?.y ?? 0,
@@ -297,11 +308,17 @@ vi.mock("electron", () => {
 		getBackgroundColor(): string {
 			return "#ffffff";
 		}
+		setBackgroundColor(): void {}
 		setResizable(): void {}
 		setBounds(next: { x: number; y: number; width: number; height: number }): void {
 			this.bounds = { ...next };
 		}
-		setVisibleOnAllWorkspaces(): void {}
+		setVisibleOnAllWorkspaces(
+			visible: boolean,
+			options?: { visibleOnFullScreen?: boolean; skipTransformProcessType?: boolean },
+		): void {
+			this.visibleOnAllWorkspacesCalls.push({ visible, options });
+		}
 		setAlwaysOnTop(): void {}
 		show(): void {
 			this.visible = true;
@@ -330,6 +347,7 @@ vi.mock("electron", () => {
 		WebContentsView: MockWebContentsView,
 		clipboard: { writeText: vi.fn() },
 		Menu: { buildFromTemplate: () => ({ popup: vi.fn() }) },
+		nativeTheme: { shouldUseDarkColors: false },
 		shell: { openExternal: vi.fn(async () => {}) },
 		webContents: { getFocusedWebContents: () => null },
 		session: {
@@ -379,6 +397,7 @@ import { type BrowserExternalSidecar, BrowserHost } from "./browser-host";
 import { LocalBotMcpHttpServer } from "./local-bot/mcp-http";
 import { LocalBotRuntime, type LocalBotSidecar } from "./local-bot/runtime";
 import { LocalBotStore } from "./local-bot/store";
+import { destroyQuickLauncher, toggleQuickLauncher } from "./quick-launcher";
 import { destroyScreenAsk, dismissScreenAsk, hideScreenAskForBlur, openScreenAsk } from "./screen-ask";
 
 function rawHttpPost(
@@ -1675,11 +1694,35 @@ describe("M5 Screen Ask: non-macOS compact fallback on empty thumbnail & non-des
 
 	afterEach(() => {
 		destroyScreenAsk();
+		destroyQuickLauncher();
 		electronMocks.reset();
 		if (originalPlatformDescriptor) {
 			Object.defineProperty(process, "platform", originalPlatformDescriptor);
 		}
 		vi.restoreAllMocks();
+	});
+
+	it("preserves macOS Dock visibility by creating panel overlays with skipTransformProcessType: true for Screen Ask and Quick Launcher", async () => {
+		Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+		electronMocks.setDesktopSources([
+			{
+				display_id: "1",
+				thumbnail: { isEmpty: () => false, toDataURL: () => "data:image/png;base64,AAAA" },
+			},
+		]);
+
+		await openScreenAsk();
+		toggleQuickLauncher();
+		expect(electronMocks.createdWindows).toHaveLength(2);
+		for (const win of electronMocks.createdWindows) {
+			expect(win.windowType).toBe("panel");
+			expect(win.visibleOnAllWorkspacesCalls).toEqual([
+				{
+					visible: true,
+					options: { visibleOnFullScreen: true, skipTransformProcessType: true },
+				},
+			]);
+		}
 	});
 
 	it("opens compactCentered (440x220) on non-macOS when thumbnail.isEmpty() instead of full-screen", async () => {

@@ -238,6 +238,80 @@ describe("ProviderRow", () => {
 		expect(html).toContain("disabled");
 		expect(html).toContain('title="providers.notConnected"');
 	});
+
+	it("renders distinct accented SF brand marks for all StepFun provider variants", () => {
+		for (const id of ["stepfun", "stepfun-cn", "stepfun-plan", "stepfun-plan-cn"]) {
+			const html = renderToStaticMarkup(
+				<ProviderRow
+					busy={false}
+					customConfigs={[]}
+					onApiKey={noop}
+					onEdit={noop}
+					onLogin={noop}
+					onLogout={noop}
+					provider={{ ...provider(id, true, false), name: `StepFun (${id})` }}
+					t={t}
+				/>,
+			);
+			expect(html).toContain(">SF</span>");
+			expect(html).toContain("color:#2563eb");
+			expect(html).not.toContain(">ST</span>");
+		}
+	});
+
+	it("renders login expiry warning pill and Renew button only when expired or within 3 days", () => {
+		const renderWithExpiry = (loginExpiry: ProviderInfo["loginExpiry"]) =>
+			renderToStaticMarkup(
+				<ProviderRow
+					busy={false}
+					customConfigs={[]}
+					onApiKey={noop}
+					onEdit={noop}
+					onLogin={noop}
+					onLogout={noop}
+					provider={{
+						...provider("anthropic", true, true),
+						authKind: "oauth",
+						loginExpiry,
+					}}
+					t={(key, params) => translate(key, params)}
+				/>,
+			);
+
+		const soonHtml = renderWithExpiry({
+			endsAtMs: Date.now() + 51 * 3_600_000,
+			remainingMs: 51 * 3_600_000,
+			daysLeft: 3,
+			tokenBound: false,
+			stated: true,
+			loginId: "anthropic",
+		});
+		expect(soonHtml).toContain("Expires in 2d 3h");
+		expect(soonHtml).toContain("Renew login");
+
+		const expiredHtml = renderWithExpiry({
+			endsAtMs: Date.now() - 60_000,
+			remainingMs: 0,
+			daysLeft: 0,
+			tokenBound: false,
+			stated: true,
+			loginId: "anthropic",
+		});
+		expect(expiredHtml).toContain("Login expired");
+		expect(expiredHtml).toContain("Renew login");
+
+		const farHtml = renderWithExpiry({
+			endsAtMs: Date.now() + 10 * 24 * 3_600_000,
+			remainingMs: 10 * 24 * 3_600_000,
+			daysLeft: 10,
+			tokenBound: false,
+			stated: true,
+			loginId: "anthropic",
+		});
+		expect(farHtml).not.toContain("Expires in");
+		expect(farHtml).not.toContain("Login expired");
+		expect(farHtml).not.toContain("Renew login");
+	});
 });
 
 // ---------------------------------------------------------------------------
@@ -736,5 +810,41 @@ describe("ProvidersWindow", () => {
 			button => (button.textContent ?? "").trim() === translate("providers.logout"),
 		);
 		expect(logoutButtons).toHaveLength(1);
+	});
+
+	it("triggers OAuth login with loginExpiry.loginId (or provider.id) when Renew login is clicked", async () => {
+		const expiring = row("anthropic", {
+			name: "Anthropic (Claude)",
+			authenticated: true,
+			authKind: "oauth",
+			loginAvailable: true,
+			loginExpiry: {
+				endsAtMs: Date.now() + 36 * 3_600_000,
+				remainingMs: 36 * 3_600_000,
+				daysLeft: 2,
+				tokenBound: false,
+				stated: true,
+				loginId: "anthropic-claude",
+			},
+		});
+		getProviders.mockResolvedValue(providersResponse(snapshot([expiring], { generation: 4 })));
+		useSessionStore.setState({ status: "ready" });
+		useUiStore.getState().openProviders();
+		await mountWindow();
+
+		expect(text()).toContain(translate("providers.loginExpiry.soon", { time: "1d 12h" }));
+		const renewButton = buttonWithLabel(translate("providers.loginExpiry.renew"));
+		expect(renewButton).toBeDefined();
+
+		await act(async () => {
+			renewButton?.click();
+		});
+
+		expect(login).toHaveBeenCalledWith("anthropic-claude");
+		const toastMessages = useToastStore
+			.getState()
+			.toasts.map(entry => entry.message)
+			.join("\n");
+		expect(toastMessages).toContain("Anthropic (Claude)");
 	});
 });

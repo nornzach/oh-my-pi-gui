@@ -78,6 +78,7 @@ let setModelMock: Mock;
 let setModelRoleMock: Mock;
 let getModelRolesMock: Mock;
 let getModelPickerMock: Mock;
+let applyModelPresetMock: Mock;
 
 function reactProps(element: Element | null): Record<string, ((event: object) => unknown) | undefined> {
 	const record = element as unknown as Record<string, unknown>;
@@ -133,6 +134,15 @@ beforeEach(() => {
 		command: "get_model_picker",
 		data: query?.startsWith("@") ? PICKER_ROLES : PICKER_BROWSE,
 	}));
+	applyModelPresetMock = vi.fn(async (name: string) => ({
+		success: true,
+		command: "apply_model_preset",
+		data: {
+			kind: "switched",
+			message: `Switched to preset ${name}`,
+			activeModelPreset: { name, hasUnsavedEdits: false, exists: true },
+		},
+	}));
 	(window as unknown as { omp: unknown }).omp = {
 		rpc: {
 			getLoginProviders: vi.fn(async () => ({
@@ -144,6 +154,7 @@ beforeEach(() => {
 			getModelRoles: getModelRolesMock,
 			setModel: setModelMock,
 			setModelRole: setModelRoleMock,
+			applyModelPreset: applyModelPresetMock,
 			setFastMode: vi.fn(async () => ({ success: true, command: "set_fast_mode" })),
 			setSlowMode: vi.fn(async () => ({ success: true, command: "set_slow_mode" })),
 			compact: vi.fn(async () => ({ success: true, command: "compact" })),
@@ -168,7 +179,7 @@ beforeEach(() => {
 			generation: 1,
 		})),
 	});
-	useSessionStore.setState({ status: "ready", contextUsage: null, collab: null });
+	useSessionStore.setState({ status: "ready", contextUsage: null, collab: null, modelPresets: null });
 	useUiStore.setState({ modelPickerOpen: true });
 	container = document.createElement("div") as unknown as HTMLElement;
 	document.body.appendChild(container);
@@ -630,6 +641,54 @@ describe("ModelPicker", () => {
 		});
 		const browseCallsAfterPush = getModelPickerMock.mock.calls.filter(call => call[0] === "");
 		expect(browseCallsAfterPush).toHaveLength(2);
+	});
+
+	it("renders model preset chips when session modelPresets are populated and applies a preset on click", async () => {
+		useSessionStore.setState({
+			status: "ready",
+			contextUsage: null,
+			collab: null,
+			modelPresets: { names: ["coding", "fast"], active: "coding" },
+		});
+		await mountPicker();
+
+		const bar = document.body.querySelector("[data-model-presets-bar]");
+		expect(bar).not.toBeNull();
+		expect(bar?.textContent).toContain("Model presets");
+
+		const codingChip = document.body.querySelector('button[data-model-preset="coding"]') as HTMLButtonElement | null;
+		const fastChip = document.body.querySelector('button[data-model-preset="fast"]') as HTMLButtonElement | null;
+		expect(codingChip?.getAttribute("aria-pressed")).toBe("true");
+		expect(fastChip?.getAttribute("aria-pressed")).toBe("false");
+
+		await act(async () => {
+			reactProps(fastChip).onClick?.({});
+		});
+
+		expect(applyModelPresetMock).toHaveBeenCalledWith("fast");
+		expect(useSessionStore.getState().modelPresets?.active).toBe("fast");
+		expect(useUiStore.getState().modelPickerOpen).toBe(false);
+	});
+
+	it("omits model preset chips when empty and disables them for collab guests", async () => {
+		useSessionStore.setState({
+			status: "ready",
+			contextUsage: null,
+			collab: null,
+			modelPresets: { names: [], active: null },
+		});
+		await mountPicker();
+		expect(document.body.querySelector("[data-model-presets-bar]")).toBeNull();
+
+		await act(async () => {
+			useSessionStore.setState({
+				collab: { role: "guest", readOnly: false, participants: [] },
+				modelPresets: { names: ["coding"], active: "coding" },
+			});
+		});
+		const guestChip = document.body.querySelector('button[data-model-preset="coding"]') as HTMLButtonElement | null;
+		expect(guestChip).not.toBeNull();
+		expect(guestChip?.disabled).toBe(true);
 	});
 });
 

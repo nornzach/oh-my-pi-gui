@@ -31,7 +31,7 @@
  */
 
 import { chordFromEvent, type KeyEventLike, parseChord, serializeChord } from "../../shared/chord";
-import { NATIVE_CHORDS } from "../../shared/hotkeys";
+import { NATIVE_CHORDS, type NativeChord } from "../../shared/hotkeys";
 import { isImeKeyEvent } from "./ime";
 
 export * from "../../shared/chord";
@@ -346,13 +346,13 @@ export const SHORTCUT_ENTRIES: readonly ShortcutEntry[] = [
 		),
 	),
 	...NATIVE_CHORDS.map(
-		(entry): ShortcutEntry => ({
+		(entry: NativeChord): ShortcutEntry => ({
 			id: entry.id,
 			labelKey: entry.labelKey,
 			kind: "native",
 			group: "native",
 			defaults: [entry.chord],
-			...("offMacChord" in entry && entry.offMacChord ? { offMacDefaults: [entry.offMacChord] } : {}),
+			...(entry.offMacChord ? { offMacDefaults: [entry.offMacChord] } : {}),
 		}),
 	),
 ];

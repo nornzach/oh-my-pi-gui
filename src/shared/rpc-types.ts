@@ -198,6 +198,7 @@ export type RpcCommand =
 
 	// Session reports (structured TUI /context /share /jobs parity; /tools rides get_active_tools)
 	| { id?: string; type: "get_context_report" }
+	| { id?: string; type: "get_context_breakdown" }
 	| { id?: string; type: "get_active_tools" }
 	| { id?: string; type: "preview_share_session" }
 	| { id?: string; type: "share_session"; snapshotId?: string }
@@ -498,6 +499,38 @@ export interface RpcContextReportResult {
 	model: string;
 }
 
+export type ContextCategory =
+	| "system-prompt"
+	| "instruction-files"
+	| "skills"
+	| "built-in-tools"
+	| "custom-tools"
+	| "user-messages"
+	| "assistant-messages"
+	| "assistant-thinking"
+	| "tool-calls"
+	| "tool-output";
+
+export interface ContextCategoryUsage {
+	id: ContextCategory;
+	label: string;
+	tokens: number;
+}
+
+/** Context usage by the categories of the `/context` panel (`get_context_breakdown`). */
+export interface ContextCategoryBreakdown {
+	contextWindow: number;
+	usedTokens: number;
+	/** Tokens kept free above the configured compaction threshold. */
+	autoCompactBufferTokens: number;
+	/** What is left of the window after the used tokens and the buffer. */
+	freeTokens: number;
+	/** Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`. */
+	categories: ContextCategoryUsage[];
+	/** The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model, or notes-based rollover. */
+	thresholdTokens?: number;
+}
+
 /** share_session result. `truncated` rides only when content was trimmed to fit the share budget. */
 export interface RpcShareSessionPreview {
 	/** The local preview already reflects upload size limits. */
@@ -655,7 +688,10 @@ export interface RpcJobsResult {
 	tree?: RpcJobTreeRow[];
 }
 
-export type RpcResponse = RpcResponseSuccess | RpcResponseError;
+export type RpcResponse =
+	| RpcResponseSuccess
+	| { id?: string; type: "response"; command: "get_context_breakdown"; success: true; data: ContextCategoryBreakdown }
+	| RpcResponseError;
 
 export type RpcDebugAction =
 	| "launch"
@@ -1815,6 +1851,20 @@ export interface ContextUsage {
 	percent: number;
 }
 
+/** Automatic compaction positions, in percent (0-100) of the context window. */
+export interface CompactionBoundaries {
+	/** Where automatic compaction runs. */
+	thresholdPercent: number;
+	/** Where omp starts preparing the summary in the background; null when it prepares none. */
+	speculationPercent: number | null;
+}
+
+/** Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own. */
+export interface ModelPresetsState {
+	names: string[];
+	active: string | null;
+}
+
 /** One recurring UTC peak window: minutes of the UTC day, `[startMinute, endMinute)`. */
 export interface ModelPeakWindow {
 	weekdays: readonly number[];
@@ -1973,6 +2023,10 @@ export interface RpcSessionState {
 	systemPrompt?: string[];
 	dumpTools?: ToolDump[];
 	contextUsage?: ContextUsage | null;
+	/** Where automatic compaction runs; null when no automatic compaction would run or the window is unknown. */
+	compactionBoundaries?: CompactionBoundaries | null;
+	/** Saved model presets and the active one; `active` is `null` when none. */
+	modelPresets?: ModelPresetsState;
 	/** Number of compactions performed along the active branch. */
 	compactionCount?: number;
 	/** Pending session-scoped scheduled prompts (`/schedule`), soonest first. */
@@ -2360,6 +2414,8 @@ export interface SubagentSnapshot {
 	/** When the agent first started, ms since the epoch; a revival keeps the first start. */
 	spawnedAt?: number;
 	progress?: AgentProgress;
+	/** Latest positions from the subagent's progress frames; absent until its session reports. */
+	compactionBoundaries?: CompactionBoundaries | null;
 	parentToolCallId?: string;
 	/** Present when spawned by another subagent (absent = root spawn from main session). */
 	parentSubagentId?: string;
@@ -2454,6 +2510,8 @@ export interface SubagentProgressPayload {
 	parentSubagentId?: string;
 	assignment?: string;
 	progress: AgentProgress;
+	/** Where the subagent's own session compacts; null when no automatic compaction would run or its window is unknown, absent until its session reports. */
+	compactionBoundaries?: CompactionBoundaries | null;
 	sessionFile?: string;
 	detached?: boolean;
 }
@@ -2744,6 +2802,57 @@ export interface LoginProvider {
 // Usage (provider quotas + local session tallies)
 // ============================================================================
 
+export interface UsageCost {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	total: number;
+}
+
+export interface Usage {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	totalTokens: number;
+	cost: UsageCost;
+	contextTokens?: number;
+	premiumRequests?: number;
+	reasoningTokens?: number;
+	orchestration?: Record<string, unknown>;
+	cttl?: Record<string, unknown>;
+	server?: Record<string, unknown>;
+	credits?: Record<string, unknown>;
+	aiu?: Record<string, unknown>;
+	/** The model reports AI credits and this call's billing frame never arrived. */
+	aiuMissing?: boolean;
+	/** The provider omitted the cache-read count. Zero is not an observed miss. */
+	cacheReadMissing?: boolean;
+	/** The provider reported no token counts: they and `cost` are unknown, not zero. */
+	tokensMissing?: boolean;
+}
+
+export type UsageCreditFunding = "included" | "credits" | "blocked" | "unknown";
+
+export interface UsageCredits {
+	/** Provider's exact decimal balance; `null` when the provider sent none or a non-decimal value (unknown, not zero). */
+	balance: string | null;
+	unit: "credits";
+	/** The account holds credits it can spend. */
+	hasCredits?: boolean;
+	/** Credits never run out for this account. */
+	unlimited?: boolean;
+	/** The account's credit overage cap is reached; credits cannot fund more requests. */
+	overageLimitReached?: boolean;
+	/** The workspace spend control is reached; credits cannot fund more requests. */
+	spendCapReached?: boolean;
+	/** Provider verdict on included plan usage alone, before credits fund any overage. */
+	includedUsageAllowed?: boolean;
+	/** Where the account's next ordinary request is paid from, as the provider's own quota decision has it. */
+	funding: UsageCreditFunding;
+}
+
 export interface UsageModelShare {
 	modelId: string;
 	usedPercentage: number;
@@ -2770,6 +2879,8 @@ export interface UsageReport {
 	provider: string;
 	fetchedAt: number;
 	limits: UsageLimit[];
+	/** Purchased credit balance and spend state, when the provider reports them. */
+	credits?: UsageCredits;
 	notes?: string[];
 	account?: string;
 	resetCreditsAvailable?: number;
@@ -2841,6 +2952,16 @@ export interface ProviderLoginGroup {
 	order: number;
 }
 
+export interface RpcProviderLoginExpiry {
+	endsAtMs: number;
+	remainingMs: number;
+	daysLeft: number;
+	tokenBound: boolean;
+	stated: boolean;
+	accountLabel?: string;
+	loginId?: string;
+}
+
 export interface ProviderInfo {
 	id: string;
 	name: string;
@@ -2854,6 +2975,8 @@ export interface ProviderInfo {
 	baseUrl?: string;
 	/** Provider-declared concurrent request ceiling (auth policy `max-in-flight`), if bounded. */
 	planMaxInFlight?: number;
+	/** Upcoming expiry of a fixed-lifetime OAuth login, when within the warning window. */
+	loginExpiry?: RpcProviderLoginExpiry;
 	logo?: string;
 	loginGroup?: ProviderLoginGroup;
 	storeCredentialsAs?: string;

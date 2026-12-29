@@ -276,6 +276,10 @@ export class SidecarFrameCoalescer {
 							sessionFile: frame.payload.sessionFile ?? prev.payload.sessionFile,
 							parentToolCallId: frame.payload.parentToolCallId ?? prev.payload.parentToolCallId,
 							parentSubagentId: frame.payload.parentSubagentId ?? prev.payload.parentSubagentId,
+							compactionBoundaries:
+								frame.payload.compactionBoundaries !== undefined
+									? frame.payload.compactionBoundaries
+									: prev.payload.compactionBoundaries,
 							progress: {
 								...frame.payload.progress,
 								description: frame.payload.progress.description ?? prev.payload.progress.description,

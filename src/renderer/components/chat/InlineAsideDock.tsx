@@ -25,7 +25,6 @@ import { copyText, cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { MarkdownRenderer } from "../../lib/markdown";
 import { useBtwStore } from "../../stores/btw";
-import { useSettingsStore } from "../../stores/settings";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { useReadOnlyTranscript } from "./transcript-mode";
@@ -180,8 +179,10 @@ function AsideCard({
 	useEffect(() => {
 		if (!running || prevRecordIdRef.current !== aside.recordId) {
 			prevRecordIdRef.current = aside.recordId;
-			cancellingRef.current = false;
-			setCancelling(false);
+			if (cancellingRef.current) {
+				cancellingRef.current = false;
+				setCancelling(false);
+			}
 		}
 	}, [running, aside.recordId]);
 
@@ -377,23 +378,29 @@ export function InlineAsideDock() {
 	const cancelAside = useBtwStore(state => state.cancel);
 	const injectAside = useBtwStore(state => state.inject);
 	const selectRecord = useBtwStore(state => state.select);
-	const asideHoldLatest = useSettingsStore(state => state.asideHoldLatest);
 	const [foldOverrides, setFoldOverrides] = useState<Record<string, boolean>>({});
+	const foldOverridesRef = useRef(foldOverrides);
+	foldOverridesRef.current = foldOverrides;
+	const asideIdsKey = asides.map(aside => aside.id).join("\0");
 	// Prune overrides for asides cleared on turn boundaries (`clearSettledAsides`) or store reset.
+	// Keyed on the primitive ID list rather than `asides` so streaming `btw_aside_delta`
+	// frames never re-trigger `setFoldOverrides` (which trips React 19 #185 under SyncLane).
 	useEffect(() => {
+		const current = foldOverridesRef.current;
+		const keys = Object.keys(current);
+		if (keys.length === 0) return;
+		const activeIds = new Set(asideIdsKey ? asideIdsKey.split("\0") : []);
+		if (keys.every(id => activeIds.has(id))) return;
 		setFoldOverrides(prev => {
-			const keys = Object.keys(prev);
-			if (keys.length === 0) return prev;
-			const activeIds = new Set(asides.map(aside => aside.id));
 			let changed = false;
 			const next: Record<string, boolean> = {};
-			for (const id of keys) {
+			for (const id of Object.keys(prev)) {
 				if (activeIds.has(id)) next[id] = prev[id];
 				else changed = true;
 			}
 			return changed ? next : prev;
 		});
-	}, [asides]);
+	}, [asideIdsKey]);
 	const toggleFold = (id: string, currentlyFolded: boolean) =>
 		setFoldOverrides(prev => ({ ...prev, [id]: !currentlyFolded }));
 	if (readOnly !== null || asides.length === 0) return null;
@@ -401,7 +408,7 @@ export function InlineAsideDock() {
 	return (
 		<div className="mb-2 flex max-h-64 w-full shrink-0 flex-col gap-2 overflow-y-auto">
 			{asides.map(aside => {
-				const defaultFolded = asideHoldLatest && aside.status !== "running" && aside.id !== latestId;
+				const defaultFolded = aside.status !== "running" && aside.id !== latestId;
 				const folded = foldOverrides[aside.id] ?? defaultFolded;
 				const canRetryRecord =
 					Boolean(aside.recordId) &&

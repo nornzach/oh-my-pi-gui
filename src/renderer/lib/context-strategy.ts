@@ -12,6 +12,8 @@
  * produces.
  */
 
+import type { CompactionBoundaries } from "../../shared/rpc-types";
+
 /** Every compaction method the agent knows, in its default order (`DEFAULT_COMPACTION_METHOD_ORDER`). */
 export const COMPACTION_METHODS = [
 	"remote",
@@ -210,14 +212,34 @@ export function isLossless(method: ExpectedMethod | null): boolean {
 	return method !== null && LOSSLESS_METHODS.has(method);
 }
 
+/** Convert authoritative Core `compactionBoundaries.thresholdPercent` into window tokens. */
+export function boundaryThresholdTokens(
+	boundaries: CompactionBoundaries | null | undefined,
+	window: number | null,
+): number | null {
+	if (window === null || window <= 0) return null;
+	if (!boundaries || !Number.isFinite(boundaries.thresholdPercent) || boundaries.thresholdPercent <= 0) return null;
+	return Math.round((window * Math.min(boundaries.thresholdPercent, 100)) / 100);
+}
+
 /** Tokens at which maintenance starts, or `null` when the window is unknown. */
-export function compactionThreshold(config: CompactionConfig, profile: ModelProfile): number | null {
-	return windowCompactionThreshold(config, profile.windowTokens);
+export function compactionThreshold(
+	config: CompactionConfig,
+	profile: ModelProfile,
+	boundaries?: CompactionBoundaries | null,
+): number | null {
+	return windowCompactionThreshold(config, profile.windowTokens, boundaries);
 }
 
 /** {@link compactionThreshold} for a window known only by size, such as a context report's. */
-export function windowCompactionThreshold(config: CompactionConfig, window: number | null): number | null {
+export function windowCompactionThreshold(
+	config: CompactionConfig,
+	window: number | null,
+	boundaries?: CompactionBoundaries | null,
+): number | null {
 	if (window === null || window <= 0) return null;
+	const authoritative = boundaryThresholdTokens(boundaries, window);
+	if (authoritative !== null) return authoritative;
 	if (config.thresholdPercent > 0) return Math.floor((window * Math.min(config.thresholdPercent, 100)) / 100);
 	// Reserve-based default: the larger of 15% of the window and 16,384 tokens stays free.
 	return Math.max(0, window - Math.max(Math.floor(window * 0.15), 16_384));

@@ -32,6 +32,7 @@ import type {
 	RpcResetCreditAccount,
 	RpcResetCreditRedeemResult,
 	SessionStats,
+	UsageCredits,
 	UsageLimit,
 	UsageReport,
 	UsageSessionStats,
@@ -259,7 +260,47 @@ function LimitRow({
 	);
 }
 
-function ProviderReportCard({
+interface CreditsPresentation {
+	balanceText: string;
+	showBalanceBesideLabel: boolean;
+	status: { variant: "warning" | "error"; label: string } | null;
+}
+
+function creditsPresentation(
+	credits: UsageCredits | undefined,
+	t: (k: string, p?: Record<string, string | number>) => string,
+): CreditsPresentation | null {
+	if (!credits) return null;
+	const parsedBalance = credits.balance?.trim() ? Number(credits.balance) : Number.NaN;
+	const hasPositiveBalance = Number.isFinite(parsedBalance) && parsedBalance > 0;
+	const noteworthyStatus =
+		credits.spendCapReached === true ||
+		credits.overageLimitReached === true ||
+		credits.funding === "blocked" ||
+		credits.funding === "credits";
+	if (credits.hasCredits === false && !credits.unlimited && !hasPositiveBalance && !noteworthyStatus) {
+		return null;
+	}
+	const balanceText = credits.unlimited
+		? t("usage.credits.unlimited")
+		: credits.balance !== null
+			? t("usage.credits.balance", { balance: credits.balance })
+			: t("usage.credits.label");
+	const showBalanceBesideLabel = credits.unlimited === true || credits.balance !== null;
+	let status: CreditsPresentation["status"] = null;
+	if (credits.spendCapReached) {
+		status = { variant: "error", label: t("usage.credits.spendCap") };
+	} else if (credits.overageLimitReached) {
+		status = { variant: "error", label: t("usage.credits.overageCap") };
+	} else if (credits.funding === "blocked") {
+		status = { variant: "error", label: t("usage.credits.blocked") };
+	} else if (credits.funding === "credits") {
+		status = { variant: "warning", label: t("usage.credits.paying") };
+	}
+	return { balanceText, showBalanceBesideLabel, status };
+}
+
+export function ProviderReportCard({
 	report,
 	providerName,
 	t,
@@ -274,6 +315,7 @@ function ProviderReportCard({
 }) {
 	const plan = report.metadata?.subscriptionPlan;
 	const subscriptionPlan = typeof plan === "string" ? plan.trim() : "";
+	const creditsInfo = creditsPresentation(report.credits, t);
 	return (
 		<div className="rounded-lg border border-[var(--omp-border-muted)] p-3">
 			<div className="mb-2 flex items-center justify-between">
@@ -306,6 +348,29 @@ function ProviderReportCard({
 							{note}
 						</span>
 					))}
+				</div>
+			)}
+			{creditsInfo && (
+				<div
+					data-credits-row=""
+					className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--omp-border-muted)] px-2.5 py-1.5"
+				>
+					<span className="flex items-center gap-1.5 text-omp-sm font-medium text-[var(--omp-text)]">
+						<Coins size={12} className="shrink-0 text-[var(--omp-dim)]" />
+						<span>{t("usage.credits.label")}</span>
+					</span>
+					<div className="flex flex-wrap items-center gap-2">
+						{creditsInfo.status && (
+							<Badge variant={creditsInfo.status.variant} dot>
+								{creditsInfo.status.label}
+							</Badge>
+						)}
+						{creditsInfo.showBalanceBesideLabel && (
+							<span className="font-mono text-omp-sm tabular-nums text-[var(--omp-muted)]">
+								{creditsInfo.balanceText}
+							</span>
+						)}
+					</div>
 				</div>
 			)}
 			<div className="divide-y divide-[var(--omp-border-muted)]">

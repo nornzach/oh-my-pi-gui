@@ -998,7 +998,7 @@ function UserMessageEditor({
 			<textarea
 				ref={textareaRef}
 				aria-label={t("chat.editMessageLabel")}
-				className="w-full resize-none overflow-y-auto rounded-lg border border-[var(--omp-input-focus-border)] bg-[var(--omp-input-bg)] px-2.5 py-2 text-omp-lg leading-[1.6] text-[var(--omp-text)] outline-none focus:ring-1 focus:ring-[var(--omp-accent)]"
+				className="w-full resize-none overflow-y-auto rounded-lg border border-[var(--omp-input-focus-border)] bg-[var(--omp-input-bg)] px-2.5 py-2 text-omp-md leading-[1.6] text-[var(--omp-text)] outline-none focus:ring-1 focus:ring-[var(--omp-accent)]"
 				disabled={submitting}
 				onChange={event => {
 					setDraft(event.target.value);
@@ -1221,7 +1221,7 @@ export const MessageBubble = memo(function MessageBubble({
 		const userBlocks = userMentions.blocks.map((block, i) => {
 			if (block.type === "text" && isRenderableMessageText(block.text)) {
 				return (
-					<div key={i} className="text-omp-lg leading-[1.6] text-[var(--omp-text)]">
+					<div key={i} className="text-omp-md leading-[1.6] text-[var(--omp-text)]">
 						<MarkdownRenderer content={block.text} singleDollarTextMath={false} />
 					</div>
 				);

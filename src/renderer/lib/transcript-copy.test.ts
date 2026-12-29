@@ -44,8 +44,7 @@ describe("formatTranscriptMarkdown", () => {
 	});
 
 	it("keeps tool result truncation on code point boundaries", () => {
-		const render = (content: string) =>
-			formatTranscriptMarkdown([{ role: "toolResult", toolName: "read", content }]);
+		const render = (content: string) => formatTranscriptMarkdown([{ role: "toolResult", toolName: "read", content }]);
 		const prefix = "a".repeat(1199);
 		expect(render(`${prefix}😀cd`)).toContain(`\n${prefix}… [truncated 4 chars]\n`);
 		expect(render(`${"a".repeat(1198)}😀z`)).toContain(`\n${"a".repeat(1198)}😀… [truncated 1 chars]\n`);

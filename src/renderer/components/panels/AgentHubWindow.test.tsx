@@ -498,4 +498,34 @@ describe("AgentHubWindow hub tab", () => {
 		});
 		expect(setIntervalSpy.mock.calls.some(([, ms]) => ms === 1000)).toBe(true);
 	});
+
+	it("shows compaction and speculation markers on a subagent context bar and hides them when boundaries are null", async () => {
+		installOmpMock();
+		useSubagentsStore.getState().setSnapshots([
+			snap({
+				id: "a-bounded",
+				index: 2,
+				task: "bounded worker",
+				progress: progress({ id: "a-bounded", contextTokens: 100_000, contextWindow: 200_000 }),
+				compactionBoundaries: { thresholdPercent: 85, speculationPercent: 75 },
+			}),
+			snap({
+				id: "a-off",
+				index: 1,
+				task: "unbounded worker",
+				progress: progress({ id: "a-off", contextTokens: 40_000, contextWindow: 200_000 }),
+				compactionBoundaries: null,
+			}),
+		]);
+		await mount(<AgentHubWindow initialTab="hub" onClose={() => {}} open />);
+
+		const thresholds = queryAll('[data-boundary="threshold"]') as unknown as HTMLElement[];
+		const speculations = queryAll('[data-boundary="speculation"]') as unknown as HTMLElement[];
+		expect(thresholds).toHaveLength(1);
+		expect(speculations).toHaveLength(1);
+		expect(thresholds[0]?.getAttribute("title")).toBe("Auto-compact at 85%");
+		expect(speculations[0]?.getAttribute("title")).toBe("Pre-summary at 75%");
+		expect(bodyText()).toContain("50% of 200.0k");
+		expect(bodyText()).toContain("20% of 200.0k");
+	});
 });

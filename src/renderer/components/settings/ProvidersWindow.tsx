@@ -60,7 +60,24 @@ const BRAND_MARK_RULES: ReadonlyArray<{ match: readonly string[]; mark: BrandMar
 	{ match: ["neuralwatt"], mark: { monogram: "NW", accent: "#16a34a" } },
 	{ match: ["subq"], mark: { monogram: "SQ", accent: "#0284c7" } },
 	{ match: ["devin"], mark: { monogram: "DV", accent: "#14b8a6" } },
+	{ match: ["stepfun"], mark: { monogram: "SF", accent: "#2563eb" } },
 ];
+
+function formatShortDuration(ms: number, t: (k: string, p?: Record<string, string | number>) => string): string {
+	const safeMs = Math.max(0, ms);
+	const totalMinutes = Math.max(1, Math.ceil(safeMs / 60_000));
+	if (totalMinutes < 60) return t("time.minutesShort", { count: totalMinutes });
+	const totalHours = Math.floor(totalMinutes / 60);
+	const minutes = totalMinutes % 60;
+	if (totalHours < 24) {
+		return minutes > 0
+			? t("time.hoursMinutesShort", { hours: totalHours, minutes })
+			: t("time.hoursShort", { count: totalHours });
+	}
+	const days = Math.floor(totalHours / 24);
+	const hours = totalHours % 24;
+	return hours > 0 ? t("time.daysHoursShort", { days, hours }) : t("time.daysShort", { count: days });
+}
 
 function fallbackMonogram(label: string): string {
 	const words = label
@@ -282,6 +299,10 @@ export function ProviderRow({
 		canEvaluateLogout &&
 		provider.authenticated &&
 		!customConfigs.some(config => config.id === provider.id && config.hasApiKey);
+	const loginExpiry = provider.loginExpiry;
+	const loginExpired = loginExpiry !== undefined && loginExpiry.remainingMs <= 0;
+	const showLoginExpiry = loginExpiry !== undefined && (loginExpired || loginExpiry.daysLeft <= 3);
+	const renewLoginId = loginExpiry?.loginId ?? provider.id;
 	return (
 		<div
 			className="omp-list-row flex items-center gap-3 rounded-lg border border-[var(--omp-border-muted)] px-3 py-2.5"
@@ -289,10 +310,19 @@ export function ProviderRow({
 		>
 			<ProviderMark provider={provider} />
 			<div className="flex min-w-0 flex-1 flex-col gap-0.5">
-				<div className="flex items-center gap-2">
+				<div className="flex flex-wrap items-center gap-2">
 					<span className="text-omp-lg font-semibold text-[var(--omp-text)]">{label}</span>
 					<AuthBadge provider={provider} keyless={keyless} t={t} />
 					{provider.disabled && <Badge variant="warning">{t("providers.badge.disabled")}</Badge>}
+					{showLoginExpiry && loginExpiry && (
+						<Badge variant={loginExpired ? "error" : "warning"} dot>
+							{loginExpired
+								? t("providers.loginExpiry.expired")
+								: t("providers.loginExpiry.soon", {
+										time: formatShortDuration(loginExpiry.remainingMs, t),
+									})}
+						</Badge>
+					)}
 				</div>
 				<div className="flex items-center gap-3 text-omp-sm text-[var(--omp-dim)]">
 					{provider.account && <span>{provider.account}</span>}
@@ -337,8 +367,21 @@ export function ProviderRow({
 						title={!sidecarReady && editAction.kind === "login" ? t("providers.notConnected") : undefined}
 					/>
 				)}
+				{showLoginExpiry && (
+					<Button
+						size="sm"
+						variant={loginExpired ? "primary" : "secondary"}
+						icon={<RefreshCw size={12} />}
+						loading={signInStartedAt !== undefined}
+						disabled={busy || !sidecarReady}
+						onClick={() => onLogin(renewLoginId)}
+						title={!sidecarReady ? t("providers.notConnected") : undefined}
+					>
+						{t("providers.loginExpiry.renew")}
+					</Button>
+				)}
 				{/* Login: any unauthenticated provider with a registered credential flow. */}
-				{provider.loginAvailable && !provider.authenticated && (
+				{provider.loginAvailable && !provider.authenticated && !showLoginExpiry && (
 					<Button
 						size="sm"
 						variant="primary"
@@ -536,7 +579,8 @@ export function ProvidersCatalogBody({ active, embedded = false, pollMs = 10_000
 
 	const handleLogin = async (providerId: string) => {
 		if (busyProvider !== null) return;
-		const name = providers.find(p => p.id === providerId)?.name ?? providerId;
+		const name =
+			providers.find(p => p.id === providerId || p.loginExpiry?.loginId === providerId)?.name ?? providerId;
 		setBusyProvider(providerId);
 		setSignIn({ providerId, startedAt: Date.now() });
 		const dismissLeftoverSignIn = watchSignInRequests();
@@ -696,6 +740,12 @@ export function ProvidersCatalogBody({ active, embedded = false, pollMs = 10_000
 	const unlistedConfigs = customConfigs.filter(
 		config => !config.builtin && !providers.some(provider => provider.id === config.id),
 	);
+	const signInStartedAtFor = (p: ProviderInfo): number | undefined => {
+		if (!signIn) return undefined;
+		if (signIn.providerId === p.id) return signIn.startedAt;
+		if (p.loginExpiry?.loginId !== undefined && signIn.providerId === p.loginExpiry.loginId) return signIn.startedAt;
+		return undefined;
+	};
 
 	return (
 		<>
@@ -838,7 +888,7 @@ export function ProvidersCatalogBody({ active, embedded = false, pollMs = 10_000
 								// One credential flow at a time: a second Login would overwrite the
 								// first one's waiting state and its result toast.
 								busy={busyProvider !== null}
-								signInStartedAt={signIn?.providerId === p.id ? signIn.startedAt : undefined}
+								signInStartedAt={signInStartedAtFor(p)}
 								sidecarReady={sidecarReady}
 								t={t}
 							/>
@@ -867,7 +917,7 @@ export function ProvidersCatalogBody({ active, embedded = false, pollMs = 10_000
 										// One credential flow at a time: a second Login would overwrite the
 										// first one's waiting state and its result toast.
 										busy={busyProvider !== null}
-										signInStartedAt={signIn?.providerId === p.id ? signIn.startedAt : undefined}
+										signInStartedAt={signInStartedAtFor(p)}
 										sidecarReady={sidecarReady}
 										t={t}
 									/>

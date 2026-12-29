@@ -11,10 +11,11 @@ import { EyeOff, Gauge, RefreshCw } from "lucide-react";
 import { useMemo, useState } from "react";
 import type { TrayQuota, TrayQuotaWindow } from "../../../shared/ipc-types";
 import { quotaLevel, quotaPercentText, remainingQuotaFraction, splitQuotaRows } from "../../../shared/quotas";
+import type { UsageCredits } from "../../../shared/rpc-types";
 import { saveGuiPreference } from "../../lib/display-preferences";
 import { formatClock } from "../../lib/format";
 import { useT } from "../../lib/i18n";
-import { providerQuotas } from "../../lib/quota-rows";
+import { providerQuotas, quotaRows } from "../../lib/quota-rows";
 import { useModelStore } from "../../stores/model";
 import { refreshQuotas, useQuotaStore } from "../../stores/quotas";
 import { toast } from "../../stores/toast";
@@ -65,8 +66,41 @@ function QuotaRing({ window }: { window: TrayQuotaWindow }) {
 	);
 }
 
+interface SidebarCreditPill {
+	tone: "warning" | "error";
+	label: string;
+	detail: string;
+}
+
+function sidebarCreditPill(credits: UsageCredits | undefined, t: Translate): SidebarCreditPill | null {
+	if (!credits) return null;
+	if (
+		credits.funding !== "credits" &&
+		credits.funding !== "blocked" &&
+		!credits.overageLimitReached &&
+		!credits.spendCapReached
+	) {
+		return null;
+	}
+	const tone: "warning" | "error" =
+		credits.spendCapReached || credits.overageLimitReached || credits.funding === "blocked" ? "error" : "warning";
+	const label = credits.spendCapReached
+		? t("usage.credits.spendCap")
+		: credits.overageLimitReached
+			? t("usage.credits.overageCap")
+			: credits.funding === "blocked"
+				? t("usage.credits.blocked")
+				: t("usage.credits.paying");
+	const balance = credits.unlimited
+		? t("usage.credits.unlimited")
+		: credits.balance !== null
+			? t("usage.credits.balance", { balance: credits.balance })
+			: t("usage.credits.label");
+	return { tone, label, detail: `${balance} · ${label}` };
+}
+
 /** The row's tooltip and accessible name: every limit with its share and reset, then the reading's time. */
-export function quotaRowSummary(quota: TrayQuota, fetchedAt: number, t: Translate): string {
+export function quotaRowSummary(quota: TrayQuota, fetchedAt: number, t: Translate, credits?: UsageCredits): string {
 	const lines = [quota.account ? `${quota.name} · ${quota.account}` : quota.name];
 	for (const window of quota.windows) {
 		for (const limit of window.limits) {
@@ -82,13 +116,16 @@ export function quotaRowSummary(quota: TrayQuota, fetchedAt: number, t: Translat
 			lines.push(parts.join(" · "));
 		}
 	}
+	const creditPill = sidebarCreditPill(credits, t);
+	if (creditPill) lines.push(creditPill.detail);
 	if (fetchedAt > 0) lines.push(t("sidebar.quotas.updated", { time: formatClock(fetchedAt) }));
 	return lines.join("\n");
 }
 
-function QuotaRow({ quota, fetchedAt }: { quota: TrayQuota; fetchedAt: number }) {
+function QuotaRow({ quota, fetchedAt, credits }: { quota: TrayQuota; fetchedAt: number; credits?: UsageCredits }) {
 	const t = useT();
-	const summary = quotaRowSummary(quota, fetchedAt, t);
+	const creditPill = sidebarCreditPill(credits, t);
+	const summary = quotaRowSummary(quota, fetchedAt, t, credits);
 	return (
 		<button
 			type="button"
@@ -103,7 +140,19 @@ function QuotaRow({ quota, fetchedAt }: { quota: TrayQuota; fetchedAt: number })
 				<span className="max-w-full shrink-0 truncate">{quota.name}</span>
 				{quota.account && <span className="min-w-0 truncate text-[var(--omp-muted)]">&nbsp;· {quota.account}</span>}
 			</span>
-			<span className="ml-auto flex shrink-0 items-center gap-1.5 text-omp-xxs text-[var(--omp-muted)] tabular-nums">
+			<span className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5 text-omp-xxs text-[var(--omp-muted)] tabular-nums">
+				{creditPill && (
+					<span
+						data-quota-credits={creditPill.tone}
+						className={
+							creditPill.tone === "error"
+								? "inline-flex shrink-0 items-center rounded-full border border-[color-mix(in_srgb,var(--omp-error)_28%,transparent)] bg-(--omp-error-dim) px-1.5 py-px text-omp-xxs font-medium leading-3 whitespace-nowrap text-(--omp-error)"
+								: "inline-flex shrink-0 items-center rounded-full border border-[color-mix(in_srgb,var(--omp-warning)_28%,transparent)] bg-(--omp-warning-dim) px-1.5 py-px text-omp-xxs font-medium leading-3 whitespace-nowrap text-(--omp-warning)"
+						}
+					>
+						{creditPill.label}
+					</span>
+				)}
 				{quota.windows.map(window => (
 					<span key={window.window} data-quota-window={window.window} className="flex items-center gap-[0.2em]">
 						<QuotaRing window={window} />
@@ -122,10 +171,15 @@ export function SidebarQuotas() {
 	const fetchedAt = useQuotaStore(s => s.fetchedAt);
 	const providers = useModelStore(s => s.providers);
 	const [menu, setMenu] = useState<ContextMenuAnchor | null>(null);
-	const rows = useMemo(
-		() => providerQuotas(reports, id => providers.find(provider => provider.id === id)?.name ?? id),
-		[reports, providers],
-	);
+	const { rows, creditsByQuota } = useMemo(() => {
+		const nextRows = providerQuotas(reports, id => providers.find(provider => provider.id === id)?.name ?? id);
+		const windowedReports = (reports ?? []).filter(report => quotaRows([report]).length > 0);
+		const map = new WeakMap<TrayQuota, UsageCredits | undefined>();
+		for (let index = 0; index < nextRows.length; index += 1) {
+			map.set(nextRows[index]!, windowedReports[index]?.credits);
+		}
+		return { rows: nextRows, creditsByQuota: map };
+	}, [reports, providers]);
 	if (!enabled || rows.length === 0) return null;
 	const { top, more } = splitQuotaRows(rows, SIDEBAR_QUOTA_ROWS);
 	const hide = () =>
@@ -142,7 +196,12 @@ export function SidebarQuotas() {
 			className="shrink-0 border-t border-[var(--omp-border-muted)] px-1.5 py-0.5"
 		>
 			{top.map(quota => (
-				<QuotaRow key={`${quota.name}\u0000${quota.account ?? ""}`} quota={quota} fetchedAt={fetchedAt} />
+				<QuotaRow
+					key={`${quota.name}\u0000${quota.account ?? ""}`}
+					quota={quota}
+					fetchedAt={fetchedAt}
+					credits={creditsByQuota.get(quota)}
+				/>
 			))}
 			{more.length > 0 && (
 				<button

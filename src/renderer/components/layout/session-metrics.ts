@@ -27,9 +27,89 @@ function addRange(ranges: TimeRange[], start: number | null, end: number | null)
 	ranges.push({ start, end });
 }
 
-/** Cache reads divided by every prompt token eligible for caching. */
-export function sessionCacheHitPercent(stats: SessionStats | null): number | null {
+interface AssistantCacheUsage {
+	input: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cacheReadMissing: boolean;
+}
+
+function finiteTokenCount(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function readAssistantCacheUsage(message: AgentMessage): AssistantCacheUsage | null {
+	if (message.role !== "assistant") return null;
+	const usage = message.usage;
+	if (usage == null || typeof usage !== "object") return null;
+	const record = usage as Record<string, unknown>;
+	if (record.tokensMissing === true) return null;
+	const input = finiteTokenCount(record.input);
+	const cacheRead = finiteTokenCount(record.cacheRead);
+	const cacheWrite = finiteTokenCount(record.cacheWrite);
+	const cacheReadMissing = record.cacheReadMissing === true;
+	if (input + cacheRead + cacheWrite <= 0 && !cacheReadMissing) return null;
+	return { input, cacheRead, cacheWrite, cacheReadMissing };
+}
+
+/**
+ * Aggregate cache hit percentage across assistant messages, excluding turns
+ * where the provider omitted cache-read counts (`cacheReadMissing === true`
+ * with `cacheRead === 0`). Returns `null` when no turn reported cache counts.
+ */
+export function messagesCacheHitPercent(messages: readonly AgentMessage[]): number | null {
+	let cacheRead = 0;
+	let denominator = 0;
+	let sawReported = false;
+	for (const message of messages) {
+		const usage = readAssistantCacheUsage(message);
+		if (!usage) continue;
+		if (usage.cacheReadMissing && usage.cacheRead === 0) continue;
+		const turnDenominator = usage.input + usage.cacheRead + usage.cacheWrite;
+		if (turnDenominator <= 0) continue;
+		sawReported = true;
+		cacheRead += usage.cacheRead;
+		denominator += turnDenominator;
+	}
+	if (!sawReported) return null;
+	return denominator > 0 ? (cacheRead / denominator) * 100 : 0;
+}
+
+/**
+ * Cache reads divided by every prompt token eligible for caching.
+ * When `messages` are provided, turns with `cacheReadMissing === true` and
+ * `cacheRead === 0` are excluded from the denominator so unreported provider
+ * turns do not drag the session rate toward 0%. Returns `null` when stats are
+ * missing or all measured turns omitted cache reads.
+ */
+export function sessionCacheHitPercent(stats: SessionStats | null, messages?: readonly AgentMessage[]): number | null {
 	if (!stats) return null;
+	if (messages && messages.length > 0) {
+		let excludedInput = 0;
+		let excludedCacheWrite = 0;
+		let sawMissing = false;
+		let sawReported = false;
+		for (const message of messages) {
+			const usage = readAssistantCacheUsage(message);
+			if (!usage) continue;
+			if (usage.cacheReadMissing && usage.cacheRead === 0) {
+				sawMissing = true;
+				excludedInput += usage.input;
+				excludedCacheWrite += usage.cacheWrite;
+				continue;
+			}
+			if (usage.input + usage.cacheRead + usage.cacheWrite > 0) {
+				sawReported = true;
+			}
+		}
+		if (sawMissing) {
+			if (!sawReported && stats.tokens.cacheRead === 0) return null;
+			const adjustedInput = Math.max(0, stats.tokens.input - excludedInput);
+			const adjustedCacheWrite = Math.max(0, stats.tokens.cacheWrite - excludedCacheWrite);
+			const denominator = adjustedInput + stats.tokens.cacheRead + adjustedCacheWrite;
+			return denominator > 0 ? (stats.tokens.cacheRead / denominator) * 100 : null;
+		}
+	}
 	const denominator = stats.tokens.input + stats.tokens.cacheRead + stats.tokens.cacheWrite;
 	return denominator > 0 ? (stats.tokens.cacheRead / denominator) * 100 : 0;
 }

@@ -148,6 +148,7 @@ describe("view-preferences & pre-paint mirrors", () => {
 
 		applyFontSize(17);
 		expect(document.documentElement.style.getPropertyValue("--gui-font-size")).toBe("17px");
+		expect(document.body.style.fontSize).toBe("");
 		expect(storageMap.get(FONT_SIZE_STORAGE_KEY)).toBe("17");
 
 		applyCompactDensity(true);

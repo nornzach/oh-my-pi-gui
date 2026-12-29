@@ -1524,4 +1524,13 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Dark arrow with a light tip and a bright inner edge": "밝은 끝과 선명한 안쪽 테두리가 있는 어두운 화살표",
 	"whiskers-latest": "whiskers-latest",
 	"whiskers-1.0.0": "whiskers-1.0.0",
+	Inception: "Inception",
+	"Inception shut down the Mercury API after 2026-12-28.":
+		"Inception은 2026-12-28 이후 Mercury API 서비스를 종료했습니다.",
+	"Enabled when a native judge is available (default)": "네이티브 judge를 사용할 수 있을 때 활성화 (기본값)",
+	"Always classify text-only stops in interactive TUI sessions": "대화형 TUI 세션에서 텍스트 전용 중지를 항상 분류",
+	"Images: any available vision model. Recordings: only the active model or one you configured.":
+		"이미지: 사용 가능한 모든 비전 모델. 녹음: 활성 모델 또는 사용자가 구성한 모델만 사용.",
+	"Never send images or recordings to another model or provider.":
+		"이미지나 녹음을 다른 모델이나 제공자로 절대 전송하지 않습니다.",
 };

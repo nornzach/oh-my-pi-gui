@@ -9,7 +9,13 @@ import { parseHTML } from "linkedom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BtwHistoryRecord, RpcResponse, SubagentSnapshot } from "../../../shared/rpc-types";
+import type {
+	BtwHistoryRecord,
+	ContextCategoryBreakdown,
+	RpcCommand,
+	RpcResponse,
+	SubagentSnapshot,
+} from "../../../shared/rpc-types";
 import { I18nProvider } from "../../lib/i18n";
 import { useBtwStore } from "../../stores/btw";
 import { useSessionStore } from "../../stores/session";
@@ -220,5 +226,53 @@ describe("OverviewPanel", () => {
 		await act(async () => question?.click());
 		expect(useUiStore.getState()).toMatchObject({ panelTab: "btw", panelVisible: true });
 		expect(useBtwStore.getState().selectedId).toBe("q1");
+	});
+
+	it("renders 10-category breakdown and compaction boundaries in the Context card when available", async () => {
+		const richBreakdown: ContextCategoryBreakdown = {
+			contextWindow: 200_000,
+			usedTokens: 80_000,
+			autoCompactBufferTokens: 30_000,
+			freeTokens: 90_000,
+			categories: [
+				{ id: "system-prompt", label: "System Prompt", tokens: 5_000 },
+				{ id: "instruction-files", label: "Instruction Files", tokens: 0 },
+				{ id: "skills", label: "Skills", tokens: 0 },
+				{ id: "built-in-tools", label: "Built-in Tools", tokens: 10_000 },
+				{ id: "custom-tools", label: "Custom Tools", tokens: 0 },
+				{ id: "user-messages", label: "User / Developer Messages", tokens: 15_000 },
+				{ id: "assistant-messages", label: "Assistant Messages", tokens: 20_000 },
+				{ id: "assistant-thinking", label: "Assistant Thinking", tokens: 10_000 },
+				{ id: "tool-calls", label: "Tool Calls", tokens: 8_000 },
+				{ id: "tool-output", label: "Tool Output", tokens: 12_000 },
+			],
+		};
+		const rpcRecord = rpc as Record<string, unknown>;
+		rpcRecord.command = vi.fn(async (cmd: RpcCommand): Promise<RpcResponse> => {
+			if (cmd.type === "get_context_breakdown") {
+				return ok("get_context_breakdown", richBreakdown);
+			}
+			return ok(cmd.type, { contextWindow: 200_000, model: "claude-sonnet-4-6" });
+		});
+		try {
+			useSessionStore.setState({
+				contextUsage: { tokens: 80_000, contextWindow: 200_000, percent: 40 },
+				compactionBoundaries: { thresholdPercent: 85, speculationPercent: null },
+			});
+			await mount("chat");
+
+			const contextText = card("Context")?.textContent ?? "";
+			expect(contextText).toContain("Built-in tools");
+			expect(contextText).toContain("Tool output");
+			expect(contextText).not.toContain("Custom tools");
+			expect(contextText).toContain("Auto-compact buffer");
+			expect(contextText).toContain("Free space");
+			expect(card("Context")?.querySelector('[data-boundary="threshold"]')?.getAttribute("title")).toBe(
+				"Auto-compact at 85%",
+			);
+			expect(card("Context")?.querySelector('[data-boundary="speculation"]')).toBeNull();
+		} finally {
+			delete rpcRecord.command;
+		}
 	});
 });

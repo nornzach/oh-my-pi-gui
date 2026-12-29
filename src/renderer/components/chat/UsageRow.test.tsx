@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AgentMessage } from "../../../shared/rpc-types";
 import { I18nProvider } from "../../lib/i18n";
 import { useSettingsStore } from "../../stores/settings";
-import { UsageRow } from "./UsageRow";
+import { readUsage, UsageRow } from "./UsageRow";
 
 function render(message: AgentMessage): string {
 	return renderToStaticMarkup(
@@ -94,5 +94,38 @@ describe("UsageRow TTFT and time segments", () => {
 		);
 		expect(html).toContain("kimi-k3");
 		expect(html).not.toMatch(/>\d{2}:\d{2}</);
+	});
+
+	it("renders a subtle Cache unreported indicator instead of 0% when cacheReadMissing is true and cacheRead is 0", () => {
+		const message: AgentMessage = {
+			...baseMessage,
+			usage: {
+				input: 1200,
+				output: 300,
+				cacheRead: 0,
+				cacheWrite: 0,
+				cacheReadMissing: true,
+				cost: { total: 0.002 },
+			},
+		};
+		expect(readUsage(message)?.cacheReadMissing).toBe(true);
+		const html = render(message);
+		expect(html).toContain("data-cache-unreported");
+		expect(html).toContain("Cache unreported");
+		expect(html).not.toContain("cached 0");
+		expect(html).not.toContain("0%");
+	});
+
+	it("omits Cache unreported for normal zero-cache turns and when cacheRead is positive", () => {
+		const missHtml = render(baseMessage);
+		expect(missHtml).not.toContain("Cache unreported");
+		expect(missHtml).not.toContain("data-cache-unreported");
+
+		const cachedHtml = render({
+			...baseMessage,
+			usage: { input: 200, output: 100, cacheRead: 1000, cacheWrite: 0, cacheReadMissing: true },
+		});
+		expect(cachedHtml).toContain("cached 1.0k");
+		expect(cachedHtml).not.toContain("Cache unreported");
 	});
 });

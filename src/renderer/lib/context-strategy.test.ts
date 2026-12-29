@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+	boundaryThresholdTokens,
 	type CompactionConfig,
 	compactionThreshold,
 	DEFAULT_COMPACTION_CONFIG,
@@ -119,6 +120,21 @@ describe("compactionThreshold", () => {
 			140_000,
 		);
 		expect(compactionThreshold(config(), { ...textOnly, windowTokens: null })).toBeNull();
+	});
+
+	it("prefers authoritative Core compactionBoundaries.thresholdPercent over client math", () => {
+		expect(
+			compactionThreshold(
+				config({ thresholdPercent: 70 }),
+				{ ...textOnly, windowTokens: 200_000 },
+				{ thresholdPercent: 82, speculationPercent: 72 },
+			),
+		).toBe(164_000);
+		expect(boundaryThresholdTokens({ thresholdPercent: 85, speculationPercent: null }, 262_144)).toBe(222_822);
+		// Explicit null falls back cleanly to client config math.
+		expect(compactionThreshold(config({ thresholdPercent: 70 }), { ...textOnly, windowTokens: 200_000 }, null)).toBe(
+			140_000,
+		);
 	});
 });
 

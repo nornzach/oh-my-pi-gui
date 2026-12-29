@@ -38,6 +38,7 @@ import {
 import { createPortal } from "react-dom";
 import type { StoreApi } from "zustand/vanilla";
 import type {
+	ActiveModelPreset,
 	LoginProvider,
 	ModelInfo,
 	ModelRoleEntry,
@@ -65,7 +66,7 @@ import {
 	resolveRecentModels,
 } from "../../lib/recent-models";
 import { getWorkspaceModelCatalog, type ModelStore, useModelStore } from "../../stores/model";
-import { useSessionStore } from "../../stores/session";
+import { type SessionStore, useSessionStore } from "../../stores/session";
 import { sessionRuntimeStore, useRuntimeTabId, useSessionRuntime } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
@@ -162,6 +163,7 @@ function ModelPickerOpen({ open }: { open: boolean }) {
 	const contextUsage = useSessionStore(state => state.contextUsage);
 	const collabGuest = useSessionStore(state => state.collab?.role === "guest");
 	const sidecarReady = useSessionStore(state => state.status) === "ready";
+	const modelPresets = useSessionStore(state => state.modelPresets);
 
 	const [query, setQuery] = useState("");
 	const [providers, setProviders] = useState<LoginProvider[]>([]);
@@ -169,6 +171,7 @@ function ModelPickerOpen({ open }: { open: boolean }) {
 	const [switchingByTab, setSwitchingByTab] = useState<Record<string, string>>({});
 	const switching = switchingByTab[currentTabKey] ?? null;
 	const [settingDefault, setSettingDefault] = useState<string | null>(null);
+	const [applyingPreset, setApplyingPreset] = useState<string | null>(null);
 	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [activeIndex, setActiveIndex] = useState(0);
@@ -204,6 +207,7 @@ function ModelPickerOpen({ open }: { open: boolean }) {
 	const ownCatalogRefreshVersionRef = useRef(0);
 	const switchingTabsRef = useRef(new Set<string>());
 	const settingDefaultRef = useRef(false);
+	const applyingPresetRef = useRef(false);
 
 	useEffect(() => {
 		void tabId;
@@ -432,6 +436,7 @@ function ModelPickerOpen({ open }: { open: boolean }) {
 		setSearchCollapsed(new Set());
 		setRoleSearch(null);
 		setSettingDefault(null);
+		setApplyingPreset(null);
 		setActiveIndex(0);
 		setFallbackRecent(loadRecentModels());
 		// The current model's provider always opens with the picker. Read via
@@ -841,6 +846,56 @@ function ModelPickerOpen({ open }: { open: boolean }) {
 		}
 	};
 
+	const applyPreset = async (name: string) => {
+		if (!sidecarReady || collabGuest || applyingPresetRef.current || applyingPreset !== null || switching !== null)
+			return;
+		const version = requestVersion.current;
+		applyingPresetRef.current = true;
+		setApplyingPreset(name);
+		try {
+			const res =
+				typeof tabRpc.applyModelPreset === "function"
+					? await tabRpc.applyModelPreset(name)
+					: await tabRpc.command({ type: "apply_model_preset", name });
+			if (!res.success) {
+				toast({ variant: "error", title: t("modelRoles.presets.failed"), message: res.error });
+				return;
+			}
+			const data = res.data as
+				| {
+						kind?: string;
+						message?: string;
+						activeModelPreset?: ActiveModelPreset | null;
+						defaultModelPreset?: string | null;
+				  }
+				| undefined;
+			const sessionStore =
+				(runtime?.stores.get("session") as StoreApi<SessionStore> | undefined) ??
+				(tabId ? sessionRuntimeStore<SessionStore>(tabId, "session") : null) ??
+				useSessionStore;
+			const nextActive =
+				data?.activeModelPreset !== undefined
+					? (data.activeModelPreset?.name ?? null)
+					: data?.kind === "failed"
+						? (sessionStore.getState().modelPresets?.active ?? null)
+						: name;
+			sessionStore.setState(prev => ({
+				...(data?.activeModelPreset !== undefined ? { activeModelPreset: data.activeModelPreset } : {}),
+				...(data?.defaultModelPreset !== undefined ? { defaultModelPreset: data.defaultModelPreset } : {}),
+				...(prev.modelPresets ? { modelPresets: { ...prev.modelPresets, active: nextActive } } : {}),
+			}));
+			const isWarn = Boolean(data?.kind && data.kind !== "switched");
+			toast({ variant: isWarn ? "warning" : "success", message: data?.message ?? t("modelRoles.presets.applied") });
+			if (tabId) void refreshModelState(tabId);
+			if (version === requestVersion.current && data?.kind !== "failed") dismiss();
+		} catch (cause) {
+			toast({ variant: "error", title: t("modelRoles.presets.failed"), message: describeError(cause) });
+		} finally {
+			applyingPresetRef.current = false;
+			if (version === requestVersion.current) setApplyingPreset(null);
+		}
+	};
+
 	const onKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
 		if (isImeKeyEvent(event)) return;
 		if (
@@ -1197,6 +1252,48 @@ function ModelPickerOpen({ open }: { open: boolean }) {
 									})}`
 								: ""}
 						</span>
+					</div>
+				)}
+				{modelPresets && modelPresets.names.length > 0 && (
+					<div
+						data-model-presets-bar=""
+						className="flex items-center gap-1.5 overflow-x-auto border-b border-(--omp-border-muted) px-3.5 py-1.5"
+					>
+						<span className="shrink-0 text-omp-xxs font-semibold text-(--omp-dim)">
+							{t("modelPicker.presetsHeading")}
+						</span>
+						<div
+							aria-label={t("modelPicker.presetsHeading")}
+							className="flex min-w-0 flex-wrap items-center gap-1"
+							role="group"
+						>
+							{modelPresets.names.map(name => {
+								const isActive = modelPresets.active === name;
+								const isApplying = applyingPreset === name;
+								return (
+									<button
+										key={name}
+										aria-pressed={isActive}
+										data-model-preset={name}
+										disabled={collabGuest || !sidecarReady || applyingPreset !== null || switching !== null}
+										onClick={() => void applyPreset(name)}
+										onMouseDown={event => event.preventDefault()}
+										title={!sidecarReady ? t("modelPicker.notConnected") : undefined}
+										type="button"
+										className={cx(
+											"omp-pressable inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-omp-xxs font-medium transition-colors disabled:opacity-50",
+											isActive
+												? "border-(--omp-border-accent) bg-(--omp-selected-bg) text-(--omp-accent)"
+												: "border-(--omp-border-muted) text-(--omp-muted) hover:border-(--omp-border-accent) hover:text-(--omp-text)",
+										)}
+									>
+										{isApplying && <Spinner size="sm" />}
+										{isActive && !isApplying && <Check aria-hidden="true" size={10} />}
+										<span>{name}</span>
+									</button>
+								);
+							})}
+						</div>
 					</div>
 				)}
 				<div

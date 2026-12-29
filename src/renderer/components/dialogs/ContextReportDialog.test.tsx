@@ -8,8 +8,14 @@ import { parseHTML } from "linkedom";
 import { act } from "react";
 import type { Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RpcContextReportResult, RpcResponse } from "../../../shared/rpc-types";
+import type {
+	ContextCategoryBreakdown,
+	RpcCommand,
+	RpcContextReportResult,
+	RpcResponse,
+} from "../../../shared/rpc-types";
 import { I18nProvider } from "../../lib/i18n";
+import { useSessionStore } from "../../stores/session";
 import { SessionRuntimeProvider } from "../../stores/session-runtime-context";
 import { useUiStore } from "../../stores/ui";
 
@@ -72,6 +78,7 @@ afterEach(async () => {
 	await act(async () => root?.unmount());
 	container?.remove();
 	getContextReport.mockReset();
+	useSessionStore.getState().reset();
 	useUiStore.getState().closeContextReport();
 });
 
@@ -145,5 +152,80 @@ describe("ContextReportDialog", () => {
 		});
 		expect(document.body.textContent ?? "").not.toContain("tab A offline");
 		expect(document.body.textContent ?? "").toContain("tab-b-model");
+	});
+
+	it("renders all 10 categories with buffer, free space, and compaction boundaries from get_context_breakdown", async () => {
+		const richBreakdown: ContextCategoryBreakdown = {
+			contextWindow: 100_000,
+			usedTokens: 45_000,
+			autoCompactBufferTokens: 15_000,
+			freeTokens: 40_000,
+			thresholdTokens: 85_000,
+			categories: [
+				{ id: "system-prompt", label: "System Prompt", tokens: 3_000 },
+				{ id: "instruction-files", label: "Instruction Files", tokens: 1_000 },
+				{ id: "skills", label: "Skills", tokens: 0 },
+				{ id: "built-in-tools", label: "Built-in Tools", tokens: 6_000 },
+				{ id: "custom-tools", label: "Custom Tools", tokens: 2_000 },
+				{ id: "user-messages", label: "User / Developer Messages", tokens: 8_000 },
+				{ id: "assistant-messages", label: "Assistant Messages", tokens: 10_000 },
+				{ id: "assistant-thinking", label: "Assistant Thinking", tokens: 5_000 },
+				{ id: "tool-calls", label: "Tool Calls", tokens: 4_000 },
+				{ id: "tool-output", label: "Tool Output", tokens: 6_000 },
+			],
+		};
+		const cmd = vi.fn(async (rpcCmd: RpcCommand): Promise<RpcResponse> => {
+			if (rpcCmd.type === "get_context_breakdown") {
+				return { type: "response", command: "get_context_breakdown", success: true, data: richBreakdown };
+			}
+			return {
+				type: "response",
+				command: "get_context_report",
+				success: true,
+				data: {
+					breakdown: { ...breakdown, contextWindow: 100_000, usedTokens: 45_000 },
+					contextWindow: 100_000,
+					model: "claude-opus-4-6",
+				},
+			};
+		});
+		useSessionStore.setState({
+			compactionBoundaries: { thresholdPercent: 85, speculationPercent: 75 },
+		});
+		useUiStore.getState().openContextReport();
+		container = document.createElement("div");
+		document.body.appendChild(container);
+		root = createRoot(container);
+
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<SessionRuntimeProvider runtime={{ tabId: "ctx-tab-rich", command: cmd, stores: new Map() }}>
+						<ContextReportDialog />
+					</SessionRuntimeProvider>
+				</I18nProvider>,
+			);
+		});
+		await act(async () => {
+			await Promise.resolve();
+		});
+
+		const text = document.body.textContent ?? "";
+		expect(text).toContain("claude-opus-4-6");
+		expect(text).toContain("45.0k / 100.0k tokens (45% used)");
+		expect(text).toContain("Built-in tools");
+		expect(text).toContain("Custom tools");
+		expect(text).toContain("Assistant thinking");
+		expect(text).toContain("Tool output");
+		// Full report retains zero-token categories (Skills) alongside buffer & free space.
+		expect(text).toContain("Skills");
+		expect(text).toContain("Auto-compact buffer");
+		expect(text).toContain("Free space");
+		expect(document.body.querySelector('[data-boundary="threshold"]')?.getAttribute("title")).toBe(
+			"Auto-compact at 85%",
+		);
+		expect(document.body.querySelector('[data-boundary="speculation"]')?.getAttribute("title")).toBe(
+			"Pre-summary at 75%",
+		);
 	});
 });

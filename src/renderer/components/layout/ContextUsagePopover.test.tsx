@@ -2,11 +2,36 @@ import { parseHTML } from "linkedom";
 import { act } from "react";
 import type { Root } from "react-dom/client";
 import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
-import type { RpcContextReportResult, RpcResponse } from "../../../shared/rpc-types";
+import type {
+	ContextCategoryBreakdown,
+	RpcCommand,
+	RpcContextReportResult,
+	RpcResponse,
+} from "../../../shared/rpc-types";
 import { OVERLAY_EXIT_MS } from "../../hooks/use-overlay-presence";
 import { I18nProvider } from "../../lib/i18n";
 import { useSessionStore } from "../../stores/session";
 import { useUiStore } from "../../stores/ui";
+
+const tenCategoryBreakdown: ContextCategoryBreakdown = {
+	contextWindow: 1_000_000,
+	usedTokens: 161_900,
+	autoCompactBufferTokens: 150_000,
+	freeTokens: 688_100,
+	thresholdTokens: 850_000,
+	categories: [
+		{ id: "system-prompt", label: "System Prompt", tokens: 1_000 },
+		{ id: "instruction-files", label: "Instruction Files", tokens: 200 },
+		{ id: "skills", label: "Skills", tokens: 300 },
+		{ id: "built-in-tools", label: "Built-in Tools", tokens: 6_400 },
+		{ id: "custom-tools", label: "Custom Tools", tokens: 0 },
+		{ id: "user-messages", label: "User / Developer Messages", tokens: 40_000 },
+		{ id: "assistant-messages", label: "Assistant Messages", tokens: 50_000 },
+		{ id: "assistant-thinking", label: "Assistant Thinking", tokens: 14_000 },
+		{ id: "tool-calls", label: "Tool Calls", tokens: 20_000 },
+		{ id: "tool-output", label: "Tool Output", tokens: 30_000 },
+	],
+};
 
 const reportWithoutWindow: RpcContextReportResult = {
 	contextWindow: 0,
@@ -262,5 +287,91 @@ describe("ContextUsagePopover", () => {
 		expect(reportButton).toBeDefined();
 		await act(async () => reportButton?.click());
 		expect(useUiStore.getState().contextReportOpen).toBe(true);
+	});
+
+	it("renders the 10-category breakdown omitting zero-token categories and shows compaction/speculation markers", async () => {
+		const rpcMock = (window as unknown as { omp: { rpc: Record<string, unknown> } }).omp.rpc;
+		const command = vi.fn(async (cmd: RpcCommand): Promise<RpcResponse> => {
+			if (cmd.type === "get_context_breakdown") {
+				return {
+					type: "response",
+					command: "get_context_breakdown",
+					success: true,
+					data: tenCategoryBreakdown,
+				};
+			}
+			return { type: "response", command: "get_context_report", success: true, data: report };
+		});
+		rpcMock.command = command;
+		try {
+			useSessionStore.setState({
+				contextUsage: { contextWindow: 1_000_000, percent: 16.19, tokens: 161_900 },
+				compactionBoundaries: { thresholdPercent: 85, speculationPercent: 75 },
+				sessionId: "session-rich",
+				status: "ready",
+			});
+			await mount(850_000);
+
+			await act(async () => (container.querySelector("button") as unknown as HTMLButtonElement).click());
+			const dialog = document.querySelector("#omp-context-usage-popover");
+			const rows = [...(dialog?.querySelectorAll("li") ?? [])].map(row => row.textContent);
+			// Zero-token "Custom tools" is omitted in the compact popover; buffer & free space trail.
+			expect(rows).toEqual([
+				"System prompt~1.0k0.1%",
+				"Instruction files~200<0.1%",
+				"Skills~300<0.1%",
+				"Built-in tools~6.4k0.6%",
+				"User messages~40.0k4.0%",
+				"Assistant messages~50.0k5.0%",
+				"Assistant thinking~14.0k1.4%",
+				"Tool calls~20.0k2.0%",
+				"Tool output~30.0k3.0%",
+				"Auto-compact buffer~150.0k15.0%",
+				"Free space~688.1k68.8%",
+			]);
+			expect(dialog?.querySelector('[data-boundary="threshold"]')?.getAttribute("title")).toBe(
+				"Auto-compact at 85%",
+			);
+			expect(dialog?.querySelector('[data-boundary="speculation"]')?.getAttribute("title")).toBe(
+				"Pre-summary at 75%",
+			);
+			expect(dialog?.textContent).toContain("Auto-compact at 85%");
+			expect(dialog?.textContent).toContain("Pre-summary at 75%");
+		} finally {
+			delete rpcMock.command;
+		}
+	});
+
+	it("hides compaction tick markers cleanly when compactionBoundaries is null and falls back on get_context_breakdown error", async () => {
+		const rpcMock = (window as unknown as { omp: { rpc: Record<string, unknown> } }).omp.rpc;
+		rpcMock.command = vi.fn(async (cmd: RpcCommand): Promise<RpcResponse> => {
+			if (cmd.type === "get_context_breakdown") {
+				return {
+					type: "response",
+					command: "get_context_breakdown",
+					success: false,
+					error: "Unknown command: get_context_breakdown",
+				};
+			}
+			return { type: "response", command: "get_context_report", success: true, data: report };
+		});
+		try {
+			useSessionStore.setState({
+				contextUsage: { contextWindow: 1_000_000, percent: 16.19, tokens: 161_900 },
+				compactionBoundaries: null,
+				sessionId: "session-old-sidecar",
+				status: "ready",
+			});
+			await mount(null);
+
+			await act(async () => (container.querySelector("button") as unknown as HTMLButtonElement).click());
+			const dialog = document.querySelector("#omp-context-usage-popover");
+			expect(dialog?.querySelector('[data-boundary="threshold"]')).toBeNull();
+			expect(dialog?.querySelector('[data-boundary="speculation"]')).toBeNull();
+			expect(dialog?.textContent).not.toContain("Auto-compact at");
+			expect(dialog?.textContent).toContain("Messages~154.0k15.4%");
+		} finally {
+			delete rpcMock.command;
+		}
 	});
 });

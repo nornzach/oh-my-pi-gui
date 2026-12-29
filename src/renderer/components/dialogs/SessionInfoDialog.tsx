@@ -11,12 +11,14 @@ import { useTabRpc } from "../../lib/tab-rpc";
 import { Copy, FolderOpen, Gauge, Link2, Pin, PinOff, RotateCcw, Sliders } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
+	ContextCategoryBreakdown,
 	RpcSamplingState,
 	RpcSessionOAuthAccountsResult,
 	RpcSessionState,
 	SessionStats,
 } from "../../../shared/rpc-types";
-import { contextUsageView } from "../../lib/context-usage";
+import { fetchContextBreakdown } from "../../hooks/use-context-report";
+import { contextCategorySegments, contextUsageView, isContextCategoryBreakdown } from "../../lib/context-usage";
 import { describeError } from "../../lib/errors";
 import { basename, cx, formatCost, formatPercent, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -30,6 +32,7 @@ import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runti
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { AsyncSection, Badge, Button, Modal, ProgressBar } from "../common";
+import { ContextBreakdown } from "../layout/ContextBreakdown";
 
 interface Row {
 	label: string;
@@ -75,6 +78,7 @@ export function SessionInfoDialog() {
 	const sessionId = useSessionStore(state => state.sessionId);
 	const isStreaming = useSessionStore(state => state.isStreaming);
 	const cacheWarming = useSessionStore(state => state.cacheWarming);
+	const compactionBoundaries = useSessionStore(state => state.compactionBoundaries);
 	const sampling = useSessionStore(state => state.sampling);
 	const slowModeSupported = useModelStore(state => state.slowModeSupported);
 	const slowModeEnabled = useModelStore(state => state.slowModeEnabled);
@@ -83,6 +87,7 @@ export function SessionInfoDialog() {
 	const close = useUiStore(state => state.closeSessionInfo);
 
 	const [stats, setStats] = useState<SessionStats | null>(null);
+	const [contextBreakdown, setContextBreakdown] = useState<ContextCategoryBreakdown | null>(null);
 	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [oauthAccounts, setOauthAccounts] = useState<RpcSessionOAuthAccountsResult | null>(null);
@@ -136,6 +141,7 @@ export function SessionInfoDialog() {
 		const originTabId = tabId;
 		if (!sidecarReady) {
 			setStats(null);
+			setContextBreakdown(null);
 			setOauthAccounts(null);
 			setWarmingMode("");
 			setLoading(false);
@@ -146,15 +152,21 @@ export function SessionInfoDialog() {
 		setError(null);
 		setWarmingMode("");
 		try {
-			const [response, accountsResponse, stateResponse, settingsResponse] = await Promise.all([
+			const [response, accountsResponse, stateResponse, settingsResponse, breakdownResponse] = await Promise.all([
 				tabRpc.getSessionStats(),
 				tabRpc.getSessionOAuthAccounts().catch(() => null),
 				tabRpc.getState().catch(() => null),
 				tabRpc.getSettings(["providers.cacheWarming"]).catch(() => null),
+				fetchContextBreakdown(tabRpc).catch(() => null),
 			]);
 			if (reloadGenRef.current !== gen) return;
 			if (response.success) setStats(response.data as SessionStats);
 			else setError(describeError(response.error));
+			setContextBreakdown(
+				breakdownResponse?.success && isContextCategoryBreakdown(breakdownResponse.data)
+					? breakdownResponse.data
+					: null,
+			);
 			setOauthAccounts(
 				accountsResponse?.success
 					? ((accountsResponse.data as RpcSessionOAuthAccountsResult | null) ?? null)
@@ -163,8 +175,14 @@ export function SessionInfoDialog() {
 			if (stateResponse?.success && stateResponse.data) {
 				const liveState = stateResponse.data as RpcSessionState;
 				const originSession = sessionRuntimeStore<SessionStore>(originTabId, "session");
-				if (originSession && liveState.sampling !== undefined) {
-					originSession.setState({ sampling: liveState.sampling });
+				if (originSession) {
+					if (liveState.sampling !== undefined) originSession.setState({ sampling: liveState.sampling });
+					if (liveState.compactionBoundaries !== undefined) {
+						originSession.setState({ compactionBoundaries: liveState.compactionBoundaries });
+					}
+					if (liveState.modelPresets !== undefined) {
+						originSession.setState({ modelPresets: liveState.modelPresets });
+					}
 				}
 			}
 			const rawWarming = settingsResponse?.success
@@ -298,6 +316,7 @@ export function SessionInfoDialog() {
 	useEffect(() => {
 		if (!open) return;
 		setStats(null);
+		setContextBreakdown(null);
 		setOauthAccounts(null);
 		setWarmingMode("");
 		setError(null);
@@ -339,7 +358,8 @@ export function SessionInfoDialog() {
 		}
 	};
 
-	const contextView = stats?.contextUsage ? contextUsageView(stats.contextUsage) : null;
+	const contextView =
+		contextBreakdown || stats?.contextUsage ? contextUsageView(stats?.contextUsage, contextBreakdown) : null;
 	const handleArtifactFolder = async (action: "open" | "copy") => {
 		try {
 			await accessLocalDirectory(action, tabRpc);
@@ -746,33 +766,59 @@ export function SessionInfoDialog() {
 									.map(([id, count]) => ({ label: id, value: String(count) }))}
 							/>
 						)}
-						{stats.contextUsage && contextView && (
+						{(stats.contextUsage || contextBreakdown) && contextView && (
 							<section>
 								<h3 className="mb-1 text-omp-xxs font-semibold text-(--omp-dim)">
 									{t("sessionInfo.contextWindow")}
 								</h3>
 								<div className="rounded-md border border-(--omp-border-muted) px-2.5 py-2">
-									<ProgressBar
-										value={contextView.capacityKnown ? contextView.percent / 100 : 0}
-										valueText={
-											contextView.capacityKnown
-												? formatPercent(contextView.percent, 1)
-												: t("contextUsage.windowUnknown")
-										}
-									/>
-									<div className="mt-1.5 flex items-center justify-between text-omp-xs text-(--omp-muted)">
-										<span>
-											{contextView.capacityKnown
-												? `${formatTokens(contextView.usedTokens)} / ${formatTokens(contextView.contextWindow)}`
-												: formatTokens(contextView.usedTokens)}{" "}
-											{t("sessionInfo.tokens")}
-										</span>
-										<span className="font-mono tabular-nums">
-											{contextView.capacityKnown
-												? formatPercent(contextView.percent, 1)
-												: formatTokens(null)}
-										</span>
-									</div>
+									{contextBreakdown ? (
+										<>
+											<div className="mb-2 flex items-center justify-between text-omp-xs text-(--omp-muted)">
+												<span>
+													{contextView.capacityKnown
+														? `${formatTokens(contextView.usedTokens)} / ${formatTokens(contextView.contextWindow)}`
+														: formatTokens(contextView.usedTokens)}{" "}
+													{t("sessionInfo.tokens")}
+												</span>
+												<span className="font-mono tabular-nums">
+													{contextView.capacityKnown
+														? formatPercent(contextView.percent, 1)
+														: formatTokens(null)}
+												</span>
+											</div>
+											<ContextBreakdown
+												approximate
+												boundaries={compactionBoundaries}
+												segments={contextCategorySegments(contextBreakdown, { compact: true })}
+												view={contextView}
+											/>
+										</>
+									) : (
+										<>
+											<ProgressBar
+												value={contextView.capacityKnown ? contextView.percent / 100 : 0}
+												valueText={
+													contextView.capacityKnown
+														? formatPercent(contextView.percent, 1)
+														: t("contextUsage.windowUnknown")
+												}
+											/>
+											<div className="mt-1.5 flex items-center justify-between text-omp-xs text-(--omp-muted)">
+												<span>
+													{contextView.capacityKnown
+														? `${formatTokens(contextView.usedTokens)} / ${formatTokens(contextView.contextWindow)}`
+														: formatTokens(contextView.usedTokens)}{" "}
+													{t("sessionInfo.tokens")}
+												</span>
+												<span className="font-mono tabular-nums">
+													{contextView.capacityKnown
+														? formatPercent(contextView.percent, 1)
+														: formatTokens(null)}
+												</span>
+											</div>
+										</>
+									)}
 								</div>
 							</section>
 						)}

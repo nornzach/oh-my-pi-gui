@@ -206,7 +206,6 @@ export function applyTheme(mode: ThemeMode, options?: ApplyThemeOptions): void {
  * Scale the reading and UI typography together; spacing remains a separate preference.
  */
 export function applyFontSize(size: number): void {
-	document.body.style.fontSize = `${size}px`;
 	document.documentElement.style.setProperty("--gui-font-size", `${size}px`);
 	try {
 		window.localStorage?.setItem(FONT_SIZE_STORAGE_KEY, String(size));

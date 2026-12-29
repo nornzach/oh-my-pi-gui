@@ -1,9 +1,15 @@
 import { CircleGauge, LoaderCircle, RotateCw } from "lucide-react";
 import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import type { CompactionBoundaries } from "../../../shared/rpc-types";
 import { useContextReport } from "../../hooks/use-context-report";
 import { useOverlayPresence } from "../../hooks/use-overlay-presence";
-import { contextSegments, contextUsageView, formatContextUsage } from "../../lib/context-usage";
+import {
+	contextCategorySegments,
+	contextSegments,
+	contextUsageView,
+	formatContextUsage,
+} from "../../lib/context-usage";
 import { cx, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useSessionStore } from "../../stores/session";
@@ -33,14 +39,21 @@ function approximateTokens(tokens: number): string {
  * bar says compaction fires (null when it is off), so the buffer drawn here
  * matches the threshold shown beside it.
  */
-export function ContextUsagePopover({ autoCompactAt = null }: { autoCompactAt?: number | null }) {
+export function ContextUsagePopover({
+	autoCompactAt = null,
+	boundaries,
+}: {
+	autoCompactAt?: number | null;
+	boundaries?: CompactionBoundaries | null;
+}) {
 	const t = useT();
 	const openContextReport = useUiStore(state => state.openContextReport);
 	const compactionCount = useSessionStore(state => state.compactionCount);
+	const storeBoundaries = useSessionStore(state => state.compactionBoundaries);
 	const [open, setOpen] = useState(false);
 	const [pinned, setPinned] = useState(false);
 	const [anchor, setAnchor] = useState<AnchorPosition | null>(null);
-	const { contextUsage, breakdown, loading, error, retry } = useContextReport(open);
+	const { contextUsage, breakdown, report, loading, error, retry } = useContextReport(open);
 	const buttonRef = useRef<HTMLButtonElement>(null);
 	const popoverRef = useRef<HTMLDivElement>(null);
 	const closeTimer = useRef<number | undefined>(undefined);
@@ -114,9 +127,14 @@ export function ContextUsagePopover({ autoCompactAt = null }: { autoCompactAt?: 
 		};
 	}, [dismiss, open, updateAnchor]);
 
-	const view = contextUsageView(contextUsage, breakdown);
+	const effectiveBoundaries = boundaries !== undefined ? boundaries : storeBoundaries;
+	const view = contextUsageView(contextUsage, breakdown ?? report?.breakdown);
 	const { capacityKnown, contextWindow, percent, usedTokens } = view;
-	const segments = breakdown ? contextSegments(breakdown, view, autoCompactAt) : [];
+	const segments = breakdown
+		? contextCategorySegments(breakdown, { compact: true })
+		: report?.breakdown
+			? contextSegments(report.breakdown, view, autoCompactAt)
+			: [];
 
 	if (!contextUsage) return null;
 
@@ -227,7 +245,13 @@ export function ContextUsagePopover({ autoCompactAt = null }: { autoCompactAt?: 
 							</div>
 						)}
 
-						<ContextBreakdown approximate className="mt-3" segments={segments} view={view} />
+						<ContextBreakdown
+							approximate
+							boundaries={effectiveBoundaries}
+							className="mt-3"
+							segments={segments}
+							view={view}
+						/>
 
 						{loading && segments.length === 0 ? (
 							<div className="flex items-center gap-2 py-5 text-omp-md text-[var(--omp-dim)]">

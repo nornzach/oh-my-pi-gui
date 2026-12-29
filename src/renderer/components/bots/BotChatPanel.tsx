@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import {
 	type ClipboardEvent,
+	type CSSProperties,
 	type DragEvent,
 	Fragment,
 	memo,
@@ -755,6 +756,7 @@ const BotComposerInput = memo(function BotComposerInput({
 	const workspaceActive = useBotWorkspaceActive();
 	const rpc = useTabRpc();
 	const activeTabId = useTabsStore(s => s.activeTabId);
+	const composerFontScale = useUiStore(s => s.composerFontScale);
 	const setTargetDraft = useBotHostStore(s => s.setTargetDraft);
 	const compactBotContext = useBotHostStore(s => s.compactBotContext);
 	const dismissPromptSuggestion = useBotHostStore(s => s.dismissPromptSuggestion);
@@ -919,7 +921,10 @@ const BotComposerInput = memo(function BotComposerInput({
 					onHoverIndex={setSlashSelectedIdx}
 				/>
 				<BotConnectorPopover open={connectorsOpen} botId={bot.id} onClose={() => setConnectorsOpen(false)} />
-				<div className="omp-bot-composer flex flex-col">
+				<div
+					className="omp-bot-composer flex flex-col"
+					style={{ "--composer-font-scale": composerFontScale / 100 } as CSSProperties}
+				>
 					{dictation.view && (
 						<div className="px-2 pt-2">
 							<DictationStrip view={dictation.view} onDone={dictation.stop} onCancel={dictation.cancel} />
@@ -1110,14 +1115,14 @@ const BotComposerInput = memo(function BotComposerInput({
 										}
 									}
 								}}
-								className="max-h-40 min-h-[36px] w-full flex-1 resize-none bg-transparent py-[7px] pl-1 text-omp-md leading-[22px] text-(--omp-text) placeholder:text-(--omp-dim) [field-sizing:content] focus:outline-none"
+								className="omp-bot-composer-text max-h-40 min-h-[36px] w-full flex-1 resize-none bg-transparent py-[7px] pl-1 leading-[1.55] text-(--omp-text) placeholder:text-(--omp-dim) [field-sizing:content] focus:outline-none"
 							/>
 							{activeGhostSuggestion && (
 								<div
 									data-bot-ghost-suggestion=""
 									className="pointer-events-none absolute inset-y-0 right-1 left-1 flex items-center justify-between gap-2 overflow-hidden"
 								>
-									<span className="truncate text-omp-md leading-[22px] text-(--omp-dim)/75">
+									<span className="omp-composer-prediction truncate leading-[1.55] text-(--omp-dim)/75">
 										{activeGhostSuggestion}
 									</span>
 									<button

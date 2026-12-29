@@ -20,7 +20,7 @@ import { useTabRpc } from "../../lib/tab-rpc";
 import { ArrowLeft, Check, ChevronsUpDown, MessageSquare, Pause, Play, RefreshCw, Square, X } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RpcAgentDefinitionInfo, SubagentSnapshot } from "../../../shared/rpc-types";
-import { cx } from "../../lib/format";
+import { cx, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { abortActiveTurn } from "../../lib/messages";
@@ -513,6 +513,41 @@ const HubRow = memo(function HubRow({
 	// upstream exposes specifically for clearing it from the registry.
 	const actionableLive = (live || agent.status === "stale") && agent.kind !== "advisor";
 	const revivable = parked && agent.kind !== "advisor";
+	const contextWindow = agent.progress?.contextWindow;
+	const contextTokens = agent.progress?.contextTokens;
+	const hasContext = contextWindow !== undefined && contextWindow > 0 && contextTokens !== undefined;
+	const contextPercent = hasContext ? Math.min(100, Math.max(0, (contextTokens / contextWindow) * 100)) : 0;
+	const boundaries = agent.compactionBoundaries ?? null;
+	const thresholdPercent =
+		boundaries &&
+		Number.isFinite(boundaries.thresholdPercent) &&
+		boundaries.thresholdPercent > 0 &&
+		boundaries.thresholdPercent <= 100
+			? boundaries.thresholdPercent
+			: null;
+	const speculationPercent =
+		boundaries &&
+		boundaries.speculationPercent !== null &&
+		Number.isFinite(boundaries.speculationPercent) &&
+		boundaries.speculationPercent > 0 &&
+		boundaries.speculationPercent < 100
+			? boundaries.speculationPercent
+			: null;
+	const thresholdLabel =
+		thresholdPercent !== null ? t("context.boundary.compactAt", { pct: String(Math.round(thresholdPercent)) }) : null;
+	const speculationLabel =
+		speculationPercent !== null
+			? t("context.boundary.speculateAt", { pct: String(Math.round(speculationPercent)) })
+			: null;
+	const contextBarTitle = [
+		hasContext
+			? t("contextUsage.ofWindow", { percent: Math.round(contextPercent), window: formatTokens(contextWindow) })
+			: null,
+		speculationLabel,
+		thresholdLabel,
+	]
+		.filter(Boolean)
+		.join(" · ");
 
 	return (
 		<div className="rounded-lg border border-(--omp-border-muted) bg-transparent">
@@ -603,6 +638,57 @@ const HubRow = memo(function HubRow({
 					<span className="ml-auto min-w-0 flex-1 truncate text-right text-(--omp-dim)">{lastUpdate}</span>
 				)}
 			</div>
+			{(hasContext || thresholdPercent !== null) && (
+				<div className="flex items-center gap-2 px-3 pb-2 text-omp-xxs text-(--omp-dim)" title={contextBarTitle}>
+					<div className="relative h-1.5 flex-1">
+						<div
+							aria-label={contextBarTitle || t("contextUsage.title")}
+							aria-valuemax={100}
+							aria-valuemin={0}
+							aria-valuenow={Math.round(contextPercent)}
+							className="h-full overflow-hidden rounded-full bg-(--omp-progress-bg)"
+							role="progressbar"
+						>
+							<span
+								aria-hidden="true"
+								className={cx(
+									"block h-full rounded-full",
+									thresholdPercent !== null && contextPercent >= thresholdPercent
+										? "bg-(--omp-warning)"
+										: "bg-(--omp-accent)",
+								)}
+								style={{ width: `${contextPercent}%` }}
+							/>
+						</div>
+						{speculationPercent !== null && speculationLabel && (
+							<span
+								aria-label={speculationLabel}
+								className="pointer-events-none absolute -top-0.5 -bottom-0.5 w-0.5 -translate-x-1/2 rounded-full bg-(--omp-info) opacity-85"
+								data-boundary="speculation"
+								style={{ left: `${speculationPercent}%` }}
+								title={speculationLabel}
+							/>
+						)}
+						{thresholdPercent !== null && thresholdLabel && (
+							<span
+								aria-label={thresholdLabel}
+								className="pointer-events-none absolute -top-0.5 -bottom-0.5 w-0.5 -translate-x-1/2 rounded-full bg-(--omp-warning)"
+								data-boundary="threshold"
+								style={{ left: `${thresholdPercent}%` }}
+								title={thresholdLabel}
+							/>
+						)}
+					</div>
+					{hasContext && (
+						<span className="shrink-0 font-mono tabular-nums">
+							{t("contextUsage.ofWindow", {
+								percent: Math.round(contextPercent),
+								window: formatTokens(contextWindow),
+							})}
+						</span>
+					)}
+				</div>
+			)}
 		</div>
 	);
 });

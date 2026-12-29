@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { AgentMessage, SessionStats } from "../../../shared/rpc-types";
 import {
 	buildSettledExecutionRanges,
+	messagesCacheHitPercent,
 	sessionCacheHitPercent,
 	sessionExecutionDurationFromSettled,
 	sessionExecutionDurationMs,
@@ -14,6 +15,53 @@ const stats = {
 describe("session metrics", () => {
 	it("uses the shared cache-hit formula", () => {
 		expect(sessionCacheHitPercent(stats)).toBe(60);
+	});
+
+	it("excludes cacheReadMissing turns with zero cacheRead from session and message cache hit denominators", () => {
+		const mixedMessages = [
+			{ role: "assistant", usage: { input: 100, output: 20, cacheRead: 300, cacheWrite: 100 } },
+			{
+				role: "assistant",
+				usage: { input: 500, output: 40, cacheRead: 0, cacheWrite: 0, cacheReadMissing: true },
+			},
+		] as AgentMessage[];
+		const mixedStats = {
+			tokens: { input: 600, output: 60, reasoning: 0, cacheRead: 300, cacheWrite: 100, total: 1060 },
+		} as SessionStats;
+
+		expect(sessionCacheHitPercent(mixedStats, mixedMessages)).toBe(60);
+		expect(messagesCacheHitPercent(mixedMessages)).toBe(60);
+	});
+
+	it("returns null when all assistant turns have cacheReadMissing instead of reporting 0%", () => {
+		const codexOnlyMessages = [
+			{
+				role: "assistant",
+				usage: { input: 1200, output: 200, cacheRead: 0, cacheWrite: 0, cacheReadMissing: true },
+			},
+			{
+				role: "assistant",
+				usage: { input: 800, output: 150, cacheRead: 0, cacheWrite: 0, cacheReadMissing: true },
+			},
+		] as AgentMessage[];
+		const codexOnlyStats = {
+			tokens: { input: 2000, output: 350, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 2350 },
+		} as SessionStats;
+
+		expect(sessionCacheHitPercent(codexOnlyStats, codexOnlyMessages)).toBeNull();
+		expect(messagesCacheHitPercent(codexOnlyMessages)).toBeNull();
+	});
+
+	it("still reports 0% when turns genuinely observed zero cache hits (cacheReadMissing absent)", () => {
+		const missMessages = [
+			{ role: "assistant", usage: { input: 1000, output: 100, cacheRead: 0, cacheWrite: 0 } },
+		] as AgentMessage[];
+		const missStats = {
+			tokens: { input: 1000, output: 100, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 1100 },
+		} as SessionStats;
+
+		expect(sessionCacheHitPercent(missStats, missMessages)).toBe(0);
+		expect(messagesCacheHitPercent(missMessages)).toBe(0);
 	});
 
 	it("counts model and tool wall time without double-counting parallel work", () => {

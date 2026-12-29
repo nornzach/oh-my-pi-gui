@@ -313,15 +313,15 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		description:
 			"/btw에 메인 세션용 실행 요청·수정·선호 사항이 들어오면 클릭 또는 Alt+I(app.btw.inject)로 보낼 수 있는 스티어링 초안을 <inject> 태그로 제안합니다.",
 	},
+	"btw.ternActions": {
+		label: "/btw 및 사이드 응답 Tern 동작",
+		description:
+			"Tern에서 요청 시 /btw 및 사이드 응답이 새 블록, 탭, 세션 및 파일을 열 수 있도록 허용합니다. 그 안에서 명령을 실행하거나 블록에 입력·이동·닫기 동작은 절대 수행하지 않습니다.",
+	},
 	steeringTarget: {
 		label: "스티어링 대상",
 		description:
 			"에이전트 작업 중 Enter 동작: steer는 메시지를 에이전트에 직접 보내고, aside는 실행당 하나의 사이드 대화에서 즉시 응답하며 조치가 필요한 요청만 에이전트에 전달합니다(Enter를 빠르게 두 번 누르면 에이전트에 바로 전송).",
-	},
-	"aside.holdLatest": {
-		label: "최신 사이드 응답 고정",
-		description:
-			"접거나 새 사이드 응답이 오거나 에이전트가 답변하기 전까지 최신 사이드 응답(스티어링 대상: aside)을 대화 하단에 유지합니다. 끄면 각 사이드 응답이 보낸 위치에 남습니다.",
 	},
 	"task.agentSpotlightOverrides": {
 		label: "서브에이전트 Spotlight 재정의",
@@ -544,6 +544,11 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		description:
 			"인계 문서 생성이 실패 처리되고 자동 압축이 다음 방법을 시도하기까지 허용할 시간(초)입니다. 0으로 설정하면 제한을 해제합니다.",
 	},
+	"compaction.snapcompactReminder": {
+		label: "SnapCompact 복구 알림",
+		description:
+			"SnapCompact 이후 모델이 history://current/archive에서 이전 도구 호출과 출력을 grep하고 읽을 수 있음을 알립니다.",
+	},
 	"compaction.idleEnabled": {
 		label: "유휴 압축",
 		description:
@@ -705,6 +710,15 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		label: "백그라운드 CPU 샘플링",
 		description:
 			"에이전트가 실행되는 동안 임의 간격으로 모든 스레드를 5~20초간 CPU 프로파일링합니다. 데몬이 CPU 핫스팟과 이벤트 루프 지연을 에이전트 디렉터리의 perf/perf.db에 집계합니다.",
+	},
+	"dev.perfPush.endpoint": {
+		label: "CPU 샘플링 요약 엔드포인트",
+		description:
+			"백그라운드 CPU 샘플링이 켜져 있는 동안 12시간마다 CPU 샘플 요약을 수신할 전체 URL입니다. 요약 토큰도 함께 설정해야 하며, omp 자체의 함수·스레드·시간만 포함되고 프로젝트·프롬프트·명령은 절대 포함되지 않습니다.",
+	},
+	"dev.perfPush.token": {
+		label: "CPU 샘플링 요약 토큰",
+		description: "CPU 샘플링 요약 엔드포인트로 전송되는 Bearer 토큰입니다.",
 	},
 	"dev.autoqaConsent": {
 		label: "Auto QA 동의 상태",
@@ -950,6 +964,11 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		label: "예기치 않은 중지 감지",
 		description:
 			"어시스턴트가 표시되는 메시지 없이 중지되면 자동으로 복구합니다. Smart 모드는 소형 모델로 텍스트만 출력하고 멈춘 경우도 분류합니다.",
+	},
+	"features.yieldToAsk": {
+		label: "텍스트 질문을 대화형 폼으로 전환",
+		description:
+			"어시스턴트가 일반 텍스트로 확인이나 선택을 요청하며 턴을 마칠 때 이를 감지해, 턴 완료로 표시하기 전에 대화형 질문 폼을 엽니다.",
 	},
 	"fetch.enabled": { label: "URL 읽기", description: "read 도구가 URL을 가져와 처리하도록 허용합니다." },
 	"find.enabled": {
@@ -1224,14 +1243,14 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 			"모델 호환성을 위해 큰 이미지를 최대 1568px로 축소하지 않습니다. 첨부 이미지와 @file 이미지는 원본 크기를 유지하며, 제공자에 따라 거부될 수 있습니다. 확장 기능의 before_agent_start 페이로드 및 사용자 지정 메시지에서 온 이미지는 그대로 크기 제한이 적용됩니다. 확장 기능 컨텍스트 훅이 추가한 이미지는 크기가 조정되지 않지만, 모델이 디코딩할 수 없는 WebP는 활성화 시 전체 크기로 다시 인코딩됩니다.",
 	},
 	"images.questionRouting": {
-		label: "이미지 질문 모델 라우팅",
+		label: "이미지 질문 및 녹음 전사 라우팅",
 		description:
-			"read의 ?q= 이미지 질문에 응답할 모델을 선택합니다. 자동은 비전 역할, 기본 역할, 활성 모델 순으로 시도한 뒤 다른 제공자의 사용 가능한 비전 모델까지 탐색합니다. 활성 모델 전용은 현재 모델만 사용하며 이미지를 읽을 수 없으면 실패합니다.",
+			"read의 ?q= 이미지 질문에 응답하고 녹음의 :transcript를 작성할 모델을 선택합니다. 자동은 이미지를 비전 역할, 기본 역할, 활성 모델, 그다음 다른 제공자의 사용 가능한 비전 모델 순으로 보내고, 녹음은 활성 모델로 보내거나 사용자가 비전·기본 역할에 지정한 모델만 사용합니다. 활성 모델 전용은 현재 모델만 사용하며 처리할 수 없으면 실패합니다.",
 	},
 	"images.questionTimeoutMs": {
-		label: "이미지 질문 시간 초과",
+		label: "이미지 질문 및 전사 시간 초과",
 		description:
-			"read의 ?q= 이미지 질문에 사용되는 비전 모델 요청당 시간 초과(밀리초)입니다. 제공자가 멈추면 수동 중단까지 대기하지 않고 빠르게 시간 초과 오류를 반환합니다. 0으로 설정하면 시간 초과를 비활성화합니다.",
+			"read의 ?q= 이미지 질문 및 :transcript 처리에 사용되는 모델 호출의 요청당 시간 초과(밀리초)입니다. 제공자가 멈추면 수동 중단까지 대기하지 않고 빠르게 시간 초과 오류를 반환합니다. 0으로 설정하면 시간 초과를 비활성화합니다.",
 	},
 	"images.urls.backends": {
 		label: "이미지 URL 백엔드",
@@ -3157,9 +3176,9 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 			"응답 진행이 없을 때 아래에 제공자 요청 상태(대기, 재시도 또는 데이터 없음)를 표시하기까지의 대기 시간(초)입니다.",
 	},
 	"paste.autoFileThreshold": {
-		label: "대용량 붙여넣기 자동 파일 저장 임계값",
+		label: "대용량 붙여넣기 파일 첨부 우선",
 		description:
-			"이 줄 수를 초과하는 붙여넣기는 대용량 붙여넣기 메뉴를 건너뛰고 즉시 local:// 파일로 저장합니다. 0은 자동 저장을 끕니다.",
+			"이 줄 수를 초과하는 붙여넣기에서는 대용량 붙여넣기 메뉴의 맨 위에 '로컬 파일로 첨부'를 배치하고 기본 선택합니다. 0은 기본 순서를 유지합니다.",
 	},
 	thinkingTitles: {
 		label: "요약 대신 사고 제목 표시",

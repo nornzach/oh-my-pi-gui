@@ -1299,4 +1299,12 @@ export const TH_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"Dark arrow with a light tip and a bright inner edge": "ลูกศรสีเข้มพร้อมปลายสีอ่อนและขอบด้านในสว่าง",
 	"whiskers-latest": "whiskers-latest",
 	"whiskers-1.0.0": "whiskers-1.0.0",
+	Inception: "Inception",
+	"Inception shut down the Mercury API after 2026-12-28.": "Inception ปิดให้บริการ Mercury API หลังวันที่ 2026-12-28",
+	"Enabled when a native judge is available (default)": "เปิดใช้งานเมื่อมีโมเดล judge แบบเนทีฟพร้อมใช้ (ค่าเริ่มต้น)",
+	"Always classify text-only stops in interactive TUI sessions": "จำแนกการหยุดที่มีเฉพาะข้อความเสมอในเซสชัน TUI แบบโต้ตอบ",
+	"Images: any available vision model. Recordings: only the active model or one you configured.":
+		"รูปภาพ: โมเดล vision ใดก็ได้ที่พร้อมใช้ เสียงบันทึก: เฉพาะโมเดลปัจจุบันหรือโมเดลที่คุณตั้งค่าไว้",
+	"Never send images or recordings to another model or provider.":
+		"ไม่ส่งรูปภาพหรือเสียงบันทึกไปยังโมเดลหรือผู้ให้บริการอื่นโดยเด็ดขาด",
 };

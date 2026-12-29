@@ -2,7 +2,7 @@ import { parseHTML } from "linkedom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
-import type { RpcResponse, SessionStats } from "../../../shared/rpc-types";
+import type { ContextCategoryBreakdown, RpcCommand, RpcResponse, SessionStats } from "../../../shared/rpc-types";
 import { I18nProvider } from "../../lib/i18n";
 import { useSessionStore } from "../../stores/session";
 import { useUiStore } from "../../stores/ui";
@@ -149,5 +149,60 @@ describe("SessionInfoDialog", () => {
 		await act(async () => useSessionStore.setState({ status: "exited" }));
 		await flush();
 		expect(document.body.textContent ?? "").toContain("Agent not connected");
+	});
+
+	it("renders 10-category context breakdown and compaction boundaries when get_context_breakdown succeeds", async () => {
+		const richBreakdown: ContextCategoryBreakdown = {
+			contextWindow: 200_000,
+			usedTokens: 60_000,
+			autoCompactBufferTokens: 30_000,
+			freeTokens: 110_000,
+			categories: [
+				{ id: "system-prompt", label: "System Prompt", tokens: 4_000 },
+				{ id: "instruction-files", label: "Instruction Files", tokens: 0 },
+				{ id: "skills", label: "Skills", tokens: 0 },
+				{ id: "built-in-tools", label: "Built-in Tools", tokens: 8_000 },
+				{ id: "custom-tools", label: "Custom Tools", tokens: 0 },
+				{ id: "user-messages", label: "User / Developer Messages", tokens: 12_000 },
+				{ id: "assistant-messages", label: "Assistant Messages", tokens: 16_000 },
+				{ id: "assistant-thinking", label: "Assistant Thinking", tokens: 6_000 },
+				{ id: "tool-calls", label: "Tool Calls", tokens: 4_000 },
+				{ id: "tool-output", label: "Tool Output", tokens: 10_000 },
+			],
+		};
+		getSessionStats.mockResolvedValueOnce({
+			type: "response",
+			command: "get_session_stats",
+			success: true,
+			data: {
+				...STATS,
+				contextUsage: { tokens: 60_000, contextWindow: 200_000, percent: 30 },
+			},
+		});
+		const rpcMock = (window as unknown as { omp: { rpc: Record<string, unknown> } }).omp.rpc;
+		rpcMock.command = vi.fn(async (cmd: RpcCommand): Promise<RpcResponse> => {
+			if (cmd.type === "get_context_breakdown") {
+				return { type: "response", command: "get_context_breakdown", success: true, data: richBreakdown };
+			}
+			return { type: "response", command: cmd.type, success: true, data: {} };
+		});
+		useSessionStore.setState({
+			compactionBoundaries: { thresholdPercent: 85, speculationPercent: 75 },
+		});
+
+		await mountDialog();
+
+		const text = document.body.textContent ?? "";
+		expect(text).toContain("60.0k / 200.0k");
+		expect(text).toContain("Built-in tools");
+		expect(text).toContain("Tool output");
+		expect(text).not.toContain("Custom tools");
+		expect(text).toContain("Auto-compact buffer");
+		expect(document.body.querySelector('[data-boundary="threshold"]')?.getAttribute("title")).toBe(
+			"Auto-compact at 85%",
+		);
+		expect(document.body.querySelector('[data-boundary="speculation"]')?.getAttribute("title")).toBe(
+			"Pre-summary at 75%",
+		);
 	});
 });

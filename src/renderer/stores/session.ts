@@ -5,7 +5,9 @@ import type {
 	ActiveModelPreset,
 	AvailableCommand,
 	CacheWarmingContext,
+	CompactionBoundaries,
 	ContextUsage,
+	ModelPresetsState,
 	PendingColdCompaction,
 	RpcAdvisorStatus,
 	RpcCollabState,
@@ -79,6 +81,10 @@ export interface SessionStore {
 	cacheWarming: (CacheWarmingContext & { outcome?: "hit" | "miss" | "error" | "aborted"; cost?: number }) | null;
 	status: SidecarStatus;
 	contextUsage: ContextUsage | null;
+	/** Authoritative auto-compaction & speculation positions; null when off or unknown. */
+	compactionBoundaries: CompactionBoundaries | null;
+	/** Saved model presets and the active preset name; null when unknown or unhydrated. */
+	modelPresets: ModelPresetsState | null;
 	/** Number of compactions performed along the active branch. */
 	compactionCount: number;
 	/** Pending session-scoped scheduled prompts (`/schedule`), soonest first. */
@@ -160,6 +166,8 @@ const initialState = {
 	cacheWarming: null,
 	status: "starting" as SidecarStatus,
 	contextUsage: null,
+	compactionBoundaries: null as CompactionBoundaries | null,
+	modelPresets: null as ModelPresetsState | null,
 	compactionCount: 0,
 	scheduledPrompts: [] as ScheduledPrompt[],
 	statsPulse: 0,
@@ -232,6 +240,30 @@ export const createSessionStore = () => {
 					// auto_compaction_end must not leave it up once the agent reports idle.
 					...(state.isCompacting ? {} : { compactionInfo: null }),
 					contextUsage: state.contextUsage ?? null,
+					...(state.compactionBoundaries !== undefined
+						? {
+								compactionBoundaries: state.compactionBoundaries
+									? {
+											thresholdPercent: state.compactionBoundaries.thresholdPercent,
+											speculationPercent: state.compactionBoundaries.speculationPercent,
+										}
+									: null,
+							}
+						: sessionChanged
+							? { compactionBoundaries: null }
+							: {}),
+					...(state.modelPresets !== undefined
+						? {
+								modelPresets: state.modelPresets
+									? {
+											names: [...state.modelPresets.names],
+											active: state.modelPresets.active,
+										}
+									: null,
+							}
+						: sessionChanged
+							? { modelPresets: null }
+							: {}),
 					compactionCount: state.compactionCount ?? (sessionChanged ? 0 : current.compactionCount),
 					...(state.scheduledPrompts !== undefined
 						? { scheduledPrompts: [...state.scheduledPrompts] }

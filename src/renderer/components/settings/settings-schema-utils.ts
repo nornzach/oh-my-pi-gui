@@ -138,6 +138,10 @@ const TERMINAL_DISPLAY_SETTINGS = new Set([
 	// threshold (neither is consumed by the Electron GUI renderer).
 	"display.requestStatusDelaySeconds",
 	"paste.autoFileThreshold",
+	// Requires Tern (`btw.ternActions`) or `tuiTranscript` (`features.yieldToAsk`);
+	// inert in the Electron GUI renderer.
+	"btw.ternActions",
+	"features.yieldToAsk",
 ]);
 
 export function isSettingSupportedInGui(entry: { path?: string; tuiOnly?: boolean }): boolean {

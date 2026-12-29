@@ -153,4 +153,50 @@ describe("CollabDialog", () => {
 		expect(openExternal).toHaveBeenCalledWith("https://relay.example.com/room");
 		expect(useToastStore.getState().toasts.some(item => item.message?.includes("open failed"))).toBe(true);
 	});
+
+	it("displays host model presets read-only for collab guests", async () => {
+		useSessionStore.setState({
+			status: "ready",
+			modelPresets: { names: ["coding", "review"], active: "coding" },
+		});
+		rpc.getCollabState.mockResolvedValue({
+			type: "response",
+			command: "get_collab_state",
+			success: true,
+			data: {
+				role: "guest",
+				readOnly: true,
+				participants: [{ name: "Host", role: "host" }],
+			} satisfies RpcCollabState,
+		});
+		await mount();
+
+		const presetsBlock = document.querySelector("[data-collab-presets]");
+		expect(presetsBlock).not.toBeNull();
+		expect(presetsBlock?.textContent).toContain(translate("collab.presetsLabel"));
+		expect(presetsBlock?.textContent).toContain("coding");
+		expect(presetsBlock?.textContent).toContain("review");
+		expect(presetsBlock?.querySelector('[data-collab-preset="coding"]')?.getAttribute("data-active")).toBe("true");
+		expect(presetsBlock?.querySelector('[data-collab-preset="review"]')?.getAttribute("data-active")).toBeNull();
+		expect(presetsBlock?.querySelectorAll("button")).toHaveLength(0);
+	});
+
+	it("omits the guest presets section for hosts and when presets are empty", async () => {
+		useSessionStore.setState({
+			status: "ready",
+			modelPresets: { names: ["coding"], active: "coding" },
+		});
+		rpc.getCollabState.mockResolvedValue({
+			type: "response",
+			command: "get_collab_state",
+			success: true,
+			data: {
+				role: "host",
+				readOnly: false,
+				participants: [{ name: "Host", role: "host" }],
+			} satisfies RpcCollabState,
+		});
+		await mount();
+		expect(document.querySelector("[data-collab-presets]")).toBeNull();
+	});
 });

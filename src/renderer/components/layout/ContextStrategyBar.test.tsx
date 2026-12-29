@@ -279,4 +279,15 @@ describe("ContextStrategyBar", () => {
 		});
 		expect(document.querySelector("[role='dialog']")).toBeNull();
 	});
+
+	it("prefers authoritative compactionBoundaries.thresholdPercent over client reserve math", async () => {
+		useSessionStore.setState({
+			compactionBoundaries: { thresholdPercent: 72, speculationPercent: 62 },
+		});
+		await mount(kimi);
+
+		// 72% of 262,144 = 188,744 -> 188.7k (instead of 15%-reserve 222.8k).
+		expect(container.textContent).toContain("at 188.7k");
+		expect(container.textContent).not.toContain("at 222.8k");
+	});
 });
