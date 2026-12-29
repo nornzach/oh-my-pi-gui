@@ -66,6 +66,10 @@ export interface SettingsStore {
 	secretsMode: SecretsMode;
 	/** Agent `input.continueShortcuts` setting: texts that submitted alone send `resume` instead of a prompt. */
 	continueShortcuts: string[];
+	/** Agent `magicKeywords.enabled` setting: hidden notices (and the composer glow) for magic keywords. */
+	magicKeywordsEnabled: boolean;
+	/** Agent `magicKeywords.<id>` settings, off for the ids in this set (each defaults on). */
+	magicKeywordsOff: ReadonlySet<string>;
 	/** True once `syncDisplaySettings()` has completed at least once for this runtime. */
 	displaySettingsHydrated: boolean;
 	setFromState: (state: RpcSessionState) => void;
@@ -132,6 +136,9 @@ const initialState = {
 	secretsMode: "auto" as SecretsMode,
 	// Schema default (input.continueShortcuts): `.` and `c`.
 	continueShortcuts: [".", "c"],
+	// Schema defaults (modes/settings.ts magicKeywords.*): enabled, every keyword on.
+	magicKeywordsEnabled: true,
+	magicKeywordsOff: new Set<string>(),
 	displaySettingsHydrated: false,
 };
 
@@ -210,6 +217,9 @@ const DISPLAY_BOOL_MAP: Record<
 	emojiAutocomplete: "emojiAutocomplete",
 };
 const DISPLAY_SYNC_KEYS = Object.keys(DISPLAY_BOOL_MAP);
+/** Agent `magicKeywords.<id>` toggle paths (mirrors Core `modes/magic-keywords.ts` registration). */
+const MAGIC_KEYWORD_IDS = ["ultrathink", "chillax", "orchestrate", "workflow", "jevify"] as const;
+const MAGIC_KEYWORD_SYNC_KEYS = MAGIC_KEYWORD_IDS.map(id => `magicKeywords.${id}`);
 
 /** Setting path → store field for numeric display keys. */
 const DISPLAY_NUM_MAP: Record<string, "pasteMenuThreshold"> = {
@@ -248,7 +258,14 @@ async function syncDisplaySettings(
 	try {
 		const res = await command({
 			type: "get_settings",
-			paths: [...DISPLAY_SYNC_KEYS, ...DISPLAY_NUM_KEYS, PINNED_AGENTS_PATH, ...RUNTIME_MODE_SYNC_PATHS],
+			paths: [
+				...DISPLAY_SYNC_KEYS,
+				...DISPLAY_NUM_KEYS,
+				"magicKeywords.enabled",
+				...MAGIC_KEYWORD_SYNC_KEYS,
+				PINNED_AGENTS_PATH,
+				...RUNTIME_MODE_SYNC_PATHS,
+			],
 		});
 		if (!isCurrent()) return;
 		if (res.success) {
@@ -306,6 +323,10 @@ async function syncDisplaySettings(
 			} else if (typeof secretsEnabled === "boolean") {
 				partial.secretsMode = secretsEnabled ? "on" : "off";
 			}
+			const magicKeywordsEnabled = values?.["magicKeywords.enabled"];
+			if (typeof magicKeywordsEnabled === "boolean") partial.magicKeywordsEnabled = magicKeywordsEnabled;
+			const magicOff = MAGIC_KEYWORD_IDS.filter(id => values?.[`magicKeywords.${id}`] === false);
+			if (magicOff.length > 0) partial.magicKeywordsOff = new Set(magicOff);
 			const continueShortcuts = values?.["input.continueShortcuts"];
 			if (Array.isArray(continueShortcuts) && continueShortcuts.every(item => typeof item === "string")) {
 				partial.continueShortcuts = continueShortcuts;

@@ -296,10 +296,7 @@ export function useCompletionMenu({
 						clearTimeout(timer);
 					};
 				}
-				apply(null);
-				return () => {
-					cancelled = true;
-				};
+				// Free-form arguments (for example, skills) still get prompt completions.
 			}
 		}
 

@@ -158,6 +158,123 @@ test("a mouse can choose a composer suggestion without sending it", async () => 
 	await expect(composer).toHaveValue("Show the diff");
 });
 
+test("composer highlights known skill tokens without changing the submitted prompt", async () => {
+	const composer = page.getByRole("textbox", { name: /Ask omp/ });
+	const highlight = page.locator(".omp-composer-syntax-highlight");
+	const tokens = (kind: string) => highlight.locator(`.omp-composer-syntax-token[data-kind="${kind}"]`);
+	const skills = tokens("skill");
+	const skillSources = skills.locator(".omp-composer-skill-source");
+	const skill = "adversarial-expert-review";
+	const namespaced = "fixture/deep-review";
+	const mention = '@"review notes.md"';
+
+	await page.getByRole("button", { name: "Session actions", exact: true }).click();
+	await page.getByRole("menuitem", { name: "View & reading controls", exact: true }).click();
+	const view = page.getByRole("dialog", { name: "View & reading", exact: true });
+	await view.getByRole("button", { name: "Dark", exact: true }).click();
+	await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+	await page.keyboard.press("Escape");
+	await expect(view).toBeHidden();
+
+	await fs.writeFile(path.join(profile, "project", "review notes.md"), "Review fixture");
+	await composer.evaluate(element => {
+		element.setAttribute("spellcheck", "false");
+		element.setAttribute("autocorrect", "off");
+	});
+	await composer.fill(`/skill:${skill} @review`);
+	const menu = page.locator("[data-completion-menu]");
+	const fileMatch = menu.getByRole("button", { name: /review notes\.md/ });
+	await expect(fileMatch).toBeVisible();
+	await expect(menu.locator('[data-menu-active="true"]')).toContainText("review notes.md");
+	await expect(skills.locator(".omp-composer-skill-label svg.lucide-lightbulb")).toBeVisible();
+	await fileMatch.click();
+	await expect(composer).toHaveValue(`/skill:${skill} ${mention} `);
+	await expect(skillSources).toHaveText([`/skill:${skill}`]);
+	await expect(tokens("mention")).toHaveText([mention]);
+
+	await composer.fill("Review /skill:adversarial-exp");
+	await expect(page.getByRole("button", { name: new RegExp(`/skill:${skill}`) })).toBeVisible();
+	await composer.press("Tab");
+	const completed = `Review /skill:${skill} `;
+	await expect(composer).toHaveValue(completed);
+	await expect(skillSources).toHaveText([`/skill:${skill}`]);
+	expect(await recorded("prompt")).toEqual([]);
+
+	await composer.press("Shift+Enter");
+	await expect(composer).toHaveValue(`${completed}\n`);
+
+	await composer.fill("? Preview first.");
+	await expect(tokens("mode")).toHaveText(["?"]);
+
+	// URLs can be links, but only standalone, known skill names get a skill label.
+	const plain = `Keep /skill:missing skill://${skill} https://example.test/skill:${namespaced} x/skill:${skill} /skill:${skill}-extra literal.`;
+	const mixed = "/stats ^provider/model:high #42 local://plan.md @s:example `@fake`";
+	const draft = `Review /skill:${skill} /skill:${namespaced}\n${mention} ${mixed}\n${plain}`;
+	await composer.fill(draft);
+	await expect(composer).toHaveValue(draft);
+	await expect(highlight).toBeVisible();
+	await expect(highlight).toHaveAttribute("aria-hidden", "true");
+	await expect(skillSources).toHaveText([`/skill:${skill}`, `/skill:${namespaced}`]);
+	await expect(tokens("mention")).toHaveText([mention]);
+	await expect(tokens("command")).toHaveText(["/stats"]);
+	await expect(tokens("model")).toHaveText(["^provider/model:high"]);
+	await expect(tokens("reference")).toHaveText(["#42"]);
+	await expect(tokens("link")).toHaveText([
+		"local://plan.md",
+		`skill://${skill}`,
+		`https://example.test/skill:${namespaced}`,
+	]);
+	await expect(tokens("secret")).toHaveText(["@s:example"]);
+	await expect(tokens("code")).toHaveText(["`@fake`"]);
+
+	for (const token of await skills.all()) {
+		const label = token.locator(".omp-composer-skill-label");
+		await expect(label.locator("svg.lucide-lightbulb")).toBeVisible();
+		const outer = (await token.boundingBox())!;
+		const inner = (await label.boundingBox())!;
+		expect(Math.abs(inner.x + inner.width / 2 - (outer.x + outer.width / 2))).toBeLessThan(2);
+		expect(Math.abs(inner.y + inner.height / 2 - (outer.y + outer.height / 2))).toBeLessThan(2);
+	}
+
+	await composer.evaluate((element, offset) => {
+		(element as HTMLTextAreaElement).setSelectionRange(offset, offset);
+	}, draft.indexOf("/skill:") + 3);
+	await expect(highlight).toBeHidden();
+	const skillStart = draft.indexOf(`/skill:${skill}`);
+	await composer.evaluate((element, offset) => {
+		(element as HTMLTextAreaElement).setSelectionRange(offset, offset);
+	}, skillStart);
+	await expect(highlight).toBeVisible();
+	await composer.evaluate(
+		(element, offset) => {
+			(element as HTMLTextAreaElement).setSelectionRange(offset, offset);
+		},
+		skillStart + "/skill:".length + 2,
+	);
+	await expect(highlight).toBeHidden();
+	await expect(composer).not.toHaveCSS("color", "rgba(0, 0, 0, 0)");
+	await expect(composer).toHaveValue(draft);
+	await composer.evaluate(element => {
+		const textarea = element as HTMLTextAreaElement;
+		textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+	});
+	await expect(highlight).toBeVisible();
+
+	await composer.press("Shift+ArrowLeft");
+	await expect(highlight).toBeHidden();
+	await composer.pressSequentially("!");
+	const prompt = `${draft.slice(0, -1)}!`;
+	await expect(composer).toHaveValue(prompt);
+	await expect(highlight).toBeVisible();
+
+	await test.info().attach("composer-syntax-highlight", {
+		body: await page.locator(".omp-composer-box").screenshot({ animations: "disabled" }),
+		contentType: "image/png",
+	});
+	await composer.press("Enter");
+	await expect.poll(async () => (await recorded("prompt")).map(item => item.message)).toEqual([prompt]);
+});
+
 test("extension paste replaces only the selection and explicit clear empties the draft", async () => {
 	const composer = page.getByRole("textbox", { name: /Ask omp/ });
 	await composer.fill("before middle after");

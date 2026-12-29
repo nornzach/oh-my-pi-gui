@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Composer syntax highlighting**: The composer highlights OMP syntax, including `@` file mentions, commands, model selections, and references. Known `/skill:name` commands show a centered lightbulb and name when they fit on one line. Editing, selection, and submission still use the original text.
+
 ## [1.12.1] - 2026-12-30
 
 ### Added

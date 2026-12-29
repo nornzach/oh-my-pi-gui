@@ -100,6 +100,7 @@ import { ApprovalControl } from "./ApprovalControl";
 import { ChatContextBar } from "./ChatContextBar";
 import { ComposerModes } from "./ComposerModes";
 import { ComposerPasteChips } from "./ComposerPasteChips";
+import { ComposerSyntaxHighlight } from "./ComposerSyntaxHighlight";
 import { ContextStrategyBar } from "./ContextStrategyBar";
 import { DictationStrip } from "./DictationStrip";
 import { HistorySearchOverlay } from "./HistorySearchOverlay";
@@ -116,6 +117,7 @@ import {
 	mentionFileCache,
 	stageInlineAudios,
 } from "./input-area-utils";
+import { enabledMagicKeywords } from "./magic-keywords";
 import { ThinkingControl } from "./ThinkingControl";
 import {
 	applyCompletion,
@@ -232,6 +234,9 @@ export function InputArea() {
 	const modelPickerOpen = useUiStore(s => s.modelPickerOpen) && runtimeTabId === activeTabId;
 	/** Agent `stt.enabled` setting: microphone dictation button in the composer. */
 	const sttEnabled = useSettingsStore(s => s.sttEnabled);
+	// TUI parity: the toggles are read on every render, so a settings change applies at the next edit.
+	const magicKeywordsEnabled = useSettingsStore(s => s.magicKeywordsEnabled);
+	const magicKeywordsOff = useSettingsStore(s => s.magicKeywordsOff);
 	const steeringTarget = useSettingsStore(s => s.steeringTarget);
 	const collabGuest = useSessionStore(s => s.collab?.role === "guest");
 	/** Agent `paste.largeMenuThreshold` setting: line count that triggers the paste menu. */
@@ -2057,7 +2062,7 @@ export function InputArea() {
 								</div>
 							)}
 							<div
-								className="relative"
+								className="relative isolate"
 								style={
 									{
 										"--composer-font-scale": composerFontScale / 100,
@@ -2162,10 +2167,18 @@ export function InputArea() {
 									}
 									aria-description={prediction ? t("input.prediction.hint") : undefined}
 									className={cx(
-										"omp-composer-text block max-h-[40cqh] w-full resize-none bg-transparent leading-[1.5] text-[var(--omp-text)] outline-none [field-sizing:content] placeholder-shown:h-[1lh] placeholder-shown:overflow-hidden placeholder:truncate placeholder:text-[var(--omp-dim)]",
+										"omp-composer-text block max-h-[40cqh] w-full resize-none bg-transparent text-[var(--omp-text)] outline-none [field-sizing:content] placeholder-shown:h-[1lh] placeholder-shown:overflow-hidden placeholder:truncate placeholder:text-[var(--omp-dim)]",
 										prediction && "placeholder:opacity-0",
 									)}
 								/>
+								{!isComposing && (
+									<ComposerSyntaxHighlight
+										text={text}
+										commands={commands}
+										magicKeywords={enabledMagicKeywords({ magicKeywordsEnabled, magicKeywordsOff })}
+										textareaRef={textareaRef}
+									/>
+								)}
 								{prediction && (
 									<div className="omp-composer-prediction pointer-events-none absolute inset-x-0 top-0 flex h-[1lh] select-none items-center gap-1.5 leading-[1.5] text-(--omp-dim)">
 										<span aria-hidden="true" className="truncate whitespace-pre">
