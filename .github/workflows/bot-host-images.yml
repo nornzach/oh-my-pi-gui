@@ -143,7 +143,8 @@ jobs:
           cache-to: type=gha,mode=max
 
   build-macos-sidecars:
-    if: github.ref == 'refs/heads/main'
+    if: "${{ github.event_name == 'workflow_dispatch' || (github.ref == 'refs/heads/main' && !startsWith(github.event.head_commit.message, 'release(gui): v')) }}"
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -227,7 +228,7 @@ jobs:
 
   publish-macos-sidecars:
     needs: [build-macos-sidecars]
-    if: github.ref == 'refs/heads/main'
+    if: always() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && (needs.build-macos-sidecars.result == 'success' || needs.build-macos-sidecars.result == 'failure' || needs.build-macos-sidecars.result == 'cancelled')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -240,7 +241,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          ls -lh /tmp/macos-sidecars
+          mkdir -p /tmp/macos-sidecars
+          files=()
+          for asset in omp-darwin-arm64 omp-darwin-amd64; do
+            if [[ -f "/tmp/macos-sidecars/${asset}" && -f "/tmp/macos-sidecars/${asset}.sha256" ]]; then
+              files+=("/tmp/macos-sidecars/${asset}" "/tmp/macos-sidecars/${asset}.sha256")
+            fi
+          done
+          if [[ "${#files[@]}" -eq 0 ]]; then
+            echo "No macOS sidecar artifacts produced; skipping sidecar-latest upload."
+            exit 0
+          fi
+          ls -lh "${files[@]}"
           if ! gh release view sidecar-latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release create sidecar-latest \
               --repo "${{ github.repository }}" \
@@ -248,7 +260,4 @@ jobs:
               --notes "Prebuilt fork omp CLI sidecars (with GUI connector/MCP/plugin RPC support) for Native Bot Host installs." \
               --prerelease || true
           fi
-          gh release upload sidecar-latest \
-            /tmp/macos-sidecars/omp-darwin-arm64 /tmp/macos-sidecars/omp-darwin-arm64.sha256 \
-            /tmp/macos-sidecars/omp-darwin-amd64 /tmp/macos-sidecars/omp-darwin-amd64.sha256 \
-            --clobber --repo "${{ github.repository }}"
+          gh release upload sidecar-latest "${files[@]}" --clobber --repo "${{ github.repository }}"

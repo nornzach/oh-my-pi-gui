@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { BotActiveCompanionCall, BotDelegation, BotEvent, BotProfile, BotRun } from "../../shared/bot-protocol";
+import { MAX_SESSION_HEALS_PER_RUN } from "../../shared/bot-retry";
 import { BotEventBus, BotRuntime, type BotRuntimeOptions } from "./runtime";
 import { BotHostServer } from "./server";
 import { BotStore } from "./store";
@@ -3068,7 +3069,7 @@ describe("Sim R7 — Remote Bot-Host Diffusion-Audit Hardening Regressions", () 
 			expect(tier2Updates[1]?.run.retryReason).toContain("Switching to google/gemini-backup");
 		}
 
-		// 4B: Tier 1 Session Auto-Heal emits run.updated with retryAttempt: 1, retryMaxAttempts: 1
+		// 4B: Tier 1 Session Auto-Heal emits run.updated with retryAttempt: 1, retryMaxAttempts: MAX_SESSION_HEALS_PER_RUN
 		{
 			const { store, runtime, supervisor, emitted } = await createSimFixture({
 				maxRunRetries: 0,
@@ -3112,7 +3113,7 @@ describe("Sim R7 — Remote Bot-Host Diffusion-Audit Hardening Regressions", () 
 					e.run.id === run.id &&
 					e.run.state === "running" &&
 					e.run.retryAttempt === 1 &&
-					e.run.retryMaxAttempts === 1 &&
+					e.run.retryMaxAttempts === MAX_SESSION_HEALS_PER_RUN &&
 					Boolean(e.run.retryReason?.startsWith("Auto-healing session:")),
 			);
 			expect(tier1Update).toBeDefined();
@@ -3272,5 +3273,459 @@ describe("Sim R7 — Remote Bot-Host Diffusion-Audit Hardening Regressions", () 
 
 		expect(prompts.some(p => p.includes("[Phoenix Auto-Resurrection (Attempt 1/2)]"))).toBe(true);
 		expect(prompts.some(p => p.includes("USER_IMPORTANT_DM"))).toBe(true);
+	});
+});
+
+describe("Sim R8 — Remote Bot-Host Auto-Retry Short-Circuit & Mid-Run Tier 1/Tier 2 Recovery", () => {
+	test("1) short-circuits doomed 0.6MB ECONNRESET auto_retry_start via abort_retry, preserves original error over 'Retry cancelled', and recovers via Tier 1 Session Auto-Heal", async () => {
+		const { store, runtime, supervisor, emitted } = await createSimFixture({
+			maxRunRetries: 2,
+			retryBaseDelayMs: 5,
+		});
+		const bot = store.createBot({ name: "OldSidecarChief", model: "openai/gpt-primary" });
+		const recorded: Array<{ message: string; sessionFile: string }> = [];
+		let attempt = 0;
+
+		supervisor.onPrompt = ({ promptId, message, sessionFile, session, emit }) => {
+			attempt += 1;
+			recorded.push({ message, sessionFile });
+			if (attempt === 1) {
+				queueMicrotask(() => {
+					emit({
+						type: "auto_retry_start",
+						attempt: 1,
+						maxAttempts: 10,
+						errorMessage: "connection lost after 3.6s, 0.6MB request body, no response received (ECONNRESET)",
+					});
+					void waitUntil(
+						() => session.sent.some(f => f.type === "abort_retry"),
+						"abort_retry sent for 0.6MB ECONNRESET",
+					).then(() => {
+						emit({
+							type: "auto_retry_end",
+							success: false,
+							attempt: 1,
+							finalError: "Retry cancelled",
+						});
+						emit({
+							type: "prompt_result",
+							id: promptId,
+							status: "aborted",
+						});
+					});
+				});
+				return;
+			}
+			queueMicrotask(() => {
+				emit({
+					type: "message_end",
+					message: {
+						role: "assistant",
+						content: [{ type: "text", text: "Recovered cleanly after short-circuited 0.6MB ECONNRESET." }],
+					},
+				});
+				emit({ type: "prompt_result", id: promptId, status: "completed" });
+			});
+		};
+
+		const run = await runtime.sendMessage(bot.id, "ANALYZE_HUGE_SESSION_ECONNRESET");
+		await waitUntil(() => store.getRun(run.id)?.state === "succeeded", "short-circuited run healed and succeeded");
+
+		expect(recorded).toHaveLength(2);
+		expect(recorded[1]?.sessionFile).not.toBe(recorded[0]?.sessionFile);
+		expect(recorded[1]?.message).toContain("[Session Context Auto-Recovered]");
+		expect(recorded[1]?.message).toContain("0.6MB request body");
+		expect(recorded[1]?.message).not.toContain("Retry cancelled");
+
+		const abortRetryFrames = supervisor.sessions.flatMap(s => s.sent).filter(f => f.type === "abort_retry");
+		expect(abortRetryFrames).toHaveLength(1);
+
+		const audits = store.listAudit(bot.id, 50).filter(a => a.runId === run.id);
+		expect(audits.some(a => a.action === "run.retry_short_circuit")).toBe(true);
+		expect(audits.some(a => a.action === "run.session_healed")).toBe(true);
+		expect(audits.some(a => a.action === "run.retry" && (a.detail ?? "").startsWith("Retrying run"))).toBe(false);
+
+		const fastTrackUpdate = emitted.find(
+			(e): e is Extract<BotEvent, { type: "run.updated" }> =>
+				e.type === "run.updated" &&
+				e.run.id === run.id &&
+				Boolean(e.run.retryReason?.startsWith("Fast-tracking recovery:")),
+		);
+		expect(fastTrackUpdate).toBeDefined();
+		expect(
+			store
+				.listMessages(bot.id, 20)
+				.some(m => m.content.includes("Recovered cleanly after short-circuited 0.6MB ECONNRESET.")),
+		).toBe(true);
+	});
+
+	test("2) multi-step Chief run with prior assistant text, tools, delegation, orphaned tool, and approved approval still heals mid-run across progress, stops no-progress heal loops, and fails over via Tier 2 to backup model", async () => {
+		// 2A: Mid-run Tier 1 multi-heal with progress + no-progress stop + Tier 2 model failover
+		{
+			const { store, runtime, supervisor } = await createSimFixture({
+				maxRunRetries: 0,
+				retryBaseDelayMs: 5,
+				modelCooldownMs: 60_000,
+			});
+			const chief = store.createBot({
+				name: "LongRunChief",
+				isMain: true,
+				model: "openai/gpt-primary",
+				fallbackModels: ["anthropic/claude-backup"],
+				approvalMode: "executive-auto",
+			});
+			const worker = store.createBot({
+				name: "HelperWorker",
+				parentBotId: chief.id,
+				approvalMode: "executive-auto",
+			});
+
+			const chiefPrompts: Array<{ model: string; message: string; sessionFile: string }> = [];
+			let chiefAttempt = 0;
+			let chiefRunId = "";
+
+			supervisor.onPrompt = ({ bot, promptId, message, currentModel, sessionFile, session, emit, toolResults }) => {
+				if (bot.id === worker.id) {
+					queueMicrotask(() => {
+						emit({
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text: "Worker finished subtask." }] },
+						});
+						emit({ type: "prompt_result", id: promptId, status: "completed" });
+					});
+					return;
+				}
+				chiefAttempt += 1;
+				chiefPrompts.push({ model: currentModel, message, sessionFile });
+
+				if (chiefAttempt === 1) {
+					// Prior completed tool + delegation + assistant message + approved approval + orphaned tool + 0.6MB ECONNRESET
+					queueMicrotask(() => {
+						const approved = store.createApproval(
+							chief.id,
+							chiefRunId,
+							"Completed approval",
+							"Already approved earlier in run",
+							["Approve", "Deny"],
+						);
+						store.resolveApproval(approved.id, "approved");
+
+						emit({
+							type: "tool_execution_start",
+							toolName: "read",
+							toolCallId: "r8-chief-read-1",
+							args: { path: "report.md" },
+						});
+						emit({
+							type: "tool_execution_end",
+							toolName: "read",
+							toolCallId: "r8-chief-read-1",
+							isError: false,
+							result: "read 120 lines of report.md",
+						});
+						emit({
+							type: "host_tool_call",
+							id: "r8-chief-dispatch",
+							toolName: "dispatch_work",
+							arguments: {
+								to: "HelperWorker",
+								goal: "ASSIST_PHASE_1",
+								summary: "Run helper check",
+								on_complete: "silent",
+							},
+						});
+						void waitUntil(() => toolResults.has("r8-chief-dispatch"), "chief dispatch finished").then(() => {
+							emit({
+								type: "message_end",
+								message: {
+									role: "assistant",
+									content: [{ type: "text", text: "Phase 1 analysis dispatched worker and read report.md." }],
+								},
+							});
+							// Leave an orphaned running tool step when the bloated request fails
+							emit({
+								type: "tool_execution_start",
+								toolName: "grep",
+								toolCallId: "r8-chief-orphan",
+								args: { pattern: "TODO" },
+							});
+							emit({
+								type: "auto_retry_start",
+								attempt: 1,
+								maxAttempts: 10,
+								errorMessage:
+									"connection lost after 3.6s, 0.6MB request body, no response received (ECONNRESET)",
+							});
+							void waitUntil(
+								() => session.sent.some(f => f.type === "abort_retry"),
+								"abort_retry sent mid-run",
+							).then(() => {
+								emit({
+									type: "auto_retry_end",
+									success: false,
+									attempt: 1,
+									finalError: "Retry cancelled",
+								});
+								emit({ type: "prompt_result", id: promptId, status: "aborted" });
+							});
+						});
+					});
+					return;
+				}
+
+				if (chiefAttempt === 2) {
+					// Post-Heal #1: makes real progress (new tool + new assistant output), then hits another bloated-body ECONNRESET
+					queueMicrotask(() => {
+						emit({
+							type: "tool_execution_start",
+							toolName: "bash",
+							toolCallId: "r8-chief-bash-2",
+							args: { command: "bun test" },
+						});
+						emit({
+							type: "tool_execution_end",
+							toolName: "bash",
+							toolCallId: "r8-chief-bash-2",
+							isError: false,
+							result: "tests passing: 42/42",
+						});
+						emit({
+							type: "message_end",
+							message: {
+								role: "assistant",
+								content: [{ type: "text", text: "Phase 2 verified test suite." }],
+							},
+						});
+						emit({
+							type: "prompt_result",
+							id: promptId,
+							status: "failed",
+							error: {
+								message: "connection lost after 4.1s, 0.8MB request body, no response received (ECONNRESET)",
+								retryable: true,
+							},
+						});
+					});
+					return;
+				}
+
+				if (chiefAttempt === 3) {
+					// Post-Heal #2: primary stays broken with ZERO new progress -> must stop Tier 1 heals and fail over via Tier 2!
+					queueMicrotask(() => {
+						emit({
+							type: "prompt_result",
+							id: promptId,
+							status: "failed",
+							error: {
+								message: "connection lost after 2.9s, 0.7MB request body, no response received (ECONNRESET)",
+								retryable: true,
+							},
+						});
+					});
+					return;
+				}
+
+				// Attempt 4: Tier 2 switched to anthropic/claude-backup cleanly with preserved progress
+				queueMicrotask(() => {
+					emit({
+						type: "message_end",
+						message: {
+							role: "assistant",
+							content: [{ type: "text", text: "Final synthesis completed on backup model." }],
+						},
+					});
+					emit({ type: "prompt_result", id: promptId, status: "completed" });
+				});
+			};
+
+			const run = await runtime.sendMessage(chief.id, "LONG_CHIEF_MISSION_MIDRUN_HEAL");
+			chiefRunId = run.id;
+			await waitUntil(
+				() => store.getRun(run.id)?.state === "succeeded",
+				"long chief run healed mid-run and failed over to backup model",
+			);
+
+			expect(chiefPrompts.map(p => p.model)).toEqual([
+				"openai/gpt-primary",
+				"openai/gpt-primary",
+				"openai/gpt-primary",
+				"anthropic/claude-backup",
+			]);
+
+			// Heal #1 prompt preserves mid-run progress flag, completed tool steps, and partial output
+			expect(chiefPrompts[1]?.message).toContain("[Session Context Auto-Recovered]");
+			expect(chiefPrompts[1]?.message).toContain("This recovery occurred mid-run after partial progress");
+			expect(chiefPrompts[1]?.message).toContain("read: read 120 lines of report.md");
+			expect(chiefPrompts[1]?.message).toContain("Phase 1 analysis dispatched worker and read report.md.");
+
+			// Heal #2 prompt (after new progress) includes Phase 2 tool + output
+			expect(chiefPrompts[2]?.message).toContain("bash: tests passing: 42/42");
+			expect(chiefPrompts[2]?.message).toContain("Phase 2 verified test suite.");
+
+			// Attempt 4 (Tier 2 failover on backup model) also rebuilds prompt with full preserved progress
+			expect(chiefPrompts[3]?.message).toContain("[Session Context Auto-Recovered]");
+			expect(chiefPrompts[3]?.message).toContain("This recovery occurred mid-run after partial progress");
+			expect(chiefPrompts[3]?.message).toContain("read: read 120 lines of report.md");
+			expect(chiefPrompts[3]?.message).toContain("bash: tests passing: 42/42");
+			expect(chiefPrompts[3]?.message).toContain("Phase 2 verified test suite.");
+			expect(chiefPrompts[3]?.sessionFile).not.toBe(chiefPrompts[2]?.sessionFile);
+
+			const runAudits = store.listAudit(chief.id, 100).filter(a => a.runId === run.id);
+			const healAudits = runAudits.filter(a => a.action === "run.session_healed");
+			const failoverAudits = runAudits.filter(a => a.action === "run.model_failover");
+			expect(healAudits).toHaveLength(2);
+			expect(failoverAudits).toHaveLength(1);
+			expect(failoverAudits[0]?.detail).toContain("openai/gpt-primary -> anthropic/claude-backup");
+			expect(
+				store
+					.listMessages(chief.id, 30)
+					.some(m => m.content.includes("Final synthesis completed on backup model.")),
+			).toBe(true);
+		}
+
+		// 2B: Denied approval still blocks mid-run Tier 1 heal & Tier 2 failover
+		{
+			const { store, runtime, supervisor } = await createSimFixture({
+				maxRunRetries: 0,
+				retryBaseDelayMs: 5,
+			});
+			const bot = store.createBot({
+				name: "DeniedApprovalGuardBot",
+				model: "openai/gpt-primary",
+				fallbackModels: ["anthropic/claude-backup"],
+			});
+			let attempts = 0;
+			let activeRunId = "";
+
+			supervisor.onPrompt = ({ promptId, emit }) => {
+				attempts += 1;
+				queueMicrotask(() => {
+					const denied = store.createApproval(bot.id, activeRunId, "Risky shell action", "rm -rf /important", [
+						"Approve",
+						"Deny",
+					]);
+					store.resolveApproval(denied.id, "denied");
+					emit({
+						type: "prompt_result",
+						id: promptId,
+						status: "failed",
+						error: {
+							message: "connection lost after 3.6s, 0.6MB request body, no response received (ECONNRESET)",
+							retryable: true,
+						},
+					});
+				});
+			};
+
+			const run = await runtime.sendMessage(bot.id, "BLOCKED_BY_DENIED_APPROVAL");
+			activeRunId = run.id;
+			await waitUntil(() => store.getRun(run.id)?.state === "failed", "run with denied approval failed fast");
+
+			expect(attempts).toBe(1);
+			const runAudits = store.listAudit(bot.id, 50).filter(a => a.runId === run.id);
+			expect(runAudits.some(a => a.action === "run.session_healed")).toBe(false);
+			expect(runAudits.some(a => a.action === "run.model_failover")).toBe(false);
+		}
+	});
+
+	test("3) primary with configured fallbackModels emitting 3x 503 auto_retry_start short-circuits on Attempt 3 via abort_retry and immediately switches to healthy fallback model", async () => {
+		const { store, runtime, supervisor } = await createSimFixture({
+			maxRunRetries: 2,
+			retryBaseDelayMs: 5,
+			modelCooldownMs: 60_000,
+		});
+		const bot = store.createBot({
+			name: "FastFailoverBot",
+			model: "openai/gpt-primary",
+			fallbackModels: ["anthropic/claude-backup"],
+		});
+
+		const executedModels: string[] = [];
+		let abortCountAfterAttempt1 = -1;
+		let abortCountAfterAttempt2 = -1;
+
+		supervisor.onPrompt = ({ promptId, currentModel, session, emit }) => {
+			executedModels.push(currentModel);
+			if (currentModel === "openai/gpt-primary") {
+				queueMicrotask(() => {
+					emit({
+						type: "auto_retry_start",
+						attempt: 1,
+						maxAttempts: 10,
+						errorMessage: "503 Service Unavailable",
+					});
+					abortCountAfterAttempt1 = session.sent.filter(f => f.type === "abort_retry").length;
+
+					emit({
+						type: "auto_retry_start",
+						attempt: 2,
+						maxAttempts: 10,
+						errorMessage: "503 Service Unavailable",
+					});
+					abortCountAfterAttempt2 = session.sent.filter(f => f.type === "abort_retry").length;
+
+					emit({
+						type: "auto_retry_start",
+						attempt: 3,
+						maxAttempts: 10,
+						errorMessage: "503 Service Unavailable",
+					});
+					void waitUntil(
+						() => session.sent.some(f => f.type === "abort_retry"),
+						"abort_retry sent on attempt 3 for 503 with fallbackModels",
+					).then(() => {
+						emit({
+							type: "auto_retry_end",
+							success: false,
+							attempt: 3,
+							finalError: "Retry cancelled",
+						});
+						emit({
+							type: "prompt_result",
+							id: promptId,
+							status: "failed",
+							error: { message: "Retry cancelled" },
+						});
+					});
+				});
+				return;
+			}
+
+			queueMicrotask(() => {
+				emit({
+					type: "message_end",
+					message: {
+						role: "assistant",
+						content: [{ type: "text", text: "Backup model answered immediately after attempt-3 short-circuit." }],
+					},
+				});
+				emit({ type: "prompt_result", id: promptId, status: "completed" });
+			});
+		};
+
+		const run = await runtime.sendMessage(bot.id, "FAST_FAILOVER_ON_ATTEMPT_3");
+		await waitUntil(() => store.getRun(run.id)?.state === "succeeded", "short-circuited 503 switched to backup");
+
+		expect(abortCountAfterAttempt1).toBe(0);
+		expect(abortCountAfterAttempt2).toBe(0);
+		expect(executedModels).toEqual(["openai/gpt-primary", "anthropic/claude-backup"]);
+
+		const abortRetryFrames = supervisor.sessions.flatMap(s => s.sent).filter(f => f.type === "abort_retry");
+		expect(abortRetryFrames).toHaveLength(1);
+
+		const runAudits = store.listAudit(bot.id, 50).filter(a => a.runId === run.id);
+		const shortCircuitAudit = runAudits.find(a => a.action === "run.retry_short_circuit");
+		expect(shortCircuitAudit).toBeDefined();
+		expect(shortCircuitAudit?.detail).toContain("(3/10)");
+		expect(shortCircuitAudit?.detail).toContain("503 Service Unavailable");
+
+		const failoverAudit = runAudits.find(a => a.action === "run.model_failover");
+		expect(failoverAudit).toBeDefined();
+		expect(failoverAudit?.detail).toContain("openai/gpt-primary -> anthropic/claude-backup");
+		expect(
+			store
+				.listMessages(bot.id, 20)
+				.some(m => m.content.includes("Backup model answered immediately after attempt-3 short-circuit.")),
+		).toBe(true);
 	});
 });

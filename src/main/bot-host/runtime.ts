@@ -245,6 +245,7 @@ import {
 	DEFAULT_MODEL_COOLDOWN_MS,
 	type DelegationPartialProgress,
 	isDefaultPrimaryModelKey,
+	isLargeBodyConnectionResetError,
 	isModelFailoverEligibleError,
 	isMultimodalSessionPoisonError,
 	isPhoenixResurrectableError,
@@ -252,6 +253,7 @@ import {
 	isSessionPoisonError,
 	MAX_DELEGATION_AUTO_RECOVERIES,
 	MAX_MID_RUN_CONTINUATION_RETRIES,
+	MAX_SESSION_HEALS_PER_RUN,
 	ModelCooldownTracker,
 	normalizeFallbackModels,
 	PHOENIX_DEFAULT_BACKOFF_MS,
@@ -261,6 +263,7 @@ import {
 	resolvePrimaryModelKey,
 	type SessionHealHistoryItem,
 	sanitizeMultimodalPlaceholderTokens,
+	shouldShortCircuitSidecarAutoRetry,
 	summarizeBotRetryReason,
 	wouldCreateWaitCycle,
 } from "../../shared/bot-retry";
@@ -986,6 +989,9 @@ interface ActiveRun {
 	retryPausedLocks?: boolean;
 	layer1RetryExhausted?: boolean;
 	lastAutoRetryFailure?: string | null;
+	modelOverride?: string | null;
+	shortCircuitedRetryError?: string | null;
+	shortCircuitAbortSent?: boolean;
 	suppressWaveNoop?: boolean;
 	executionMode?: BotExecutionMode | null;
 	appliedExecutionMode?: BotExecutionMode | null;
@@ -2071,6 +2077,67 @@ export class BotRuntime {
 				const preview = step.outputPreview?.replace(/\s+/g, " ").trim();
 				return preview ? `${step.toolName}: ${preview}` : step.toolName;
 			});
+	}
+
+	#hasBlockingApprovalForRun(runId: string, botId?: string): boolean {
+		if (!this.#store.hasApprovalForRun(runId)) return false;
+		if (this.#store.listPendingApprovals(runId).length > 0) return true;
+		const effectiveBotId = botId ?? this.#store.getRun(runId)?.botId;
+		const approvals = this.#store.listApprovals(effectiveBotId, 1_000);
+		return approvals.some(
+			approval => approval.runId === runId && (approval.state === "pending" || approval.state === "denied"),
+		);
+	}
+
+	#buildRecoveryPrompt(params: {
+		botId: string;
+		bot: BotProfile;
+		next: QueuedRun;
+		threadId: string | null | undefined;
+		reason: string;
+		originalPrompt: string;
+		completedToolSteps: readonly string[];
+		partialOutput: string | null;
+		hadPriorProgress: boolean;
+		droppedInlineImages: boolean;
+	}): string {
+		const {
+			botId,
+			bot,
+			next,
+			threadId,
+			reason,
+			originalPrompt,
+			completedToolSteps,
+			partialOutput,
+			hadPriorProgress,
+			droppedInlineImages,
+		} = params;
+		const effectiveTrustZoneForHeal: BotTrustZone = next.trustZoneOverride ?? bot.trustZone ?? "privileged";
+		const shouldIsolateHealHistory =
+			next.workRef != null ||
+			next.run.routineId != null ||
+			next.source === "routine" ||
+			(next.source === "handoff" && !next.isPhoenixResurrection) ||
+			effectiveTrustZoneForHeal === "quarantined";
+		const healHistory = shouldIsolateHealHistory
+			? { items: [] as SessionHealHistoryItem[], hasUntrustedData: false }
+			: this.#buildSessionHealHistory(botId, next.groupId, threadId, next.run.id);
+		if (healHistory.hasUntrustedData) {
+			next.initialTaintLevel = elevateTaintLevel(normalizeTaintLevel(next.initialTaintLevel), "external_untrusted");
+			if (!next.taintProvenance && next.groupId) {
+				next.taintProvenance = `group_history:${next.groupId}`;
+			}
+		}
+		return buildSessionHealPrompt({
+			reason,
+			originalPrompt,
+			recentHistory: healHistory.items,
+			completedToolSteps,
+			partialOutput,
+			hadPriorProgress,
+			droppedInlineImages,
+		});
 	}
 
 	#maybeSchedulePhoenixResurrection(params: {
@@ -7360,7 +7427,11 @@ export class BotRuntime {
 			let continuationRetries = 0;
 			let preserveSessionForNextAttempt = false;
 			let lastContinuationReason = "";
-			let sessionHealAttempted = false;
+			let sessionHealCount = 0;
+			let consecutiveHealsWithoutProgress = 0;
+			let lastHealToolStepCount = 0;
+			let lastHealAssistantCount = 0;
+			let lastCapturedPartialOutput: string | null = null;
 			let forceFreshSessionForNextAttempt = next.forceFreshSession === true;
 			let dropInlineImagesForNextAttempt = false;
 			const baseOriginalPrompt = next.phoenixOriginalPrompt ?? next.prompt;
@@ -7372,7 +7443,8 @@ export class BotRuntime {
 				this.#modelCooldowns.pickNextModel(primaryModelKey, initialFallbacks, triedModels) ?? primaryModelKey;
 			let failoverSwitches = 0;
 			let regularAttempt = 0;
-			const maxLoopIterations = (this.#maxRunRetries + 2) * (initialFallbacks.length + 3) + 6;
+			const maxLoopIterations =
+				(this.#maxRunRetries + 2) * (initialFallbacks.length + 3) + MAX_SESSION_HEALS_PER_RUN + 6;
 			for (let loopIter = 0; loopIter < maxLoopIterations; loopIter += 1) {
 				try {
 					await this.#ensureComputer(bot, next.run.id);
@@ -7521,7 +7593,10 @@ export class BotRuntime {
 						...(effectivePreserveSession ? { preserveSession: true } : {}),
 						...(useForceFreshSession ? { forceFreshSession: true } : {}),
 						modelOverride: effectiveModelOverride,
-						...(continuationRetries > 0 || sessionHealAttempted || next.phoenixOriginalPrompt
+						...(continuationRetries > 0 ||
+						sessionHealCount > 0 ||
+						failoverSwitches > 0 ||
+						next.phoenixOriginalPrompt
 							? { originalPrompt: baseOriginalPrompt }
 							: {}),
 					});
@@ -7533,12 +7608,35 @@ export class BotRuntime {
 					const err = error instanceof Error ? error : new Error(String(error));
 					if (this.#disposed) throw err;
 					const hadApproval = this.#store.hasApprovalForRun(next.run.id);
+					const hasBlockingApproval = this.#hasBlockingApprovalForRun(next.run.id, botId);
 					const toolSteps = this.#store.listToolStepsForRun(next.run.id);
 					const hadToolSteps = toolSteps.length > 0;
+					const completedToolStepCount = toolSteps.filter(step => step.state === "succeeded").length;
 					const hadOrphanedToolSteps = toolSteps.some(step => step.state === "running");
 					const hadShadowAdvisorPass = toolSteps.some(step => step.toolName === "shadow_advisor");
-					const hadAssistantMessage = !next.groupId && this.#store.hasAssistantMessageForRun(next.run.id);
+					const runAssistantMessages = !next.groupId
+						? this.#store
+								.listMessages(botId, 200, undefined, next.threadId ?? null)
+								.filter(m => m.runId === next.run.id && m.role === "assistant")
+						: [];
+					const completedAssistantCount = this.#completedMessages.get(next.run.id)?.size ?? 0;
+					const currentAssistantCount = Math.max(runAssistantMessages.length, completedAssistantCount);
+					const hadAssistantMessage =
+						!next.groupId &&
+						(runAssistantMessages.length > 0 || this.#store.hasAssistantMessageForRun(next.run.id));
 					const hadDelegation = this.#delegatedRuns.has(next.run.id);
+					const hadPriorProgress =
+						hadToolSteps || hadAssistantMessage || hadDelegation || completedAssistantCount > 0;
+					const savedAssistantText = runAssistantMessages[runAssistantMessages.length - 1]?.content?.trim() ?? "";
+					const freshPartialOutput =
+						this.#lastAssistantTexts.get(next.run.id)?.trim() ||
+						this.#streamedTexts.get(next.run.id)?.trim() ||
+						savedAssistantText ||
+						null;
+					if (freshPartialOutput) {
+						lastCapturedPartialOutput = freshPartialOutput;
+					}
+					const capturedPartialOutput = freshPartialOutput ?? lastCapturedPartialOutput;
 					this.#failRunningToolSteps(next.run.id);
 					this.#streamedTexts.delete(next.run.id);
 					this.#lastAssistantTexts.delete(next.run.id);
@@ -7548,53 +7646,51 @@ export class BotRuntime {
 					const retryableErr = !layer1Exhausted && isRetryableBotRunError(err);
 					const maxContinuationRetries = Math.min(this.#maxRunRetries, MAX_MID_RUN_CONTINUATION_RETRIES);
 
-					// Tier 1: 1-shot Session-Poison Auto-Heal (takes priority over blind retry on poisoned transcripts)
+					if (sessionHealCount > 0 && poisonErr) {
+						const madeProgressSinceLastHeal =
+							completedToolStepCount > lastHealToolStepCount || currentAssistantCount > lastHealAssistantCount;
+						if (madeProgressSinceLastHeal) {
+							consecutiveHealsWithoutProgress = 0;
+						} else {
+							consecutiveHealsWithoutProgress += 1;
+						}
+					}
+
+					// Tier 1: Bounded Session-Poison Auto-Heal (works both at turn start and mid-run after progress)
 					const canSessionHeal =
-						!sessionHealAttempted &&
 						!this.#disposed &&
 						!cancelled &&
-						!hadApproval &&
-						!hadAssistantMessage &&
-						!hadDelegation &&
-						!hadOrphanedToolSteps &&
-						poisonErr;
+						!hasBlockingApproval &&
+						poisonErr &&
+						sessionHealCount < MAX_SESSION_HEALS_PER_RUN &&
+						consecutiveHealsWithoutProgress < 1;
 					if (canSessionHeal) {
-						sessionHealAttempted = true;
+						sessionHealCount += 1;
+						lastHealToolStepCount = completedToolStepCount;
+						lastHealAssistantCount = currentAssistantCount;
 						forceFreshSessionForNextAttempt = true;
 						preserveSessionForNextAttempt = false;
 						this.#layer1RetryExhaustedRuns.delete(next.run.id);
 						const isMultimodal = isMultimodalSessionPoisonError(err);
-						const droppedInlineImages = isMultimodal && Boolean(next.images && next.images.length > 0);
-						if (isMultimodal) {
+						const shouldDropImages = isMultimodal || isLargeBodyConnectionResetError(err);
+						if (shouldDropImages) {
 							dropInlineImagesForNextAttempt = true;
 						}
+						const droppedInlineImages =
+							(shouldDropImages || dropInlineImagesForNextAttempt) &&
+							Boolean(next.images && next.images.length > 0);
 						const reason = summarizeBotRetryReason(err);
 						const completedToolSteps = this.#formatCompletedToolSteps(next.run.id);
-						const effectiveTrustZoneForHeal: BotTrustZone =
-							next.trustZoneOverride ?? bot.trustZone ?? "privileged";
-						const shouldIsolateHealHistory =
-							next.workRef != null ||
-							next.run.routineId != null ||
-							next.source === "routine" ||
-							(next.source === "handoff" && !next.isPhoenixResurrection) ||
-							effectiveTrustZoneForHeal === "quarantined";
-						const healHistory = shouldIsolateHealHistory
-							? { items: [] as SessionHealHistoryItem[], hasUntrustedData: false }
-							: this.#buildSessionHealHistory(botId, next.groupId, next.threadId, next.run.id);
-						if (healHistory.hasUntrustedData) {
-							next.initialTaintLevel = elevateTaintLevel(
-								normalizeTaintLevel(next.initialTaintLevel),
-								"external_untrusted",
-							);
-							if (!next.taintProvenance && next.groupId) {
-								next.taintProvenance = `group_history:${next.groupId}`;
-							}
-						}
-						activePrompt = buildSessionHealPrompt({
+						activePrompt = this.#buildRecoveryPrompt({
+							botId,
+							bot,
+							next,
+							threadId: next.threadId,
 							reason,
 							originalPrompt: baseOriginalPrompt,
-							recentHistory: healHistory.items,
 							completedToolSteps,
+							partialOutput: capturedPartialOutput,
+							hadPriorProgress,
 							droppedInlineImages,
 						});
 						if (SESSION_DIED_ERROR_RE.test(err.message)) {
@@ -7605,7 +7701,7 @@ export class BotRuntime {
 							botId,
 							"run.session_healed",
 							"info",
-							`Auto-healed poisoned session: ${reason}`,
+							`Auto-healed poisoned session (${sessionHealCount}/${MAX_SESSION_HEALS_PER_RUN}): ${reason}`,
 							next.run.id,
 						);
 						const healSnap = this.#store.getRun(next.run.id) ?? current ?? next.run;
@@ -7613,8 +7709,8 @@ export class BotRuntime {
 							type: "run.updated",
 							run: {
 								...healSnap,
-								retryAttempt: 1,
-								retryMaxAttempts: 1,
+								retryAttempt: sessionHealCount,
+								retryMaxAttempts: MAX_SESSION_HEALS_PER_RUN,
 								retryReason: `Auto-healing session: ${reason}`,
 							},
 						});
@@ -7775,10 +7871,7 @@ export class BotRuntime {
 					const canModelFailover =
 						!this.#disposed &&
 						!cancelled &&
-						!hadApproval &&
-						!hadAssistantMessage &&
-						!hadDelegation &&
-						!hadOrphanedToolSteps &&
+						!hasBlockingApproval &&
 						liveFallbacks.length > 0 &&
 						isModelFailoverEligibleError(err);
 					if (canModelFailover) {
@@ -7795,17 +7888,41 @@ export class BotRuntime {
 							regularAttempt = 0;
 							this.#layer1RetryExhaustedRuns.delete(next.run.id);
 							preserveSessionForNextAttempt = false;
+							const shouldDropImages =
+								isMultimodalSessionPoisonError(err) || isLargeBodyConnectionResetError(err);
 							if (poisonErr) {
 								forceFreshSessionForNextAttempt = true;
-								if (isMultimodalSessionPoisonError(err)) {
+								if (shouldDropImages) {
 									dropInlineImagesForNextAttempt = true;
 								}
+							}
+							const reason = summarizeBotRetryReason(err);
+							if (hadPriorProgress) {
+								forceFreshSessionForNextAttempt = true;
+								if (shouldDropImages) {
+									dropInlineImagesForNextAttempt = true;
+								}
+								const droppedInlineImages =
+									(shouldDropImages || dropInlineImagesForNextAttempt) &&
+									Boolean(next.images && next.images.length > 0);
+								const completedToolSteps = this.#formatCompletedToolSteps(next.run.id);
+								activePrompt = this.#buildRecoveryPrompt({
+									botId,
+									bot: liveBotForFailover,
+									next,
+									threadId: next.threadId,
+									reason,
+									originalPrompt: baseOriginalPrompt,
+									completedToolSteps,
+									partialOutput: capturedPartialOutput,
+									hadPriorProgress: true,
+									droppedInlineImages,
+								});
 							}
 							if (SESSION_DIED_ERROR_RE.test(err.message)) {
 								this.#readyContainers.delete(botId);
 								this.#closeSession(botId);
 							}
-							const reason = summarizeBotRetryReason(err);
 							this.#recordAudit(
 								botId,
 								"run.model_failover",
@@ -8199,7 +8316,11 @@ export class BotRuntime {
 			let activePrompt = next.prompt;
 			let continuationRetries = 0;
 			let preserveSessionForNextAttempt = false;
-			let sessionHealAttempted = false;
+			let sessionHealCount = 0;
+			let consecutiveHealsWithoutProgress = 0;
+			let lastHealToolStepCount = 0;
+			let lastHealAssistantCount = 0;
+			let lastCapturedPartialOutput: string | null = null;
 			let forceFreshSessionForNextAttempt = next.forceFreshSession === true;
 			let dropInlineImagesForNextAttempt = false;
 			const baseOriginalPrompt = next.phoenixOriginalPrompt ?? next.prompt;
@@ -8211,7 +8332,8 @@ export class BotRuntime {
 				this.#modelCooldowns.pickNextModel(primaryModelKey, initialFallbacks, triedModels) ?? primaryModelKey;
 			let failoverSwitches = 0;
 			let regularAttempt = 0;
-			const maxLoopIterations = (this.#maxRunRetries + 2) * (initialFallbacks.length + 3) + 6;
+			const maxLoopIterations =
+				(this.#maxRunRetries + 2) * (initialFallbacks.length + 3) + MAX_SESSION_HEALS_PER_RUN + 6;
 			for (let loopIter = 0; loopIter < maxLoopIterations; loopIter += 1) {
 				try {
 					await this.#ensureComputer(bot, next.run.id);
@@ -8235,7 +8357,10 @@ export class BotRuntime {
 						...(preserveSessionForNextAttempt ? { preserveSession: true } : {}),
 						...(useForceFreshSession ? { forceFreshSession: true } : {}),
 						modelOverride: effectiveModelOverride,
-						...(continuationRetries > 0 || sessionHealAttempted || next.phoenixOriginalPrompt
+						...(continuationRetries > 0 ||
+						sessionHealCount > 0 ||
+						failoverSwitches > 0 ||
+						next.phoenixOriginalPrompt
 							? { originalPrompt: baseOriginalPrompt }
 							: {}),
 					});
@@ -8247,12 +8372,35 @@ export class BotRuntime {
 					const err = error instanceof Error ? error : new Error(String(error));
 					if (this.#disposed) throw err;
 					const hadApproval = this.#store.hasApprovalForRun(next.run.id);
+					const hasBlockingApproval = this.#hasBlockingApprovalForRun(next.run.id, botId);
 					const toolSteps = this.#store.listToolStepsForRun(next.run.id);
 					const hadToolSteps = toolSteps.length > 0;
+					const completedToolStepCount = toolSteps.filter(step => step.state === "succeeded").length;
 					const hadOrphanedToolSteps = toolSteps.some(step => step.state === "running");
 					const hadShadowAdvisorPass = toolSteps.some(step => step.toolName === "shadow_advisor");
-					const hadAssistantMessage = !next.groupId && this.#store.hasAssistantMessageForRun(next.run.id);
+					const runAssistantMessages = !next.groupId
+						? this.#store
+								.listMessages(botId, 200, undefined, threadId)
+								.filter(m => m.runId === next.run.id && m.role === "assistant")
+						: [];
+					const completedAssistantCount = this.#completedMessages.get(next.run.id)?.size ?? 0;
+					const currentAssistantCount = Math.max(runAssistantMessages.length, completedAssistantCount);
+					const hadAssistantMessage =
+						!next.groupId &&
+						(runAssistantMessages.length > 0 || this.#store.hasAssistantMessageForRun(next.run.id));
 					const hadDelegation = this.#delegatedRuns.has(next.run.id);
+					const hadPriorProgress =
+						hadToolSteps || hadAssistantMessage || hadDelegation || completedAssistantCount > 0;
+					const savedAssistantText = runAssistantMessages[runAssistantMessages.length - 1]?.content?.trim() ?? "";
+					const freshPartialOutput =
+						this.#lastAssistantTexts.get(next.run.id)?.trim() ||
+						this.#streamedTexts.get(next.run.id)?.trim() ||
+						savedAssistantText ||
+						null;
+					if (freshPartialOutput) {
+						lastCapturedPartialOutput = freshPartialOutput;
+					}
+					const capturedPartialOutput = freshPartialOutput ?? lastCapturedPartialOutput;
 					this.#failRunningToolSteps(next.run.id);
 					this.#streamedTexts.delete(next.run.id);
 					this.#lastAssistantTexts.delete(next.run.id);
@@ -8262,60 +8410,58 @@ export class BotRuntime {
 					const retryableErr = !layer1Exhausted && isRetryableBotRunError(err);
 					const maxContinuationRetries = Math.min(this.#maxRunRetries, MAX_MID_RUN_CONTINUATION_RETRIES);
 
-					// Tier 1: 1-shot Session-Poison Auto-Heal on parallel branch
+					if (sessionHealCount > 0 && poisonErr) {
+						const madeProgressSinceLastHeal =
+							completedToolStepCount > lastHealToolStepCount || currentAssistantCount > lastHealAssistantCount;
+						if (madeProgressSinceLastHeal) {
+							consecutiveHealsWithoutProgress = 0;
+						} else {
+							consecutiveHealsWithoutProgress += 1;
+						}
+					}
+
+					// Tier 1: Bounded Session-Poison Auto-Heal on parallel branch (works at turn start and mid-run)
 					const canSessionHeal =
-						!sessionHealAttempted &&
 						!this.#disposed &&
 						!cancelled &&
-						!hadApproval &&
-						!hadAssistantMessage &&
-						!hadDelegation &&
-						!hadOrphanedToolSteps &&
-						poisonErr;
+						!hasBlockingApproval &&
+						poisonErr &&
+						sessionHealCount < MAX_SESSION_HEALS_PER_RUN &&
+						consecutiveHealsWithoutProgress < 1;
 					if (canSessionHeal) {
-						sessionHealAttempted = true;
+						sessionHealCount += 1;
+						lastHealToolStepCount = completedToolStepCount;
+						lastHealAssistantCount = currentAssistantCount;
 						forceFreshSessionForNextAttempt = true;
 						preserveSessionForNextAttempt = false;
 						this.#layer1RetryExhaustedRuns.delete(next.run.id);
 						const isMultimodal = isMultimodalSessionPoisonError(err);
-						const droppedInlineImages = isMultimodal && Boolean(next.images && next.images.length > 0);
-						if (isMultimodal) {
+						const shouldDropImages = isMultimodal || isLargeBodyConnectionResetError(err);
+						if (shouldDropImages) {
 							dropInlineImagesForNextAttempt = true;
 						}
+						const droppedInlineImages =
+							(shouldDropImages || dropInlineImagesForNextAttempt) &&
+							Boolean(next.images && next.images.length > 0);
 						const reason = summarizeBotRetryReason(err);
 						const completedToolSteps = this.#formatCompletedToolSteps(next.run.id);
-						const effectiveTrustZoneForHeal: BotTrustZone =
-							next.trustZoneOverride ?? bot.trustZone ?? "privileged";
-						const shouldIsolateHealHistory =
-							next.workRef != null ||
-							next.run.routineId != null ||
-							next.source === "routine" ||
-							(next.source === "handoff" && !next.isPhoenixResurrection) ||
-							effectiveTrustZoneForHeal === "quarantined";
-						const healHistory = shouldIsolateHealHistory
-							? { items: [] as SessionHealHistoryItem[], hasUntrustedData: false }
-							: this.#buildSessionHealHistory(botId, next.groupId, threadId, next.run.id);
-						if (healHistory.hasUntrustedData) {
-							next.initialTaintLevel = elevateTaintLevel(
-								normalizeTaintLevel(next.initialTaintLevel),
-								"external_untrusted",
-							);
-							if (!next.taintProvenance && next.groupId) {
-								next.taintProvenance = `group_history:${next.groupId}`;
-							}
-						}
-						activePrompt = buildSessionHealPrompt({
+						activePrompt = this.#buildRecoveryPrompt({
+							botId,
+							bot,
+							next,
+							threadId,
 							reason,
 							originalPrompt: baseOriginalPrompt,
-							recentHistory: healHistory.items,
 							completedToolSteps,
+							partialOutput: capturedPartialOutput,
+							hadPriorProgress,
 							droppedInlineImages,
 						});
 						this.#recordAudit(
 							botId,
 							"run.session_healed",
 							"info",
-							`Auto-healed poisoned session: ${reason}`,
+							`Auto-healed poisoned session (${sessionHealCount}/${MAX_SESSION_HEALS_PER_RUN}): ${reason}`,
 							next.run.id,
 						);
 						const healSnap = this.#store.getRun(next.run.id) ?? current ?? next.run;
@@ -8323,8 +8469,8 @@ export class BotRuntime {
 							type: "run.updated",
 							run: {
 								...healSnap,
-								retryAttempt: 1,
-								retryMaxAttempts: 1,
+								retryAttempt: sessionHealCount,
+								retryMaxAttempts: MAX_SESSION_HEALS_PER_RUN,
 								retryReason: `Auto-healing session: ${reason}`,
 							},
 						});
@@ -8465,10 +8611,7 @@ export class BotRuntime {
 					const canModelFailover =
 						!this.#disposed &&
 						!cancelled &&
-						!hadApproval &&
-						!hadAssistantMessage &&
-						!hadDelegation &&
-						!hadOrphanedToolSteps &&
+						!hasBlockingApproval &&
 						liveFallbacks.length > 0 &&
 						isModelFailoverEligibleError(err);
 					if (canModelFailover) {
@@ -8485,13 +8628,37 @@ export class BotRuntime {
 							regularAttempt = 0;
 							this.#layer1RetryExhaustedRuns.delete(next.run.id);
 							preserveSessionForNextAttempt = false;
+							const shouldDropImages =
+								isMultimodalSessionPoisonError(err) || isLargeBodyConnectionResetError(err);
 							if (poisonErr) {
 								forceFreshSessionForNextAttempt = true;
-								if (isMultimodalSessionPoisonError(err)) {
+								if (shouldDropImages) {
 									dropInlineImagesForNextAttempt = true;
 								}
 							}
 							const reason = summarizeBotRetryReason(err);
+							if (hadPriorProgress) {
+								forceFreshSessionForNextAttempt = true;
+								if (shouldDropImages) {
+									dropInlineImagesForNextAttempt = true;
+								}
+								const droppedInlineImages =
+									(shouldDropImages || dropInlineImagesForNextAttempt) &&
+									Boolean(next.images && next.images.length > 0);
+								const completedToolSteps = this.#formatCompletedToolSteps(next.run.id);
+								activePrompt = this.#buildRecoveryPrompt({
+									botId,
+									bot: liveBotForFailover,
+									next,
+									threadId,
+									reason,
+									originalPrompt: baseOriginalPrompt,
+									completedToolSteps,
+									partialOutput: capturedPartialOutput,
+									hadPriorProgress: true,
+									droppedInlineImages,
+								});
+							}
 							this.#recordAudit(
 								botId,
 								"run.model_failover",
@@ -12752,6 +12919,8 @@ export class BotRuntime {
 			(meta?.depth ?? 0) === 0 &&
 			meta?.executionMode?.advisor !== true;
 		const holdDraftForAdvisor = shadowAdvisorCandidate && !meta?.groupId;
+		const effectiveModelOverride =
+			options?.modelOverride !== undefined ? options.modelOverride : (meta?.modelOverride ?? null);
 
 		const activeRun: ActiveRun = {
 			runId,
@@ -12767,6 +12936,9 @@ export class BotRuntime {
 			suppressNoop: meta?.suppressNoop,
 			isPhoenixResurrection: meta?.isPhoenixResurrection === true,
 			suppressWaveNoop: meta?.suppressWaveNoop === true,
+			modelOverride: effectiveModelOverride,
+			shortCircuitedRetryError: null,
+			shortCircuitAbortSent: false,
 			pendingStepIdsByTool: new Map(),
 			usage,
 			depth: meta?.depth ?? 0,
@@ -13016,8 +13188,6 @@ export class BotRuntime {
 						: undefined,
 				);
 			}
-			const effectiveModelOverride =
-				options?.modelOverride !== undefined ? options.modelOverride : (meta?.modelOverride ?? null);
 			const isFailoverOverride = Boolean(options?.modelOverride && options.modelOverride !== meta?.modelOverride);
 			if (effectiveModelOverride) {
 				const parsedOverride = parseQualifiedModel(effectiveModelOverride);
@@ -13716,6 +13886,8 @@ export class BotRuntime {
 						activeRun.promptCompleted = false;
 						activeRun.awaitingSessionSettled = false;
 						activeRun.lastAutoRetryFailure = null;
+						activeRun.shortCircuitedRetryError = null;
+						activeRun.shortCircuitAbortSent = false;
 						activeRun.heldDraftText = null;
 						activeRun.inEscalatedLoopPass = escalatedLoopThisRound;
 						activeRun.resetHeldDraftOnNextLoopSegment = false;
@@ -14103,9 +14275,20 @@ export class BotRuntime {
 		if (frame.type === "session_settled") {
 			this.#flushDeltas(bot.id, active.runId);
 			if (active.promptCompleted && active.awaitingSessionSettled) {
-				if (active.lastAutoRetryFailure) {
+				const shortCircuitedErr =
+					!this.#cancelledRuns.has(active.runId) && active.shortCircuitedRetryError
+						? active.shortCircuitedRetryError
+						: null;
+				const retryFailure = shortCircuitedErr ?? active.lastAutoRetryFailure;
+				if (retryFailure) {
+					if (shortCircuitedErr) {
+						this.#layer1RetryExhaustedRuns.add(active.runId);
+					}
 					active.pending.reject(
-						new BotRunError(active.lastAutoRetryFailure, { retryable: false, status: "error" }),
+						new BotRunError(retryFailure, {
+							...(shortCircuitedErr ? {} : { retryable: false }),
+							status: "error",
+						}),
 					);
 					return;
 				}
@@ -14232,9 +14415,20 @@ export class BotRuntime {
 						}
 					}
 				}
-				if (active.lastAutoRetryFailure) {
+				const shortCircuitedErr =
+					!this.#cancelledRuns.has(active.runId) && active.shortCircuitedRetryError
+						? active.shortCircuitedRetryError
+						: null;
+				const retryFailure = shortCircuitedErr ?? active.lastAutoRetryFailure;
+				if (retryFailure) {
+					if (shortCircuitedErr) {
+						this.#layer1RetryExhaustedRuns.add(active.runId);
+					}
 					active.pending.reject(
-						new BotRunError(active.lastAutoRetryFailure, { retryable: false, status: "error" }),
+						new BotRunError(retryFailure, {
+							...(shortCircuitedErr ? {} : { retryable: false }),
+							status: "error",
+						}),
 					);
 					return;
 				}
@@ -14273,19 +14467,36 @@ export class BotRuntime {
 			} else {
 				const status = String(frame.status ?? "failed");
 				const rawErr = botRunErrorFromFrame(frame.error, `Bot run ${status}.`, status);
-				const err = active.layer1RetryExhausted
-					? new BotRunError(rawErr.message, {
-							retryable: false,
-							httpStatus: rawErr.httpStatus,
-							status,
-						})
-					: frame.status === "aborted" && !this.#cancelledRuns.has(active.runId) && rawErr.retryable === undefined
+				const shortCircuitedErr =
+					!this.#cancelledRuns.has(active.runId) && active.shortCircuitedRetryError
+						? active.shortCircuitedRetryError
+						: null;
+				const useShortCircuitedError =
+					shortCircuitedErr !== null &&
+					(frame.status === "aborted" ||
+						!frame.error ||
+						/\bretry cancell?ed\b|\brequest was aborted\b|\bthe operation was aborted\b|\bbot run (?:aborted|failed)\.?\b|\babort(?:ed)?\b|\bcancell?ed\b/i.test(
+							rawErr.message,
+						));
+				if (shortCircuitedErr !== null) {
+					this.#layer1RetryExhaustedRuns.add(active.runId);
+				}
+				const err = useShortCircuitedError
+					? new BotRunError(shortCircuitedErr, { status: "error" })
+					: active.layer1RetryExhausted
 						? new BotRunError(rawErr.message, {
-								retryable: true,
 								httpStatus: rawErr.httpStatus,
-								status: "aborted",
+								status,
 							})
-						: rawErr;
+						: frame.status === "aborted" &&
+								!this.#cancelledRuns.has(active.runId) &&
+								rawErr.retryable === undefined
+							? new BotRunError(rawErr.message, {
+									retryable: true,
+									httpStatus: rawErr.httpStatus,
+									status: "aborted",
+								})
+							: rawErr;
 				active.pending.reject(err);
 			}
 			return;
@@ -14381,6 +14592,8 @@ export class BotRuntime {
 				completed.add(messageKey);
 				this.#completedMessages.set(active.runId, completed);
 				active.lastAutoRetryFailure = null;
+				active.shortCircuitedRetryError = null;
+				active.shortCircuitAbortSent = false;
 				if (active.suppressNoop === true) {
 					// Never persist intermediate pre-tool narrations during silent background routines;
 					// only evaluate the final non-tool-call turn when the run finishes.
@@ -14519,7 +14732,37 @@ export class BotRuntime {
 			}
 			const attempt = typeof frame.attempt === "number" ? frame.attempt : 1;
 			const maxAttempts = typeof frame.maxAttempts === "number" ? frame.maxAttempts : 10;
+			const rawErrorMessage = typeof frame.errorMessage === "string" ? frame.errorMessage.trim() : "";
 			const reason = summarizeBotRetryReason(frame.errorMessage);
+			const liveBot = this.#store.getBot(bot.id) ?? bot;
+			const hasFallbackModels =
+				normalizeFallbackModels(liveBot.fallbackModels, active.modelOverride?.trim() || liveBot.model.trim())
+					.length > 0;
+			const shouldShortCircuit =
+				!active.shortCircuitAbortSent &&
+				!this.#cancelledRuns.has(active.runId) &&
+				shouldShortCircuitSidecarAutoRetry(
+					typeof frame.errorMessage === "string" ? frame.errorMessage : undefined,
+					attempt,
+					{ hasFallbackModels },
+				);
+			if (shouldShortCircuit) {
+				active.shortCircuitAbortSent = true;
+				active.shortCircuitedRetryError = rawErrorMessage || reason;
+				const liveSession = (active.session ?? this.#sessions.get(bot.id))?.session ?? sourceSession;
+				try {
+					liveSession?.send({ type: "abort_retry" });
+				} catch {
+					// session may have closed concurrently
+				}
+				this.#recordAudit(
+					bot.id,
+					"run.retry_short_circuit",
+					"info",
+					`Short-circuiting sidecar auto-retry (${attempt}/${maxAttempts}) for immediate recovery: ${reason}`,
+					active.runId,
+				);
+			}
 			const runSnapshot = this.#store.getRun(active.runId);
 			if (runSnapshot) {
 				this.#events.emit({
@@ -14528,17 +14771,20 @@ export class BotRuntime {
 						...runSnapshot,
 						retryAttempt: attempt,
 						retryMaxAttempts: maxAttempts,
-						retryReason: reason,
+						retryReason:
+							shouldShortCircuit || active.shortCircuitAbortSent ? `Fast-tracking recovery: ${reason}` : reason,
 					},
 				});
 			}
-			this.#recordAudit(
-				bot.id,
-				"run.retry",
-				"info",
-				`Sidecar auto-retry ${attempt}/${maxAttempts}: ${reason}`,
-				active.runId,
-			);
+			if (!shouldShortCircuit) {
+				this.#recordAudit(
+					bot.id,
+					"run.retry",
+					"info",
+					`Sidecar auto-retry ${attempt}/${maxAttempts}: ${reason}`,
+					active.runId,
+				);
+			}
 			return;
 		}
 		if (frame.type === "auto_retry_end") {
@@ -14556,13 +14802,17 @@ export class BotRuntime {
 			if (frame.success === false) {
 				active.layer1RetryExhausted = true;
 				this.#layer1RetryExhaustedRuns.add(active.runId);
-				if (typeof frame.finalError === "string" && frame.finalError.trim()) {
+				if (active.shortCircuitedRetryError && !this.#cancelledRuns.has(active.runId)) {
+					active.lastAutoRetryFailure = active.shortCircuitedRetryError;
+				} else if (typeof frame.finalError === "string" && frame.finalError.trim()) {
 					active.lastAutoRetryFailure = frame.finalError.trim();
 				} else {
 					active.lastAutoRetryFailure ??= "Sidecar auto-retry exhausted.";
 				}
 			} else if (frame.success === true) {
 				active.lastAutoRetryFailure = null;
+				active.shortCircuitedRetryError = null;
+				active.shortCircuitAbortSent = false;
 				active.layer1RetryExhausted = false;
 				this.#layer1RetryExhaustedRuns.delete(active.runId);
 			}
@@ -14646,6 +14896,11 @@ export class BotRuntime {
 					? secretRedactedPreview.replace(/\/hooks\/wait\/[a-zA-Z0-9_-]{16,}/gi, "/hooks/wait/[redacted]")
 					: secretRedactedPreview;
 			this.#store.finishToolStep(stepId, ok, preview);
+			if (ok) {
+				active.lastAutoRetryFailure = null;
+				active.shortCircuitedRetryError = null;
+				active.shortCircuitAbortSent = false;
+			}
 			active.passToolsUsed?.push({
 				toolName: frame.toolName,
 				ok,

@@ -19,6 +19,7 @@ import {
 	DEFAULT_MODEL_COOLDOWN_MS,
 	DEFAULT_PRIMARY_MODEL_SENTINEL,
 	isDefaultPrimaryModelKey,
+	isLargeBodyConnectionResetError,
 	isModelFailoverEligibleError,
 	isMultimodalSessionPoisonError,
 	isPhoenixResurrectableError,
@@ -27,6 +28,7 @@ import {
 	MAX_DELEGATION_AUTO_RECOVERIES,
 	MAX_FALLBACK_MODELS,
 	MAX_MID_RUN_CONTINUATION_RETRIES,
+	MAX_SESSION_HEALS_PER_RUN,
 	ModelCooldownTracker,
 	normalizeFallbackModels,
 	PHOENIX_DEFAULT_BACKOFF_MS,
@@ -36,6 +38,7 @@ import {
 	resolveBotRunTimeoutMs,
 	resolvePrimaryModelKey,
 	sanitizeMultimodalPlaceholderTokens,
+	shouldShortCircuitSidecarAutoRetry,
 	summarizeBotRetryReason,
 	wouldCreateWaitCycle,
 } from "./bot-retry";
@@ -778,5 +781,42 @@ describe("bot-retry", () => {
 		tracker.markFailed(primaryKey, 1_000, 60_000);
 		expect(tracker.isCoolingDown(primaryKey, 2_000)).toBe(true);
 		expect(tracker.pickNextModel(primaryKey, ["openai/gpt-5.4-mini"], new Set(), 2_000)).toBe("openai/gpt-5.4-mini");
+	});
+
+	it("short-circuits doomed sidecar auto_retry loops and preserves mid-run progress in session-heal prompts", () => {
+		expect(MAX_SESSION_HEALS_PER_RUN).toBe(3);
+		const largeReset = "connection lost after 3.6s, 0.6MB request body, no response received (ECONNRESET)";
+		expect(isLargeBodyConnectionResetError(largeReset)).toBe(true);
+		expect(isLargeBodyConnectionResetError("HTTP 413 Payload Too Large")).toBe(true);
+		expect(isLargeBodyConnectionResetError("503 Service Unavailable")).toBe(false);
+
+		// Session poison / oversized-body ECONNRESET short-circuits immediately on Attempt 1 (even without fallbacks)
+		expect(shouldShortCircuitSidecarAutoRetry(largeReset, 1, { hasFallbackModels: false })).toBe(true);
+		expect(
+			shouldShortCircuitSidecarAutoRetry("400 Prompt has 3 image placeholders but 2 image inputs were provided", 1, {
+				hasFallbackModels: false,
+			}),
+		).toBe(true);
+
+		// Ordinary transient 503 waits for 2 Core attempts, then short-circuits on Attempt 3 when backup models exist
+		expect(shouldShortCircuitSidecarAutoRetry("503 Service Unavailable", 1, { hasFallbackModels: true })).toBe(false);
+		expect(shouldShortCircuitSidecarAutoRetry("503 Service Unavailable", 2, { hasFallbackModels: true })).toBe(false);
+		expect(shouldShortCircuitSidecarAutoRetry("503 Service Unavailable", 3, { hasFallbackModels: true })).toBe(true);
+		expect(shouldShortCircuitSidecarAutoRetry("503 Service Unavailable", 3, { hasFallbackModels: false })).toBe(
+			false,
+		);
+
+		// Mid-run session heal includes prior progress instruction and sanitized partial output
+		const midRunPrompt = buildSessionHealPrompt({
+			reason: largeReset,
+			originalPrompt: "Continue scanning repos",
+			completedToolSteps: ["bash", "delegate_work"],
+			partialOutput: "Checked 4 repos with <|image_pad|> marker",
+			hadPriorProgress: true,
+		});
+		expect(midRunPrompt).toContain("do NOT repeat completed tool calls");
+		expect(midRunPrompt).toContain("do NOT re-spawn already-created delegations");
+		expect(midRunPrompt).toContain("[Partial Output Already Produced]");
+		expect(midRunPrompt).toContain("Checked 4 repos with <\uFF5Cimage_pad\uFF5C> marker");
 	});
 });

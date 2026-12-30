@@ -8,6 +8,7 @@ export const DEFAULT_MAX_AUTO_RETRY_PAUSE_MS = 10 * 60_000;
 export const DEFAULT_EPHEMERAL_SWARM_TIMEOUT_MS = 30 * 60_000;
 export const MAX_MID_RUN_CONTINUATION_RETRIES = 1;
 export const MAX_DELEGATION_AUTO_RECOVERIES = 2;
+export const MAX_SESSION_HEALS_PER_RUN = 3;
 
 export function resolveBotRunTimeoutMs(overrideMs?: number, envRaw?: string): number {
 	if (typeof overrideMs === "number" && Number.isFinite(overrideMs) && overrideMs > 0) {
@@ -566,6 +567,11 @@ const SESSION_POISON_EXCLUDED_PATTERNS: RegExp[] = [
 	/controlling this bot['’]s computer/i,
 ];
 
+const LARGE_BODY_CONNECTION_RESET_PATTERNS: RegExp[] = [
+	/\b(?:http|status|code|error)\s*[:=]?\s*413\b|^\s*413\b|\bpayload too large\b|\brequest entity too large\b|\bbody too large\b|\brequest body exceeds\b/i,
+	/connection lost after [^\n]{0,40}\b(?:\d+(?:\.\d+)?\s*mb|\d{3,}\s*kb)\s+request body[^\n]{0,80}(?:econnreset|socket hang up|reset|closed|no response)/i,
+];
+
 const SESSION_POISON_PATTERNS: RegExp[] = [
 	// Corrupted tool-call / tool-result pairing in transcript
 	/assistant message with ['"`]?tool_calls['"`]? must be followed by tool/i,
@@ -578,9 +584,48 @@ const SESSION_POISON_PATTERNS: RegExp[] = [
 	// Cross-model thinking / signature corruption
 	/invalid.*thinking.*signature|thinking.*block.*(?:corrupt|invalid|malformed)|redacted_thinking/i,
 	// Oversized request payload / bloated session dropped by server or proxy (413 / large-body ECONNRESET)
-	/\b(?:http|status|code|error)\s*[:=]?\s*413\b|^\s*413\b|\bpayload too large\b|\brequest entity too large\b|\bbody too large\b|\brequest body exceeds\b/i,
-	/connection lost after [^\n]{0,40}\b(?:\d+(?:\.\d+)?\s*mb|\d{3,}\s*kb)\s+request body[^\n]{0,80}(?:econnreset|socket hang up|reset|closed|no response)/i,
+	...LARGE_BODY_CONNECTION_RESET_PATTERNS,
 ];
+
+/**
+ * Detects oversized request body drops (HTTP 413 or pre-response `ECONNRESET` on a
+ * multi-hundred-KB / multi-MB request body) where resending the identical bloated
+ * transcript keeps failing until the session is slimmed/reset.
+ */
+export function isLargeBodyConnectionResetError(error: unknown): boolean {
+	const message = botRunErrorMessage(error).trim();
+	if (!message) return false;
+	for (const pattern of LARGE_BODY_CONNECTION_RESET_PATTERNS) {
+		if (pattern.test(message)) return true;
+	}
+	return false;
+}
+
+/**
+ * Returns `true` when the Bot runtime should immediately send `abort_retry` to
+ * short-circuit the sidecar's internal `auto_retry_start` loop (which otherwise
+ * spins up to 10× multi-minute cycles on older sidecars or downed primaries) and
+ * hand control straight to Tier 1 Session Auto-Heal / Tier 2 Model Failover:
+ * - On `attempt >= 1` for any session-poison / oversized-body error (since Core's
+ *   transport already retried multiple POSTs before `auto_retry_start` fired).
+ * - On `attempt >= 3` when backup `fallbackModels` are configured and the error
+ *   is failover-eligible, so a dead primary fails over promptly instead of waiting
+ *   through 10 full backoff cycles.
+ */
+export function shouldShortCircuitSidecarAutoRetry(
+	errorMessage: string | null | undefined,
+	attempt: number,
+	options?: { hasFallbackModels?: boolean },
+): boolean {
+	const message = typeof errorMessage === "string" ? errorMessage.trim() : "";
+	if (!message) return false;
+	const safeAttempt = Number.isFinite(attempt) ? Math.max(1, Math.floor(attempt)) : 1;
+	if (isSessionPoisonError(message)) return true;
+	if (options?.hasFallbackModels && safeAttempt >= 3 && isModelFailoverEligibleError(message)) {
+		return true;
+	}
+	return false;
+}
 
 /**
  * Detects 400-class multimodal / image-input errors caused by placeholder count
@@ -630,6 +675,8 @@ export interface SessionHealPromptParams {
 	originalPrompt: string;
 	recentHistory?: readonly SessionHealHistoryItem[];
 	completedToolSteps?: readonly string[];
+	partialOutput?: string | null;
+	hadPriorProgress?: boolean;
 	droppedInlineImages?: boolean;
 	maxHistoryChars?: number;
 }
@@ -692,6 +739,12 @@ export function buildSessionHealPrompt(params: SessionHealPromptParams): string 
 		"Do NOT mention this technical recovery to the user unless explicitly asked. Use the preserved context below as continuity, avoid repeating already-completed side-effect actions, and directly fulfill [Current Request].",
 	];
 
+	if (params.hadPriorProgress) {
+		lines.push(
+			"This recovery occurred mid-run after partial progress, intermediate replies, or sub-bot delegations. Continue seamlessly from where you left off — do NOT repeat completed tool calls, do NOT re-spawn already-created delegations, and check existing workspace/delegation state if uncertain.",
+		);
+	}
+
 	if (params.droppedInlineImages) {
 		lines.push(
 			"Note: Inline images from the failed request were omitted during recovery; any staged attachment paths in the workspace remain available on disk if you need to inspect them.",
@@ -719,6 +772,15 @@ export function buildSessionHealPrompt(params: SessionHealPromptParams): string 
 			visible.unshift(`- (${omittedCount} earlier tool steps omitted)`);
 		}
 		lines.push("", "[Completed Tool Steps Before Recovery]", ...visible);
+	}
+
+	const cleanPartialOutput = params.partialOutput
+		? sanitizeMultimodalPlaceholderTokens(params.partialOutput).replace(/\s+/g, " ").trim()
+		: "";
+	if (cleanPartialOutput) {
+		const clippedPartial =
+			cleanPartialOutput.length > 600 ? `${cleanPartialOutput.slice(0, 599)}…` : cleanPartialOutput;
+		lines.push("", "[Partial Output Already Produced]", clippedPartial);
 	}
 
 	const cleanOriginalPrompt = sanitizeMultimodalPlaceholderTokens(params.originalPrompt).trim();

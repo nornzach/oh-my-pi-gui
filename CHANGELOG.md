@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [1.13.1] - 2026-12-30
+
+### Fixed
+
+- **Immediate `auto_retry_start` Short-Circuiting (Eliminates `(5/10)` Stalls on Old & New Sidecars)**:
+  - Both Local (`local-bot/runtime.ts`) and Remote (`bot-host/runtime.ts`) runtimes now detect oversized-body `ECONNRESET` / `413` / session-poison errors right on `auto_retry_start` Attempt 1 (and ordinary failover-eligible retries at Attempt 3 when `fallbackModels` are configured), immediately sending RPC `abort_retry` to break out of 10-round sidecar retry loops while preserving the underlying error (never misclassifying Core's `"Retry cancelled"` as a user cancel) so Tier 1 Session Auto-Heal or Tier 2 Model Failover runs within seconds.
+- **Unblocked Mid-Run Tier 1 Session Auto-Heal & Tier 2 Model Failover on Long Runs**:
+  - Removed the over-strict `!hadAssistantMessage && !hadDelegation && !hadOrphanedToolSteps` guards on Tier 1 Auto-Heal and Tier 2 Model Failover across main and parallel-branch runs, narrowed approval blocking strictly to `pending`/`denied` approvals (never blocking on previously approved steps), expanded long-run healing up to 3 progress-gated heals (`MAX_SESSION_HEALS_PER_RUN = 3`), dropped bloated inline images on large-body resets while keeping disk attachments, and injected `[Partial Output Already Produced]` plus mid-run idempotency guidance so long Chief tasks continue seamlessly without duplicating completed tool steps or delegations.
+- **Core Fresh-Socket `Connection: close` Retry & Large-Body Fast-Fail (`652757fedf5fd20d6fcbf257ce120616752b0185`)**:
+  - Added `shouldRetryError` to `fetchWithRetry` and updated `postOpenAIStream` to force `Connection: close` on retries after socket resets (busting stale keep-alive sockets immediately) while stopping persistent `>= 400KB` `ConnectionLostBeforeResponseError` retries after 2 attempts (normal + fresh socket) and capping `TurnRecovery` large-body pre-response retries at 1.
+- **Reliable macOS arm64 `sidecar-latest` Publishing in CI**:
+  - Wired `release-macos.yml` to publish verified `omp-darwin-arm64` / `omp-darwin-amd64` (+ `.sha256`) binaries straight to `sidecar-latest` during every tag release, skipped competing macOS sidecar builds in `bot-host-images.yml` on `release(gui): v*` commits, and updated `publish-macos-sidecars` to upload whichever architecture succeeds independently.
+
 ## [1.13.0] - 2026-12-30
 
 ### Added
