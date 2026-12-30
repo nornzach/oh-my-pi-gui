@@ -3749,7 +3749,7 @@ exit 0
 		expect(fx.store.getBot(tempBot.id)).toBeNull();
 		// Audit row written under Chief AFTER deleteBot -> survives!
 		expect(
-			fx.store.listAudit(chief.id, 50).some(a => a.action === "bot.retire" && a.detail?.includes("TempWorker")),
+			fx.store.listAudit(chief.id, 50).some(a => a.action === "bot.retired" && a.detail?.includes("TempWorker")),
 		).toBe(true);
 		// deleteBot cleaned up orphaned bot_human_requests and bot_evolution_ledger rows!
 		expect(fx.store.listHumanRequests({ botId: tempBot.id })).toHaveLength(0);

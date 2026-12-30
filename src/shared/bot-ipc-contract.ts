@@ -26,6 +26,7 @@ import type {
 	BotBrainCommit,
 	BotBrainFileEntry,
 	BotBriefing,
+	BotCancelDelegationResult,
 	BotComputer,
 	BotConnectorActionInput,
 	BotConnectorActionResult,
@@ -417,6 +418,11 @@ export const BOT_IPC_COMMANDS = {
 		namespace: "bots",
 		method: "answerDelegation",
 	},
+	BOTS_LOCAL_CANCEL_DELEGATION: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_CANCEL_DELEGATION,
+		namespace: "bots",
+		method: "cancelDelegation",
+	},
 	BOTS_LOCAL_SEARCH_MESSAGES: {
 		channel: IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES,
 		namespace: "bots",
@@ -659,6 +665,27 @@ export const BOT_IPC_CONTRACT = {
 } as const;
 
 /**
+ * Staged single-source channel & contract shape for `cancelDelegation`.
+ *
+ * `BOT_IPC_COMMANDS` / `BotIpcInvokeContract` enforce strict 4-way compile-time & test parity
+ * with `IPC_COMMANDS` (`src/shared/ipc-types.ts`), `src/main/ipc.ts`, and `src/preload/index.ts`
+ * (`BOT_IPC_CONTRACT_PARITY_VERIFIED` + `src/main/ipc-contract-coverage.test.ts`). Wire
+ * `BOTS_LOCAL_CANCEL_DELEGATION` into all four files atomically when registering the handler.
+ */
+export const BOT_LOCAL_CANCEL_DELEGATION_CHANNEL = "bots:local-cancel-delegation" as const;
+
+export const BOT_LOCAL_CANCEL_DELEGATION_SPEC = {
+	channel: BOT_LOCAL_CANCEL_DELEGATION_CHANNEL,
+	namespace: "bots",
+	method: "cancelDelegation",
+} as const satisfies BotIpcCommandSpec;
+
+export interface BotCancelDelegationIpcContract {
+	args: [workRef: string, reason?: string];
+	result: BotCancelDelegationResult;
+}
+
+/**
  * Compile-time single-source invoke contract for every Bot, Bot-Host, and Screen Ask IPC command.
  * Both `src/preload/index.ts` (`BotIpcPreloadSignature<K>`) and `src/main/ipc.ts`
  * (`BotIpcHandlerSignature<K>`) bind against these exact argument tuples and return types.
@@ -855,6 +882,7 @@ export interface BotIpcInvokeContract {
 		result: { ok: boolean };
 	};
 	BOTS_LOCAL_ANSWER_DELEGATION: { args: [workRef: string, answer: string]; result: { ok: boolean; error?: string } };
+	BOTS_LOCAL_CANCEL_DELEGATION: BotCancelDelegationIpcContract;
 	BOTS_LOCAL_SEARCH_MESSAGES: { args: [query: string, limit?: number]; result: BotMessageSearchHit[] };
 	BOTS_LOCAL_EXPORT_MIGRATION: { args: [options?: BotMigrationExportOptions]; result: BotMigrationBundle };
 	BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED: { args: []; result: LocalModelAuthSeedSnapshot };

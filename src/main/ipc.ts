@@ -1027,6 +1027,8 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			(await requireLocalBots()).answerViewCard(targetKind, messageId, answer, dismissed),
 		BOTS_LOCAL_ANSWER_DELEGATION: async (_event, workRef, answer) =>
 			(await requireLocalBots()).answerDelegation(workRef, answer),
+		BOTS_LOCAL_CANCEL_DELEGATION: async (_event, workRef, reason) =>
+			(await requireLocalBots()).cancelDelegationByWorkRef(workRef, reason),
 		BOTS_LOCAL_SEARCH_MESSAGES: async (_event, query, limit) =>
 			(await requireLocalBots()).searchMessages(query, limit),
 		BOTS_LOCAL_EXPORT_MIGRATION: async (_event, options) => (await requireLocalBots()).exportMigrationBundle(options),
@@ -1573,6 +1575,10 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_ANSWER_DELEGATION,
 		bindBotHandler("BOTS_LOCAL_ANSWER_DELEGATION", IPC_COMMANDS.BOTS_LOCAL_ANSWER_DELEGATION),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_CANCEL_DELEGATION,
+		bindBotHandler("BOTS_LOCAL_CANCEL_DELEGATION", IPC_COMMANDS.BOTS_LOCAL_CANCEL_DELEGATION),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES,

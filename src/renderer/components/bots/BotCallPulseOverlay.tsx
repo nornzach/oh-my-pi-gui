@@ -72,6 +72,8 @@ function findAnchorElement(
 	return safeQueryAnchor(container, `[data-host-anchor="${escapeAttr(hostKey)}"]`);
 }
 
+const MAX_INTRA_HOST_ARCS_PER_SOURCE = 6;
+
 function measureLinkArc(container: HTMLElement, link: BotCrossCallLink, laneIndex: number): MeasuredArc | null {
 	const fromEl = findAnchorElement(container, link.fromHostKey, {
 		botId: link.fromBotId,
@@ -95,11 +97,13 @@ function measureLinkArc(container: HTMLElement, link: BotCrossCallLink, laneInde
 	const y2 = toRect.top - containerRect.top + toRect.height / 2;
 	if (!Number.isFinite(y1) || !Number.isFinite(y2) || Math.abs(y2 - y1) < 4) return null;
 
-	// Hug the quiet left rail of the sidebar so arcs never cross text or avatars; fan concurrent arcs cleanly across lanes.
+	// Hug the quiet left rail of the sidebar so arcs never cross text or avatars; fan concurrent arcs across up to 6 clean non-overlapping lanes.
 	const xAnchor = link.crossMachine ? 7 : 10.5;
 	const span = Math.abs(y2 - y1);
-	const baseBow = Math.min(link.crossMachine ? 2.4 : 2.6, Math.max(1.4, span * 0.05));
-	const laneOffset = (laneIndex % 4) * 1.45;
+	const baseBow = link.crossMachine
+		? Math.min(2.2, Math.max(1.3, span * 0.045))
+		: Math.min(2.2, Math.max(1.2, span * 0.04));
+	const laneOffset = link.crossMachine ? (laneIndex % 4) * 1.35 : (laneIndex % MAX_INTRA_HOST_ARCS_PER_SOURCE) * 1.35;
 	const cx = Math.max(0.2, xAnchor - baseBow - laneOffset);
 	const cy = (y1 + y2) / 2;
 
@@ -149,11 +153,14 @@ function arcsEqual(a: readonly MeasuredArc[], b: readonly MeasuredArc[]): boolea
  */
 export function BotCallPulseOverlay({ containerRef, links, layoutVersion }: BotCallPulseOverlayProps) {
 	const [arcs, setArcs] = useState<MeasuredArc[]>([]);
+	const linksRef = useRef(links);
+	linksRef.current = links;
 	const measuredDuringLayoutRef = useRef(false);
 
 	const measure = () => {
+		const currentLinks = linksRef.current;
 		const container = containerRef.current;
-		if (!container || links.length === 0) {
+		if (!container || currentLinks.length === 0) {
 			measuredDuringLayoutRef.current = Boolean(container);
 			setArcs(prev => (prev.length === 0 ? prev : []));
 			return;
@@ -161,49 +168,81 @@ export function BotCallPulseOverlay({ containerRef, links, layoutVersion }: BotC
 		measuredDuringLayoutRef.current = true;
 		const next: MeasuredArc[] = [];
 		let crossLane = 0;
-		let sameLane = 0;
-		for (const link of links) {
-			const lane = link.crossMachine ? crossLane++ : sameLane++;
-			const arc = measureLinkArc(container, link, lane);
-			if (arc) next.push(arc);
+		const intraLaneBySource = new Map<string, number>();
+		// Prioritize active links over fading ones when capping intra-host lanes per source.
+		const orderedLinks =
+			currentLinks.length > 1
+				? [...currentLinks].sort((a, b) => (a.state === b.state ? 0 : a.state === "active" ? -1 : 1))
+				: currentLinks;
+		for (const link of orderedLinks) {
+			if (link.crossMachine) {
+				const arc = measureLinkArc(container, link, crossLane);
+				if (arc) {
+					crossLane += 1;
+					next.push(arc);
+				}
+				continue;
+			}
+			const sourceKey = `${link.fromHostKey}:${link.fromBotId ?? link.groupId ?? link.fromBotName ?? "chief"}`;
+			const usedLanes = intraLaneBySource.get(sourceKey) ?? 0;
+			if (usedLanes >= MAX_INTRA_HOST_ARCS_PER_SOURCE) continue;
+			const arc = measureLinkArc(container, link, usedLanes);
+			if (arc) {
+				intraLaneBySource.set(sourceKey, usedLanes + 1);
+				next.push(arc);
+			}
 		}
 		setArcs(prev => (arcsEqual(prev, next) ? prev : next));
 	};
 
-	// biome-ignore lint/correctness/useExhaustiveDependencies: re-measure synchronously whenever links or tree layout changes
+	const measureRef = useRef(measure);
+	measureRef.current = measure;
+
+	// Re-measure synchronously when the stabilized links reference or tree layout version actually changes.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: links & layoutVersion intentionally drive synchronous re-measurement
 	useLayoutEffect(() => {
 		measuredDuringLayoutRef.current = false;
-		measure();
+		measureRef.current();
 	}, [links, layoutVersion]);
 
-	// biome-ignore lint/correctness/useExhaustiveDependencies: handle initial mount when parent ref attaches post-child layout, and observe layout/DOM/font shifts
+	// Mount-only observers reading linksRef so ResizeObserver / MutationObserver are never torn down & rebuilt on event ticks.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: mount-only observer setup reads live containerRef/linksRef/measureRef
 	useEffect(() => {
 		if (!measuredDuringLayoutRef.current) {
-			measure();
+			measureRef.current();
 		}
 		const container = containerRef.current;
-		if (!container || links.length === 0) return;
+		if (!container) return;
 
 		let rafId: number | null = null;
 		const scheduleMeasure = () => {
+			if (linksRef.current.length === 0) return;
 			if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
-				measure();
+				measureRef.current();
 				return;
 			}
 			if (rafId !== null) return;
 			rafId = window.requestAnimationFrame(() => {
 				rafId = null;
-				measure();
+				measureRef.current();
 			});
 		};
 
 		let resizeObserver: ResizeObserver | null = null;
+		const observedHostNodes = new WeakSet<Element>();
+		const syncObservedHostNodes = () => {
+			if (!resizeObserver) return;
+			for (const hostEl of container.querySelectorAll<HTMLElement>("[data-host-node]")) {
+				if (!observedHostNodes.has(hostEl)) {
+					observedHostNodes.add(hostEl);
+					resizeObserver.observe(hostEl);
+				}
+			}
+		};
 		if (typeof ResizeObserver !== "undefined") {
 			resizeObserver = new ResizeObserver(scheduleMeasure);
 			resizeObserver.observe(container);
-			for (const hostEl of container.querySelectorAll<HTMLElement>("[data-host-node]")) {
-				resizeObserver.observe(hostEl);
-			}
+			syncObservedHostNodes();
 		}
 
 		let mutationObserver: MutationObserver | null = null;
@@ -214,6 +253,7 @@ export function BotCallPulseOverlay({ containerRef, links, layoutVersion }: BotC
 					if (target && target instanceof Element && target.closest("[data-bot-call-pulse-overlay]")) {
 						continue;
 					}
+					syncObservedHostNodes();
 					scheduleMeasure();
 					return;
 				}
@@ -236,7 +276,7 @@ export function BotCallPulseOverlay({ containerRef, links, layoutVersion }: BotC
 			resizeObserver?.disconnect();
 			mutationObserver?.disconnect();
 		};
-	}, [links, layoutVersion]);
+	}, []);
 
 	if (arcs.length === 0) return null;
 

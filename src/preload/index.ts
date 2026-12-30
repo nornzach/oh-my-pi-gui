@@ -280,6 +280,8 @@ const botsApi: BotIpcCommandMethods<"bots"> & BotIpcEventMethods<"bots"> = {
 		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_ANSWER_VIEW_CARD, targetKind, messageId, answer, dismissed),
 	answerDelegation: (workRef, answer) =>
 		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_ANSWER_DELEGATION, workRef, answer),
+	cancelDelegation: (workRef, reason) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CANCEL_DELEGATION, workRef, reason),
 	searchMessages: (query, limit) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES, query, limit),
 	exportMigrationBundle: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_EXPORT_MIGRATION, options),
 	exportModelAuthSeed: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED),

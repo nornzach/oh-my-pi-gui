@@ -163,8 +163,12 @@ const EMPTY_HUMAN_REQUESTS: BotHumanRequest[] = [];
 const EMPTY_GROUP_SESSIONS: BotGroupSession[] = [];
 const EMPTY_GROUP_MESSAGES_BY_ID: Record<string, BotGroupMessage[]> = {};
 const EMPTY_TOOL_STEPS_MAP: Record<string, BotToolStep[]> = {};
-const EMPTY_PHRASES_MAP: Record<string, string> = {};
 const FILTER_KEYS = ["all", "chat", "routines"] as const;
+const MAX_DELEGATION_ROOTS = 50;
+
+function isDelegationLiveState(state: BotDelegation["state"]): boolean {
+	return state === "running" || state === "queued" || state === "waiting";
+}
 
 function isDocumentWindowFocused(): boolean {
 	if (typeof document === "undefined") return true;
@@ -181,45 +185,76 @@ function collectBotDelegations(
 		activeThreadRunIds: ReadonlySet<string>;
 		branchThreadRunIds: ReadonlySet<string>;
 	},
+	dmRunIds?: ReadonlySet<string>,
 ): BotDelegation[] {
-	const roots: BotDelegation[] = [];
+	const liveRoots: BotDelegation[] = [];
+	const settledRoots: BotDelegation[] = [];
 	const childrenByParentRef = new Map<string, BotDelegation[]>();
+	const supersedingByRef = new Map<string, BotDelegation[]>();
+	const byWorkRef = new Map<string, BotDelegation>();
 	for (const d of allDelegations) {
 		if (d.fromRunId && silentRunIds?.has(d.fromRunId)) continue;
-		if (d.fromBotId === botId && !d.groupId && roots.length < 20) {
+		byWorkRef.set(d.workRef, d);
+		const belongsToDm = d.fromBotId === botId && (!d.groupId || Boolean(d.fromRunId && dmRunIds?.has(d.fromRunId)));
+		if (belongsToDm) {
+			let passesThread = true;
 			if (threadFilter) {
 				if (threadFilter.activeThreadId !== null) {
 					if (!d.fromRunId || !threadFilter.activeThreadRunIds.has(d.fromRunId)) {
 						// Do not leak main-thread or other-branch delegations into an isolated branch thread.
-						continue;
+						passesThread = false;
 					}
 				} else if (d.fromRunId && threadFilter.branchThreadRunIds.has(d.fromRunId)) {
 					// Do not leak branch-thread delegations into the main thread.
-					continue;
+					passesThread = false;
 				}
 			}
-			roots.push(d);
+			if (passesThread) {
+				if (isDelegationLiveState(d.state)) {
+					liveRoots.push(d);
+				} else {
+					settledRoots.push(d);
+				}
+			}
 		}
 		if (d.parentWorkRef) {
 			const list = childrenByParentRef.get(d.parentWorkRef);
 			if (list) list.push(d);
 			else childrenByParentRef.set(d.parentWorkRef, [d]);
 		}
+		if (d.supersedesWorkRef) {
+			const list = supersedingByRef.get(d.supersedesWorkRef);
+			if (list) list.push(d);
+			else supersedingByRef.set(d.supersedesWorkRef, [d]);
+		}
 	}
+	const remainingCap = Math.max(0, MAX_DELEGATION_ROOTS - liveRoots.length);
+	const roots = [...liveRoots, ...settledRoots.slice(0, remainingCap)];
 	if (roots.length === 0) return EMPTY_DELEGATIONS;
 	const byId = new Map<string, BotDelegation>();
 	const queue: string[] = [];
+	const enqueue = (item: BotDelegation) => {
+		if (byId.has(item.id)) return;
+		byId.set(item.id, item);
+		queue.push(item.workRef);
+	};
 	for (const root of roots) {
-		byId.set(root.id, root);
-		queue.push(root.workRef);
+		enqueue(root);
 	}
 	for (let q = 0; q < queue.length; q += 1) {
-		const children = childrenByParentRef.get(queue[q]!);
-		if (!children) continue;
-		for (const child of children) {
-			if (byId.has(child.id)) continue;
-			byId.set(child.id, child);
-			queue.push(child.workRef);
+		const ref = queue[q]!;
+		const children = childrenByParentRef.get(ref);
+		if (children) {
+			for (const child of children) enqueue(child);
+		}
+		const replacements = supersedingByRef.get(ref);
+		if (replacements) {
+			for (const rep of replacements) enqueue(rep);
+		}
+		const current = byWorkRef.get(ref);
+		if (current?.supersedesWorkRef) {
+			const superseded = byWorkRef.get(current.supersedesWorkRef);
+			if (superseded) enqueue(superseded);
 		}
 	}
 	return [...byId.values()].sort((a, b) => {
@@ -586,6 +621,28 @@ const BotMessageRow = memo(function BotMessageRow({
 							{handoffExpanded ? t("bots.approval.hideDetails") : t("bots.approval.showDetails")}
 						</button>
 					)}
+				</div>
+			</div>
+		);
+	}
+
+	if (msg.role === "system") {
+		return (
+			<div
+				data-bot-message-id={msg.id}
+				data-run-id={msg.runId ?? undefined}
+				data-bot-message-role="system"
+				className={`pl-[var(--omp-bot-gutter)] ${settledClass} ${animateItem ? "omp-msg-enter" : ""}`}
+			>
+				<div
+					className={`omp-bot-surface-subtle flex flex-col gap-1 rounded-xl px-3.5 py-2 text-omp-xs text-(--omp-text-secondary) ${
+						isHighlighted ? "ring-2 ring-(--omp-accent)/60" : ""
+					}`}
+				>
+					<div className="flex items-start justify-between gap-2">
+						<div className="min-w-0 flex-1 whitespace-pre-wrap break-words">{msg.content}</div>
+						<BotRelativeTime ts={msg.createdAt} className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)" />
+					</div>
 				</div>
 			</div>
 		);
@@ -1376,29 +1433,21 @@ export function BotChatPanel({
 		}
 		return set;
 	}, [allBotRuns, routines]);
+	const dmRunIds = useMemo(() => new Set(allBotRuns.map(run => run.id)), [allBotRuns]);
 	const botDelegations = useMemo(
 		() =>
-			collectBotDelegations(rawDelegations, bot.id, silentBotRunIds, {
-				activeThreadId,
-				activeThreadRunIds: botRunIdSet,
-				branchThreadRunIds,
-			}),
-		[rawDelegations, bot.id, silentBotRunIds, activeThreadId, botRunIdSet, branchThreadRunIds],
-	);
-	const runningDelegationBotIds = useMemo(
-		() => [...new Set(botDelegations.filter(d => d.state === "running").map(d => d.toBotId))],
-		[botDelegations],
-	);
-	const workingPhrases = useBotHostStore(
-		useShallow(s => {
-			if (!workspaceActive || runningDelegationBotIds.length === 0) return EMPTY_PHRASES_MAP;
-			const picked: Record<string, string> = {};
-			for (const id of runningDelegationBotIds) {
-				const phrase = s.workingPhrases[id];
-				if (phrase) picked[id] = phrase;
-			}
-			return picked;
-		}),
+			collectBotDelegations(
+				rawDelegations,
+				bot.id,
+				silentBotRunIds,
+				{
+					activeThreadId,
+					activeThreadRunIds: botRunIdSet,
+					branchThreadRunIds,
+				},
+				dmRunIds,
+			),
+		[rawDelegations, bot.id, silentBotRunIds, activeThreadId, botRunIdSet, branchThreadRunIds, dmRunIds],
 	);
 	const computer = useBotHostStore(s => s.computers[bot.id]);
 	const hostMode = useBotHostStore(s => s.hostMode);
@@ -1552,7 +1601,13 @@ export function BotChatPanel({
 	// When no foreground run is active (e.g. a silent background track holds the bot lock),
 	// promote the first queued foreground run into the live slot so the user's message renders normally with a Stop button.
 	const effectiveActiveRun = activeRun ?? (queuedRuns.length > 0 ? queuedRuns[0]! : null);
-	const waitingQueuedRuns = useMemo(() => (activeRun ? queuedRuns : queuedRuns.slice(1)), [activeRun, queuedRuns]);
+	const waitingQueuedRuns = useMemo(
+		() =>
+			(activeRun ? queuedRuns : queuedRuns.slice(1)).filter(
+				run => run.source !== "handoff" && run.source !== "routine" && run.source !== "manual",
+			),
+		[activeRun, queuedRuns],
+	);
 	const activeRunId = effectiveActiveRun?.id ?? null;
 	const toolSteps = useBotHostStore(
 		useShallow(s => {
@@ -1588,14 +1643,15 @@ export function BotChatPanel({
 					key: `queued-${run.id}`,
 					run,
 					message: cleanedMessages.find(m => m.role === "user" && m.runId === run.id) ?? null,
-				})),
+				}))
+				.filter(entry => !messagesLoaded || entry.message !== null),
 			...optimisticQueuedMessages.map(message => ({
 				key: `queued-opt-${message.id}`,
 				run: null as BotRun | null,
 				message,
 			})),
 		],
-		[waitingQueuedRuns, cleanedMessages, optimisticQueuedMessages],
+		[waitingQueuedRuns, cleanedMessages, messagesLoaded, optimisticQueuedMessages],
 	);
 	const nonQueuedMessages = useMemo(
 		() =>
@@ -1882,6 +1938,32 @@ export function BotChatPanel({
 					}
 					if (lastChainIdx >= 0) insertAt = lastChainIdx + 1;
 				}
+				if (insertAt === -1 && delegation.supersedesWorkRef) {
+					const supersededRef = delegation.supersedesWorkRef;
+					let lastMatchIdx = -1;
+					for (let i = 0; i < raw.length; i += 1) {
+						const existing = raw[i];
+						if (existing?.kind !== "delegation") continue;
+						if (
+							existing.delegation.workRef === supersededRef ||
+							existing.delegation.supersedesWorkRef === supersededRef
+						) {
+							lastMatchIdx = i;
+						}
+					}
+					if (lastMatchIdx >= 0) insertAt = lastMatchIdx + 1;
+				}
+				if (insertAt === -1 && delegation.swarmBatchId) {
+					const batchId = delegation.swarmBatchId;
+					let lastBatchIdx = -1;
+					for (let i = 0; i < raw.length; i += 1) {
+						const existing = raw[i];
+						if (existing?.kind === "delegation" && existing.delegation.swarmBatchId === batchId) {
+							lastBatchIdx = i;
+						}
+					}
+					if (lastBatchIdx >= 0) insertAt = lastBatchIdx + 1;
+				}
 				if (insertAt === -1) {
 					for (let i = raw.length - 1; i >= 0; i -= 1) {
 						const existing = raw[i];
@@ -2012,6 +2094,10 @@ export function BotChatPanel({
 			}
 			const runGroup: BotDelegation[] = [cur.delegation];
 			const groupRefs = new Set<string>([cur.delegation.workRef]);
+			const groupBatchIds = new Set<string>(cur.delegation.swarmBatchId ? [cur.delegation.swarmBatchId] : []);
+			const groupSupersededRefs = new Set<string>(
+				cur.delegation.supersedesWorkRef ? [cur.delegation.supersedesWorkRef] : [],
+			);
 			const curRunId = cur.delegation.fromRunId ?? null;
 			const curFromBotId = cur.delegation.fromBotId;
 			let j = idx + 1;
@@ -2019,10 +2105,17 @@ export function BotChatPanel({
 				const nextDel = (raw[j] as { kind: "delegation"; delegation: BotDelegation }).delegation;
 				const isChild = Boolean(nextDel.parentWorkRef && groupRefs.has(nextDel.parentWorkRef));
 				const sameRun = Boolean(curRunId && nextDel.fromRunId && nextDel.fromRunId === curRunId);
+				const sameBatch = Boolean(nextDel.swarmBatchId && groupBatchIds.has(nextDel.swarmBatchId));
+				const isSupersedesLink = Boolean(
+					(nextDel.supersedesWorkRef && groupRefs.has(nextDel.supersedesWorkRef)) ||
+						groupSupersededRefs.has(nextDel.workRef),
+				);
 				const sameLegacyBot = !curRunId && !nextDel.fromRunId && nextDel.fromBotId === curFromBotId;
-				if (!isChild && !sameRun && !sameLegacyBot) break;
+				if (!isChild && !sameRun && !sameBatch && !isSupersedesLink && !sameLegacyBot) break;
 				runGroup.push(nextDel);
 				groupRefs.add(nextDel.workRef);
+				if (nextDel.swarmBatchId) groupBatchIds.add(nextDel.swarmBatchId);
+				if (nextDel.supersedesWorkRef) groupSupersededRefs.add(nextDel.supersedesWorkRef);
 				j += 1;
 			}
 			if (runGroup.length >= 2) {
@@ -2339,9 +2432,11 @@ export function BotChatPanel({
 		return Math.min(timelineEntries.length, needed);
 	}, [renderedWindowCount, timelineEntries, unreadDividerMessageId, activeFindMsgId, pendingJumpTarget]);
 	const hiddenEarlierCount = Math.max(0, timelineEntries.length - effectiveWindowCount);
-	if (effectiveWindowCount > renderedWindowCount) {
-		setRenderedWindowCount(effectiveWindowCount);
-	}
+	useEffect(() => {
+		if (effectiveWindowCount > renderedWindowCount) {
+			setRenderedWindowCount(effectiveWindowCount);
+		}
+	}, [effectiveWindowCount, renderedWindowCount]);
 	const windowedTimelineEntries = useMemo(
 		() => (hiddenEarlierCount > 0 ? timelineEntries.slice(hiddenEarlierCount) : timelineEntries),
 		[timelineEntries, hiddenEarlierCount],
@@ -3963,7 +4058,6 @@ export function BotChatPanel({
 														fromBot={botsById.get(delegation.fromBotId)}
 														toBot={botsById.get(delegation.toBotId)}
 														mode={displayPrefs.delegationDisplay}
-														livePhrase={workingPhrases[delegation.toBotId]}
 														pendingApproval={pendingSubApproval}
 														onResolveApproval={handleResolveApproval}
 														onAnswerDelegation={handleAnswerDelegation}
@@ -4045,7 +4139,7 @@ export function BotChatPanel({
 									const isGroupedContinuation =
 										windowIdx > 0 &&
 										!isUser &&
-										!(msg.role === "system" && msg.source === "handoff") &&
+										msg.role !== "system" &&
 										!effectiveShowDateDivider &&
 										!effectiveShowTimeGap &&
 										!isUnreadMarker &&

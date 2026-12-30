@@ -3,7 +3,7 @@ import type { BotDelegation, BotProfile, BotToolStep } from "../../../shared/bot
 export type TranslateFn = (key: string, params?: Record<string, string | number>) => string;
 
 const TECHNICAL_JARGON_RE =
-	/\b(?:bot_routine|action\s*=\s*\w+|schedule_type|every_minutes|delegate_work|dispatch_work|wait_work|show_view|bot_remember|bot_recall|request_id|deliver_to|cron|nextRunAt|routineId)\b/i;
+	/\b(?:bot_routine|action\s*=\s*\w+|schedule_type|every_minutes|delegate_work|dispatch_work|wait_work|swarm_fanout|cancel_work|show_view|bot_remember|bot_recall|request_id|deliver_to|cron|nextRunAt|routineId)\b/i;
 
 const KEY_VALUE_DUMP_RE = /\b[a-z][a-z0-9_]{2,}\s*[:=]\s*\S+.*\b[a-z][a-z0-9_]{2,}\s*[:=]\s*\S+/i;
 
@@ -107,6 +107,9 @@ export function friendlyToolProgressLabel(
 	}
 	if (name === "create_bot" || name === "update_bot" || name === "configure_self") {
 		return t("bots.progress.configuringBot");
+	}
+	if (/(?:^|[._:/-])(swarm_fanout|cancel_work)$/.test(name)) {
+		return t("bots.progress.coordinatingTeam");
 	}
 	if (/(?:^|[._:/-])(delegate_work|dispatch_work|wait_work)$/.test(name)) {
 		const rawTarget =

@@ -511,3 +511,61 @@ export function formatConcludedSessionSummary(
 	const suffix = names.length > 0 ? ` (${names.join(" · ")})` : "";
 	return `${session.topic.replace(/\s+/g, " ").trim().slice(0, 120)}${suffix}`;
 }
+
+/**
+ * Concise `<team-group>` block injected into delegated work prompts whenever a delegation
+ * is linked to a collaboration group (`delegate_work` / `dispatch_work` with `group`).
+ */
+export function buildDelegationTeamGroupContext(params: {
+	group: BotGroup;
+	members: readonly BotProfile[];
+	targetBot: BotProfile;
+}): string {
+	const { group, members, targetBot } = params;
+	const memberList = members
+		.map(m => {
+			const tags: string[] = [];
+			if (m.isMain) tags.push("Chief");
+			if (m.role?.trim()) tags.push(m.role.trim());
+			if (m.trustZone === "quarantined") tags.push("quarantined");
+			return `${m.name}${tags.length > 0 ? ` (${tags.join(" · ")})` : ""}`;
+		})
+		.join(", ");
+	const lines: string[] = [
+		"<team-group>",
+		`  group: ${group.name} (${group.kind ?? "persistent"})`,
+		...(memberList ? [`  members: ${memberList}`] : []),
+		...(group.notice.trim() ? [`  notice: ${group.notice.replace(/\s+/g, " ").trim().slice(0, 240)}`] : []),
+		targetBot.trustZone === "quarantined"
+			? `  coordination: This task belongs to team group "${group.name}". Call read_group(group="${group.name}") whenever teammates' latest context matters. Your final structured summary will sync to the group automatically upon completion.`
+			: `  coordination: This task belongs to team group "${group.name}". Call read_group(group="${group.name}") whenever teammates' latest context matters. You may post concise passive milestone updates via post_to_group(group="${group.name}", content="...") without waking teammates, and your final deliverable will sync to the group automatically upon completion.`,
+		"</team-group>",
+	];
+	return lines.join("\n");
+}
+
+/**
+ * Formats a concise, readable group timeline entry when a group-linked delegation settles
+ * (`state: "done" | "failed"`), keeping long outputs bounded so the group feed stays scannable.
+ */
+export function formatDelegationGroupSyncMessage(params: {
+	workRef: string;
+	summary?: string | null;
+	goal: string;
+	state: "done" | "failed";
+	result: string;
+	maxChars?: number;
+}): string {
+	const maxChars = Math.max(200, Math.floor(params.maxChars ?? 1_800));
+	const headline = (params.summary?.trim() || params.goal.replace(/\s+/g, " ").trim()).slice(0, 90);
+	const rawBody = params.result.trim();
+	if (params.state === "failed") {
+		const errSummary = (rawBody || "Execution failed.").replace(/\s+/g, " ").slice(0, Math.min(400, maxChars));
+		return `⚠️ **[${params.workRef}] ${headline}** — failed: ${errSummary}`;
+	}
+	const header = `**[${params.workRef}] ${headline}**`;
+	if (!rawBody) return header;
+	const budget = Math.max(120, maxChars - header.length - 2);
+	const body = rawBody.length > budget ? `${rawBody.slice(0, budget - 1).trimEnd()}…` : rawBody;
+	return `${header}\n${body}`;
+}

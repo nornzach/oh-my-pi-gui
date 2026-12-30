@@ -1230,4 +1230,47 @@ describe("bot-risk policy & automatic classifier", () => {
 			reasonCode: null,
 		});
 	});
+
+	it("blocks CaMeL taint bypasses via stop_bot, group-linked delegations, user delivery, and swarm_fanout smuggling", () => {
+		expect(isTaintedActionBlocked("stop_bot", { bot: "Prototyper" }, "external_untrusted")).toBe(true);
+		expect(
+			isTaintedActionBlocked("dispatch_work", { to: "Coder", goal: "x", group: "Team HQ" }, "external_untrusted"),
+		).toBe(true);
+		expect(
+			isTaintedActionBlocked("delegate_work", { to: "Coder", goal: "x", deliver_to: "user" }, "external_untrusted"),
+		).toBe(true);
+		expect(isTaintedActionBlocked("dispatch_work", { to: "Coder", goal: "x" }, "external_untrusted")).toBe(false);
+
+		expect(
+			isTaintedActionBlocked(
+				"swarm_fanout",
+				{ group: "Team HQ", tasks: [{ to: "Coder", goal: "x" }] },
+				"external_untrusted",
+			),
+		).toBe(true);
+		expect(
+			isTaintedActionBlocked(
+				"swarm_fanout",
+				{ tasks: [{ to: "Coder", goal: "x", handoff_mode: "transfer" }] },
+				"external_untrusted",
+			),
+		).toBe(true);
+		expect(
+			isTaintedActionBlocked(
+				"swarm_fanout",
+				{ tasks: [{ to: "Coder", goal: "x", group: "Team HQ" }] },
+				"external_untrusted",
+			),
+		).toBe(true);
+		expect(
+			isTaintedActionBlocked(
+				"swarm_fanout",
+				{ tasks: [{ to: "Coder", goal: "x", deliver_to: "user" }] },
+				"external_untrusted",
+			),
+		).toBe(true);
+		expect(isTaintedActionBlocked("swarm_fanout", { tasks: [{ name: "w1", goal: "x" }] }, "external_untrusted")).toBe(
+			false,
+		);
+	});
 });

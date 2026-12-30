@@ -92,7 +92,13 @@ function ToolGlyph({ toolName, args }: { toolName: string; args?: Record<string,
 	if (name.includes("bash") || name.includes("exec") || name.includes("terminal")) {
 		return <Terminal size={12} className="shrink-0 text-(--omp-muted)" />;
 	}
-	if (name.includes("delegate") || name.includes("dispatch") || name.includes("wait_work")) {
+	if (
+		name.includes("delegate") ||
+		name.includes("dispatch") ||
+		name.includes("wait_work") ||
+		name.includes("swarm_fanout") ||
+		name.includes("cancel_work")
+	) {
 		return <GitBranch size={12} className="shrink-0 text-(--omp-muted)" />;
 	}
 	if (name.includes("routine") || name.includes("check_back")) {

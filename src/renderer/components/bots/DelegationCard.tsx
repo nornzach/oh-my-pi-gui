@@ -10,6 +10,7 @@ import {
 	Loader2,
 	PanelRightOpen,
 	ShieldAlert,
+	Square,
 	X,
 	XCircle,
 } from "lucide-react";
@@ -20,9 +21,38 @@ import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { useMinuteTick } from "../../lib/now-tick";
+import { useBotHostStore } from "../../stores/bot-host";
 import { formatBotExactDateTime, formatBotMessageTimestamp } from "./bot-time";
 import { useBotWorkspaceActive } from "./bot-workspace-context";
 import { formatDelegationSummary } from "./delegation-format";
+
+const LiveDelegationPhrase = memo(function LiveDelegationPhrase({
+	botId,
+	overridePhrase,
+	variant,
+}: {
+	botId: string;
+	overridePhrase?: string;
+	variant: "compact" | "detailed";
+}) {
+	const workspaceActive = useBotWorkspaceActive();
+	const storePhrase = useBotHostStore(s => (workspaceActive ? s.workingPhrases[botId] : undefined));
+	const phrase = overridePhrase ?? storePhrase;
+	if (!phrase) return null;
+	if (variant === "compact") {
+		return (
+			<span className="hidden max-w-[140px] truncate rounded-full bg-(--omp-accent-dim) px-1.5 py-px text-omp-xxs text-(--omp-accent) sm:inline">
+				{phrase}
+			</span>
+		);
+	}
+	return (
+		<div className="inline-flex w-fit items-center gap-1.5 rounded-full bg-(--omp-accent-dim) px-2 py-0.5 text-omp-xxs text-(--omp-accent)">
+			<Loader2 size={10} className="animate-spin" />
+			<span className="truncate">{phrase}</span>
+		</div>
+	);
+});
 
 export interface DelegationCardProps {
 	delegation: BotDelegation;
@@ -33,6 +63,7 @@ export interface DelegationCardProps {
 	pendingApproval?: BotApproval;
 	onResolveApproval?: (approvalId: string, approved: boolean, choice?: string) => void | Promise<void>;
 	onAnswerDelegation?: (workRef: string, answer: string) => void | Promise<unknown>;
+	onCancelDelegation?: (workRef: string) => void | Promise<unknown>;
 	onSelectBot?: (botId: string) => void;
 	onInspectTeammate?: (botId: string) => void;
 }
@@ -46,14 +77,18 @@ export const DelegationCard = memo(function DelegationCard({
 	pendingApproval,
 	onResolveApproval,
 	onAnswerDelegation,
+	onCancelDelegation,
 	onSelectBot,
 	onInspectTeammate,
 }: DelegationCardProps) {
 	const t = useT();
 	const workspaceActive = useBotWorkspaceActive();
+	const storeCancelDelegation = useBotHostStore(s => s.cancelDelegation);
 	const now = useMinuteTick(workspaceActive && mode !== "hidden");
 	const [resolvingId, setResolvingId] = useState<string | null>(null);
 	const resolvingIdRef = useRef<string | null>(null);
+	const [cancelling, setCancelling] = useState(false);
+	const cancellingRef = useRef(false);
 	const [askReply, setAskReply] = useState("");
 	const [askBusy, setAskBusy] = useState(false);
 	const askBusyRef = useRef(false);
@@ -77,12 +112,14 @@ export const DelegationCard = memo(function DelegationCard({
 		setResolvingId(prev => (prev && prev !== pendingApprovalId ? null : prev));
 	}, [pendingApprovalId]);
 
-	// biome-ignore lint/correctness/useExhaustiveDependencies: reset ask-back draft/error when switching delegations
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset ask-back/cancel draft/error when switching delegations
 	useEffect(() => {
 		askBusyRef.current = false;
+		cancellingRef.current = false;
 		setAskReply("");
 		setAskBusy(false);
 		setAskError(null);
+		setCancelling(false);
 	}, [delegation.id, delegation.workRef]);
 
 	useEffect(() => {
@@ -92,8 +129,33 @@ export const DelegationCard = memo(function DelegationCard({
 			setAskBusy(false);
 			setAskError(null);
 		}
+		if (delegation.state !== "running" && delegation.state !== "queued" && delegation.state !== "waiting") {
+			cancellingRef.current = false;
+			setCancelling(false);
+		}
 	}, [delegation.state]);
 	if (mode === "hidden") return null;
+
+	const isLive = delegation.state === "running" || delegation.state === "queued" || delegation.state === "waiting";
+	const targetName = toBot?.name ?? delegation.toBotName ?? delegation.toBotId;
+	const sourceName = fromBot?.name ?? delegation.fromBotName ?? delegation.fromBotId;
+
+	const handleCancel = () => {
+		if (!isLive || cancelling || cancellingRef.current) return;
+		const targetWorkRef = delegation.workRef;
+		cancellingRef.current = true;
+		setCancelling(true);
+		const runCancel = onCancelDelegation ?? storeCancelDelegation;
+		void Promise.resolve()
+			.then(() => runCancel(targetWorkRef))
+			.catch(() => undefined)
+			.finally(() => {
+				if (activeWorkRef.current === targetWorkRef) {
+					cancellingRef.current = false;
+					if (mountedRef.current) setCancelling(false);
+				}
+			});
+	};
 
 	const handleSubmitAskReply = (event: FormEvent) => {
 		event.preventDefault();
@@ -142,7 +204,7 @@ export const DelegationCard = memo(function DelegationCard({
 				<div className="flex items-center gap-1.5">
 					<input
 						type="text"
-						aria-label={t("bots.delegation.answerPlaceholder", { name: toBot?.name ?? delegation.toBotId })}
+						aria-label={t("bots.delegation.answerPlaceholder", { name: targetName })}
 						value={askReply}
 						disabled={askBusy}
 						onChange={e => {
@@ -154,7 +216,7 @@ export const DelegationCard = memo(function DelegationCard({
 								e.preventDefault();
 							}
 						}}
-						placeholder={t("bots.delegation.answerPlaceholder", { name: toBot?.name ?? delegation.toBotId })}
+						placeholder={t("bots.delegation.answerPlaceholder", { name: targetName })}
 						className="h-7 min-w-0 flex-1 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) placeholder:text-(--omp-dim) focus:border-(--omp-accent) focus:outline-none focus:ring-2 focus:ring-(--omp-accent)/25"
 					/>
 					<button
@@ -181,8 +243,6 @@ export const DelegationCard = memo(function DelegationCard({
 	});
 	const stampTitle = formatBotExactDateTime(stampTs);
 
-	const isLive = delegation.state === "running" || delegation.state === "queued" || delegation.state === "waiting";
-	const targetName = toBot?.name ?? delegation.toBotId;
 	const stateLabel =
 		delegation.state === "queued"
 			? t("bots.delegation.queued")
@@ -294,14 +354,28 @@ export const DelegationCard = memo(function DelegationCard({
 						{(delegation.state === "failed" || delegation.state === "cancelled") && <XCircle size={12} />}
 					</span>
 					<span className="min-w-0 truncate text-(--omp-text-secondary)">{statusPhrase}</span>
-					{delegation.state === "running" && livePhrase && (
-						<span className="hidden max-w-[140px] truncate rounded-full bg-(--omp-accent-dim) px-1.5 py-px text-omp-xxs text-(--omp-accent) sm:inline">
-							{livePhrase}
-						</span>
+					{delegation.state === "running" && (
+						<LiveDelegationPhrase botId={delegation.toBotId} overridePhrase={livePhrase} variant="compact" />
 					)}
 					<span title={stampTitle} className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)">
 						{stampText}
 					</span>
+					{isLive && (
+						<>
+							<span className="h-3 w-px shrink-0 bg-(--omp-border-muted)" />
+							<button
+								type="button"
+								disabled={cancelling}
+								data-bot-delegation-cancel={delegation.workRef}
+								onClick={handleCancel}
+								title={t("bots.delegation.cancel")}
+								className="inline-flex shrink-0 items-center gap-0.5 text-omp-xxs font-medium text-(--omp-error) transition-opacity hover:underline disabled:cursor-not-allowed disabled:opacity-45"
+							>
+								<Square size={9} className="fill-current" />
+								<span>{t("bots.delegation.cancel")}</span>
+							</button>
+						</>
+					)}
 					{onInspectTeammate && toBot && (
 						<>
 							<span className="h-3 w-px shrink-0 bg-(--omp-border-muted)" />
@@ -351,7 +425,7 @@ export const DelegationCard = memo(function DelegationCard({
 					<span className="omp-bot-surface-subtle inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-omp-xxs font-semibold text-(--omp-accent)">
 						<GitBranch size={11} />#{delegation.workRef}
 					</span>
-					<span className="truncate font-medium text-(--omp-text)">{fromBot?.name ?? delegation.fromBotId}</span>
+					<span className="truncate font-medium text-(--omp-text)">{sourceName}</span>
 					<ArrowRight
 						size={12}
 						className={cx("shrink-0 text-(--omp-muted)", isLive && "omp-bot-handoff-arrow text-(--omp-accent)")}
@@ -370,6 +444,19 @@ export const DelegationCard = memo(function DelegationCard({
 					)}
 				</div>
 				<div className="flex shrink-0 items-center gap-2">
+					{isLive && (
+						<button
+							type="button"
+							disabled={cancelling}
+							data-bot-delegation-cancel={delegation.workRef}
+							onClick={handleCancel}
+							title={t("bots.delegation.cancel")}
+							className="inline-flex items-center gap-1 rounded-md border border-(--omp-error)/35 bg-(--omp-error-dim)/60 px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-error) transition-colors hover:bg-(--omp-error-dim) disabled:cursor-not-allowed disabled:opacity-45"
+						>
+							<Square size={9} className="fill-current" />
+							<span>{t("bots.delegation.cancel")}</span>
+						</button>
+					)}
 					{onInspectTeammate && toBot && (
 						<button
 							type="button"
@@ -406,11 +493,8 @@ export const DelegationCard = memo(function DelegationCard({
 				</div>
 			</div>
 			<div className="line-clamp-2 text-omp-xs text-(--omp-text-secondary)">{delegation.goal}</div>
-			{delegation.state === "running" && livePhrase && (
-				<div className="inline-flex w-fit items-center gap-1.5 rounded-full bg-(--omp-accent-dim) px-2 py-0.5 text-omp-xxs text-(--omp-accent)">
-					<Loader2 size={10} className="animate-spin" />
-					<span className="truncate">{livePhrase}</span>
-				</div>
+			{delegation.state === "running" && (
+				<LiveDelegationPhrase botId={delegation.toBotId} overridePhrase={livePhrase} variant="detailed" />
 			)}
 			{delegation.result && delegation.state !== "waiting" && (
 				<div className="omp-bot-surface-subtle line-clamp-3 rounded-lg px-2.5 py-1.5 text-omp-xxs text-(--omp-muted)">

@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+## [1.12.2] - 2026-12-30
+
+### Added
+
+- **Autonomous Fractal Swarm Engine (`swarm_fanout`, Fractal Ownership & Non-Blocking Waves)**:
+  - Added atomic `swarm_fanout` across both Local (`local-bot`) and Remote (`bot-host`) runtimes for spawning or reusing up to 12 parallel workers in a single tool call with optional team-group auto-creation/linking, event-driven completion wakes (`wake_each`, `wake_all`, `silent`), per-task/batch `timeout_sec`, automatic ephemeral twin cloning on duplicate `to` targets, immediate sidecar release + 120s grace `auto_retire`, and oldest-idle ephemeral reclamation at the 32-bot ceiling.
+  - Promoted every privileged non-quarantined specialist to both orchestrator and executor (`swarm_fanout`, `create_bot`, `create_group`, `group_convene`, `manage_group`, and scoped `retire_bot`/`stop_bot` backed by SQLite `parentBotId` lineage), raised swarm limits (`MAX_DELEGATION_DEPTH = 6`, `MAX_DELEGATIONS_PER_ROOT = 64`, `DEFAULT_MAX_CACHED_SESSIONS = 12`, `DEFAULT_MAX_CONCURRENT_BOOTS = 6`, `MAX_PARALLEL_GROUP_BOTS = 8`), and added `wait_work(mode="any" | "all", timeout_sec=...)`.
+  - Implemented **fractal delegated sub-swarm continuation**: when a delegated specialist launches non-blocking sub-workers via `swarm_fanout`, its parent delegation stays live until sub-swarm waves finish and deliver the final synthesis instead of settling prematurely or orphaning results in private DM.
+- **Team-Group Collaboration Pipeline & Swarm Controls**:
+  - Connected `delegate_work` / `dispatch_work` / `swarm_fanout` to persistent and mission team groups (`<team-group>` context injection, automatic member addition, passive `post_to_group(trigger="none")` milestone updates, and `intent = 'result'` deduplicated final deliverable auto-sync).
+  - Exposed individual **Stop** and batch **Stop all** delegation controls across `DelegationCard` and `DelegationChainCard` backed by `POST /api/delegations/:workRef/cancel` and Local IPC `bots:local-cancel-delegation`, plus superseded recovery badges (`Retried → #W…`) and preserved `toBotName` snapshots after ephemeral worker retirement.
+- **Cross-Host Live Sidebar & Background Observer Pool**:
+  - Added background WebSocket observer pool and persistent Local IPC routing in `useBotHostStore` so live working dots, failure subtitles, approval indicators, group war-room pulses, and intra-/cross-host SVG delegation arcs render across **all** hosts (Local, Local Docker, Remote A/B) without switching active host, with automatic 45s offline host re-probing.
+  - Upgraded `BotRosterSidebar` with fractal child-bot indentation, bottom-up subtree urgency sorting, collapsible ephemeral swarm worker clusters (`>= 4` workers, auto-expanded on approval/error), 68px collapsed-rail alert rollups, and collapsed host anchor pulse rings.
+- **4-Layer Worker Resilience, Stall Watchdog & Chief Auto-Recovery**:
+  - Made uncancelled `prompt_result { status: "aborted" }` retryable (Layer 1), added bounded 1-shot mid-run continuation after tool steps preserving live sessions and `[Original Task Context]` (Layer 2, including Remote parallel branch threads), added early failure wakeup in multi-ref `wait_work` (Layer 3), and added unwatched async failure auto-recovery waking Chief with preserved partial progress & worktree hints (Layer 4, capped at 2 recoveries).
+  - Added inactivity stall watchdogs (default 12m, bounded `auto_retry_start` pause cap), `Retry-After` + `±25%` jittered backoff, resource-lock release during retry sleeps, and `layer1RetryExhausted` guards preventing retry amplification.
+
+### Fixed
+
+- **Scheduling, Queue Coalescing & Restart Hygiene**:
+  - Coalesced wave completions while the parent bot is busy into a single fresh wake instead of N-turn wake storms, enforced strict 3-tier queue priority (`chat` > `handoff`/`manual` > `routine`) so human DMs are never starved by swarm waves, and silenced `[PASS]` / `[HEARTBEAT_OK]` orchestration replies across both DM and group chats.
+  - Reaped orphaned `ephemeral: true` bots during startup reconciliation (before `reconcileComputers()` in Remote Docker mode so zombie containers never boot), protected active `wake_all` batch workers from capacity reclamation, fixed Remote `bot-host` boot semaphore release timing and Docker provisioning concurrency throttling, prioritized ephemeral bots ahead of Chief during LRU session eviction, and prevented `stop_bot`/`resetSession` zombie wakes.
+  - Hardened CaMeL dynamic taint propagation across `delegate_work`, `wait_work`, swarm wave wakes, and Local Layer 4 recovery; restricted `manage_group`/`group_convene` so non-Chief bots cannot remove Chief or hijack group admin; enforced Chief/non-quarantined checks and `isCompanionInvoke` preservation on `local_bot_invoke`.
+- **Cross-Host Sync, Chat Timeline & Render-Storm Prevention**:
+  - Fixed DM-originated group-linked `swarm_fanout` delegations being hidden from Chief's DM (`BotChatPanel`), prevented ephemeral `auto_retire` from deleting settled delegation cards, eliminated phantom `"Queued follow-up message"` bubbles on queued `handoff`/`manual` runs, and ensured Chief's swarm/recovery syntheses (`workRef: null`) increment unread counts while remote companion handoffs (`workRef: "companion:..."`) stay silent.
+  - Eliminated Chief flash, Chief unread wipe, and dropped clicks on inactive Remote / `local-docker` targets via atomic `pendingHostSelection` + awaited `local-docker` `sync()`.
+  - Persisted background WS `latestSeq` with bounded unread deduplication across Coding ↔ Bots tab toggles, preserved live `crossCallLinks` across host switches and `group.deleted` endpoints, hydrated `activeCompanionCalls` and pinned active runs/delegations in `/api/bootstrap`, batched branch-thread deltas at 32ms RAF, stabilized `BotCallPulseOverlay` observers to mount-only, and deduplicated `swarm_fanout` / localized all swarm & retry labels in `BotAutonomyMonitor` across all 5 locales (`en`, `zh`, `ko`, `ru`, `th`).
+
 ## [1.12.1] - 2026-12-30
 
 ### Added

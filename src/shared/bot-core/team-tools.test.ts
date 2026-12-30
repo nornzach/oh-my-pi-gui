@@ -78,8 +78,44 @@ function makeRoutine(overrides: Partial<BotRoutine> = {}): BotRoutine {
 }
 
 describe("team-tools 4-layer prompts, host tools, presets & CaMeL filtering", () => {
-	it("documents all Chief of Staff capabilities in STATIC_TEAM_RULES and injects brainContext cleanly", () => {
-		for (const token of [
+	it("keeps STATIC_TEAM_RULES lean for specialists while Chief prompt documents full capabilities and brainContext", () => {
+		for (const universalToken of [
+			"bot_save_skill",
+			"set_execution_mode",
+			"speculativeWorktree",
+			"executionMode:",
+			"[HEARTBEAT_OK]",
+			"quarantined",
+			"bot_remember",
+			"bot_recall",
+			"omp_plugins",
+		]) {
+			expect(STATIC_TEAM_RULES).toContain(universalToken);
+		}
+		// Non-main / specialist universal base MUST NOT leak Chief-only tools or SOUL.md editing instructions.
+		for (const chiefOnlyToken of [
+			"self_tune",
+			"self_extend",
+			"request_human_help",
+			"resolve_confirmation",
+			"speculative_branch",
+			"deliver_briefing",
+			"local_bot_invoke",
+			"SOUL.md",
+			"brain_write",
+		]) {
+			expect(STATIC_TEAM_RULES, `STATIC_TEAM_RULES must not leak ${chiefOnlyToken}`).not.toContain(chiefOnlyToken);
+		}
+
+		const chiefPrompt = buildBotIdentityPrompt(
+			makeBot({ instructions: "" }),
+			"- [user/preference] Concise output",
+			null,
+			{
+				brainContext: '<brain-context>\n<brain-file name="SOUL.md">Stay honest.</brain-file>\n</brain-context>',
+			},
+		);
+		for (const chiefToken of [
 			"check_back",
 			"bot_save_skill",
 			"open_loop",
@@ -110,17 +146,8 @@ describe("team-tools 4-layer prompts, host tools, presets & CaMeL filtering", ()
 			"[HEARTBEAT_OK]",
 			"quarantined",
 		]) {
-			expect(STATIC_TEAM_RULES).toContain(token);
+			expect(chiefPrompt, `chiefPrompt missing ${chiefToken}`).toContain(chiefToken);
 		}
-
-		const chiefPrompt = buildBotIdentityPrompt(
-			makeBot({ instructions: "" }),
-			"- [user/preference] Concise output",
-			null,
-			{
-				brainContext: '<brain-context>\n<brain-file name="SOUL.md">Stay honest.</brain-file>\n</brain-context>',
-			},
-		);
 		expect(CHIEF_LIVING_CONSTITUTION.length).toBeGreaterThanOrEqual(12_000);
 		expect(chiefPrompt).toContain("Personal Chief of Staff — Living Operational Constitution");
 		expect(chiefPrompt).toContain("## 3. Conversational Rendering & Expression Craft");
@@ -160,7 +187,8 @@ describe("team-tools 4-layer prompts, host tools, presets & CaMeL filtering", ()
 		expect(chiefPrompt).toContain("## Chief of Staff Executive Responsibilities");
 		expect(chiefPrompt).toContain("## Persistent Memory");
 
-		// Specialist sub-threads automatically inherit their deep constitutions without duplication.
+		// Specialist sub-threads automatically inherit their deep constitutions without duplication,
+		// and NEVER receive Chief-only tool directives or instructions to edit SOUL.md.
 		const quarantinedPrompt = buildBotIdentityPrompt(
 			makeBot({
 				id: "scout",
@@ -175,6 +203,48 @@ describe("team-tools 4-layer prompts, host tools, presets & CaMeL filtering", ()
 		expect(quarantinedPrompt).toContain("## CaMeL Quarantined Read-Only Boundary");
 		expect(quarantinedPrompt).not.toContain("## Chief of Staff Executive Responsibilities");
 		expect(quarantinedPrompt).not.toContain("Personal Chief of Staff — Living Operational Constitution");
+		for (const chiefOnlyTool of [
+			"self_tune",
+			"self_extend",
+			"request_human_help",
+			"resolve_confirmation",
+			"speculative_branch",
+			"deliver_briefing",
+			"local_bot_invoke",
+		]) {
+			expect(quarantinedPrompt, `quarantined specialist prompt leaked ${chiefOnlyTool}`).not.toContain(
+				chiefOnlyTool,
+			);
+		}
+
+		const privilegedWorkerPrompt = buildBotIdentityPrompt(
+			makeBot({
+				id: "spark",
+				name: "Spark",
+				role: "Speculative Prototyper",
+				instructions: "Fix failing modules.",
+				isMain: false,
+				trustZone: "privileged",
+			}),
+		);
+		expect(privilegedWorkerPrompt).toContain("Delegated Sub-Swarm Lifecycle");
+		expect(privilegedWorkerPrompt).toContain("parent delegation automatically remains live");
+		expect(privilegedWorkerPrompt).toContain("manage_group");
+		expect(privilegedWorkerPrompt).toContain("NEVER edit `SOUL.md` directly");
+		expect(privilegedWorkerPrompt).not.toContain("evolve `SOUL.md`");
+		for (const chiefOnlyTool of [
+			"self_tune",
+			"self_extend",
+			"request_human_help",
+			"resolve_confirmation",
+			"speculative_branch",
+			"deliver_briefing",
+			"local_bot_invoke",
+		]) {
+			expect(privilegedWorkerPrompt, `privileged specialist prompt leaked ${chiefOnlyTool}`).not.toContain(
+				chiefOnlyTool,
+			);
+		}
 
 		const presetScoutPrompt = buildBotIdentityPrompt(
 			makeBot({
@@ -451,13 +521,41 @@ describe("team-tools 4-layer prompts, host tools, presets & CaMeL filtering", ()
 			"speculative_branch",
 			"self_extend",
 			"request_human_help",
-			"retire_bot",
 		]) {
 			expect(workerNames.has(chiefOnly), `${chiefOnly} must be Chief-only`).toBe(false);
 		}
-		// Quarantined worker bots MUST still have evolution_ledger stripped.
+		// Privileged workers are also fractal swarm orchestrators (can spawn/fanout/group/manage own mission groups/retire own sub-workers).
+		for (const fractalTool of [
+			"swarm_fanout",
+			"create_bot",
+			"create_group",
+			"group_convene",
+			"manage_group",
+			"retire_bot",
+			"stop_bot",
+		]) {
+			expect(workerNames.has(fractalTool), `privileged worker must have ${fractalTool}`).toBe(true);
+		}
+		const manageGroupTool = workerTools.find(t => t.name === "manage_group")!;
+		expect(manageGroupTool.description).toContain("privileged specialists");
+		expect(manageGroupTool.description).toContain("cannot remove Chief");
+
+		// Quarantined worker bots MUST still have evolution_ledger and all fractal swarm/group-mutation tools stripped.
 		const quarantinedWorkerNames = new Set(filterToolsForTrustZone(workerTools, "quarantined").map(t => t.name));
 		expect(quarantinedWorkerNames.has("evolution_ledger")).toBe(false);
+		for (const strippedFractal of [
+			"swarm_fanout",
+			"create_bot",
+			"create_group",
+			"group_convene",
+			"manage_group",
+			"retire_bot",
+			"stop_bot",
+		]) {
+			expect(quarantinedWorkerNames.has(strippedFractal), `quarantined worker must strip ${strippedFractal}`).toBe(
+				false,
+			);
+		}
 
 		// Validate exact schemas of the 8 new Plan 26 host tools.
 		const getProps = (toolName: string) =>
@@ -548,13 +646,62 @@ describe("team-tools 4-layer prompts, host tools, presets & CaMeL filtering", ()
 		expect(getProps("retire_bot").required).toEqual(["bot_id"]);
 		expect(Object.keys(getProps("retire_bot").properties)).toEqual(["bot_id", "reason"]);
 
-		// Verify dispatch_work / delegate_work expose executionMode, trustZone, and speculativeWorktree.
+		// Verify dispatch_work / delegate_work expose executionMode, trustZone, speculativeWorktree, and timeout_sec.
 		for (const toolName of ["dispatch_work", "delegate_work"]) {
 			const tool = chiefTools.find(t => t.name === toolName)!;
-			const props = (tool.parameters as { properties: Record<string, unknown> }).properties;
+			const props = (
+				tool.parameters as {
+					properties: Record<string, { type?: string; minimum?: number; maximum?: number }>;
+				}
+			).properties;
 			expect(props.executionMode).toBeDefined();
 			expect(props.trustZone).toBeDefined();
 			expect(props.speculativeWorktree).toBeDefined();
+			expect(props.timeout_sec).toMatchObject({ type: "number", minimum: 15, maximum: 7200 });
+		}
+
+		// Verify swarm_fanout JSON schema parity with parseSwarmFanoutArgs.
+		const swarmTool = chiefTools.find(t => t.name === "swarm_fanout")!;
+		const swarmParams = swarmTool.parameters as {
+			properties: {
+				timeout_sec?: { type?: string; minimum?: number; maximum?: number };
+				tasks: {
+					items: {
+						properties: Record<string, { type?: string; enum?: string[]; minimum?: number; maximum?: number }>;
+					};
+				};
+			};
+		};
+		expect(swarmParams.properties.timeout_sec).toMatchObject({ type: "number", minimum: 15, maximum: 7200 });
+		const taskItemProps = swarmParams.properties.tasks.items.properties;
+		expect(taskItemProps.timeout_sec).toMatchObject({ type: "number", minimum: 15, maximum: 7200 });
+		expect(taskItemProps.computerEnabled).toMatchObject({ type: "boolean" });
+		expect(taskItemProps.containerProfile).toMatchObject({ type: "string", enum: ["desktop", "headless"] });
+		expect(taskItemProps.approvalMode?.enum).toContain("full-auto");
+
+		// Ephemeral workers demote rarely-used executive/admin tools to Core "discoverable" mode while keeping core swarm tools "essential".
+		const ephemeralTools = botHostToolDefinitions(false, { ephemeral: true });
+		const ephemeralByName = new Map(ephemeralTools.map(t => [t.name, t]));
+		for (const discoverableTool of ["omp_plugins", "bot_routine", "open_loop", "deliver_briefing", "brain_write"]) {
+			expect(ephemeralByName.get(discoverableTool)?.loadMode, `${discoverableTool} should be discoverable`).toBe(
+				"discoverable",
+			);
+		}
+		for (const essentialTool of [
+			"swarm_fanout",
+			"dispatch_work",
+			"delegate_work",
+			"wait_work",
+			"manage_group",
+			"read_group",
+			"post_to_group",
+			"ask_back",
+			"bot_recall",
+			"bot_remember",
+		]) {
+			expect(ephemeralByName.get(essentialTool)?.loadMode, `${essentialTool} should stay essential`).toBe(
+				"essential",
+			);
 		}
 
 		// Verify check_back exposes suppressNoop default true.

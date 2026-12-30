@@ -430,6 +430,10 @@ function parseCreateBotInput(raw: unknown): CreateBotInput {
 	if (pinned !== undefined) input.pinned = pinned;
 	const workDir = validateOptionalNullableString(raw, "workDir");
 	if (workDir !== undefined) input.workDir = workDir;
+	const parentBotId = validateOptionalNullableString(raw, "parentBotId");
+	if (parentBotId !== undefined) input.parentBotId = parentBotId;
+	const ephemeral = validateOptionalBoolean(raw, "ephemeral");
+	if (ephemeral !== undefined) input.ephemeral = ephemeral;
 	return input;
 }
 
@@ -460,6 +464,10 @@ function parseUpdateBotInput(raw: unknown): UpdateBotInput {
 	if (pinned !== undefined) patch.pinned = pinned;
 	const workDir = validateOptionalNullableString(raw, "workDir");
 	if (workDir !== undefined) patch.workDir = workDir;
+	const parentBotId = validateOptionalNullableString(raw, "parentBotId");
+	if (parentBotId !== undefined) patch.parentBotId = parentBotId;
+	const ephemeral = validateOptionalBoolean(raw, "ephemeral");
+	if (ephemeral !== undefined) patch.ephemeral = ephemeral;
 	return patch;
 }
 
@@ -1502,6 +1510,9 @@ export class BotHostServer {
 							: this.#store.listHumanRequests({ limit: 100 }),
 					companionNodes:
 						typeof this.#runtime.listCompanionNodes === "function" ? this.#runtime.listCompanionNodes() : [],
+					...(typeof this.#runtime.getActiveCompanionCalls === "function"
+						? { activeCompanionCalls: this.#runtime.getActiveCompanionCalls() }
+						: {}),
 					executiveSettings: this.#store.getExecutiveSettings(),
 					...(typeof this.#runtime.getContextUsageMap === "function"
 						? { contextUsageByBot: this.#runtime.getContextUsageMap() }
@@ -2207,6 +2218,18 @@ export class BotHostServer {
 				if (!answer) return error("answer is required.", 400);
 				const result = this.#runtime.answerDelegation(route[1], answer);
 				return result.ok ? json(result) : error(result.error || "Waiting delegation not found.", 404);
+			}
+			if (
+				route.length === 3 &&
+				route[0] === "delegations" &&
+				route[1] &&
+				route[2] === "cancel" &&
+				request.method === "POST"
+			) {
+				const body = await readOptionalJsonRecord(request);
+				const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : undefined;
+				const result = await this.#runtime.cancelDelegationByWorkRef(route[1], reason);
+				return json({ ok: result.cancelled, ...result });
 			}
 			if (route[0] === "threads" && route.length === 2) {
 				const threadId = route[1]!;

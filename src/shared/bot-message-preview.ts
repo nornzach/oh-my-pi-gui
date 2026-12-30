@@ -8,6 +8,15 @@ const SCHEDULED_ROUTINE_PROMPT_RE =
 const INBOUND_WEBHOOK_PROMPT_RE = /^\[Inbound Webhook:[^\]]+\]\r?\n[\s\S]*?<untrusted-webhook-payload\b/;
 const FILE_WATCH_PROMPT_RE = /^\[File Watch Trigger:[^\]]+\]\r?\n[\s\S]*?\r?\nChanged files:\r?\n/;
 const CHECK_BACK_PROMPT_RE = /^\[Check-back Reminder\]\r?\n/;
+const INTERNAL_ORCHESTRATION_PROMPT_RES: readonly RegExp[] = [
+	/^\[Swarm Wave (?:Update|Complete)/i,
+	/^\[Delegation Failure Notice\]/i,
+	/^\[System Auto-Resume\]/i,
+	/^\[Delegated Work #/i,
+	/^\[Ownership Transferred to You/i,
+	/^\[User Approved Deferred Action:/i,
+	/^\[Human Request Fulfilled:/i,
+];
 const SCHEDULED_TASK_ROUND_PROMPT_RE = /^Round \d+ of this scheduled run\.\r?\n/;
 
 export interface BotPreviewInput {
@@ -38,7 +47,8 @@ export function isInternalScheduledPromptMessage(msg: BotPreviewInput): boolean 
 		SCHEDULED_ROUTINE_PROMPT_RE.test(trimmed) ||
 		INBOUND_WEBHOOK_PROMPT_RE.test(trimmed) ||
 		FILE_WATCH_PROMPT_RE.test(trimmed) ||
-		CHECK_BACK_PROMPT_RE.test(trimmed)
+		CHECK_BACK_PROMPT_RE.test(trimmed) ||
+		INTERNAL_ORCHESTRATION_PROMPT_RES.some(re => re.test(trimmed))
 	);
 }
 

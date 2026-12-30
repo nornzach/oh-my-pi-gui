@@ -313,6 +313,8 @@ export async function buildLocalMigrationBundle(
 				...(b.maxRunCostUsd !== undefined ? { maxRunCostUsd: b.maxRunCostUsd } : {}),
 				...(b.section !== undefined ? { section: b.section } : {}),
 				...(b.pinned !== undefined ? { pinned: b.pinned } : {}),
+				...(b.parentBotId ? { parentBotId: b.parentBotId } : {}),
+				...(b.ephemeral ? { ephemeral: true } : {}),
 			};
 		}),
 	);

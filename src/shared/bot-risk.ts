@@ -34,6 +34,7 @@ export const AUTO_APPROVE_HOST_TOOLS: ReadonlySet<string> = new Set([
 	"list_bots",
 	"delegate_work",
 	"dispatch_work",
+	"swarm_fanout",
 	"wait_work",
 	"ask_back",
 	"answer_work",
@@ -372,6 +373,16 @@ export function isMcpForbiddenHostToolCall(toolName: string, args: Record<string
 			return `External MCP runs cannot escalate approval mode to full-auto via ${tool}.`;
 		}
 	}
+	if (tool === "swarm_fanout" && Array.isArray(args.tasks)) {
+		for (const item of args.tasks) {
+			if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+			const rec = item as Record<string, unknown>;
+			const rawApproval = rec.approvalMode ?? rec.approval_mode;
+			if (typeof rawApproval === "string" && rawApproval.trim().toLowerCase() === "full-auto") {
+				return "External MCP runs cannot escalate approval mode to full-auto via swarm_fanout.";
+			}
+		}
+	}
 
 	if (MCP_VAULT_MUTATION_TOOL_RE.test(tool)) {
 		return `External MCP runs cannot mutate SecretVault via ${tool}.`;
@@ -629,10 +640,22 @@ export function isTaintedActionBlocked(
 		return false;
 	}
 
-	// Block channel-ownership transfer via delegation under external untrusted taint.
+	// Block channel-ownership transfer, group roster/broadcast linkage, or direct user delivery
+	// via delegation under external untrusted taint (prevents bypassing manage_group / post_to_group blocks).
+	const hasExplicitGroupRef = (record: Record<string, unknown>): boolean => {
+		const raw = record.group ?? record.group_id ?? record.groupId;
+		return typeof raw === "string" && raw.trim().length > 0;
+	};
+	const isUserDeliver = (record: Record<string, unknown>): boolean => {
+		const raw = record.deliver_to ?? record.deliverTo;
+		return typeof raw === "string" && raw.trim().toLowerCase() === "user";
+	};
 	if (
 		(tool === "delegate_work" || tool === "dispatch_work") &&
-		(args.handoff_mode === "transfer" || args.handoffMode === "transfer")
+		(args.handoff_mode === "transfer" ||
+			args.handoffMode === "transfer" ||
+			hasExplicitGroupRef(args) ||
+			isUserDeliver(args))
 	) {
 		return true;
 	}
@@ -672,6 +695,33 @@ export function isTaintedActionBlocked(
 	if (tool === "create_bot") {
 		return args.approvalMode === "full-auto" || args.computerEnabled === true;
 	}
+	if (tool === "swarm_fanout") {
+		if (
+			(typeof args.create_group_name === "string" && args.create_group_name.trim().length > 0) ||
+			(typeof args.createGroupName === "string" && args.createGroupName.trim().length > 0) ||
+			hasExplicitGroupRef(args)
+		) {
+			return true;
+		}
+		if (Array.isArray(args.tasks)) {
+			for (const item of args.tasks) {
+				if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+				const rec = item as Record<string, unknown>;
+				if (
+					rec.approvalMode === "full-auto" ||
+					rec.approval_mode === "full-auto" ||
+					rec.computerEnabled === true ||
+					rec.handoff_mode === "transfer" ||
+					rec.handoffMode === "transfer" ||
+					hasExplicitGroupRef(rec) ||
+					isUserDeliver(rec)
+				) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
 	if (tool === "update_bot") {
 		return args.approvalMode === "full-auto" || args.trustZone === "privileged" || args.computerEnabled === true;
 	}
@@ -700,7 +750,8 @@ export function isTaintedActionBlocked(
 		tool === "self_tune" ||
 		tool === "request_human_help" ||
 		tool === "resolve_confirmation" ||
-		tool === "retire_bot"
+		tool === "retire_bot" ||
+		tool === "stop_bot"
 	) {
 		return true;
 	}

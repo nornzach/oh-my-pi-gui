@@ -14,6 +14,7 @@ import type {
 	BotBrainCommit,
 	BotBrainFileEntry,
 	BotBriefing,
+	BotCancelDelegationResult,
 	BotComputer,
 	BotConnectorActionInput,
 	BotConnectorActionResult,
@@ -567,6 +568,7 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_LIST_SKILLS: "bots:local-list-skills",
 	BOTS_LOCAL_ANSWER_VIEW_CARD: "bots:local-answer-view-card",
 	BOTS_LOCAL_ANSWER_DELEGATION: "bots:local-answer-delegation",
+	BOTS_LOCAL_CANCEL_DELEGATION: "bots:local-cancel-delegation",
 	BOTS_LOCAL_SEARCH_MESSAGES: "bots:local-search-messages",
 	BOTS_LOCAL_EXPORT_MIGRATION: "bots:local-export-migration",
 	BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED: "bots:local-export-model-auth-seed",
@@ -2020,6 +2022,7 @@ export interface OmpApi {
 			dismissed?: boolean,
 		): Promise<{ ok: boolean }>;
 		answerDelegation?(workRef: string, answer: string): Promise<{ ok: boolean; error?: string }>;
+		cancelDelegation(workRef: string, reason?: string): Promise<BotCancelDelegationResult>;
 		searchMessages?(query: string, limit?: number): Promise<BotMessageSearchHit[]>;
 		exportMigrationBundle?(options?: BotMigrationExportOptions): Promise<BotMigrationBundle>;
 		exportModelAuthSeed?(): Promise<LocalModelAuthSeedSnapshot>;
