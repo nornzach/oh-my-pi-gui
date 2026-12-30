@@ -630,7 +630,8 @@ describe("BotRosterSidebar", () => {
 			expect(overlay).not.toBeNull();
 			const arcGroup = overlay?.querySelector('[data-call-link-id="call-1"]');
 			expect(arcGroup?.getAttribute("data-cross-machine")).toBe("true");
-			expect(arcGroup?.querySelectorAll("path").length).toBe(3);
+			expect(arcGroup?.querySelectorAll("path").length).toBe(2);
+			expect(overlay?.querySelectorAll("[data-bus-trunk]").length).toBe(1);
 		} finally {
 			proto.getBoundingClientRect = origRect;
 		}

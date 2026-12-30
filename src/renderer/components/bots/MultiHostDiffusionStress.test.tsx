@@ -1,5 +1,5 @@
 import { parseHTML } from "linkedom";
-import { act, type ReactElement } from "react";
+import { act, type ReactElement, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isSilentBackgroundFailureRun } from "../../../shared/bot-core/background-runs";
@@ -152,6 +152,19 @@ function PulseOverlayTestHarness({ links }: { links: readonly BotCrossCallLink[]
 	);
 }
 
+function IntraBusHarness({ links }: { links: BotCrossCallLink[] }) {
+	const ref = useRef<HTMLDivElement>(null);
+	return (
+		<div ref={ref} data-pulse-harness-container="" className="relative">
+			<BotCallPulseOverlay containerRef={ref} links={links} layoutVersion="v1" />
+			<div data-bot-anchor="remote:h1:chief">Chief</div>
+			<div data-bot-anchor="remote:h1:hunter">rtc-hunter</div>
+			<div data-bot-anchor="remote:h1:coder">rtc-coder</div>
+			<div data-bot-anchor="remote:h1:worker">pr-worker</div>
+		</div>
+	);
+}
+
 describe("Multi-Host, Pulse Overlay & Silent Background Diffusion Stress Tests", () => {
 	it("hides standalone [HEARTBEAT_OK] / [NOOP] / [PASS] assistant replies while preserving real messages mentioning them", () => {
 		expect(isHiddenBotStubMessage({ role: "assistant", content: "[HEARTBEAT_OK]" })).toBe(true);
@@ -244,23 +257,110 @@ describe("Multi-Host, Pulse Overlay & Silent Background Diffusion Stress Tests",
 		const grpArc = document.querySelector<SVGGElement>('[data-call-link-id="grp-call-1"]');
 		expect(grpArc).not.toBeNull();
 		const grpPathD = grpArc?.querySelector("path")?.getAttribute("d") ?? "";
-		expect(grpPathD).toContain("M 7.0 188.0");
-		expect(grpPathD).toContain("7.0 388.0");
+		expect(grpPathD).toContain("188.0");
+		expect(grpPathD).toContain("388.0");
 
-		// Second parallel cross-machine arc gets fanned onto a distinct lane (strictly different cx!) with staggered animationDelay!
+		// Two overlapping cross-machine calls from distinct sources (group vs remote-chief) occupy cleanly separated spines
+		// with staggered animationDelay and target dots offset off the vertical spine!
 		const secondArc = document.querySelector<SVGGElement>('[data-call-link-id="grp-call-2"]');
 		expect(secondArc).not.toBeNull();
-		const secondPathD = secondArc?.querySelector("path")?.getAttribute("d") ?? "";
-		const cx1 = grpPathD.match(/Q\s+([-\d.]+)/)?.[1];
-		const cx2 = secondPathD.match(/Q\s+([-\d.]+)/)?.[1];
-		expect(cx1).toBeTruthy();
-		expect(cx2).toBeTruthy();
-		expect(cx1).not.toBe(cx2);
+		const spine1 = Number(grpArc?.getAttribute("data-spine-x"));
+		const spine2 = Number(secondArc?.getAttribute("data-spine-x"));
+		expect(spine1).not.toBe(spine2);
+		const firstTargetDot = grpArc?.querySelector("circle");
+		expect(Number(firstTargetDot?.getAttribute("cx"))).toBeGreaterThan(spine1 + 4);
+		const firstPulsePath = grpArc?.querySelector<SVGPathElement>(".omp-bot-call-pulse-path");
 		const secondPulsePath = secondArc?.querySelector<SVGPathElement>(".omp-bot-call-pulse-path");
-		expect(secondPulsePath?.style.animationDelay).toBe("-280ms");
+		expect(firstPulsePath?.style.animationDelay).not.toBe(secondPulsePath?.style.animationDelay);
+		expect([firstPulsePath?.style.animationDelay, secondPulsePath?.style.animationDelay]).toContain("-280ms");
 
 		// Filtered same-machine delegation MUST NOT hijack onto Chief or Host header!
 		expect(document.querySelector('[data-call-link-id="filtered-same-machine"]')).toBeNull();
+		rectSpy.mockRestore();
+	});
+
+	it("separates overlapping distinct callers onto spaced columns while sharing a single trunk for one caller fanning out to multiple targets", async () => {
+		const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+			this: HTMLElement,
+		) {
+			const mk = (left: number, top: number, height: number): DOMRect =>
+				({
+					left,
+					top,
+					right: left + 220,
+					bottom: top + height,
+					width: 220,
+					height,
+					x: left,
+					y: top,
+					toJSON: () => ({}),
+				}) as DOMRect;
+			if (this.hasAttribute("data-pulse-harness-container")) return mk(0, 0, 500);
+			const botAnchor = this.getAttribute("data-bot-anchor");
+			if (botAnchor === "remote:h1:chief") return mk(31, 20, 48);
+			if (botAnchor === "remote:h1:hunter") return mk(31, 90, 48);
+			if (botAnchor === "remote:h1:coder") return mk(31, 150, 48);
+			if (botAnchor === "remote:h1:worker") return mk(47, 210, 44);
+			return mk(0, 0, 0);
+		});
+
+		const links: BotCrossCallLink[] = [
+			{
+				id: "del-chief-hunter",
+				fromHostKey: "remote:h1",
+				fromBotId: "chief",
+				fromBotName: "Chief",
+				toHostKey: "remote:h1",
+				toBotId: "hunter",
+				toBotName: "rtc-hunter",
+				crossMachine: false,
+				state: "active",
+				startedAt: 1,
+			},
+			{
+				id: "del-chief-coder",
+				fromHostKey: "remote:h1",
+				fromBotId: "chief",
+				fromBotName: "Chief",
+				toHostKey: "remote:h1",
+				toBotId: "coder",
+				toBotName: "rtc-coder",
+				crossMachine: false,
+				state: "active",
+				startedAt: 2,
+			},
+			{
+				id: "del-hunter-worker",
+				fromHostKey: "remote:h1",
+				fromBotId: "hunter",
+				fromBotName: "rtc-hunter",
+				toHostKey: "remote:h1",
+				toBotId: "worker",
+				toBotName: "pr-worker",
+				crossMachine: false,
+				state: "active",
+				startedAt: 3,
+			},
+		];
+
+		await mount(<IntraBusHarness links={links} />);
+
+		const chiefBus = document.querySelector<SVGGElement>('[data-bus-group="intra:remote:h1:chief"]');
+		const hunterBus = document.querySelector<SVGGElement>('[data-bus-group="intra:remote:h1:hunter"]');
+		expect(chiefBus).not.toBeNull();
+		expect(hunterBus).not.toBeNull();
+
+		// Chief's 2 delegations share ONE deduplicated trunk while Hunter's overlapping delegation gets a clearly separated column (>= 5px apart).
+		expect(chiefBus?.querySelectorAll("[data-bus-trunk]")).toHaveLength(1);
+		const chiefSpineX = Number(chiefBus?.getAttribute("data-bus-spine-x"));
+		const hunterSpineX = Number(hunterBus?.getAttribute("data-bus-spine-x"));
+		expect(Math.abs(chiefSpineX - hunterSpineX)).toBeGreaterThanOrEqual(5);
+
+		// Target dots sit at the card's left edge (~28.5px), cleanly separated from Chief's vertical spine (~22px).
+		const hunterDotX = Number(
+			document.querySelector('[data-call-link-id="del-chief-hunter"] circle')?.getAttribute("cx"),
+		);
+		expect(hunterDotX).toBeGreaterThan(chiefSpineX + 5);
 		rectSpy.mockRestore();
 	});
 

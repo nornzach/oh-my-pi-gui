@@ -3289,7 +3289,7 @@ export function BotRosterSidebar({
 				</div>
 			) : (
 				<div className="min-h-0 flex-1 overflow-y-auto px-2 py-1.5">
-					<div ref={rosterInnerRef} className="relative flex flex-col gap-2.5 pl-2">
+					<div ref={rosterInnerRef} className="relative flex flex-col gap-2.5 pl-3">
 						<BotCallPulseOverlay
 							containerRef={rosterInnerRef}
 							links={allPulseLinks}
