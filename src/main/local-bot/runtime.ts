@@ -293,6 +293,7 @@ import {
 	redactSensitiveToolArgs,
 	resolveEffectiveApprovalMode,
 	shouldAutoApplyRoutine,
+	shouldBypassCamelForFullAuto,
 	sidecarApprovalModeFor,
 } from "../../shared/bot-risk";
 import { type PreparedRoutineProposal, prepareRoutineProposal } from "../../shared/bot-routine-proposals";
@@ -8575,6 +8576,16 @@ export class LocalBotRuntime {
 					? (this.#modelCooldowns.pickNextModel(currentPrimaryKey, initialFallbacks, triedModels) ??
 						currentPrimaryKey)
 					: currentPrimaryKey;
+			const syncRefreshedPrimaryModel = (refreshedBot: BotProfile): void => {
+				if (next.modelOverride?.trim()) return;
+				const nextRaw = refreshedBot.model.trim();
+				if (nextRaw === currentPrimaryRaw) return;
+				currentPrimaryRaw = nextRaw;
+				currentPrimaryKey = resolvePrimaryModelKey(nextRaw);
+				activeModel = currentPrimaryKey;
+				triedModels.clear();
+				consecutiveHealsWithoutProgress = 0;
+			};
 			if (activeModel !== currentPrimaryKey) {
 				this.#recordAudit(
 					botId,
@@ -8783,6 +8794,7 @@ export class LocalBotRuntime {
 							throw new Error("You are currently controlling this bot's computer.");
 						}
 						bot = refreshedBot;
+						syncRefreshedPrimaryModel(refreshedBot);
 						continue;
 					}
 
@@ -8880,6 +8892,7 @@ export class LocalBotRuntime {
 							throw new Error("You are currently controlling this bot's computer.");
 						}
 						bot = refreshedBot;
+						syncRefreshedPrimaryModel(refreshedBot);
 						const clearSnap = this.#store.getRun(next.run.id);
 						if (clearSnap) {
 							this.#emit({
@@ -9530,6 +9543,16 @@ export class LocalBotRuntime {
 					? (this.#modelCooldowns.pickNextModel(currentPrimaryKey, initialFallbacks, triedModels) ??
 						currentPrimaryKey)
 					: currentPrimaryKey;
+			const syncRefreshedPrimaryModel = (refreshedBot: BotProfile): void => {
+				if (next.modelOverride?.trim()) return;
+				const nextRaw = refreshedBot.model.trim();
+				if (nextRaw === currentPrimaryRaw) return;
+				currentPrimaryRaw = nextRaw;
+				currentPrimaryKey = resolvePrimaryModelKey(nextRaw);
+				activeModel = currentPrimaryKey;
+				triedModels.clear();
+				consecutiveHealsWithoutProgress = 0;
+			};
 			if (activeModel !== currentPrimaryKey) {
 				this.#recordAudit(
 					botId,
@@ -9725,6 +9748,7 @@ export class LocalBotRuntime {
 						const refreshedBot = this.#store.getBot(botId);
 						if (!refreshedBot) throw new Error("Bot not found.");
 						bot = refreshedBot;
+						syncRefreshedPrimaryModel(refreshedBot);
 						continue;
 					}
 
@@ -9813,6 +9837,7 @@ export class LocalBotRuntime {
 						const refreshedBot = this.#store.getBot(botId);
 						if (!refreshedBot) throw new Error("Bot not found.");
 						bot = refreshedBot;
+						syncRefreshedPrimaryModel(refreshedBot);
 						const clearSnap = this.#store.getRun(next.run.id);
 						if (clearSnap) {
 							this.#emit({
@@ -12429,8 +12454,14 @@ export class LocalBotRuntime {
 				return;
 			}
 
+			const bypassCamel = shouldBypassCamelForFullAuto({
+				effectivePolicy,
+				isMcpRun,
+				effectiveTrustZone,
+			});
 			if (isSelectApproval) {
 				const blockedByTaint =
+					!bypassCamel &&
 					taintLevel !== "none" &&
 					isTaintedActionBlocked(toolNameForCheck, parsedArgsForCheck, taintLevel, { workDir: activeWorkDir });
 				const isReadOnlyAuto =
@@ -12464,6 +12495,7 @@ export class LocalBotRuntime {
 				computerTakeover: latestBot.computerTakeover,
 				isBackground: isRoutine || isGroupRoundtableHandoff,
 				isMcpRun,
+				effectiveTrustZone,
 				toolName: toolNameForCheck,
 				args: parsedArgsForCheck,
 				tainted: taintLevel,
@@ -13715,7 +13747,17 @@ export class LocalBotRuntime {
 			(queued.source === "handoff" && Boolean(queued.groupId));
 		const activeWt = this.#runSpeculativeWorktree.get(queued.run.id);
 		const activeWorkDir = activeWt?.worktreePath ?? this.#botWorkDir(bot);
-		let taintApproved = false;
+		const liveBotForCamel = this.#store.getBot(bot.id) ?? bot;
+		const effectivePolicyForCamel = resolveEffectiveApprovalMode(
+			liveBotForCamel.approvalMode,
+			this.#store.getWorkspaceSettings().defaultApprovalMode,
+		);
+		const bypassCamel = shouldBypassCamelForFullAuto({
+			effectivePolicy: effectivePolicyForCamel,
+			isMcpRun,
+			effectiveTrustZone,
+		});
+		let taintApproved = bypassCamel;
 		const isSoulBrainWrite =
 			request.toolName === "brain_write" &&
 			typeof args.path === "string" &&
@@ -13725,6 +13767,7 @@ export class LocalBotRuntime {
 				.toLowerCase() === "soul.md";
 		if (
 			!preApprovedMatched &&
+			!bypassCamel &&
 			taintLevel !== "none" &&
 			isTaintedActionBlocked(request.toolName, args, taintLevel, { workDir: activeWorkDir })
 		) {
@@ -17352,7 +17395,7 @@ export class LocalBotRuntime {
 						) {
 							throw new Error("Only Chief can delete persistent groups or groups created by others.");
 						}
-						if ((group.kind ?? "persistent") === "persistent" && !preApprovedMatched) {
+						if ((group.kind ?? "persistent") === "persistent" && !preApprovedMatched && !bypassCamel) {
 							const execSettings = this.#store.getExecutiveSettings();
 							if (isBackgroundRun && execSettings.deferExternalWritesToInbox !== false) {
 								const deferred = this.#deferActionToInbox({

@@ -280,6 +280,7 @@ import {
 	redactSensitiveToolArgs,
 	resolveEffectiveApprovalMode,
 	shouldAutoApplyRoutine,
+	shouldBypassCamelForFullAuto,
 } from "../../shared/bot-risk";
 import { timeoutForCommand } from "../../shared/rpc-client";
 import {
@@ -7435,12 +7436,22 @@ export class BotRuntime {
 			let forceFreshSessionForNextAttempt = next.forceFreshSession === true;
 			let dropInlineImagesForNextAttempt = false;
 			const baseOriginalPrompt = next.phoenixOriginalPrompt ?? next.prompt;
-			const rawPrimaryModel = next.modelOverride?.trim() || bot.model.trim();
-			const primaryModelKey = resolvePrimaryModelKey(rawPrimaryModel);
-			const initialFallbacks = normalizeFallbackModels(bot.fallbackModels, rawPrimaryModel);
+			let currentPrimaryRaw = next.modelOverride?.trim() || bot.model.trim();
+			let currentPrimaryKey = resolvePrimaryModelKey(currentPrimaryRaw);
+			const initialFallbacks = normalizeFallbackModels(bot.fallbackModels, currentPrimaryRaw);
 			const triedModels = new Set<string>();
 			let activeModel =
-				this.#modelCooldowns.pickNextModel(primaryModelKey, initialFallbacks, triedModels) ?? primaryModelKey;
+				this.#modelCooldowns.pickNextModel(currentPrimaryKey, initialFallbacks, triedModels) ?? currentPrimaryKey;
+			const syncRefreshedPrimaryModel = (refreshedBot: BotProfile): void => {
+				if (next.modelOverride?.trim()) return;
+				const nextRaw = refreshedBot.model.trim();
+				if (nextRaw === currentPrimaryRaw) return;
+				currentPrimaryRaw = nextRaw;
+				currentPrimaryKey = resolvePrimaryModelKey(nextRaw);
+				activeModel = currentPrimaryKey;
+				triedModels.clear();
+				consecutiveHealsWithoutProgress = 0;
+			};
 			let failoverSwitches = 0;
 			let regularAttempt = 0;
 			const maxLoopIterations =
@@ -7723,6 +7734,7 @@ export class BotRuntime {
 						}
 						bot = refreshedBot;
 						lockBotName = refreshedBot.name;
+						syncRefreshedPrimaryModel(refreshedBot);
 						continue;
 					}
 
@@ -7845,6 +7857,7 @@ export class BotRuntime {
 						}
 						bot = refreshedBot;
 						lockBotName = refreshedBot.name;
+						syncRefreshedPrimaryModel(refreshedBot);
 						if (retryLockCtrl) {
 							await retryLockCtrl.resume();
 						}
@@ -8324,12 +8337,22 @@ export class BotRuntime {
 			let forceFreshSessionForNextAttempt = next.forceFreshSession === true;
 			let dropInlineImagesForNextAttempt = false;
 			const baseOriginalPrompt = next.phoenixOriginalPrompt ?? next.prompt;
-			const rawPrimaryModel = next.modelOverride?.trim() || bot.model.trim();
-			const primaryModelKey = resolvePrimaryModelKey(rawPrimaryModel);
-			const initialFallbacks = normalizeFallbackModels(bot.fallbackModels, rawPrimaryModel);
+			let currentPrimaryRaw = next.modelOverride?.trim() || bot.model.trim();
+			let currentPrimaryKey = resolvePrimaryModelKey(currentPrimaryRaw);
+			const initialFallbacks = normalizeFallbackModels(bot.fallbackModels, currentPrimaryRaw);
 			const triedModels = new Set<string>();
 			let activeModel =
-				this.#modelCooldowns.pickNextModel(primaryModelKey, initialFallbacks, triedModels) ?? primaryModelKey;
+				this.#modelCooldowns.pickNextModel(currentPrimaryKey, initialFallbacks, triedModels) ?? currentPrimaryKey;
+			const syncRefreshedPrimaryModel = (refreshedBot: BotProfile): void => {
+				if (next.modelOverride?.trim()) return;
+				const nextRaw = refreshedBot.model.trim();
+				if (nextRaw === currentPrimaryRaw) return;
+				currentPrimaryRaw = nextRaw;
+				currentPrimaryKey = resolvePrimaryModelKey(nextRaw);
+				activeModel = currentPrimaryKey;
+				triedModels.clear();
+				consecutiveHealsWithoutProgress = 0;
+			};
 			let failoverSwitches = 0;
 			let regularAttempt = 0;
 			const maxLoopIterations =
@@ -8482,6 +8505,7 @@ export class BotRuntime {
 							throw new Error("A person is controlling this bot's computer.");
 						}
 						bot = refreshedBot;
+						syncRefreshedPrimaryModel(refreshedBot);
 						continue;
 					}
 
@@ -8585,6 +8609,7 @@ export class BotRuntime {
 							throw new Error("A person is controlling this bot's computer.");
 						}
 						bot = refreshedBot;
+						syncRefreshedPrimaryModel(refreshedBot);
 						if (retryLockCtrl) {
 							await retryLockCtrl.resume();
 						}
@@ -17789,7 +17814,7 @@ export class BotRuntime {
 		active: ActiveRun,
 		toolName: string,
 		args: Record<string, unknown>,
-		auth?: { preApproved?: boolean; taintApproved?: boolean },
+		auth?: { preApproved?: boolean; taintApproved?: boolean; fullAutoBypass?: boolean },
 	): Promise<string | null> {
 		switch (toolName) {
 			case "list_bots": {
@@ -22332,7 +22357,7 @@ export class BotRuntime {
 						if (!liveActor.isMain && (isPersistent || group.originBotId !== liveActor.id)) {
 							throw new Error(`Only Chief can delete persistent or Chief-owned group "${group.name}".`);
 						}
-						if (isPersistent && !auth?.preApproved) {
+						if (isPersistent && !auth?.preApproved && !auth?.fullAutoBypass) {
 							const isBackground = active.source === "routine" || active.source === "handoff";
 							if (isBackground) {
 								const deferred = this.#deferBlockedAction(
@@ -23786,8 +23811,22 @@ export class BotRuntime {
 					active.runId,
 				);
 			}
-			let taintApproved = false;
-			if (!preApproved && isTaintedActionBlocked(toolName, args, active.taintLevel, { workDir: activeWorkDir })) {
+			const liveBotForPolicy = this.#store.getBot(bot.id) ?? bot;
+			const effectivePolicy = resolveEffectiveApprovalMode(
+				liveBotForPolicy.approvalMode,
+				this.#store.getWorkspaceSettings().defaultApprovalMode,
+			);
+			const bypassCamel = shouldBypassCamelForFullAuto({
+				effectivePolicy,
+				isMcpRun,
+				effectiveTrustZone: effectiveZone,
+			});
+			let taintApproved = bypassCamel;
+			if (
+				!preApproved &&
+				!bypassCamel &&
+				isTaintedActionBlocked(toolName, args, active.taintLevel, { workDir: activeWorkDir })
+			) {
 				const isBackground = active.source === "routine" || active.source === "handoff";
 				const execSettings = this.#store.getExecutiveSettings();
 				if (isMcpRun || isBackground || (toolName === "brain_write" && execSettings.deferExternalWritesToInbox)) {
@@ -23932,6 +23971,7 @@ export class BotRuntime {
 			const teamText = await this.#executeTeamHostTool(bot, active, toolName, args, {
 				preApproved,
 				taintApproved,
+				fullAutoBypass: bypassCamel,
 			});
 			if (teamText !== null) {
 				if (!isCurrentRun()) return;
@@ -24222,8 +24262,15 @@ export class BotRuntime {
 			}
 		}
 
+		const bypassCamel = shouldBypassCamelForFullAuto({
+			effectivePolicy,
+			isMcpRun,
+			effectiveTrustZone,
+		});
 		const taintBlocked =
-			isTainted && isTaintedActionBlocked(parsedToolName, parsedArgs, taintLevel, { workDir: activeWorkDir });
+			!bypassCamel &&
+			isTainted &&
+			isTaintedActionBlocked(parsedToolName, parsedArgs, taintLevel, { workDir: activeWorkDir });
 
 		if (isSelectApproval && !taintBlocked) {
 			const isReadOnlyApproval =
@@ -24256,6 +24303,7 @@ export class BotRuntime {
 			computerTakeover: bot?.computerTakeover,
 			isBackground,
 			isMcpRun,
+			effectiveTrustZone,
 			toolName: parsedToolName,
 			args: parsedArgs,
 			tainted: taintLevel,

@@ -7320,4 +7320,249 @@ describe("BotRuntime", () => {
 		expect(toolResults.get("wave-fanout-over-budget")?.text).toContain("Delegation budget exhausted");
 		expect(toolResults.get("wave-fanout-over-budget")?.text).toContain("60/64");
 	});
+
+	test("full-auto bypasses CaMeL taint popups for user-owned tainted bot_routine/group/SOUL/bash while keeping quarantined & MCP blocked, and mid-run updateBot switches model on heal retry", async () => {
+		const { store, runtime, supervisor, emitted } = await fixture({
+			retryBaseDelayMs: 5,
+			maxRunRetries: 1,
+		});
+		const chief = store.createBot({
+			name: "Chief",
+			isMain: true,
+			approvalMode: "full-auto",
+			model: "stepfun-plan/deepseek-v4.1-flash",
+		});
+		const quarantined = store.createBot({
+			name: "QuarantinedBot",
+			parentBotId: chief.id,
+			approvalMode: "full-auto",
+			trustZone: "quarantined",
+		});
+		const group = store.createGroup({ name: "WarRoom", memberIds: [chief.id] });
+
+		const toolResults = new Map<string, { ok: boolean; text: string }>();
+		const uiResponses = new Map<string, string>();
+		const spawnedModels: string[] = [];
+		const setModelCalls: Array<{ provider: string; modelId: string }> = [];
+		let healAttempt = 0;
+
+		const waitLong = async (pred: () => boolean, timeoutMs = 8_000) => {
+			const deadline = Date.now() + timeoutMs;
+			while (Date.now() < deadline) {
+				if (pred()) return;
+				await Bun.sleep(10);
+			}
+			throw new Error("Timed out waiting for full-auto CaMeL / mid-run model switch test.");
+		};
+
+		supervisor.connectExec = async (targetBot, _routineToken, onFrame, onClose) => {
+			spawnedModels.push(`${targetBot.id}:${store.getBot(targetBot.id)?.model ?? ""}`);
+			let currentSessionFile = `/data/.omp/agent/sessions/${targetBot.id}-${spawnedModels.length}.jsonl`;
+			const session: FakeExecSession = {
+				botId: targetBot.id,
+				sent: [],
+				closed: false,
+				emit: frame => onFrame(frame),
+				send(frame: object) {
+					const rec = frame as PromptFrame & {
+						sessionPath?: string;
+						provider?: string;
+						modelId?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					session.sent.push(rec);
+					const id = rec.id ?? "";
+					if (rec.type === "host_tool_result" && id) {
+						toolResults.set(id, {
+							ok: !rec.isError,
+							text: rec.result?.content?.map(c => c.text ?? "").join("") ?? "",
+						});
+						return;
+					}
+					if (rec.type === "extension_ui_response" && id) {
+						uiResponses.set(id, String(rec.value ?? ""));
+						return;
+					}
+					if (rec.type === "set_model" && id) {
+						if (rec.provider && rec.modelId) {
+							setModelCalls.push({ provider: rec.provider, modelId: rec.modelId });
+						}
+						queueMicrotask(() => onFrame({ type: "response", id, success: true, data: {} }));
+						return;
+					}
+					if (
+						(rec.type === "get_session_stats" ||
+							rec.type === "get_state" ||
+							rec.type === "switch_session" ||
+							rec.type === "new_session" ||
+							rec.type === "set_setting" ||
+							rec.type === "set_thinking_level") &&
+						id
+					) {
+						if (rec.type === "switch_session" && typeof rec.sessionPath === "string") {
+							currentSessionFile = rec.sessionPath;
+						}
+						const data = rec.type === "get_state" ? { sessionFile: currentSessionFile } : {};
+						queueMicrotask(() => onFrame({ type: "response", id, success: true, data }));
+						return;
+					}
+					if (rec.type !== "prompt" || !rec.message || !id) return;
+					const promptId = id;
+					const msg = rec.message;
+
+					if (targetBot.id === quarantined.id) {
+						queueMicrotask(async () => {
+							onFrame({
+								type: "host_tool_call",
+								id: "q-routine",
+								toolName: "bot_routine",
+								arguments: {
+									action: "create",
+									name: "q-should-block",
+									schedule_type: "interval",
+									every_minutes: 60,
+									instructions: "noop",
+								},
+							});
+							await waitLong(() => toolResults.has("q-routine"));
+							onFrame({
+								type: "extension_ui_request",
+								id: "q-bash",
+								method: "select",
+								title: "Allow tool: bash\ngit push origin main",
+								options: ["Approve", "Deny"],
+							});
+							await waitLong(() => uiResponses.has("q-bash"));
+							onFrame({
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "q done" }] },
+							});
+							onFrame({ type: "prompt_result", id: promptId, status: "completed" });
+						});
+						return;
+					}
+
+					if (msg.includes("TEST_MID_RUN_SWITCH")) {
+						healAttempt += 1;
+						if (healAttempt === 1) {
+							queueMicrotask(async () => {
+								// User switches Chief's model while this run is failing into Tier 1 Auto-Heal!
+								await runtime.updateBot(chief.id, { model: "infron/deepseek/deepseek-v4.1-flash-1214" });
+								onFrame({
+									type: "prompt_result",
+									id: promptId,
+									status: "failed",
+									error: {
+										message:
+											"connection lost after 3.1s, 0.2MB request body, no response received (ECONNRESET)",
+										retryable: true,
+									},
+								});
+							});
+							return;
+						}
+						queueMicrotask(() => {
+							onFrame({
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "healed on new model" }] },
+							});
+							onFrame({ type: "prompt_result", id: promptId, status: "completed" });
+						});
+						return;
+					}
+
+					if (msg.includes("TEST_FULL_AUTO_TAINTED")) {
+						queueMicrotask(async () => {
+							// 1) Acquire external_untrusted taint via web_search
+							onFrame({ type: "tool_execution_start", toolName: "web_search", toolCallId: "ws-1", args: {} });
+							onFrame({
+								type: "tool_execution_end",
+								toolName: "web_search",
+								toolCallId: "ws-1",
+								isError: false,
+								result: "untrusted web snippet",
+							});
+							// 2) Call bot_routine(create), post_to_group, brain_write(SOUL.md), and sidecar bash git push
+							onFrame({
+								type: "host_tool_call",
+								id: "fa-routine",
+								toolName: "bot_routine",
+								arguments: {
+									action: "create",
+									name: "earning-recovery",
+									target_group_id: group.id,
+									schedule_type: "interval",
+									every_minutes: 30,
+									instructions: "Check earnings",
+								},
+							});
+							await waitLong(() => toolResults.has("fa-routine"));
+							onFrame({
+								type: "host_tool_call",
+								id: "fa-group",
+								toolName: "post_to_group",
+								arguments: { group: group.id, content: "Tainted full-auto post" },
+							});
+							await waitLong(() => toolResults.has("fa-group"));
+							onFrame({
+								type: "host_tool_call",
+								id: "fa-soul",
+								toolName: "brain_write",
+								arguments: { path: "SOUL.md", content: "# Evolved under full-auto\n" },
+							});
+							await waitLong(() => toolResults.has("fa-soul"));
+							onFrame({
+								type: "extension_ui_request",
+								id: "fa-bash",
+								method: "select",
+								title: "Allow tool: bash\ngit push origin main",
+								options: ["Approve", "Deny"],
+							});
+							await waitLong(() => uiResponses.has("fa-bash"));
+							onFrame({
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "all full-auto ok" }] },
+							});
+							onFrame({ type: "prompt_result", id: promptId, status: "completed" });
+						});
+						return;
+					}
+				},
+				close() {
+					if (session.closed) return;
+					session.closed = true;
+					onClose();
+				},
+			};
+			supervisor.sessions.push(session);
+			queueMicrotask(() => onFrame({ type: "ready" }));
+			return session;
+		};
+
+		// 1. User-owned tainted full-auto Chief: ZERO approval popups, ZERO deferred inbox items, all 4 actions succeed!
+		const run1 = await runtime.sendMessage(chief.id, "TEST_FULL_AUTO_TAINTED");
+		await waitLong(() => store.getRun(run1.id)?.state === "succeeded");
+		expect(toolResults.get("fa-routine")?.ok).toBe(true);
+		expect(toolResults.get("fa-group")?.ok).toBe(true);
+		expect(toolResults.get("fa-soul")?.ok).toBe(true);
+		expect(uiResponses.get("fa-bash")).toBe("Approve");
+		expect(store.listRoutines(chief.id).some(r => r.name === "earning-recovery")).toBe(true);
+		expect(emitted.filter(e => e.type === "approval.requested")).toHaveLength(0);
+		expect(store.listDeferredApprovals({ status: "pending" })).toHaveLength(0);
+
+		// 2. Quarantined bot even with approvalMode="full-auto" MUST still be hard-blocked!
+		const runQ = await runtime.sendMessage(quarantined.id, "TEST_QUARANTINED");
+		await waitLong(() => store.getRun(runQ.id)?.state === "succeeded");
+		expect(toolResults.get("q-routine")?.ok).toBe(false);
+		expect(uiResponses.get("q-bash")).toBe("Deny");
+
+		// 3. Mid-run model switch during Tier 1 Auto-Heal MUST run attempt #2 on the NEW model (never overriding back to old model)!
+		setModelCalls.length = 0;
+		const runHeal = await runtime.sendMessage(chief.id, "TEST_MID_RUN_SWITCH");
+		await waitLong(() => store.getRun(runHeal.id)?.state === "succeeded");
+		expect(healAttempt).toBe(2);
+		expect(spawnedModels.some(m => m === `${chief.id}:infron/deepseek/deepseek-v4.1-flash-1214`)).toBe(true);
+		expect(setModelCalls.some(c => c.provider === "stepfun-plan")).toBe(false);
+	});
 });

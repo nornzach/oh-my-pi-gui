@@ -18,6 +18,7 @@ import {
 	resolveEffectiveApprovalMode,
 	shouldAutoApplyRoutine,
 	shouldAutoApproveBotAction,
+	shouldBypassCamelForFullAuto,
 	sidecarApprovalModeFor,
 } from "./bot-risk";
 
@@ -558,13 +559,38 @@ describe("bot-risk policy & automatic classifier", () => {
 		expect(isTaintedActionBlocked("brain_read", { path: "MEMORY.md" }, true)).toBe(false);
 		expect(isTaintedActionBlocked("omp_plugins", { action: "list" }, true)).toBe(false);
 
-		// Even full-auto defers/blocks tainted dangerous actions.
+		// User-owned full-auto ("自动批准全部操作") bypasses CaMeL taint gates with zero popups,
+		// while external MCP runs and quarantined trustZone NEVER bypass CaMeL.
 		expect(
 			decideBotApprovalAction({
 				effectivePolicy: "full-auto",
 				isConfirmApproval: false,
 				risk: low,
 				isBackground: true,
+				toolName: "bash",
+				args: { command: "gh pr create --title x" },
+				tainted: true,
+			}),
+		).toBe("approve");
+		expect(
+			decideBotApprovalAction({
+				effectivePolicy: "full-auto",
+				isConfirmApproval: false,
+				risk: low,
+				isBackground: true,
+				isMcpRun: true,
+				toolName: "bash",
+				args: { command: "gh pr create --title x" },
+				tainted: true,
+			}),
+		).toBe("defer_to_inbox");
+		expect(
+			decideBotApprovalAction({
+				effectivePolicy: "full-auto",
+				isConfirmApproval: false,
+				risk: low,
+				isBackground: true,
+				effectiveTrustZone: "quarantined",
 				toolName: "bash",
 				args: { command: "gh pr create --title x" },
 				tainted: true,
@@ -750,12 +776,37 @@ describe("bot-risk policy & automatic classifier", () => {
 				tainted: "none",
 			}),
 		).toBe("ask");
+		// User-owned full-auto approves tainted SOUL.md updates, while MCP & quarantined still defer/block.
 		expect(
 			decideBotApprovalAction({
 				effectivePolicy: "full-auto",
 				isConfirmApproval: false,
 				risk: soulRisk,
 				isBackground: true,
+				toolName: "brain_write",
+				args: { path: "SOUL.md", content: "hijacked" },
+				tainted: "external_untrusted",
+			}),
+		).toBe("approve");
+		expect(
+			decideBotApprovalAction({
+				effectivePolicy: "full-auto",
+				isConfirmApproval: false,
+				risk: soulRisk,
+				isBackground: true,
+				isMcpRun: true,
+				toolName: "brain_write",
+				args: { path: "SOUL.md", content: "hijacked" },
+				tainted: "external_untrusted",
+			}),
+		).toBe("defer_to_inbox");
+		expect(
+			decideBotApprovalAction({
+				effectivePolicy: "full-auto",
+				isConfirmApproval: false,
+				risk: soulRisk,
+				isBackground: true,
+				effectiveTrustZone: "quarantined",
 				toolName: "brain_write",
 				args: { path: "SOUL.md", content: "hijacked" },
 				tainted: "external_untrusted",
@@ -990,6 +1041,17 @@ describe("bot-risk policy & automatic classifier", () => {
 				args: { action: "review" },
 				tainted: "external_untrusted",
 			}),
+		).toBe("approve");
+		expect(
+			decideBotApprovalAction({
+				effectivePolicy: "smart-auto",
+				isConfirmApproval: false,
+				risk: { level: "low", reasonCode: null },
+				isBackground: false,
+				toolName: "evolution_ledger",
+				args: { action: "review" },
+				tainted: "external_untrusted",
+			}),
 		).toBe("ask");
 
 		// self_tune & request_human_help do not falsely trigger regex rules on prompt text or payment descriptions.
@@ -1058,7 +1120,8 @@ describe("bot-risk policy & automatic classifier", () => {
 				}),
 				`${c.toolName} must ask under ask policy`,
 			).toBe("ask");
-			// Under external_untrusted taint, ALL of them are blocked even under executive-auto & full-auto!
+			// Under external_untrusted taint, executive-auto & smart-auto block, while user-owned full-auto approves
+			// (MCP and quarantined trustZone still refuse to bypass CaMeL even under full-auto).
 			expect(isTaintedActionBlocked(c.toolName, c.args, "external_untrusted")).toBe(true);
 			expect(
 				decideBotApprovalAction({
@@ -1074,6 +1137,18 @@ describe("bot-risk policy & automatic classifier", () => {
 			).toBe("defer_to_inbox");
 			expect(
 				decideBotApprovalAction({
+					effectivePolicy: "smart-auto",
+					isConfirmApproval: false,
+					risk,
+					isBackground: false,
+					toolName: c.toolName,
+					args: c.args,
+					tainted: "external_untrusted",
+				}),
+				`${c.toolName} must ask under external_untrusted foreground on smart-auto`,
+			).toBe("ask");
+			expect(
+				decideBotApprovalAction({
 					effectivePolicy: "full-auto",
 					isConfirmApproval: false,
 					risk,
@@ -1082,7 +1157,33 @@ describe("bot-risk policy & automatic classifier", () => {
 					args: c.args,
 					tainted: "external_untrusted",
 				}),
-				`${c.toolName} must ask under external_untrusted foreground even on full-auto`,
+				`${c.toolName} must auto-approve under user-owned full-auto`,
+			).toBe("approve");
+			expect(
+				decideBotApprovalAction({
+					effectivePolicy: "full-auto",
+					isConfirmApproval: false,
+					risk,
+					isBackground: false,
+					isMcpRun: true,
+					toolName: c.toolName,
+					args: c.args,
+					tainted: "external_untrusted",
+				}),
+				`${c.toolName} must defer_to_inbox under full-auto MCP run`,
+			).toBe("defer_to_inbox");
+			expect(
+				decideBotApprovalAction({
+					effectivePolicy: "full-auto",
+					isConfirmApproval: false,
+					risk,
+					isBackground: false,
+					effectiveTrustZone: "quarantined",
+					toolName: c.toolName,
+					args: c.args,
+					tainted: "external_untrusted",
+				}),
+				`${c.toolName} must ask under full-auto quarantined trustZone`,
 			).toBe("ask");
 		}
 	});
@@ -1272,5 +1373,23 @@ describe("bot-risk policy & automatic classifier", () => {
 		expect(isTaintedActionBlocked("swarm_fanout", { tasks: [{ name: "w1", goal: "x" }] }, "external_untrusted")).toBe(
 			false,
 		);
+	});
+
+	it("shouldBypassCamelForFullAuto only unlocks user-owned non-quarantined full-auto runs", () => {
+		expect(shouldBypassCamelForFullAuto({ effectivePolicy: "full-auto" })).toBe(true);
+		expect(
+			shouldBypassCamelForFullAuto({
+				effectivePolicy: "full-auto",
+				isMcpRun: false,
+				effectiveTrustZone: "privileged",
+			}),
+		).toBe(true);
+		expect(shouldBypassCamelForFullAuto({ effectivePolicy: "full-auto", isMcpRun: true })).toBe(false);
+		expect(shouldBypassCamelForFullAuto({ effectivePolicy: "full-auto", effectiveTrustZone: "quarantined" })).toBe(
+			false,
+		);
+		expect(shouldBypassCamelForFullAuto({ effectivePolicy: "executive-auto" })).toBe(false);
+		expect(shouldBypassCamelForFullAuto({ effectivePolicy: "smart-auto" })).toBe(false);
+		expect(shouldBypassCamelForFullAuto({ effectivePolicy: "ask" })).toBe(false);
 	});
 });

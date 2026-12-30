@@ -2494,7 +2494,7 @@ describe("Sim R7 — Remote Bot-Host Diffusion-Audit Hardening Regressions", () 
 				retryBaseDelayMs: 5,
 			});
 			store.updateExecutiveSettings({ deferExternalWritesToInbox: true });
-			const bot = store.createBot({ name: "TaintHealBot", approvalMode: "full-auto" });
+			const bot = store.createBot({ name: "TaintHealBot", approvalMode: "executive-auto" });
 			let attempt = 0;
 
 			supervisor.onPrompt = ({ promptId, emit, toolResults }) => {
@@ -2561,7 +2561,7 @@ describe("Sim R7 — Remote Bot-Host Diffusion-Audit Hardening Regressions", () 
 				phoenixMaxResurrections: 2,
 			});
 			store.updateExecutiveSettings({ deferExternalWritesToInbox: true });
-			const bot = store.createBot({ name: "TaintPhoenixBot", approvalMode: "full-auto" });
+			const bot = store.createBot({ name: "TaintPhoenixBot", approvalMode: "executive-auto" });
 			let promptCount = 0;
 
 			supervisor.onPrompt = ({ promptId, emit, toolResults }) => {

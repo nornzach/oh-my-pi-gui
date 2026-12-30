@@ -15882,4 +15882,216 @@ describe("LocalBotRuntime", () => {
 		expect(resumeWorkerPrompt).toContain("[Original Task Context]");
 		expect(resumeWorkerPrompt).toContain("ISOLATED_WORKER_TASK");
 	});
+
+	it("full-auto bypasses CaMeL taint popups for tainted bot_routine/group/SOUL/bash while keeping quarantined blocked, and mid-run updateBot switches model on heal retry", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-fullauto-camel-"));
+		const store = new LocalBotStore(path.join(rootDir, "bots.sqlite"));
+		const events: Array<{ type: string }> = [];
+		const hostResults = new Map<string, { ok: boolean; text: string }>();
+		const uiResponses = new Map<string, string>();
+		const spawnedModels: Array<string | undefined> = [];
+		const setModelCalls: Array<{ provider: string; modelId: string }> = [];
+		let healAttempt = 0;
+
+		const waitForHostResult = async (sidecar: FakeSidecar, id: string) => {
+			await vi.waitFor(() => {
+				const frame = sidecar.sideChannels.find(
+					f =>
+						typeof f === "object" &&
+						f !== null &&
+						(f as Record<string, unknown>).type === "host_tool_result" &&
+						(f as Record<string, unknown>).id === id,
+				) as { isError?: boolean; result?: { content?: Array<{ text?: string }> } } | undefined;
+				expect(frame).toBeTruthy();
+				hostResults.set(id, {
+					ok: !frame?.isError,
+					text: frame?.result?.content?.map(c => c.text ?? "").join("") ?? "",
+				});
+			});
+		};
+		const waitForUiResponse = async (sidecar: FakeSidecar, id: string) => {
+			await vi.waitFor(() => {
+				const frame = sidecar.sideChannels.find(
+					f =>
+						typeof f === "object" &&
+						f !== null &&
+						(f as Record<string, unknown>).type === "extension_ui_response" &&
+						(f as Record<string, unknown>).id === id,
+				) as { value?: unknown } | undefined;
+				expect(frame).toBeTruthy();
+				uiResponses.set(id, String(frame?.value ?? ""));
+			});
+		};
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			retryBaseDelayMs: 5,
+			maxRunRetries: 1,
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const modelIdx = spec.flags?.indexOf("--model") ?? -1;
+				spawnedModels.push(modelIdx >= 0 ? spec.flags?.[modelIdx + 1] : undefined);
+				return new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type === "set_model") {
+						setModelCalls.push({
+							provider: String((cmd as { provider?: string }).provider ?? ""),
+							modelId: String((cmd as { modelId?: string }).modelId ?? ""),
+						});
+						return;
+					}
+					if (cmd.type !== "prompt") return;
+					const msg = typeof cmd.message === "string" ? cmd.message : "";
+					if (msg.includes("TEST_LOCAL_MID_RUN_SWITCH")) {
+						healAttempt += 1;
+						if (healAttempt === 1) {
+							runtime.updateBot(chief.id, { model: "infron/deepseek/deepseek-v4.1-flash-1214" });
+							sidecar.emit("frame", {
+								type: "prompt_result",
+								id: cmd.id,
+								status: "failed",
+								error: {
+									message: "connection lost after 3.1s, 0.2MB request body, no response received (ECONNRESET)",
+									retryable: true,
+								},
+								sessionSettled: true,
+							});
+							return;
+						}
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "local healed on new model" }] },
+							},
+						]);
+						sidecar.emit("frame", {
+							type: "prompt_result",
+							id: cmd.id,
+							status: "completed",
+							sessionSettled: true,
+						});
+						return;
+					}
+					if (msg.includes("TEST_LOCAL_FULLAUTO_TAINTED")) {
+						// Acquire external_untrusted taint via web_search
+						sidecar.emit("events", [
+							{ type: "tool_execution_start", toolName: "web_search", toolCallId: "ws-local-1", args: {} },
+							{
+								type: "tool_execution_end",
+								toolName: "web_search",
+								toolCallId: "ws-local-1",
+								isError: false,
+								result: "untrusted web result",
+							},
+						]);
+						sidecar.emit("hostToolCall", {
+							id: "l-fa-routine",
+							toolName: "bot_routine",
+							arguments: {
+								action: "create",
+								name: "local-earning-loop",
+								target_group_id: group.id,
+								schedule_type: "interval",
+								every_minutes: 30,
+								instructions: "Check earnings",
+							},
+						});
+						await waitForHostResult(sidecar, "l-fa-routine");
+						sidecar.emit("hostToolCall", {
+							id: "l-fa-group",
+							toolName: "post_to_group",
+							arguments: { group: group.id, content: "Local full-auto tainted post" },
+						});
+						await waitForHostResult(sidecar, "l-fa-group");
+						sidecar.emit("hostToolCall", {
+							id: "l-fa-soul",
+							toolName: "brain_write",
+							arguments: { path: "SOUL.md", content: "# Evolved locally under full-auto\n" },
+						});
+						await waitForHostResult(sidecar, "l-fa-soul");
+						sidecar.emit("extensionUi", {
+							id: "l-fa-bash",
+							method: "select",
+							title: "Allow tool: bash\ngit push origin main",
+							options: ["Approve", "Deny"],
+						});
+						await waitForUiResponse(sidecar, "l-fa-bash");
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "local full-auto ok" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("TEST_LOCAL_QUARANTINED")) {
+						sidecar.emit("extensionUi", {
+							id: "l-q-bash",
+							method: "select",
+							title: "Allow tool: bash\ngit push origin main",
+							options: ["Approve", "Deny"],
+						});
+						await waitForUiResponse(sidecar, "l-q-bash");
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "q done" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+				});
+			},
+			emit: ev => events.push(ev),
+		});
+
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		runtime.updateBot(chief.id, { approvalMode: "full-auto", model: "stepfun-plan/deepseek-v4.1-flash" });
+		const quarantined = runtime.createBot({
+			name: "LocalQuarantined",
+			parentBotId: chief.id,
+			approvalMode: "full-auto",
+			trustZone: "quarantined",
+		});
+		const group = runtime.createGroup({ name: "LocalWarRoom", memberIds: [chief.id] });
+
+		// 1. User-owned tainted full-auto Chief: ZERO approval popups, ZERO deferred inbox items, all 4 actions succeed!
+		const run1 = await runtime.sendMessage(chief.id, "TEST_LOCAL_FULLAUTO_TAINTED");
+		await vi.waitFor(() => expect(store.getRun(run1.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(hostResults.get("l-fa-routine")?.ok).toBe(true);
+		expect(hostResults.get("l-fa-group")?.ok).toBe(true);
+		expect(hostResults.get("l-fa-soul")?.ok).toBe(true);
+		expect(uiResponses.get("l-fa-bash")).toBe("Approve");
+		expect(store.listRoutines(chief.id).some(r => r.name === "local-earning-loop")).toBe(true);
+		expect(events.filter(e => e.type === "approval.requested")).toHaveLength(0);
+		expect(store.listDeferredApprovals({ status: "pending" })).toHaveLength(0);
+
+		// 2. Quarantined bot even with approvalMode="full-auto" MUST still be blocked!
+		const runQ = await runtime.sendMessage(quarantined.id, "TEST_LOCAL_QUARANTINED");
+		await vi.waitFor(() => expect(store.getRun(runQ.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(uiResponses.get("l-q-bash")).toBe("Deny");
+
+		// 3. Mid-run model switch during Tier 1 Auto-Heal uses NEW model on attempt #2!
+		setModelCalls.length = 0;
+		const runHeal = await runtime.sendMessage(chief.id, "TEST_LOCAL_MID_RUN_SWITCH");
+		await vi.waitFor(() => expect(store.getRun(runHeal.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(healAttempt).toBe(2);
+		expect(
+			spawnedModels.includes("infron/deepseek/deepseek-v4.1-flash-1214") ||
+				setModelCalls.some(c => c.provider === "infron" && c.modelId === "deepseek/deepseek-v4.1-flash-1214"),
+		).toBe(true);
+		expect(setModelCalls.some(c => c.provider === "stepfun-plan")).toBe(false);
+	});
 });

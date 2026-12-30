@@ -1,5 +1,5 @@
 import { redactBotSecretsDeep } from "./bot-core/secrets";
-import type { BotApprovalMode, BotComputerTakeover, BotGlobalApprovalPolicy } from "./bot-protocol";
+import type { BotApprovalMode, BotComputerTakeover, BotGlobalApprovalPolicy, BotTrustZone } from "./bot-protocol";
 
 export const DEFAULT_GLOBAL_APPROVAL_POLICY: BotGlobalApprovalPolicy = "smart-auto";
 
@@ -191,10 +191,31 @@ function isNonEraseMemoryAction(toolName?: string, args?: Record<string, unknown
 }
 
 /**
+ * Whether CaMeL taint gating should be bypassed because the user explicitly
+ * opted into `full-auto` ("自动批准全部操作").
+ *
+ * Hard floors that NEVER bypass CaMeL:
+ * - External MCP runs (`isMcpRun === true`)
+ * - Quarantined trust-zone bots (`effectiveTrustZone === "quarantined"`)
+ */
+export function shouldBypassCamelForFullAuto(options: {
+	effectivePolicy: BotGlobalApprovalPolicy;
+	isMcpRun?: boolean;
+	effectiveTrustZone?: BotTrustZone | null;
+}): boolean {
+	return (
+		options.effectivePolicy === "full-auto" &&
+		options.isMcpRun !== true &&
+		options.effectiveTrustZone !== "quarantined"
+	);
+}
+
+/**
  * Unified approval auto-pass decision shared by both `bot-host` (Docker/Remote)
  * and `local-bot` (Zero-Docker) runtimes.
  * - `ask` NEVER auto-approves, even if `computerTakeover` is `"foreground"` or `"always"`.
- * - `full-auto` auto-approves all requests unless blocked by a CaMeL tainted capability gate.
+ * - `full-auto` auto-approves all user-owned requests (including CaMeL-tainted ones) with zero
+ *   approval popups; external MCP runs (`isMcpRun`) and `quarantined` trust-zone bots NEVER bypass CaMeL.
  * - `executive-auto` auto-approves ALL low/medium risk actions (foreground & background) AND
  *   non-catastrophic high actions inside the workspace/worktree (such as non-erase `omp_memory`
  *   edits), only pausing/deferring genuinely catastrophic or irreversible actions (`rm -rf /`,
@@ -207,12 +228,24 @@ export function shouldAutoApproveBotAction(input: {
 	isConfirmApproval: boolean;
 	risk: BotActionRiskAssessment;
 	computerTakeover?: BotComputerTakeover | null;
+	isMcpRun?: boolean;
+	effectiveTrustZone?: BotTrustZone | null;
 	toolName?: string;
 	args?: Record<string, unknown>;
 	tainted?: boolean | BotTaintLevel;
 	insideWorkspace?: boolean;
 	workDir?: string | null;
 }): boolean {
+	if (input.effectivePolicy === "ask") return false;
+	if (
+		shouldBypassCamelForFullAuto({
+			effectivePolicy: input.effectivePolicy,
+			isMcpRun: input.isMcpRun,
+			effectiveTrustZone: input.effectiveTrustZone,
+		})
+	) {
+		return true;
+	}
 	const taintLevel = normalizeTaintLevel(input.tainted);
 	if (taintLevel === "external_untrusted" && input.risk.reasonCode === "soul_modification") {
 		return false;
@@ -224,8 +257,7 @@ export function shouldAutoApproveBotAction(input: {
 	) {
 		return false;
 	}
-	if (input.effectivePolicy === "ask") return false;
-	if (input.effectivePolicy === "full-auto") return true;
+	if (input.effectivePolicy === "full-auto" && input.effectiveTrustZone !== "quarantined") return true;
 	if (input.isConfirmApproval && (input.computerTakeover === "foreground" || input.computerTakeover === "always")) {
 		return true;
 	}
@@ -270,6 +302,8 @@ export interface BotApprovalDecisionInput {
 	isBackground?: boolean;
 	/** True when the run was initiated via an external MCP grant (M10); never blocks on inline `"ask"`. */
 	isMcpRun?: boolean;
+	/** Active CaMeL trust zone for this run; `"quarantined"` never bypasses CaMeL even under `full-auto`. */
+	effectiveTrustZone?: BotTrustZone | null;
 	toolName?: string;
 	args?: Record<string, unknown>;
 	tainted?: boolean | BotTaintLevel;
@@ -417,6 +451,15 @@ export function decideBotApprovalAction(input: BotApprovalDecisionInput): BotApp
 
 	if (isMcpRun && input.toolName && isMcpForbiddenHostToolCall(input.toolName, input.args ?? {}) !== null) {
 		return "defer_to_inbox";
+	}
+	if (
+		shouldBypassCamelForFullAuto({
+			effectivePolicy: input.effectivePolicy,
+			isMcpRun,
+			effectiveTrustZone: input.effectiveTrustZone,
+		})
+	) {
+		return "approve";
 	}
 	if (taintLevel === "external_untrusted" && input.risk.reasonCode === "soul_modification") {
 		return nonApproveDecision;
