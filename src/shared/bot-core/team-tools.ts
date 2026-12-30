@@ -14,6 +14,7 @@ import {
 	type CompanionNodeInfo,
 	type UpdateBotInput,
 } from "../bot-protocol";
+import { normalizeFallbackModels } from "../bot-retry";
 import {
 	DEFAULT_GLOBAL_APPROVAL_POLICY,
 	isReadOnlyBotLabArgs,
@@ -383,6 +384,7 @@ export interface ParsedCreateBotToolArgs {
 	role?: string;
 	instructions: string;
 	model: string;
+	fallbackModels?: string[];
 	avatarShape?: string;
 	avatarColor?: string;
 	approvalMode: BotApprovalMode;
@@ -393,6 +395,24 @@ export interface ParsedCreateBotToolArgs {
 	containerProfile: "desktop" | "headless";
 	requiresApproval: boolean;
 	escalationReasons: string[];
+}
+
+function parseFallbackModelsToolArg(raw: unknown, primaryModel: string): string[] | undefined {
+	if (raw === undefined) return undefined;
+	if (raw === null) return [];
+	if (!Array.isArray(raw)) {
+		throw new Error("fallbackModels must be an array of model ID strings.");
+	}
+	for (const entry of raw) {
+		if (typeof entry !== "string") {
+			throw new Error("fallbackModels entries must be strings.");
+		}
+		const trimmed = entry.trim();
+		if (trimmed.length > MAX_BOT_MODEL_CHARS || /[\r\n]/.test(entry)) {
+			throw new Error(`fallbackModels entries must be single-line strings up to ${MAX_BOT_MODEL_CHARS} characters.`);
+		}
+	}
+	return normalizeFallbackModels(raw, primaryModel);
 }
 
 /**
@@ -441,6 +461,7 @@ export function parseCreateBotToolArgs(
 		}
 		model = trimmedModel;
 	}
+	const fallbackModels = parseFallbackModelsToolArg(args.fallbackModels, model);
 
 	const actorEffective = resolveEffectiveApprovalMode(actor.approvalMode, workspaceDefault);
 	const actorHasExplicitFullAuto = actor.approvalMode === "full-auto";
@@ -503,6 +524,7 @@ export function parseCreateBotToolArgs(
 		role,
 		instructions,
 		model,
+		...(fallbackModels !== undefined ? { fallbackModels } : {}),
 		avatarShape,
 		avatarColor,
 		approvalMode,
@@ -599,6 +621,21 @@ export function parseBotConfigToolArgs(
 		if (next !== (target.model ?? "")) {
 			patch.model = next;
 			changes.push({ field: "Model", before: target.model || "default", after: next || "default" });
+		}
+	}
+	const nextFallbackModels = parseFallbackModelsToolArg(args.fallbackModels, patch.model ?? target.model ?? "");
+	if (nextFallbackModels !== undefined) {
+		const currentFallbacks = normalizeFallbackModels(target.fallbackModels, target.model ?? "");
+		const fallbacksChanged =
+			nextFallbackModels.length !== currentFallbacks.length ||
+			nextFallbackModels.some((entry, idx) => entry !== currentFallbacks[idx]);
+		if (fallbacksChanged) {
+			patch.fallbackModels = nextFallbackModels;
+			changes.push({
+				field: "Fallback Models",
+				before: currentFallbacks.length > 0 ? currentFallbacks.join(", ") : "none",
+				after: nextFallbackModels.length > 0 ? nextFallbackModels.join(", ") : "none",
+			});
 		}
 	}
 	const nextShape = validateAvatarShape(args.avatarShape);
@@ -2308,6 +2345,12 @@ export function botHostToolDefinitions(
 					role: { type: "string", description: "Short role label (max 48 chars)." },
 					instructions: { type: "string", description: "Updated role instructions / system behavior." },
 					model: { type: "string", description: "Model ID (provider/model) or empty string for default." },
+					fallbackModels: {
+						type: "array",
+						items: { type: "string" },
+						description:
+							"Ordered backup model IDs used automatically if the primary model fails, times out, or hits provider errors.",
+					},
 					avatarShape: {
 						type: "string",
 						enum: [...BOT_AVATAR_SHAPE_IDS],
@@ -2569,6 +2612,12 @@ export function botHostToolDefinitions(
 					role: { type: "string", description: "Short role label, max 48 chars." },
 					instructions: { type: "string" },
 					model: { type: "string" },
+					fallbackModels: {
+						type: "array",
+						items: { type: "string" },
+						description:
+							"Ordered backup model IDs used automatically if the primary model fails, times out, or hits provider errors.",
+					},
 					avatarShape: { type: "string" },
 					avatarColor: { type: "string" },
 					ephemeral: {
@@ -2774,6 +2823,12 @@ export function botHostToolDefinitions(
 					role: { type: "string" },
 					instructions: { type: "string" },
 					model: { type: "string" },
+					fallbackModels: {
+						type: "array",
+						items: { type: "string" },
+						description:
+							"Ordered backup model IDs used automatically if the primary model fails, times out, or hits provider errors.",
+					},
 					avatarShape: { type: "string", enum: [...BOT_AVATAR_SHAPE_IDS] },
 					avatarColor: { type: "string" },
 					trustZone: { type: "string", enum: ["privileged", "quarantined"] },

@@ -516,6 +516,7 @@ export interface CreateBotPayload {
 	role?: string;
 	instructions?: string;
 	model?: string;
+	fallbackModels?: string[];
 	approvalMode?: BotProfile["approvalMode"];
 	workDir?: string | null;
 	actMode?: BotActMode;
@@ -6648,7 +6649,11 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						if (removedAny) nextToolSteps = pruned;
 					}
 					const isSilentFailureRun = isSilentBackgroundFailureRun(event.run, state.routines);
-					if (event.run.state === "succeeded" && !isSilentFailureRun && runTargetKey in state.failedAttention) {
+					if (
+						((event.run.state === "succeeded" && !isSilentFailureRun) ||
+							((event.run.state === "running" || event.run.state === "queued") && !isSilentBgRun)) &&
+						runTargetKey in state.failedAttention
+					) {
 						nextFailedAttention = { ...state.failedAttention };
 						delete nextFailedAttention[runTargetKey];
 					} else if (event.run.state === "failed" && prevRun?.state !== "failed" && !isSilentFailureRun) {
@@ -10609,6 +10614,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					role: payload.role,
 					instructions: payload.instructions ?? "",
 					model: payload.model ?? "",
+					...(payload.fallbackModels !== undefined ? { fallbackModels: payload.fallbackModels } : {}),
 					approvalMode: payload.approvalMode,
 					workDir: payload.workDir,
 					actMode: payload.actMode,

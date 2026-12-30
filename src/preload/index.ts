@@ -36,6 +36,7 @@ import type {
 	IpcFsEditResult,
 	IpcFsExplorePayload,
 	IpcFsListResult,
+	IpcFsOpenAudioResult,
 	IpcFsOpenVideoResult,
 	IpcFsReadImageResult,
 	IpcFsReadPlanPayload,
@@ -787,6 +788,9 @@ const api: OmpApi = {
 		openVideo: (path: string, tabId?: string) =>
 			ipcRenderer.invoke(IPC_COMMANDS.FS_OPEN_VIDEO, { path, tabId }) as Promise<IpcFsOpenVideoResult>,
 		releaseVideo: (url: string) => ipcRenderer.invoke(IPC_COMMANDS.FS_RELEASE_VIDEO, url) as Promise<void>,
+		openAudio: (path: string, tabId?: string) =>
+			ipcRenderer.invoke(IPC_COMMANDS.FS_OPEN_AUDIO, { path, tabId }) as Promise<IpcFsOpenAudioResult>,
+		releaseAudio: (url: string) => ipcRenderer.invoke(IPC_COMMANDS.FS_RELEASE_AUDIO, url) as Promise<void>,
 		documentPreview: (path: string, thumbnail: boolean, tabId?: string) =>
 			ipcRenderer.invoke(IPC_COMMANDS.FS_DOCUMENT_PREVIEW, {
 				path,

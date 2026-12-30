@@ -292,7 +292,7 @@ export async function buildLocalMigrationBundle(
 			const wsDir = getWorkspaceDir(b);
 			const includeSourceWs =
 				!options?.managedWorkRoot || (await isInsideManagedRoot(wsDir, options.managedWorkRoot));
-			return {
+			const record: BotMigrationBotRecord & { fallbackModels?: string[] } = {
 				sourceBotId: b.id,
 				...(includeSourceWs ? { sourceWorkspaceDir: path.resolve(wsDir) } : {}),
 				name: b.name,
@@ -302,6 +302,7 @@ export async function buildLocalMigrationBundle(
 				...(b.avatarColor ? { avatarColor: b.avatarColor } : {}),
 				instructions: b.instructions,
 				model: b.model,
+				...(b.fallbackModels && b.fallbackModels.length > 0 ? { fallbackModels: [...b.fallbackModels] } : {}),
 				isMain: b.isMain,
 				approvalMode: b.approvalMode ?? "inherit",
 				...(b.actMode ? { actMode: b.actMode } : {}),
@@ -316,6 +317,7 @@ export async function buildLocalMigrationBundle(
 				...(b.parentBotId ? { parentBotId: b.parentBotId } : {}),
 				...(b.ephemeral ? { ephemeral: true } : {}),
 			};
+			return record;
 		}),
 	);
 

@@ -1189,13 +1189,10 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 	"astEdit.enabled": { label: "AST Edit", description: "启用 ast_edit 工具进行结构化 AST 重写" },
 	"debug.enabled": { label: "Debug", description: "启用 debug 工具进行基于 DAP 的调试" },
 	"launch.enabled": { label: "Launch", description: "启用 launch 工具以监管共享的长期项目进程" },
-	"speechgen.enabled": {
-		label: "语音生成",
-		description: "启用 tts 工具进行端侧（Kokoro）或 xAI Grok Voice 语音文件合成",
-	},
-	"generate_image.enabled": {
-		label: "生成图片",
-		description: "启用 generate_image 工具（文生图与图片编辑）。tools.xdev 开启时以 xd:// 设备形式暴露。",
+	"media.enabled": {
+		label: "媒体",
+		description:
+			"在 eval 中启用媒体能力：图像、语音合成与转录、音频、视频、3D 网格及托管任务。可用操作取决于本地模型和提供商登录状态",
 	},
 	"computer.enabled": { label: "桌面控制", description: "启用原生桌面截图与输入，用于 OpenAI computer use" },
 	"computer.backend": { label: "桌面控制后端", description: "选择自动或显式指定平台原生的桌面捕获与输入" },
@@ -1472,7 +1469,7 @@ export const ZH_SETTINGS: Record<string, { label: string; description?: string }
 	"tts.localVoice": { label: "本地 TTS 音色", description: "本地 TTS 后端使用的 Kokoro 音色（美式/英式，女声/男声）" },
 	"tts.localSpeed": {
 		label: "本地 TTS 语速",
-		description: "本地 TTS 后端（tts 工具、omp say）的语速。1 = 正常；限制在 0.5–2.5",
+		description: "本地 TTS 后端（media.speech.speak、omp say）的语速。1 = 正常；限制在 0.8–1.3",
 	},
 	"speech.enabled": { label: "语音朗读", description: "助手输出在流式到达时通过扬声器朗读出来" },
 	"speech.mode": {

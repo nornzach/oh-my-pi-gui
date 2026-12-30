@@ -122,6 +122,7 @@ import {
 	type UpdateBotMemoryInput,
 	type UpdateGroupInput,
 } from "../../shared/bot-protocol";
+import { normalizeFallbackModels } from "../../shared/bot-retry";
 import { DEFAULT_GLOBAL_APPROVAL_POLICY } from "../../shared/bot-risk";
 import { nextFireAfter } from "../../shared/schedule";
 import type { TaskSchedule } from "../../shared/scheduler-types";
@@ -139,6 +140,7 @@ interface BotRow {
 	avatar_color: string | null;
 	instructions: string;
 	model: string;
+	fallback_models_json?: string | null;
 	engine: BotProfile["engine"];
 	status: BotProfile["status"];
 	section: string | null;
@@ -654,8 +656,20 @@ const fileWatchFromRow = (row: FileWatchRow): BotFileWatch => ({
 
 const MAX_PENDING_CHECK_BACKS_PER_BOT = 50;
 
+function parseFallbackModelsJson(raw: string | null | undefined, primaryModel?: string | null): string[] | undefined {
+	if (!raw) return undefined;
+	try {
+		const parsed = JSON.parse(raw);
+		const normalized = normalizeFallbackModels(parsed, primaryModel);
+		return normalized.length > 0 ? normalized : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 const botFromRow = (row: BotRow): BotProfile => {
 	const quietHours = parseQuietHoursJson(row.quiet_hours_json);
+	const fallbackModels = parseFallbackModelsJson(row.fallback_models_json, row.model);
 	const trustZone: BotTrustZone | undefined =
 		row.trust_zone === "quarantined" || row.trust_zone === "privileged" ? row.trust_zone : undefined;
 	const autonomyTrack: BotAutonomyTrack | undefined =
@@ -670,6 +684,7 @@ const botFromRow = (row: BotRow): BotProfile => {
 		avatarColor: row.avatar_color ?? undefined,
 		instructions: row.instructions,
 		model: row.model,
+		...(fallbackModels ? { fallbackModels } : {}),
 		engine: row.engine,
 		status: row.status,
 		section: row.section,
@@ -1471,6 +1486,7 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 		this.#ensureColumn("bots", "autonomy_track", "TEXT");
 		this.#ensureColumn("bots", "parent_bot_id", "TEXT");
 		this.#ensureColumn("bots", "ephemeral", "INTEGER NOT NULL DEFAULT 0");
+		this.#ensureColumn("bots", "fallback_models_json", "TEXT");
 		this.#ensureColumn("runs", "group_id", "TEXT");
 		this.#ensureColumn("runs", "source", "TEXT");
 		this.#ensureColumn("runs", "model", "TEXT");
@@ -2354,6 +2370,8 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 		const parentBotId =
 			typeof input.parentBotId === "string" && input.parentBotId.trim() ? input.parentBotId.trim() : null;
 		const ephemeral = input.ephemeral === true;
+		const model = input.model?.trim() ?? "";
+		const fallbackModels = normalizeFallbackModels(input.fallbackModels, model);
 		const bot: BotProfile = {
 			id: randomUUID(),
 			name,
@@ -2363,7 +2381,8 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 			avatarShape: input.avatarShape?.trim() || undefined,
 			avatarColor: input.avatarColor?.trim() || undefined,
 			instructions: input.instructions?.trim() ?? "",
-			model: input.model?.trim() ?? "",
+			model,
+			...(fallbackModels.length > 0 ? { fallbackModels } : {}),
 			engine: input.engine ?? "omp",
 			status: "ready",
 			section: input.section ?? null,
@@ -2399,12 +2418,12 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 			.prepare(
 				`INSERT INTO bots(
 					id, name, avatar, role, is_main, avatar_shape, avatar_color,
-					instructions, model, engine, status, section, pinned, approval_mode, work_dir,
+					instructions, model, fallback_models_json, engine, status, section, pinned, approval_mode, work_dir,
 					act_mode, computer_enabled, computer_takeover, cross_instance, approval_timeout_sec,
 					daily_budget_usd, max_run_cost_usd, trust_zone, quiet_hours_json, autonomy_track,
 					parent_bot_id, ephemeral,
 					created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				bot.id,
@@ -2416,6 +2435,7 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 				bot.avatarColor ?? null,
 				bot.instructions,
 				bot.model,
+				fallbackModels.length > 0 ? JSON.stringify(fallbackModels) : null,
 				bot.engine,
 				bot.status,
 				bot.section ?? null,
@@ -2470,6 +2490,11 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 					: null
 				: (current.parentBotId ?? null);
 		const nextEphemeral = patch.ephemeral !== undefined ? Boolean(patch.ephemeral) : Boolean(current.ephemeral);
+		const nextModel = patch.model !== undefined ? patch.model.trim() : current.model;
+		const nextFallbackModels = normalizeFallbackModels(
+			patch.fallbackModels !== undefined ? patch.fallbackModels : current.fallbackModels,
+			nextModel,
+		);
 		const next: BotProfile = {
 			...current,
 			...patch,
@@ -2477,7 +2502,7 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 			role: patch.role !== undefined ? patch.role.trim().slice(0, 48) || undefined : current.role,
 			avatar: patch.avatar !== undefined ? patch.avatar.trim() || initials(nextName) : current.avatar,
 			instructions: patch.instructions !== undefined ? patch.instructions.trim() : current.instructions,
-			model: patch.model !== undefined ? patch.model.trim() : current.model,
+			model: nextModel,
 			approvalMode: patch.approvalMode ?? current.approvalMode ?? "inherit",
 			actMode: patch.actMode ?? current.actMode ?? "auto",
 			computerEnabled:
@@ -2517,11 +2542,16 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 		} else {
 			delete next.ephemeral;
 		}
+		if (nextFallbackModels.length > 0) {
+			next.fallbackModels = nextFallbackModels;
+		} else {
+			delete next.fallbackModels;
+		}
 		this.#db
 			.prepare(
 				`UPDATE bots SET
 					name = ?, avatar = ?, role = ?, avatar_shape = ?, avatar_color = ?,
-					instructions = ?, model = ?, section = ?, pinned = ?, approval_mode = ?, work_dir = ?,
+					instructions = ?, model = ?, fallback_models_json = ?, section = ?, pinned = ?, approval_mode = ?, work_dir = ?,
 					act_mode = ?, computer_enabled = ?, computer_takeover = ?, cross_instance = ?, approval_timeout_sec = ?,
 					daily_budget_usd = ?, max_run_cost_usd = ?, trust_zone = ?, quiet_hours_json = ?, autonomy_track = ?,
 					parent_bot_id = ?, ephemeral = ?,
@@ -2536,6 +2566,7 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 				next.avatarColor ?? null,
 				next.instructions,
 				next.model,
+				nextFallbackModels.length > 0 ? JSON.stringify(nextFallbackModels) : null,
 				next.section ?? null,
 				next.pinned ? 1 : 0,
 				next.approvalMode ?? "inherit",

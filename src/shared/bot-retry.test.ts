@@ -9,17 +9,33 @@ import {
 	botRunErrorFromFrame,
 	buildDelegationFailureNoticePrompt,
 	buildMidRunContinuationPrompt,
+	buildPhoenixResurrectionPrompt,
+	buildSessionHealPrompt,
 	cancellableSleep,
 	DEFAULT_BOT_RUN_STALL_TIMEOUT_MS,
 	DEFAULT_BOT_RUN_TIMEOUT_MS,
 	DEFAULT_EPHEMERAL_SWARM_TIMEOUT_MS,
 	DEFAULT_MAX_AUTO_RETRY_PAUSE_MS,
+	DEFAULT_MODEL_COOLDOWN_MS,
+	DEFAULT_PRIMARY_MODEL_SENTINEL,
+	isDefaultPrimaryModelKey,
+	isModelFailoverEligibleError,
+	isMultimodalSessionPoisonError,
+	isPhoenixResurrectableError,
 	isRetryableBotRunError,
+	isSessionPoisonError,
 	MAX_DELEGATION_AUTO_RECOVERIES,
+	MAX_FALLBACK_MODELS,
 	MAX_MID_RUN_CONTINUATION_RETRIES,
+	ModelCooldownTracker,
+	normalizeFallbackModels,
+	PHOENIX_DEFAULT_BACKOFF_MS,
+	PHOENIX_MAX_RESURRECTIONS,
 	parseRetryAfterMs,
 	resolveBotRunStallTimeoutMs,
 	resolveBotRunTimeoutMs,
+	resolvePrimaryModelKey,
+	sanitizeMultimodalPlaceholderTokens,
 	summarizeBotRetryReason,
 	wouldCreateWaitCycle,
 } from "./bot-retry";
@@ -347,5 +363,420 @@ describe("bot-retry", () => {
 		expect(noticeWithPartial).toContain("step-1, step-2, step-3, step-4, step-5, step-6, step-7, step-8 (+2 more)");
 		expect(noticeWithPartial).toContain("- Partial output: Draft patch ready:");
 		expect(noticeWithPartial).toContain("…");
+	});
+
+	it("sanitizes multimodal control tokens and bare <image> tags while preserving SVG <image href=.../> elements", () => {
+		expect(sanitizeMultimodalPlaceholderTokens("plain text without tags")).toBe("plain text without tags");
+		expect(
+			sanitizeMultimodalPlaceholderTokens(
+				"Tokens: <|image_pad|> <|vision_start|> <|vision_end|> <|video_pad|> <|video_start|> <|video_end|> <|audio_pad|> <|audio_start|> <|audio_end|> <|image|> <|image_bos|> <|image_eos|> <|image_12|> <|img|> <|img_start|> <|img_end|>",
+			),
+		).toBe(
+			"Tokens: <｜image_pad｜> <｜vision_start｜> <｜vision_end｜> <｜video_pad｜> <｜video_start｜> <｜video_end｜> <｜audio_pad｜> <｜audio_start｜> <｜audio_end｜> <｜image｜> <｜image_bos｜> <｜image_eos｜> <｜image_12｜> <｜img｜> <｜img_start｜> <｜img_end｜>",
+		);
+		expect(sanitizeMultimodalPlaceholderTokens("Bare <image> and </image> and <IMAGE>")).toBe(
+			"Bare [image] and [/image] and [image]",
+		);
+		const svg = '<svg><image href="a.png" width="64" height="64"/><image xlink:href="b.png" /></svg>';
+		expect(sanitizeMultimodalPlaceholderTokens(svg)).toBe(svg);
+		expect(sanitizeMultimodalPlaceholderTokens("Keep <|endoftext|> untouched")).toBe("Keep <|endoftext|> untouched");
+	});
+
+	it("classifies multimodal, tool-pairing, role-order, context-overflow, and thinking-signature session poison errors while excluding auth/billing/cancel/not-found", () => {
+		const multimodalErrors = [
+			new Error("400 Prompt has 3 image placeholders but 2 image inputs were provided (type=BadRequestError)"),
+			new Error("400 Number of image tokens does not match number of image features"),
+			new Error("400 media placeholder mismatch with media inputs"),
+			new Error("400 invalid_image_url: failed to download"),
+			new Error("400 Could not process image"),
+			new Error("400 Failed to decode image payload"),
+			new Error("400 corrupted image data"),
+			new Error("400 invalid base64 image"),
+			new Error("400 Too many images in request"),
+			new Error("400 image exceeds maximum allowed dimensions"),
+		];
+		for (const err of multimodalErrors) {
+			expect(isMultimodalSessionPoisonError(err), err.message).toBe(true);
+			expect(isSessionPoisonError(err), err.message).toBe(true);
+		}
+
+		const nonMultimodalPoisonErrors = [
+			new Error(
+				"400 An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'.",
+			),
+			new Error("400 messages with role 'tool' must be a response to a preceding message with 'tool_calls'."),
+			new Error("400 messages.4.content.0: unexpected `tool_use_id` found in `tool_result` blocks"),
+			new Error("400 Each `tool_use` block must have a corresponding `tool_result` block in the next message."),
+			new Error("400 `tool_use` ids were found without `tool_result` blocks immediately after: toolu_123"),
+			new Error("400 orphaned tool call detected"),
+			new Error("400 Conversation roles must alternate user/assistant/user/assistant"),
+			new Error("400 Invalid message order: consecutive user messages"),
+			new Error("400 Bad Request: context_length_exceeded"),
+			new Error("400 This model's maximum context length is 128000 tokens"),
+			new Error("400 prompt is too long: 210000 tokens > 200000 maximum"),
+			new Error("400 Input is too long for this model"),
+			new Error("400 Request exceeds the model's context window"),
+			new Error("400 Invalid thinking signature in assistant turn"),
+			new Error("400 thinking block is malformed"),
+			new Error("400 redacted_thinking block cannot be modified"),
+			new Error("413 Payload Too Large"),
+			new Error("HTTP 413 Request Entity Too Large"),
+			new Error("connection lost after 2.7s, 0.6MB request body, no response received (ECONNRESET)"),
+		];
+		for (const err of nonMultimodalPoisonErrors) {
+			expect(isMultimodalSessionPoisonError(err), err.message).toBe(false);
+			expect(isSessionPoisonError(err), err.message).toBe(true);
+		}
+
+		const nonPoisonErrors = [
+			new Error("Run cancelled."),
+			new Error("Cancelled by user"),
+			new Error("401 Unauthorized: invalid_api_key"),
+			new Error("402 Payment Required: insufficient_quota"),
+			new Error("403 Forbidden: billing disabled"),
+			new Error("404 model_not_found"),
+			new Error("404 The requested model was not found"),
+			new Error("400 credit balance is too low"),
+			new Error("400 content_policy violation"),
+			new Error("Daily cost cap reached"),
+			new Error("Bot computer is not enabled"),
+			new Error("You are currently controlling this bot's computer."),
+			new BotRunError("Prompt has 3 image placeholders but 2 image inputs were provided", { httpStatus: 403 }),
+			new BotRunError("context_length_exceeded", { httpStatus: 401 }),
+			new Error("HTTP 429 Too Many Requests"),
+			new Error("503 Service Unavailable"),
+			new Error("socket hang up"),
+			"",
+		];
+		for (const err of nonPoisonErrors) {
+			expect(isSessionPoisonError(err), String(err)).toBe(false);
+		}
+	});
+
+	it("builds a sanitized, bounded session-heal prompt preserving the most recent turns and optional recovery notes", () => {
+		const healed = buildSessionHealPrompt({
+			reason: "400 Prompt has 3 <|image_pad|> placeholders but 2 image inputs were provided",
+			originalPrompt: "Inspect <image> and <|vision_start|> screenshot at /workspace/shot.png",
+			recentHistory: [
+				{ role: "user", speaker: "Alice", content: `Oldest turn ${"a".repeat(120)}` },
+				{ role: "assistant", content: "Middle turn mentioning <|image_pad|> and <image>" },
+				{ role: "user", speaker: "Alice", content: "Latest turn with <|video_pad|>" },
+			],
+			completedToolSteps: ["read /workspace/shot.png (<|image_pad|>)", "bash ls -la"],
+			droppedInlineImages: true,
+			maxHistoryChars: 130,
+		});
+
+		expect(healed).toContain("[Session Context Auto-Recovered]");
+		expect(healed).toMatch(/do not mention this technical recovery to the user/i);
+		expect(healed).toContain("400 Prompt has 3 <｜image_pad｜> placeholders but 2 image inputs were provided");
+		expect(healed).toContain("staged attachment paths in the workspace remain available on disk");
+
+		// Bounded to maxHistoryChars keeping most recent turns, dropping oldest turn
+		expect(healed).toContain("<recent-conversation>");
+		expect(healed).toContain("</recent-conversation>");
+		expect(healed).not.toContain("Oldest turn");
+		expect(healed).toContain("[assistant]: Middle turn mentioning <｜image_pad｜> and [image]");
+		expect(healed).toContain("[user · Alice]: Latest turn with <｜video_pad｜>");
+
+		// Completed tool steps sanitized
+		expect(healed).toContain("[Completed Tool Steps Before Recovery]");
+		expect(healed).toContain("- read /workspace/shot.png (<｜image_pad｜>)");
+		expect(healed).toContain("- bash ls -la");
+
+		// Current request sanitized and preserved
+		expect(healed).toContain("[Current Request]");
+		expect(healed).toContain("Inspect [image] and <｜vision_start｜> screenshot at /workspace/shot.png");
+
+		// Minimal call omits optional sections cleanly
+		const minimal = buildSessionHealPrompt({
+			reason: "   ",
+			originalPrompt: "Continue the review",
+		});
+		expect(minimal).toContain("[Session Context Auto-Recovered]");
+		expect(minimal).not.toContain("<recent-conversation>");
+		expect(minimal).not.toContain("[Completed Tool Steps Before Recovery]");
+		expect(minimal).not.toContain("Inline images from the failed request");
+		expect(minimal).toContain("[Current Request]\nContinue the review");
+	});
+
+	it("normalizes fallback models by trimming, dropping empties, deduping case-sensitively, excluding primary, and capping at MAX_FALLBACK_MODELS", () => {
+		expect(MAX_FALLBACK_MODELS).toBe(6);
+		expect(normalizeFallbackModels(null, "anthropic/claude-sonnet-4")).toEqual([]);
+		expect(normalizeFallbackModels("openai/gpt-4o", "anthropic/claude-sonnet-4")).toEqual([]);
+		expect(
+			normalizeFallbackModels(
+				[
+					"  anthropic/claude-sonnet-4  ",
+					"",
+					"   ",
+					123,
+					"openai/gpt-4o",
+					" openai/gpt-4o ",
+					"OpenAI/gpt-4o",
+					"google/gemini-2.5-pro",
+					"deepseek/deepseek-r1",
+					"xai/grok-3",
+					"mistral/mistral-large",
+					"meta/llama-4",
+					"cohere/command-a",
+				],
+				"  anthropic/claude-sonnet-4 ",
+			),
+		).toEqual([
+			"openai/gpt-4o",
+			"OpenAI/gpt-4o",
+			"google/gemini-2.5-pro",
+			"deepseek/deepseek-r1",
+			"xai/grok-3",
+			"mistral/mistral-large",
+		]);
+		expect(normalizeFallbackModels(["  openai/gpt-4o  "], null)).toEqual(["openai/gpt-4o"]);
+	});
+
+	it("tracks model cooldowns with pruning, clearing, 200-entry cap, and two-pass pickNextModel failover selection", () => {
+		expect(DEFAULT_MODEL_COOLDOWN_MS).toBe(5 * 60_000);
+		const tracker = new ModelCooldownTracker();
+		const t0 = 1_000_000;
+
+		// Ignores empty strings
+		tracker.markFailed("   ", t0);
+		expect(tracker.isCoolingDown("", t0)).toBe(false);
+
+		// Primary healthy -> picked first
+		const fallbacks = ["openai/gpt-4o", "google/gemini-2.5-pro"];
+		expect(tracker.pickNextModel("anthropic/claude-sonnet-4", fallbacks, new Set(), t0)).toBe(
+			"anthropic/claude-sonnet-4",
+		);
+
+		// Mark primary failed -> cooling down until t0 + DEFAULT_MODEL_COOLDOWN_MS
+		tracker.markFailed("anthropic/claude-sonnet-4", t0);
+		expect(tracker.isCoolingDown("anthropic/claude-sonnet-4", t0 + 1_000)).toBe(true);
+		expect(tracker.pickNextModel("anthropic/claude-sonnet-4", fallbacks, new Set(), t0 + 1_000)).toBe(
+			"openai/gpt-4o",
+		);
+
+		// When all untried candidates are cooling down, second pass returns first untried candidate
+		tracker.markFailed("openai/gpt-4o", t0 + 1_000);
+		tracker.markFailed("google/gemini-2.5-pro", t0 + 2_000);
+		expect(
+			tracker.pickNextModel(
+				"anthropic/claude-sonnet-4",
+				fallbacks,
+				new Set(["anthropic/claude-sonnet-4"]),
+				t0 + 3_000,
+			),
+		).toBe("openai/gpt-4o");
+
+		// Once all candidates are tried -> returns null
+		expect(
+			tracker.pickNextModel(
+				"anthropic/claude-sonnet-4",
+				fallbacks,
+				new Set(["anthropic/claude-sonnet-4", "openai/gpt-4o", "google/gemini-2.5-pro"]),
+				t0 + 3_000,
+			),
+		).toBeNull();
+
+		// Clear removes cooldown immediately
+		tracker.clear("openai/gpt-4o");
+		expect(tracker.isCoolingDown("openai/gpt-4o", t0 + 3_000)).toBe(false);
+
+		// Expiration prunes stale cooldowns automatically
+		expect(tracker.isCoolingDown("anthropic/claude-sonnet-4", t0 + DEFAULT_MODEL_COOLDOWN_MS)).toBe(false);
+
+		// Empty primary with configured fallback still picks fallback; empty all -> null
+		expect(tracker.pickNextModel("", ["openai/gpt-4o"], new Set(), t0)).toBe("openai/gpt-4o");
+		expect(tracker.pickNextModel("", [], new Set(), t0)).toBeNull();
+
+		// Map size stays bounded at 200 entries (evicting oldest)
+		const bounded = new ModelCooldownTracker();
+		for (let i = 0; i < 205; i++) {
+			bounded.markFailed(`provider/model-${i}`, t0 + i);
+		}
+		expect(bounded.isCoolingDown("provider/model-0", t0 + 500)).toBe(false);
+		expect(bounded.isCoolingDown("provider/model-4", t0 + 500)).toBe(false);
+		expect(bounded.isCoolingDown("provider/model-5", t0 + 500)).toBe(true);
+		expect(bounded.isCoolingDown("provider/model-204", t0 + 500)).toBe(true);
+	});
+
+	it("classifies model failover eligibility accurately across provider failures and hard non-recoverable guards", () => {
+		const eligible = [
+			new Error("HTTP 429 Too Many Requests"),
+			new Error("503 Service Unavailable"),
+			new Error("socket hang up"),
+			new Error("400 Prompt has 3 image placeholders but 2 image inputs were provided"),
+			new Error("400 Bad Request: invalid parameter"),
+			new Error("401 Unauthorized: invalid_api_key"),
+			new Error("402 Payment Required: insufficient_quota"),
+			new Error("403 Forbidden"),
+			new Error("404 model_not_found"),
+			new Error("HTTP 422 Unprocessable Entity"),
+			new BotRunError("upstream rejected", { httpStatus: 402 }),
+			new Error("The requested model was not found"),
+			new Error("quota exceeded for current billing period"),
+			new Error("credit balance is too low"),
+			new Error("billing account disabled"),
+			new Error("invalid_request_error: unsupported tool"),
+			new Error("Assistant returned empty stop after retry cap"),
+			new Error("No final output after retry cap"),
+		];
+		for (const err of eligible) {
+			expect(isModelFailoverEligibleError(err), err.message).toBe(true);
+		}
+
+		const ineligible = [
+			new Error("Run cancelled."),
+			new Error("Cancelled by user"),
+			new Error("Aborted by user"),
+			new Error("You are currently controlling this bot's computer."),
+			new Error("Bot computer is not enabled."),
+			new Error("Daily cost cap reached"),
+			new Error("cost_cap exceeded"),
+			new Error("Daily budget limit ($5.00) reached"),
+			new Error("Run exceeded max cost limit ($1.00)"),
+			new Error("400 content_policy violation"),
+			new BotRunError("content_policy rejected", { httpStatus: 400 }),
+			new Error("Normal shutdown"),
+			new Error("spawn omp ENOENT"),
+			new Error("Unexpected local TypeError in renderer"),
+			"",
+		];
+		for (const err of ineligible) {
+			expect(isModelFailoverEligibleError(err), String(err)).toBe(false);
+		}
+	});
+
+	it("classifies Phoenix Watchdog resurrectable errors with and without fallback models", () => {
+		expect(PHOENIX_DEFAULT_BACKOFF_MS).toEqual([15_000, 45_000, 120_000]);
+		expect(PHOENIX_MAX_RESURRECTIONS).toBe(3);
+
+		const alwaysResurrectable = [
+			new Error("HTTP 429 Too Many Requests"),
+			new Error("503 Service Unavailable"),
+			new Error("Bot disconnected."),
+			new Error("400 Prompt has 3 image placeholders but 2 image inputs were provided"),
+			new Error("400 Bad Request: context_length_exceeded"),
+			new Error("Assistant returned empty stop after retry cap"),
+			new Error("No final output after retry cap"),
+			new BotRunError("Bot run stalled (no activity for 12m).", { retryable: false, status: "stalled" }),
+			new Error("Run timed out waiting for upstream stream"),
+			new Error("Worker exceeded maximum runtime"),
+		];
+		for (const err of alwaysResurrectable) {
+			expect(isPhoenixResurrectableError(err), err.message).toBe(true);
+			expect(isPhoenixResurrectableError(err, { hasFallbackModels: false }), err.message).toBe(true);
+			expect(isPhoenixResurrectableError(err, { hasFallbackModels: true }), err.message).toBe(true);
+		}
+
+		// Auth/billing/not-found errors only resurrect when fallback models are configured
+		const fallbackOnlyResurrectable = [
+			new Error("401 Unauthorized: invalid_api_key"),
+			new Error("402 Payment Required: insufficient_quota"),
+			new Error("403 Forbidden"),
+			new Error("404 model_not_found"),
+			new BotRunError("Payment required", { httpStatus: 402 }),
+		];
+		for (const err of fallbackOnlyResurrectable) {
+			expect(isPhoenixResurrectableError(err), `${err.message} (no fallbacks)`).toBe(false);
+			expect(isPhoenixResurrectableError(err, { hasFallbackModels: false }), `${err.message} (false)`).toBe(false);
+			expect(isPhoenixResurrectableError(err, { hasFallbackModels: true }), `${err.message} (true)`).toBe(true);
+		}
+
+		// Hard exclusions NEVER resurrect, even with fallback models configured
+		const neverResurrectable = [
+			new Error("Run cancelled."),
+			new Error("Cancelled by user"),
+			new Error("You are currently controlling this bot's computer."),
+			new Error("Bot computer is not enabled"),
+			new Error("cost_cap exceeded"),
+			new Error("Daily budget limit ($10.00) reached"),
+			new Error("Run exceeded max cost limit ($2.00)"),
+			new Error("400 content_policy violation"),
+			new Error("Normal shutdown"),
+			new Error("spawn omp ENOENT"),
+			new Error("Unexpected local TypeError in renderer"),
+			"",
+		];
+		for (const err of neverResurrectable) {
+			expect(isPhoenixResurrectableError(err), String(err)).toBe(false);
+			expect(isPhoenixResurrectableError(err, { hasFallbackModels: true }), String(err)).toBe(false);
+		}
+	});
+
+	it("builds a sanitized, bounded Phoenix resurrection prompt with optional model failover, tool steps, and dropped-image notes", () => {
+		const prompt = buildPhoenixResurrectionPrompt({
+			attempt: 2,
+			maxAttempts: PHOENIX_MAX_RESURRECTIONS,
+			reason: "Bot run stalled after <|image_pad|> timeout",
+			originalPrompt: "Finish auditing <image> and <|vision_start|> in /repo/app",
+			recentHistory: [
+				{ role: "user", speaker: "Zach", content: `Oldest message ${"z".repeat(140)}` },
+				{ role: "assistant", content: "Checked logs with <|image_pad|> token" },
+				{ role: "user", speaker: "Zach", content: "Please ship the fix for <image>" },
+			],
+			completedToolSteps: Array.from({ length: 14 }, (_, idx) => `step-${idx + 1} (<|image_pad|>)`),
+			droppedInlineImages: true,
+			modelSwitchedTo: "openai/gpt-4o",
+			maxHistoryChars: 130,
+		});
+
+		expect(prompt).toContain("[Phoenix Auto-Resurrection (Attempt 2/3)]");
+		expect(prompt).toMatch(/do not mention this technical resurrection to the user/i);
+		expect(prompt).toContain("Bot run stalled after <｜image_pad｜> timeout");
+		expect(prompt).toContain('backup model "openai/gpt-4o"');
+		expect(prompt).toContain("staged attachment paths in the workspace remain available on disk");
+
+		expect(prompt).toContain("<recent-conversation>");
+		expect(prompt).toContain("</recent-conversation>");
+		expect(prompt).not.toContain("Oldest message");
+		expect(prompt).toContain("[assistant]: Checked logs with <｜image_pad｜> token");
+		expect(prompt).toContain("[user · Zach]: Please ship the fix for [image]");
+
+		expect(prompt).toContain("[Completed Tool Steps Before Interruption]");
+		expect(prompt).toContain("- (2 earlier tool steps omitted)");
+		expect(prompt).toContain("- step-3 (<｜image_pad｜>)");
+		expect(prompt).toContain("- step-14 (<｜image_pad｜>)");
+
+		expect(prompt).toContain("[Original Task]");
+		expect(prompt).toContain("Finish auditing [image] and <｜vision_start｜> in /repo/app");
+
+		// Minimal call omits optional sections cleanly
+		const minimal = buildPhoenixResurrectionPrompt({
+			attempt: 1,
+			maxAttempts: 3,
+			reason: "   ",
+			originalPrompt: "Summarize the diff",
+		});
+		expect(minimal).toContain("[Phoenix Auto-Resurrection (Attempt 1/3)]");
+		expect(minimal).toContain("unexpected runtime interruption");
+		expect(minimal).not.toContain("backup model");
+		expect(minimal).not.toContain("Inline images from the failed request");
+		expect(minimal).not.toContain("<recent-conversation>");
+		expect(minimal).not.toContain("[Completed Tool Steps Before Interruption]");
+		expect(minimal).toContain("[Original Task]\nSummarize the diff");
+	});
+
+	it("handles extended VLM tokens, fallback switch failures, and default-primary model sentinel cooldowns", () => {
+		expect(
+			sanitizeMultimodalPlaceholderTokens(
+				'Keep <image href="a.png"/> while neutralizing <|vision_pad|> <|begin_of_image|> <start_of_image> <IMG_CONTEXT>',
+			),
+		).toBe(
+			'Keep <image href="a.png"/> while neutralizing <\uFF5Cvision_pad\uFF5C> <\uFF5Cbegin_of_image\uFF5C> [start_of_image] [IMG_CONTEXT]',
+		);
+		expect(isModelFailoverEligibleError(new Error("Failed to switch model to fallback bad/invalid."))).toBe(true);
+		expect(resolvePrimaryModelKey("")).toBe(DEFAULT_PRIMARY_MODEL_SENTINEL);
+		expect(resolvePrimaryModelKey("default")).toBe(DEFAULT_PRIMARY_MODEL_SENTINEL);
+		expect(resolvePrimaryModelKey("openai/gpt-5")).toBe("openai/gpt-5");
+		expect(isDefaultPrimaryModelKey(DEFAULT_PRIMARY_MODEL_SENTINEL)).toBe(true);
+		expect(isDefaultPrimaryModelKey("default")).toBe(true);
+		expect(isDefaultPrimaryModelKey("openai/gpt-5")).toBe(false);
+
+		const tracker = new ModelCooldownTracker();
+		const primaryKey = resolvePrimaryModelKey("");
+		tracker.markFailed(primaryKey, 1_000, 60_000);
+		expect(tracker.isCoolingDown(primaryKey, 2_000)).toBe(true);
+		expect(tracker.pickNextModel(primaryKey, ["openai/gpt-5.4-mini"], new Set(), 2_000)).toBe("openai/gpt-5.4-mini");
 	});
 });

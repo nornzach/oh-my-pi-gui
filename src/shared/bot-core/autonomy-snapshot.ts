@@ -135,7 +135,12 @@ export function classifyAutonomyAudit(action: string): BotAutonomyCallCategory |
 		clean === "webhook.guardrail_cap" ||
 		clean === "file_watch.fire" ||
 		clean === "run.retry" ||
-		clean === "run.resume_retry"
+		clean === "run.resume_retry" ||
+		clean === "run.session_healed" ||
+		clean === "run.model_failover" ||
+		clean === "run.phoenix_resurrect" ||
+		clean === "run.phoenix_exhausted" ||
+		clean === "run.orphan_reaped"
 	) {
 		return "track";
 	}
@@ -539,13 +544,19 @@ export function buildAutonomySnapshot(input: BuildAutonomySnapshotInput): BotAut
 		const normalizedAction = entry.action.trim().toLowerCase();
 
 		// Never deduplicate Watchdog quarantine, budget guardrail, speculative merge/discard,
-		// run retries, swarm wave wakes/caps, delegation recovery wakes, or ephemeral reclamation events.
+		// run retries/session heals/model failover/phoenix watchdog, swarm wave wakes/caps,
+		// delegation recovery wakes, or ephemeral reclamation events.
 		const alwaysKeep =
 			normalizedAction === "self_extend.watchdog_quarantine" ||
 			normalizedAction.startsWith("budget.") ||
 			normalizedAction.startsWith("speculative.") ||
 			normalizedAction === "run.retry" ||
 			normalizedAction === "run.resume_retry" ||
+			normalizedAction === "run.session_healed" ||
+			normalizedAction === "run.model_failover" ||
+			normalizedAction === "run.phoenix_resurrect" ||
+			normalizedAction === "run.phoenix_exhausted" ||
+			normalizedAction === "run.orphan_reaped" ||
 			normalizedAction === "swarm.wave_wake" ||
 			normalizedAction === "swarm.wave_cap" ||
 			normalizedAction === "delegation.auto_recover_wake" ||

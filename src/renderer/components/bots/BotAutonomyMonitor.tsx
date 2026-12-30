@@ -237,6 +237,11 @@ const CALL_NAME_LABEL_KEYS: Readonly<Record<string, string>> = {
 	manage_group: "bots.autonomy.callName.manage_group",
 	"run.retry": "bots.autonomy.callName.run_retry",
 	"run.resume_retry": "bots.autonomy.callName.run_resume_retry",
+	"run.session_healed": "bots.autonomy.callName.run_session_healed",
+	"run.model_failover": "bots.autonomy.callName.run_model_failover",
+	"run.phoenix_resurrect": "bots.autonomy.callName.run_phoenix_resurrect",
+	"run.phoenix_exhausted": "bots.autonomy.callName.run_phoenix_exhausted",
+	"run.orphan_reaped": "bots.autonomy.callName.run_phoenix_resurrect",
 	"bot.ephemeral_reclaimed": "bots.autonomy.callName.ephemeral_reclaimed",
 };
 
@@ -1564,7 +1569,9 @@ export function BotAutonomyMonitor({ botId, onClose }: BotAutonomyMonitorProps) 
 												</div>
 											</div>
 											{hasLogs && logsOpen && (
-												<pre className="max-h-36 overflow-auto border-t border-(--omp-border-muted) bg-(--omp-bg)/40 px-2.5 py-1.5 font-mono text-omp-xxs leading-relaxed whitespace-pre-wrap break-all text-(--omp-text-secondary)">
+												<pre
+													className="max-h-36 overflow-auto border-t border-(--omp-border-muted) bg-(--omp-bg-primary)/40 px-2.5 py-1.5 font-mono text-omp-xxs leading-relaxed whitespace-pre-wrap break-all text-(--omp-text-secondary)" // surface-ok: recessed service log terminal pane
+												>
 													{svc.recentLogs.join("\n")}
 												</pre>
 											)}

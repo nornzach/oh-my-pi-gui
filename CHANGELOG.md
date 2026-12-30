@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-30
+
+### Added
+
+- **OMP Core `v19.9.0` Sync & GUI Feature Parity (`3d4dcc233d9891be7e537cc9790fc6192542f939`)**:
+  - **Inline `eval` Media Previews (`details.mediaPaths`) & Owner-Scoped Local Audio Streaming**: Extended `VideoFiles` (`omp-video://`) with strict magic-byte audio sniffing (`WAV`, `MP3` ID3/raw frame, `OGG`/`Opus`, `FLAC`, `M4A`/`MP4`, `WebM`, `AAC` ADTS) and HTTP `206` Range streaming behind `FS_OPEN_AUDIO` / `FS_RELEASE_AUDIO`, added `InlineAudioFileAttachment` & `InlineImageFileAttachment`, wired `EvalRenderer` to preview saved video, audio, raster/SVG image, 3D mesh (`.glb`/`.obj.gz`/etc.), and PDF outputs live during streaming and completion, and enabled inline audio/video previews inside `FilesPanel`.
+  - **`help://` Internal URI Rendering & Historical `generate_media` Parity**: Added `help` to `ReadRenderer`'s internal URI schemes so `@media` docs (`help://eval/media*`) render with the internal URI badge instead of broken file paths, and registered `generate_media` in the tool registry & `ImageRenderer` (`details.files` saved-file links + op-aware headers) for saved sessions.
+  - **4-Locale Settings Schema Parity**: Added `media.enabled` translations across `zh`, `ko`, `ru`, and `th` (`734/734` bundled settings covered), removed retired `generate_image.enabled` / `speechgen.enabled`, and updated `tts.localSpeed` copy to reflect `media.speech.speak` (`0.8–1.3`).
+- **3-Tier Phoenix Resilience Engine & Ordered Fallback Models (Local & Remote Bot-Host)**:
+  - **Tier 1 — Session-Poison & Oversized-Payload Auto-Heal**: Automatically detects poisoned multimodal/tool-pairing/role-order/thinking-signature histories plus `413` / large-body `ECONNRESET` drops at Attempt 0, recycles into a clean session carrying bounded sanitized context, and clears stale partial UI streams via `run.updated`.
+  - **Tier 2 — Ordered `fallbackModels` Failover**: Added persisted per-bot `fallbackModels` (up to 5 backup models) across Local, Remote, migration export/import, and `BotSettingsPanel` (`ModelValueSelect` duplicate exclusion + accessible reorder/remove controls), failing over live via `set_model` without mutating the configured primary, tracking 5-minute per-model cooldowns (including default/empty primaries via sentinel keys), and restoring the primary cleanly once cooldown expires.
+  - **Tier 3 — Phoenix Watchdog & Zombie `running` Run Reaper**: Automatically schedules bounded background resurrection (`15s → 45s → 120s`, max 3 attempts) on recoverable terminal failures and reaps orphaned `running` runs after restarts, while strictly preserving CaMeL taint, provenance, trust zones, execution modes, and workspace overrides, excluding external MCP and internal swarm-wave runs, disarming before slow attachment staging on manual user retry, and surfacing `run.session_healed` / `run.model_failover` / `run.phoenix_resurrected` / `run.orphan_reaped` in `BotAutonomyMonitor` across all 5 locales (`en`, `zh`, `ko`, `ru`, `th`).
+
+### Fixed
+
+- **Core Multimodal Placeholder Sanitization & 132× Pre-Response `ECONNRESET` Retry Elimination**:
+  - Neutralized VLM control tokens (`<|image_pad|>`, `<|vision_pad|>`, `<|begin_of_image|>`, `<start_of_image>`, `<IMG_CONTEXT>`, etc.) across all `openai-completions`, `openai-shared` (Responses), and `ollama` text, reasoning, tool-call argument, and unsigned `reasoning_details` replay paths while preserving bare XML/SVG `<image>` tags and degrading empty/blob/double-prefixed image payloads safely.
+  - Stopped `withReplaySafeStreamRetry` from doubling `fetchWithRetry` attempts on pre-response `ConnectionLostBeforeResponseError` in `openai-completions` and `azure-openai-responses` and capped `TurnRecovery` same-model retries for pre-response socket resets at 2, eliminating 7–12 minute stall loops.
+- **Stencil 30-Day Media Quota Guard**: Excluded pure media-budget windows (`omp pass media` / `stencil:30d`) from primary tray ring and `splitQuotaRows` urgency selection whenever chat windows remain available so exhausting monthly media quota never turns chat quota rings red.
+- **Tree-Bus Delegation Pulse Lanes & Bot UI Hardening**:
+  - Replaced overlapping sibling arcs in `BotCallPulseOverlay` with shared vertical tree-bus lanes, prevented Depth-1/2 trunks from slicing across intervening Depth-0 cards, separated cross-machine and intra-host rails (including collapsed hosts), deduplicated shared target dots/ripples, and replaced all undefined `--omp-bg` tokens across Bot panels.
+  - Preserved `run.threadId` on `BotActivityPanel` retries, cleared active-host `failedAttention` on `running`/`queued` updates, forwarded `fallbackModels` on local `createBot()`, prevented `#applyModelOnSession` 55s hangs on displaced sessions, and fenced quarantined/tainted group messages during session-heal recovery.
+
 ## [1.12.2] - 2026-12-30
 
 ### Added

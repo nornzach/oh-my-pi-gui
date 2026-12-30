@@ -11,6 +11,7 @@ export interface BotCallPulseOverlayProps {
 interface RawMeasuredLink {
 	id: string;
 	sourceKey: string;
+	hostNode: Element | null;
 	x1: number;
 	y1: number;
 	x2: number;
@@ -18,6 +19,12 @@ interface RawMeasuredLink {
 	crossMachine: boolean;
 	state: "active" | "fading";
 	label: string | null;
+}
+
+interface VisibleCardAnchor {
+	y: number;
+	edgeX: number;
+	hostNode: Element | null;
 }
 
 interface MeasuredBranch {
@@ -48,7 +55,12 @@ interface MeasuredBusGroup {
 const MAX_INTRA_HOST_ARCS_PER_SOURCE = 6;
 const CORNER_RADIUS = 5;
 const INTRA_LANE_STEP = 5.5;
-const CROSS_LANE_STEP = 4.5;
+const CROSS_COLLAPSED_BASE = 2.0;
+const CROSS_COLLAPSED_STEP = 3.2;
+const CROSS_EXPANDED_BASE = 3.0;
+const CROSS_EXPANDED_STEP = 4.0;
+const CROSS_CARD_CLEARANCE = 2.1;
+const CROSS_INTRA_BAND_GAP = 3.5;
 const SPINE_CARD_GAP = 6.5;
 
 function escapeAttr(value: string): string {
@@ -103,13 +115,18 @@ function findAnchorElement(
 
 function resolveAnchorEdgeX(rectLeft: number, containerLeft: number, crossMachine: boolean): number {
 	const relLeft = rectLeft - containerLeft;
-	if (Number.isFinite(relLeft) && relLeft >= 12) {
-		return Math.round((relLeft - 2.5) * 10) / 10;
+	if (Number.isFinite(relLeft) && relLeft >= 8) {
+		return Math.round(Math.max(5.5, relLeft - 2.5) * 10) / 10;
 	}
 	return crossMachine ? 11.5 : 16.5;
 }
 
-function measureRawLink(container: HTMLElement, link: BotCrossCallLink, sourceKey: string): RawMeasuredLink | null {
+function measureRawLink(
+	container: HTMLElement,
+	containerRect: DOMRect,
+	link: BotCrossCallLink,
+	sourceKey: string,
+): RawMeasuredLink | null {
 	const fromEl = findAnchorElement(container, link.fromHostKey, {
 		botId: link.fromBotId,
 		botName: link.fromBotName,
@@ -123,7 +140,6 @@ function measureRawLink(container: HTMLElement, link: BotCrossCallLink, sourceKe
 	});
 	if (!fromEl || !toEl || fromEl === toEl) return null;
 
-	const containerRect = container.getBoundingClientRect();
 	const fromRect = fromEl.getBoundingClientRect();
 	const toRect = toEl.getBoundingClientRect();
 	if (fromRect.height === 0 || toRect.height === 0) return null;
@@ -138,6 +154,7 @@ function measureRawLink(container: HTMLElement, link: BotCrossCallLink, sourceKe
 	return {
 		id: link.id,
 		sourceKey,
+		hostNode: fromEl.closest("[data-host-node]"),
 		x1,
 		y1,
 		x2,
@@ -344,6 +361,7 @@ export function BotCallPulseOverlay({ containerRef, links, layoutVersion }: BotC
 				? [...currentLinks].sort((a, b) => (a.state === b.state ? 0 : a.state === "active" ? -1 : 1))
 				: currentLinks;
 
+		const containerRect = container.getBoundingClientRect();
 		const rawCrossBySource = new Map<string, RawMeasuredLink[]>();
 		const rawIntraBySource = new Map<string, RawMeasuredLink[]>();
 
@@ -353,7 +371,7 @@ export function BotCallPulseOverlay({ containerRef, links, layoutVersion }: BotC
 			const cleanBotName = link.fromBotName?.trim().toLowerCase();
 			const sourceKey = `${link.fromHostKey}:${cleanGroupId ? `group:${cleanGroupId}` : cleanBotId || cleanBotName || "chief"}`;
 			if (link.crossMachine) {
-				const raw = measureRawLink(container, link, sourceKey);
+				const raw = measureRawLink(container, containerRect, link, sourceKey);
 				if (!raw) continue;
 				const bucket = rawCrossBySource.get(sourceKey) ?? [];
 				bucket.push(raw);
@@ -362,7 +380,7 @@ export function BotCallPulseOverlay({ containerRef, links, layoutVersion }: BotC
 			}
 			const existing = rawIntraBySource.get(sourceKey);
 			if (existing && existing.length >= MAX_INTRA_HOST_ARCS_PER_SOURCE) continue;
-			const raw = measureRawLink(container, link, sourceKey);
+			const raw = measureRawLink(container, containerRect, link, sourceKey);
 			if (!raw) continue;
 			if (existing) {
 				existing.push(raw);
@@ -371,9 +389,28 @@ export function BotCallPulseOverlay({ containerRef, links, layoutVersion }: BotC
 			}
 		}
 
-		const nextGroups: MeasuredBusGroup[] = [];
+		// Measure visible card edges once so intra-host Depth-1/Depth-2 trunks never slice
+		// through intervening Depth-0/Depth-1 cards spanning the same vertical range.
+		const visibleCards: VisibleCardAnchor[] = [];
+		if (rawIntraBySource.size > 0) {
+			for (const el of container.querySelectorAll<HTMLElement>("[data-bot-anchor], [data-group-anchor]")) {
+				const rect = el.getBoundingClientRect();
+				if (rect.height === 0) continue;
+				const y = Math.round((rect.top - containerRect.top + rect.height / 2) * 10) / 10;
+				if (!Number.isFinite(y)) continue;
+				visibleCards.push({
+					y,
+					edgeX: resolveAnchorEdgeX(rect.left, containerRect.left, false),
+					hostNode: el.closest("[data-host-node]"),
+				});
+			}
+		}
 
-		// 1. Cross-machine callers occupy the outermost left accent rails.
+		const nextGroups: MeasuredBusGroup[] = [];
+		const crossGroups: MeasuredBusGroup[] = [];
+
+		// 1. Cross-machine callers occupy the outermost left accent rails with strict clearance
+		//    and distinct per-lane packing in both collapsed (minCardX < 14) and expanded states.
 		const crossEntries = [...rawCrossBySource.entries()];
 		const crossSpans = crossEntries.map(([, items]) => {
 			const ys = [items[0]!.y1, ...items.map(i => i.y2)];
@@ -385,8 +422,30 @@ export function BotCallPulseOverlay({ containerRef, links, layoutVersion }: BotC
 			const sorted = [...items].sort((a, b) => a.y2 - b.y2);
 			const minCardX = Math.min(...sorted.map(item => Math.min(item.x1, item.x2)));
 			const lane = crossLanes[i] ?? 0;
-			const desiredSpine = Math.min(minCardX - 5.5, 5.5 + lane * CROSS_LANE_STEP);
-			const spineX = Math.round(Math.max(1.5, Math.min(minCardX - 4.5, desiredSpine)) * 10) / 10;
+			const span = crossSpans[i]!;
+			const isCollapsed = minCardX < 14;
+			const base = isCollapsed ? CROSS_COLLAPSED_BASE : CROSS_EXPANDED_BASE;
+			const step = isCollapsed ? CROSS_COLLAPSED_STEP : CROSS_EXPANDED_STEP;
+			const ceiling = Math.max(1.5, minCardX - CROSS_CARD_CLEARANCE);
+			let maxClusterLane = lane;
+			for (let j = 0; j < crossSpans.length; j += 1) {
+				const other = crossSpans[j]!;
+				if (other.minY <= span.maxY + 6 && other.maxY >= span.minY - 6) {
+					const otherLane = crossLanes[j] ?? 0;
+					if (otherLane > maxClusterLane) maxClusterLane = otherLane;
+				}
+			}
+			let rawSpineX: number;
+			if (base + maxClusterLane * step <= ceiling) {
+				rawSpineX = base + lane * step;
+			} else if (maxClusterLane > 0) {
+				const minFloor = Math.min(1.5, ceiling);
+				const compressedStep = (ceiling - minFloor) / maxClusterLane;
+				rawSpineX = minFloor + lane * compressedStep;
+			} else {
+				rawSpineX = Math.min(base, ceiling);
+			}
+			const spineX = Math.round(Math.max(1.0, Math.min(ceiling, rawSpineX)) * 10) / 10;
 			const branches: MeasuredBranch[] = sorted.map((item, idx) => ({
 				id: item.id,
 				x1: item.x1,
@@ -400,7 +459,7 @@ export function BotCallPulseOverlay({ containerRef, links, layoutVersion }: BotC
 				state: item.state,
 				label: item.label,
 			}));
-			nextGroups.push({
+			const group: MeasuredBusGroup = {
 				key: `cross:${sourceKey}`,
 				crossMachine: true,
 				laneIndex: lane,
@@ -409,24 +468,86 @@ export function BotCallPulseOverlay({ containerRef, links, layoutVersion }: BotC
 				y1: sorted[0]!.y1,
 				allFading: sorted.every(item => item.state === "fading"),
 				branches,
-			});
+			};
+			crossGroups.push(group);
+			nextGroups.push(group);
 		}
 
-		// 2. Intra-host callers align their primary spine along the host tree guide rail,
-		//    stepping outward cleanly by 5.5px only when another distinct caller overlaps vertically.
+		// 2. Intra-host callers align their primary spine outside the outermost visible card
+		//    in their vertical span, stepping cleanly without invading overlapping cross-machine rails.
 		const intraEntries = [...rawIntraBySource.entries()];
 		const intraSpans = intraEntries.map(([, items]) => {
 			const ys = [items[0]!.y1, ...items.map(i => i.y2)];
 			return { minY: Math.min(...ys), maxY: Math.max(...ys) };
 		});
 		const intraLanes = assignVerticalLanes(intraSpans);
+		const placedIntra: Array<{ minY: number; maxY: number; spineX: number }> = [];
 		for (let i = 0; i < intraEntries.length; i += 1) {
 			const [sourceKey, items] = intraEntries[i]!;
 			const sorted = [...items].sort((a, b) => a.y2 - b.y2);
+			const span = intraSpans[i]!;
+			const groupHostNode = sorted[0]?.hostNode ?? null;
 			const minCardX = Math.min(...sorted.map(item => Math.min(item.x1, item.x2)));
+			let spanMinCardX = minCardX;
+			for (const card of visibleCards) {
+				if (card.y < span.minY - 2 || card.y > span.maxY + 2) continue;
+				if (groupHostNode && card.hostNode && card.hostNode !== groupHostNode) continue;
+				if (card.edgeX < spanMinCardX) spanMinCardX = card.edgeX;
+			}
+			const effectiveMinCardX = Math.min(minCardX, spanMinCardX);
 			const lane = intraLanes[i] ?? 0;
-			const baseSpineX = minCardX - SPINE_CARD_GAP;
-			const spineX = Math.round(Math.max(3.5, baseSpineX - lane * INTRA_LANE_STEP) * 10) / 10;
+
+			let maxOverlappingCrossSpineX: number | null = null;
+			for (let c = 0; c < crossGroups.length; c += 1) {
+				const crossSpan = crossSpans[c]!;
+				if (crossSpan.minY <= span.maxY + 6 && crossSpan.maxY >= span.minY - 6) {
+					const cSpine = crossGroups[c]!.spineX;
+					if (maxOverlappingCrossSpineX === null || cSpine > maxOverlappingCrossSpineX) {
+						maxOverlappingCrossSpineX = cSpine;
+					}
+				}
+			}
+
+			let maxIntraClusterLane = lane;
+			for (let j = 0; j < intraSpans.length; j += 1) {
+				const other = intraSpans[j]!;
+				if (other.minY <= span.maxY + 6 && other.maxY >= span.minY - 6) {
+					const otherLane = intraLanes[j] ?? 0;
+					if (otherLane > maxIntraClusterLane) maxIntraClusterLane = otherLane;
+				}
+			}
+
+			const intraCeiling = Math.max(1.5, effectiveMinCardX - 2.0);
+			const defaultFloor = Math.min(3.5, intraCeiling);
+			const crossProtectedFloor =
+				maxOverlappingCrossSpineX !== null ? maxOverlappingCrossSpineX + CROSS_INTRA_BAND_GAP : null;
+			const floor =
+				crossProtectedFloor !== null && crossProtectedFloor <= intraCeiling ? crossProtectedFloor : defaultFloor;
+			const baseSpineX = Math.min(intraCeiling, Math.max(floor, effectiveMinCardX - SPINE_CARD_GAP));
+
+			let rawSpineX: number;
+			if (baseSpineX - maxIntraClusterLane * INTRA_LANE_STEP >= floor) {
+				rawSpineX = baseSpineX - lane * INTRA_LANE_STEP;
+			} else if (maxIntraClusterLane > 0) {
+				const compressedStep = (baseSpineX - floor) / maxIntraClusterLane;
+				rawSpineX = baseSpineX - lane * compressedStep;
+			} else {
+				rawSpineX = baseSpineX;
+			}
+
+			let spineX = Math.round(Math.max(floor, Math.min(intraCeiling, rawSpineX)) * 10) / 10;
+			// Guard against rare multi-depth convergence where two overlapping intra callers with
+			// different card indents step onto the same column.
+			for (let attempt = 0; attempt < 4; attempt += 1) {
+				const collides = placedIntra.some(
+					other =>
+						other.minY <= span.maxY + 6 && other.maxY >= span.minY - 6 && Math.abs(other.spineX - spineX) < 2.0,
+				);
+				if (!collides || spineX - INTRA_LANE_STEP < floor) break;
+				spineX = Math.round(Math.max(floor, spineX - INTRA_LANE_STEP) * 10) / 10;
+			}
+			placedIntra.push({ minY: span.minY, maxY: span.maxY, spineX });
+
 			const branches: MeasuredBranch[] = sorted.map((item, idx) => ({
 				id: item.id,
 				x1: item.x1,
@@ -550,6 +671,22 @@ export function BotCallPulseOverlay({ containerRef, links, layoutVersion }: BotC
 				const strokeColor = group.crossMachine ? "var(--omp-accent)" : "var(--omp-success)";
 				const baseTreeD = buildSharedTreeBasePath(group);
 				const stepMs = group.branches.length > 1 ? Math.round(1650 / group.branches.length) : 0;
+				// Deduplicate target dots + ripple rings when multiple branches resolve to the same
+				// target coordinate (e.g. parallel calls landing on a collapsed host header), preferring
+				// an active branch over a fading one.
+				const targetDotWinnerByCoord = new Map<string, { id: string; active: boolean }>();
+				for (const branch of group.branches) {
+					const coordKey = `${branch.x2.toFixed(1)}:${branch.y2.toFixed(1)}`;
+					const branchActive = branch.state === "active";
+					const existing = targetDotWinnerByCoord.get(coordKey);
+					if (!existing || (!existing.active && branchActive)) {
+						targetDotWinnerByCoord.set(coordKey, { id: branch.id, active: branchActive });
+					}
+				}
+				const winningTargetDotBranchIds = new Set<string>();
+				for (const winner of targetDotWinnerByCoord.values()) {
+					winningTargetDotBranchIds.add(winner.id);
+				}
 
 				return (
 					<g
@@ -582,7 +719,7 @@ export function BotCallPulseOverlay({ containerRef, links, layoutVersion }: BotC
 							r={2}
 							fill={strokeColor}
 							fillOpacity={0.85}
-							stroke="var(--omp-bg)"
+							stroke="var(--omp-sidebar-bg, var(--omp-bg-primary))"
 							strokeWidth={0.9}
 						/>
 
@@ -592,6 +729,7 @@ export function BotCallPulseOverlay({ containerRef, links, layoutVersion }: BotC
 							const isFading = branch.state === "fading";
 							const delayMs = branch.branchIndex * stepMs + group.laneIndex * 280;
 							const staggerDelay = delayMs > 0 ? `${-delayMs}ms` : undefined;
+							const showTargetDot = winningTargetDotBranchIds.has(branch.id);
 							return (
 								<g
 									key={branch.id}
@@ -630,25 +768,29 @@ export function BotCallPulseOverlay({ containerRef, links, layoutVersion }: BotC
 										className="omp-bot-call-pulse-path"
 									/>
 									{/* Target anchor dot placed cleanly at the card's left edge (off the vertical spine) */}
-									<circle
-										cx={branch.x2}
-										cy={branch.y2}
-										r={2.1}
-										fill={strokeColor}
-										fillOpacity={0.95}
-										stroke="var(--omp-bg)"
-										strokeWidth={0.9}
-									/>
-									{!isFading && (
-										<circle
-											cx={branch.x2}
-											cy={branch.y2}
-											r={2.1}
-											fill="none"
-											stroke={strokeColor}
-											strokeWidth={0.9}
-											className="omp-bot-call-node-ring"
-										/>
+									{showTargetDot && (
+										<>
+											<circle
+												cx={branch.x2}
+												cy={branch.y2}
+												r={2.1}
+												fill={strokeColor}
+												fillOpacity={0.95}
+												stroke="var(--omp-sidebar-bg, var(--omp-bg-primary))"
+												strokeWidth={0.9}
+											/>
+											{!isFading && (
+												<circle
+													cx={branch.x2}
+													cy={branch.y2}
+													r={2.1}
+													fill="none"
+													stroke={strokeColor}
+													strokeWidth={0.9}
+													className="omp-bot-call-node-ring"
+												/>
+											)}
+										</>
 									)}
 								</g>
 							);

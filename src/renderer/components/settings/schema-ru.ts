@@ -1148,7 +1148,7 @@ export const RU_SETTINGS: Record<string, { label?: string; description?: string 
 	"tts.localSpeed": {
 		label: "Скорость локального TTS",
 		description:
-			"Скорость речи локального обработчика TTS (инструменты tts, omp say). 1 = обычная; ограничена диапазоном 0.5–2.5",
+			"Скорость речи локального обработчика TTS (media.speech.speak, omp say). 1 = обычная; ограничена диапазоном 0.8–1.3",
 	},
 	"speech.enabled": {
 		label: "Озвучивание речи",
@@ -1905,15 +1905,10 @@ export const RU_SETTINGS: Record<string, { label?: string; description?: string 
 		label: "Службы",
 		description: "Включить именованные службы bash и контроль proc:// для общих длительных процессов проекта",
 	},
-	"speechgen.enabled": {
-		label: "Синтез речи",
+	"media.enabled": {
+		label: "Медиа",
 		description:
-			"Включить инструмент tts для синтеза аудиофайлов на устройстве (Kokoro) или с помощью xAI Grok Voice",
-	},
-	"generate_image.enabled": {
-		label: "Создать изображение",
-		description:
-			"Включить инструмент generate_image для создания и редактирования изображений по текстовому описанию. При включённом tools.xdev он доступен как устройство xd://.",
+			"Включить медиа в eval: изображения, синтез и распознавание речи, аудио, видео, 3D-модели и облачные задачи. Доступные действия зависят от локальных моделей и подключённых провайдеров",
 	},
 	"computer.enabled": {
 		label: "Компьютер",

@@ -7,6 +7,7 @@ import { I18nProvider } from "../../lib/i18n";
 import { useToolsStore } from "../../stores/tools";
 import { useUiStore } from "../../stores/ui";
 import { GenericRenderer } from "./GenericRenderer";
+import { ImageRenderer } from "./ImageRenderer";
 import { getToolRenderer, getToolSummary } from "./index";
 import { ToolCard } from "./ToolCard";
 
@@ -20,8 +21,8 @@ globals.Element = Element;
 globals.Node = Node;
 globals.IS_REACT_ACT_ENVIRONMENT = true;
 
-/** Canonical names from the sidecar's `tools/builtin-names.ts`, plus the
- *  CustomTools the same session registers (`generate_image`, `tts`). */
+/** Canonical names from Core's `packages/coding-agent/src/tools/builtin-names.ts`
+ *  (`BUILTIN_TOOL_NAMES` + `HIDDEN_TOOL_NAMES`). */
 const BUILTIN_TOOL_NAMES = [
 	"read",
 	"bash",
@@ -32,6 +33,7 @@ const BUILTIN_TOOL_NAMES = [
 	"debug",
 	"eval",
 	"github",
+	"gitlab",
 	"glob",
 	"grep",
 	"find",
@@ -42,7 +44,6 @@ const BUILTIN_TOOL_NAMES = [
 	"new_context",
 	"security_scan",
 	"task",
-	"hub",
 	"wait",
 	"todo",
 	"web_search",
@@ -53,13 +54,16 @@ const BUILTIN_TOOL_NAMES = [
 	"reflect",
 	"learn",
 	"manage_skill",
-	"generate_image",
-	"tts",
 	// Hidden tools are never user-initiated, but a transcript rebuild can carry one.
 	"yield",
 	"goal",
 	"think",
+	"video_read",
 ] as const;
+
+/** Historical top-level tools removed or moved into eval preludes in newer Core
+ *  releases, kept in the registry so saved sessions continue to render cleanly. */
+const HISTORICAL_SAVED_TOOLS = ["generate_image", "generate_media", "tts"] as const;
 
 /**
  * Tools whose result the key/value view renders faithfully — a sentence, a
@@ -100,11 +104,12 @@ const SAMPLE_ARGS: Record<string, Record<string, unknown>> = {
 	eval: { code: "print(1)", language: "python" },
 	find: { query: "where retries are counted", path: "packages/coding-agent" },
 	generate_image: { subject: "a red fox" },
+	generate_media: { op: "image", subject: "a red fox" },
 	github: { action: "pr_view" },
+	gitlab: { op: "mr_view", repo: "team/app", mr: 42 },
 	glob: { pattern: "**/*.ts" },
 	goal: { objective: "ship it" },
 	grep: { pattern: "xdev" },
-	hub: { op: "jobs" },
 	wait: {},
 	learn: { memory: "releases need a clean checkout" },
 	lsp: { action: "references", symbol: "buildTool" },
@@ -120,6 +125,7 @@ const SAMPLE_ARGS: Record<string, Record<string, unknown>> = {
 	think: { thoughts: "check the wire shape first" },
 	todo: { op: "advance", task: "write the card" },
 	tts: { text: "hello" },
+	video_read: { action: "frames", video_id: "vid-1" },
 	web_search: { query: "bun 1.4" },
 	write: { path: "src/app.ts", content: "x" },
 };
@@ -385,5 +391,127 @@ describe("device call headers", () => {
 		).toBe("lsp · references buildTool");
 		// A half-streamed payload decodes to nothing but still names the device.
 		expect(getToolSummary("write", { path: "xd://security_scan", content: '{"act' })).toBe("security_scan");
+	});
+});
+
+describe("historical saved-session media tools", () => {
+	it("keeps rendering decisions and non-blank headers for saved generate_image, generate_media, and tts calls", () => {
+		const undecided = HISTORICAL_SAVED_TOOLS.filter(
+			name => getToolRenderer(name) === GenericRenderer && !(GENERIC_BY_DESIGN as readonly string[]).includes(name),
+		);
+		expect(undecided).toEqual([]);
+		expect(getToolRenderer("generate_image")).toBe(ImageRenderer);
+		expect(getToolRenderer("generate_media")).toBe(ImageRenderer);
+		for (const name of HISTORICAL_SAVED_TOOLS) {
+			expect(getToolSummary(name, SAMPLE_ARGS[name] ?? {}).trim()).not.toBe("");
+		}
+	});
+
+	it("summarizes every generate_media op shape", () => {
+		expect(getToolSummary("generate_media", { op: "models", kind: "video", query: "kling" })).toBe("video kling");
+		expect(getToolSummary("generate_media", { op: "models", query: "flux" })).toBe("flux");
+		expect(getToolSummary("generate_media", { op: "job", id: "job-42" })).toBe("job-42");
+		expect(getToolSummary("generate_media", { op: "schema", model: "fal-ai/flux/dev" })).toBe("fal-ai/flux/dev");
+		expect(getToolSummary("generate_media", { op: "run", model: "fal-ai/kling-video" })).toBe("fal-ai/kling-video");
+		expect(getToolSummary("generate_media", { op: "speech", text: "Hello world" })).toBe("Hello world");
+		expect(getToolSummary("generate_media", { op: "image", subject: "neon owl" })).toBe("neon owl");
+		expect(getToolSummary("generate_media", { text: "single-op speech" })).toBe("single-op speech");
+		expect(getToolSummary("generate_media", { prompt: "legacy prompt" })).toBe("legacy prompt");
+	});
+
+	it("renders generate_media details.files as clickable PathLinks with byte sizes and model header fallback", async () => {
+		useToolsStore.getState().applyEvents([
+			{
+				type: "tool_execution_start",
+				toolCallId: "media-run",
+				toolName: "generate_media",
+				args: { op: "run", model: "fal-ai/kling-video" },
+			},
+			{
+				type: "tool_execution_end",
+				toolCallId: "media-run",
+				toolName: "generate_media",
+				result: {
+					content: [{ type: "text", text: "Saved 2 files" }],
+					details: {
+						op: "run",
+						provider: "stencil",
+						model: "fal-ai/kling-video",
+						files: [
+							{ path: "/tmp/clip.mp4", size: 1_572_864, contentType: "video/mp4", field: "video" },
+							{ path: "/tmp/thumb.png", size: 2048, contentType: "image/png", field: "thumbnail" },
+						],
+					},
+				},
+				isError: false,
+			},
+		]);
+
+		await mountCard("media-run", "generate_media", { op: "run", model: "fal-ai/kling-video" });
+
+		const rendered = bodyText();
+		expect(rendered).toContain("fal-ai/kling-video");
+		expect(rendered).toContain("/tmp/clip.mp4");
+		expect(rendered).toContain("1.5 MB");
+		expect(rendered).toContain("/tmp/thumb.png");
+		expect(rendered).toContain("2.0 KB");
+
+		const linkTitles = containers.flatMap(container =>
+			[...container.querySelectorAll("button[title]")].map(node => node.getAttribute("title") ?? ""),
+		);
+		expect(linkTitles.some(title => title.startsWith("/tmp/clip.mp4"))).toBe(true);
+		expect(linkTitles.some(title => title.startsWith("/tmp/thumb.png"))).toBe(true);
+	});
+
+	it("falls back to args.text, args.query, args.id, and args.op in ImageRenderer headers and surfaces errors", async () => {
+		const renderCases: Array<{
+			args: Record<string, unknown>;
+			result: unknown;
+			isError?: boolean;
+			expected: string[];
+		}> = [
+			{
+				args: { op: "speech", text: "Spoken announcement" },
+				result: {
+					content: [{ type: "text", text: "Saved /tmp/speech.mp3" }],
+					details: { op: "speech", files: [{ path: "/tmp/speech.mp3", size: 512, contentType: "audio/mpeg" }] },
+				},
+				expected: ["Spoken announcement", "/tmp/speech.mp3", "512 B"],
+			},
+			{
+				args: { op: "models", kind: "audio", query: "music" },
+				result: { content: [{ type: "text", text: "fal-ai/lyria" }] },
+				expected: ["audio music", "fal-ai/lyria"],
+			},
+			{
+				args: { op: "job", id: "job-77" },
+				result: { content: [{ type: "text", text: "Queued" }] },
+				expected: ["job-77", "Queued"],
+			},
+			{
+				args: { op: "schema" },
+				result: { content: [{ type: "text", text: "Missing model" }] },
+				isError: true,
+				expected: ["schema", "Missing model"],
+			},
+		];
+
+		for (const item of renderCases) {
+			const container = document.createElement("div");
+			document.body.appendChild(container);
+			containers.push(container);
+			const root = createRoot(container);
+			roots.push(root);
+			await act(async () => {
+				root.render(
+					<I18nProvider>
+						<ImageRenderer args={item.args} result={item.result} isError={item.isError} />
+					</I18nProvider>,
+				);
+			});
+			for (const token of item.expected) {
+				expect(container.textContent).toContain(token);
+			}
+		}
 	});
 });

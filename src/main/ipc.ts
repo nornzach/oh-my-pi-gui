@@ -569,13 +569,17 @@ function aggregateProgress(states: RunProgressState[]): RunProgressState {
 export function registerIpcHandlers(deps: IpcDeps): void {
 	const videos = new VideoFiles();
 	const videoOwners = new Set<number>();
-	protocol.handle(VIDEO_SCHEME, request => videos.respond(request));
-	ipcMain.handle(IPC_COMMANDS.FS_OPEN_VIDEO, async (event, payload: { path: string; tabId?: string }) => {
+	const openMediaForSender = async (
+		event: Electron.IpcMainInvokeEvent,
+		payload: { path: string; tabId?: string },
+		kind: "video" | "audio",
+	): Promise<{ url: string | null; error?: string }> => {
 		try {
 			if (typeof payload?.path !== "string" || !payload.path) return { url: null, error: "Invalid path" };
 			const tabId = typeof payload.tabId === "string" ? payload.tabId : undefined;
 			const absolute = await previewPathFor(deps, event, payload.path, tabId);
 			if ("error" in absolute) return { url: null, error: absolute.error };
+			if (event.sender.isDestroyed()) return { url: null, error: "Window closed" };
 			const owner = event.sender.id;
 			if (!videoOwners.has(owner)) {
 				videoOwners.add(owner);
@@ -584,7 +588,8 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 					videoOwners.delete(owner);
 				});
 			}
-			const url = await videos.open(absolute.path, owner);
+			const url =
+				kind === "audio" ? await videos.openAudio(absolute.path, owner) : await videos.open(absolute.path, owner);
 			if (event.sender.isDestroyed()) {
 				videos.release(url, owner);
 				return { url: null, error: "Window closed" };
@@ -593,8 +598,18 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		} catch (error) {
 			return { url: null, error: error instanceof Error ? error.message : String(error) };
 		}
-	});
+	};
+	protocol.handle(VIDEO_SCHEME, request => videos.respond(request));
+	ipcMain.handle(IPC_COMMANDS.FS_OPEN_VIDEO, (event, payload: { path: string; tabId?: string }) =>
+		openMediaForSender(event, payload, "video"),
+	);
 	ipcMain.handle(IPC_COMMANDS.FS_RELEASE_VIDEO, (event, url: unknown) => {
+		if (typeof url === "string") videos.release(url, event.sender.id);
+	});
+	ipcMain.handle(IPC_COMMANDS.FS_OPEN_AUDIO, (event, payload: { path: string; tabId?: string }) =>
+		openMediaForSender(event, payload, "audio"),
+	);
+	ipcMain.handle(IPC_COMMANDS.FS_RELEASE_AUDIO, (event, url: unknown) => {
 		if (typeof url === "string") videos.release(url, event.sender.id);
 	});
 

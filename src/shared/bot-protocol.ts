@@ -51,6 +51,8 @@ export interface BotProfile {
 	avatarColor?: string;
 	instructions: string;
 	model: string;
+	/** Ordered backup models used automatically if the primary model fails/times out. */
+	fallbackModels?: string[];
 	engine: BotEngine;
 	status: "provisioning" | "ready" | "stopped" | "error";
 	section?: string | null;
@@ -1331,6 +1333,8 @@ export interface CreateBotInput {
 	avatarColor?: string;
 	instructions?: string;
 	model?: string;
+	/** Ordered backup models used automatically if the primary model fails/times out. */
+	fallbackModels?: string[];
 	engine?: BotEngine;
 	section?: string | null;
 	pinned?: boolean;
@@ -1363,6 +1367,7 @@ export type UpdateBotInput = Partial<
 		| "avatarColor"
 		| "instructions"
 		| "model"
+		| "fallbackModels"
 		| "section"
 		| "pinned"
 		| "approvalMode"
@@ -1699,6 +1704,7 @@ export interface BotMigrationBotRecord {
 	avatarColor?: string;
 	instructions: string;
 	model: string;
+	fallbackModels?: string[];
 	section?: string | null;
 	pinned?: boolean;
 	approvalMode: BotApprovalMode;

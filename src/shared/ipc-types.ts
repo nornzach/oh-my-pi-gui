@@ -432,6 +432,8 @@ export const IPC_COMMANDS = {
 	FS_READ_IMAGE: "fs:read-image",
 	FS_OPEN_VIDEO: "fs:open-video",
 	FS_RELEASE_VIDEO: "fs:release-video",
+	FS_OPEN_AUDIO: "fs:open-audio",
+	FS_RELEASE_AUDIO: "fs:release-audio",
 	FS_DOCUMENT_PREVIEW: "fs:document-preview",
 	/** A plugin's logo (its GitHub owner's avatar) as a data URL */
 	PLUGIN_LOGO: "plugin-catalog:logo",
@@ -1249,6 +1251,11 @@ export interface IpcFsReadImageResult {
 }
 
 export interface IpcFsOpenVideoResult {
+	url: string | null;
+	error?: string;
+}
+
+export interface IpcFsOpenAudioResult {
 	url: string | null;
 	error?: string;
 }
@@ -2757,6 +2764,8 @@ export interface OmpApi {
 		readImage(path: string, tabId?: string): Promise<IpcFsReadImageResult>;
 		openVideo(path: string, tabId?: string): Promise<IpcFsOpenVideoResult>;
 		releaseVideo(url: string): Promise<void>;
+		openAudio(path: string, tabId?: string): Promise<IpcFsOpenAudioResult>;
+		releaseAudio(url: string): Promise<void>;
 		documentPreview(path: string, thumbnail: boolean, tabId?: string): Promise<DocumentPreviewResult>;
 	};
 	pluginCatalog: {

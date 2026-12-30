@@ -7266,4 +7266,150 @@ describe("Plan 25 Chief of Staff executive store state, actions, events & compan
 			unsub();
 		}
 	});
+
+	it("P1-5: clears failedAttention on active-host run.updated running/queued foreground runs while ignoring silent background runs", async () => {
+		const chief = { ...bot("chief"), name: "Chief", isMain: true };
+		const worker = { ...bot("worker"), name: "Worker" };
+		const localListeners = new Set<(event: BotEvent) => void>();
+		const emitLocal = (event: BotEvent) => {
+			for (const listener of localListeners) listener(event);
+		};
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([chief, worker])),
+					listMessages: vi.fn(async () => []),
+					onEvent: (cb: (event: BotEvent) => void) => {
+						localListeners.add(cb);
+						return () => localListeners.delete(cb);
+					},
+				},
+				botHost: credentialStore,
+			},
+		};
+
+		await useBotHostStore.getState().switchHostMode("local");
+		useBotHostStore.setState({
+			activeTarget: { kind: "bot", id: chief.id },
+			activeBotId: chief.id,
+			failedAttention: {
+				"bot:worker": "run-fail-1",
+				"group:grp-1": "run-grp-fail-1",
+			},
+		});
+
+		// Silent background routine run must NOT clear failedAttention.
+		emitLocal({
+			type: "run.updated",
+			run: {
+				id: "run-silent-bg",
+				botId: worker.id,
+				routineId: "track:proactive_exec",
+				trigger: "routine",
+				state: "running",
+				createdAt: 100,
+				startedAt: 100,
+				endedAt: null,
+				error: null,
+			},
+		});
+		expect(useBotHostStore.getState().failedAttention["bot:worker"]).toBe("run-fail-1");
+
+		// Foreground queued run clears failedAttention for bot target.
+		emitLocal({
+			type: "run.updated",
+			run: {
+				id: "run-fg-queued",
+				botId: worker.id,
+				routineId: null,
+				trigger: "message",
+				state: "queued",
+				createdAt: 200,
+				startedAt: null,
+				endedAt: null,
+				error: null,
+			},
+		});
+		expect(useBotHostStore.getState().failedAttention["bot:worker"]).toBeUndefined();
+		expect(useBotHostStore.getState().failedAttention["group:grp-1"]).toBe("run-grp-fail-1");
+
+		// Re-seed failure badge and verify foreground running run clears it on both bot & group targets.
+		useBotHostStore.setState({
+			failedAttention: {
+				"bot:worker": "run-fail-2",
+				"group:grp-1": "run-grp-fail-1",
+			},
+		});
+		emitLocal({
+			type: "run.updated",
+			run: {
+				id: "run-fg-running",
+				botId: worker.id,
+				routineId: null,
+				trigger: "message",
+				state: "running",
+				createdAt: 300,
+				startedAt: 300,
+				endedAt: null,
+				error: null,
+			},
+		});
+		emitLocal({
+			type: "run.updated",
+			run: {
+				id: "run-grp-running",
+				botId: worker.id,
+				groupId: "grp-1",
+				routineId: null,
+				trigger: "message",
+				state: "running",
+				createdAt: 310,
+				startedAt: 310,
+				endedAt: null,
+				error: null,
+			},
+		});
+		expect(useBotHostStore.getState().failedAttention).toEqual({});
+	});
+
+	it("P1-6: forwards fallbackModels in local-mode createBot()", async () => {
+		const createdBot: BotProfile = {
+			...bot("bot-fallback"),
+			name: "Resilient Bot",
+			model: "anthropic/claude-sonnet-4-5",
+			fallbackModels: ["openai/gpt-5", "google/gemini-2.5-pro"],
+		};
+		const createBotIpc = vi.fn(async () => createdBot);
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([])),
+					createBot: createBotIpc,
+					listMessages: vi.fn(async () => []),
+					onEvent: vi.fn(() => () => {}),
+				},
+				botHost: credentialStore,
+			},
+		};
+
+		await useBotHostStore.getState().switchHostMode("local");
+
+		const result = await useBotHostStore.getState().createBot({
+			name: "Resilient Bot",
+			model: "anthropic/claude-sonnet-4-5",
+			fallbackModels: ["openai/gpt-5", "google/gemini-2.5-pro"],
+		});
+
+		expect(result.id).toBe("bot-fallback");
+		expect(createBotIpc).toHaveBeenCalledTimes(1);
+		expect(createBotIpc).toHaveBeenCalledWith(
+			expect.objectContaining({
+				name: "Resilient Bot",
+				model: "anthropic/claude-sonnet-4-5",
+				fallbackModels: ["openai/gpt-5", "google/gemini-2.5-pro"],
+			}),
+		);
+	});
 });

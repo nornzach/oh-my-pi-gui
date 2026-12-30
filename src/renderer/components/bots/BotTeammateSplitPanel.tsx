@@ -250,7 +250,7 @@ export function BotTeammateSplitPanel({ bot, onOpenInMain }: BotTeammateSplitPan
 
 			<form
 				onSubmit={e => void handleSubmit(e)}
-				className="border-t border-(--omp-border-muted) bg-(--omp-bg) p-2.5"
+				className="border-t border-(--omp-border-muted) bg-(--omp-bg-primary) p-2.5" // surface-ok: docked teammate quick-reply footer covers scrolling transcript
 			>
 				<div className="flex items-center gap-1.5 rounded-xl border border-(--omp-border) bg-(--omp-input-bg) px-2.5 py-1.5 focus-within:border-(--omp-accent)">
 					<input

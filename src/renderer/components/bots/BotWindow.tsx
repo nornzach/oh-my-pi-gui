@@ -1034,7 +1034,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 										<span
 											aria-hidden="true"
 											className={cx(
-												"absolute top-1 right-1 size-1.5 rounded-full ring-2 ring-(--omp-bg)",
+												"absolute top-1 right-1 size-1.5 rounded-full ring-2 ring-(--omp-bg-primary)",
 												activeLogErrorCount > 0 || autonomyAlertCount > 0
 													? "bg-(--omp-error)"
 													: pendingRoutineProposalCount > 0

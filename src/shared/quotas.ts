@@ -11,10 +11,22 @@ function finiteFraction(value: number): number {
 	return Number.isFinite(value) ? value : 0;
 }
 
-/** The window a row's ring shows: a used-up one first, else the fullest. */
+const MEDIA_LIMIT_LABEL_RE = /\bmedia\b/i;
+
+function isMediaOnlyWindow(window: TrayQuotaWindow): boolean {
+	return window.limits.length > 0 && window.limits.every(limit => MEDIA_LIMIT_LABEL_RE.test(limit.label));
+}
+
+/**
+ * The window a row's ring shows: a used-up one first, else the fullest.
+ * Media-only budgets (such as Stencil's 30-day `omp pass media` window) never
+ * gate chat, so they are excluded whenever at least one non-media window exists.
+ */
 export function fullestWindow(quota: TrayQuota): TrayQuotaWindow | undefined {
+	const primary = quota.windows.filter(window => !isMediaOnlyWindow(window));
+	const candidates = primary.length > 0 ? primary : quota.windows;
 	let fullest: TrayQuotaWindow | undefined;
-	for (const window of quota.windows) {
+	for (const window of candidates) {
 		const windowFraction = Number.isFinite(window.fraction) ? window.fraction : -1;
 		const fullestFraction = fullest ? (Number.isFinite(fullest.fraction) ? fullest.fraction : -1) : -1;
 		if (

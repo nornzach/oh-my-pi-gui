@@ -505,6 +505,10 @@ describe("autonomy-snapshot", () => {
 
 		expect(classifyAutonomyAudit("run.retry")).toBe("track");
 		expect(classifyAutonomyAudit("run.resume_retry")).toBe("track");
+		expect(classifyAutonomyAudit("run.session_healed")).toBe("track");
+		expect(classifyAutonomyAudit("run.model_failover")).toBe("track");
+		expect(classifyAutonomyAudit("run.phoenix_resurrect")).toBe("track");
+		expect(classifyAutonomyAudit("run.phoenix_exhausted")).toBe("track");
 		expect(classifyAutonomyAudit("bot.ephemeral_reclaimed")).toBe("collab");
 		expect(classifyAutonomyAudit("bot.retired")).toBe("collab");
 		expect(classifyAutonomyAudit("bot.retire")).toBe("collab");
@@ -665,6 +669,42 @@ describe("autonomy-snapshot", () => {
 				createdAt: NOW - 3_000,
 			},
 			{
+				id: "aud-session-healed",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				action: "run.session_healed",
+				decision: "info",
+				detail: "Auto-healed poisoned multimodal session context",
+				createdAt: NOW - 2_500,
+			},
+			{
+				id: "aud-model-failover",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				action: "run.model_failover",
+				decision: "info",
+				detail: "Failed over from anthropic/claude-sonnet-4 to openai/gpt-4o",
+				createdAt: NOW - 2_400,
+			},
+			{
+				id: "aud-phoenix-resurrect",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				action: "run.phoenix_resurrect",
+				decision: "info",
+				detail: "Phoenix resurrection attempt 1/3 scheduled after stall",
+				createdAt: NOW - 2_300,
+			},
+			{
+				id: "aud-phoenix-exhausted",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				action: "run.phoenix_exhausted",
+				decision: "error",
+				detail: "Phoenix exhausted 3/3 resurrection attempts",
+				createdAt: NOW - 2_200,
+			},
+			{
 				id: "aud-ephemeral-reclaim",
 				botId: WORKER.id,
 				runId: null,
@@ -723,6 +763,10 @@ describe("autonomy-snapshot", () => {
 		expect(snap.recentCalls.some(c => c.id === "audit:aud-auto-recover" && c.category === "collab")).toBe(true);
 		expect(snap.recentCalls.some(c => c.id === "audit:aud-run-retry" && c.category === "track")).toBe(true);
 		expect(snap.recentCalls.some(c => c.id === "audit:aud-resume-retry" && c.category === "track")).toBe(true);
+		expect(snap.recentCalls.some(c => c.id === "audit:aud-session-healed" && c.category === "track")).toBe(true);
+		expect(snap.recentCalls.some(c => c.id === "audit:aud-model-failover" && c.category === "track")).toBe(true);
+		expect(snap.recentCalls.some(c => c.id === "audit:aud-phoenix-resurrect" && c.category === "track")).toBe(true);
+		expect(snap.recentCalls.some(c => c.id === "audit:aud-phoenix-exhausted" && c.category === "track")).toBe(true);
 		expect(snap.recentCalls.some(c => c.id === "audit:aud-ephemeral-reclaim" && c.category === "collab")).toBe(true);
 	});
 });

@@ -157,7 +157,10 @@ export function BotSideQuestionPanel({ bot, initialQuestion, onClose }: BotSideQ
 				)}
 			</div>
 
-			<form onSubmit={e => void handleSubmit(e)} className="border-t border-(--omp-border-muted) bg-(--omp-bg) p-3">
+			<form
+				onSubmit={e => void handleSubmit(e)}
+				className="border-t border-(--omp-border-muted) bg-(--omp-bg-primary) p-3" // surface-ok: docked aside composer footer covers scrolling content
+			>
 				<div className="flex items-end gap-2 rounded-xl border border-(--omp-border) bg-(--omp-input-bg) px-2.5 py-2 focus-within:border-(--omp-accent)">
 					<textarea
 						ref={inputRef}

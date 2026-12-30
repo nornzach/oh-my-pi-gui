@@ -149,6 +149,7 @@ export function BotActivityPanel({
 	const toolSteps = useBotHostStore(s => (needsRuns ? s.toolSteps : EMPTY_TOOL_STEPS_MAP));
 	const bots = useBotHostStore(s => (workspaceActive ? s.bots : EMPTY_BOTS));
 	const messagesByBot = useBotHostStore(s => (needsRuns ? s.messages : EMPTY_MESSAGES_MAP));
+	const threadMessagesById = useBotHostStore(s => (needsRuns ? s.threadMessages : EMPTY_MESSAGES_MAP));
 	const groupMessagesById = useBotHostStore(s => (needsRuns ? s.groupMessages : EMPTY_GROUP_MESSAGES_MAP));
 	const cancelRun = useBotHostStore(s => s.cancelRun);
 	const resolveApproval = useBotHostStore(s => s.resolveApproval);
@@ -348,7 +349,7 @@ export function BotActivityPanel({
 			}
 			return null;
 		}
-		const bMsgs = messagesByBot[run.botId] ?? [];
+		const bMsgs = run.threadId ? (threadMessagesById[run.threadId] ?? []) : (messagesByBot[run.botId] ?? []);
 		const runIdx = bMsgs.findIndex(m => m.runId === run.id);
 		if (runIdx >= 0) {
 			const atIdx = bMsgs[runIdx];
@@ -386,7 +387,7 @@ export function BotActivityPanel({
 				await sendGroupMessage(source.groupId, source.message.content, source.message.attachments);
 				return;
 			}
-			await sendMessage(source.botId, source.message.content, source.message.attachments);
+			await sendMessage(source.botId, source.message.content, source.message.attachments, run.threadId ?? null);
 		});
 	};
 

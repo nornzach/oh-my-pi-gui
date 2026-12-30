@@ -26,6 +26,7 @@ import type {
 	BotTrustZone,
 	BotVaultSecretKind,
 } from "../../shared/bot-protocol";
+import { normalizeFallbackModels } from "../../shared/bot-retry";
 import { nextFireAfter, validateRoutineSchedule } from "../../shared/schedule";
 import type { ChannelConfig } from "./channels/types";
 import { getBotHostBuildInfo } from "./host-build-info";
@@ -221,6 +222,20 @@ function validateOptionalBoolean(record: Record<string, unknown>, key: string): 
 	if (value === undefined) return undefined;
 	if (typeof value !== "boolean") throw new RequestBodyError(`${key} must be a boolean.`, 400);
 	return value;
+}
+
+function validateOptionalFallbackModels(record: Record<string, unknown>, primaryModel?: string): string[] | undefined {
+	const value = record.fallbackModels;
+	if (value === undefined) return undefined;
+	if (!Array.isArray(value)) {
+		throw new RequestBodyError("fallbackModels must be an array of strings.", 400);
+	}
+	for (const item of value) {
+		if (typeof item !== "string") {
+			throw new RequestBodyError("fallbackModels entries must be strings.", 400);
+		}
+	}
+	return normalizeFallbackModels(value, primaryModel);
 }
 
 function validateBotCapabilityFields(
@@ -424,6 +439,8 @@ function parseCreateBotInput(raw: unknown): CreateBotInput {
 	if (instructions !== undefined) input.instructions = instructions;
 	const model = validateOptionalString(raw, "model");
 	if (model !== undefined) input.model = model;
+	const fallbackModels = validateOptionalFallbackModels(raw, model);
+	if (fallbackModels !== undefined) input.fallbackModels = fallbackModels;
 	const section = validateOptionalNullableString(raw, "section");
 	if (section !== undefined) input.section = section;
 	const pinned = validateOptionalBoolean(raw, "pinned");
@@ -458,6 +475,8 @@ function parseUpdateBotInput(raw: unknown): UpdateBotInput {
 	if (instructions !== undefined) patch.instructions = instructions;
 	const model = validateOptionalString(raw, "model");
 	if (model !== undefined) patch.model = model;
+	const fallbackModels = validateOptionalFallbackModels(raw, model);
+	if (fallbackModels !== undefined) patch.fallbackModels = fallbackModels;
 	const section = validateOptionalNullableString(raw, "section");
 	if (section !== undefined) patch.section = section;
 	const pinned = validateOptionalBoolean(raw, "pinned");

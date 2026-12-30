@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { AudioContent, VideoReferenceContent } from "../../../shared/rpc-types";
+import { basename } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useRuntimeTabId } from "../../stores/session-runtime-context";
 import { audioBase64ToBytes } from "../layout/input-area-utils";
@@ -125,5 +126,141 @@ export function InlineAudioAttachment({ audio }: { audio: Pick<AudioContent, "da
 		>
 			<track kind="captions" />
 		</audio>
+	);
+}
+
+export function InlineAudioFileAttachment({
+	filePath,
+	label,
+	showCard = true,
+}: {
+	filePath: string;
+	label?: string;
+	showCard?: boolean;
+}) {
+	const tabId = useRuntimeTabId();
+	const [audioUrl, setAudioUrl] = useState<string | null>(null);
+	const [failed, setFailed] = useState(false);
+
+	useEffect(() => {
+		let cancelled = false;
+		let opened: string | null = null;
+		setAudioUrl(null);
+		setFailed(false);
+		if (!filePath) {
+			setFailed(true);
+			return;
+		}
+		const fsApi = typeof window !== "undefined" ? window.omp?.fs : undefined;
+		if (!fsApi?.openAudio) {
+			setFailed(true);
+			return;
+		}
+		fsApi
+			.openAudio(filePath, tabId ?? undefined)
+			.then(result => {
+				const url = result?.url ?? null;
+				opened = url;
+				if (cancelled) {
+					if (url) void fsApi.releaseAudio?.(url);
+				} else if (url) {
+					setAudioUrl(url);
+				} else {
+					setFailed(true);
+				}
+			})
+			.catch(() => {
+				if (!cancelled) setFailed(true);
+			});
+		return () => {
+			cancelled = true;
+			if (opened) void fsApi.releaseAudio?.(opened);
+		};
+	}, [filePath, tabId]);
+
+	if (!filePath) return null;
+	const displayName = label ?? basename(filePath);
+	if (!audioUrl || failed) {
+		return showCard ? <FileAttachmentCard path={filePath} name={label} /> : null;
+	}
+
+	return (
+		<div className="flex flex-col gap-1 overflow-hidden rounded-lg border border-[var(--omp-border-muted)] bg-[var(--omp-bg-elevated)] p-1.5">
+			<audio
+				aria-label={displayName}
+				controls
+				preload="metadata"
+				className="h-9 max-w-xs rounded-md"
+				src={audioUrl}
+				onError={() => setFailed(true)}
+			>
+				<track kind="captions" />
+			</audio>
+			{showCard && <FileAttachmentCard path={filePath} name={label} />}
+		</div>
+	);
+}
+
+export function InlineImageFileAttachment({
+	filePath,
+	label,
+	showCard = true,
+}: {
+	filePath: string;
+	label?: string;
+	showCard?: boolean;
+}) {
+	const t = useT();
+	const tabId = useRuntimeTabId();
+	const [dataUrl, setDataUrl] = useState<string | null>(null);
+	const [failed, setFailed] = useState(false);
+
+	useEffect(() => {
+		let cancelled = false;
+		setDataUrl(null);
+		setFailed(false);
+		if (!filePath) {
+			setFailed(true);
+			return;
+		}
+		const fsApi = typeof window !== "undefined" ? window.omp?.fs : undefined;
+		if (!fsApi?.readImage) {
+			setFailed(true);
+			return;
+		}
+		fsApi
+			.readImage(filePath, tabId ?? undefined)
+			.then(result => {
+				if (cancelled) return;
+				if (result?.ok && result.dataUrl) {
+					setDataUrl(result.dataUrl);
+				} else {
+					setFailed(true);
+				}
+			})
+			.catch(() => {
+				if (!cancelled) setFailed(true);
+			});
+		return () => {
+			cancelled = true;
+		};
+	}, [filePath, tabId]);
+
+	if (!filePath) return null;
+	const displayName = label ?? basename(filePath);
+	if (!dataUrl || failed) {
+		return showCard ? <FileAttachmentCard path={filePath} name={label} /> : null;
+	}
+
+	return (
+		<div className="flex flex-col gap-1 overflow-hidden rounded-lg border border-[var(--omp-border-muted)] bg-[var(--omp-bg-elevated)] p-1.5">
+			<ZoomableImage
+				src={dataUrl}
+				alt={displayName || t("tools.image.alt")}
+				className="max-h-56 max-w-xs rounded object-contain"
+				onError={() => setFailed(true)}
+			/>
+			{showCard && <FileAttachmentCard path={filePath} name={label} />}
+		</div>
 	);
 }

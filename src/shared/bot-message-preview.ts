@@ -12,6 +12,8 @@ const INTERNAL_ORCHESTRATION_PROMPT_RES: readonly RegExp[] = [
 	/^\[Swarm Wave (?:Update|Complete)/i,
 	/^\[Delegation Failure Notice\]/i,
 	/^\[System Auto-Resume\]/i,
+	/^\[Session Context Auto-Recovered\]/i,
+	/^\[Phoenix Auto-Resurrection/i,
 	/^\[Delegated Work #/i,
 	/^\[Ownership Transferred to You/i,
 	/^\[User Approved Deferred Action:/i,

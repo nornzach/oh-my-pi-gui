@@ -200,6 +200,7 @@ import {
 	type BotMemorySourceKind,
 	type BotMessage,
 	type BotMessageSearchHit,
+	type BotMigrationBotRecord,
 	type BotMigrationBundle,
 	type BotMigrationImportOptions,
 	type BotMigrationResult,
@@ -236,15 +237,30 @@ import {
 	botRunErrorFromFrame,
 	buildDelegationFailureNoticePrompt,
 	buildMidRunContinuationPrompt,
+	buildPhoenixResurrectionPrompt,
+	buildSessionHealPrompt,
 	cancellableSleep,
 	DEFAULT_EPHEMERAL_SWARM_TIMEOUT_MS,
 	DEFAULT_MAX_AUTO_RETRY_PAUSE_MS,
+	DEFAULT_MODEL_COOLDOWN_MS,
 	type DelegationPartialProgress,
+	isDefaultPrimaryModelKey,
+	isModelFailoverEligibleError,
+	isMultimodalSessionPoisonError,
+	isPhoenixResurrectableError,
 	isRetryableBotRunError,
+	isSessionPoisonError,
 	MAX_DELEGATION_AUTO_RECOVERIES,
 	MAX_MID_RUN_CONTINUATION_RETRIES,
+	ModelCooldownTracker,
+	normalizeFallbackModels,
+	PHOENIX_DEFAULT_BACKOFF_MS,
+	PHOENIX_MAX_RESURRECTIONS,
 	resolveBotRunStallTimeoutMs,
 	resolveBotRunTimeoutMs,
+	resolvePrimaryModelKey,
+	type SessionHealHistoryItem,
+	sanitizeMultimodalPlaceholderTokens,
 	summarizeBotRetryReason,
 	wouldCreateWaitCycle,
 } from "../../shared/bot-retry";
@@ -960,6 +976,7 @@ interface ActiveRun {
 	threadId?: string | null;
 	workRef?: string | null;
 	suppressNoop?: boolean;
+	isPhoenixResurrection?: boolean;
 	pendingStepIdsByTool?: Map<string, string[]>;
 	usage: BotRunUsageAccumulator;
 	depth: number;
@@ -1041,6 +1058,9 @@ interface QueuedRun {
 	postGroupReply?: boolean;
 	runTimeoutMs?: number | null;
 	suppressWaveNoop?: boolean;
+	forceFreshSession?: boolean;
+	isPhoenixResurrection?: boolean;
+	phoenixOriginalPrompt?: string;
 	depth: number;
 	rootKey: string;
 	ancestors: readonly string[];
@@ -1056,6 +1076,8 @@ interface BotSession {
 	injectedScopes: Set<string>;
 	currentScope: string | null;
 	scopeSessions: Map<string, string>;
+	appliedModel?: string | null;
+	defaultModel?: { provider: string; modelId: string } | null;
 	compactionAtLeaf?: boolean;
 }
 
@@ -1167,6 +1189,9 @@ export interface BotRuntimeOptions {
 	retryBaseDelayMs?: number;
 	runTimeoutMs?: number;
 	stallTimeoutMs?: number;
+	modelCooldownMs?: number;
+	phoenixBackoffMs?: readonly number[];
+	phoenixMaxResurrections?: number;
 	idleSessionTimeoutMs?: number;
 	maxCachedSessions?: number;
 	maxConcurrentBoots?: number;
@@ -1413,6 +1438,12 @@ export class BotRuntime {
 	readonly #retryBaseDelayMs: number;
 	readonly #runTimeoutMs: number;
 	readonly #stallTimeoutMs: number;
+	readonly #modelCooldowns = new ModelCooldownTracker();
+	readonly #modelCooldownMs: number;
+	readonly #phoenixTimers = new Map<string, NodeJS.Timeout>();
+	readonly #phoenixStreaks = new Map<string, number>();
+	readonly #phoenixBackoffMs: readonly number[];
+	readonly #phoenixMaxResurrections: number;
 	readonly #idleSessionTimeoutMs: number;
 	readonly #maxCachedSessions: number;
 	readonly #maxConcurrentBoots: number;
@@ -1521,6 +1552,22 @@ export class BotRuntime {
 		this.#retryBaseDelayMs = Math.max(1, options?.retryBaseDelayMs ?? BOT_RUN_RETRY_BASE_MS);
 		this.#runTimeoutMs = resolveBotRunTimeoutMs(options?.runTimeoutMs);
 		this.#stallTimeoutMs = resolveBotRunStallTimeoutMs(options?.stallTimeoutMs);
+		this.#modelCooldownMs =
+			typeof options?.modelCooldownMs === "number" &&
+			Number.isFinite(options.modelCooldownMs) &&
+			options.modelCooldownMs >= 0
+				? options.modelCooldownMs
+				: DEFAULT_MODEL_COOLDOWN_MS;
+		const customPhoenixBackoff = Array.isArray(options?.phoenixBackoffMs)
+			? options.phoenixBackoffMs.filter(
+					(ms): ms is number => typeof ms === "number" && Number.isFinite(ms) && ms >= 0,
+				)
+			: [];
+		this.#phoenixBackoffMs = customPhoenixBackoff.length > 0 ? customPhoenixBackoff : PHOENIX_DEFAULT_BACKOFF_MS;
+		this.#phoenixMaxResurrections =
+			typeof options?.phoenixMaxResurrections === "number" && Number.isFinite(options.phoenixMaxResurrections)
+				? Math.max(0, Math.floor(options.phoenixMaxResurrections))
+				: PHOENIX_MAX_RESURRECTIONS;
 		const envIdle = Number(process.env.OMP_BOT_IDLE_SESSION_MS ?? "");
 		this.#idleSessionTimeoutMs = Math.max(
 			5_000,
@@ -1903,6 +1950,322 @@ export class BotRuntime {
 		return false;
 	}
 
+	#resolveExecutionScope(spec: {
+		source: "chat" | "routine" | "manual" | "handoff";
+		groupId?: string | null;
+		threadId?: string | null;
+		isPhoenixResurrection?: boolean;
+	}): string {
+		if (spec.source === "routine") return "routine";
+		if (spec.source === "handoff" && !spec.isPhoenixResurrection) return "handoff";
+		if (spec.groupId) return `group:${spec.groupId}`;
+		if (spec.threadId) return `thread:${spec.threadId}`;
+		return "chat";
+	}
+
+	#phoenixScopeKey(botId: string, groupId?: string | null, threadId?: string | null): string {
+		if (groupId) return `${botId}:group:${groupId}`;
+		if (threadId) return `${botId}:thread:${threadId}`;
+		return `${botId}:dm`;
+	}
+
+	#cancelPhoenixForScope(botId: string, groupId?: string | null, threadId?: string | null, resetStreak = true): void {
+		const key = this.#phoenixScopeKey(botId, groupId, threadId);
+		const timer = this.#phoenixTimers.get(key);
+		if (timer) {
+			clearTimeout(timer);
+			this.#phoenixTimers.delete(key);
+		}
+		if (resetStreak) {
+			this.#phoenixStreaks.delete(key);
+		}
+	}
+
+	#cancelAllPhoenixForBot(botId: string, resetStreaks = true): void {
+		const prefix = `${botId}:`;
+		for (const [key, timer] of [...this.#phoenixTimers.entries()]) {
+			if (key.startsWith(prefix)) {
+				clearTimeout(timer);
+				this.#phoenixTimers.delete(key);
+			}
+		}
+		if (resetStreaks) {
+			for (const key of [...this.#phoenixStreaks.keys()]) {
+				if (key.startsWith(prefix)) {
+					this.#phoenixStreaks.delete(key);
+				}
+			}
+		}
+	}
+
+	#cancelAllPhoenixForGroup(groupId: string, resetStreaks = true): void {
+		const marker = ":group:";
+		const matchesGroup = (key: string): boolean => {
+			const idx = key.indexOf(marker);
+			return idx > 0 && key.slice(idx + marker.length) === groupId;
+		};
+		for (const [key, timer] of [...this.#phoenixTimers.entries()]) {
+			if (matchesGroup(key)) {
+				clearTimeout(timer);
+				this.#phoenixTimers.delete(key);
+			}
+		}
+		if (resetStreaks) {
+			for (const key of [...this.#phoenixStreaks.keys()]) {
+				if (matchesGroup(key)) {
+					this.#phoenixStreaks.delete(key);
+				}
+			}
+		}
+	}
+
+	#buildSessionHealHistory(
+		botId: string,
+		groupId?: string | null,
+		threadId?: string | null,
+		excludeRunId?: string | null,
+	): { items: SessionHealHistoryItem[]; hasUntrustedData: boolean } {
+		const items: SessionHealHistoryItem[] = [];
+		let hasUntrustedData = false;
+		if (groupId) {
+			const botById = new Map(this.#store.listBots().map(b => [b.id, b]));
+			const messages = this.#store
+				.listGroupMessages(groupId, 24)
+				.filter(m => !(excludeRunId && m.runId === excludeRunId) && Boolean(m.content?.trim()))
+				.slice(-14);
+			for (const m of messages) {
+				const content = m.content.trim();
+				const role: SessionHealHistoryItem["role"] =
+					m.senderKind === "user" ? "user" : m.senderKind === "system" ? "system" : "assistant";
+				const senderBot = m.senderBotId ? botById.get(m.senderBotId) : undefined;
+				const speaker =
+					m.senderKind === "bot" && m.senderBotId
+						? (senderBot?.name ?? m.senderBotId)
+						: m.companionLabel?.trim() || null;
+				const isRunTainted = Boolean(m.runId && this.#taintedTerminalRuns.has(m.runId));
+				const isUntrustedSpeaker =
+					m.senderKind === "bot" &&
+					((senderBot?.trustZone === "quarantined" && m.senderBotId !== botId) || isRunTainted);
+				if (isUntrustedSpeaker) hasUntrustedData = true;
+				const fenceName = senderBot?.name ?? m.companionLabel?.trim() ?? "Bot";
+				const body = isUntrustedSpeaker ? wrapUntrustedMemberData(fenceName, content) : content;
+				items.push({ role, ...(speaker ? { speaker } : {}), content: body });
+			}
+			return { items, hasUntrustedData };
+		}
+		const messages = this.#store
+			.listMessages(botId, 24, undefined, threadId ?? null)
+			.filter(m => !(excludeRunId && m.runId === excludeRunId) && Boolean(m.content?.trim()))
+			.slice(-14);
+		for (const m of messages) {
+			items.push({ role: m.role, content: m.content.trim() });
+		}
+		return { items, hasUntrustedData: false };
+	}
+
+	#formatCompletedToolSteps(runId: string): string[] {
+		return this.#store
+			.listToolStepsForRun(runId)
+			.filter(step => step.state === "succeeded")
+			.map(step => {
+				const preview = step.outputPreview?.replace(/\s+/g, " ").trim();
+				return preview ? `${step.toolName}: ${preview}` : step.toolName;
+			});
+	}
+
+	#maybeSchedulePhoenixResurrection(params: {
+		botId: string;
+		run: BotRun;
+		error: Error;
+		originalPrompt: string;
+		groupId: string | null;
+		threadId: string | null;
+		routineId: string | null;
+		workRef: string | null;
+		hadInlineImages: boolean;
+		cancelled: boolean;
+		isForegroundCandidate: boolean;
+		initialTaintLevel?: BotTaintLevel;
+		taintProvenance?: string | null;
+		trustZoneOverride?: BotTrustZone | null;
+		mcpGrantId?: string | null;
+		executionMode?: BotExecutionMode | null;
+		cwdOverride?: string | null;
+		resourceWorkspace?: string | null;
+		resourceBrowserProfile?: string | null;
+		originChannel?: { channelId: string; chatId: string } | null;
+	}): boolean {
+		const { botId, run, error, originalPrompt, groupId, threadId, routineId, workRef, hadInlineImages, cancelled } =
+			params;
+		const effectiveMcpGrantId = params.mcpGrantId ?? this.#store.getRunMcpGrantId(run.id) ?? null;
+		if (
+			this.#disposed ||
+			cancelled ||
+			!params.isForegroundCandidate ||
+			run.trigger !== "message" ||
+			routineId ||
+			workRef ||
+			effectiveMcpGrantId != null ||
+			this.#phoenixMaxResurrections <= 0
+		) {
+			return false;
+		}
+		const bot = this.#store.getBot(botId);
+		if (!bot || bot.status === "stopped") return false;
+		if (this.#store.getComputer(botId).takeover) return false;
+		if (groupId && !this.#store.getGroup(groupId)) return false;
+		if (threadId && !this.#store.getThread(threadId)) return false;
+		const configuredFallbacks = normalizeFallbackModels(bot.fallbackModels, bot.model);
+		if (!isPhoenixResurrectableError(error, { hasFallbackModels: configuredFallbacks.length > 0 })) {
+			return false;
+		}
+		const key = this.#phoenixScopeKey(botId, groupId, threadId);
+		const streak = this.#phoenixStreaks.get(key) ?? 0;
+		const reason = summarizeBotRetryReason(error);
+		if (streak >= this.#phoenixMaxResurrections) {
+			this.#recordAudit(
+				botId,
+				"run.phoenix_exhausted",
+				"deny",
+				`Phoenix watchdog exhausted (${streak}/${this.#phoenixMaxResurrections}): ${reason}`,
+				run.id,
+			);
+			return false;
+		}
+		const existingTimer = this.#phoenixTimers.get(key);
+		if (existingTimer) {
+			clearTimeout(existingTimer);
+			this.#phoenixTimers.delete(key);
+		}
+		const nextAttempt = streak + 1;
+		this.#phoenixStreaks.set(key, nextAttempt);
+		const delayMs = this.#phoenixBackoffMs[Math.min(streak, this.#phoenixBackoffMs.length - 1)] ?? 15_000;
+		const completedToolSteps = this.#formatCompletedToolSteps(run.id);
+		const droppedInlineImages = isMultimodalSessionPoisonError(error) && hadInlineImages;
+		const wasSessionPoison = isSessionPoisonError(error);
+		const scheduledTaintLevel: BotTaintLevel = elevateTaintLevel(
+			normalizeTaintLevel(params.initialTaintLevel),
+			this.#taintedTerminalRuns.has(run.id) ? "external_untrusted" : "none",
+		);
+		const scheduledTaintProvenance =
+			params.taintProvenance ?? (this.#taintedTerminalRuns.has(run.id) ? `phoenix_inherited_taint:${run.id}` : null);
+		this.#recordAudit(
+			botId,
+			"run.phoenix_resurrect",
+			"info",
+			`Scheduled Phoenix resurrection (${nextAttempt}/${this.#phoenixMaxResurrections}) in ${delayMs}ms: ${reason}`,
+			run.id,
+		);
+		const timer = setTimeout(
+			() => {
+				if (this.#phoenixTimers.get(key) !== timer) return;
+				this.#phoenixTimers.delete(key);
+				if (this.#disposed) return;
+				const liveBot = this.#store.getBot(botId);
+				if (!liveBot || liveBot.status === "stopped") {
+					this.#phoenixStreaks.delete(key);
+					return;
+				}
+				if (this.#store.getComputer(botId).takeover) {
+					this.#phoenixStreaks.delete(key);
+					return;
+				}
+				if (groupId && !this.#store.getGroup(groupId)) {
+					this.#phoenixStreaks.delete(key);
+					return;
+				}
+				if (threadId && !this.#store.getThread(threadId)) {
+					this.#phoenixStreaks.delete(key);
+					return;
+				}
+				const targetScope = groupId ? `group:${groupId}` : threadId ? `thread:${threadId}` : "chat";
+				const currentMainScope = this.#currentRunScopeByBot.get(botId) ?? null;
+				const activeMain = this.#activeRuns.get(botId);
+				const activeMainScope = activeMain ? this.#resolveExecutionScope(activeMain) : null;
+				const sameScopeRunning =
+					(threadId ? this.#parallelThreadRunning.has(threadId) : false) ||
+					currentMainScope === targetScope ||
+					activeMainScope === targetScope ||
+					(targetScope === "chat" && this.#compactingBots.has(botId));
+				const sameScopeQueued = (this.#queues.get(botId) ?? []).some(
+					q => this.#resolveExecutionScope(q) === targetScope,
+				);
+				if (sameScopeRunning || sameScopeQueued) return;
+				if (wasSessionPoison) {
+					this.#store.deleteSetting(`session_file:${botId}:${targetScope}`);
+					this.#sessions.get(botId)?.scopeSessions.delete(targetScope);
+				}
+				const effectiveTrustZone: BotTrustZone = params.trustZoneOverride ?? liveBot.trustZone ?? "privileged";
+				const healHistory =
+					effectiveTrustZone === "quarantined"
+						? { items: [] as SessionHealHistoryItem[], hasUntrustedData: false }
+						: this.#buildSessionHealHistory(botId, groupId, threadId, run.id);
+				const resurrectionTaintLevel: BotTaintLevel = elevateTaintLevel(
+					scheduledTaintLevel,
+					healHistory.hasUntrustedData ? "external_untrusted" : "none",
+				);
+				const resurrectionTaintProvenance =
+					scheduledTaintProvenance ??
+					(healHistory.hasUntrustedData && groupId ? `group_history:${groupId}` : null);
+				const livePrimaryKey = resolvePrimaryModelKey(liveBot.model);
+				const liveFallbacks = normalizeFallbackModels(liveBot.fallbackModels, liveBot.model);
+				const nextHealthyModel =
+					liveFallbacks.length > 0
+						? this.#modelCooldowns.pickNextModel(livePrimaryKey, liveFallbacks, new Set())
+						: null;
+				const modelSwitchedTo = nextHealthyModel && nextHealthyModel !== livePrimaryKey ? nextHealthyModel : null;
+				const resurrectionPrompt = buildPhoenixResurrectionPrompt({
+					attempt: nextAttempt,
+					maxAttempts: this.#phoenixMaxResurrections,
+					reason,
+					originalPrompt,
+					recentHistory: healHistory.items,
+					completedToolSteps,
+					droppedInlineImages,
+					modelSwitchedTo,
+				});
+				void this.#enqueue(
+					botId,
+					resurrectionPrompt,
+					"message",
+					null,
+					"queue",
+					"handoff",
+					null,
+					groupId ?? null,
+					undefined,
+					undefined,
+					undefined,
+					{
+						threadId: threadId ?? null,
+						forceFreshSession: true,
+						isPhoenixResurrection: true,
+						phoenixOriginalPrompt: originalPrompt,
+						...(groupId ? { postGroupReply: true } : {}),
+						...(resurrectionTaintLevel !== "none" ? { initialTaintLevel: resurrectionTaintLevel } : {}),
+						...(resurrectionTaintProvenance ? { taintProvenance: resurrectionTaintProvenance } : {}),
+						...(params.trustZoneOverride ? { trustZoneOverride: params.trustZoneOverride } : {}),
+						...(params.executionMode ? { executionMode: params.executionMode } : {}),
+						...(params.cwdOverride ? { cwdOverride: params.cwdOverride } : {}),
+						...(params.resourceWorkspace ? { resourceWorkspace: params.resourceWorkspace } : {}),
+						...(params.resourceBrowserProfile ? { resourceBrowserProfile: params.resourceBrowserProfile } : {}),
+						...(params.originChannel ? { originChannel: params.originChannel } : {}),
+					},
+				).catch(enqueueErr => {
+					this.#recordLog(
+						botId,
+						"warn",
+						`Phoenix resurrection enqueue failed: ${enqueueErr instanceof Error ? enqueueErr.message : String(enqueueErr)}`,
+					);
+				});
+			},
+			Math.max(0, delayMs),
+		);
+		timer.unref?.();
+		this.#phoenixTimers.set(key, timer);
+		return true;
+	}
+
 	#sweepIdleSessions(): void {
 		if (this.#disposed) return;
 		const now = Date.now();
@@ -1922,8 +2285,89 @@ export class BotRuntime {
 				this.#closeSession(botId);
 			}
 		}
+		// Zombie running run reaper: recover SQLite `running` runs >30s old with no live runtime owner.
+		let activeRuns: BotRun[];
+		try {
+			activeRuns = this.#store.listActiveRuns();
+		} catch {
+			return;
+		}
+		for (const run of activeRuns) {
+			if (this.#disposed) return;
+			if (run.state !== "running") continue;
+			const startedOrCreated = run.startedAt ?? run.createdAt;
+			if (now - startedOrCreated < 30_000) continue;
+			const isLivePrimary =
+				this.#activeRuns.get(run.botId)?.runId === run.id || this.#currentRunIdByBot.get(run.botId) === run.id;
+			const isLiveParallel =
+				this.#parallelThreadActive.has(run.id) ||
+				(run.threadId ? this.#parallelThreadRunning.has(run.threadId) : false);
+			let isLiveDelegation = this.#delegationByWorkerRunId.has(run.id);
+			if (!isLiveDelegation) {
+				for (const del of this.#activeDelegations.values()) {
+					if (del.runId === run.id || del.fromRunId === run.id) {
+						isLiveDelegation = true;
+						break;
+					}
+				}
+			}
+			if (isLivePrimary || isLiveParallel || isLiveDelegation) continue;
+			const orphanErrMsg = "Recovered orphaned running task";
+			const failed = this.#store.updateRun(run.id, {
+				state: "failed",
+				endedAt: now,
+				error: orphanErrMsg,
+			});
+			this.#failRunningToolSteps(run.id);
+			if (failed) {
+				this.#cleanupTerminalRun(failed);
+				this.#events.emit({ type: "run.updated", run: failed });
+				this.#recordAudit(run.botId, "run.orphan_reaped", "info", orphanErrMsg, run.id);
+				const zombieMcpGrantId = this.#store.getRunMcpGrantId(failed.id) ?? null;
+				const isForegroundMsg =
+					zombieMcpGrantId == null &&
+					failed.trigger === "message" &&
+					!failed.routineId &&
+					(failed.source === "chat" || failed.source === undefined || failed.source === null);
+				if (isForegroundMsg) {
+					let originalPrompt = "";
+					if (failed.groupId) {
+						const gMsgs = this.#store.listGroupMessages(failed.groupId, 16);
+						const lastUser = [...gMsgs].reverse().find(m => m.senderKind === "user" && m.content.trim());
+						originalPrompt = lastUser?.content.trim() ?? "";
+					} else {
+						const msgs = this.#store.listMessages(failed.botId, 20, undefined, failed.threadId ?? null);
+						const exactUser = msgs.find(m => m.runId === failed.id && m.role === "user" && m.content.trim());
+						const lastUser = [...msgs].reverse().find(m => m.role === "user" && m.content.trim());
+						originalPrompt = exactUser?.content.trim() ?? lastUser?.content.trim() ?? "";
+					}
+					if (originalPrompt) {
+						this.#maybeSchedulePhoenixResurrection({
+							botId: failed.botId,
+							run: failed,
+							error: new BotRunError(orphanErrMsg, { retryable: true }),
+							originalPrompt,
+							groupId: failed.groupId ?? null,
+							threadId: failed.threadId ?? null,
+							routineId: null,
+							workRef: null,
+							hadInlineImages: false,
+							cancelled: false,
+							isForegroundCandidate: true,
+							mcpGrantId: zombieMcpGrantId,
+							initialTaintLevel: this.#taintedTerminalRuns.has(failed.id) ? "external_untrusted" : "none",
+						});
+					}
+				}
+			}
+		}
+		let allBots: BotProfile[];
+		try {
+			allBots = this.#store.listBots();
+		} catch {
+			return;
+		}
 		const busyBotIds = this.#collectBusyBotIds();
-		const allBots = this.#store.listBots();
 		const chiefId = allBots.find(b => b.isMain)?.id ?? null;
 		for (const bot of allBots) {
 			if (!bot.ephemeral || bot.isMain) continue;
@@ -2231,6 +2675,8 @@ export class BotRuntime {
 			this.#events.emit({ type: "computer.updated", computer: nextComputer });
 		}
 		if (modelChanged) {
+			this.#modelCooldowns.clear(resolvePrimaryModelKey(updated.model));
+			this.#modelCooldowns.clear(updated.model);
 			const prevCompactedAt = this.#contextUsageByBot.get(updated.id)?.lastCompactedAt ?? 0;
 			this.#compactionPolicy.recordActivity(
 				updated.id,
@@ -2417,6 +2863,11 @@ export class BotRuntime {
 			clearTimeout(timer);
 		}
 		this.#ephemeralRetireTimers.clear();
+		for (const timer of this.#phoenixTimers.values()) {
+			clearTimeout(timer);
+		}
+		this.#phoenixTimers.clear();
+		this.#phoenixStreaks.clear();
 		this.#waitWorkObservedDelegationIds.clear();
 		this.#taintedDelegationIds.clear();
 		this.#waitingOnBots.clear();
@@ -2567,6 +3018,8 @@ export class BotRuntime {
 					() => undefined,
 				);
 			}
+		} else if (res.success !== false && !isRpcSessionChangeCancelled(res) && parsedModel) {
+			botSession.appliedModel = `${parsedModel.provider}/${parsedModel.modelId}`;
 		}
 		return res;
 	}
@@ -2575,7 +3028,7 @@ export class BotRuntime {
 		botSession: BotSession,
 		bot: BotProfile,
 		scope: string,
-		options?: { preserveSession?: boolean },
+		options?: { preserveSession?: boolean; forceFreshSession?: boolean },
 	): Promise<void> {
 		return this.#withScopeSwitchLock(bot.id, () => this.#ensureSessionScopeUnlocked(botSession, bot, scope, options));
 	}
@@ -2584,20 +3037,29 @@ export class BotRuntime {
 		botSession: BotSession,
 		bot: BotProfile,
 		scope: string,
-		options?: { preserveSession?: boolean },
+		options?: { preserveSession?: boolean; forceFreshSession?: boolean },
 	): Promise<void> {
 		const isEphemeralScope = scope === "routine" || scope === "handoff";
+		const forceFresh = options?.forceFreshSession === true;
 		if (
+			!forceFresh &&
 			botSession.currentScope !== null &&
 			botSession.currentScope === scope &&
 			(!isEphemeralScope || options?.preserveSession === true)
 		) {
 			return;
 		}
+		if (forceFresh) {
+			botSession.scopeSessions.delete(scope);
+			if (!isEphemeralScope) {
+				this.#store.deleteSetting(`session_file:${bot.id}:${scope}`);
+			}
+		}
 		if (
 			botSession.currentScope !== null &&
 			botSession.currentScope !== "routine" &&
-			botSession.currentScope !== "handoff"
+			botSession.currentScope !== "handoff" &&
+			!(forceFresh && botSession.currentScope === scope)
 		) {
 			const prevState = await this.#sendRpcOnSession(
 				botSession,
@@ -2614,9 +3076,12 @@ export class BotRuntime {
 				this.#store.setSetting(`session_file:${bot.id}:${botSession.currentScope}`, prevFile);
 			}
 		}
-		const targetFile = !isEphemeralScope
-			? botSession.scopeSessions.get(scope) || this.#store.getSetting(`session_file:${bot.id}:${scope}`) || undefined
-			: undefined;
+		const targetFile =
+			!forceFresh && !isEphemeralScope
+				? botSession.scopeSessions.get(scope) ||
+					this.#store.getSetting(`session_file:${bot.id}:${scope}`) ||
+					undefined
+				: undefined;
 		let switched = false;
 		if (targetFile) {
 			let swRes: RpcResponse;
@@ -2640,7 +3105,7 @@ export class BotRuntime {
 		}
 		let reusedFreshStartupFile: string | undefined;
 		if (!switched) {
-			let needsNewSession = isEphemeralScope || botSession.currentScope !== null;
+			let needsNewSession = forceFresh || isEphemeralScope || botSession.currentScope !== null;
 			if (!needsNewSession) {
 				// Startup session with currentScope === null and no persisted targetFile yet:
 				// inspect get_state() to verify it is genuinely empty and not owned by another scope
@@ -2803,6 +3268,7 @@ export class BotRuntime {
 		const existing = this.#store.getThread(threadId);
 		if (!existing) return false;
 		const botId = existing.botId;
+		this.#cancelPhoenixForScope(botId, null, threadId);
 		const threadScope = `thread:${threadId}`;
 
 		// 1) If an active run on this bot belongs to this thread, abort & cancel it.
@@ -2965,11 +3431,7 @@ export class BotRuntime {
 			if (tracked) return tracked;
 			const activeRun = this.#activeRuns.get(botId);
 			if (activeRun) {
-				if (activeRun.source === "routine") return "routine";
-				if (activeRun.source === "handoff") return "handoff";
-				if (activeRun.groupId) return `group:${activeRun.groupId}`;
-				if (activeRun.threadId) return `thread:${activeRun.threadId}`;
-				return "chat";
+				return this.#resolveExecutionScope(activeRun);
 			}
 			return this.#compactingBots.has(botId) ? "chat" : null;
 		};
@@ -3609,6 +4071,7 @@ export class BotRuntime {
 
 	async resetSession(botId: string): Promise<void> {
 		this.#bumpSessionGeneration(botId);
+		this.#cancelAllPhoenixForBot(botId);
 		this.#cancelPromptSuggestion(botId, true);
 		this.#compactionPolicy.resetBot(botId);
 		this.#autoCompactingBots.delete(botId);
@@ -3912,6 +4375,7 @@ export class BotRuntime {
 			.filter(b => b.parentBotId === botId)
 			.map(b => b.id);
 		this.#bumpSessionGeneration(botId);
+		this.#cancelAllPhoenixForBot(botId);
 		this.#cancelEphemeralRetireTimer(botId);
 		this.#clearPendingSwarmWakesForBot(botId, { flushDeferredRetires: false });
 		this.#cancelPromptSuggestion(botId, true);
@@ -4080,6 +4544,7 @@ export class BotRuntime {
 		} else {
 			this.#cancelPromptSuggestion(botId, true);
 		}
+		this.#cancelPhoenixForScope(botId, null, normalizedThreadId, true);
 		const staged = await this.#stageRemoteAttachments(botId, attachments);
 		const modelPrompt = `${trimmed || "(User sent attachment(s) without text.)"}${staged.promptSuffix}`;
 		return await this.#enqueue(
@@ -4214,6 +4679,7 @@ export class BotRuntime {
 	async cancelRun(runId: string): Promise<BotRun | null> {
 		const run = this.#store.getRun(runId);
 		if (!run) return null;
+		this.#cancelPhoenixForScope(run.botId, run.groupId, run.threadId);
 		if (isTerminalRunState(run.state)) {
 			this.#cleanupTerminalRun(run);
 			return run;
@@ -5203,6 +5669,7 @@ export class BotRuntime {
 	}
 
 	async takeover(botId: string, options?: { preserveActiveRun?: boolean }): Promise<BotComputer> {
+		this.#cancelAllPhoenixForBot(botId);
 		this.#cancelEphemeralRetireTimer(botId);
 		this.#clearPendingSwarmWakesForBot(botId);
 		const computer: BotComputer = {
@@ -5409,6 +5876,7 @@ export class BotRuntime {
 	async stopComputer(botId: string): Promise<BotComputer> {
 		const bot = this.#store.getBot(botId);
 		if (!bot) throw new Error("Bot not found.");
+		this.#cancelAllPhoenixForBot(botId);
 		this.#cancelEphemeralRetireTimer(botId);
 		this.#clearPendingSwarmWakesForBot(botId);
 		// Mark stopped and cancel queued runs BEFORE quiescing so #drain never auto-restarts the container (#7).
@@ -5966,6 +6434,7 @@ export class BotRuntime {
 
 	deleteGroup(groupId: string, options?: { excludeRunId?: string }): void {
 		const excludeRunId = options?.excludeRunId;
+		this.#cancelAllPhoenixForGroup(groupId);
 		const activeSession = this.#activeGroupSessions.get(groupId);
 		if (activeSession) {
 			activeSession.cancel("Group deleted");
@@ -6028,6 +6497,7 @@ export class BotRuntime {
 		if (!trimmed && (!attachments || attachments.length === 0)) {
 			throw new Error("Message or attachment is required.");
 		}
+		this.#cancelAllPhoenixForGroup(groupId);
 
 		const initialHybridMentions = this.#resolveHybridGroupMentions(trimmed, groupId, members);
 		const uniqueMentions = initialHybridMentions.remoteMemberIds;
@@ -6079,6 +6549,7 @@ export class BotRuntime {
 			},
 		);
 		this.#events.emit({ type: "group.message.created", message: userMsg });
+		this.#cancelAllPhoenixForGroup(groupId);
 
 		const acceptedBySession = isSessionRunning && activeController ? activeController.onHumanMessage(userMsg) : false;
 		let targets: BotProfile[];
@@ -6505,6 +6976,9 @@ export class BotRuntime {
 			postGroupReply?: boolean;
 			runTimeoutMs?: number | null;
 			suppressWaveNoop?: boolean;
+			forceFreshSession?: boolean;
+			isPhoenixResurrection?: boolean;
+			phoenixOriginalPrompt?: string;
 			onUserMessageCreated?: (message: BotMessage) => void;
 		},
 	): Promise<BotRun> {
@@ -6574,6 +7048,9 @@ export class BotRuntime {
 			postGroupReply?: boolean;
 			runTimeoutMs?: number | null;
 			suppressWaveNoop?: boolean;
+			forceFreshSession?: boolean;
+			isPhoenixResurrection?: boolean;
+			phoenixOriginalPrompt?: string;
 			onUserMessageCreated?: (message: BotMessage) => void;
 		},
 	): BotRun {
@@ -6582,6 +7059,9 @@ export class BotRuntime {
 		this.#cancelEphemeralRetireTimer(botId);
 		if (this.#store.getComputer(botId).takeover) throw new Error("A person is controlling this bot's computer.");
 		const normalizedThreadId = extra?.threadId?.trim() || null;
+		if (source === "chat") {
+			this.#cancelPhoenixForScope(botId, groupId, normalizedThreadId);
+		}
 		if (normalizedThreadId) {
 			const thread = this.#store.getThread(normalizedThreadId);
 			if (!thread || thread.botId !== botId) {
@@ -6679,6 +7159,9 @@ export class BotRuntime {
 				? { runTimeoutMs: extra.runTimeoutMs }
 				: {}),
 			...(extra?.suppressWaveNoop === true ? { suppressWaveNoop: true } : {}),
+			...(extra?.forceFreshSession === true ? { forceFreshSession: true } : {}),
+			...(extra?.isPhoenixResurrection === true ? { isPhoenixResurrection: true } : {}),
+			...(extra?.phoenixOriginalPrompt ? { phoenixOriginalPrompt: extra.phoenixOriginalPrompt } : {}),
 			depth: lineage?.depth ?? 0,
 			rootKey,
 			ancestors: lineage?.ancestors ?? [botId],
@@ -6758,16 +7241,7 @@ export class BotRuntime {
 			if ((this.#queues.get(botId)?.length ?? 0) > 0) void this.#drain(botId);
 			return;
 		}
-		const runScope =
-			next.source === "routine"
-				? "routine"
-				: next.source === "handoff"
-					? "handoff"
-					: next.groupId
-						? `group:${next.groupId}`
-						: next.threadId
-							? `thread:${next.threadId}`
-							: "chat";
+		const runScope = this.#resolveExecutionScope(next);
 		this.#running.add(botId);
 		this.#currentRunIdByBot.set(botId, next.run.id);
 		this.#currentRunScopeByBot.set(botId, runScope);
@@ -6859,6 +7333,8 @@ export class BotRuntime {
 		};
 		let current = this.#store.updateRun(next.run.id, { state: "running", startedAt: Date.now() });
 		if (current) this.#events.emit({ type: "run.updated", run: current });
+		let terminalFailureError: Error | null = null;
+		let terminalFailureCancelled = false;
 		try {
 			// Reload staged image attachments if recovered from persistent queue after host restart.
 			if ((!next.images || next.images.length === 0) && next.attachments && next.attachments.length > 0) {
@@ -6884,7 +7360,20 @@ export class BotRuntime {
 			let continuationRetries = 0;
 			let preserveSessionForNextAttempt = false;
 			let lastContinuationReason = "";
-			for (let attempt = 0; ; attempt += 1) {
+			let sessionHealAttempted = false;
+			let forceFreshSessionForNextAttempt = next.forceFreshSession === true;
+			let dropInlineImagesForNextAttempt = false;
+			const baseOriginalPrompt = next.phoenixOriginalPrompt ?? next.prompt;
+			const rawPrimaryModel = next.modelOverride?.trim() || bot.model.trim();
+			const primaryModelKey = resolvePrimaryModelKey(rawPrimaryModel);
+			const initialFallbacks = normalizeFallbackModels(bot.fallbackModels, rawPrimaryModel);
+			const triedModels = new Set<string>();
+			let activeModel =
+				this.#modelCooldowns.pickNextModel(primaryModelKey, initialFallbacks, triedModels) ?? primaryModelKey;
+			let failoverSwitches = 0;
+			let regularAttempt = 0;
+			const maxLoopIterations = (this.#maxRunRetries + 2) * (initialFallbacks.length + 3) + 6;
+			for (let loopIter = 0; loopIter < maxLoopIterations; loopIter += 1) {
 				try {
 					await this.#ensureComputer(bot, next.run.id);
 					if (this.#disposed || this.#cancelledRuns.has(next.run.id)) throw new Error("Run cancelled.");
@@ -6990,15 +7479,55 @@ export class BotRuntime {
 					if (this.#staleSessions.delete(botId)) {
 						this.#closeSession(botId);
 					}
+					const botPrimaryKey = resolvePrimaryModelKey(bot.model);
+					const isRunningBotDefaultPrimary = activeModel === botPrimaryKey && isDefaultPrimaryModelKey(bot.model);
+					const effectiveModelOverride =
+						isRunningBotDefaultPrimary ||
+						isDefaultPrimaryModelKey(activeModel) ||
+						activeModel === bot.model.trim()
+							? null
+							: activeModel;
+					if (effectiveModelOverride === null && isDefaultPrimaryModelKey(bot.model)) {
+						const warmSession = this.#sessions.get(botId);
+						if (warmSession?.appliedModel && !isDefaultPrimaryModelKey(warmSession.appliedModel)) {
+							if (warmSession.defaultModel) {
+								const restored = await this.#applyModelOnSession(
+									warmSession,
+									botId,
+									warmSession.defaultModel.provider,
+									warmSession.defaultModel.modelId,
+								);
+								if (restored) {
+									warmSession.appliedModel = null;
+								} else {
+									this.#closeSession(botId);
+								}
+							} else {
+								this.#closeSession(botId);
+							}
+						}
+					}
 					const effectivePreserveSession = preserveSessionForNextAttempt && this.#sessions.has(botId);
 					if (continuationRetries > 0 && preserveSessionForNextAttempt && !effectivePreserveSession) {
-						activePrompt = buildMidRunContinuationPrompt(lastContinuationReason, next.prompt);
+						activePrompt = buildMidRunContinuationPrompt(lastContinuationReason, baseOriginalPrompt);
 					}
-					const execMeta = continuationRetries > 0 && next.images ? { ...next, images: undefined } : next;
+					const useForceFreshSession = forceFreshSessionForNextAttempt;
+					forceFreshSessionForNextAttempt = false;
+					const execMeta =
+						(continuationRetries > 0 || dropInlineImagesForNextAttempt) && next.images
+							? { ...next, images: undefined }
+							: next;
 					await this.#execute(bot, next.run.id, activePrompt, execMeta, {
 						...(effectivePreserveSession ? { preserveSession: true } : {}),
-						...(continuationRetries > 0 ? { originalPrompt: next.prompt } : {}),
+						...(useForceFreshSession ? { forceFreshSession: true } : {}),
+						modelOverride: effectiveModelOverride,
+						...(continuationRetries > 0 || sessionHealAttempted || next.phoenixOriginalPrompt
+							? { originalPrompt: baseOriginalPrompt }
+							: {}),
 					});
+					if (activeModel) {
+						this.#modelCooldowns.clear(activeModel);
+					}
 					break;
 				} catch (error) {
 					const err = error instanceof Error ? error : new Error(String(error));
@@ -7015,8 +7544,92 @@ export class BotRuntime {
 					this.#lastAssistantTexts.delete(next.run.id);
 					const cancelled = this.#cancelledRuns.has(next.run.id);
 					const layer1Exhausted = this.#layer1RetryExhaustedRuns.has(next.run.id);
+					const poisonErr = isSessionPoisonError(err);
 					const retryableErr = !layer1Exhausted && isRetryableBotRunError(err);
 					const maxContinuationRetries = Math.min(this.#maxRunRetries, MAX_MID_RUN_CONTINUATION_RETRIES);
+
+					// Tier 1: 1-shot Session-Poison Auto-Heal (takes priority over blind retry on poisoned transcripts)
+					const canSessionHeal =
+						!sessionHealAttempted &&
+						!this.#disposed &&
+						!cancelled &&
+						!hadApproval &&
+						!hadAssistantMessage &&
+						!hadDelegation &&
+						!hadOrphanedToolSteps &&
+						poisonErr;
+					if (canSessionHeal) {
+						sessionHealAttempted = true;
+						forceFreshSessionForNextAttempt = true;
+						preserveSessionForNextAttempt = false;
+						this.#layer1RetryExhaustedRuns.delete(next.run.id);
+						const isMultimodal = isMultimodalSessionPoisonError(err);
+						const droppedInlineImages = isMultimodal && Boolean(next.images && next.images.length > 0);
+						if (isMultimodal) {
+							dropInlineImagesForNextAttempt = true;
+						}
+						const reason = summarizeBotRetryReason(err);
+						const completedToolSteps = this.#formatCompletedToolSteps(next.run.id);
+						const effectiveTrustZoneForHeal: BotTrustZone =
+							next.trustZoneOverride ?? bot.trustZone ?? "privileged";
+						const shouldIsolateHealHistory =
+							next.workRef != null ||
+							next.run.routineId != null ||
+							next.source === "routine" ||
+							(next.source === "handoff" && !next.isPhoenixResurrection) ||
+							effectiveTrustZoneForHeal === "quarantined";
+						const healHistory = shouldIsolateHealHistory
+							? { items: [] as SessionHealHistoryItem[], hasUntrustedData: false }
+							: this.#buildSessionHealHistory(botId, next.groupId, next.threadId, next.run.id);
+						if (healHistory.hasUntrustedData) {
+							next.initialTaintLevel = elevateTaintLevel(
+								normalizeTaintLevel(next.initialTaintLevel),
+								"external_untrusted",
+							);
+							if (!next.taintProvenance && next.groupId) {
+								next.taintProvenance = `group_history:${next.groupId}`;
+							}
+						}
+						activePrompt = buildSessionHealPrompt({
+							reason,
+							originalPrompt: baseOriginalPrompt,
+							recentHistory: healHistory.items,
+							completedToolSteps,
+							droppedInlineImages,
+						});
+						if (SESSION_DIED_ERROR_RE.test(err.message)) {
+							this.#readyContainers.delete(botId);
+							this.#closeSession(botId);
+						}
+						this.#recordAudit(
+							botId,
+							"run.session_healed",
+							"info",
+							`Auto-healed poisoned session: ${reason}`,
+							next.run.id,
+						);
+						const healSnap = this.#store.getRun(next.run.id) ?? current ?? next.run;
+						this.#events.emit({
+							type: "run.updated",
+							run: {
+								...healSnap,
+								retryAttempt: 1,
+								retryMaxAttempts: 1,
+								retryReason: `Auto-healing session: ${reason}`,
+							},
+						});
+						const refreshedBot = this.#store.getBot(botId);
+						if (!refreshedBot || refreshedBot.status === "stopped") {
+							throw new Error(refreshedBot ? "Bot computer was stopped." : "Bot not found.");
+						}
+						if (this.#store.getComputer(botId).takeover) {
+							throw new Error("A person is controlling this bot's computer.");
+						}
+						bot = refreshedBot;
+						lockBotName = refreshedBot.name;
+						continue;
+					}
+
 					const canBlindRetry =
 						!this.#disposed &&
 						!hadApproval &&
@@ -7024,7 +7637,8 @@ export class BotRuntime {
 						!hadAssistantMessage &&
 						!hadDelegation &&
 						!cancelled &&
-						attempt < this.#maxRunRetries &&
+						!poisonErr &&
+						regularAttempt < this.#maxRunRetries &&
 						retryableErr;
 					const canContinueRetry =
 						!this.#disposed &&
@@ -7036,121 +7650,196 @@ export class BotRuntime {
 						!hadAssistantMessage &&
 						!hadDelegation &&
 						!cancelled &&
+						!poisonErr &&
 						continuationRetries < maxContinuationRetries &&
 						retryableErr;
-					if (!canBlindRetry && !canContinueRetry) {
-						this.#readyContainers.delete(botId);
-						this.#closeSession(botId);
-						throw err;
-					}
-					const reason = summarizeBotRetryReason(err);
-					this.#runRetryAttemptsByRunId.set(
-						next.run.id,
-						(this.#runRetryAttemptsByRunId.get(next.run.id) ?? 0) + 1,
-					);
-					if (this.#runRetryAttemptsByRunId.size > 500) {
-						const oldestKey = this.#runRetryAttemptsByRunId.keys().next().value;
-						if (oldestKey !== undefined) this.#runRetryAttemptsByRunId.delete(oldestKey);
-					}
-					let retryAttempt: number;
-					let retryMaxAttempts: number;
-					let delayMs: number;
-					if (canContinueRetry) {
-						continuationRetries += 1;
-						retryAttempt = continuationRetries;
-						retryMaxAttempts = maxContinuationRetries;
-						delayMs = botRetryDelayMs(retryAttempt, {
-							baseMs: this.#retryBaseDelayMs,
-							errorMessage: err.message,
-						});
-						const effectiveTrustZone: BotTrustZone = next.trustZoneOverride ?? bot.trustZone ?? "privileged";
-						const useEphemeralQuarantinedSession =
-							effectiveTrustZone === "quarantined" && (bot.trustZone ?? "privileged") !== "quarantined";
-						const sessionDied =
-							!this.#sessions.has(botId) ||
-							this.#staleSessions.has(botId) ||
-							SESSION_DIED_ERROR_RE.test(err.message);
-						const willPreserveLiveSession = !sessionDied && !useEphemeralQuarantinedSession;
-						if (sessionDied) {
+
+					if (canBlindRetry || canContinueRetry) {
+						const reason = summarizeBotRetryReason(err);
+						this.#runRetryAttemptsByRunId.set(
+							next.run.id,
+							(this.#runRetryAttemptsByRunId.get(next.run.id) ?? 0) + 1,
+						);
+						if (this.#runRetryAttemptsByRunId.size > 500) {
+							const oldestKey = this.#runRetryAttemptsByRunId.keys().next().value;
+							if (oldestKey !== undefined) this.#runRetryAttemptsByRunId.delete(oldestKey);
+						}
+						let retryAttempt: number;
+						let retryMaxAttempts: number;
+						let delayMs: number;
+						if (canContinueRetry) {
+							continuationRetries += 1;
+							retryAttempt = continuationRetries;
+							retryMaxAttempts = maxContinuationRetries;
+							delayMs = botRetryDelayMs(retryAttempt, {
+								baseMs: this.#retryBaseDelayMs,
+								errorMessage: err.message,
+							});
+							const effectiveTrustZone: BotTrustZone = next.trustZoneOverride ?? bot.trustZone ?? "privileged";
+							const useEphemeralQuarantinedSession =
+								effectiveTrustZone === "quarantined" && (bot.trustZone ?? "privileged") !== "quarantined";
+							const sessionDied =
+								!this.#sessions.has(botId) ||
+								this.#staleSessions.has(botId) ||
+								SESSION_DIED_ERROR_RE.test(err.message);
+							const willPreserveLiveSession = !sessionDied && !useEphemeralQuarantinedSession;
+							if (sessionDied) {
+								this.#readyContainers.delete(botId);
+								this.#closeSession(botId);
+							}
+							preserveSessionForNextAttempt = willPreserveLiveSession;
+							lastContinuationReason = reason;
+							activePrompt = willPreserveLiveSession
+								? buildMidRunContinuationPrompt(reason)
+								: buildMidRunContinuationPrompt(reason, baseOriginalPrompt);
+							this.#recordAudit(
+								botId,
+								"run.resume_retry",
+								"info",
+								`Resuming interrupted run (${retryAttempt}/${retryMaxAttempts}) in ${delayMs}ms: ${reason}`,
+								next.run.id,
+							);
+						} else {
+							regularAttempt += 1;
+							preserveSessionForNextAttempt = false;
 							this.#readyContainers.delete(botId);
 							this.#closeSession(botId);
+							retryAttempt = regularAttempt;
+							retryMaxAttempts = this.#maxRunRetries;
+							delayMs = botRetryDelayMs(retryAttempt, {
+								baseMs: this.#retryBaseDelayMs,
+								errorMessage: err.message,
+							});
+							this.#recordAudit(
+								botId,
+								"run.retry",
+								"info",
+								`Retrying run (${retryAttempt}/${this.#maxRunRetries}) in ${delayMs}ms: ${reason}`,
+								next.run.id,
+							);
 						}
-						preserveSessionForNextAttempt = willPreserveLiveSession;
-						lastContinuationReason = reason;
-						activePrompt = willPreserveLiveSession
-							? buildMidRunContinuationPrompt(reason)
-							: buildMidRunContinuationPrompt(reason, next.prompt);
-						this.#recordAudit(
-							botId,
-							"run.resume_retry",
-							"info",
-							`Resuming interrupted run (${retryAttempt}/${retryMaxAttempts}) in ${delayMs}ms: ${reason}`,
-							next.run.id,
+						const runningSnap = this.#store.getRun(next.run.id);
+						if (runningSnap) {
+							this.#events.emit({
+								type: "run.updated",
+								run: {
+									...runningSnap,
+									retryAttempt,
+									retryMaxAttempts,
+									retryReason: reason,
+								},
+							});
+						}
+						// Release held resource locks during retry backoff so peer bots aren't starved.
+						const retryLockCtrl = this.#runLockControls.get(next.run.id);
+						retryLockCtrl?.pause();
+						const waited = await cancellableSleep(
+							delayMs,
+							() => this.#disposed || this.#cancelledRuns.has(next.run.id),
 						);
-					} else {
-						preserveSessionForNextAttempt = false;
-						this.#readyContainers.delete(botId);
-						this.#closeSession(botId);
-						retryAttempt = attempt + 1;
-						retryMaxAttempts = this.#maxRunRetries;
-						delayMs = botRetryDelayMs(retryAttempt, {
-							baseMs: this.#retryBaseDelayMs,
-							errorMessage: err.message,
-						});
-						this.#recordAudit(
-							botId,
-							"run.retry",
-							"info",
-							`Retrying run (${retryAttempt}/${this.#maxRunRetries}) in ${delayMs}ms: ${reason}`,
-							next.run.id,
-						);
+						if (!waited || this.#disposed || this.#cancelledRuns.has(next.run.id)) {
+							throw new Error("Run cancelled.");
+						}
+						const refreshedBot = this.#store.getBot(botId);
+						if (!refreshedBot || refreshedBot.status === "stopped") {
+							throw new Error(refreshedBot ? "Bot computer was stopped." : "Bot not found.");
+						}
+						if (this.#store.getComputer(botId).takeover) {
+							throw new Error("A person is controlling this bot's computer.");
+						}
+						bot = refreshedBot;
+						lockBotName = refreshedBot.name;
+						if (retryLockCtrl) {
+							await retryLockCtrl.resume();
+						}
+						const clearSnap = this.#store.getRun(next.run.id);
+						if (clearSnap) {
+							this.#events.emit({
+								type: "run.updated",
+								run: {
+									...clearSnap,
+									retryAttempt: null,
+									retryMaxAttempts: null,
+									retryReason: null,
+								},
+							});
+						}
+						continue;
 					}
-					const runningSnap = this.#store.getRun(next.run.id);
-					if (runningSnap) {
-						this.#events.emit({
-							type: "run.updated",
-							run: {
-								...runningSnap,
-								retryAttempt,
-								retryMaxAttempts,
-								retryReason: reason,
-							},
-						});
+
+					// Tier 2: Fallback Model Failover with Per-Model Cooldown
+					const liveBotForFailover: BotProfile = this.#store.getBot(botId) ?? bot;
+					const liveRawPrimary = next.modelOverride?.trim() || liveBotForFailover.model.trim();
+					const livePrimaryKey = resolvePrimaryModelKey(liveRawPrimary);
+					const liveFallbacks = normalizeFallbackModels(liveBotForFailover.fallbackModels, liveRawPrimary);
+					const canModelFailover =
+						!this.#disposed &&
+						!cancelled &&
+						!hadApproval &&
+						!hadAssistantMessage &&
+						!hadDelegation &&
+						!hadOrphanedToolSteps &&
+						liveFallbacks.length > 0 &&
+						isModelFailoverEligibleError(err);
+					if (canModelFailover) {
+						if (activeModel) {
+							triedModels.add(activeModel);
+							this.#modelCooldowns.markFailed(activeModel, Date.now(), this.#modelCooldownMs);
+						}
+						const nextModel = this.#modelCooldowns.pickNextModel(livePrimaryKey, liveFallbacks, triedModels);
+						if (nextModel && nextModel !== activeModel) {
+							const previousActiveModel = isDefaultPrimaryModelKey(activeModel) ? "default" : activeModel;
+							const nextModelLabel = isDefaultPrimaryModelKey(nextModel) ? "default" : nextModel;
+							activeModel = nextModel;
+							failoverSwitches += 1;
+							regularAttempt = 0;
+							this.#layer1RetryExhaustedRuns.delete(next.run.id);
+							preserveSessionForNextAttempt = false;
+							if (poisonErr) {
+								forceFreshSessionForNextAttempt = true;
+								if (isMultimodalSessionPoisonError(err)) {
+									dropInlineImagesForNextAttempt = true;
+								}
+							}
+							if (SESSION_DIED_ERROR_RE.test(err.message)) {
+								this.#readyContainers.delete(botId);
+								this.#closeSession(botId);
+							}
+							const reason = summarizeBotRetryReason(err);
+							this.#recordAudit(
+								botId,
+								"run.model_failover",
+								"info",
+								`Switched model ${previousActiveModel} -> ${nextModelLabel}: ${reason}`,
+								next.run.id,
+							);
+							const failoverSnap = this.#store.getRun(next.run.id) ?? current ?? next.run;
+							this.#events.emit({
+								type: "run.updated",
+								run: {
+									...failoverSnap,
+									retryAttempt: failoverSwitches,
+									retryMaxAttempts: Math.max(failoverSwitches, liveFallbacks.length),
+									retryReason: `Switching to ${nextModelLabel}: ${reason}`,
+								},
+							});
+							if (liveBotForFailover.status === "stopped") {
+								throw new Error("Bot computer was stopped.");
+							}
+							if (this.#store.getComputer(botId).takeover) {
+								throw new Error("A person is controlling this bot's computer.");
+							}
+							bot = liveBotForFailover;
+							lockBotName = liveBotForFailover.name;
+							continue;
+						}
+					} else if (activeModel && liveFallbacks.length > 0 && !cancelled && isModelFailoverEligibleError(err)) {
+						this.#modelCooldowns.markFailed(activeModel, Date.now(), this.#modelCooldownMs);
 					}
-					// Release held resource locks during retry backoff so peer bots aren't starved.
-					const retryLockCtrl = this.#runLockControls.get(next.run.id);
-					retryLockCtrl?.pause();
-					const waited = await cancellableSleep(
-						delayMs,
-						() => this.#disposed || this.#cancelledRuns.has(next.run.id),
-					);
-					if (!waited || this.#disposed || this.#cancelledRuns.has(next.run.id)) {
-						throw new Error("Run cancelled.");
-					}
-					const refreshedBot = this.#store.getBot(botId);
-					if (!refreshedBot || refreshedBot.status === "stopped") {
-						throw new Error(refreshedBot ? "Bot computer was stopped." : "Bot not found.");
-					}
-					if (this.#store.getComputer(botId).takeover) {
-						throw new Error("A person is controlling this bot's computer.");
-					}
-					bot = refreshedBot;
-					lockBotName = refreshedBot.name;
-					if (retryLockCtrl) {
-						await retryLockCtrl.resume();
-					}
-					const clearSnap = this.#store.getRun(next.run.id);
-					if (clearSnap) {
-						this.#events.emit({
-							type: "run.updated",
-							run: {
-								...clearSnap,
-								retryAttempt: null,
-								retryMaxAttempts: null,
-								retryReason: null,
-							},
-						});
-					}
+
+					this.#readyContainers.delete(botId);
+					this.#closeSession(botId);
+					throw err;
 				}
 			}
 			if (this.#disposed) {
@@ -7159,6 +7848,7 @@ export class BotRuntime {
 				current = this.#store.getRun(next.run.id);
 				next.reject?.(new Error("Run cancelled."));
 			} else {
+				this.#cancelPhoenixForScope(botId, next.groupId, next.threadId, true);
 				const usageSnap = runUsage.snapshot();
 				current = this.#store.updateRun(next.run.id, {
 					state: "succeeded",
@@ -7232,7 +7922,7 @@ export class BotRuntime {
 					const steps = this.#store.listToolStepsForRun(next.run.id);
 					if (steps.length >= 3 && !steps.some(s => s.toolName === "bot_remember")) {
 						const takeaway = extractComplexRunTakeaway(
-							next.prompt,
+							baseOriginalPrompt,
 							replyText,
 							steps.map(s => s.toolName),
 						);
@@ -7280,17 +7970,20 @@ export class BotRuntime {
 				}
 			}
 		} catch (error) {
+			const normalizedErr = error instanceof Error ? error : new Error(String(error));
+			terminalFailureError = normalizedErr;
+			terminalFailureCancelled = this.#cancelledRuns.has(next.run.id);
 			this.#closeSession(botId);
 			if (this.#disposed) {
-				next.reject?.(error instanceof Error ? error : new Error(String(error)));
+				next.reject?.(normalizedErr);
 			} else {
 				const usageSnap = runUsage.snapshot();
-				current = this.#cancelledRuns.has(next.run.id)
+				current = terminalFailureCancelled
 					? this.#store.updateRun(next.run.id, usageSnap)
 					: this.#store.updateRun(next.run.id, {
 							state: "failed",
 							endedAt: Date.now(),
-							error: error instanceof Error ? error.message : String(error),
+							error: normalizedErr.message,
 							...usageSnap,
 						});
 				if (next.run.routineId && next.scheduledFor != null && current?.state === "failed") {
@@ -7321,7 +8014,7 @@ export class BotRuntime {
 						}
 					}
 				}
-				next.reject?.(error instanceof Error ? error : new Error(String(error)));
+				next.reject?.(normalizedErr);
 			}
 		} finally {
 			this.#runLockControls.delete(next.run.id);
@@ -7377,6 +8070,41 @@ export class BotRuntime {
 				if (current) {
 					this.#cleanupTerminalRun(current);
 					this.#events.emit({ type: "run.updated", run: current });
+				}
+				if (terminalFailureError && current?.state === "failed") {
+					const isForegroundCandidate =
+						next.depth === 0 &&
+						!next.isInterBotReply &&
+						(next.source === "chat" || next.isPhoenixResurrection === true);
+					const cumulativeTaintLevel: BotTaintLevel = elevateTaintLevel(
+						normalizeTaintLevel(next.initialTaintLevel),
+						this.#taintedTerminalRuns.has(next.run.id) ? "external_untrusted" : "none",
+					);
+					const resolvedMcpGrantId = next.mcpGrantId ?? this.#store.getRunMcpGrantId(next.run.id) ?? null;
+					this.#maybeSchedulePhoenixResurrection({
+						botId,
+						run: current,
+						error: terminalFailureError,
+						originalPrompt: next.phoenixOriginalPrompt ?? next.prompt,
+						groupId: next.groupId,
+						threadId: next.threadId ?? null,
+						routineId: next.run.routineId ?? null,
+						workRef: next.workRef ?? null,
+						hadInlineImages: Boolean(next.images && next.images.length > 0),
+						cancelled: terminalFailureCancelled,
+						isForegroundCandidate,
+						initialTaintLevel: cumulativeTaintLevel,
+						taintProvenance:
+							next.taintProvenance ??
+							(this.#taintedTerminalRuns.has(next.run.id) ? `phoenix_inherited_taint:${next.run.id}` : null),
+						trustZoneOverride: next.trustZoneOverride ?? null,
+						mcpGrantId: resolvedMcpGrantId,
+						executionMode: next.executionMode ?? null,
+						cwdOverride: next.cwdOverride ?? null,
+						resourceWorkspace: next.resourceWorkspace ?? null,
+						resourceBrowserProfile: next.resourceBrowserProfile ?? null,
+						originChannel: next.originChannel ?? null,
+					});
 				}
 				const recycledStale = this.#staleSessions.delete(botId);
 				if (recycledStale) {
@@ -7465,20 +8193,55 @@ export class BotRuntime {
 		this.#runUsage.set(next.run.id, runUsage);
 		let current = this.#store.updateRun(next.run.id, { state: "running", startedAt: Date.now() });
 		if (current) this.#events.emit({ type: "run.updated", run: current });
+		let terminalFailureError: Error | null = null;
+		let terminalFailureCancelled = false;
 		try {
 			let activePrompt = next.prompt;
 			let continuationRetries = 0;
 			let preserveSessionForNextAttempt = false;
-			for (let attempt = 0; ; attempt += 1) {
+			let sessionHealAttempted = false;
+			let forceFreshSessionForNextAttempt = next.forceFreshSession === true;
+			let dropInlineImagesForNextAttempt = false;
+			const baseOriginalPrompt = next.phoenixOriginalPrompt ?? next.prompt;
+			const rawPrimaryModel = next.modelOverride?.trim() || bot.model.trim();
+			const primaryModelKey = resolvePrimaryModelKey(rawPrimaryModel);
+			const initialFallbacks = normalizeFallbackModels(bot.fallbackModels, rawPrimaryModel);
+			const triedModels = new Set<string>();
+			let activeModel =
+				this.#modelCooldowns.pickNextModel(primaryModelKey, initialFallbacks, triedModels) ?? primaryModelKey;
+			let failoverSwitches = 0;
+			let regularAttempt = 0;
+			const maxLoopIterations = (this.#maxRunRetries + 2) * (initialFallbacks.length + 3) + 6;
+			for (let loopIter = 0; loopIter < maxLoopIterations; loopIter += 1) {
 				try {
 					await this.#ensureComputer(bot, next.run.id);
 					if (this.#disposed || this.#cancelledRuns.has(next.run.id)) throw new Error("Run cancelled.");
-					const execMeta = continuationRetries > 0 && next.images ? { ...next, images: undefined } : next;
+					const useForceFreshSession = forceFreshSessionForNextAttempt;
+					forceFreshSessionForNextAttempt = false;
+					const execMeta =
+						(continuationRetries > 0 || dropInlineImagesForNextAttempt) && next.images
+							? { ...next, images: undefined }
+							: next;
+					const botPrimaryKey = resolvePrimaryModelKey(bot.model);
+					const isRunningBotDefaultPrimary = activeModel === botPrimaryKey && isDefaultPrimaryModelKey(bot.model);
+					const effectiveModelOverride =
+						isRunningBotDefaultPrimary ||
+						isDefaultPrimaryModelKey(activeModel) ||
+						activeModel === bot.model.trim()
+							? null
+							: activeModel;
 					await this.#execute(bot, next.run.id, activePrompt, execMeta, {
 						parallelBranch: true,
 						...(preserveSessionForNextAttempt ? { preserveSession: true } : {}),
-						...(continuationRetries > 0 ? { originalPrompt: next.prompt } : {}),
+						...(useForceFreshSession ? { forceFreshSession: true } : {}),
+						modelOverride: effectiveModelOverride,
+						...(continuationRetries > 0 || sessionHealAttempted || next.phoenixOriginalPrompt
+							? { originalPrompt: baseOriginalPrompt }
+							: {}),
 					});
+					if (activeModel) {
+						this.#modelCooldowns.clear(activeModel);
+					}
 					break;
 				} catch (error) {
 					const err = error instanceof Error ? error : new Error(String(error));
@@ -7495,8 +8258,87 @@ export class BotRuntime {
 					this.#lastAssistantTexts.delete(next.run.id);
 					const cancelled = this.#cancelledRuns.has(next.run.id);
 					const layer1Exhausted = this.#layer1RetryExhaustedRuns.has(next.run.id);
+					const poisonErr = isSessionPoisonError(err);
 					const retryableErr = !layer1Exhausted && isRetryableBotRunError(err);
 					const maxContinuationRetries = Math.min(this.#maxRunRetries, MAX_MID_RUN_CONTINUATION_RETRIES);
+
+					// Tier 1: 1-shot Session-Poison Auto-Heal on parallel branch
+					const canSessionHeal =
+						!sessionHealAttempted &&
+						!this.#disposed &&
+						!cancelled &&
+						!hadApproval &&
+						!hadAssistantMessage &&
+						!hadDelegation &&
+						!hadOrphanedToolSteps &&
+						poisonErr;
+					if (canSessionHeal) {
+						sessionHealAttempted = true;
+						forceFreshSessionForNextAttempt = true;
+						preserveSessionForNextAttempt = false;
+						this.#layer1RetryExhaustedRuns.delete(next.run.id);
+						const isMultimodal = isMultimodalSessionPoisonError(err);
+						const droppedInlineImages = isMultimodal && Boolean(next.images && next.images.length > 0);
+						if (isMultimodal) {
+							dropInlineImagesForNextAttempt = true;
+						}
+						const reason = summarizeBotRetryReason(err);
+						const completedToolSteps = this.#formatCompletedToolSteps(next.run.id);
+						const effectiveTrustZoneForHeal: BotTrustZone =
+							next.trustZoneOverride ?? bot.trustZone ?? "privileged";
+						const shouldIsolateHealHistory =
+							next.workRef != null ||
+							next.run.routineId != null ||
+							next.source === "routine" ||
+							(next.source === "handoff" && !next.isPhoenixResurrection) ||
+							effectiveTrustZoneForHeal === "quarantined";
+						const healHistory = shouldIsolateHealHistory
+							? { items: [] as SessionHealHistoryItem[], hasUntrustedData: false }
+							: this.#buildSessionHealHistory(botId, next.groupId, threadId, next.run.id);
+						if (healHistory.hasUntrustedData) {
+							next.initialTaintLevel = elevateTaintLevel(
+								normalizeTaintLevel(next.initialTaintLevel),
+								"external_untrusted",
+							);
+							if (!next.taintProvenance && next.groupId) {
+								next.taintProvenance = `group_history:${next.groupId}`;
+							}
+						}
+						activePrompt = buildSessionHealPrompt({
+							reason,
+							originalPrompt: baseOriginalPrompt,
+							recentHistory: healHistory.items,
+							completedToolSteps,
+							droppedInlineImages,
+						});
+						this.#recordAudit(
+							botId,
+							"run.session_healed",
+							"info",
+							`Auto-healed poisoned session: ${reason}`,
+							next.run.id,
+						);
+						const healSnap = this.#store.getRun(next.run.id) ?? current ?? next.run;
+						this.#events.emit({
+							type: "run.updated",
+							run: {
+								...healSnap,
+								retryAttempt: 1,
+								retryMaxAttempts: 1,
+								retryReason: `Auto-healing session: ${reason}`,
+							},
+						});
+						const refreshedBot = this.#store.getBot(botId);
+						if (!refreshedBot || refreshedBot.status === "stopped") {
+							throw new Error(refreshedBot ? "Bot computer was stopped." : "Bot not found.");
+						}
+						if (this.#store.getComputer(botId).takeover) {
+							throw new Error("A person is controlling this bot's computer.");
+						}
+						bot = refreshedBot;
+						continue;
+					}
+
 					const canBlindRetry =
 						!this.#disposed &&
 						!hadApproval &&
@@ -7504,7 +8346,8 @@ export class BotRuntime {
 						!hadAssistantMessage &&
 						!hadDelegation &&
 						!cancelled &&
-						attempt < this.#maxRunRetries &&
+						!poisonErr &&
+						regularAttempt < this.#maxRunRetries &&
 						retryableErr;
 					const canContinueRetry =
 						!this.#disposed &&
@@ -7516,100 +8359,170 @@ export class BotRuntime {
 						!hadAssistantMessage &&
 						!hadDelegation &&
 						!cancelled &&
+						!poisonErr &&
 						continuationRetries < maxContinuationRetries &&
 						retryableErr;
-					if (!canBlindRetry && !canContinueRetry) {
-						throw err;
-					}
-					const reason = summarizeBotRetryReason(err);
-					this.#runRetryAttemptsByRunId.set(
-						next.run.id,
-						(this.#runRetryAttemptsByRunId.get(next.run.id) ?? 0) + 1,
-					);
-					if (this.#runRetryAttemptsByRunId.size > 500) {
-						const oldestKey = this.#runRetryAttemptsByRunId.keys().next().value;
-						if (oldestKey !== undefined) this.#runRetryAttemptsByRunId.delete(oldestKey);
-					}
-					let retryAttempt: number;
-					let retryMaxAttempts: number;
-					let delayMs: number;
-					if (canContinueRetry) {
-						continuationRetries += 1;
-						retryAttempt = continuationRetries;
-						retryMaxAttempts = maxContinuationRetries;
-						delayMs = botRetryDelayMs(retryAttempt, {
-							baseMs: this.#retryBaseDelayMs,
-							errorMessage: err.message,
-						});
-						preserveSessionForNextAttempt = false;
-						activePrompt = buildMidRunContinuationPrompt(reason, next.prompt);
-						this.#recordAudit(
-							botId,
-							"run.resume_retry",
-							"info",
-							`Resuming interrupted branch run (${retryAttempt}/${retryMaxAttempts}) in ${delayMs}ms: ${reason}`,
+
+					if (canBlindRetry || canContinueRetry) {
+						const reason = summarizeBotRetryReason(err);
+						this.#runRetryAttemptsByRunId.set(
 							next.run.id,
+							(this.#runRetryAttemptsByRunId.get(next.run.id) ?? 0) + 1,
 						);
-					} else {
-						preserveSessionForNextAttempt = false;
-						retryAttempt = attempt + 1;
-						retryMaxAttempts = this.#maxRunRetries;
-						delayMs = botRetryDelayMs(retryAttempt, {
-							baseMs: this.#retryBaseDelayMs,
-							errorMessage: err.message,
-						});
-						this.#recordAudit(
-							botId,
-							"run.retry",
-							"info",
-							`Retrying branch run (${retryAttempt}/${this.#maxRunRetries}) in ${delayMs}ms: ${reason}`,
-							next.run.id,
+						if (this.#runRetryAttemptsByRunId.size > 500) {
+							const oldestKey = this.#runRetryAttemptsByRunId.keys().next().value;
+							if (oldestKey !== undefined) this.#runRetryAttemptsByRunId.delete(oldestKey);
+						}
+						let retryAttempt: number;
+						let retryMaxAttempts: number;
+						let delayMs: number;
+						if (canContinueRetry) {
+							continuationRetries += 1;
+							retryAttempt = continuationRetries;
+							retryMaxAttempts = maxContinuationRetries;
+							delayMs = botRetryDelayMs(retryAttempt, {
+								baseMs: this.#retryBaseDelayMs,
+								errorMessage: err.message,
+							});
+							preserveSessionForNextAttempt = false;
+							activePrompt = buildMidRunContinuationPrompt(reason, baseOriginalPrompt);
+							this.#recordAudit(
+								botId,
+								"run.resume_retry",
+								"info",
+								`Resuming interrupted branch run (${retryAttempt}/${retryMaxAttempts}) in ${delayMs}ms: ${reason}`,
+								next.run.id,
+							);
+						} else {
+							regularAttempt += 1;
+							preserveSessionForNextAttempt = false;
+							retryAttempt = regularAttempt;
+							retryMaxAttempts = this.#maxRunRetries;
+							delayMs = botRetryDelayMs(retryAttempt, {
+								baseMs: this.#retryBaseDelayMs,
+								errorMessage: err.message,
+							});
+							this.#recordAudit(
+								botId,
+								"run.retry",
+								"info",
+								`Retrying branch run (${retryAttempt}/${this.#maxRunRetries}) in ${delayMs}ms: ${reason}`,
+								next.run.id,
+							);
+						}
+						const runningSnap = this.#store.getRun(next.run.id);
+						if (runningSnap) {
+							this.#events.emit({
+								type: "run.updated",
+								run: {
+									...runningSnap,
+									retryAttempt,
+									retryMaxAttempts,
+									retryReason: reason,
+								},
+							});
+						}
+						const retryLockCtrl = this.#runLockControls.get(next.run.id);
+						retryLockCtrl?.pause();
+						const waited = await cancellableSleep(
+							delayMs,
+							() => this.#disposed || this.#cancelledRuns.has(next.run.id),
 						);
+						if (!waited || this.#disposed || this.#cancelledRuns.has(next.run.id)) {
+							throw new Error("Run cancelled.");
+						}
+						const refreshedBot = this.#store.getBot(botId);
+						if (!refreshedBot || refreshedBot.status === "stopped") {
+							throw new Error(refreshedBot ? "Bot computer was stopped." : "Bot not found.");
+						}
+						if (this.#store.getComputer(botId).takeover) {
+							throw new Error("A person is controlling this bot's computer.");
+						}
+						bot = refreshedBot;
+						if (retryLockCtrl) {
+							await retryLockCtrl.resume();
+						}
+						const clearSnap = this.#store.getRun(next.run.id);
+						if (clearSnap) {
+							this.#events.emit({
+								type: "run.updated",
+								run: {
+									...clearSnap,
+									retryAttempt: null,
+									retryMaxAttempts: null,
+									retryReason: null,
+								},
+							});
+						}
+						continue;
 					}
-					const runningSnap = this.#store.getRun(next.run.id);
-					if (runningSnap) {
-						this.#events.emit({
-							type: "run.updated",
-							run: {
-								...runningSnap,
-								retryAttempt,
-								retryMaxAttempts,
-								retryReason: reason,
-							},
-						});
+
+					// Tier 2: Fallback Model Failover on parallel branch
+					const liveBotForFailover: BotProfile = this.#store.getBot(botId) ?? bot;
+					const liveRawPrimary = next.modelOverride?.trim() || liveBotForFailover.model.trim();
+					const livePrimaryKey = resolvePrimaryModelKey(liveRawPrimary);
+					const liveFallbacks = normalizeFallbackModels(liveBotForFailover.fallbackModels, liveRawPrimary);
+					const canModelFailover =
+						!this.#disposed &&
+						!cancelled &&
+						!hadApproval &&
+						!hadAssistantMessage &&
+						!hadDelegation &&
+						!hadOrphanedToolSteps &&
+						liveFallbacks.length > 0 &&
+						isModelFailoverEligibleError(err);
+					if (canModelFailover) {
+						if (activeModel) {
+							triedModels.add(activeModel);
+							this.#modelCooldowns.markFailed(activeModel, Date.now(), this.#modelCooldownMs);
+						}
+						const nextModel = this.#modelCooldowns.pickNextModel(livePrimaryKey, liveFallbacks, triedModels);
+						if (nextModel && nextModel !== activeModel) {
+							const previousActiveModel = isDefaultPrimaryModelKey(activeModel) ? "default" : activeModel;
+							const nextModelLabel = isDefaultPrimaryModelKey(nextModel) ? "default" : nextModel;
+							activeModel = nextModel;
+							failoverSwitches += 1;
+							regularAttempt = 0;
+							this.#layer1RetryExhaustedRuns.delete(next.run.id);
+							preserveSessionForNextAttempt = false;
+							if (poisonErr) {
+								forceFreshSessionForNextAttempt = true;
+								if (isMultimodalSessionPoisonError(err)) {
+									dropInlineImagesForNextAttempt = true;
+								}
+							}
+							const reason = summarizeBotRetryReason(err);
+							this.#recordAudit(
+								botId,
+								"run.model_failover",
+								"info",
+								`Switched model ${previousActiveModel} -> ${nextModelLabel}: ${reason}`,
+								next.run.id,
+							);
+							const failoverSnap = this.#store.getRun(next.run.id) ?? current ?? next.run;
+							this.#events.emit({
+								type: "run.updated",
+								run: {
+									...failoverSnap,
+									retryAttempt: failoverSwitches,
+									retryMaxAttempts: Math.max(failoverSwitches, liveFallbacks.length),
+									retryReason: `Switching to ${nextModelLabel}: ${reason}`,
+								},
+							});
+							if (liveBotForFailover.status === "stopped") {
+								throw new Error("Bot computer was stopped.");
+							}
+							if (this.#store.getComputer(botId).takeover) {
+								throw new Error("A person is controlling this bot's computer.");
+							}
+							bot = liveBotForFailover;
+							continue;
+						}
+					} else if (activeModel && liveFallbacks.length > 0 && !cancelled && isModelFailoverEligibleError(err)) {
+						this.#modelCooldowns.markFailed(activeModel, Date.now(), this.#modelCooldownMs);
 					}
-					const retryLockCtrl = this.#runLockControls.get(next.run.id);
-					retryLockCtrl?.pause();
-					const waited = await cancellableSleep(
-						delayMs,
-						() => this.#disposed || this.#cancelledRuns.has(next.run.id),
-					);
-					if (!waited || this.#disposed || this.#cancelledRuns.has(next.run.id)) {
-						throw new Error("Run cancelled.");
-					}
-					const refreshedBot = this.#store.getBot(botId);
-					if (!refreshedBot || refreshedBot.status === "stopped") {
-						throw new Error(refreshedBot ? "Bot computer was stopped." : "Bot not found.");
-					}
-					if (this.#store.getComputer(botId).takeover) {
-						throw new Error("A person is controlling this bot's computer.");
-					}
-					bot = refreshedBot;
-					if (retryLockCtrl) {
-						await retryLockCtrl.resume();
-					}
-					const clearSnap = this.#store.getRun(next.run.id);
-					if (clearSnap) {
-						this.#events.emit({
-							type: "run.updated",
-							run: {
-								...clearSnap,
-								retryAttempt: null,
-								retryMaxAttempts: null,
-								retryReason: null,
-							},
-						});
-					}
+
+					throw err;
 				}
 			}
 			if (this.#disposed) {
@@ -7618,6 +8531,7 @@ export class BotRuntime {
 				current = this.#store.getRun(next.run.id);
 				next.reject?.(new Error("Run cancelled."));
 			} else {
+				this.#cancelPhoenixForScope(botId, next.groupId, threadId, true);
 				const usageSnap = runUsage.snapshot();
 				current = this.#store.updateRun(next.run.id, {
 					state: "succeeded",
@@ -7628,19 +8542,22 @@ export class BotRuntime {
 				next.resolve?.(replyText);
 			}
 		} catch (error) {
+			const normalizedErr = error instanceof Error ? error : new Error(String(error));
+			terminalFailureError = normalizedErr;
+			terminalFailureCancelled = this.#cancelledRuns.has(next.run.id);
 			if (this.#disposed) {
-				next.reject?.(error instanceof Error ? error : new Error(String(error)));
+				next.reject?.(normalizedErr);
 			} else {
 				const usageSnap = runUsage.snapshot();
-				current = this.#cancelledRuns.has(next.run.id)
+				current = terminalFailureCancelled
 					? this.#store.updateRun(next.run.id, usageSnap)
 					: this.#store.updateRun(next.run.id, {
 							state: "failed",
 							endedAt: Date.now(),
-							error: error instanceof Error ? error.message : String(error),
+							error: normalizedErr.message,
 							...usageSnap,
 						});
-				next.reject?.(error instanceof Error ? error : new Error(String(error)));
+				next.reject?.(normalizedErr);
 			}
 		} finally {
 			this.#runLockControls.delete(next.run.id);
@@ -7691,6 +8608,41 @@ export class BotRuntime {
 				if (current) {
 					this.#cleanupTerminalRun(current);
 					this.#events.emit({ type: "run.updated", run: current });
+				}
+				if (terminalFailureError && current?.state === "failed") {
+					const isForegroundCandidate =
+						next.depth === 0 &&
+						!next.isInterBotReply &&
+						(next.source === "chat" || next.isPhoenixResurrection === true);
+					const cumulativeTaintLevel: BotTaintLevel = elevateTaintLevel(
+						normalizeTaintLevel(next.initialTaintLevel),
+						this.#taintedTerminalRuns.has(next.run.id) ? "external_untrusted" : "none",
+					);
+					const resolvedMcpGrantId = next.mcpGrantId ?? this.#store.getRunMcpGrantId(next.run.id) ?? null;
+					this.#maybeSchedulePhoenixResurrection({
+						botId,
+						run: current,
+						error: terminalFailureError,
+						originalPrompt: next.phoenixOriginalPrompt ?? next.prompt,
+						groupId: next.groupId,
+						threadId,
+						routineId: next.run.routineId ?? null,
+						workRef: next.workRef ?? null,
+						hadInlineImages: Boolean(next.images && next.images.length > 0),
+						cancelled: terminalFailureCancelled,
+						isForegroundCandidate,
+						initialTaintLevel: cumulativeTaintLevel,
+						taintProvenance:
+							next.taintProvenance ??
+							(this.#taintedTerminalRuns.has(next.run.id) ? `phoenix_inherited_taint:${next.run.id}` : null),
+						trustZoneOverride: next.trustZoneOverride ?? null,
+						mcpGrantId: resolvedMcpGrantId,
+						executionMode: next.executionMode ?? null,
+						cwdOverride: next.cwdOverride ?? null,
+						resourceWorkspace: next.resourceWorkspace ?? null,
+						resourceBrowserProfile: next.resourceBrowserProfile ?? null,
+						originChannel: next.originChannel ?? null,
+					});
 				}
 			}
 		}
@@ -9222,10 +10174,26 @@ export class BotRuntime {
 		provider: string,
 		modelId: string,
 	): Promise<boolean> {
+		const isSessionStillLive = (): boolean =>
+			!this.#disposed &&
+			(this.#sessions.get(botId) === botSession ||
+				this.#activeRuns.get(botId)?.session === botSession ||
+				[...this.#parallelThreadActive.values()].some(active => active.session === botSession));
 		const setModelCmd: RpcCommand = { type: "set_model", provider, modelId };
 		const timeout = timeoutForCommand(setModelCmd) ?? 30_000;
 		const res = await this.#sendRpcOnSession(botSession, botId, setModelCmd, timeout).catch(() => null);
-		if (res && res.success !== false) return true;
+		if (res && res.success !== false) {
+			botSession.appliedModel = `${provider}/${modelId}`;
+			return true;
+		}
+		if (!res || !isSessionStillLive()) {
+			if (this.#sessions.get(botId) === botSession && !this.#running.has(botId) && !this.#activeRuns.has(botId)) {
+				this.#closeSession(botId);
+			} else if (this.#sessions.get(botId) === botSession) {
+				this.#staleSessions.add(botId);
+			}
+			return false;
+		}
 		// Retry once after forcing Core to reload models.yml / agent.db / online discovery in-place.
 		await this.#sendRpcOnSession(
 			botSession,
@@ -9233,11 +10201,15 @@ export class BotRuntime {
 			{ type: "get_available_models", forceRefresh: true },
 			25_000,
 		).catch(() => null);
+		if (!isSessionStillLive()) return false;
 		const retry = await this.#sendRpcOnSession(botSession, botId, setModelCmd, timeout).catch(() => null);
-		if (retry && retry.success !== false) return true;
+		if (retry && retry.success !== false) {
+			botSession.appliedModel = `${provider}/${modelId}`;
+			return true;
+		}
 		if (this.#sessions.get(botId) === botSession && !this.#running.has(botId) && !this.#activeRuns.has(botId)) {
 			this.#closeSession(botId);
-		} else {
+		} else if (this.#sessions.get(botId) === botSession) {
 			this.#staleSessions.add(botId);
 		}
 		return false;
@@ -10490,6 +11462,7 @@ export class BotRuntime {
 					injectedScopes: new Set(["bot"]),
 					currentScope: null,
 					scopeSessions: new Map(),
+					appliedModel: bot.model?.trim() || null,
 				};
 				if (failedBeforeStore) {
 					cleanupFailedSession(session);
@@ -10664,6 +11637,7 @@ export class BotRuntime {
 				injectedScopes: new Set(["bot"]),
 				currentScope: "handoff",
 				scopeSessions: new Map(),
+				appliedModel: bot.model?.trim() || null,
 			};
 			return { botSession, close: closeEphemeral };
 		} finally {
@@ -10834,6 +11808,7 @@ export class BotRuntime {
 				injectedScopes: new Set(["bot"]),
 				currentScope: `thread:${threadId}`,
 				scopeSessions: new Map(),
+				appliedModel: bot.model?.trim() || null,
 			};
 			return { botSession, close: closeEphemeral };
 		} finally {
@@ -11542,7 +12517,13 @@ export class BotRuntime {
 		runId: string,
 		prompt: string,
 		meta?: QueuedRun,
-		options?: { parallelBranch?: boolean; preserveSession?: boolean; originalPrompt?: string },
+		options?: {
+			parallelBranch?: boolean;
+			preserveSession?: boolean;
+			forceFreshSession?: boolean;
+			modelOverride?: string | null;
+			originalPrompt?: string;
+		},
 	): Promise<void> {
 		const semanticPrompt = options?.originalPrompt?.trim() ? options.originalPrompt : prompt;
 		const useParallelBranchSession = options?.parallelBranch === true && Boolean(meta?.threadId);
@@ -11751,8 +12732,11 @@ export class BotRuntime {
 		this.#runUsage.set(runId, usage);
 		const effectiveTrustZone: BotTrustZone = meta?.trustZoneOverride ?? bot.trustZone ?? "privileged";
 		const initialTaintLevel: BotTaintLevel = elevateTaintLevel(
-			effectiveTrustZone === "quarantined" ? "external_untrusted" : "none",
-			normalizeTaintLevel(meta?.initialTaintLevel),
+			elevateTaintLevel(
+				effectiveTrustZone === "quarantined" ? "external_untrusted" : "none",
+				normalizeTaintLevel(meta?.initialTaintLevel),
+			),
+			this.#taintedTerminalRuns.has(runId) ? "external_untrusted" : "none",
 		);
 		const execSettingsForAdvisor = this.#store.getExecutiveSettings();
 		const shadowAdvisorMaxRounds = clampShadowAdvisorMaxRounds(execSettingsForAdvisor.shadowAdvisorMaxRounds);
@@ -11781,6 +12765,7 @@ export class BotRuntime {
 			threadId: meta?.threadId ?? null,
 			workRef: meta?.workRef ?? null,
 			suppressNoop: meta?.suppressNoop,
+			isPhoenixResurrection: meta?.isPhoenixResurrection === true,
 			suppressWaveNoop: meta?.suppressWaveNoop === true,
 			pendingStepIdsByTool: new Map(),
 			usage,
@@ -11795,7 +12780,12 @@ export class BotRuntime {
 			taintLevel: initialTaintLevel,
 			tainted: initialTaintLevel !== "none",
 			taintProvenance:
-				meta?.taintProvenance ?? (effectiveTrustZone === "quarantined" ? "quarantined_trust_zone" : null),
+				meta?.taintProvenance ??
+				(this.#taintedTerminalRuns.has(runId)
+					? `prior_attempt_taint:${runId}`
+					: effectiveTrustZone === "quarantined"
+						? "quarantined_trust_zone"
+						: null),
 			mcpGrantId: meta?.mcpGrantId ?? this.#store.getRunMcpGrantId(runId) ?? null,
 			isManualTrigger: meta?.isManualTrigger === true,
 			originChannel: meta?.originChannel ?? null,
@@ -11882,9 +12872,9 @@ export class BotRuntime {
 		let appliedModelOverride = false;
 		let appliedTrustZoneOverride = false;
 		let appliedMcpApprovalDowngrade = false;
-		let previousModel: { provider: string; modelId: string } | null = bot.model
-			? parseQualifiedModel(bot.model)
-			: null;
+		let persistentScope: string | null = null;
+		let previousModel: { provider: string; modelId: string } | null =
+			bot.model && !isDefaultPrimaryModelKey(bot.model) ? parseQualifiedModel(bot.model) : null;
 		try {
 			let botSession: BotSession;
 			if (useEphemeralQuarantinedSession) {
@@ -11948,7 +12938,15 @@ export class BotRuntime {
 			} else if (useParallelBranchSession && meta?.threadId) {
 				// Isolate this parallel branch turn strictly onto its own thread session file without touching #sessions.get(bot.id).
 				const threadScope = `thread:${meta.threadId}`;
-				const existingBranchFile = this.#store.getSetting(`session_file:${bot.id}:${threadScope}`) || undefined;
+				persistentScope = threadScope;
+				const forceFreshBranch = options?.forceFreshSession === true;
+				if (forceFreshBranch) {
+					this.#store.deleteSetting(`session_file:${bot.id}:${threadScope}`);
+					botSession.scopeSessions.delete(threadScope);
+				}
+				const existingBranchFile = forceFreshBranch
+					? undefined
+					: this.#store.getSetting(`session_file:${bot.id}:${threadScope}`) || undefined;
 				let branchSwitched = false;
 				if (existingBranchFile) {
 					const swRes = await this.#switchSessionPreservingModel(
@@ -11997,25 +12995,32 @@ export class BotRuntime {
 				botSession.compactionAtLeaf = false;
 			} else {
 				// Isolate DM, per-group, routine, and handoff sessions using persisted scope -> sessionFile (#4).
-				const scope =
-					meta?.source === "routine"
-						? "routine"
-						: meta?.source === "handoff"
-							? "handoff"
-							: meta?.groupId
-								? `group:${meta.groupId}`
-								: meta?.threadId
-									? `thread:${meta.threadId}`
-									: "chat";
+				const scope = this.#resolveExecutionScope({
+					source: meta?.source ?? "chat",
+					groupId: meta?.groupId ?? null,
+					threadId: meta?.threadId ?? null,
+					isPhoenixResurrection: meta?.isPhoenixResurrection === true,
+				});
+				if (scope !== "routine" && scope !== "handoff") {
+					persistentScope = scope;
+				}
 				await this.#ensureSessionScope(
 					botSession,
 					bot,
 					scope,
-					options?.preserveSession ? { preserveSession: true } : undefined,
+					options?.preserveSession || options?.forceFreshSession
+						? {
+								...(options?.preserveSession ? { preserveSession: true } : {}),
+								...(options?.forceFreshSession ? { forceFreshSession: true } : {}),
+							}
+						: undefined,
 				);
 			}
-			if (meta?.modelOverride) {
-				const parsedOverride = parseQualifiedModel(meta.modelOverride);
+			const effectiveModelOverride =
+				options?.modelOverride !== undefined ? options.modelOverride : (meta?.modelOverride ?? null);
+			const isFailoverOverride = Boolean(options?.modelOverride && options.modelOverride !== meta?.modelOverride);
+			if (effectiveModelOverride) {
+				const parsedOverride = parseQualifiedModel(effectiveModelOverride);
 				if (parsedOverride) {
 					if (!previousModel && !useIsolatedEphemeralSession) {
 						const stateRes = await this.#sendRpcOnSession(
@@ -12035,10 +13040,61 @@ export class BotRuntime {
 							modelObj.id
 						) {
 							previousModel = { provider: modelObj.provider, modelId: modelObj.id };
+							if (isDefaultPrimaryModelKey(bot.model) && !botSession.defaultModel) {
+								botSession.defaultModel = previousModel;
+							}
 						}
 					}
-					await this.#applyModelOnSession(botSession, bot.id, parsedOverride.provider, parsedOverride.modelId);
+					const qualifiedOverride = `${parsedOverride.provider}/${parsedOverride.modelId}`;
+					if (botSession.appliedModel !== qualifiedOverride) {
+						const applied = await this.#applyModelOnSession(
+							botSession,
+							bot.id,
+							parsedOverride.provider,
+							parsedOverride.modelId,
+						);
+						if (!applied && isFailoverOverride) {
+							throw new BotRunError(`Failed to switch model to fallback ${effectiveModelOverride}.`, {
+								retryable: false,
+								httpStatus: 404,
+							});
+						}
+					}
 					appliedModelOverride = !useIsolatedEphemeralSession;
+				} else {
+					throw new BotRunError(
+						`Failed to switch model to fallback ${effectiveModelOverride} (invalid provider/model format).`,
+						{
+							retryable: false,
+							httpStatus: 404,
+						},
+					);
+				}
+			} else if (!useIsolatedEphemeralSession && botSession.appliedModel) {
+				const primaryTrimmed = bot.model?.trim() || "";
+				if (!isDefaultPrimaryModelKey(primaryTrimmed) && botSession.appliedModel !== primaryTrimmed) {
+					const parsedPrimary = parseQualifiedModel(primaryTrimmed);
+					if (parsedPrimary) {
+						await this.#applyModelOnSession(botSession, bot.id, parsedPrimary.provider, parsedPrimary.modelId);
+					} else {
+						this.#staleSessions.add(bot.id);
+					}
+				} else if (isDefaultPrimaryModelKey(primaryTrimmed) && !isDefaultPrimaryModelKey(botSession.appliedModel)) {
+					if (botSession.defaultModel) {
+						const restored = await this.#applyModelOnSession(
+							botSession,
+							bot.id,
+							botSession.defaultModel.provider,
+							botSession.defaultModel.modelId,
+						);
+						if (restored) {
+							botSession.appliedModel = null;
+						} else {
+							this.#staleSessions.add(bot.id);
+						}
+					} else {
+						this.#staleSessions.add(bot.id);
+					}
 				}
 			}
 			if (
@@ -12379,7 +13435,9 @@ export class BotRuntime {
 					consumedBranchHandoff = true;
 				}
 			}
-			const promptMessage = `${situationalBlock}${liveMemBlock}${connectorBlock}${worktreeNote}${groupContextBlock}${branchHandoffBlock}${prompt}`;
+			const promptMessage = sanitizeMultimodalPlaceholderTokens(
+				`${situationalBlock}${liveMemBlock}${connectorBlock}${worktreeNote}${groupContextBlock}${branchHandoffBlock}${prompt}`,
+			);
 			let preTurnLeafId: string | null = null;
 			const hasPriorAssistantTurn = meta?.groupId
 				? this.#store.listGroupMessages(meta.groupId, 10).some(m => m.senderKind === "bot")
@@ -12671,9 +13729,11 @@ export class BotRuntime {
 						this.#lastAssistantTexts.delete(runId);
 
 						const refinePromise = startPassWaiter();
-						const steerMessage = rewoundToPreTurnLeaf
-							? buildShadowAdvisorRewoundPrompt(promptMessage, priorInterventions, round, liveMaxRounds)
-							: buildShadowAdvisorRefinementPrompt(verdict, round, liveMaxRounds);
+						const steerMessage = sanitizeMultimodalPlaceholderTokens(
+							rewoundToPreTurnLeaf
+								? buildShadowAdvisorRewoundPrompt(promptMessage, priorInterventions, round, liveMaxRounds)
+								: buildShadowAdvisorRefinementPrompt(verdict, round, liveMaxRounds),
+						);
 						session.send({
 							type: "prompt",
 							id: activeRun.promptId,
@@ -12754,6 +13814,32 @@ export class BotRuntime {
 			}
 			finishRun();
 
+			if (
+				(options?.forceFreshSession === true || meta?.isPhoenixResurrection === true) &&
+				persistentScope &&
+				!this.#disposed &&
+				!this.#cancelledRuns.has(runId)
+			) {
+				const postState = await this.#sendRpcOnSession(
+					botSession,
+					bot.id,
+					{ type: "get_state" },
+					timeoutForCommand({ type: "get_state" }) ?? 30_000,
+				).catch(() => null);
+				const postFile =
+					postState && postState.success !== false && isRecord(postState.data)
+						? postState.data.sessionFile
+						: undefined;
+				if (
+					typeof postFile === "string" &&
+					postFile &&
+					!this.#store.hasOtherScopeSessionFile(bot.id, persistentScope, postFile)
+				) {
+					botSession.scopeSessions.set(persistentScope, postFile);
+					this.#store.setSetting(`session_file:${bot.id}:${persistentScope}`, postFile);
+				}
+			}
+
 			if (activeRun.speculativeWorktree) {
 				activeRun.speculativeDiffSummary = await this.#captureSpeculativeDiffSummary(
 					bot.id,
@@ -12829,24 +13915,36 @@ export class BotRuntime {
 					).catch(() => undefined);
 				}
 				if (appliedModelOverride) {
-					const restored = previousModel ?? (bot.model ? parseQualifiedModel(bot.model) : null);
-					if (restored) {
-						const restoreModelCmd: RpcCommand = {
-							type: "set_model",
-							provider: restored.provider,
-							modelId: restored.modelId,
-						};
-						const restoreRes = await this.#sendRpcOnSession(
-							sess,
-							bot.id,
-							restoreModelCmd,
-							timeoutForCommand(restoreModelCmd) ?? 30_000,
-						).catch(() => null);
-						if (!restoreRes || restoreRes.success === false) {
+					const primaryTrimmed = bot.model?.trim() || "";
+					const primaryKey = resolvePrimaryModelKey(primaryTrimmed);
+					const primaryCoolingDown = this.#modelCooldowns.isCoolingDown(primaryKey);
+					if (!primaryCoolingDown) {
+						const restored =
+							previousModel ??
+							sess.defaultModel ??
+							(!isDefaultPrimaryModelKey(primaryTrimmed) ? parseQualifiedModel(primaryTrimmed) : null);
+						if (restored) {
+							const restoreModelCmd: RpcCommand = {
+								type: "set_model",
+								provider: restored.provider,
+								modelId: restored.modelId,
+							};
+							const restoreRes = await this.#sendRpcOnSession(
+								sess,
+								bot.id,
+								restoreModelCmd,
+								timeoutForCommand(restoreModelCmd) ?? 30_000,
+							).catch(() => null);
+							if (!restoreRes || restoreRes.success === false) {
+								this.#staleSessions.add(bot.id);
+							} else {
+								sess.appliedModel = isDefaultPrimaryModelKey(primaryTrimmed)
+									? null
+									: `${restored.provider}/${restored.modelId}`;
+							}
+						} else {
 							this.#staleSessions.add(bot.id);
 						}
-					} else {
-						this.#staleSessions.add(bot.id);
 					}
 				}
 			}
@@ -19474,6 +20572,7 @@ export class BotRuntime {
 					role: parsed.role || archetypePreset?.defaultRole.en,
 					instructions: parsed.instructions || archetypePreset?.instructions.en || "",
 					model: parsed.model,
+					...(parsed.fallbackModels !== undefined ? { fallbackModels: parsed.fallbackModels } : {}),
 					avatarShape: parsed.avatarShape ?? archetypePreset?.avatarShape,
 					avatarColor: parsed.avatarColor ?? archetypePreset?.avatarColor,
 					approvalMode: parsed.approvalMode,
@@ -19493,6 +20592,7 @@ export class BotRuntime {
 					id: created.id,
 					name: created.name,
 					role: created.role,
+					...(created.fallbackModels ? { fallbackModels: created.fallbackModels } : {}),
 					trustZone: created.trustZone ?? "privileged",
 					status: created.status,
 					parentBotId: created.parentBotId ?? liveActor.id,
@@ -19612,6 +20712,7 @@ export class BotRuntime {
 						name: updated.name,
 						role: updated.role,
 						model: updated.model,
+						...(updated.fallbackModels ? { fallbackModels: updated.fallbackModels } : {}),
 						approvalMode: updated.approvalMode,
 						avatarShape: updated.avatarShape,
 						avatarColor: updated.avatarColor,
@@ -21043,6 +22144,7 @@ export class BotRuntime {
 						`Cannot stop "${target.name}": only Chief or the spawning parent bot can stop this bot.`,
 					);
 				}
+				this.#cancelAllPhoenixForBot(target.id);
 				this.#cancelEphemeralRetireTimer(target.id);
 				this.#clearPendingSwarmWakesForBot(target.id);
 				await this.#cancelSuspendedContinuationsForBot(target.id, `Stopped ${target.name}.`);
@@ -23646,6 +24748,11 @@ export class BotRuntime {
 			if (typeof src.sourceWorkspaceDir === "string" && src.sourceWorkspaceDir.trim()) {
 				sourceWorkspaceBySourceBotId.set(src.sourceBotId, src.sourceWorkspaceDir.trim());
 			}
+			const rawFallbackModels = (src as BotMigrationBotRecord & { fallbackModels?: unknown }).fallbackModels;
+			const safeFallbackModels =
+				rawFallbackModels !== undefined
+					? normalizeFallbackModels(rawFallbackModels, typeof src.model === "string" ? src.model : undefined)
+					: undefined;
 			const buildBotPatch = (targetBotId: string): UpdateBotInput => ({
 				...(typeof src.role === "string" ? { role: src.role } : {}),
 				...(typeof src.avatar === "string" ? { avatar: src.avatar } : {}),
@@ -23655,6 +24762,7 @@ export class BotRuntime {
 					? { instructions: rewriteWorkspacePaths(src.instructions, src.sourceBotId, targetBotId) }
 					: {}),
 				...(typeof src.model === "string" ? { model: src.model } : {}),
+				...(safeFallbackModels !== undefined ? { fallbackModels: safeFallbackModels } : {}),
 				...(safeApprovalMode ? { approvalMode: safeApprovalMode } : {}),
 				...(safeActMode ? { actMode: safeActMode } : {}),
 				...(typeof src.computerEnabled === "boolean" ? { computerEnabled: src.computerEnabled } : {}),
