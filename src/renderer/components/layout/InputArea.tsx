@@ -101,6 +101,7 @@ import { ChatContextBar } from "./ChatContextBar";
 import { ComposerModes } from "./ComposerModes";
 import { ComposerPasteChips } from "./ComposerPasteChips";
 import { ContextStrategyBar } from "./ContextStrategyBar";
+import { CurrentWorkspaceControl } from "./CurrentWorkspaceControl";
 import { DictationStrip } from "./DictationStrip";
 import { HistorySearchOverlay } from "./HistorySearchOverlay";
 import {
@@ -211,6 +212,7 @@ export function InputArea() {
 	const tabKind = useActiveTabKind();
 	const isChat = tabKind === "chat";
 	const status = useSessionStore(s => s.status);
+	const isCompacting = useSessionStore(s => s.isCompacting || s.isBackgroundCompacting);
 	const pendingColdCompaction = useSessionStore(s => s.pendingColdCompaction);
 	const [cancellingCompaction, setCancellingCompaction] = useState(false);
 	const sessionId = useSessionStore(s => s.sessionId);
@@ -2397,6 +2399,7 @@ export function InputArea() {
 									collabReadOnly={collabReadOnly}
 									compactRunSettings={compactRunSettings}
 									isChat={isChat}
+									isCompacting={isCompacting}
 									isStreaming={isStreaming}
 									modelId={model?.id ?? null}
 									modelPickerOpen={modelPickerOpen}
@@ -2717,6 +2720,7 @@ interface ComposerRunControlsProps {
 	collabReadOnly: boolean;
 	compactRunSettings: boolean;
 	isChat: boolean;
+	isCompacting: boolean;
 	isStreaming: boolean;
 	modelId: string | null;
 	modelPickerOpen: boolean;
@@ -2737,6 +2741,7 @@ const ComposerRunControls = memo(function ComposerRunControls({
 	collabReadOnly,
 	compactRunSettings,
 	isChat,
+	isCompacting,
 	isStreaming,
 	modelId,
 	modelPickerOpen,
@@ -2755,6 +2760,12 @@ const ComposerRunControls = memo(function ComposerRunControls({
 	const t = useT();
 	return (
 		<>
+			{!isChat && (
+				<CurrentWorkspaceControl
+					tabId={runtimeTabId}
+					disabled={collabReadOnly || !routeReady || status !== "ready" || isStreaming || isCompacting}
+				/>
+			)}
 			<button
 				type="button"
 				onClick={() => {

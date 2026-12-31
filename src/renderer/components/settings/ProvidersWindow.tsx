@@ -577,6 +577,17 @@ export function ProvidersCatalogBody({ active, embedded = false, pollMs = 10_000
 		return () => clearInterval(timer);
 	}, [active, refreshPending, load, pollMs]);
 
+	// Belt-and-suspenders sync for external CLI logins (`omp login ...`): if the
+	// user returns to this window while Providers is open, re-read with forceRefresh.
+	useEffect(() => {
+		if (!active || !sidecarReady) return;
+		const onFocus = () => {
+			if (!loadingRef.current && busyProvider === null) void load(true);
+		};
+		window.addEventListener("focus", onFocus);
+		return () => window.removeEventListener("focus", onFocus);
+	}, [active, busyProvider, load, sidecarReady]);
+
 	const handleLogin = async (providerId: string) => {
 		if (busyProvider !== null) return;
 		const name =

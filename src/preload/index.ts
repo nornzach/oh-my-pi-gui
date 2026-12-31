@@ -670,8 +670,11 @@ const api: OmpApi = {
 		}) => ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_SAVE_TEXT_FILE, options),
 		exportPdf: (options: { defaultPath: string; html: string }) =>
 			ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_EXPORT_PDF, options),
-		showOpenDialog: (filters?: { name: string; extensions: string[] }[], options?: { directory?: boolean }) =>
-			ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_OPEN_DIALOG, filters, options),
+		showOpenDialog: (
+			filters?: { name: string; extensions: string[] }[],
+			options?: { directory?: boolean; single?: boolean },
+		) => ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_OPEN_DIALOG, filters, options),
+		listTerminalShells: () => ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_LIST_TERMINAL_SHELLS),
 		clipboardRead: () => ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_CLIPBOARD_READ),
 		recorderSave: (path: string, data: ArrayBuffer) =>
 			ipcRenderer.invoke(IPC_COMMANDS.RECORDER_SAVE, { path, data }) as Promise<{ ok: boolean; error?: string }>,

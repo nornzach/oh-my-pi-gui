@@ -81,7 +81,12 @@ import { SessionRuntimeProvider, sessionRuntimeStore } from "./stores/session-ru
 import { useSettingsStore } from "./stores/settings";
 import { useTabRuntime } from "./stores/tab-runtime";
 import { cycleTab, moveActiveTab, selectTabAt, useSessionTabs, useTabsStore } from "./stores/tabs";
-import { applyTerminalFontFamily } from "./stores/terminals";
+import {
+	applyTerminalFontFamily,
+	setDefaultTerminalShell,
+	TERMINAL_DEFAULT_SHELL_PREF,
+	useTerminalsStore,
+} from "./stores/terminals";
 import { toast } from "./stores/toast";
 import { useTranscriptFocusStore } from "./stores/transcript-focus";
 import { activeWorkspacePage, type PanelTab, useEffectiveKeymapOverrides, useUiStore } from "./stores/ui";
@@ -537,6 +542,13 @@ export function App() {
 				}
 				if (typeof prefs.fontSize === "number" && !changedPreferences.has("fontSize")) {
 					useUiStore.setState({ fontSize: prefs.fontSize });
+				}
+				const savedTerminalShell = prefs[TERMINAL_DEFAULT_SHELL_PREF];
+				if (
+					(typeof savedTerminalShell === "string" || savedTerminalShell === null) &&
+					!useTerminalsStore.getState().defaultShellHydrated
+				) {
+					setDefaultTerminalShell(savedTerminalShell, false);
 				}
 				for (const key of ["composerRows", "composerFontScale"] as const) {
 					const value = prefs[key];

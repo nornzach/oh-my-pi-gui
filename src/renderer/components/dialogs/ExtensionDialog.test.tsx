@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
 import type { ExtensionUIRequest, ExtensionUIResponse, RpcCommand, RpcResponse } from "../../../shared/rpc-types";
 import * as format from "../../lib/format";
-import { I18nProvider } from "../../lib/i18n";
+import { I18nProvider, translate } from "../../lib/i18n";
 import { useAgentPagesStore } from "../../stores/agent-pages";
 import { type ExtensionUiStore, readFormDraft, useExtensionUiStore } from "../../stores/extension-ui";
 import {
@@ -1174,5 +1174,35 @@ describe("ExtensionDialog safety & double-submit guards", () => {
 		const closeBtn = document.querySelector('button[aria-label="Close"]') as unknown as TestElement;
 		await click(closeBtn);
 		expect(readFormDraft("form-close-draft")).toBeUndefined();
+	});
+
+	it("masks secret input dialogs and supports reveal toggle (#155)", async () => {
+		await mount();
+		await push({
+			type: "extension_ui_request",
+			id: "secret-input-1",
+			method: "input",
+			title: "Paste your API key",
+			placeholder: "ksk_...",
+			secret: true,
+		});
+
+		const inputEl = document.querySelector("form input") as HTMLInputElement;
+		expect(inputEl.getAttribute("type")).toBe("password");
+
+		const revealBtn = document.querySelector(
+			`button[aria-label="${translate("common.revealValue")}"]`,
+		) as unknown as TestElement | null;
+		expect(revealBtn).not.toBeNull();
+		await click(revealBtn!);
+		expect(inputEl.getAttribute("type")).toBe("text");
+
+		await typeInto(inputEl as unknown as TestElement, "ksk_secret_123");
+		await submit(document.querySelector("form") as unknown as TestElement);
+		expect(respondExtensionUi).toHaveBeenCalledWith({
+			type: "extension_ui_response",
+			id: "secret-input-1",
+			value: "ksk_secret_123",
+		});
 	});
 });

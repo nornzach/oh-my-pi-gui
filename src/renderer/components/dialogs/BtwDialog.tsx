@@ -29,6 +29,7 @@ export function BtwDialog() {
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const question = useUiStore(state => state.btwRequest);
 	const close = useUiStore(state => state.closeBtw);
+	const shiftEnterToSend = useUiStore(state => state.shiftEnterToSend);
 	const records = useBtwStore(state => state.records);
 	const branchableId = useBtwStore(state => state.branchableId);
 	const pending = useBtwStore(state => state.pending);
@@ -360,7 +361,10 @@ export function BtwDialog() {
 						onPaste={handlePaste}
 						onKeyDown={event => {
 							if (isImeKeyEvent(event)) return;
-							if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+							if (event.key !== "Enter" || event.altKey) return;
+							const modEnter = (event.metaKey || event.ctrlKey) && !event.shiftKey;
+							const primarySend = !event.metaKey && !event.ctrlKey && event.shiftKey === shiftEnterToSend;
+							if (modEnter || primarySend) {
 								event.preventDefault();
 								void askNow();
 							}

@@ -1,18 +1,32 @@
 import "@xterm/xterm/css/xterm.css";
 import {
 	Bot,
+	Check,
 	ChevronDown,
 	ChevronUp,
 	Eraser,
+	FolderOpen,
 	KeyRound,
 	MessageSquareQuote,
 	Minus,
+	Pin,
 	Plus,
+	RotateCcw,
 	Search,
 	SquareTerminal,
 	X,
 } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+	type MouseEvent as ReactMouseEvent,
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
+import { createPortal } from "react-dom";
+import type { TerminalShellOption } from "../../../shared/ipc-types";
 import type { RpcTerminalInfo } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { cx } from "../../lib/format";
@@ -23,10 +37,13 @@ import { scrollStripOnWheel, useActiveChipInView } from "../../lib/strip-scroll"
 import { useTabsStore } from "../../stores/tabs";
 import {
 	closeTerminal,
+	ensureDefaultTerminalShellLoaded,
 	openTerminal,
 	readTerminalQuoteText,
 	setActiveTerminal,
+	setDefaultTerminalShell,
 	setTerminalFontSize,
+	switchTerminalShell,
 	syncTerminals,
 	terminalView,
 	useTabTerminals,
@@ -34,22 +51,221 @@ import {
 } from "../../stores/terminals";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
-import { Button } from "../common";
+import { Button, Modal } from "../common";
+import { ContextMenu, type ContextMenuItem } from "../common/ContextMenu";
 import { PanelEmpty } from "./workspace-ui";
 
 /** Tabs that already got their first shell, so closing every terminal does not spawn another. */
 const autoOpenedTabs = new Set<string>();
+
+function isWindowsPath(filePath: string): boolean {
+	return /^[a-zA-Z]:[\\/]/.test(filePath);
+}
+
+function sameShellPath(a: string | null | undefined, b: string | null | undefined): boolean {
+	if (!a || !b) return false;
+	if (isWindowsPath(a) || isWindowsPath(b)) {
+		return a.replace(/\//g, "\\").toLowerCase() === b.replace(/\//g, "\\").toLowerCase();
+	}
+	return a === b;
+}
+
+function shellBaseName(filePath: string): string {
+	return filePath.split(/[\\/]/).pop() || filePath;
+}
+
+function shellDisplayName(shellPath: string, options: readonly TerminalShellOption[]): string {
+	return options.find(option => sameShellPath(option.path, shellPath))?.label ?? shellBaseName(shellPath);
+}
+
+function mergeShellOptions(
+	detected: readonly TerminalShellOption[],
+	defaultShell: string | null,
+	customShells: readonly string[],
+): TerminalShellOption[] {
+	const merged: TerminalShellOption[] = [...detected];
+	const appendCustom = (candidate: string | null | undefined) => {
+		const trimmed = candidate?.trim();
+		if (!trimmed) return;
+		if (merged.some(option => sameShellPath(option.path, trimmed))) return;
+		merged.push({ path: trimmed, label: shellBaseName(trimmed), kind: "custom" });
+	};
+	appendCustom(defaultShell);
+	for (const custom of customShells) appendCustom(custom);
+	return merged;
+}
+
+function TerminalShellMenu({
+	anchor,
+	triggerRef,
+	shells,
+	defaultShell,
+	onOpenWithShell,
+	onSetDefault,
+	onResetDefault,
+	onBrowseCustom,
+	onClose,
+}: {
+	anchor: { x: number; y: number };
+	triggerRef: React.RefObject<HTMLElement | null>;
+	shells: readonly TerminalShellOption[];
+	defaultShell: string | null;
+	onOpenWithShell: (shellPath: string) => void;
+	onSetDefault: (shellPath: string, label: string) => void;
+	onResetDefault: () => void;
+	onBrowseCustom: () => void;
+	onClose: () => void;
+}) {
+	const t = useT();
+	const menuRef = useRef<HTMLDivElement>(null);
+	const [pos, setPos] = useState({ left: anchor.x, top: anchor.y });
+
+	useLayoutEffect(() => {
+		void shells.length;
+		void defaultShell;
+		const el = menuRef.current;
+		if (!el) return;
+		const width = Number.isFinite(el.offsetWidth) ? el.offsetWidth : 260;
+		const height = Number.isFinite(el.offsetHeight) ? el.offsetHeight : 220;
+		const winW =
+			Number.isFinite(window.innerWidth) && window.innerWidth > 0 ? window.innerWidth : anchor.x + width + 8;
+		const winH =
+			Number.isFinite(window.innerHeight) && window.innerHeight > 0 ? window.innerHeight : anchor.y + height + 8;
+		setPos({
+			left: Math.max(8, Math.min(anchor.x, winW - width - 8)),
+			top: Math.max(8, Math.min(anchor.y, winH - height - 8)),
+		});
+	}, [anchor.x, anchor.y, shells.length, defaultShell]);
+
+	useEffect(() => {
+		const onDown = (event: PointerEvent) => {
+			const target = event.target as globalThis.Node | null;
+			if (!menuRef.current?.contains(target) && !triggerRef.current?.contains(target)) {
+				onClose();
+			}
+		};
+		const onKey = (event: KeyboardEvent) => {
+			if (event.defaultPrevented || isImeKeyEvent(event)) return;
+			if (event.key === "Escape") {
+				event.preventDefault();
+				event.stopPropagation();
+				onClose();
+			}
+		};
+		window.addEventListener("pointerdown", onDown, true);
+		window.addEventListener("keydown", onKey, true);
+		return () => {
+			window.removeEventListener("pointerdown", onDown, true);
+			window.removeEventListener("keydown", onKey, true);
+		};
+	}, [onClose, triggerRef]);
+
+	return createPortal(
+		<div
+			ref={menuRef}
+			role="menu"
+			aria-label={t("terminal.shellMenu")}
+			data-terminal-shell-menu=""
+			data-yields-to-dialog=""
+			style={{ left: pos.left, top: pos.top }}
+			className="fixed z-[100] flex w-72 max-w-[calc(100vw-16px)] flex-col rounded-xl border border-(--omp-border) bg-(--omp-bg-elevated) p-1.5 shadow-(--omp-shadow-md)"
+		>
+			<div className="px-2 py-1 text-omp-xxs font-medium text-(--omp-dim)">{t("terminal.shellMenuHeading")}</div>
+			<div className="max-h-60 overflow-y-auto">
+				{shells.length === 0 ? (
+					<div className="px-2 py-2 text-omp-xs text-(--omp-dim)">{t("terminal.shellEmpty")}</div>
+				) : (
+					shells.map(option => {
+						const isDefault = sameShellPath(defaultShell, option.path);
+						return (
+							<div
+								key={option.path}
+								className="group flex items-center gap-1 rounded-md hover:bg-(--omp-selected-bg)"
+							>
+								<button
+									type="button"
+									role="menuitem"
+									data-terminal-shell-option={option.path}
+									onClick={() => onOpenWithShell(option.path)}
+									title={option.path}
+									className="flex min-w-0 flex-1 flex-col items-start px-2 py-1.5 text-left"
+								>
+									<span className="flex w-full items-center gap-1.5 text-omp-xs font-medium text-(--omp-text)">
+										<SquareTerminal aria-hidden="true" size={12} className="shrink-0 text-(--omp-muted)" />
+										<span className="truncate">{option.label}</span>
+										{isDefault && (
+											<span className="shrink-0 rounded bg-(--omp-accent-dim) px-1 py-0.5 text-omp-xxs font-medium text-(--omp-accent)">
+												{t("terminal.shellDefaultBadge")}
+											</span>
+										)}
+									</span>
+									<span className="w-full truncate pl-[18px] font-mono text-omp-xxs text-(--omp-dim)">
+										{option.path}
+									</span>
+								</button>
+								<button
+									type="button"
+									data-terminal-shell-set-default={option.path}
+									aria-label={t("terminal.shellSetDefault")}
+									title={t("terminal.shellSetDefault")}
+									onClick={event => {
+										event.stopPropagation();
+										onSetDefault(option.path, option.label);
+									}}
+									className={cx(
+										"omp-pressable mr-1 flex size-6 shrink-0 items-center justify-center rounded-md hover:bg-(--omp-bg-tertiary)",
+										isDefault
+											? "text-(--omp-accent)"
+											: "text-(--omp-dim) opacity-70 hover:text-(--omp-text) hover:opacity-100",
+									)}
+								>
+									{isDefault ? <Check size={12} /> : <Pin size={12} />}
+								</button>
+							</div>
+						);
+					})
+				)}
+			</div>
+			<div className="my-1 h-px bg-(--omp-border-muted)" />
+			<button
+				type="button"
+				role="menuitem"
+				data-terminal-shell-browse=""
+				onClick={onBrowseCustom}
+				className="flex items-center gap-2 rounded-md px-2 py-1.5 text-left text-omp-xs text-(--omp-text) hover:bg-(--omp-selected-bg)"
+			>
+				<FolderOpen aria-hidden="true" size={13} className="shrink-0 text-(--omp-muted)" />
+				<span className="truncate">{t("terminal.shellBrowse")}</span>
+			</button>
+			{defaultShell !== null && (
+				<button
+					type="button"
+					role="menuitem"
+					data-terminal-shell-reset-default=""
+					onClick={onResetDefault}
+					className="flex items-center gap-2 rounded-md px-2 py-1.5 text-left text-omp-xs text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+				>
+					<RotateCcw aria-hidden="true" size={13} className="shrink-0" />
+					<span className="truncate">{t("terminal.shellResetDefault")}</span>
+				</button>
+			)}
+		</div>,
+		document.body,
+	);
+}
 
 function TerminalChip({
 	terminal,
 	active,
 	onSelect,
 	onClose,
+	onContextMenu,
 }: {
 	terminal: RpcTerminalInfo;
 	active: boolean;
 	onSelect: () => void;
 	onClose: () => void;
+	onContextMenu: (event: ReactMouseEvent<HTMLDivElement>) => void;
 }) {
 	const t = useT();
 	const agent = terminal.kind !== "shell";
@@ -62,6 +278,9 @@ function TerminalChip({
 	return (
 		<div
 			ref={ref}
+			data-terminal-chip={terminal.terminalId}
+			data-terminal-kind={terminal.kind}
+			onContextMenu={onContextMenu}
 			className={cx(
 				"group flex h-7 max-w-44 shrink-0 items-center gap-1 rounded-md pr-0.5 pl-2 text-omp-sm",
 				active ? "bg-(--omp-selected-bg) text-(--omp-text)" : "text-(--omp-muted) hover:text-(--omp-text)",
@@ -155,28 +374,187 @@ export function TerminalPanel() {
 	const opening = Boolean(tabId && openingTabs.has(tabId));
 	const activeTabIdRef = useRef(tabId);
 	activeTabIdRef.current = tabId;
+	const defaultShell = useTerminalsStore(state => state.defaultShell);
+	const [detectedShells, setDetectedShells] = useState<TerminalShellOption[]>([]);
+	const [customShells, setCustomShells] = useState<string[]>([]);
+	const [shellMenu, setShellMenu] = useState<{ x: number; y: number } | null>(null);
+	const [chipMenu, setChipMenu] = useState<{ terminal: RpcTerminalInfo; x: number; y: number } | null>(null);
+	const [pendingSwitch, setPendingSwitch] = useState<{
+		tabId: string;
+		terminalId: string;
+		shellPath: string;
+		label: string;
+	} | null>(null);
+	const shellTriggerRef = useRef<HTMLDivElement>(null);
 
-	// Clear stale errors when switching tabs.
+	const shellOptions = useMemo(
+		() => mergeShellOptions(detectedShells, defaultShell, customShells),
+		[detectedShells, defaultShell, customShells],
+	);
+
+	const loadDetectedShells = useCallback(async (): Promise<TerminalShellOption[]> => {
+		const listFn = window.omp?.system?.listTerminalShells;
+		if (typeof listFn !== "function") return [];
+		try {
+			const list = await listFn();
+			if (Array.isArray(list)) {
+				setDetectedShells(list);
+				return list;
+			}
+		} catch {
+			// Best effort: fall back to empty list / custom browse.
+		}
+		return [];
+	}, []);
+
+	// Clear stale errors and transient menus when switching tabs.
 	// biome-ignore lint/correctness/useExhaustiveDependencies: error belongs to the tab that failed to open a shell.
 	useEffect(() => {
 		setError(null);
+		setChipMenu(null);
 	}, [tabId]);
 
-	const startShell = useCallback(async (): Promise<void> => {
-		if (!tabId || openingTabsRef.current.has(tabId)) return;
-		const originTabId = tabId;
-		openingTabsRef.current.add(originTabId);
+	const startShell = useCallback(
+		async (explicitShell?: string): Promise<void> => {
+			if (!tabId || openingTabsRef.current.has(tabId)) return;
+			const originTabId = tabId;
+			openingTabsRef.current.add(originTabId);
+			setOpeningTabs(new Set(openingTabsRef.current));
+			setError(null);
+			let savedDefault: string | null = null;
+			try {
+				savedDefault = explicitShell === undefined ? await ensureDefaultTerminalShellLoaded() : null;
+				const requestedShell = explicitShell ?? savedDefault ?? undefined;
+				await openTerminal(originTabId, requestedShell ? { shell: requestedShell } : undefined);
+			} catch (err) {
+				// If a previously saved default shell was uninstalled, fall back cleanly to the system shell.
+				if (explicitShell === undefined && savedDefault && /not found|not executable/i.test(describeError(err))) {
+					toast({
+						variant: "warning",
+						message: t("terminal.shellDefaultFallback", { shell: shellBaseName(savedDefault) }),
+					});
+					try {
+						await openTerminal(originTabId);
+						return;
+					} catch (fallbackErr) {
+						if (activeTabIdRef.current === originTabId) setError(describeError(fallbackErr));
+						return;
+					}
+				}
+				if (activeTabIdRef.current === originTabId) setError(describeError(err));
+			} finally {
+				openingTabsRef.current.delete(originTabId);
+				setOpeningTabs(new Set(openingTabsRef.current));
+			}
+		},
+		[t, tabId],
+	);
+
+	const pickCustomShellExecutable = useCallback(async (): Promise<string | null> => {
+		const showOpenDialog = window.omp?.system?.showOpenDialog;
+		if (typeof showOpenDialog !== "function") return null;
+		const winHost =
+			detectedShells.some(item => isWindowsPath(item.path)) ||
+			/Win/i.test(typeof navigator !== "undefined" ? navigator.platform : "");
+		const filters = winHost ? [{ name: "Shell Executables", extensions: ["exe", "cmd", "bat", "com"] }] : undefined;
+		const picked = await showOpenDialog(filters, { single: true });
+		const chosen = picked?.[0]?.trim();
+		if (!chosen) return null;
+		setCustomShells(prev => (prev.some(item => sameShellPath(item, chosen)) ? prev : [...prev, chosen]));
+		return chosen;
+	}, [detectedShells]);
+
+	const openShellMenuAtTrigger = useCallback(
+		(coords?: { x: number; y: number }) => {
+			if (!sidecarUp) return;
+			if (shellMenu && !coords) {
+				setShellMenu(null);
+				return;
+			}
+			const rect = shellTriggerRef.current?.getBoundingClientRect();
+			setShellMenu(
+				coords ?? {
+					x: rect ? rect.left : 16,
+					y: rect ? rect.bottom + 4 : 48,
+				},
+			);
+			void loadDetectedShells();
+		},
+		[loadDetectedShells, shellMenu, sidecarUp],
+	);
+
+	const performSwitchShell = useCallback(async (targetTabId: string, terminalId: string, shellPath: string) => {
+		if (openingTabsRef.current.has(targetTabId)) return;
+		openingTabsRef.current.add(targetTabId);
 		setOpeningTabs(new Set(openingTabsRef.current));
 		setError(null);
 		try {
-			await openTerminal(originTabId);
+			await switchTerminalShell(targetTabId, terminalId, shellPath);
 		} catch (err) {
-			if (activeTabIdRef.current === originTabId) setError(describeError(err));
+			if (activeTabIdRef.current === targetTabId) setError(describeError(err));
 		} finally {
-			openingTabsRef.current.delete(originTabId);
+			openingTabsRef.current.delete(targetTabId);
 			setOpeningTabs(new Set(openingTabsRef.current));
 		}
-	}, [tabId]);
+	}, []);
+
+	const requestSwitchShell = useCallback(
+		(terminal: RpcTerminalInfo, shellPath: string, label: string) => {
+			if (!tabId || terminal.kind !== "shell") return;
+			if (terminal.running) {
+				setPendingSwitch({ tabId, terminalId: terminal.terminalId, shellPath, label });
+				return;
+			}
+			void performSwitchShell(tabId, terminal.terminalId, shellPath);
+		},
+		[performSwitchShell, tabId],
+	);
+
+	const chipMenuItems = useMemo((): ContextMenuItem[] => {
+		if (!chipMenu || !tabId) return [];
+		const { terminal } = chipMenu;
+		const items: ContextMenuItem[] = [];
+		if (terminal.kind === "shell") {
+			for (const option of shellOptions) {
+				items.push({
+					id: `switch:${option.path}`,
+					label: t("terminal.switchShell", { shell: option.label }),
+					description: option.path,
+					icon: SquareTerminal,
+					disabled: !sidecarUp || opening,
+					onSelect: () => {
+						setChipMenu(null);
+						requestSwitchShell(terminal, option.path, option.label);
+					},
+				});
+			}
+			items.push({
+				id: "switch:browse",
+				label: t("terminal.switchShellBrowse"),
+				icon: FolderOpen,
+				dividerBefore: items.length > 0,
+				disabled: !sidecarUp || opening,
+				onSelect: () => {
+					setChipMenu(null);
+					void pickCustomShellExecutable().then(chosen => {
+						if (!chosen) return;
+						requestSwitchShell(terminal, chosen, shellDisplayName(chosen, shellOptions));
+					});
+				},
+			});
+		}
+		items.push({
+			id: "close",
+			label: t("terminal.close"),
+			icon: X,
+			dividerBefore: items.length > 0,
+			onSelect: () => {
+				setChipMenu(null);
+				void closeTerminal(tabId, terminal.terminalId);
+			},
+		});
+		return items;
+	}, [chipMenu, opening, pickCustomShellExecutable, requestSwitchShell, shellOptions, sidecarUp, t, tabId]);
 
 	// Adopt terminals that started before this window loaded, then give a tab
 	// its first shell the first time the user looks at its terminal.
@@ -354,18 +732,51 @@ export function TerminalPanel() {
 							active={terminal.terminalId === activeId}
 							onSelect={() => setActiveTerminal(tabId, terminal.terminalId)}
 							onClose={() => void closeTerminal(tabId, terminal.terminalId)}
+							onContextMenu={event => {
+								event.preventDefault();
+								setShellMenu(null);
+								setChipMenu({ terminal, x: event.clientX, y: event.clientY });
+								if (terminal.kind === "shell") void loadDetectedShells();
+							}}
 						/>
 					))}
-				<button
-					type="button"
-					aria-label={t("terminal.new")}
-					title={t("terminal.new")}
-					disabled={!sidecarUp || opening}
-					onClick={() => void startShell()}
-					className="omp-pressable ml-0.5 flex size-7 shrink-0 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:pointer-events-none disabled:opacity-40"
+				<div
+					ref={shellTriggerRef}
+					className="ml-0.5 inline-flex shrink-0 items-center rounded-md border border-transparent hover:border-(--omp-border-muted)"
 				>
-					<Plus size={15} />
-				</button>
+					<button
+						type="button"
+						data-terminal-new=""
+						aria-label={t("terminal.new")}
+						title={
+							defaultShell
+								? `${t("terminal.new")} (${shellDisplayName(defaultShell, shellOptions)})`
+								: t("terminal.new")
+						}
+						disabled={!sidecarUp || opening}
+						onClick={() => void startShell()}
+						onContextMenu={event => {
+							event.preventDefault();
+							openShellMenuAtTrigger({ x: event.clientX, y: event.clientY });
+						}}
+						className="omp-pressable flex size-7 shrink-0 items-center justify-center rounded-l-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:pointer-events-none disabled:opacity-40"
+					>
+						<Plus size={15} />
+					</button>
+					<button
+						type="button"
+						data-terminal-shell-menu-trigger=""
+						aria-label={t("terminal.shellMenu")}
+						title={t("terminal.shellMenu")}
+						aria-haspopup="menu"
+						aria-expanded={shellMenu !== null}
+						disabled={!sidecarUp || opening}
+						onClick={() => openShellMenuAtTrigger()}
+						className="omp-pressable flex h-7 w-5 shrink-0 items-center justify-center rounded-r-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:pointer-events-none disabled:opacity-40"
+					>
+						<ChevronDown size={12} />
+					</button>
+				</div>
 				<div className="ml-auto flex shrink-0 items-center gap-0.5">
 					{active && (
 						<>
@@ -529,6 +940,75 @@ export function TerminalPanel() {
 					/>
 				</div>
 			)}
+			{shellMenu && (
+				<TerminalShellMenu
+					anchor={shellMenu}
+					triggerRef={shellTriggerRef}
+					shells={shellOptions}
+					defaultShell={defaultShell}
+					onOpenWithShell={shellPath => {
+						setShellMenu(null);
+						void startShell(shellPath);
+					}}
+					onSetDefault={(shellPath, label) => {
+						setDefaultTerminalShell(shellPath);
+						setShellMenu(null);
+						toast({ variant: "success", message: t("terminal.shellDefaultSaved", { shell: label }) });
+					}}
+					onResetDefault={() => {
+						setDefaultTerminalShell(null);
+						setShellMenu(null);
+						toast({ variant: "info", message: t("terminal.shellDefaultCleared") });
+					}}
+					onBrowseCustom={() => {
+						setShellMenu(null);
+						void pickCustomShellExecutable().then(chosen => {
+							if (chosen) void startShell(chosen);
+						});
+					}}
+					onClose={() => setShellMenu(null)}
+				/>
+			)}
+			{chipMenu && chipMenuItems.length > 0 && (
+				<ContextMenu
+					items={chipMenuItems}
+					x={chipMenu.x}
+					y={chipMenu.y}
+					label={chipMenu.terminal.title}
+					onClose={() => setChipMenu(null)}
+				/>
+			)}
+			<Modal
+				open={pendingSwitch !== null}
+				size="sm"
+				title={t("terminal.switchConfirmTitle")}
+				onClose={() => setPendingSwitch(null)}
+			>
+				{pendingSwitch && (
+					<div className="space-y-4">
+						<p className="text-omp-xs leading-relaxed text-(--omp-text-secondary)">
+							{t("terminal.switchConfirmBody", { shell: pendingSwitch.label })}
+						</p>
+						<div className="flex items-center justify-end gap-2">
+							<Button size="sm" variant="ghost" onClick={() => setPendingSwitch(null)}>
+								{t("common.cancel")}
+							</Button>
+							<Button
+								size="sm"
+								variant="primary"
+								data-terminal-switch-confirm=""
+								onClick={() => {
+									const target = pendingSwitch;
+									setPendingSwitch(null);
+									void performSwitchShell(target.tabId, target.terminalId, target.shellPath);
+								}}
+							>
+								{t("terminal.switchConfirmAction")}
+							</Button>
+						</div>
+					</div>
+				)}
+			</Modal>
 		</div>
 	);
 }

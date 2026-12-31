@@ -5,6 +5,7 @@ import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { useBotHostStore } from "../../stores/bot-host";
 import { toast } from "../../stores/toast";
+import { useUiStore } from "../../stores/ui";
 import { StreamingMarkdown } from "../chat/StreamingText";
 import { Button, Spinner } from "../common";
 import { botErrorMessage } from "./BotFeedback";
@@ -17,6 +18,7 @@ export interface BotSideQuestionPanelProps {
 
 export function BotSideQuestionPanel({ bot, initialQuestion, onClose }: BotSideQuestionPanelProps) {
 	const t = useT();
+	const shiftEnterToSend = useUiStore(state => state.shiftEnterToSend);
 	const aside = useBotHostStore(s => s.asideByBot[bot.id] ?? null);
 	const askBotAside = useBotHostStore(s => s.askBotAside);
 	const cancelBotAside = useBotHostStore(s => s.cancelBotAside);
@@ -171,7 +173,10 @@ export function BotSideQuestionPanel({ bot, initialQuestion, onClose }: BotSideQ
 						onChange={e => setDraft(e.target.value)}
 						onKeyDown={e => {
 							if (isImeKeyEvent(e.nativeEvent)) return;
-							if (e.key === "Enter" && !e.shiftKey) {
+							if (e.key !== "Enter" || e.altKey) return;
+							const modEnter = (e.metaKey || e.ctrlKey) && !e.shiftKey;
+							const primarySend = !e.metaKey && !e.ctrlKey && e.shiftKey === shiftEnterToSend;
+							if (modEnter || primarySend) {
 								e.preventDefault();
 								void handleSubmit();
 							}

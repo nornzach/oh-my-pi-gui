@@ -92,7 +92,7 @@ afterEach(async () => {
 	container = null;
 	root = null;
 	useUiStore.getState().closeBtw();
-	useUiStore.setState({ panelTab: "diff", panelVisible: false });
+	useUiStore.setState({ panelTab: "diff", panelVisible: false, shiftEnterToSend: false });
 	useBtwStore.getState().reset();
 	useToastStore.setState({ toasts: [] });
 	vi.unstubAllGlobals();
@@ -267,5 +267,98 @@ describe("BtwDialog", () => {
 				.getState()
 				.toasts.some(item => item.variant === "warning" && item.message === translate("btw.imageRejected")),
 		).toBe(true);
+	});
+
+	it("sends on Enter by default, keeps Shift+Enter as newline, supports Ctrl/Cmd+Enter, and respects shiftEnterToSend (#156)", async () => {
+		useUiStore.getState().openBtw("why?");
+		await mount();
+
+		const getKeyDown = () => {
+			const textarea = document.querySelector("textarea") as unknown as Record<string, unknown> | null;
+			expect(textarea).not.toBeNull();
+			const propsKey = Object.getOwnPropertyNames(textarea!).find(key => key.startsWith("__reactProps$"));
+			return propsKey ? (textarea![propsKey] as { onKeyDown?: (event: object) => void }).onKeyDown : undefined;
+		};
+
+		// Shift+Enter does not submit when shiftEnterToSend is false.
+		const shiftPrevent = vi.fn();
+		await act(async () => {
+			getKeyDown()?.({
+				key: "Enter",
+				shiftKey: true,
+				ctrlKey: false,
+				metaKey: false,
+				altKey: false,
+				preventDefault: shiftPrevent,
+			});
+		});
+		expect(shiftPrevent).not.toHaveBeenCalled();
+		expect(command).not.toHaveBeenCalledWith(expect.objectContaining({ type: "btw" }), undefined);
+
+		// IME composition Enter is ignored.
+		const imePrevent = vi.fn();
+		await act(async () => {
+			getKeyDown()?.({
+				key: "Enter",
+				shiftKey: false,
+				ctrlKey: false,
+				metaKey: false,
+				altKey: false,
+				nativeEvent: { isComposing: true },
+				preventDefault: imePrevent,
+			});
+		});
+		expect(imePrevent).not.toHaveBeenCalled();
+		expect(command).not.toHaveBeenCalledWith(expect.objectContaining({ type: "btw" }), undefined);
+
+		// Bare Enter sends by default.
+		const enterPrevent = vi.fn();
+		await act(async () => {
+			getKeyDown()?.({
+				key: "Enter",
+				shiftKey: false,
+				ctrlKey: false,
+				metaKey: false,
+				altKey: false,
+				preventDefault: enterPrevent,
+			});
+		});
+		expect(enterPrevent).toHaveBeenCalledTimes(1);
+		expect(command).toHaveBeenCalledWith({ type: "btw", question: "why?" }, undefined);
+
+		// Settle the first question, flip shiftEnterToSend to true, and verify Shift+Enter and Ctrl+Enter send while bare Enter does not.
+		await frame({ type: "btw_record", record: record({ status: "complete", answer: "ok" }) });
+		command.mockClear();
+		await act(async () => {
+			useUiStore.setState({ shiftEnterToSend: true });
+			useUiStore.getState().openBtw("follow up");
+		});
+		const barePrevent = vi.fn();
+		await act(async () => {
+			getKeyDown()?.({
+				key: "Enter",
+				shiftKey: false,
+				ctrlKey: false,
+				metaKey: false,
+				altKey: false,
+				preventDefault: barePrevent,
+			});
+		});
+		expect(barePrevent).not.toHaveBeenCalled();
+		expect(command).not.toHaveBeenCalledWith(expect.objectContaining({ type: "btw" }), undefined);
+
+		const ctrlPrevent = vi.fn();
+		await act(async () => {
+			getKeyDown()?.({
+				key: "Enter",
+				shiftKey: false,
+				ctrlKey: true,
+				metaKey: false,
+				altKey: false,
+				preventDefault: ctrlPrevent,
+			});
+		});
+		expect(ctrlPrevent).toHaveBeenCalledTimes(1);
+		expect(command).toHaveBeenCalledWith(expect.objectContaining({ type: "btw", question: "follow up" }), undefined);
 	});
 });

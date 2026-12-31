@@ -331,6 +331,8 @@ export const IPC_COMMANDS = {
 	SYSTEM_EXPORT_PDF: "system:export-pdf",
 	/** Show open dialog */
 	SYSTEM_OPEN_DIALOG: "system:open-dialog",
+	/** Probe executable shells available on the host for the sidebar terminal picker (#157) */
+	SYSTEM_LIST_TERMINAL_SHELLS: "system:list-terminal-shells",
 	/** Read clipboard */
 	SYSTEM_CLIPBOARD_READ: "system:clipboard-read",
 	/** Show notification */
@@ -1199,6 +1201,15 @@ export interface IpcFsReadResult {
 	/** Total file size in bytes. */
 	size: number;
 	error?: string;
+}
+
+export interface TerminalShellOption {
+	/** Absolute path to the shell executable. */
+	path: string;
+	/** Friendly display label (e.g. "PowerShell 7", "Git Bash", "zsh"). */
+	label: string;
+	/** Platform classification for icons/ordering. */
+	kind: "pwsh" | "powershell" | "cmd" | "git-bash" | "posix" | "custom";
 }
 
 export interface IpcOpenPathResult {
@@ -2696,8 +2707,10 @@ export interface OmpApi {
 		}): Promise<{ saved: boolean; path?: string; error?: string }>;
 		showOpenDialog(
 			filters?: { name: string; extensions: string[] }[],
-			options?: { directory?: boolean },
+			options?: { directory?: boolean; single?: boolean },
 		): Promise<string[] | null>;
+		/** List executable shells detected on the host machine (#157). */
+		listTerminalShells(): Promise<TerminalShellOption[]>;
 		clipboardRead(): Promise<string>;
 		/** Write a finished recording blob to the user-picked path. */
 		recorderSave(path: string, data: ArrayBuffer): Promise<{ ok: boolean; error?: string }>;

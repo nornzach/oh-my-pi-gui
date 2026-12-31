@@ -137,7 +137,7 @@ export type RpcCommand =
 	| { id?: string; type: "get_messages" }
 	| { id?: string; type: "get_messages_page"; cursor?: string; limit?: number; tail?: boolean }
 	| { id?: string; type: "get_login_providers" }
-	| { id?: string; type: "login"; providerId: string }
+	| { id?: string; type: "login"; providerId: string; allowSecretPrompt?: boolean }
 	| { id?: string; type: "set_api_key"; providerId: string; apiKey: string }
 	| { id?: string; type: "get_logout_accounts"; providerId: string }
 	| { id?: string; type: "logout"; providerId: string; credentialId: number; action?: "sign-out-local" | "disconnect" }
@@ -398,7 +398,7 @@ export type RpcCommand =
 	| { id?: string; type: "live_start"; voice?: string; instructions?: string }
 	| { id?: string; type: "live_stop" }
 	| { id?: string; type: "live_mute"; muted?: boolean }
-	| { id?: string; type: "terminal_open"; cols?: number; rows?: number; cwd?: string }
+	| { id?: string; type: "terminal_open"; cols?: number; rows?: number; cwd?: string; shell?: string }
 	| { id?: string; type: "terminal_run_cli"; subcommand: RpcTerminalCliSubcommand; args?: string[] }
 	| { id?: string; type: "tui_open"; surface: RpcTuiSurface }
 	| { id?: string; type: "terminal_input"; terminalId: string; data: string }
@@ -2245,6 +2245,8 @@ export type ExtensionUIRequest =
 			loginPromptFor?: string;
 			/** Set on a login prompt whose answer may be left blank. */
 			allowEmpty?: boolean;
+			/** True when input contains a secret (authorization code, API key, passphrase) and must be masked. */
+			secret?: boolean;
 	  }
 	| {
 			type: "extension_ui_request";

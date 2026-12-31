@@ -505,6 +505,8 @@ function InputDialog({
 }) {
 	const t = useT();
 	const [value, setValue] = useState("");
+	const [revealed, setRevealed] = useState(false);
+	const isSecret = request.secret === true;
 	return (
 		<Modal onClose={onCancel} open size="sm" title={request.title}>
 			<form
@@ -514,12 +516,28 @@ function InputDialog({
 					onValue(value);
 				}}
 			>
-				<Input
-					autoFocus
-					onChange={event => setValue(event.target.value)}
-					placeholder={request.placeholder}
-					value={value}
-				/>
+				<div className="relative">
+					<Input
+						autoComplete={isSecret ? "off" : undefined}
+						autoFocus
+						className={isSecret ? "pr-8" : undefined}
+						onChange={event => setValue(event.target.value)}
+						placeholder={request.placeholder}
+						spellCheck={isSecret ? false : undefined}
+						type={isSecret && !revealed ? "password" : "text"}
+						value={value}
+					/>
+					{isSecret && (
+						<button
+							aria-label={revealed ? t("common.hideValue") : t("common.revealValue")}
+							className="absolute right-2 top-1/2 -translate-y-1/2 text-(--omp-dim) transition-colors hover:text-(--omp-text)"
+							onClick={() => setRevealed(prev => !prev)}
+							type="button"
+						>
+							{revealed ? <EyeOff size={13} /> : <Eye size={13} />}
+						</button>
+					)}
+				</div>
 				<div className="flex items-center justify-between gap-2">
 					<TimeoutFooter remaining={remaining} />
 					<div className="flex gap-2">
@@ -870,6 +888,7 @@ function OpenUrlDialog({
 	// Falls back to the answered prompt so the dialog keeps its shape while that answer is checked.
 	const prompt = codePrompt ?? answered;
 	const loginPrompt = prompt?.loginPromptFor ? prompt : undefined;
+	const masked = Boolean(loginPrompt || prompt?.secret);
 	const retry = !loginPrompt && answered !== null && codePrompt !== undefined && codePrompt.id !== answered.id;
 	const fieldLabel = loginPrompt ? loginPrompt.title : t("extDialog.openUrl.pastePlaceholder");
 	const submitLabel = loginPrompt ? t("extDialog.openUrl.promptSubmit") : t("extDialog.openUrl.pasteSubmit");
@@ -921,15 +940,15 @@ function OpenUrlDialog({
 										aria-label={fieldLabel}
 										autoComplete="off"
 										autoFocus
-										className={loginPrompt ? "pr-8" : undefined}
+										className={masked ? "pr-8" : undefined}
 										disabled={checking}
 										onChange={event => setCode(event.target.value)}
 										placeholder={loginPrompt ? loginPrompt.placeholder : fieldLabel}
 										spellCheck={false}
-										type={loginPrompt && !revealed ? "password" : "text"}
+										type={masked && !revealed ? "password" : "text"}
 										value={code}
 									/>
-									{loginPrompt && (
+									{masked && (
 										<button
 											aria-label={revealed ? t("common.hideValue") : t("common.revealValue")}
 											className="absolute right-2 top-1/2 -translate-y-1/2 text-(--omp-dim) transition-colors hover:text-(--omp-text)"

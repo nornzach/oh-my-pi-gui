@@ -31,6 +31,7 @@ export function CurrentWorkspaceControl({ tabId, disabled }: CurrentWorkspaceCon
 	return (
 		<button
 			type="button"
+			data-current-workspace-control=""
 			disabled={blocked}
 			onClick={() => void changeWorkspace()}
 			aria-label={t("workspaceDirs.currentWorkspace", { name })}

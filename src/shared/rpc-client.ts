@@ -699,7 +699,7 @@ export function createSessionRpcClient(transport: RpcTransport): SessionRpcClien
 		getMessagesPage: (cursor?: string, limit?: number, tail?: boolean) =>
 			rpcCommand({ type: "get_messages_page", cursor, limit, ...(tail !== undefined ? { tail } : {}) }),
 		getLoginProviders: () => rpcCommand({ type: "get_login_providers" }),
-		login: (providerId: string) => rpcCommand({ type: "login", providerId }),
+		login: (providerId: string) => rpcCommand({ type: "login", providerId, allowSecretPrompt: true }),
 		setApiKey: (providerId: string, apiKey: string) => rpcCommand({ type: "set_api_key", providerId, apiKey }),
 		getLogoutAccounts: (providerId: string) => rpcCommand({ type: "get_logout_accounts", providerId }),
 		logout: (providerId: string, credentialId: number, action: "sign-out-local" | "disconnect" = "sign-out-local") =>

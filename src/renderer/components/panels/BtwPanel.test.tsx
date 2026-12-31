@@ -19,6 +19,7 @@ import {
 	setFocusedSessionRuntime,
 } from "../../stores/session-runtime-context";
 import { useToastStore } from "../../stores/toast";
+import { useUiStore } from "../../stores/ui";
 import { BtwAnswer } from "./BtwAnswer";
 import { BtwPanel } from "./BtwPanel";
 
@@ -378,6 +379,87 @@ describe("BtwPanel", () => {
 			deleteSessionRuntime("btw-tab-a");
 			deleteSessionRuntime("btw-tab-b");
 			setFocusedSessionRuntime(null);
+		}
+	});
+
+	it("sends on Enter by default, respects shiftEnterToSend, and keeps Ctrl/Cmd+Enter working (#156)", async () => {
+		try {
+			useUiStore.setState({ shiftEnterToSend: false });
+			await mount();
+			await typeInto(textarea(), "panel enter test");
+
+			const triggerKeyDown = async (event: Record<string, unknown>) => {
+				const el = textarea();
+				const propKey = Object.getOwnPropertyNames(el).find(k => k.startsWith("__reactProps$"));
+				const onKeyDown = propKey
+					? (el as unknown as Record<string, { onKeyDown?: (e: object) => void }>)[propKey]?.onKeyDown
+					: undefined;
+				await act(async () => {
+					onKeyDown?.(event);
+				});
+				await flush();
+			};
+
+			// Shift+Enter should not send by default.
+			const shiftPrevent = vi.fn();
+			await triggerKeyDown({
+				key: "Enter",
+				shiftKey: true,
+				ctrlKey: false,
+				metaKey: false,
+				altKey: false,
+				preventDefault: shiftPrevent,
+			});
+			expect(shiftPrevent).not.toHaveBeenCalled();
+			expect(command).not.toHaveBeenCalledWith(expect.objectContaining({ type: "btw" }));
+
+			// Bare Enter sends by default.
+			const enterPrevent = vi.fn();
+			await triggerKeyDown({
+				key: "Enter",
+				shiftKey: false,
+				ctrlKey: false,
+				metaKey: false,
+				altKey: false,
+				preventDefault: enterPrevent,
+			});
+			expect(enterPrevent).toHaveBeenCalledTimes(1);
+			expect(command).toHaveBeenCalledWith({ type: "btw", question: "panel enter test" }, undefined);
+
+			// With shiftEnterToSend enabled, bare Enter does not send; Shift+Enter sends.
+			command.mockClear();
+			await act(async () => {
+				useUiStore.setState({ shiftEnterToSend: true });
+			});
+			await typeInto(textarea(), "panel shift enter");
+			const barePrevent = vi.fn();
+			await triggerKeyDown({
+				key: "Enter",
+				shiftKey: false,
+				ctrlKey: false,
+				metaKey: false,
+				altKey: false,
+				preventDefault: barePrevent,
+			});
+			expect(barePrevent).not.toHaveBeenCalled();
+			expect(command).not.toHaveBeenCalledWith(expect.objectContaining({ type: "btw" }), undefined);
+
+			const shiftSendPrevent = vi.fn();
+			await triggerKeyDown({
+				key: "Enter",
+				shiftKey: true,
+				ctrlKey: false,
+				metaKey: false,
+				altKey: false,
+				preventDefault: shiftSendPrevent,
+			});
+			expect(shiftSendPrevent).toHaveBeenCalledTimes(1);
+			expect(command).toHaveBeenCalledWith(
+				expect.objectContaining({ type: "btw", question: "panel shift enter" }),
+				undefined,
+			);
+		} finally {
+			useUiStore.setState({ shiftEnterToSend: false });
 		}
 	});
 });

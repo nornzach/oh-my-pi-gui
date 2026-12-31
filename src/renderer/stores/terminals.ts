@@ -61,12 +61,18 @@ export interface TabTerminals {
 	activeId: string | null;
 }
 
+export const TERMINAL_DEFAULT_SHELL_PREF = "terminalDefaultShell";
+
 interface TerminalsStore {
 	byTab: Record<string, TabTerminals>;
 	/** The last terminal that asked to be shown: an agent command waiting on the user. */
 	reveal: { tabId: string; terminalId: string; nonce: number } | null;
 	/** Shared font size across all mounted terminal panels. */
 	fontSize: number;
+	/** GUI-only default shell path for sidebar terminals (null = system/Core default). Never writes Core `shellPath`. */
+	defaultShell: string | null;
+	/** True once `defaultShell` has been hydrated from prefs or explicitly set by the user. */
+	defaultShellHydrated: boolean;
 	/** Bumped once a lazy xterm view instance finishes initializing. */
 	viewVersion: number;
 }
@@ -75,8 +81,63 @@ export const useTerminalsStore = create<TerminalsStore>()(() => ({
 	byTab: {},
 	reveal: null,
 	fontSize: 12,
+	defaultShell: null,
+	defaultShellHydrated: false,
 	viewVersion: 0,
 }));
+
+let defaultShellLoadPromise: Promise<string | null> | null = null;
+
+/** Set or clear the GUI-local default sidebar terminal shell without touching Core `shellPath`. */
+export function setDefaultTerminalShell(shell: string | null, persist = true): void {
+	const normalized = typeof shell === "string" && shell.trim() ? shell.trim() : null;
+	useTerminalsStore.setState({ defaultShell: normalized, defaultShellHydrated: true });
+	if (persist && typeof window !== "undefined" && typeof window.omp?.prefs?.set === "function") {
+		void window.omp.prefs.set(TERMINAL_DEFAULT_SHELL_PREF, normalized).catch(() => {});
+	}
+}
+
+/**
+ * Resolve the persisted GUI-local default terminal shell once before auto-opening
+ * the first terminal, avoiding a startup race against `App.tsx`'s async `prefs.get()`.
+ */
+export async function ensureDefaultTerminalShellLoaded(): Promise<string | null> {
+	const state = useTerminalsStore.getState();
+	if (state.defaultShellHydrated) return state.defaultShell;
+	if (!defaultShellLoadPromise) {
+		const getPref = typeof window !== "undefined" ? window.omp?.prefs?.get : undefined;
+		if (typeof getPref !== "function") {
+			useTerminalsStore.setState({ defaultShellHydrated: true });
+			return useTerminalsStore.getState().defaultShell;
+		}
+		defaultShellLoadPromise = Promise.resolve(getPref(TERMINAL_DEFAULT_SHELL_PREF))
+			.then(raw => {
+				// Never overwrite a value the user already set while this read was in flight.
+				if (useTerminalsStore.getState().defaultShellHydrated) {
+					return useTerminalsStore.getState().defaultShell;
+				}
+				const normalized = typeof raw === "string" && raw.trim() ? raw.trim() : null;
+				useTerminalsStore.setState({ defaultShell: normalized, defaultShellHydrated: true });
+				return normalized;
+			})
+			.catch(() => {
+				if (!useTerminalsStore.getState().defaultShellHydrated) {
+					useTerminalsStore.setState({ defaultShellHydrated: true });
+				}
+				return useTerminalsStore.getState().defaultShell;
+			})
+			.finally(() => {
+				defaultShellLoadPromise = null;
+			});
+	}
+	return defaultShellLoadPromise;
+}
+
+/** Test seam: clear default-shell hydration state so tests can exercise async startup reads. */
+export function resetDefaultTerminalShellForTest(): void {
+	defaultShellLoadPromise = null;
+	useTerminalsStore.setState({ defaultShell: null, defaultShellHydrated: false });
+}
 
 const EMPTY: TabTerminals = { terminals: [], activeId: null };
 
@@ -458,10 +519,25 @@ export function syncTerminals(tabId: string): Promise<void> {
 	return run;
 }
 
+export interface OpenTerminalOptions {
+	cols?: number;
+	rows?: number;
+	cwd?: string;
+	shell?: string | null;
+}
+
 /** Start a login shell in the tab's workspace and show it. */
-export async function openTerminal(tabId: string, size?: { cols: number; rows: number }): Promise<string | null> {
+export async function openTerminal(tabId: string, options?: OpenTerminalOptions): Promise<string | null> {
 	if (isTabClosed(tabId) || isTabClosing(tabId)) return null;
-	const response = await command(tabId, { type: "terminal_open", ...(size ?? {}) });
+	const shell = typeof options?.shell === "string" && options.shell.trim() ? options.shell.trim() : undefined;
+	const payload: { type: "terminal_open"; cols?: number; rows?: number; cwd?: string; shell?: string } = {
+		type: "terminal_open",
+		...(options?.cols !== undefined ? { cols: options.cols } : {}),
+		...(options?.rows !== undefined ? { rows: options.rows } : {}),
+		...(options?.cwd ? { cwd: options.cwd } : {}),
+		...(shell ? { shell } : {}),
+	};
+	const response = await command(tabId, payload);
 	if (!response.success) throw new Error(response.error);
 	const info = response.data as RpcTerminalInfo;
 	if (isTabClosed(tabId) || isTabClosing(tabId)) {
@@ -479,6 +555,29 @@ export async function openTerminal(tabId: string, size?: { cols: number; rows: n
 	const latestInfo = useTerminalsStore.getState().byTab[tabId]?.terminals.find(t => t.terminalId === info.terminalId);
 	upsertInfo(tabId, latestInfo ?? (view.exited ? { ...info, running: false } : info), true);
 	return info.terminalId;
+}
+
+/**
+ * Reopen a user-owned (`kind === "shell"`) terminal tab in its existing `cwd`
+ * with a different shell executable, closing the replaced tab only after the
+ * replacement opens cleanly. Refuses agent-owned terminals (`command`,
+ * `background`, `session`) so active agent processes are never killed.
+ */
+export async function switchTerminalShell(tabId: string, terminalId: string, shell: string): Promise<string | null> {
+	if (isTabClosed(tabId) || isTabClosing(tabId)) return null;
+	const target = useTerminalsStore
+		.getState()
+		.byTab[tabId]?.terminals.find(candidate => candidate.terminalId === terminalId);
+	if (target?.kind !== "shell") return null;
+	const replacementId = await openTerminal(tabId, {
+		cols: target.cols,
+		rows: target.rows,
+		cwd: target.cwd,
+		shell,
+	});
+	if (!replacementId) return null;
+	await closeTerminal(tabId, terminalId);
+	return replacementId;
 }
 
 /** Close a terminal (kills a running program); its `terminal_closed` frame removes it. */
