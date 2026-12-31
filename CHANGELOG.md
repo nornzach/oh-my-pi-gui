@@ -2,9 +2,25 @@
 
 ## [Unreleased]
 
+## [1.13.2] - 2026-12-31
+
 ### Added
 
-- **Composer syntax highlighting ([#152](https://github.com/nornzach/oh-my-pi-gui/pull/152))**: The composer highlights OMP syntax (`@` file mentions, secret IDs, commands, `^model` selectors, `#issue` references, links, composer modes, code spans/fences) and standalone magic keywords (`ultrathink`, `chillax`, `orchestrate`, `workflowz`, `jevify`) using Core's TUI gradients. Known `/skill:name` commands show a centered lightbulb and name when they fit on one line. Editing, selection, and submission still use the original text. Thanks [@vivekmyers](https://github.com/vivekmyers)!
+- **Composer Syntax Highlighting & Magic Keywords ([#152](https://github.com/nornzach/oh-my-pi-gui/pull/152))**:
+  - Highlights OMP composer tokens (`@` file mentions, `@s:` secret IDs, slash commands, `^model` selectors, `#issue` references, links, composer modes, inline/fenced code) and standalone prose magic keywords (`ultrathink`, `chillax`, `orchestrate`, `workflowz`, `jevify`) using Core's static TUI gradients with 50k large-paste bounds. Known `/skill:name` commands show a compact lightbulb pill when they fit on one line while editing, selection, and submission remain on the raw draft. Thanks [@vivekmyers](https://github.com/vivekmyers)!
+- **VS Code-Style Sidebar Terminal Shell Selector & Switcher ([#157](https://github.com/nornzach/oh-my-pi-gui/issues/157))**:
+  - Upgraded the sidebar terminal `+` button to a `+ | ▾` split button with cross-platform shell auto-detection (Windows PowerShell 7, Git Bash including custom install drives while excluding WSL shims, Windows PowerShell, `cmd.exe`, and POSIX `$SHELL` / `/etc/shells` / Homebrew paths), a GUI-local default shell preference decoupled from Core's agent `shellPath`, custom executable browsing, and right-click shell switching on user shell tabs preserving `cwd` and terminal `cols`/`rows`, backed by Core RPC `terminal_open` explicit `shell` support (`c3bfd5cd7a9e44da82aad6f363c34954194a3fa9`).
+
+### Fixed
+
+- **Restored Composer Session Working Directory Switcher ([#154](https://github.com/nornzach/oh-my-pi-gui/issues/154))**:
+  - Restored `CurrentWorkspaceControl` in the composer controls for agent tabs (disabled while streaming/compacting, hidden in tool-free chat tabs) so users can move or switch the active session's working directory directly from the composer.
+- **Antigravity CLI GUI Login & External CLI Auth Sync ([#155](https://github.com/nornzach/oh-my-pi-gui/issues/155))**:
+  - Added opt-in `allowSecretPrompt` RPC login support with masked input and reveal toggle in `ExtensionDialog`, watched `<agentDir>/agent.db` (`auth_credentials` WAL-safe digest) so external `omp login`/`omp logout` automatically refreshes providers and available models without restarting the app, and merged `authStorage.credentials.generation` into Core's catalog generation snapshot (`c3bfd5cd7a9e44da82aad6f363c34954194a3fa9`).
+- **Unified `/btw` Enter-to-Send Behavior ([#156](https://github.com/nornzach/oh-my-pi-gui/issues/156))**:
+  - Aligned `BtwDialog`, `BtwPanel`, and `BotSideQuestionPanel` with the user's `shiftEnterToSend` setting (Enter sends by default, Shift+Enter inserts a newline, `Ctrl/Cmd+Enter` remains supported, IME-safe).
+- **Bot CaMeL Taint & Mid-Run Model Switch Sync**:
+  - Bypassed CaMeL taint approval popups under user-owned `full-auto` mode and kept mid-run model switches synchronized across Local and Remote Bot Host runtimes.
 
 ## [1.13.1] - 2026-12-30
 
