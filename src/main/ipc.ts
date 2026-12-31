@@ -81,6 +81,7 @@ import {
 	IPC_EVENTS,
 	type ModelsConfigChangedPayload,
 	type RunProgressState,
+	type TerminalShellOption,
 	type TrayState,
 } from "../shared/ipc-types";
 import { isLanguage } from "../shared/languages";
@@ -101,6 +102,7 @@ import {
 } from "../shared/settings-transfer";
 import { agentDir } from "./agent-paths";
 import { requestQuitWithTrigger } from "./app-quit";
+import { isWatchedAuthDbFilename, readAuthCredentialsDigest } from "./auth-db-watcher";
 import { BenchmarkRunner } from "./benchmark-runner";
 import {
 	BotHostCredentialStore,
@@ -197,6 +199,7 @@ import type { SidecarPool } from "./sidecar-pool";
 import type { StatsClient } from "./stats-client";
 import type { Revive } from "./stats-restart-policy";
 import { spawnTabForWindow } from "./tab-spawn";
+import { detectAvailableTerminalShells } from "./terminal-shells";
 import { setTrayState } from "./tray";
 import { aggregateTrayStatus } from "./tray-labels";
 import { appVersion } from "./updater";
@@ -569,13 +572,17 @@ function aggregateProgress(states: RunProgressState[]): RunProgressState {
 export function registerIpcHandlers(deps: IpcDeps): void {
 	const videos = new VideoFiles();
 	const videoOwners = new Set<number>();
-	protocol.handle(VIDEO_SCHEME, request => videos.respond(request));
-	ipcMain.handle(IPC_COMMANDS.FS_OPEN_VIDEO, async (event, payload: { path: string; tabId?: string }) => {
+	const openMediaForSender = async (
+		event: Electron.IpcMainInvokeEvent,
+		payload: { path: string; tabId?: string },
+		kind: "video" | "audio",
+	): Promise<{ url: string | null; error?: string }> => {
 		try {
 			if (typeof payload?.path !== "string" || !payload.path) return { url: null, error: "Invalid path" };
 			const tabId = typeof payload.tabId === "string" ? payload.tabId : undefined;
 			const absolute = await previewPathFor(deps, event, payload.path, tabId);
 			if ("error" in absolute) return { url: null, error: absolute.error };
+			if (event.sender.isDestroyed()) return { url: null, error: "Window closed" };
 			const owner = event.sender.id;
 			if (!videoOwners.has(owner)) {
 				videoOwners.add(owner);
@@ -584,7 +591,8 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 					videoOwners.delete(owner);
 				});
 			}
-			const url = await videos.open(absolute.path, owner);
+			const url =
+				kind === "audio" ? await videos.openAudio(absolute.path, owner) : await videos.open(absolute.path, owner);
 			if (event.sender.isDestroyed()) {
 				videos.release(url, owner);
 				return { url: null, error: "Window closed" };
@@ -593,8 +601,18 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		} catch (error) {
 			return { url: null, error: error instanceof Error ? error.message : String(error) };
 		}
-	});
+	};
+	protocol.handle(VIDEO_SCHEME, request => videos.respond(request));
+	ipcMain.handle(IPC_COMMANDS.FS_OPEN_VIDEO, (event, payload: { path: string; tabId?: string }) =>
+		openMediaForSender(event, payload, "video"),
+	);
 	ipcMain.handle(IPC_COMMANDS.FS_RELEASE_VIDEO, (event, url: unknown) => {
+		if (typeof url === "string") videos.release(url, event.sender.id);
+	});
+	ipcMain.handle(IPC_COMMANDS.FS_OPEN_AUDIO, (event, payload: { path: string; tabId?: string }) =>
+		openMediaForSender(event, payload, "audio"),
+	);
+	ipcMain.handle(IPC_COMMANDS.FS_RELEASE_AUDIO, (event, url: unknown) => {
 		if (typeof url === "string") videos.release(url, event.sender.id);
 	});
 
@@ -659,7 +677,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	};
 	let modelsConfigWatcher: FSWatcher | null = null;
 	let modelsWatchDebounce: NodeJS.Timeout | null = null;
+	let authWatchDebounce: NodeJS.Timeout | null = null;
 	let lastWatchedModelsContent: string | null = null;
+	let lastWatchedAuthDigest: string | null | undefined;
 	const readWatchedModelsContent = (): string | null => {
 		const file = modelsPath();
 		if (!existsSync(file)) return null;
@@ -675,19 +695,35 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		const dir = path.dirname(file);
 		if (!existsSync(dir)) return;
 		lastWatchedModelsContent = readWatchedModelsContent();
+		lastWatchedAuthDigest = readAuthCredentialsDigest(dir);
 		try {
 			modelsConfigWatcher = watch(dir, { persistent: false }, (_eventType, filename) => {
 				const name = typeof filename === "string" ? filename : "";
-				if (name && name !== "models.yml" && name !== "models.yaml") return;
-				if (modelsWatchDebounce) clearTimeout(modelsWatchDebounce);
-				modelsWatchDebounce = setTimeout(() => {
-					modelsWatchDebounce = null;
-					const nextContent = readWatchedModelsContent();
-					if (nextContent === lastWatchedModelsContent) return;
-					lastWatchedModelsContent = nextContent;
-					notifyModelsConfigChanged({ reason: "models-config" });
-				}, 900);
-				modelsWatchDebounce.unref?.();
+				const mayAffectModels = !name || name === "models.yml" || name === "models.yaml";
+				const mayAffectAuth = isWatchedAuthDbFilename(name);
+				if (!mayAffectModels && !mayAffectAuth) return;
+				if (mayAffectModels) {
+					if (modelsWatchDebounce) clearTimeout(modelsWatchDebounce);
+					modelsWatchDebounce = setTimeout(() => {
+						modelsWatchDebounce = null;
+						const nextContent = readWatchedModelsContent();
+						if (nextContent === lastWatchedModelsContent) return;
+						lastWatchedModelsContent = nextContent;
+						notifyModelsConfigChanged({ reason: "models-config" });
+					}, 900);
+					modelsWatchDebounce.unref?.();
+				}
+				if (mayAffectAuth) {
+					if (authWatchDebounce) clearTimeout(authWatchDebounce);
+					authWatchDebounce = setTimeout(() => {
+						authWatchDebounce = null;
+						const nextDigest = readAuthCredentialsDigest(dir);
+						if (nextDigest === undefined || nextDigest === lastWatchedAuthDigest) return;
+						lastWatchedAuthDigest = nextDigest;
+						notifyModelsConfigChanged({ reason: "credentials" });
+					}, 700);
+					authWatchDebounce.unref?.();
+				}
 			});
 			modelsConfigWatcher.on("error", () => {
 				try {
@@ -699,6 +735,16 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			});
 		} catch {
 			// directory may not exist yet; watcher is best-effort
+		}
+	};
+	const syncWatchedAuthDigest = (): void => {
+		if (authWatchDebounce) {
+			clearTimeout(authWatchDebounce);
+			authWatchDebounce = null;
+		}
+		const dir = path.dirname(modelsPath());
+		if (existsSync(dir)) {
+			lastWatchedAuthDigest = readAuthCredentialsDigest(dir);
 		}
 	};
 	ensureModelsFileWatcher();
@@ -1027,6 +1073,8 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			(await requireLocalBots()).answerViewCard(targetKind, messageId, answer, dismissed),
 		BOTS_LOCAL_ANSWER_DELEGATION: async (_event, workRef, answer) =>
 			(await requireLocalBots()).answerDelegation(workRef, answer),
+		BOTS_LOCAL_CANCEL_DELEGATION: async (_event, workRef, reason) =>
+			(await requireLocalBots()).cancelDelegationByWorkRef(workRef, reason),
 		BOTS_LOCAL_SEARCH_MESSAGES: async (_event, query, limit) =>
 			(await requireLocalBots()).searchMessages(query, limit),
 		BOTS_LOCAL_EXPORT_MIGRATION: async (_event, options) => (await requireLocalBots()).exportMigrationBundle(options),
@@ -1575,6 +1623,10 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		bindBotHandler("BOTS_LOCAL_ANSWER_DELEGATION", IPC_COMMANDS.BOTS_LOCAL_ANSWER_DELEGATION),
 	);
 	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_CANCEL_DELEGATION,
+		bindBotHandler("BOTS_LOCAL_CANCEL_DELEGATION", IPC_COMMANDS.BOTS_LOCAL_CANCEL_DELEGATION),
+	);
+	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES,
 		bindBotHandler("BOTS_LOCAL_SEARCH_MESSAGES", IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES),
 	);
@@ -2051,6 +2103,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		}
 		try {
 			const response = await client.command({ ...cmd, id: _id } as RpcCommand, payload.timeoutMs);
+			ensureModelsFileWatcher();
 			if (response.success) {
 				const cmdType = cmd.type as string;
 				if (
@@ -2059,6 +2112,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 					cmdType === "logout" ||
 					cmdType === "delete_api_key"
 				) {
+					syncWatchedAuthDigest();
 					const rawProvider =
 						"providerId" in cmd && typeof (cmd as { providerId?: unknown }).providerId === "string"
 							? (cmd as { providerId: string }).providerId.trim()
@@ -2908,16 +2962,29 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 
 	ipcMain.handle(
 		IPC_COMMANDS.SYSTEM_OPEN_DIALOG,
-		async (event, filters?: { name: string; extensions: string[] }[], options?: { directory?: boolean }) => {
+		async (
+			event,
+			filters?: { name: string; extensions: string[] }[],
+			options?: { directory?: boolean; single?: boolean },
+		) => {
 			const win = BrowserWindow.fromWebContents(event.sender);
 			if (!win || win.isDestroyed()) return null;
+			const properties: Electron.OpenDialogOptions["properties"] = options?.directory
+				? ["openDirectory", "createDirectory"]
+				: options?.single
+					? ["openFile"]
+					: ["openFile", "multiSelections"];
 			const result = await dialog.showOpenDialog(win, {
-				properties: options?.directory ? ["openDirectory", "createDirectory"] : ["openFile", "multiSelections"],
+				properties,
 				filters: Array.isArray(filters) ? filters : [],
 			});
 			return result.canceled ? null : result.filePaths;
 		},
 	);
+
+	ipcMain.handle(IPC_COMMANDS.SYSTEM_LIST_TERMINAL_SHELLS, (): TerminalShellOption[] => {
+		return detectAvailableTerminalShells();
+	});
 
 	ipcMain.handle(IPC_COMMANDS.SYSTEM_CLIPBOARD_READ, () => {
 		return clipboard.readText();

@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
+	BotActiveCompanionCall,
+	BotCancelDelegationResult,
 	BotConnectorActionResult,
 	BotConnectorItem,
+	BotDelegation,
+	BotEvent,
 	BotGroupMessage,
 	BotMessage,
 	BotProfile,
@@ -10,6 +14,8 @@ import type {
 } from "../../shared/bot-protocol";
 import { useBotAttentionStore } from "./bot-attention";
 import {
+	type BotTarget,
+	buildActiveHostCacheEntry,
 	buildCandidateHostUrls,
 	computeBotTotalAttention,
 	connectorItemKey,
@@ -30,6 +36,7 @@ const originalFetch = globalThis.fetch;
 const originalWebSocket = globalThis.WebSocket;
 const originalWindow = globalThis.window;
 const originalLocalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+const originalStoreSync = useBotHostStore.getState().sync;
 const credentialStore = {
 	getCredential: vi.fn(async (): Promise<typeof connection | null> => null),
 	setCredential: vi.fn(async (_credential: typeof connection) => {}),
@@ -99,8 +106,10 @@ beforeEach(() => {
 	credentialStore.setCredential.mockClear();
 	credentialStore.clearCredential.mockClear();
 	globalThis.window = { omp: { botHost: credentialStore } } as unknown as Window & typeof globalThis;
+	useBotHostStore.getState().stopBackgroundHostObservers();
 	useBotHostStore.getState().disconnect();
 	useBotHostStore.setState({
+		sync: originalStoreSync,
 		connection,
 		connectionState: "disconnected",
 		connected: false,
@@ -130,6 +139,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	useBotHostStore.getState().stopBackgroundHostObservers();
 	useBotHostStore.getState().disconnect();
 	globalThis.fetch = originalFetch;
 	globalThis.WebSocket = originalWebSocket;
@@ -5340,5 +5350,2066 @@ describe("Plan 25 Chief of Staff executive store state, actions, events & compan
 		});
 		expect(useBotHostStore.getState().streaming[chief.id]).toBeUndefined();
 		expect(useBotHostStore.getState().streamingByThread["t-branch"]).toBe("Branch retry stream");
+	});
+
+	it("applyBackgroundHostEvent updates hostRostersByKey, pushes companion.call, ignores message.delta, and buildActiveHostCacheEntry snapshots live runs/delegations", () => {
+		const hostAUrl = "http://100.90.1.10:18780";
+		const hostBUrl = "http://100.90.1.20:18780";
+		const hostABot = { ...bot("a-chief"), name: "AChief", isMain: true };
+		const hostBBot = { ...bot("b-chief"), name: "BChief", isMain: true };
+		const hostBWorker = { ...bot("b-worker"), name: "BWorker" };
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection: { baseUrl: hostAUrl, token: "tok-a" },
+			connected: true,
+			connectionState: "connected",
+			hostBootstrapLoaded: true,
+			bots: [hostABot],
+			runs: [
+				{
+					id: "run-a-1",
+					botId: hostABot.id,
+					routineId: null,
+					trigger: "message",
+					state: "running",
+					createdAt: 100,
+					startedAt: 100,
+					endedAt: null,
+					error: null,
+				},
+			],
+			delegations: [
+				{
+					id: "del-a-1",
+					workRef: "wa-1",
+					fromBotId: hostABot.id,
+					toBotId: "a-sub",
+					goal: "Check metrics",
+					state: "running",
+					result: null,
+					createdAt: 110,
+					updatedAt: 110,
+				},
+			],
+			savedRemoteHosts: [
+				{ id: "host-a", name: "Host A", baseUrl: hostAUrl, lastConnectedAt: 2 },
+				{ id: "host-b", name: "Host B", baseUrl: hostBUrl, lastConnectedAt: 1 },
+			],
+			hostRostersByKey: {
+				"remote:host-b": {
+					hostKey: "remote:host-b",
+					status: "online",
+					latencyMs: 20,
+					appVersion: "1.11.0",
+					gitCommit: null,
+					hostVersion: "2",
+					backend: "native",
+					capabilities: [],
+					canSelfUpgrade: true,
+					bots: [hostBBot, hostBWorker],
+					groups: [],
+					resolvedBaseUrl: hostBUrl,
+					loadedAt: 100,
+					error: null,
+				},
+			},
+		});
+
+		// 1. buildActiveHostCacheEntry preserves live runs, delegations, and resolvedBaseUrl for outgoing Host A.
+		const snapshotA = buildActiveHostCacheEntry(useBotHostStore.getState());
+		expect(snapshotA?.hostKey).toBe("remote:host-a");
+		expect(snapshotA?.runs?.map(r => r.id)).toEqual(["run-a-1"]);
+		expect(snapshotA?.delegations?.map(d => d.id)).toEqual(["del-a-1"]);
+		expect(snapshotA?.resolvedBaseUrl).toBe(hostAUrl);
+
+		// 2. run.updated (failed -> sets failedAttention; succeeded -> clears failedAttention)
+		useBotHostStore.getState().applyBackgroundHostEvent("remote:host-b", {
+			type: "run.updated",
+			run: {
+				id: "run-b-fail",
+				botId: hostBWorker.id,
+				routineId: null,
+				trigger: "message",
+				state: "failed",
+				createdAt: 200,
+				startedAt: 200,
+				endedAt: 220,
+				error: "Bot run aborted",
+			},
+		});
+		expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.runs?.[0]?.id).toBe("run-b-fail");
+		expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.failedAttention?.["bot:b-worker"]).toBe(
+			"run-b-fail",
+		);
+
+		useBotHostStore.getState().applyBackgroundHostEvent("remote:host-b", {
+			type: "run.updated",
+			run: {
+				id: "run-b-ok",
+				botId: hostBWorker.id,
+				routineId: null,
+				trigger: "message",
+				state: "succeeded",
+				createdAt: 250,
+				startedAt: 250,
+				endedAt: 260,
+				error: null,
+			},
+		});
+		expect(
+			useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.failedAttention?.["bot:b-worker"],
+		).toBeUndefined();
+
+		// 3. delegation.updated + approval.requested / approval.resolved update pendingAttentionCount
+		useBotHostStore.getState().applyBackgroundHostEvent("remote:host-b", {
+			type: "delegation.updated",
+			delegation: {
+				id: "del-b-1",
+				workRef: "wb-1",
+				fromBotId: hostBBot.id,
+				toBotId: hostBWorker.id,
+				goal: "Run QA",
+				state: "running",
+				result: null,
+				createdAt: 300,
+				updatedAt: 300,
+			},
+		});
+		expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.delegations?.map(d => d.id)).toEqual([
+			"del-b-1",
+		]);
+
+		useBotHostStore.getState().applyBackgroundHostEvent("remote:host-b", {
+			type: "approval.requested",
+			approval: {
+				id: "app-b-1",
+				botId: hostBWorker.id,
+				runId: "run-b-ok",
+				title: "Delete old branch",
+				body: "git branch -D tmp",
+				options: ["Approve", "Deny"],
+				state: "pending",
+				createdAt: 310,
+				resolvedAt: null,
+			},
+		});
+		expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.pendingAttentionCount).toBe(1);
+
+		useBotHostStore.getState().applyBackgroundHostEvent("remote:host-b", {
+			type: "approval.resolved",
+			approval: {
+				id: "app-b-1",
+				botId: hostBWorker.id,
+				runId: "run-b-ok",
+				title: "Delete old branch",
+				body: "git branch -D tmp",
+				options: ["Approve", "Deny"],
+				state: "approved",
+				createdAt: 310,
+				resolvedAt: 320,
+			},
+		});
+		expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.pendingAttentionCount).toBe(0);
+
+		// 4. message.created updates targetSummaries preview + unreadCounts for non-silent assistant messages
+		useBotHostStore.getState().applyBackgroundHostEvent("remote:host-b", {
+			type: "message.created",
+			message: {
+				id: "msg-b-1",
+				botId: hostBWorker.id,
+				runId: "run-b-ok",
+				role: "assistant",
+				content: "All 42 checks passed!",
+				createdAt: 350,
+			},
+		});
+		expect(
+			useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.targetSummaries?.["bot:b-worker"]?.lastPreview,
+		).toBe("All 42 checks passed!");
+		expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.unreadCounts?.["bot:b-worker"]).toBe(1);
+
+		// 5. companion.call from Host B pushes a cross-machine arc attributed to remote:host-b (NOT active remote:host-a!)
+		useBotHostStore.getState().applyBackgroundHostEvent("remote:host-b", {
+			type: "companion.call",
+			callId: "call-b-local",
+			phase: "start",
+			fromBotId: hostBBot.id,
+			toHostKey: "local",
+			toBotName: "LocalChief",
+			label: "Read local logs",
+			at: 400,
+		});
+		expect(useBotHostStore.getState().crossCallLinks).toEqual([
+			expect.objectContaining({
+				id: "call-b-local",
+				fromHostKey: "remote:host-b",
+				fromBotId: hostBBot.id,
+				fromBotName: "BChief",
+				toHostKey: "local",
+				crossMachine: true,
+				state: "active",
+			}),
+		]);
+
+		// 6. High-frequency message.delta is completely ignored (zero state mutation / re-render storm!)
+		const rosterRefBeforeDelta = useBotHostStore.getState().hostRostersByKey["remote:host-b"];
+		useBotHostStore.getState().applyBackgroundHostEvent("remote:host-b", {
+			type: "message.delta",
+			botId: hostBWorker.id,
+			runId: "run-b-ok",
+			delta: "streaming token chunk",
+		});
+		expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]).toBe(rosterRefBeforeDelta);
+	});
+
+	it("routes Local IPC events into hostRostersByKey.local while viewing a Remote host and manages background WS observer lifecycle", async () => {
+		const localListeners = new Set<(event: unknown) => void>();
+		const emitLocalEvent = (event: unknown) => {
+			for (const listener of localListeners) listener(event);
+		};
+		const hostAUrl = "http://100.90.1.10:18780";
+		const hostBUrl = "http://100.90.1.20:18780";
+		const localChief = { ...bot("local-chief"), name: "LocalChief", isMain: true };
+		const hostBChief = { ...bot("b-chief"), name: "HostBChief", isMain: true };
+		const savedHosts = [
+			{ id: "host-a", name: "Host A", baseUrl: hostAUrl, lastConnectedAt: 2 },
+			{ id: "host-b", name: "Host B", baseUrl: hostBUrl, lastConnectedAt: 1 },
+		];
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => ({
+						...bootstrap([localChief]),
+						runs: [
+							{
+								id: "local-boot-run",
+								botId: localChief.id,
+								routineId: null,
+								trigger: "message",
+								state: "running",
+								createdAt: 50,
+								startedAt: 50,
+								endedAt: null,
+								error: null,
+							},
+						],
+					})),
+					onEvent: (cb: (event: unknown) => void) => {
+						localListeners.add(cb);
+						return () => localListeners.delete(cb);
+					},
+				},
+				botHost: {
+					listSavedHosts: vi.fn(async () => savedHosts),
+					selectSavedHost: vi.fn(async (id: string) => {
+						const found = savedHosts.find(h => h.id === id);
+						return found ? { baseUrl: found.baseUrl, token: `tok-${id}`, host: found } : null;
+					}),
+					getCredential: vi.fn(async () => null),
+					setCredential: vi.fn(async () => {}),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url === `${hostBUrl}/health`) {
+				return jsonResponse({ ok: true, appVersion: "1.11.0", capabilities: ["host-upgrade"] });
+			}
+			if (url === `${hostBUrl}/api/bootstrap`) {
+				return jsonResponse({
+					...bootstrap([hostBChief]),
+					latestSeq: 12,
+					runs: [
+						{
+							id: "run-b-boot",
+							botId: hostBChief.id,
+							routineId: null,
+							trigger: "message",
+							state: "queued",
+							createdAt: 80,
+							startedAt: null,
+							endedAt: null,
+							error: null,
+						},
+					],
+				});
+			}
+			if (url === `${hostBUrl}/api/events` && init?.method === "POST") {
+				return jsonResponse({ ticket: "bg-ticket-b" });
+			}
+			return jsonResponse({}, 404);
+		}) as unknown as typeof fetch;
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection: { baseUrl: hostAUrl, token: "tok-host-a" },
+			connected: true,
+			connectionState: "connected",
+			hostBootstrapLoaded: true,
+			bots: [bot("a-chief")],
+			savedRemoteHosts: savedHosts,
+			hostRostersByKey: {},
+			sync: vi.fn(async () => {}),
+		});
+
+		// Hydrate passive rosters from Local bootstrap + Remote Host B /api/bootstrap.
+		await useBotHostStore.getState().loadAllHostRosters();
+		expect(useBotHostStore.getState().hostRostersByKey.local?.runs?.map(r => r.id)).toEqual(["local-boot-run"]);
+		expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.runs?.map(r => r.id)).toEqual([
+			"run-b-boot",
+		]);
+		expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.resolvedBaseUrl).toBe(hostBUrl);
+		// Before BotWindow mounts (syncBackgroundHostObservers not active), zero background WebSockets are opened.
+		expect(FakeWebSocket.instances).toHaveLength(0);
+
+		// Activating background host observers subscribes Local IPC + opens a single background WS to Host B with afterSeq=12.
+		useBotHostStore.getState().syncBackgroundHostObservers();
+		await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+		const bgWs = FakeWebSocket.instances[0]!;
+		expect(bgWs.url).toContain("ticket=bg-ticket-b");
+		expect(bgWs.url).toContain("afterSeq=12");
+
+		// Live Local IPC run.updated while viewing Remote Host A updates hostRostersByKey.local without touching Host A runs!
+		emitLocalEvent({
+			type: "run.updated",
+			run: {
+				id: "local-live-run",
+				botId: localChief.id,
+				routineId: null,
+				trigger: "message",
+				state: "running",
+				createdAt: 500,
+				startedAt: 500,
+				endedAt: null,
+				error: null,
+			},
+		});
+		expect(useBotHostStore.getState().hostRostersByKey.local?.runs?.[0]?.id).toBe("local-live-run");
+		expect(useBotHostStore.getState().runs).toEqual([]);
+
+		// Live Remote Host B WebSocket frame updates hostRostersByKey["remote:host-b"] in real time!
+		bgWs.emit("open");
+		bgWs.emit(
+			"message",
+			JSON.stringify({
+				seq: 13,
+				type: "run.updated",
+				run: {
+					id: "run-b-ws-live",
+					botId: hostBChief.id,
+					routineId: null,
+					trigger: "message",
+					state: "running",
+					createdAt: 600,
+					startedAt: 600,
+					endedAt: null,
+					error: null,
+				},
+			}),
+		);
+		expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.runs?.[0]?.id).toBe("run-b-ws-live");
+
+		// Cleanup closes background WebSocket immediately.
+		useBotHostStore.getState().stopBackgroundHostObservers();
+		expect(bgWs.readyState).toBe(3);
+	});
+
+	it("keeps background observers alive across disconnect() while BotWindow stays mounted, and restarts them on reconnect/refresh (C-P0)", async () => {
+		const hostAUrl = "http://100.90.1.10:18780";
+		const hostBUrl = "http://100.90.1.20:18780";
+		const hostBChief = { ...bot("b-chief"), name: "HostBChief", isMain: true };
+		const savedHosts = [
+			{ id: "host-a", name: "Host A", baseUrl: hostAUrl, lastConnectedAt: 2 },
+			{ id: "host-b", name: "Host B", baseUrl: hostBUrl, lastConnectedAt: 1 },
+		];
+		const localListeners = new Set<(event: unknown) => void>();
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([bot("local-chief")])),
+					loadMessages: vi.fn(async () => []),
+					dockerStatus: vi.fn(async () => ({
+						available: false,
+						running: false,
+						runtime: null,
+						hostUrl: null,
+						pairingCode: null,
+						imageReady: false,
+						error: null,
+					})),
+					onEvent: (cb: (event: unknown) => void) => {
+						localListeners.add(cb);
+						return () => localListeners.delete(cb);
+					},
+				},
+				botHost: {
+					listSavedHosts: vi.fn(async () => savedHosts),
+					selectSavedHost: vi.fn(async (id: string) => {
+						const found = savedHosts.find(h => h.id === id);
+						return found ? { baseUrl: found.baseUrl, token: `tok-${id}`, host: found } : null;
+					}),
+					getCredential: vi.fn(async () => null),
+					setCredential: vi.fn(async () => {}),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url === `${hostBUrl}/health`) return jsonResponse({ ok: true, appVersion: "1.11.0" });
+			if (url === `${hostBUrl}/api/bootstrap`) return jsonResponse({ ...bootstrap([hostBChief]), latestSeq: 5 });
+			if (url === `${hostBUrl}/api/events` && init?.method === "POST") {
+				return jsonResponse({ ticket: "bg-ticket-b" });
+			}
+			return jsonResponse({}, 404);
+		}) as unknown as typeof fetch;
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection: { baseUrl: hostAUrl, token: "tok-host-a" },
+			connected: true,
+			connectionState: "connected",
+			hostBootstrapLoaded: true,
+			bots: [bot("a-chief")],
+			savedRemoteHosts: savedHosts,
+			hostRostersByKey: {
+				"remote:host-b": {
+					hostKey: "remote:host-b",
+					status: "online",
+					latencyMs: 12,
+					appVersion: "1.11.0",
+					gitCommit: null,
+					hostVersion: "2",
+					backend: "native",
+					capabilities: [],
+					canSelfUpgrade: true,
+					bots: [hostBChief],
+					groups: [],
+					resolvedBaseUrl: hostBUrl,
+					latestSeq: 5,
+					loadedAt: Date.now(),
+					error: null,
+				},
+			},
+			sync: vi.fn(async () => {}),
+		});
+
+		// BotWindow mounted -> activates background observers.
+		useBotHostStore.getState().syncBackgroundHostObservers();
+		await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+		const firstBgWs = FakeWebSocket.instances[0]!;
+		expect(localListeners.size).toBe(1);
+
+		// User disconnects Host A while BotWindow stays mounted (F3-3):
+		// BOTH the Local IPC listener AND unaffected background host WS observers stay alive!
+		useBotHostStore.getState().disconnect();
+		expect(firstBgWs.readyState).toBe(0);
+		expect(localListeners.size).toBe(1);
+
+		// Switching to local mode seamlessly reuses the live Host B background WS observer AND keeps Local IPC alive.
+		await useBotHostStore.getState().switchHostMode("local");
+		expect(firstBgWs.readyState).toBe(0);
+		expect(FakeWebSocket.instances.filter(ws => ws.url.includes(hostBUrl.replace("http://", "")))).toHaveLength(1);
+		expect(localListeners.size).toBe(1);
+
+		// Full teardown (stopBackgroundHostObservers / BotWindow unmount) closes background WS observers cleanly.
+		useBotHostStore.getState().stopBackgroundHostObservers();
+		expect(firstBgWs.readyState).toBe(3);
+	});
+
+	it("cancels an in-flight switch to Host B when rapidly switching A -> B -> A without hijacking A (C-P1-1)", async () => {
+		const hostAUrl = "http://100.90.1.10:18780";
+		const hostBUrl = "http://100.90.1.20:18780";
+		const hostABot = { ...bot("a-chief"), name: "HostAChief", isMain: true };
+		const hostBBot = { ...bot("b-chief"), name: "HostBChief", isMain: true };
+		const savedHosts = [
+			{ id: "host-a", name: "Host A", baseUrl: hostAUrl, lastConnectedAt: 2 },
+			{ id: "host-b", name: "Host B", baseUrl: hostBUrl, lastConnectedAt: 1 },
+		];
+		const probeBDeferred = Promise.withResolvers<Response>();
+		let probeBSignalAborted = false;
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				botHost: {
+					listSavedHosts: vi.fn(async () => savedHosts),
+					selectSavedHost: vi.fn(async (id: string) => {
+						const found = savedHosts.find(h => h.id === id);
+						return found ? { baseUrl: found.baseUrl, token: `tok-${id}`, host: found } : null;
+					}),
+					getCredential: vi.fn(async () => null),
+					setCredential: vi.fn(async () => {}),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+
+		globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url === `${hostBUrl}/api/events` && init?.method === "POST") {
+				init.signal?.addEventListener("abort", () => {
+					probeBSignalAborted = true;
+				});
+				return probeBDeferred.promise;
+			}
+			if (url.endsWith("/messages")) {
+				return Promise.resolve(jsonResponse({ messages: [] }));
+			}
+			return Promise.resolve(jsonResponse({}));
+		}) as unknown as typeof fetch;
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection: { baseUrl: hostAUrl, token: "tok-host-a" },
+			connected: true,
+			connectionState: "connected",
+			hostBootstrapLoaded: true,
+			bots: [hostABot],
+			activeBotId: hostABot.id,
+			activeTarget: { kind: "bot", id: hostABot.id },
+			savedRemoteHosts: savedHosts,
+			hostRostersByKey: {
+				"remote:host-b": {
+					hostKey: "remote:host-b",
+					status: "online",
+					latencyMs: 10,
+					appVersion: "1.11.0",
+					gitCommit: null,
+					hostVersion: "2",
+					backend: "native",
+					capabilities: [],
+					canSelfUpgrade: true,
+					bots: [hostBBot],
+					groups: [],
+					resolvedBaseUrl: hostBUrl,
+					loadedAt: Date.now(),
+					error: null,
+				},
+			},
+		});
+
+		// Start switching A -> B (suspends inside probeEventTicket).
+		const switchToB = useBotHostStore.getState().selectHostTarget("remote:host-b", { kind: "bot", id: hostBBot.id });
+		await vi.waitFor(() => expect(useBotHostStore.getState().switchingHostId).toBe("host-b"));
+		expect(useBotHostStore.getState().switchingToHostKey).toBe("remote:host-b");
+
+		// Rapidly click back to A before B finishes probing -> cancels B cleanly.
+		await useBotHostStore.getState().selectHostTarget("remote:host-a", { kind: "bot", id: hostABot.id });
+		expect(probeBSignalAborted).toBe(true);
+		expect(useBotHostStore.getState().switchingHostId).toBeNull();
+		expect(useBotHostStore.getState().switchingToHostKey).toBeNull();
+
+		// Even if B's probe resolves late, it MUST NOT hijack A!
+		probeBDeferred.resolve(jsonResponse({ ticket: "late-ticket-b" }));
+		await switchToB;
+
+		expect(useBotHostStore.getState().connection?.baseUrl).toBe(hostAUrl);
+		expect(useBotHostStore.getState().activeTarget).toEqual({ kind: "bot", id: hostABot.id });
+		expect(useBotHostStore.getState().bots.map(b => b.id)).toEqual([hostABot.id]);
+	});
+
+	it("drops stale background WS frames (seq <= afterSeq), advances afterSeq on bootstrap, clears stale token on 401, and transitions to offline on backoff exhaustion (C-P1-2/3/4)", async () => {
+		vi.useFakeTimers();
+		try {
+			const hostAUrl = "http://100.90.1.10:18780";
+			const hostBUrl = "http://100.90.1.20:18780";
+			const hostCUrl = "http://100.90.1.30:18780";
+			const hostBBot = { ...bot("b-chief"), name: "HostBChief", isMain: true };
+			const hostCBot = { ...bot("c-chief"), name: "HostCChief", isMain: true };
+			const savedHosts = [
+				{ id: "host-a", name: "Host A", baseUrl: hostAUrl, lastConnectedAt: 3 },
+				{ id: "host-b", name: "Host B", baseUrl: hostBUrl, lastConnectedAt: 2 },
+				{ id: "host-c", name: "Host C", baseUrl: hostCUrl, lastConnectedAt: 1 },
+			];
+
+			(globalThis as Record<string, unknown>).window = {
+				omp: {
+					botHost: {
+						listSavedHosts: vi.fn(async () => savedHosts),
+						selectSavedHost: vi.fn(async (id: string) => {
+							const found = savedHosts.find(h => h.id === id);
+							return found ? { baseUrl: found.baseUrl, token: `tok-${id}`, host: found } : null;
+						}),
+						getCredential: vi.fn(async () => null),
+						setCredential: vi.fn(async () => {}),
+						clearCredential: vi.fn(async () => {}),
+					},
+				},
+			};
+
+			let hostBTicketMode: "ok" | "fail" = "ok";
+			let hostBBootstrapSeq = 12;
+			globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				const url = String(input);
+				if (url === `${hostBUrl}/health`) return jsonResponse({ ok: true, appVersion: "1.11.0" });
+				if (url === `${hostBUrl}/api/bootstrap`) {
+					return jsonResponse({ ...bootstrap([hostBBot]), latestSeq: hostBBootstrapSeq });
+				}
+				if (url === `${hostBUrl}/api/events` && init?.method === "POST") {
+					if (hostBTicketMode === "fail") {
+						return jsonResponse({ error: { message: "Service unavailable" } }, 503);
+					}
+					return jsonResponse({ ticket: "bg-ticket-b" });
+				}
+				if (url === `${hostCUrl}/api/events` && init?.method === "POST") {
+					return jsonResponse({ error: { message: "Unauthorized" } }, 401);
+				}
+				return jsonResponse({}, 404);
+			}) as unknown as typeof fetch;
+
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connection: { baseUrl: hostAUrl, token: "tok-host-a" },
+				connected: true,
+				connectionState: "connected",
+				hostBootstrapLoaded: true,
+				bots: [bot("a-chief")],
+				savedRemoteHosts: savedHosts,
+				crossCallLinks: [
+					{
+						id: "call-b-stale",
+						fromHostKey: "remote:host-b",
+						fromBotId: hostBBot.id,
+						toHostKey: "remote:host-a",
+						toBotId: "a-chief",
+						crossMachine: true,
+						state: "active",
+						startedAt: 100,
+					},
+				],
+				hostRostersByKey: {
+					"remote:host-b": {
+						hostKey: "remote:host-b",
+						status: "online",
+						latencyMs: 15,
+						appVersion: "1.11.0",
+						gitCommit: null,
+						hostVersion: "2",
+						backend: "native",
+						capabilities: [],
+						canSelfUpgrade: true,
+						bots: [hostBBot],
+						groups: [],
+						resolvedBaseUrl: hostBUrl,
+						latestSeq: 12,
+						loadedAt: 100,
+						error: null,
+					},
+					"remote:host-c": {
+						hostKey: "remote:host-c",
+						status: "online",
+						latencyMs: 18,
+						appVersion: "1.11.0",
+						gitCommit: null,
+						hostVersion: "2",
+						backend: "native",
+						capabilities: [],
+						canSelfUpgrade: true,
+						bots: [hostCBot],
+						groups: [],
+						resolvedBaseUrl: hostCUrl,
+						latestSeq: 1,
+						loadedAt: 100,
+						error: null,
+					},
+				},
+				sync: vi.fn(async () => {}),
+			});
+
+			useBotHostStore.getState().syncBackgroundHostObservers();
+			await vi.advanceTimersByTimeAsync(10);
+
+			// 1. Host C returned 401 -> marked needs-repair and does NOT open a WS or loop.
+			expect(useBotHostStore.getState().hostRostersByKey["remote:host-c"]?.status).toBe("needs-repair");
+			expect(FakeWebSocket.instances).toHaveLength(1);
+			const bgWs = FakeWebSocket.instances[0]!;
+			expect(bgWs.url).toContain("afterSeq=12");
+			bgWs.emit("open");
+
+			// 2. Stale/replayed frame (seq <= 12) is dropped (no unread increment!).
+			bgWs.emit(
+				"message",
+				JSON.stringify({
+					seq: 12,
+					type: "message.created",
+					message: {
+						id: "m-stale",
+						botId: hostBBot.id,
+						runId: "r-1",
+						role: "assistant",
+						content: "Replayed old message",
+						createdAt: 200,
+					},
+				}),
+			);
+			expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.unreadCounts).toBeUndefined();
+
+			// 3. Fresh bootstrap advances existing observer's afterSeq to 20 -> frame seq 19 is dropped, seq 21 applies!
+			hostBBootstrapSeq = 20;
+			await useBotHostStore.getState().loadAllHostRosters({ hostKey: "remote:host-b" });
+			expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.latestSeq).toBe(20);
+			bgWs.emit(
+				"message",
+				JSON.stringify({
+					seq: 19,
+					type: "message.created",
+					message: {
+						id: "m-below-boot",
+						botId: hostBBot.id,
+						runId: "r-2",
+						role: "assistant",
+						content: "Already in bootstrap",
+						createdAt: 250,
+					},
+				}),
+			);
+			expect(
+				useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.unreadCounts?.["bot:b-chief"],
+			).toBeUndefined();
+
+			bgWs.emit(
+				"message",
+				JSON.stringify({
+					seq: 21,
+					type: "message.created",
+					message: {
+						id: "m-fresh",
+						botId: hostBBot.id,
+						runId: "r-3",
+						role: "assistant",
+						content: "Brand new reply",
+						createdAt: 300,
+					},
+				}),
+			);
+			expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.unreadCounts?.["bot:b-chief"]).toBe(1);
+
+			// 4. Backoff exhaustion after 5 failed reconnect attempts marks Host B offline and clears its stale crossCallLinks!
+			hostBTicketMode = "fail";
+			bgWs.emit("close");
+			for (const delay of [2_000, 4_000, 8_000, 16_000, 30_000]) {
+				await vi.advanceTimersByTimeAsync(delay + 10);
+			}
+			expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.status).toBe("offline");
+			expect(useBotHostStore.getState().crossCallLinks.some(l => l.id === "call-b-stale")).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("persists dismissedFailedRunIds & unread briefings in buildActiveHostCacheEntry, skips syncWithOrigin group unread, and clears orphaned failedAttention on bootstrap (C-P2-2/3)", () => {
+		const hostAUrl = "http://100.90.1.10:18780";
+		const hostBUrl = "http://100.90.1.20:18780";
+		const chiefA = { ...bot("a-chief"), name: "AChief", isMain: true };
+		const chiefB = { ...bot("b-chief"), name: "BChief", isMain: true };
+		const groupB = {
+			id: "grp-b",
+			name: "Sync Room",
+			notice: "",
+			memberIds: [chiefB.id],
+			adminBotId: chiefB.id,
+			mode: "admin" as const,
+			workDir: null,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection: { baseUrl: hostAUrl, token: "tok-a" },
+			connected: true,
+			connectionState: "connected",
+			hostBootstrapLoaded: true,
+			bots: [chiefA],
+			dismissedFailedRunIds: { "run-dismissed-1": true },
+			briefings: [
+				{
+					id: "bf-unread-1",
+					botId: chiefA.id,
+					tier: "digest",
+					title: "Morning brief",
+					summary: "2 PRs merged",
+					bodyMd: "Details",
+					topicTags: [],
+					deliveredAt: 500,
+					readAt: null,
+					rating: 0,
+					createdAt: 500,
+				},
+				{
+					id: "bf-silent",
+					botId: chiefA.id,
+					tier: "silent_log",
+					title: "Silent",
+					summary: "Quiet",
+					bodyMd: "Quiet",
+					topicTags: [],
+					deliveredAt: 510,
+					readAt: null,
+					rating: 0,
+					createdAt: 510,
+				},
+			],
+			unreadCounts: {},
+			savedRemoteHosts: [
+				{ id: "host-a", name: "Host A", baseUrl: hostAUrl, lastConnectedAt: 2 },
+				{ id: "host-b", name: "Host B", baseUrl: hostBUrl, lastConnectedAt: 1 },
+			],
+			hostRostersByKey: {
+				"remote:host-b": {
+					hostKey: "remote:host-b",
+					status: "online",
+					latencyMs: 15,
+					appVersion: "1.11.0",
+					gitCommit: null,
+					hostVersion: "2",
+					backend: "native",
+					capabilities: [],
+					canSelfUpgrade: true,
+					bots: [chiefB],
+					groups: [groupB],
+					groupSessions: [
+						{
+							id: "gs-sync",
+							groupId: groupB.id,
+							groupName: groupB.name,
+							initiatedByBotId: chiefB.id,
+							originRunId: null,
+							topic: "Sync origin",
+							status: "concluded",
+							currentRound: 1,
+							maxRounds: 2,
+							participantIds: [chiefB.id],
+							activeSpeakerIds: [],
+							passedByRound: {},
+							conclusionSummary: "Done",
+							humanIntervened: false,
+							syncWithOrigin: true,
+							startedAt: 100,
+							endedAt: 200,
+						},
+					],
+					failedAttention: { [`bot:${chiefB.id}`]: "run-reset-gone" },
+					resolvedBaseUrl: hostBUrl,
+					loadedAt: 100,
+					error: null,
+				},
+			},
+		});
+
+		// 1. buildActiveHostCacheEntry preserves dismissedFailedRunIds and folds non-silent unread briefings.
+		const cachedA = buildActiveHostCacheEntry(useBotHostStore.getState());
+		expect(cachedA?.dismissedFailedRunIds).toEqual(["run-dismissed-1"]);
+		expect(cachedA?.unreadCounts?.[`bot:${chiefA.id}`]).toBe(1);
+
+		// 2. group.message.created for syncWithOrigin === true session does NOT increment unread.
+		useBotHostStore.getState().applyBackgroundHostEvent("remote:host-b", {
+			type: "group.message.created",
+			message: {
+				id: "gm-sync-1",
+				groupId: groupB.id,
+				runId: "r-sync",
+				sessionId: "gs-sync",
+				senderKind: "bot",
+				senderBotId: chiefB.id,
+				content: "Mirrored synthesis",
+				mentions: [],
+				intent: "visible",
+				createdAt: 250,
+			},
+		});
+		expect(
+			useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.unreadCounts?.[`group:${groupB.id}`],
+		).toBeUndefined();
+
+		// 3. Bootstrap with runs=[] clears orphaned failedAttention ("run-reset-gone" no longer in snap.runs).
+		useBotHostStore.getState().applyBackgroundHostEvent("remote:host-b", {
+			type: "bootstrap",
+			bots: [chiefB],
+			groups: [groupB],
+			runs: [],
+		});
+		expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.failedAttention).toEqual({});
+	});
+
+	it("resets 65s watchdog on ping, reconnects half-open bg WS after 65s silence, handles resync_required, and invalidates observer on updateSavedRemoteHost endpoint change (C-P1-2/3/4)", async () => {
+		vi.useFakeTimers();
+		try {
+			const hostAUrl = "http://100.90.1.10:18780";
+			const hostBUrl = "http://100.90.1.20:18780";
+			const hostBNewUrl = "http://100.90.1.25:18780";
+			const hostBBot = { ...bot("b-chief"), name: "HostBChief", isMain: true };
+			let savedHosts = [
+				{ id: "host-a", name: "Host A", baseUrl: hostAUrl, lastConnectedAt: 2 },
+				{ id: "host-b", name: "Host B", baseUrl: hostBUrl, lastConnectedAt: 1 },
+			];
+
+			(globalThis as Record<string, unknown>).window = {
+				omp: {
+					botHost: {
+						listSavedHosts: vi.fn(async () => savedHosts),
+						selectSavedHost: vi.fn(async (id: string) => {
+							const found = savedHosts.find(h => h.id === id);
+							return found ? { baseUrl: found.baseUrl, token: `tok-${id}`, host: found } : null;
+						}),
+						updateSavedHost: vi.fn(async (id: string, patch: { baseUrl?: string }) => {
+							savedHosts = savedHosts.map(h => (h.id === id ? { ...h, ...patch } : h));
+							return savedHosts;
+						}),
+						getCredential: vi.fn(async () => null),
+						setCredential: vi.fn(async () => {}),
+						clearCredential: vi.fn(async () => {}),
+					},
+				},
+			};
+
+			let ticketSeq = 0;
+			globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				const url = String(input);
+				if (url === `${hostBUrl}/health` || url === `${hostBNewUrl}/health`) {
+					return jsonResponse({ ok: true, appVersion: "1.11.0" });
+				}
+				if (url === `${hostBUrl}/api/bootstrap` || url === `${hostBNewUrl}/api/bootstrap`) {
+					return jsonResponse({ ...bootstrap([hostBBot]), latestSeq: 50 });
+				}
+				if ((url === `${hostBUrl}/api/events` || url === `${hostBNewUrl}/api/events`) && init?.method === "POST") {
+					ticketSeq += 1;
+					return jsonResponse({ ticket: `bg-ticket-${ticketSeq}` });
+				}
+				return jsonResponse({}, 404);
+			}) as unknown as typeof fetch;
+
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connection: { baseUrl: hostAUrl, token: "tok-host-a" },
+				connected: true,
+				connectionState: "connected",
+				hostBootstrapLoaded: true,
+				bots: [bot("a-chief")],
+				savedRemoteHosts: savedHosts,
+				crossCallLinks: [
+					{
+						id: "call-resync-drop",
+						fromHostKey: "remote:host-b",
+						fromBotId: hostBBot.id,
+						toHostKey: "remote:host-a",
+						toBotId: "a-chief",
+						crossMachine: true,
+						state: "active",
+						startedAt: 100,
+					},
+				],
+				hostRostersByKey: {
+					"remote:host-b": {
+						hostKey: "remote:host-b",
+						status: "online",
+						latencyMs: 10,
+						appVersion: "1.11.0",
+						gitCommit: null,
+						hostVersion: "2",
+						backend: "native",
+						capabilities: [],
+						canSelfUpgrade: true,
+						bots: [hostBBot],
+						groups: [],
+						resolvedBaseUrl: hostBUrl,
+						latestSeq: 10,
+						loadedAt: 100,
+						error: null,
+					},
+				},
+				sync: vi.fn(async () => {}),
+			});
+
+			useBotHostStore.getState().syncBackgroundHostObservers();
+			await vi.advanceTimersByTimeAsync(10);
+			expect(FakeWebSocket.instances).toHaveLength(1);
+			const ws1 = FakeWebSocket.instances[0]!;
+			ws1.emit("open");
+
+			// Ping at 50s resets the 65s staleness watchdog (still open at 90s!).
+			await vi.advanceTimersByTimeAsync(50_000);
+			ws1.emit("message", JSON.stringify({ type: "ping", ts: Date.now() }));
+			await vi.advanceTimersByTimeAsync(40_000);
+			expect(ws1.readyState).toBe(0);
+
+			// resync_required clears stale crossCallLinks and triggers targeted host refresh.
+			ws1.emit("message", JSON.stringify({ type: "resync_required", latestSeq: 48 }));
+			await vi.advanceTimersByTimeAsync(10);
+			expect(useBotHostStore.getState().crossCallLinks.some(l => l.id === "call-resync-drop")).toBe(false);
+			expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.latestSeq).toBe(50);
+
+			// Full 65s of silence trips watchdog -> closes ws1 and schedules reconnect (2s backoff -> opens ws2!).
+			await vi.advanceTimersByTimeAsync(65_010);
+			expect(ws1.readyState).toBe(3);
+			await vi.advanceTimersByTimeAsync(2_010);
+			expect(FakeWebSocket.instances).toHaveLength(2);
+			const ws2 = FakeWebSocket.instances[1]!;
+			ws2.emit("open");
+
+			// Updating Host B's baseUrl closes ws2, clears resolvedBaseUrl, re-probes new URL, and opens ws3 on the new endpoint!
+			await useBotHostStore.getState().updateSavedRemoteHost("host-b", { baseUrl: hostBNewUrl });
+			expect(ws2.readyState).toBe(3);
+			await vi.advanceTimersByTimeAsync(50);
+			expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.resolvedBaseUrl).toBe(hostBNewUrl);
+			expect(FakeWebSocket.instances).toHaveLength(3);
+			expect(FakeWebSocket.instances[2]?.url).toContain("100.90.1.25:18780");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("F3-1: Coding ↔ Bots tab toggles persist latestSeq across 5 stop/sync cycles with zero duplicate unread counts even on server replay", async () => {
+		const hostAUrl = "http://100.90.1.10:18780";
+		const hostBUrl = "http://100.90.1.20:18780";
+		const hostBChief = { ...bot("b-chief"), name: "HostBChief", isMain: true };
+		const savedHosts = [
+			{ id: "host-a", name: "Host A", baseUrl: hostAUrl, lastConnectedAt: 2 },
+			{ id: "host-b", name: "Host B", baseUrl: hostBUrl, lastConnectedAt: 1 },
+		];
+		let ticketSeq = 0;
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				botHost: {
+					listSavedHosts: vi.fn(async () => savedHosts),
+					selectSavedHost: vi.fn(async (id: string) => {
+						const found = savedHosts.find(h => h.id === id);
+						return found ? { baseUrl: found.baseUrl, token: `tok-${id}`, host: found } : null;
+					}),
+					getCredential: vi.fn(async () => null),
+					setCredential: vi.fn(async () => {}),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url === `${hostBUrl}/api/events` && init?.method === "POST") {
+				ticketSeq += 1;
+				return jsonResponse({ ticket: `bg-toggle-ticket-${ticketSeq}` });
+			}
+			return jsonResponse({}, 404);
+		}) as unknown as typeof fetch;
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection: { baseUrl: hostAUrl, token: "tok-host-a" },
+			connected: true,
+			connectionState: "connected",
+			hostBootstrapLoaded: true,
+			bots: [bot("a-chief")],
+			savedRemoteHosts: savedHosts,
+			hostRostersByKey: {
+				"remote:host-b": {
+					hostKey: "remote:host-b",
+					status: "online",
+					latencyMs: 12,
+					appVersion: "1.12.1",
+					gitCommit: null,
+					hostVersion: "2",
+					backend: "native",
+					capabilities: [],
+					canSelfUpgrade: true,
+					bots: [hostBChief],
+					groups: [],
+					resolvedBaseUrl: hostBUrl,
+					latestSeq: 10,
+					loadedAt: Date.now(),
+					error: null,
+				},
+			},
+		});
+
+		// Initial Bots tab mount -> opens background WS starting at afterSeq=10
+		useBotHostStore.getState().syncBackgroundHostObservers();
+		await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+		const ws0 = FakeWebSocket.instances[0]!;
+		expect(ws0.url).toContain("afterSeq=10");
+		ws0.emit("open");
+
+		// Receive 1 brand-new assistant reply at seq=15 -> unread increments to 1
+		ws0.emit(
+			"message",
+			JSON.stringify({
+				seq: 15,
+				type: "message.created",
+				message: {
+					id: "msg-f3-1-reply",
+					botId: hostBChief.id,
+					runId: "run-f3-1",
+					role: "assistant",
+					content: "Daily risk summary complete",
+					createdAt: 1_700_000_001_000,
+				},
+			}),
+		);
+		expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.unreadCounts?.[`bot:${hostBChief.id}`]).toBe(
+			1,
+		);
+		// Also advance seq to 16 via a non-unread ping/user event so closeBackgroundObserver must persist seq=16
+		ws0.emit(
+			"message",
+			JSON.stringify({
+				seq: 16,
+				type: "message.delta",
+				botId: hostBChief.id,
+				runId: "run-f3-1",
+				delta: "ignored",
+			}),
+		);
+
+		// Simulate 5 Coding ↔ Bots tab toggles where the server aggressively replays old seqs (14, 15, 16)
+		// plus a higher-seq duplicate delivery of the already-seen message id -> unread stays strictly 1 across all 5 toggles!
+		let expectedAfterSeq = 16;
+		for (let toggle = 1; toggle <= 5; toggle += 1) {
+			useBotHostStore.getState().stopBackgroundHostObservers();
+			expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.latestSeq).toBe(expectedAfterSeq);
+
+			useBotHostStore.getState().syncBackgroundHostObservers();
+			await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1 + toggle));
+			const reconnectedWs = FakeWebSocket.instances[toggle]!;
+			expect(reconnectedWs.url).toContain(`afterSeq=${expectedAfterSeq}`);
+			reconnectedWs.emit("open");
+
+			// Server replays old seq=14 (unseen id below afterSeq) AND seq=15 (already-seen id below afterSeq)
+			reconnectedWs.emit(
+				"message",
+				JSON.stringify({
+					seq: 14,
+					type: "message.created",
+					message: {
+						id: `msg-old-replay-${toggle}`,
+						botId: hostBChief.id,
+						runId: "run-old",
+						role: "assistant",
+						content: "Stale replay below afterSeq",
+						createdAt: 1_700_000_000_500,
+					},
+				}),
+			);
+			reconnectedWs.emit(
+				"message",
+				JSON.stringify({
+					seq: 15,
+					type: "message.created",
+					message: {
+						id: "msg-f3-1-reply",
+						botId: hostBChief.id,
+						runId: "run-f3-1",
+						role: "assistant",
+						content: "Daily risk summary complete",
+						createdAt: 1_700_000_001_000,
+					},
+				}),
+			);
+			// Even a higher seq re-delivering the exact same message ID is deduplicated via seenBgUnreadIdsByHost
+			// AND advances persisted latestSeq to expectedAfterSeq + 1 on the next close!
+			expectedAfterSeq += 1;
+			reconnectedWs.emit(
+				"message",
+				JSON.stringify({
+					seq: expectedAfterSeq,
+					type: "message.created",
+					message: {
+						id: "msg-f3-1-reply",
+						botId: hostBChief.id,
+						runId: "run-f3-1",
+						role: "assistant",
+						content: "Daily risk summary complete",
+						createdAt: 1_700_000_001_000,
+					},
+				}),
+			);
+			expect(
+				useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.unreadCounts?.[`bot:${hostBChief.id}`],
+			).toBe(1);
+		}
+		useBotHostStore.getState().stopBackgroundHostObservers();
+		expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.latestSeq).toBe(21);
+		expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.unreadCounts?.[`bot:${hostBChief.id}`]).toBe(
+			1,
+		);
+	});
+
+	it("F3-2 & P1-11a/c: preserves live crossCallLinks across Local -> Remote A -> Local switches, hydrates activeCompanionCalls from bootstrap, and fades/clears bare invokeKey on incoming end", async () => {
+		vi.useFakeTimers();
+		try {
+			const hostAUrl = "http://100.90.1.10:18780";
+			const localChief = { ...bot("local-chief"), name: "LocalChief", isMain: true };
+			const localBuilder = { ...bot("local-builder"), name: "Builder" };
+			const remoteAChief = { ...bot("a-chief"), name: "RemoteAChief", isMain: true };
+			const savedHosts = [{ id: "host-a", name: "Host A", baseUrl: hostAUrl, lastConnectedAt: 5 }];
+			const localListeners = new Set<(event: BotEvent) => void>();
+			const emitLocal = (event: BotEvent) => {
+				for (const listener of localListeners) listener(event);
+			};
+			const activeCompanionCalls: BotActiveCompanionCall[] = [
+				{
+					callId: "invoke-boot-42",
+					fromHostKey: "remote:host-a",
+					fromBotId: remoteAChief.id,
+					fromBotName: remoteAChief.name,
+					toHostKey: "local",
+					toBotId: localBuilder.id,
+					toBotName: localBuilder.name,
+					label: "Run iOS build",
+					startedAt: Date.now() - 1_000,
+				},
+			];
+			const remoteActiveRun = {
+				id: "run-a-live",
+				botId: remoteAChief.id,
+				routineId: null,
+				trigger: "message" as const,
+				state: "running" as const,
+				createdAt: Date.now() - 2_000,
+				startedAt: Date.now() - 2_000,
+				endedAt: null,
+				error: null,
+			};
+
+			(globalThis as Record<string, unknown>).window = {
+				omp: {
+					bots: {
+						bootstrap: vi.fn(async () => ({
+							...bootstrap([localChief, localBuilder]),
+							activeCompanionCalls: [],
+						})),
+						loadMessages: vi.fn(async () => []),
+						dockerStatus: vi.fn(async () => ({
+							available: false,
+							running: false,
+							runtime: null,
+							hostUrl: null,
+							pairingCode: null,
+							imageReady: false,
+							error: null,
+						})),
+						onEvent: (cb: (event: BotEvent) => void) => {
+							localListeners.add(cb);
+							return () => localListeners.delete(cb);
+						},
+					},
+					botHost: {
+						listSavedHosts: vi.fn(async () => savedHosts),
+						selectSavedHost: vi.fn(async (id: string) => {
+							const found = savedHosts.find(h => h.id === id);
+							return found ? { baseUrl: found.baseUrl, token: `tok-${id}`, host: found } : null;
+						}),
+						getCredential: vi.fn(async () => null),
+						setCredential: vi.fn(async () => {}),
+						clearCredential: vi.fn(async () => {}),
+					},
+				},
+			};
+
+			globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				const url = String(input);
+				if (url === `${hostAUrl}/api/events` && init?.method === "POST") {
+					return jsonResponse({ ticket: "ticket-host-a" });
+				}
+				if (url === `${hostAUrl}/api/bootstrap`) {
+					return jsonResponse({
+						...bootstrap([remoteAChief]),
+						runs: [remoteActiveRun],
+						activeCompanionCalls,
+						latestSeq: 22,
+					});
+				}
+				if (url.endsWith("/messages")) return jsonResponse({ messages: [] });
+				if (url.endsWith("/computer")) {
+					return jsonResponse({ computer: { botId: remoteAChief.id, state: "running", takeover: false } });
+				}
+				return jsonResponse({});
+			}) as unknown as typeof fetch;
+
+			// 1. Start on Local with an active cross-machine link from Local -> Remote A
+			await useBotHostStore.getState().switchHostMode("local");
+			useBotHostStore.setState({
+				savedRemoteHosts: savedHosts,
+				crossCallLinks: [
+					{
+						id: "call-local-to-a",
+						fromHostKey: "local",
+						fromBotId: localChief.id,
+						fromBotName: localChief.name,
+						toHostKey: "remote:host-a",
+						toBotId: remoteAChief.id,
+						toBotName: remoteAChief.name,
+						crossMachine: true,
+						state: "active",
+						startedAt: Date.now(),
+					},
+				],
+			});
+			useBotHostStore.getState().syncBackgroundHostObservers();
+
+			// 2. Switch active host: Local -> Remote A.
+			//    - Existing live crossCallLink ("call-local-to-a") MUST survive!
+			//    - Remote A's bootstrap `activeCompanionCalls` ("invoke-boot-42") MUST hydrate into crossCallLinks!
+			await useBotHostStore.getState().selectHostTarget("remote:host-a", { kind: "bot", id: remoteAChief.id });
+			expect(useBotHostStore.getState().hostMode).toBe("remote");
+			expect(useBotHostStore.getState().crossCallLinks.some(l => l.id === "call-local-to-a")).toBe(true);
+			const hydrated = useBotHostStore.getState().crossCallLinks.find(l => l.id === "invoke-boot-42");
+			expect(hydrated).toMatchObject({
+				id: "invoke-boot-42",
+				fromHostKey: "remote:host-a",
+				fromBotId: remoteAChief.id,
+				toHostKey: "local",
+				toBotId: localBuilder.id,
+				toBotName: localBuilder.name,
+				crossMachine: true,
+				state: "active",
+			});
+
+			// 3. Switch active host back: Remote A -> Local.
+			//    Both live crossCallLinks MUST survive switching back to Local!
+			await useBotHostStore.getState().selectHostTarget("local", { kind: "bot", id: localChief.id });
+			expect(useBotHostStore.getState().hostMode).toBe("local");
+			expect(useBotHostStore.getState().crossCallLinks.some(l => l.id === "invoke-boot-42")).toBe(true);
+
+			// 4. Remote "end" event is dropped; Local emits incoming companion.call "end" with `incoming:invoke-boot-42`.
+			//    Store MUST match the bare `invoke-boot-42` link, transition it to "fading", and clear it after 3.5s!
+			emitLocal({
+				type: "companion.call",
+				callId: "incoming:invoke-boot-42",
+				phase: "end",
+				fromRemoteUrl: hostAUrl,
+				fromBotId: remoteAChief.id,
+				fromBotName: remoteAChief.name,
+				toHostKey: "local",
+				toBotId: localBuilder.id,
+				toBotName: localBuilder.name,
+				ok: true,
+				at: Date.now(),
+			});
+			const fading = useBotHostStore.getState().crossCallLinks.find(l => l.id === "invoke-boot-42");
+			expect(fading?.state).toBe("fading");
+
+			await vi.advanceTimersByTimeAsync(3_600);
+			expect(useBotHostStore.getState().crossCallLinks.some(l => l.id === "invoke-boot-42")).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("F4-1: selectHostTarget to inactive Remote B specialist/group AND inactive local-docker awaits sync() and lands directly with zero Chief flash and zero Chief unread wipe", async () => {
+		const prevBotsOpen = useUiStore.getState().botsOpen;
+		useUiStore.setState({ botsOpen: true });
+		try {
+			const hostBUrl = "http://100.90.1.20:18780";
+			const dockerUrl = "http://127.0.0.1:18781";
+			const localChief = { ...bot("local-chief"), name: "LocalChief", isMain: true };
+			const bChief = { ...bot("b-chief"), name: "BChief", isMain: true };
+			const bSpec = { ...bot("b-spec"), name: "BSpecialist" };
+			const bGroup = {
+				id: "grp-b-ops",
+				name: "B Ops Room",
+				notice: "",
+				memberIds: [bChief.id, bSpec.id],
+				adminBotId: bChief.id,
+				mode: "admin" as const,
+				workDir: null,
+				createdAt: 100,
+				updatedAt: 200,
+			};
+			const dockerChief = { ...bot("docker-chief"), name: "DockerChief", isMain: true };
+			const dockerSpec = { ...bot("docker-spec"), name: "DockerSpec" };
+			const savedHosts = [{ id: "host-b", name: "Host B", baseUrl: hostBUrl, lastConnectedAt: 5 }];
+			const dockerBootstrapDeferred = Promise.withResolvers<Response>();
+
+			(globalThis as Record<string, unknown>).window = {
+				omp: {
+					bots: {
+						bootstrap: vi.fn(async () => bootstrap([localChief])),
+						loadMessages: vi.fn(async () => []),
+						dockerStatus: vi.fn(async () => ({
+							available: true,
+							running: true,
+							runtime: "docker",
+							hostUrl: dockerUrl,
+							pairingCode: "PAIR-DOCKER",
+							imageReady: true,
+							error: null,
+						})),
+						onEvent: () => () => {},
+					},
+					botHost: {
+						listSavedHosts: vi.fn(async () => savedHosts),
+						selectSavedHost: vi.fn(async (id: string) => {
+							const found = savedHosts.find(h => h.id === id);
+							return found ? { baseUrl: found.baseUrl, token: `tok-${id}`, host: found } : null;
+						}),
+						getCredential: vi.fn(async () => ({
+							baseUrl: dockerUrl,
+							token: "tok-docker",
+							isLocalDocker: true,
+						})),
+						setCredential: vi.fn(async () => {}),
+						clearCredential: vi.fn(async () => {}),
+					},
+				},
+			};
+
+			const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+				const url = String(input);
+				if (url === `${hostBUrl}/api/events` && init?.method === "POST") {
+					return Promise.resolve(jsonResponse({ ticket: "ticket-b" }));
+				}
+				if (url === `${hostBUrl}/api/bootstrap`) {
+					return Promise.resolve(
+						jsonResponse({
+							...bootstrap([bChief, bSpec]),
+							groups: [bGroup],
+							targetSummaries: {
+								[`bot:${bChief.id}`]: {
+									lastMessageAt: 500,
+									lastPreview: "Chief unread report",
+									unreadCount: 3,
+									lastReadAt: 100,
+								},
+								[`bot:${bSpec.id}`]: {
+									lastMessageAt: 520,
+									lastPreview: "Specialist note",
+									unreadCount: 2,
+									lastReadAt: 100,
+								},
+								[`group:${bGroup.id}`]: {
+									lastMessageAt: 540,
+									lastPreview: "Ops update",
+									unreadCount: 4,
+									lastReadAt: 100,
+								},
+							},
+						}),
+					);
+				}
+				if (url === `${dockerUrl}/api/events` && init?.method === "POST") {
+					return Promise.resolve(jsonResponse({ ticket: "ticket-docker" }));
+				}
+				if (url === `${dockerUrl}/api/bootstrap`) {
+					return dockerBootstrapDeferred.promise;
+				}
+				if (url.endsWith("/messages")) return Promise.resolve(jsonResponse({ messages: [] }));
+				if (url.endsWith("/computer")) {
+					return Promise.resolve(
+						jsonResponse({ computer: { botId: bSpec.id, state: "running", takeover: false } }),
+					);
+				}
+				return Promise.resolve(jsonResponse({}));
+			});
+			globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+			// Start on Local
+			await useBotHostStore.getState().switchHostMode("local");
+			useBotHostStore.setState({ savedRemoteHosts: savedHosts });
+
+			// 1. Click Specialist on inactive Remote B -> track EVERY activeTarget & activeBotId transition
+			const observedRemoteSpecTargets: Array<BotTarget | null> = [];
+			const observedRemoteSpecBotIds: Array<string | null> = [];
+			const unsub1 = useBotHostStore.subscribe(state => {
+				observedRemoteSpecTargets.push(state.activeTarget);
+				observedRemoteSpecBotIds.push(state.activeBotId);
+			});
+			try {
+				await useBotHostStore.getState().selectHostTarget("remote:host-b", { kind: "bot", id: bSpec.id });
+			} finally {
+				unsub1();
+			}
+			expect(useBotHostStore.getState().activeTarget).toEqual({ kind: "bot", id: bSpec.id });
+			expect(observedRemoteSpecTargets.some(t => t?.kind === "bot" && t.id === bChief.id)).toBe(false);
+			expect(observedRemoteSpecBotIds.includes(bChief.id)).toBe(false);
+			// Chief's 3 unread messages MUST remain untouched while clicked specialist's unread clears!
+			expect(useBotHostStore.getState().unreadCounts[`bot:${bChief.id}`]).toBe(3);
+			expect(useBotHostStore.getState().unreadCounts[`group:${bGroup.id}`]).toBe(4);
+			expect(useBotHostStore.getState().unreadCounts[`bot:${bSpec.id}`]).toBeUndefined();
+
+			// 2. Return to Local, then click Group on inactive Remote B -> ZERO Chief flash & ZERO Chief unread wipe!
+			await useBotHostStore.getState().selectHostTarget("local", { kind: "bot", id: localChief.id });
+			const observedRemoteGroupTargets: Array<BotTarget | null> = [];
+			const unsub2 = useBotHostStore.subscribe(state => {
+				observedRemoteGroupTargets.push(state.activeTarget);
+			});
+			try {
+				await useBotHostStore.getState().selectHostTarget("remote:host-b", { kind: "group", id: bGroup.id });
+			} finally {
+				unsub2();
+			}
+			expect(useBotHostStore.getState().activeTarget).toEqual({ kind: "group", id: bGroup.id });
+			expect(observedRemoteGroupTargets.some(t => t?.kind === "bot" && t.id === bChief.id)).toBe(false);
+			expect(useBotHostStore.getState().unreadCounts[`bot:${bChief.id}`]).toBe(3);
+			expect(useBotHostStore.getState().unreadCounts[`group:${bGroup.id}`]).toBeUndefined();
+
+			// 3. Return to Local, then click Specialist on inactive local-docker -> MUST await sync() before resolving,
+			//    land directly on dockerSpec with ZERO DockerChief flash and ZERO DockerChief unread wipe!
+			await useBotHostStore.getState().selectHostTarget("local", { kind: "bot", id: localChief.id });
+			const observedDockerTargets: Array<BotTarget | null> = [];
+			const observedDockerBotIds: Array<string | null> = [];
+			const unsub3 = useBotHostStore.subscribe(state => {
+				observedDockerTargets.push(state.activeTarget);
+				observedDockerBotIds.push(state.activeBotId);
+			});
+			let dockerSwitchSettled = false;
+			const dockerSwitchPromise = useBotHostStore
+				.getState()
+				.selectHostTarget("local-docker", { kind: "bot", id: dockerSpec.id })
+				.then(() => {
+					dockerSwitchSettled = true;
+				});
+
+			// Wait until local-docker /api/bootstrap request is in flight: selectHostTarget MUST still be awaiting sync()!
+			await vi.waitFor(() =>
+				expect(fetchMock.mock.calls.some(call => String(call[0]) === `${dockerUrl}/api/bootstrap`)).toBe(true),
+			);
+			await Promise.resolve();
+			expect(dockerSwitchSettled).toBe(false);
+
+			dockerBootstrapDeferred.resolve(
+				jsonResponse({
+					...bootstrap([dockerChief, dockerSpec]),
+					targetSummaries: {
+						[`bot:${dockerChief.id}`]: {
+							lastMessageAt: 900,
+							lastPreview: "Docker Chief unread",
+							unreadCount: 5,
+							lastReadAt: 100,
+						},
+						[`bot:${dockerSpec.id}`]: {
+							lastMessageAt: 920,
+							lastPreview: "Docker Spec ready",
+							unreadCount: 1,
+							lastReadAt: 100,
+						},
+					},
+				}),
+			);
+			try {
+				await dockerSwitchPromise;
+			} finally {
+				unsub3();
+			}
+			expect(dockerSwitchSettled).toBe(true);
+			expect(useBotHostStore.getState().hostMode).toBe("local-docker");
+			expect(useBotHostStore.getState().activeTarget).toEqual({ kind: "bot", id: dockerSpec.id });
+			expect(observedDockerTargets.some(t => t?.kind === "bot" && t.id === dockerChief.id)).toBe(false);
+			expect(observedDockerBotIds.includes(dockerChief.id)).toBe(false);
+			expect(useBotHostStore.getState().unreadCounts[`bot:${dockerChief.id}`]).toBe(5);
+			expect(useBotHostStore.getState().unreadCounts[`bot:${dockerSpec.id}`]).toBeUndefined();
+		} finally {
+			useUiStore.setState({ botsOpen: prevBotsOpen });
+		}
+	});
+
+	it("F1-2, F2-2 & F2-3: Chief synthesis handoff increments unread & clears failedAttention, worker internal handoff does not; bot.deleted preserves settled delegations; cancelDelegation(s) routes via IPC or HTTP", async () => {
+		const chief = { ...bot("chief"), name: "Chief", isMain: true };
+		const worker = { ...bot("worker-1"), name: "Coder" };
+		const ephem = { ...bot("ephem-uuid-1"), name: "pr-worker-alpha", ephemeral: true, parentBotId: worker.id };
+		const localListeners = new Set<(event: BotEvent) => void>();
+		const emitLocal = (event: BotEvent) => {
+			for (const listener of localListeners) listener(event);
+		};
+		const cancelDelegationIpc = vi.fn(
+			async (workRef: string, _reason?: string): Promise<BotCancelDelegationResult> => ({
+				cancelled: true,
+				workRef,
+				state: "cancelled",
+			}),
+		);
+
+		const delegations: BotDelegation[] = [
+			{
+				id: "d-done",
+				workRef: "W1",
+				fromBotId: chief.id,
+				toBotId: ephem.id,
+				toBotName: "pr-worker-alpha",
+				goal: "Fix PR #1",
+				state: "done",
+				result: "Merged",
+				createdAt: 100,
+				updatedAt: 200,
+			},
+			{
+				id: "d-failed",
+				workRef: "W2",
+				fromBotId: chief.id,
+				toBotId: ephem.id,
+				toBotName: "pr-worker-alpha",
+				goal: "Fix PR #2",
+				state: "failed",
+				result: "CI failed",
+				createdAt: 110,
+				updatedAt: 210,
+			},
+			{
+				id: "d-cancelled",
+				workRef: "W3",
+				fromBotId: chief.id,
+				toBotId: ephem.id,
+				toBotName: "pr-worker-alpha",
+				goal: "Fix PR #3",
+				state: "cancelled",
+				result: null,
+				createdAt: 120,
+				updatedAt: 220,
+			},
+			{
+				id: "d-live-ephem",
+				workRef: "W4",
+				fromBotId: chief.id,
+				toBotId: ephem.id,
+				toBotName: "pr-worker-alpha",
+				goal: "Still running",
+				state: "running",
+				result: null,
+				createdAt: 130,
+				updatedAt: 230,
+			},
+			{
+				id: "d-from-ephem",
+				workRef: "W5",
+				fromBotId: ephem.id,
+				toBotId: worker.id,
+				goal: "Sub-task from deleted sender",
+				state: "done",
+				result: "ok",
+				createdAt: 140,
+				updatedAt: 240,
+			},
+			{
+				id: "d-live-worker-1",
+				workRef: "W10",
+				fromBotId: chief.id,
+				toBotId: worker.id,
+				toBotName: "Coder",
+				goal: "Long refactor",
+				state: "running",
+				result: null,
+				createdAt: 150,
+				updatedAt: 250,
+			},
+			{
+				id: "d-live-worker-2",
+				workRef: "W11",
+				fromBotId: chief.id,
+				toBotId: worker.id,
+				toBotName: "Coder",
+				goal: "Benchmarks",
+				state: "queued",
+				result: null,
+				createdAt: 160,
+				updatedAt: 260,
+			},
+		];
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => ({
+						...bootstrap([chief, worker, ephem]),
+						delegations,
+					})),
+					loadMessages: vi.fn(async () => []),
+					cancelDelegation: cancelDelegationIpc,
+					dockerStatus: vi.fn(async () => ({
+						available: false,
+						running: false,
+						runtime: null,
+						hostUrl: null,
+						pairingCode: null,
+						imageReady: false,
+						error: null,
+					})),
+					onEvent: (cb: (event: BotEvent) => void) => {
+						localListeners.add(cb);
+						return () => localListeners.delete(cb);
+					},
+				},
+				botHost: credentialStore,
+			},
+		};
+
+		await useBotHostStore.getState().switchHostMode("local");
+		useBotHostStore.setState({
+			activeTarget: { kind: "bot", id: worker.id },
+			activeBotId: worker.id,
+			unreadCounts: {},
+			failedAttention: {
+				[`bot:${chief.id}`]: "run-chief-prior-err",
+				[`bot:${worker.id}`]: "run-worker-prior-err",
+			},
+		});
+
+		// F1-2a: Chief's swarm/recovery final synthesis (source: "handoff", workRef: null) increments unread & clears failedAttention
+		emitLocal({
+			type: "message.created",
+			message: {
+				id: "msg-chief-synth",
+				botId: chief.id,
+				runId: "run-chief-synth-1",
+				role: "assistant",
+				content: "All 3 PRs synthesized and verified.",
+				source: "handoff",
+				workRef: null,
+				createdAt: 1_700_000_010_000,
+			},
+		});
+		expect(useBotHostStore.getState().unreadCounts[`bot:${chief.id}`]).toBe(1);
+		expect(useBotHostStore.getState().failedAttention[`bot:${chief.id}`]).toBeUndefined();
+
+		// F1-2b: Worker internal handoff (source: "handoff", workRef: "W1", senderBotId: null) while viewing Chief
+		// MUST NOT increment unread and MUST NOT clear worker's failedAttention!
+		useBotHostStore.setState({
+			activeTarget: { kind: "bot", id: chief.id },
+			activeBotId: chief.id,
+		});
+		emitLocal({
+			type: "message.created",
+			message: {
+				id: "msg-worker-internal-handoff",
+				botId: worker.id,
+				runId: "run-worker-w1",
+				role: "assistant",
+				content: "Internal handoff report back to Chief",
+				source: "handoff",
+				workRef: "W1",
+				senderBotId: null,
+				createdAt: 1_700_000_011_000,
+			},
+		});
+		expect(useBotHostStore.getState().unreadCounts[`bot:${worker.id}`]).toBeUndefined();
+		expect(useBotHostStore.getState().failedAttention[`bot:${worker.id}`]).toBe("run-worker-prior-err");
+
+		// F2-2: bot.deleted preserves settled (done/failed/cancelled) delegations where toBotId === deletedId,
+		// while removing live unsettled delegations to deletedId and delegations originating from deletedId!
+		emitLocal({ type: "bot.deleted", botId: ephem.id });
+		const remainingRefs = useBotHostStore.getState().delegations.map(d => d.workRef);
+		expect(remainingRefs).toEqual(["W1", "W2", "W3", "W10", "W11"]);
+		expect(useBotHostStore.getState().delegations.find(d => d.workRef === "W1")?.toBotName).toBe("pr-worker-alpha");
+
+		// F2-3 (Local IPC): cancelDelegation strips leading '#' and optimistically cancels; cancelDelegations deduplicates!
+		const localRes = await useBotHostStore.getState().cancelDelegation("#W10", "User stopped");
+		expect(localRes.cancelled).toBe(true);
+		expect(cancelDelegationIpc).toHaveBeenCalledWith("W10", "User stopped");
+		expect(useBotHostStore.getState().delegations.find(d => d.workRef === "W10")?.state).toBe("cancelled");
+
+		cancelDelegationIpc.mockClear();
+		await useBotHostStore.getState().cancelDelegations(["#W10", "W11", "W11"], "Stop batch");
+		expect(cancelDelegationIpc).toHaveBeenCalledTimes(2);
+		expect(cancelDelegationIpc).toHaveBeenCalledWith("W10", "Stop batch");
+		expect(cancelDelegationIpc).toHaveBeenCalledWith("W11", "Stop batch");
+		expect(useBotHostStore.getState().delegations.find(d => d.workRef === "W11")?.state).toBe("cancelled");
+
+		// F2-3 (Remote HTTP): cancelDelegation / cancelDelegations POSTs to /api/delegations/:workRef/cancel!
+		const remoteFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const match = /\/api\/delegations\/([^/]+)\/cancel$/.exec(url);
+			if (match && init?.method === "POST") {
+				return jsonResponse({ cancelled: true, workRef: decodeURIComponent(match[1]!), state: "cancelled" });
+			}
+			return jsonResponse({}, 404);
+		});
+		globalThis.fetch = remoteFetch as unknown as typeof fetch;
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection: { baseUrl: "https://remote-swarm.example", token: "tok-remote" },
+			connected: true,
+			connectionState: "connected",
+			delegations: [
+				{
+					id: "rd-1",
+					workRef: "W20",
+					fromBotId: chief.id,
+					toBotId: worker.id,
+					goal: "Remote task 1",
+					state: "running",
+					result: null,
+					createdAt: 300,
+					updatedAt: 300,
+				},
+				{
+					id: "rd-2",
+					workRef: "W21",
+					fromBotId: chief.id,
+					toBotId: worker.id,
+					goal: "Remote task 2",
+					state: "waiting",
+					result: "Need input?",
+					createdAt: 310,
+					updatedAt: 310,
+				},
+			],
+		});
+		await useBotHostStore.getState().cancelDelegations(["#W20", "W21", "W20"], "Abort remote wave");
+		const cancelCalls = remoteFetch.mock.calls.filter(([url]) => String(url).includes("/api/delegations/"));
+		expect(cancelCalls).toHaveLength(2);
+		expect(String(cancelCalls[0]?.[0])).toBe("https://remote-swarm.example/api/delegations/W20/cancel");
+		expect(cancelCalls[0]?.[1]?.method).toBe("POST");
+		expect(cancelCalls[0]?.[1]?.body).toBe(JSON.stringify({ reason: "Abort remote wave" }));
+		expect(String(cancelCalls[1]?.[0])).toBe("https://remote-swarm.example/api/delegations/W21/cancel");
+		expect(useBotHostStore.getState().delegations.every(d => d.state === "cancelled")).toBe(true);
+	});
+
+	it("F4-2: batches rapid message.delta bursts on a branch threadId via RAF instead of firing 1 synchronous store write per delta", async () => {
+		const chief = { ...bot("chief"), name: "Chief", isMain: true };
+		const localListeners = new Set<(event: BotEvent) => void>();
+		const emitLocal = (event: BotEvent) => {
+			for (const listener of localListeners) listener(event);
+		};
+		let nextRafId = 1;
+		const rafQueue = new Map<number, FrameRequestCallback>();
+		const mockRaf = vi.fn((cb: FrameRequestCallback) => {
+			const id = nextRafId++;
+			rafQueue.set(id, cb);
+			return id;
+		});
+		const mockCancelRaf = vi.fn((id: number) => {
+			rafQueue.delete(id);
+		});
+
+		(globalThis as Record<string, unknown>).window = {
+			requestAnimationFrame: mockRaf,
+			cancelAnimationFrame: mockCancelRaf,
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([chief])),
+					loadMessages: vi.fn(async () => []),
+					dockerStatus: vi.fn(async () => ({
+						available: false,
+						running: false,
+						runtime: null,
+						hostUrl: null,
+						pairingCode: null,
+						imageReady: false,
+						error: null,
+					})),
+					onEvent: (cb: (event: BotEvent) => void) => {
+						localListeners.add(cb);
+						return () => localListeners.delete(cb);
+					},
+				},
+				botHost: credentialStore,
+			},
+		};
+
+		await useBotHostStore.getState().switchHostMode("local");
+
+		let threadWriteCount = 0;
+		const unsub = useBotHostStore.subscribe((state, prev) => {
+			if (state.streamingByThread !== prev.streamingByThread) {
+				threadWriteCount += 1;
+			}
+		});
+		try {
+			// Fire 20 rapid synchronous deltas on branch threadId
+			const expectedChunks: string[] = [];
+			for (let i = 0; i < 20; i += 1) {
+				const chunk = `tok${i}-`;
+				expectedChunks.push(chunk);
+				emitLocal({
+					type: "message.delta",
+					botId: chief.id,
+					runId: "run-branch-1",
+					threadId: "thread-branch-1",
+					delta: chunk,
+				});
+			}
+
+			// ZERO synchronous store writes before RAF executes, and only 1 RAF callback scheduled!
+			expect(threadWriteCount).toBe(0);
+			expect(useBotHostStore.getState().streamingByThread["thread-branch-1"]).toBeUndefined();
+			expect(mockRaf).toHaveBeenCalledTimes(1);
+
+			// Flush RAF frame at t = 10_000ms -> ALL 20 deltas commit in a SINGLE store write!
+			const firstCb = [...rafQueue.values()][0];
+			rafQueue.clear();
+			firstCb?.(10_000);
+			expect(threadWriteCount).toBe(1);
+			expect(useBotHostStore.getState().streamingByThread["thread-branch-1"]).toBe(expectedChunks.join(""));
+
+			// Second burst arriving within 10ms (< 32ms min flush interval) defers to next frame without double-writing
+			emitLocal({
+				type: "message.delta",
+				botId: chief.id,
+				runId: "run-branch-1",
+				threadId: "thread-branch-1",
+				delta: "tailA",
+			});
+			emitLocal({
+				type: "message.delta",
+				botId: chief.id,
+				runId: "run-branch-1",
+				threadId: "thread-branch-1",
+				delta: "tailB",
+			});
+			const earlyCb = [...rafQueue.values()][0];
+			rafQueue.clear();
+			earlyCb?.(10_010);
+			expect(threadWriteCount).toBe(1);
+
+			const settledCb = [...rafQueue.values()][0];
+			rafQueue.clear();
+			settledCb?.(10_050);
+			expect(threadWriteCount).toBe(2);
+			expect(useBotHostStore.getState().streamingByThread["thread-branch-1"]).toBe(
+				`${expectedChunks.join("")}tailAtailB`,
+			);
+		} finally {
+			unsub();
+		}
+	});
+
+	it("P1-5: clears failedAttention on active-host run.updated running/queued foreground runs while ignoring silent background runs", async () => {
+		const chief = { ...bot("chief"), name: "Chief", isMain: true };
+		const worker = { ...bot("worker"), name: "Worker" };
+		const localListeners = new Set<(event: BotEvent) => void>();
+		const emitLocal = (event: BotEvent) => {
+			for (const listener of localListeners) listener(event);
+		};
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([chief, worker])),
+					listMessages: vi.fn(async () => []),
+					onEvent: (cb: (event: BotEvent) => void) => {
+						localListeners.add(cb);
+						return () => localListeners.delete(cb);
+					},
+				},
+				botHost: credentialStore,
+			},
+		};
+
+		await useBotHostStore.getState().switchHostMode("local");
+		useBotHostStore.setState({
+			activeTarget: { kind: "bot", id: chief.id },
+			activeBotId: chief.id,
+			failedAttention: {
+				"bot:worker": "run-fail-1",
+				"group:grp-1": "run-grp-fail-1",
+			},
+		});
+
+		// Silent background routine run must NOT clear failedAttention.
+		emitLocal({
+			type: "run.updated",
+			run: {
+				id: "run-silent-bg",
+				botId: worker.id,
+				routineId: "track:proactive_exec",
+				trigger: "routine",
+				state: "running",
+				createdAt: 100,
+				startedAt: 100,
+				endedAt: null,
+				error: null,
+			},
+		});
+		expect(useBotHostStore.getState().failedAttention["bot:worker"]).toBe("run-fail-1");
+
+		// Foreground queued run clears failedAttention for bot target.
+		emitLocal({
+			type: "run.updated",
+			run: {
+				id: "run-fg-queued",
+				botId: worker.id,
+				routineId: null,
+				trigger: "message",
+				state: "queued",
+				createdAt: 200,
+				startedAt: null,
+				endedAt: null,
+				error: null,
+			},
+		});
+		expect(useBotHostStore.getState().failedAttention["bot:worker"]).toBeUndefined();
+		expect(useBotHostStore.getState().failedAttention["group:grp-1"]).toBe("run-grp-fail-1");
+
+		// Re-seed failure badge and verify foreground running run clears it on both bot & group targets.
+		useBotHostStore.setState({
+			failedAttention: {
+				"bot:worker": "run-fail-2",
+				"group:grp-1": "run-grp-fail-1",
+			},
+		});
+		emitLocal({
+			type: "run.updated",
+			run: {
+				id: "run-fg-running",
+				botId: worker.id,
+				routineId: null,
+				trigger: "message",
+				state: "running",
+				createdAt: 300,
+				startedAt: 300,
+				endedAt: null,
+				error: null,
+			},
+		});
+		emitLocal({
+			type: "run.updated",
+			run: {
+				id: "run-grp-running",
+				botId: worker.id,
+				groupId: "grp-1",
+				routineId: null,
+				trigger: "message",
+				state: "running",
+				createdAt: 310,
+				startedAt: 310,
+				endedAt: null,
+				error: null,
+			},
+		});
+		expect(useBotHostStore.getState().failedAttention).toEqual({});
+	});
+
+	it("P1-6: forwards fallbackModels in local-mode createBot()", async () => {
+		const createdBot: BotProfile = {
+			...bot("bot-fallback"),
+			name: "Resilient Bot",
+			model: "anthropic/claude-sonnet-4-5",
+			fallbackModels: ["openai/gpt-5", "google/gemini-2.5-pro"],
+		};
+		const createBotIpc = vi.fn(async () => createdBot);
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([])),
+					createBot: createBotIpc,
+					listMessages: vi.fn(async () => []),
+					onEvent: vi.fn(() => () => {}),
+				},
+				botHost: credentialStore,
+			},
+		};
+
+		await useBotHostStore.getState().switchHostMode("local");
+
+		const result = await useBotHostStore.getState().createBot({
+			name: "Resilient Bot",
+			model: "anthropic/claude-sonnet-4-5",
+			fallbackModels: ["openai/gpt-5", "google/gemini-2.5-pro"],
+		});
+
+		expect(result.id).toBe("bot-fallback");
+		expect(createBotIpc).toHaveBeenCalledTimes(1);
+		expect(createBotIpc).toHaveBeenCalledWith(
+			expect.objectContaining({
+				name: "Resilient Bot",
+				model: "anthropic/claude-sonnet-4-5",
+				fallbackModels: ["openai/gpt-5", "google/gemini-2.5-pro"],
+			}),
+		);
 	});
 });

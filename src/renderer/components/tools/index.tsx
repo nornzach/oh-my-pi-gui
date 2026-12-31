@@ -184,6 +184,7 @@ const REGISTRY: Record<string, ComponentType<ToolRendererProps>> = {
 	ask: AskRenderer,
 	computer: ComputerRenderer,
 	generate_image: ImageRenderer,
+	generate_media: ImageRenderer,
 	ast_grep: AstGrepRenderer,
 	web_search: WebSearchRenderer,
 	vibe_spawn: VibeSpawnRenderer,
@@ -273,6 +274,22 @@ function terminalSummary(args: Record<string, unknown>, result?: unknown): strin
 	return [label && translate(label), command, target === command ? "" : target].filter(Boolean).join(" · ");
 }
 
+function generateMediaSummary(args: Record<string, unknown>): string {
+	switch (args.op) {
+		case "models":
+			return [argLine(args, ["kind"]), argLine(args, ["query"])].filter(Boolean).join(" ") || "models";
+		case "job":
+			return argLine(args, ["id"]) || "job";
+		case "schema":
+		case "run":
+			return argLine(args, ["model"]) || argLine(args, ["op"]);
+		case "speech":
+			return argLine(args, ["text"]) || "speech";
+		default:
+			return argLine(args, ["subject", "text", "prompt", "model"]);
+	}
+}
+
 /**
  * One-line header for a collapsed card, computed from call arguments only —
  * the result may not exist yet. Lives next to the renderer table because the
@@ -325,6 +342,7 @@ const SUMMARIES: Record<string, (args: Record<string, unknown>, result?: unknown
 	reflect: args => argLine(args, ["topic", "query"]),
 	web_search: args => argLine(args, ["query", "i"]),
 	generate_image: args => argLine(args, ["subject", "prompt"]),
+	generate_media: generateMediaSummary,
 	video_read: args => [argLine(args, ["action"]), argLine(args, ["video_id"])].filter(Boolean).join(" "),
 	tts: args => argLine(args, ["text"]),
 	resolve: args => argLine(args, ["reason", "label"]),

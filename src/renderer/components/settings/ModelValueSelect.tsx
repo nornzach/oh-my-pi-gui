@@ -132,6 +132,8 @@ export interface ModelValueSelectProps {
 	allowCustom?: boolean;
 	/** Allow choosing providers flagged `disabled` (e.g. for `enabledProviders` / `auth.unpausedProviders`). */
 	allowDisabledOptions?: boolean;
+	/** Optional set of option values to exclude from dropdown choices (e.g. already-selected models). */
+	excludeValues?: ReadonlySet<string>;
 	/** Group model options under provider headers (used by `ModelRolesWindow`). */
 	groupByProvider?: boolean;
 	/** Optional explicit default (`""`) option shown at the top of the listbox. */
@@ -191,6 +193,7 @@ export function ModelValueSelect({
 	refreshingCandidates = false,
 	allowCustom = true,
 	allowDisabledOptions = false,
+	excludeValues,
 	groupByProvider = false,
 	defaultOptionLabel,
 	savedOptionLabel,
@@ -263,7 +266,14 @@ export function ModelValueSelect({
 		return combined;
 	}, [fetchedOptions, presetOptions]);
 
-	const options = usingExternalCandidates ? externalOptions : mergedCatalogOptions;
+	const rawOptions = usingExternalCandidates ? externalOptions : mergedCatalogOptions;
+	const options = useMemo(
+		() =>
+			excludeValues && excludeValues.size > 0
+				? rawOptions.filter(option => !excludeValues.has(option.value))
+				: rawOptions,
+		[excludeValues, rawOptions],
+	);
 	const hasPresetSeed = !usingExternalCandidates && Boolean(presetOptions && presetOptions.length > 0);
 	const effectiveFetchState: FetchState = usingExternalCandidates
 		? candidatesLoading && externalOptions.length === 0
@@ -454,10 +464,19 @@ export function ModelValueSelect({
 
 	// The current value is pinned as a custom row when the fetched catalog
 	// does not contain it (hand-written overrides stay selectable/clearable).
-	const currentIsCustom = value !== "" && !options.some(option => option.value === value);
+	const currentIsCustom =
+		value !== "" && !options.some(option => option.value === value) && !excludeValues?.has(value);
 	// The search text doubles as a custom-value entry when it is not an exact
-	// known option.
-	const queryIsCustom = trimmedQuery !== "" && !options.some(option => option.value.toLowerCase() === loweredQuery);
+	// known option (and not explicitly excluded).
+	const queryIsExcluded =
+		trimmedQuery !== "" &&
+		Boolean(
+			excludeValues &&
+				(excludeValues.has(trimmedQuery) ||
+					Array.from(excludeValues).some(excluded => excluded.toLowerCase() === loweredQuery)),
+		);
+	const queryIsCustom =
+		trimmedQuery !== "" && !queryIsExcluded && !options.some(option => option.value.toLowerCase() === loweredQuery);
 
 	// Flat keyboard-navigable values in visual order for Arrow/Home/End/Enter.
 	const navigableValues = useMemo(() => {

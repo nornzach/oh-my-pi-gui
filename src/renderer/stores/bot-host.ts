@@ -15,6 +15,7 @@ import { isHiddenBotStubMessage, summarizeBotMessagePreview } from "../../shared
 import type {
 	ActivitySourceId,
 	ActivitySourcesConfig,
+	BotActiveCompanionCall,
 	BotActMode,
 	BotAgentWait,
 	BotApproval,
@@ -28,6 +29,7 @@ import type {
 	BotBriefing,
 	BotBriefingRating,
 	BotBriefingTier,
+	BotCancelDelegationResult,
 	BotComputer,
 	BotComputerTakeover,
 	BotConnectorActionInput,
@@ -514,6 +516,7 @@ export interface CreateBotPayload {
 	role?: string;
 	instructions?: string;
 	model?: string;
+	fallbackModels?: string[];
 	approvalMode?: BotProfile["approvalMode"];
 	workDir?: string | null;
 	actMode?: BotActMode;
@@ -867,9 +870,33 @@ export interface MultiHostRosterEntry {
 	bots: BotProfile[];
 	groups: BotGroup[];
 	pendingAttentionCount?: number;
+	runs?: BotRun[];
+	routines?: BotRoutine[];
+	delegations?: BotDelegation[];
+	approvals?: BotApproval[];
+	deferredApprovals?: BotDeferredApproval[];
+	humanRequests?: BotHumanRequest[];
+	routineProposals?: BotRoutineProposal[];
+	groupSessions?: BotGroupSession[];
+	targetSummaries?: Record<string, BotTargetSummary>;
+	computers?: Record<string, BotComputer>;
+	unreadCounts?: Record<string, number>;
+	failedAttention?: Record<string, string>;
+	dismissedFailedRunIds?: readonly string[];
+	resolvedBaseUrl?: string | null;
+	latestSeq?: number;
+	activeCompanionCalls?: BotActiveCompanionCall[];
 	loadedAt: number | null;
 	error: string | null;
 }
+
+export type BackgroundHostEvent =
+	| BotEvent
+	| ({
+			type: "bootstrap";
+			snapshot?: BotBootstrapSnapshot;
+			data?: BotBootstrapSnapshot;
+	  } & Partial<BotBootstrapSnapshot>);
 
 export interface BotNavHistoryEntry {
 	hostKey: string;
@@ -1063,6 +1090,7 @@ interface BotHostState {
 	remoteDeployLogs: string[];
 	remoteUpgradingHostId: string | null;
 	switchingHostId: string | null;
+	switchingToHostKey: string | null;
 	migratingToRemote: boolean;
 	lastMigrationResult: BotMigrationResult | null;
 	restoreAttempted: boolean;
@@ -1102,6 +1130,9 @@ interface BotHostState {
 	setDisplayPrefs: (patch: Partial<BotChatDisplayPrefs>) => void;
 	updateLocalHostProfile: (patch: Partial<LocalHostProfile>) => void;
 	loadAllHostRosters: (options?: { hostKey?: string }) => Promise<void>;
+	applyBackgroundHostEvent: (hostKey: string, event: BackgroundHostEvent) => void;
+	syncBackgroundHostObservers: () => void;
+	stopBackgroundHostObservers: () => void;
 	selectHostTarget: (hostKey: string, target?: BotTarget | null) => Promise<void>;
 	navigateHistory: (direction: -1 | 1) => Promise<void>;
 	updateWorkspaceSettings: (patch: Partial<BotWorkspaceSettings>) => Promise<BotWorkspaceSettings>;
@@ -1202,6 +1233,8 @@ interface BotHostState {
 		dismissed?: boolean,
 	) => Promise<boolean>;
 	answerDelegation: (workRef: string, answer: string) => Promise<{ ok: boolean; error?: string }>;
+	cancelDelegation: (workRef: string, reason?: string) => Promise<BotCancelDelegationResult>;
+	cancelDelegations: (workRefs: string[], reason?: string) => Promise<void>;
 	searchMessages: (query: string, limit?: number) => Promise<BotMessageSearchHit[]>;
 	hasHostCapability: (capability: string) => boolean;
 	createRoutine: (payload: CreateRoutinePayload) => Promise<BotRoutine>;
@@ -1395,6 +1428,7 @@ let deployConnectHandoff = false;
 let deployConnectCommitGen: number | null = null;
 let hostRostersLoadSeq = 0;
 let selectHostTargetSeq = 0;
+let pendingHostSelection: { hostKey: string; target: BotTarget } | null = null;
 let navHistorySeq = 0;
 let applyingHistoryNav = false;
 const MAX_NAV_HISTORY = 50;
@@ -1473,7 +1507,114 @@ function appendNavHistory(
 const crossCallFadeTimers = new Map<string, NodeJS.Timeout>();
 const crossCallSafetyTimers = new Map<string, NodeJS.Timeout>();
 const CROSS_CALL_FADE_MS = 3_500;
-const CROSS_CALL_MAX_ACTIVE_MS = 180_000;
+const CROSS_CALL_MAX_ACTIVE_MS = 1_800_000;
+
+function isDelegationSettled(state: BotDelegation["state"]): boolean {
+	return state === "done" || state === "failed" || state === "cancelled";
+}
+
+const MAX_SEEN_BG_UNREAD_IDS_PER_HOST = 200;
+const seenBgUnreadIdsByHost = new Map<string, Set<string>>();
+
+function markBgUnreadSeen(hostKey: string, id: string): boolean {
+	if (!id) return false;
+	let set = seenBgUnreadIdsByHost.get(hostKey);
+	if (!set) {
+		set = new Set<string>();
+		seenBgUnreadIdsByHost.set(hostKey, set);
+	}
+	if (set.has(id)) return true;
+	set.add(id);
+	if (set.size > MAX_SEEN_BG_UNREAD_IDS_PER_HOST) {
+		const oldest = set.values().next().value;
+		if (oldest !== undefined) set.delete(oldest);
+	}
+	return false;
+}
+
+function resolveCompanionCallHostKey(
+	rawHostKey: string | null | undefined,
+	rawRemoteUrl: string | null | undefined,
+	savedRemoteHosts: readonly SavedRemoteHost[],
+	fallbackHostKey: string,
+): string {
+	const explicit = rawHostKey?.trim();
+	if (explicit) return explicit;
+	if (rawRemoteUrl?.trim()) {
+		const normRemoteUrl = normalizeCompanionRemoteUrlForMatch(rawRemoteUrl) ?? rawRemoteUrl.trim();
+		if (isLocalDockerHostUrl(normRemoteUrl)) return "local-docker";
+		const matchedRemote = findMatchingSavedRemoteHost(savedRemoteHosts, normRemoteUrl);
+		return matchedRemote ? `remote:${matchedRemote.id}` : `remote:${normalizeHostUrl(normRemoteUrl)}`;
+	}
+	return fallbackHostKey;
+}
+
+let armCrossCallSafetyTimerHandler: ((callId: string) => void) | null = null;
+let persistBgObserverSeqHandler: ((hostKey: string, seq: number) => void) | null = null;
+
+function hydrateActiveCompanionCalls(
+	existingLinks: readonly BotCrossCallLink[],
+	activeCalls: readonly BotActiveCompanionCall[] | undefined,
+	sourceHostKey: string,
+	savedRemoteHosts: readonly SavedRemoteHost[],
+	getBotsForHost: (hostKey: string) => readonly BotProfile[],
+): BotCrossCallLink[] {
+	if (!Array.isArray(activeCalls) || activeCalls.length === 0) {
+		return existingLinks as BotCrossCallLink[];
+	}
+	const next = [...existingLinks];
+	const now = Date.now();
+	for (const call of activeCalls) {
+		if (!call?.callId) continue;
+		const startedAt = typeof call.startedAt === "number" && Number.isFinite(call.startedAt) ? call.startedAt : now;
+		if (now - startedAt > CROSS_CALL_MAX_ACTIVE_MS) continue;
+		const isIncoming = call.callId.startsWith("incoming:");
+		const bareKey = isIncoming ? call.callId.slice("incoming:".length) : call.callId;
+		const incomingAlias = isIncoming ? call.callId : `incoming:${call.callId}`;
+		const fromHostKey = resolveCompanionCallHostKey(
+			call.fromHostKey,
+			call.fromRemoteUrl,
+			savedRemoteHosts,
+			sourceHostKey,
+		);
+		const toHostKey = call.toHostKey?.trim() || "local";
+		const existingIdx = next.findIndex(
+			l => l.id === call.callId || (isIncoming && l.id === bareKey) || (!isIncoming && l.id === incomingAlias),
+		);
+		if (existingIdx !== -1) {
+			const existing = next[existingIdx]!;
+			if (existing.state === "fading") continue;
+			next[existingIdx] = {
+				...existing,
+				id: !isIncoming && existing.id === incomingAlias ? call.callId : existing.id,
+				fromBotName: existing.fromBotName ?? call.fromBotName ?? null,
+				toBotId: existing.toBotId ?? call.toBotId ?? null,
+				toBotName: existing.toBotName ?? call.toBotName ?? null,
+				groupId: existing.groupId ?? call.groupId ?? null,
+				label: existing.label ?? call.label ?? call.summary ?? null,
+			};
+			continue;
+		}
+		const callerBot = getBotsForHost(fromHostKey).find(b => b.id === call.fromBotId);
+		const link: BotCrossCallLink = {
+			id: call.callId,
+			fromHostKey,
+			fromBotId: call.fromBotId,
+			fromBotName: call.fromBotName ?? callerBot?.name ?? null,
+			toHostKey,
+			toBotId: call.toBotId ?? null,
+			toBotName: call.toBotName ?? null,
+			groupId: call.groupId ?? null,
+			label: call.label ?? call.summary ?? null,
+			crossMachine: fromHostKey !== toHostKey,
+			state: "active",
+			startedAt,
+		};
+		next.push(link);
+		armCrossCallSafetyTimerHandler?.(link.id);
+	}
+	return next;
+}
 
 function clearCrossCallTimers(id?: string): void {
 	if (id !== undefined) {
@@ -1499,10 +1640,282 @@ function normalizePulseBotName(name: string | null | undefined): string {
 	return (name ?? "chief").trim().toLowerCase() || "chief";
 }
 
-function buildActiveHostCacheEntry(state: BotHostState): MultiHostRosterEntry | null {
+const MAX_BACKGROUND_RUNS = 80;
+const MAX_BACKGROUND_DELEGATIONS = 80;
+const BG_OBSERVER_MAX_RECONNECT_ATTEMPTS = 5;
+const BG_OBSERVER_BACKOFF_MS = [2_000, 4_000, 8_000, 16_000, 30_000] as const;
+const BG_OBSERVER_WATCHDOG_MS = 65_000;
+const SAVED_HOST_ENDPOINT_PATCH_KEYS = [
+	"baseUrl",
+	"publicUrl",
+	"hostPort",
+	"exposureMode",
+	"tailscaleIp",
+	"lanIp",
+] as const;
+
+interface BackgroundObserverHandle {
+	hostKey: string;
+	baseUrl: string;
+	token: string;
+	ws: WebSocket | null;
+	afterSeq: number;
+	reconnectTimer: NodeJS.Timeout | null;
+	watchdogTimer: NodeJS.Timeout | null;
+	abortController: AbortController | null;
+	attempts: number;
+	closed: boolean;
+	generation: number;
+}
+
+let backgroundObserversActive = false;
+let backgroundObserverGeneration = 0;
+const backgroundObservers = new Map<string, BackgroundObserverHandle>();
+const backgroundHostTokens = new Map<string, string>();
+
+function clearBackgroundWatchdog(handle: BackgroundObserverHandle): void {
+	if (handle.watchdogTimer) {
+		clearTimeout(handle.watchdogTimer);
+		handle.watchdogTimer = null;
+	}
+}
+
+function closeBackgroundObserver(hostKey: string): void {
+	const handle = backgroundObservers.get(hostKey);
+	if (!handle) return;
+	if (handle.afterSeq > 0) {
+		persistBgObserverSeqHandler?.(hostKey, handle.afterSeq);
+	}
+	backgroundObservers.delete(hostKey);
+	handle.closed = true;
+	clearBackgroundWatchdog(handle);
+	if (handle.reconnectTimer) {
+		clearTimeout(handle.reconnectTimer);
+		handle.reconnectTimer = null;
+	}
+	if (handle.abortController) {
+		try {
+			handle.abortController.abort();
+		} catch {
+			// ignore abort error
+		}
+		handle.abortController = null;
+	}
+	if (handle.ws) {
+		try {
+			handle.ws.close();
+		} catch {
+			// ignore close error
+		}
+		handle.ws = null;
+	}
+}
+
+function closeAllBackgroundObservers(): void {
+	backgroundObserverGeneration += 1;
+	for (const key of [...backgroundObservers.keys()]) {
+		closeBackgroundObserver(key);
+	}
+}
+
+function upsertBackgroundRun(runs: readonly BotRun[] | undefined, run: BotRun): BotRun[] {
+	const current = runs ?? [];
+	const prev = current.find(r => r.id === run.id);
+	const incoming: BotRun =
+		run.state === "queued" && run.queueOrder === undefined && prev?.queueOrder !== undefined
+			? { ...run, queueOrder: prev.queueOrder }
+			: run;
+	const next = upsertById([...current], incoming);
+	next.sort((a, b) => b.createdAt - a.createdAt);
+	return next.slice(0, MAX_BACKGROUND_RUNS);
+}
+
+function upsertBackgroundDelegation(
+	delegations: readonly BotDelegation[] | undefined,
+	delegation: BotDelegation,
+): BotDelegation[] {
+	const next = upsertById([...(delegations ?? [])], delegation);
+	next.sort((a, b) => b.createdAt - a.createdAt);
+	return next.slice(0, MAX_BACKGROUND_DELEGATIONS);
+}
+
+function extractLiveRosterFieldsFromBootstrap(
+	snap: Partial<BotBootstrapSnapshot>,
+	prev?: MultiHostRosterEntry,
+): Pick<
+	MultiHostRosterEntry,
+	| "runs"
+	| "routines"
+	| "delegations"
+	| "approvals"
+	| "deferredApprovals"
+	| "humanRequests"
+	| "routineProposals"
+	| "groupSessions"
+	| "targetSummaries"
+	| "computers"
+	| "unreadCounts"
+	| "failedAttention"
+	| "dismissedFailedRunIds"
+	| "pendingAttentionCount"
+	| "latestSeq"
+	| "activeCompanionCalls"
+> {
+	const bots = Array.isArray(snap.bots) ? snap.bots : (prev?.bots ?? []);
+	const groups = Array.isArray(snap.groups) ? snap.groups : (prev?.groups ?? []);
+	const botIds = new Set(bots.map(b => b.id));
+	const groupIds = new Set(groups.map(g => g.id));
+	const archivedGroupIds = new Set(groups.filter(g => g.archived).map(g => g.id));
+	const isValidKey = (key: string) =>
+		(key.startsWith("bot:") && botIds.has(key.slice(4))) || (key.startsWith("group:") && groupIds.has(key.slice(6)));
+
+	const runs = Array.isArray(snap.runs)
+		? [...snap.runs].sort((a, b) => b.createdAt - a.createdAt).slice(0, MAX_BACKGROUND_RUNS)
+		: (prev?.runs ?? []);
+	const routines = Array.isArray(snap.routines) ? snap.routines : (prev?.routines ?? []);
+	const delegations = Array.isArray(snap.delegations)
+		? [...snap.delegations].sort((a, b) => b.createdAt - a.createdAt).slice(0, MAX_BACKGROUND_DELEGATIONS)
+		: (prev?.delegations ?? []);
+	const approvals = Array.isArray(snap.approvals) ? snap.approvals : (prev?.approvals ?? []);
+	const deferredApprovals = Array.isArray(snap.deferredApprovals)
+		? snap.deferredApprovals
+		: (prev?.deferredApprovals ?? []);
+	const humanRequests = Array.isArray(snap.humanRequests) ? snap.humanRequests : (prev?.humanRequests ?? []);
+	const routineProposals = Array.isArray(snap.routineProposals)
+		? snap.routineProposals
+		: (prev?.routineProposals ?? []);
+	const groupSessions = Array.isArray(snap.groupSessions)
+		? sortAndCapGroupSessions(snap.groupSessions)
+		: (prev?.groupSessions ?? []);
+
+	const targetSummaries: Record<string, BotTargetSummary> = {};
+	const rawSummaries = snap.targetSummaries ?? prev?.targetSummaries ?? {};
+	for (const [key, summary] of Object.entries(rawSummaries)) {
+		if (isValidKey(key)) targetSummaries[key] = summary;
+	}
+	const mergedTargetSummaries = mergeBriefingSummaryIntoTargets(
+		targetSummaries,
+		Array.isArray(snap.briefings) ? snap.briefings : [],
+		bots,
+	);
+
+	const computers: Record<string, BotComputer> = {};
+	const rawComputers = snap.computers ?? prev?.computers ?? {};
+	for (const [botId, computer] of Object.entries(rawComputers)) {
+		if (botIds.has(botId)) computers[botId] = computer;
+	}
+
+	const unreadCounts: Record<string, number> = {};
+	if (snap.targetSummaries !== undefined) {
+		for (const [key, summary] of Object.entries(mergedTargetSummaries)) {
+			if (key.startsWith("group:") && archivedGroupIds.has(key.slice(6))) continue;
+			if (summary.unreadCount > 0) unreadCounts[key] = summary.unreadCount;
+		}
+	} else if (prev?.unreadCounts) {
+		for (const [key, count] of Object.entries(prev.unreadCounts)) {
+			if (count > 0 && isValidKey(key) && !(key.startsWith("group:") && archivedGroupIds.has(key.slice(6)))) {
+				unreadCounts[key] = count;
+			}
+		}
+	}
+	if (Array.isArray(snap.briefings) && snap.briefings.length > 0) {
+		const unreadBriefingsByBot = new Map<string, number>();
+		for (const item of snap.briefings) {
+			if (item.tier !== "silent_log" && item.readAt === null && botIds.has(item.botId)) {
+				unreadBriefingsByBot.set(item.botId, (unreadBriefingsByBot.get(item.botId) ?? 0) + 1);
+			}
+		}
+		for (const [botId, count] of unreadBriefingsByBot) {
+			const key = `bot:${botId}`;
+			unreadCounts[key] = Math.max(unreadCounts[key] ?? 0, count);
+		}
+	}
+
+	const snapRunIds = Array.isArray(snap.runs) ? new Set(snap.runs.map(r => r.id)) : null;
+	const dismissedFailedRunIds =
+		prev?.dismissedFailedRunIds && prev.dismissedFailedRunIds.length > 0
+			? snapRunIds
+				? prev.dismissedFailedRunIds.filter(id => snapRunIds.has(id))
+				: [...prev.dismissedFailedRunIds]
+			: undefined;
+	const dismissedSet = new Set(dismissedFailedRunIds ?? []);
+
+	const failedAttention: Record<string, string> = {};
+	for (const [key, runId] of Object.entries(prev?.failedAttention ?? {})) {
+		if (
+			isValidKey(key) &&
+			!(key.startsWith("group:") && archivedGroupIds.has(key.slice(6))) &&
+			!dismissedSet.has(runId) &&
+			(!snapRunIds || snapRunIds.has(runId))
+		) {
+			failedAttention[key] = runId;
+		}
+	}
+	const latestNonSilentByTarget = new Map<string, BotRun>();
+	for (const run of runs) {
+		if (run.state === "skipped_overlap" || isSilentBackgroundFailureRun(run, routines)) continue;
+		const key = run.groupId ? `group:${run.groupId}` : `bot:${run.botId}`;
+		if (!isValidKey(key)) continue;
+		const prevLatest = latestNonSilentByTarget.get(key);
+		const ts = run.endedAt ?? run.createdAt;
+		if (!prevLatest || ts > (prevLatest.endedAt ?? prevLatest.createdAt)) {
+			latestNonSilentByTarget.set(key, run);
+		}
+	}
+	for (const [key, latest] of latestNonSilentByTarget) {
+		if (latest.state === "succeeded" || latest.state === "running" || latest.state === "queued") {
+			delete failedAttention[key];
+		}
+	}
+
+	const pendingAttentionCount = countPendingAttentionFromCollections({
+		approvals,
+		deferredApprovals,
+		humanRequests,
+		routineProposals,
+		delegations,
+	});
+
+	return {
+		runs,
+		routines,
+		delegations,
+		approvals,
+		deferredApprovals,
+		humanRequests,
+		routineProposals,
+		groupSessions,
+		targetSummaries: mergedTargetSummaries,
+		computers,
+		unreadCounts,
+		failedAttention,
+		dismissedFailedRunIds,
+		pendingAttentionCount,
+		latestSeq:
+			typeof snap.latestSeq === "number" && Number.isFinite(snap.latestSeq) ? snap.latestSeq : prev?.latestSeq,
+		activeCompanionCalls: Array.isArray(snap.activeCompanionCalls) ? snap.activeCompanionCalls : undefined,
+	};
+}
+
+export function buildActiveHostCacheEntry(state: BotHostState): MultiHostRosterEntry | null {
 	if (!state.hostBootstrapLoaded) return null;
 	const activeKey = resolveActiveHostKey(state);
 	if (activeKey === "remote:unconfigured") return null;
+	const prev = state.hostRostersByKey[activeKey];
+	const mergedUnreadCounts: Record<string, number> = { ...state.unreadCounts };
+	if (state.briefings.length > 0) {
+		const unreadBriefingsByBot = new Map<string, number>();
+		for (const item of state.briefings) {
+			if (item.tier !== "silent_log" && item.readAt === null) {
+				unreadBriefingsByBot.set(item.botId, (unreadBriefingsByBot.get(item.botId) ?? 0) + 1);
+			}
+		}
+		for (const [botId, count] of unreadBriefingsByBot) {
+			const key = `bot:${botId}`;
+			mergedUnreadCounts[key] = Math.max(mergedUnreadCounts[key] ?? 0, count);
+		}
+	}
+	const dismissedFailedRunIds = Object.keys(state.dismissedFailedRunIds);
 	return {
 		hostKey: activeKey,
 		status:
@@ -1513,7 +1926,7 @@ function buildActiveHostCacheEntry(state: BotHostState): MultiHostRosterEntry | 
 				: state.connected || state.connectionState === "connected"
 					? "online"
 					: "offline",
-		latencyMs: state.hostRostersByKey[activeKey]?.latencyMs ?? null,
+		latencyMs: prev?.latencyMs ?? null,
 		appVersion: state.hostAppVersion,
 		gitCommit: state.hostGitCommit,
 		hostVersion: state.hostVersion,
@@ -1523,6 +1936,21 @@ function buildActiveHostCacheEntry(state: BotHostState): MultiHostRosterEntry | 
 		bots: state.bots,
 		groups: state.groups,
 		pendingAttentionCount: countPendingAttentionFromCollections(state),
+		runs: state.runs.slice(0, MAX_BACKGROUND_RUNS),
+		routines: state.routines,
+		delegations: state.delegations.slice(0, MAX_BACKGROUND_DELEGATIONS),
+		approvals: state.approvals,
+		deferredApprovals: state.deferredApprovals,
+		humanRequests: state.humanRequests,
+		routineProposals: state.routineProposals,
+		groupSessions: state.groupSessions,
+		targetSummaries: state.targetSummaries,
+		computers: state.computers,
+		unreadCounts: mergedUnreadCounts,
+		failedAttention: state.failedAttention,
+		dismissedFailedRunIds,
+		resolvedBaseUrl: state.hostMode === "local" ? null : (state.connection?.baseUrl ?? prev?.resolvedBaseUrl ?? null),
+		latestSeq: lastEventSeq > 0 ? lastEventSeq : prev?.latestSeq,
 		loadedAt: Date.now(),
 		error: state.error,
 	};
@@ -1545,6 +1973,7 @@ let restorePromise: Promise<void> | null = null;
 let syncPromise: Promise<void> | null = null;
 let syncPromiseGen = -1;
 let localUnsubscribe: (() => void) | null = null;
+let localSubscribedBridge: LocalBotsBridgeWithExecutive | null = null;
 let deltaRafId: number | null = null;
 let lastDeltaFlushAt = 0;
 interface PendingDeltaEntry {
@@ -1553,6 +1982,7 @@ interface PendingDeltaEntry {
 }
 const pendingDmDeltas = new Map<string, PendingDeltaEntry>();
 const pendingGroupDeltas = new Map<string, Map<string, PendingDeltaEntry>>();
+const pendingThreadDeltas = new Map<string, PendingDeltaEntry>();
 const phraseHoldTimers = new Map<string, NodeJS.Timeout>();
 const pendingUnreadDividerByTarget = new Map<string, { lastReadAt: number | null; unreadCount: number }>();
 const groupNotifyCooldownByGroup = new Map<string, number>();
@@ -1701,9 +2131,7 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
 function emptyTransientHostState() {
 	autonomySnapshot404ForUrl = null;
 	dismissedAsideIdsByBot.clear();
-	clearCrossCallTimers();
 	return {
-		crossCallLinks: [] as BotCrossCallLink[],
 		hostVersion: null as string | null,
 		hostAppVersion: null as string | null,
 		hostGitCommit: null as string | null,
@@ -2010,6 +2438,7 @@ function clearDeltaBuffer(): void {
 	lastDeltaFlushAt = 0;
 	pendingDmDeltas.clear();
 	pendingGroupDeltas.clear();
+	pendingThreadDeltas.clear();
 }
 
 function closeSocket(): void {
@@ -2039,6 +2468,7 @@ function teardownLocalSubscription(): void {
 		}
 		localUnsubscribe = null;
 	}
+	localSubscribedBridge = null;
 }
 
 function clearPhraseTimers(): void {
@@ -3347,8 +3777,41 @@ function applyBootstrapSnapshot(
 ): Partial<BotHostState> {
 	const bots = data.bots ?? [];
 	const groups = data.groups ?? [];
-	const nextActiveBotId = resolveDefaultBotId(bots, state.activeBotId);
-	const nextActiveTarget = resolveDefaultTarget(bots, groups, state.activeTarget, nextActiveBotId);
+	const effectiveMode = modeOverride ?? state.hostMode;
+	const activeKey = resolveActiveHostKey({
+		hostMode: effectiveMode,
+		connection: state.connection,
+		savedRemoteHosts: state.savedRemoteHosts,
+	});
+	const pendingMatch =
+		pendingHostSelection && pendingHostSelection.hostKey === activeKey ? pendingHostSelection.target : null;
+	const pendingExists = Boolean(
+		pendingMatch &&
+			(pendingMatch.kind === "group"
+				? groups.some(g => g.id === pendingMatch.id)
+				: bots.some(b => b.id === pendingMatch.id)),
+	);
+	let nextActiveBotId: string | null;
+	let nextActiveTarget: BotTarget | null;
+	if (pendingMatch && pendingExists) {
+		pendingHostSelection = null;
+		nextActiveTarget = { kind: pendingMatch.kind, id: pendingMatch.id };
+		nextActiveBotId = pendingMatch.kind === "bot" ? pendingMatch.id : resolveDefaultBotId(bots, state.activeBotId);
+		const pendingKey = targetKey(nextActiveTarget);
+		const pendingSummary = pendingKey ? data.targetSummaries?.[pendingKey] : undefined;
+		if (pendingKey && pendingSummary && pendingSummary.unreadCount > 0) {
+			pendingUnreadDividerByTarget.set(pendingKey, {
+				lastReadAt: pendingSummary.lastReadAt ?? null,
+				unreadCount: pendingSummary.unreadCount,
+			});
+		}
+	} else {
+		if (pendingHostSelection && pendingHostSelection.hostKey === activeKey) {
+			pendingHostSelection = null;
+		}
+		nextActiveBotId = resolveDefaultBotId(bots, state.activeBotId);
+		nextActiveTarget = resolveDefaultTarget(bots, groups, state.activeTarget, nextActiveBotId);
+	}
 	const incomingSteps = groupStepsByRun(data.toolSteps);
 	const incomingGroupMessages = groupMessagesByGroup(data.groupMessages);
 	const mergedGroupMessages: Record<string, BotGroupMessage[]> = { ...state.groupMessages };
@@ -3457,9 +3920,8 @@ function applyBootstrapSnapshot(
 			.filter(r => r.state === "running" && r.groupId && !isSilentBackgroundBotRun(r, nextRoutines))
 			.map(r => `${r.groupId}:${r.botId}`),
 	);
-	const activeKey = resolveActiveHostKey(state);
 	const allRunningBots = new Set(nextRuns.filter(r => r.state === "running").map(r => r.botId));
-	const nextCrossCallLinks = state.crossCallLinks.filter(link => {
+	const filteredCrossCallLinks = state.crossCallLinks.filter(link => {
 		if (link.groupId && link.fromHostKey === activeKey && !groupIdSet.has(link.groupId)) {
 			clearCrossCallTimers(link.id);
 			return false;
@@ -3472,6 +3934,14 @@ function applyBootstrapSnapshot(
 		}
 		return true;
 	});
+	const nextCrossCallLinks = hydrateActiveCompanionCalls(
+		filteredCrossCallLinks,
+		data.activeCompanionCalls,
+		activeKey,
+		state.savedRemoteHosts,
+		hk => (hk === activeKey ? bots : (state.hostRostersByKey[hk]?.bots ?? [])),
+	);
+	pendingThreadDeltas.clear();
 	const nextStreaming: Record<string, string> = {};
 	for (const [botId, text] of Object.entries(state.streaming)) {
 		if (runningDmBots.has(botId)) nextStreaming[botId] = text;
@@ -3542,7 +4012,6 @@ function applyBootstrapSnapshot(
 			if ((incomingGroupMessages[g.id]?.length ?? 0) === 0) nextGroupMessagesLoaded[g.id] = true;
 		}
 	}
-	const effectiveMode = modeOverride ?? state.hostMode;
 	const hostCapabilities =
 		effectiveMode === "local"
 			? [...ALL_LOCAL_HOST_CAPABILITIES]
@@ -3678,19 +4147,1107 @@ function scheduleReconnect(connectSocket: () => Promise<boolean>): void {
 }
 
 export const useBotHostStore = create<BotHostState>((set, get) => {
+	armCrossCallSafetyTimerHandler = (callId: string) => {
+		clearCrossCallTimers(callId);
+		const safetyTimer = setTimeout(() => {
+			clearCrossCallTimers(callId);
+			set(state => ({
+				crossCallLinks: state.crossCallLinks.filter(l => l.id !== callId),
+			}));
+		}, CROSS_CALL_MAX_ACTIVE_MS);
+		crossCallSafetyTimers.set(callId, safetyTimer);
+	};
+
+	persistBgObserverSeqHandler = (hostKey: string, seq: number) => {
+		if (!Number.isFinite(seq) || seq <= 0) return;
+		set(state => {
+			const prev = state.hostRostersByKey[hostKey];
+			if (!prev || (prev.latestSeq ?? 0) >= seq) return {};
+			return {
+				hostRostersByKey: {
+					...state.hostRostersByKey,
+					[hostKey]: {
+						...prev,
+						latestSeq: seq,
+					},
+				},
+			};
+		});
+	};
+
 	const ensureLocalSubscription = () => {
 		const bridge = getLocalBotsBridge();
-		if (!bridge || typeof bridge.onEvent !== "function" || localUnsubscribe) return;
+		if (!bridge || typeof bridge.onEvent !== "function") return;
+		if (localUnsubscribe && localSubscribedBridge === bridge) return;
+		if (localUnsubscribe) teardownLocalSubscription();
+		localSubscribedBridge = bridge;
 		localUnsubscribe = bridge.onEvent(event => {
 			if (get().hostMode === "local") {
 				applyEvent(event);
 				return;
 			}
-			// Keep cross-machine pulse and companion bridge status live even while inspecting a remote/docker host.
-			if (event.type === "companion.call" || event.type === "companion.status") {
+			// Keep companion bridge status live even while inspecting a remote/docker host.
+			if (event.type === "companion.status") {
 				applyEvent(event);
+				return;
 			}
+			// Route Local IPC lifecycle events & cross-machine calls into background roster state.
+			applyBackgroundHostEvent("local", event);
 		});
+	};
+
+	const applyCompanionCallEvent = (
+		event: Extract<BotEvent, { type: "companion.call" }>,
+		fallbackFromHostKey: string,
+	) => {
+		const stNow = get();
+		let fromHostKey = event.fromHostKey?.trim() || "";
+		if (!fromHostKey && event.fromRemoteUrl?.trim()) {
+			const normRemoteUrl = normalizeCompanionRemoteUrlForMatch(event.fromRemoteUrl) ?? event.fromRemoteUrl.trim();
+			if (isLocalDockerHostUrl(normRemoteUrl)) {
+				fromHostKey = "local-docker";
+			} else {
+				const matchedRemote = findMatchingSavedRemoteHost(stNow.savedRemoteHosts, normRemoteUrl);
+				fromHostKey = matchedRemote ? `remote:${matchedRemote.id}` : `remote:${normalizeHostUrl(normRemoteUrl)}`;
+			}
+		}
+		if (!fromHostKey) {
+			fromHostKey = fallbackFromHostKey;
+		}
+		const toHostKey = event.toHostKey?.trim() || "local";
+		const isIncomingEvent = event.callId.startsWith("incoming:");
+		const bareInvokeKey = isIncomingEvent ? event.callId.slice("incoming:".length) : event.callId;
+		const incomingAliasId = isIncomingEvent ? event.callId : `incoming:${event.callId}`;
+		const existingBareLink = isIncomingEvent ? stNow.crossCallLinks.find(l => l.id === bareInvokeKey) : undefined;
+		if (isIncomingEvent && existingBareLink) {
+			if (event.phase === "start") {
+				// Authoritative remote companion.call already exists; enrich any missing target fields on start.
+				if (
+					(!existingBareLink.toBotId && event.toBotId) ||
+					(!existingBareLink.toBotName && event.toBotName) ||
+					(!existingBareLink.fromBotName && event.fromBotName)
+				) {
+					set(state => ({
+						crossCallLinks: state.crossCallLinks.map(l =>
+							l.id === bareInvokeKey
+								? {
+										...l,
+										toBotId: l.toBotId ?? event.toBotId ?? null,
+										toBotName: l.toBotName ?? event.toBotName ?? null,
+										fromBotName: l.fromBotName ?? event.fromBotName ?? null,
+									}
+								: l,
+						),
+					}));
+				}
+				return;
+			}
+			// Incoming end arrived while bare link is still active: fade and remove it so the arc never sticks.
+			clearCrossCallTimers(bareInvokeKey);
+			const endedAt = event.at || Date.now();
+			set(state => ({
+				crossCallLinks: state.crossCallLinks.map(l =>
+					l.id === bareInvokeKey ? { ...l, state: "fading", endedAt } : l,
+				),
+			}));
+			const timer = setTimeout(() => {
+				clearCrossCallTimers(bareInvokeKey);
+				set(state => ({
+					crossCallLinks: state.crossCallLinks.filter(l => l.id !== bareInvokeKey),
+				}));
+			}, CROSS_CALL_FADE_MS);
+			crossCallFadeTimers.set(bareInvokeKey, timer);
+			return;
+		}
+		clearCrossCallTimers(event.callId);
+		if (event.phase === "start") {
+			const existingIncomingAlias = !isIncomingEvent
+				? stNow.crossCallLinks.find(l => l.id === incomingAliasId)
+				: undefined;
+			const activeHost = resolveActiveHostKey(stNow);
+			const callerPool = fromHostKey === activeHost ? stNow.bots : (stNow.hostRostersByKey[fromHostKey]?.bots ?? []);
+			const callerBot = callerPool.find(b => b.id === event.fromBotId);
+			const resolvedToBotId = event.toBotId ?? existingIncomingAlias?.toBotId ?? null;
+			const resolvedToBotName = event.toBotName ?? existingIncomingAlias?.toBotName ?? null;
+			const normTo = normalizePulseBotName(resolvedToBotName);
+			const targetPool = toHostKey === activeHost ? stNow.bots : (stNow.hostRostersByKey[toHostKey]?.bots ?? []);
+			const eventTargetIsMain = Boolean(
+				resolvedToBotId && targetPool.some(b => b.id === resolvedToBotId && b.isMain),
+			);
+			const nextLink: BotCrossCallLink = {
+				id: event.callId,
+				fromHostKey,
+				fromBotId: event.fromBotId,
+				fromBotName: event.fromBotName ?? callerBot?.name ?? existingIncomingAlias?.fromBotName ?? null,
+				toHostKey,
+				toBotId: resolvedToBotId,
+				toBotName: resolvedToBotName,
+				groupId: event.groupId ?? existingIncomingAlias?.groupId ?? null,
+				label: event.label ?? existingIncomingAlias?.label ?? null,
+				crossMachine: fromHostKey !== toHostKey,
+				state: "active",
+				startedAt: event.at || Date.now(),
+			};
+			set(state => ({
+				crossCallLinks: [
+					...state.crossCallLinks.filter(l => {
+						if (l.id === event.callId) return false;
+						if (!isIncomingEvent && l.id === incomingAliasId) {
+							clearCrossCallTimers(l.id);
+							return false;
+						}
+						if (
+							l.id.startsWith("toolcall:") &&
+							l.fromHostKey === fromHostKey &&
+							l.fromBotId === event.fromBotId &&
+							l.toHostKey === toHostKey
+						) {
+							const lNorm = normalizePulseBotName(l.toBotName);
+							const matchesUuid = Boolean(resolvedToBotId && l.toBotName?.trim() === resolvedToBotId);
+							if (
+								matchesUuid ||
+								lNorm === normTo ||
+								(eventTargetIsMain && (lNorm === "chief" || lNorm === "main"))
+							) {
+								clearCrossCallTimers(l.id);
+								return false;
+							}
+						}
+						return true;
+					}),
+					nextLink,
+				],
+			}));
+			const safetyTimer = setTimeout(() => {
+				clearCrossCallTimers(event.callId);
+				set(state => ({
+					crossCallLinks: state.crossCallLinks.filter(l => l.id !== event.callId),
+				}));
+			}, CROSS_CALL_MAX_ACTIVE_MS);
+			crossCallSafetyTimers.set(event.callId, safetyTimer);
+		} else {
+			const matchedLinkId = stNow.crossCallLinks.some(l => l.id === event.callId)
+				? event.callId
+				: !isIncomingEvent && stNow.crossCallLinks.some(l => l.id === incomingAliasId)
+					? incomingAliasId
+					: null;
+			if (matchedLinkId) {
+				clearCrossCallTimers(matchedLinkId);
+				const endedAt = event.at || Date.now();
+				set(state => ({
+					crossCallLinks: state.crossCallLinks.map(l =>
+						l.id === matchedLinkId ? { ...l, state: "fading", endedAt } : l,
+					),
+				}));
+				const timer = setTimeout(() => {
+					clearCrossCallTimers(matchedLinkId);
+					set(state => ({
+						crossCallLinks: state.crossCallLinks.filter(l => l.id !== matchedLinkId),
+					}));
+				}, CROSS_CALL_FADE_MS);
+				crossCallFadeTimers.set(matchedLinkId, timer);
+			}
+		}
+	};
+
+	const ensureBackgroundEntry = (state: BotHostState, hostKey: string): MultiHostRosterEntry | null => {
+		const existing = state.hostRostersByKey[hostKey];
+		if (existing) return existing;
+		if (hostKey === "local") {
+			return {
+				hostKey: "local",
+				status: "online",
+				latencyMs: 0,
+				appVersion: BOT_HOST_APP_VERSION,
+				gitCommit: null,
+				hostVersion: "2",
+				backend: "local",
+				capabilities: [...ALL_LOCAL_HOST_CAPABILITIES],
+				canSelfUpgrade: false,
+				bots: [],
+				groups: [],
+				loadedAt: Date.now(),
+				error: null,
+			};
+		}
+		if (hostKey === "local-docker") {
+			return {
+				hostKey: "local-docker",
+				status: "online",
+				latencyMs: null,
+				appVersion: null,
+				gitCommit: null,
+				hostVersion: null,
+				backend: "docker",
+				capabilities: [],
+				canSelfUpgrade: false,
+				bots: [],
+				groups: [],
+				resolvedBaseUrl: state.dockerStatus?.hostUrl ? normalizeBaseUrl(state.dockerStatus.hostUrl) : null,
+				loadedAt: Date.now(),
+				error: null,
+			};
+		}
+		if (hostKey.startsWith("remote:")) {
+			const savedId = hostKey.slice("remote:".length);
+			const saved = state.savedRemoteHosts.find(h => h.id === savedId);
+			if (!saved) return null;
+			return {
+				hostKey,
+				status: "online",
+				latencyMs: null,
+				appVersion: saved.appVersion ?? null,
+				gitCommit: saved.gitCommit ?? null,
+				hostVersion: saved.hostVersion ?? null,
+				backend: saved.backend ?? null,
+				capabilities: [],
+				canSelfUpgrade: false,
+				bots: [],
+				groups: [],
+				resolvedBaseUrl: saved.baseUrl,
+				loadedAt: Date.now(),
+				error: null,
+			};
+		}
+		return null;
+	};
+
+	const applyBackgroundHostEvent = (hostKey: string, event: BackgroundHostEvent, eventSeq?: number): void => {
+		if (!hostKey || hostKey === "remote:unconfigured") return;
+		if (resolveActiveHostKey(get()) === hostKey) return;
+
+		if (event.type === "companion.call") {
+			applyCompanionCallEvent(event, hostKey);
+			if (typeof eventSeq === "number" && Number.isFinite(eventSeq) && eventSeq > 0) {
+				persistBgObserverSeqHandler?.(hostKey, eventSeq);
+			}
+			return;
+		}
+		if (event.type === "companion.status") {
+			if (hostKey === "local") {
+				set({ companionLocalStatus: event.status });
+			}
+			return;
+		}
+
+		// Explicitly ignore high-frequency streaming/tool/log/context frames so background hosts cause zero render storms.
+		switch (event.type) {
+			case "message.delta":
+			case "group.delta":
+			case "tool.started":
+			case "tool.ended":
+			case "log":
+			case "audit.created":
+			case "bot.context.updated":
+			case "bot.suggestion.updated":
+			case "bot.aside.updated":
+			case "memory.updated":
+			case "evolution.recorded":
+			case "execution_mode.updated":
+			case "wait.updated":
+			case "wait.deleted":
+			case "thread.created":
+			case "thread.updated":
+			case "thread.deleted":
+			case "queue.reordered":
+			case "models.updated":
+			case "connectors.updated":
+			case "oauth.url":
+			case "oauth.pending":
+			case "oauth.resolved":
+			case "workspace.settings.updated":
+			case "open_loop.updated":
+			case "brain.committed":
+			case "companion.nodes":
+			case "message.updated":
+			case "message.deleted":
+			case "group.message.updated":
+			case "briefing.updated":
+				return;
+			default:
+				break;
+		}
+
+		let terminalBotToFade: { botId: string; endedAt: number } | null = null;
+		set(state => {
+			if (resolveActiveHostKey(state) === hostKey) return {};
+			const entry = ensureBackgroundEntry(state, hostKey);
+			if (!entry) return {};
+			let nextEntry: MultiHostRosterEntry | null = null;
+			let nextCrossCalls: BotCrossCallLink[] | null = null;
+
+			switch (event.type) {
+				case "bootstrap": {
+					const snap = event.snapshot ?? event.data ?? event;
+					const liveFields = extractLiveRosterFieldsFromBootstrap(snap, entry);
+					const nextBots = Array.isArray(snap.bots) ? snap.bots : entry.bots;
+					const nextGroups = Array.isArray(snap.groups) ? snap.groups : entry.groups;
+					const nextCapabilities = Array.isArray(snap.capabilities) ? snap.capabilities : entry.capabilities;
+					if (typeof snap.latestSeq === "number" && Number.isFinite(snap.latestSeq)) {
+						const bgHandle = backgroundObservers.get(hostKey);
+						if (bgHandle) bgHandle.afterSeq = snap.latestSeq;
+					}
+					if (Array.isArray(snap.activeCompanionCalls) && snap.activeCompanionCalls.length > 0) {
+						const activeKey = resolveActiveHostKey(state);
+						const hydrated = hydrateActiveCompanionCalls(
+							state.crossCallLinks,
+							snap.activeCompanionCalls,
+							hostKey,
+							state.savedRemoteHosts,
+							hk =>
+								hk === hostKey
+									? nextBots
+									: hk === activeKey
+										? state.bots
+										: (state.hostRostersByKey[hk]?.bots ?? []),
+						);
+						if (hydrated !== state.crossCallLinks) {
+							nextCrossCalls = hydrated;
+						}
+					}
+					nextEntry = {
+						...entry,
+						status: "online",
+						appVersion:
+							typeof snap.appVersion === "string" && snap.appVersion.trim()
+								? snap.appVersion.trim()
+								: entry.appVersion,
+						gitCommit:
+							typeof snap.gitCommit === "string" && snap.gitCommit.trim()
+								? snap.gitCommit.trim()
+								: entry.gitCommit,
+						hostVersion: snap.hostVersion ?? entry.hostVersion,
+						backend: hostKey === "local" ? "local" : (snap.hostBackend ?? entry.backend),
+						capabilities: nextCapabilities,
+						canSelfUpgrade: nextCapabilities.includes("host-upgrade") || entry.canSelfUpgrade,
+						bots: nextBots,
+						groups: nextGroups,
+						...liveFields,
+						loadedAt: Date.now(),
+						error: null,
+					};
+					break;
+				}
+				case "bot.created":
+				case "bot.updated": {
+					nextEntry = {
+						...entry,
+						bots: upsertById(entry.bots, event.bot),
+					};
+					break;
+				}
+				case "bot.deleted": {
+					const nextBots = entry.bots.filter(b => b.id !== event.botId);
+					const nextRuns = (entry.runs ?? []).filter(r => r.botId !== event.botId);
+					const nextDelegations = (entry.delegations ?? []).filter(
+						d => d.fromBotId !== event.botId && (d.toBotId !== event.botId || isDelegationSettled(d.state)),
+					);
+					const nextApprovals = (entry.approvals ?? []).filter(a => a.botId !== event.botId);
+					const nextDeferred = (entry.deferredApprovals ?? []).filter(d => d.botId !== event.botId);
+					const nextHumanReqs = (entry.humanRequests ?? []).filter(h => h.botId !== event.botId);
+					const nextProposals = (entry.routineProposals ?? []).filter(p => p.botId !== event.botId);
+					const nextRoutines = (entry.routines ?? []).filter(r => r.botId !== event.botId);
+					const nextComputers = { ...(entry.computers ?? {}) };
+					delete nextComputers[event.botId];
+					const nextSummaries = { ...(entry.targetSummaries ?? {}) };
+					delete nextSummaries[`bot:${event.botId}`];
+					const nextUnread = { ...(entry.unreadCounts ?? {}) };
+					delete nextUnread[`bot:${event.botId}`];
+					const nextFailed = { ...(entry.failedAttention ?? {}) };
+					delete nextFailed[`bot:${event.botId}`];
+					const nextGroups = entry.groups.map(g => {
+						if (!g.memberIds.includes(event.botId)) return g;
+						const memberIds = g.memberIds.filter(id => id !== event.botId);
+						return {
+							...g,
+							memberIds,
+							adminBotId: g.adminBotId === event.botId ? (memberIds[0] ?? null) : g.adminBotId,
+							ownerBotId: g.ownerBotId === event.botId ? (memberIds[0] ?? null) : g.ownerBotId,
+						};
+					});
+					nextEntry = {
+						...entry,
+						bots: nextBots,
+						groups: nextGroups,
+						runs: nextRuns,
+						routines: nextRoutines,
+						delegations: nextDelegations,
+						approvals: nextApprovals,
+						deferredApprovals: nextDeferred,
+						humanRequests: nextHumanReqs,
+						routineProposals: nextProposals,
+						computers: nextComputers,
+						targetSummaries: nextSummaries,
+						unreadCounts: nextUnread,
+						failedAttention: nextFailed,
+						pendingAttentionCount: countPendingAttentionFromCollections({
+							approvals: nextApprovals,
+							deferredApprovals: nextDeferred,
+							humanRequests: nextHumanReqs,
+							routineProposals: nextProposals,
+							delegations: nextDelegations,
+						}),
+					};
+					const filteredLinks = state.crossCallLinks.filter(link => {
+						const remove =
+							(link.fromHostKey === hostKey && link.fromBotId === event.botId) ||
+							(link.toHostKey === hostKey && link.toBotId === event.botId);
+						if (remove) clearCrossCallTimers(link.id);
+						return !remove;
+					});
+					if (filteredLinks.length !== state.crossCallLinks.length) {
+						nextCrossCalls = filteredLinks;
+					}
+					break;
+				}
+				case "group.created":
+				case "group.updated": {
+					const nextGroups = upsertById(entry.groups, event.group);
+					const gKey = `group:${event.group.id}`;
+					let nextUnread = entry.unreadCounts;
+					let nextFailed = entry.failedAttention;
+					let nextSummaries = entry.targetSummaries;
+					if (event.group.archived) {
+						if (nextUnread && gKey in nextUnread) {
+							nextUnread = { ...nextUnread };
+							delete nextUnread[gKey];
+						}
+						if (nextFailed && gKey in nextFailed) {
+							nextFailed = { ...nextFailed };
+							delete nextFailed[gKey];
+						}
+						const prevSummary = nextSummaries?.[gKey];
+						if (prevSummary && prevSummary.unreadCount > 0 && nextSummaries) {
+							nextSummaries = {
+								...nextSummaries,
+								[gKey]: { ...prevSummary, unreadCount: 0, lastReadAt: Date.now() },
+							};
+						}
+					}
+					nextEntry = {
+						...entry,
+						groups: nextGroups,
+						...(nextUnread !== entry.unreadCounts ? { unreadCounts: nextUnread } : {}),
+						...(nextFailed !== entry.failedAttention ? { failedAttention: nextFailed } : {}),
+						...(nextSummaries !== entry.targetSummaries ? { targetSummaries: nextSummaries } : {}),
+					};
+					break;
+				}
+				case "group.deleted": {
+					const gKey = `group:${event.groupId}`;
+					const nextGroups = entry.groups.filter(g => g.id !== event.groupId);
+					const nextSessions = (entry.groupSessions ?? []).filter(s => s.groupId !== event.groupId);
+					const nextRuns = (entry.runs ?? []).filter(r => r.groupId !== event.groupId);
+					const nextApprovals = (entry.approvals ?? []).filter(a => a.groupId !== event.groupId);
+					const nextDelegations = (entry.delegations ?? []).filter(d => d.groupId !== event.groupId);
+					const nextSummaries = { ...(entry.targetSummaries ?? {}) };
+					delete nextSummaries[gKey];
+					const nextUnread = { ...(entry.unreadCounts ?? {}) };
+					delete nextUnread[gKey];
+					const nextFailed = { ...(entry.failedAttention ?? {}) };
+					delete nextFailed[gKey];
+					nextEntry = {
+						...entry,
+						groups: nextGroups,
+						groupSessions: nextSessions,
+						runs: nextRuns,
+						approvals: nextApprovals,
+						delegations: nextDelegations,
+						targetSummaries: nextSummaries,
+						unreadCounts: nextUnread,
+						failedAttention: nextFailed,
+						pendingAttentionCount: countPendingAttentionFromCollections({
+							approvals: nextApprovals,
+							deferredApprovals: entry.deferredApprovals,
+							humanRequests: entry.humanRequests,
+							routineProposals: entry.routineProposals,
+							delegations: nextDelegations,
+						}),
+					};
+					const filteredLinks = state.crossCallLinks.filter(link => {
+						const remove =
+							(link.fromHostKey === hostKey || link.toHostKey === hostKey) && link.groupId === event.groupId;
+						if (remove) clearCrossCallTimers(link.id);
+						return !remove;
+					});
+					if (filteredLinks.length !== state.crossCallLinks.length) {
+						nextCrossCalls = filteredLinks;
+					}
+					break;
+				}
+				case "group.session.updated": {
+					nextEntry = {
+						...entry,
+						groupSessions: upsertGroupSession(entry.groupSessions ?? [], event.session),
+					};
+					break;
+				}
+				case "routine.updated": {
+					nextEntry = {
+						...entry,
+						routines: upsertById(entry.routines ?? [], event.routine),
+					};
+					break;
+				}
+				case "routine.deleted": {
+					nextEntry = {
+						...entry,
+						routines: (entry.routines ?? []).filter(r => r.id !== event.routineId),
+					};
+					break;
+				}
+				case "routineProposal.updated": {
+					const nextProposals = upsertById(entry.routineProposals ?? [], event.proposal);
+					nextEntry = {
+						...entry,
+						routineProposals: nextProposals,
+						pendingAttentionCount: countPendingAttentionFromCollections({
+							approvals: entry.approvals,
+							deferredApprovals: entry.deferredApprovals,
+							humanRequests: entry.humanRequests,
+							routineProposals: nextProposals,
+							delegations: entry.delegations,
+						}),
+					};
+					break;
+				}
+				case "run.updated": {
+					const isTerminal =
+						event.run.state === "succeeded" ||
+						event.run.state === "failed" ||
+						event.run.state === "cancelled" ||
+						event.run.state === "skipped_overlap";
+					const normalizedRun: BotRun = isTerminal ? { ...event.run, waitingOnResource: null } : event.run;
+					const nextRuns = upsertBackgroundRun(entry.runs, normalizedRun);
+					const runTargetKey = event.run.groupId ? `group:${event.run.groupId}` : `bot:${event.run.botId}`;
+					const isSilentFailure = isSilentBackgroundFailureRun(event.run, entry.routines);
+					const isSilentBg = isSilentBackgroundBotRun(event.run, entry.routines);
+					let nextFailed = entry.failedAttention ?? {};
+					if (event.run.state === "failed" && !isSilentFailure) {
+						nextFailed = { ...nextFailed, [runTargetKey]: event.run.id };
+					} else if (
+						((event.run.state === "succeeded" && !isSilentFailure) ||
+							((event.run.state === "running" || event.run.state === "queued") && !isSilentBg)) &&
+						runTargetKey in nextFailed
+					) {
+						nextFailed = { ...nextFailed };
+						delete nextFailed[runTargetKey];
+					}
+					if (isTerminal) {
+						const stillRunning = nextRuns.some(r => r.botId === event.run.botId && r.state === "running");
+						if (!stillRunning) {
+							terminalBotToFade = { botId: event.run.botId, endedAt: event.run.endedAt ?? Date.now() };
+						}
+					}
+					nextEntry = {
+						...entry,
+						runs: nextRuns,
+						failedAttention: nextFailed,
+					};
+					break;
+				}
+				case "delegation.updated": {
+					const nextDelegations = upsertBackgroundDelegation(entry.delegations, event.delegation);
+					nextEntry = {
+						...entry,
+						delegations: nextDelegations,
+						pendingAttentionCount: countPendingAttentionFromCollections({
+							approvals: entry.approvals,
+							deferredApprovals: entry.deferredApprovals,
+							humanRequests: entry.humanRequests,
+							routineProposals: entry.routineProposals,
+							delegations: nextDelegations,
+						}),
+					};
+					break;
+				}
+				case "approval.requested":
+				case "approval.resolved": {
+					const nextApprovals = upsertById(entry.approvals ?? [], event.approval);
+					const nextDeferred =
+						event.type === "approval.resolved" && event.deferred
+							? prependOrUpsertById(entry.deferredApprovals ?? [], event.deferred)
+							: entry.deferredApprovals;
+					nextEntry = {
+						...entry,
+						approvals: nextApprovals,
+						...(nextDeferred !== entry.deferredApprovals ? { deferredApprovals: nextDeferred } : {}),
+						pendingAttentionCount: countPendingAttentionFromCollections({
+							approvals: nextApprovals,
+							deferredApprovals: nextDeferred,
+							humanRequests: entry.humanRequests,
+							routineProposals: entry.routineProposals,
+							delegations: entry.delegations,
+						}),
+					};
+					break;
+				}
+				case "approval.deferred":
+				case "approval.deferred.resolved": {
+					const nextDeferred = prependOrUpsertById(entry.deferredApprovals ?? [], event.deferred);
+					nextEntry = {
+						...entry,
+						deferredApprovals: nextDeferred,
+						pendingAttentionCount: countPendingAttentionFromCollections({
+							approvals: entry.approvals,
+							deferredApprovals: nextDeferred,
+							humanRequests: entry.humanRequests,
+							routineProposals: entry.routineProposals,
+							delegations: entry.delegations,
+						}),
+					};
+					break;
+				}
+				case "human_request.created":
+				case "human_request.resolved": {
+					const nextHumanReqs = prependOrUpsertById(entry.humanRequests ?? [], event.request);
+					let nextSummaries = entry.targetSummaries;
+					if (event.type === "human_request.created") {
+						const key = `bot:${event.request.botId}`;
+						const prevSummary = entry.targetSummaries?.[key];
+						const rawPreview = event.request.title?.trim() || event.request.reason?.trim() || "";
+						const preview =
+							summarizeBotMessagePreview({ content: rawPreview }) ?? prevSummary?.lastPreview ?? null;
+						if (event.request.createdAt >= (prevSummary?.lastMessageAt ?? 0)) {
+							nextSummaries = {
+								...(entry.targetSummaries ?? {}),
+								[key]: {
+									lastMessageAt: Math.max(prevSummary?.lastMessageAt ?? 0, event.request.createdAt),
+									lastPreview: preview,
+									unreadCount: prevSummary?.unreadCount ?? 0,
+									lastReadAt: prevSummary?.lastReadAt ?? null,
+								},
+							};
+						}
+					}
+					nextEntry = {
+						...entry,
+						humanRequests: nextHumanReqs,
+						...(nextSummaries !== entry.targetSummaries ? { targetSummaries: nextSummaries } : {}),
+						pendingAttentionCount: countPendingAttentionFromCollections({
+							approvals: entry.approvals,
+							deferredApprovals: entry.deferredApprovals,
+							humanRequests: nextHumanReqs,
+							routineProposals: entry.routineProposals,
+							delegations: entry.delegations,
+						}),
+					};
+					break;
+				}
+				case "computer.updated": {
+					nextEntry = {
+						...entry,
+						computers: { ...(entry.computers ?? {}), [event.computer.botId]: event.computer },
+					};
+					break;
+				}
+				case "message.created": {
+					if (event.message.threadId) return {};
+					const hiddenStub = isHiddenBotStubMessage(event.message);
+					const preview = summarizeBotMessagePreview(event.message);
+					const msgRun = event.message.runId
+						? (entry.runs ?? []).find(r => r.id === event.message.runId)
+						: undefined;
+					const isSilentMsg = Boolean(msgRun && isSilentBackgroundBotRun(msgRun, entry.routines));
+					const isInternalHandoff =
+						event.message.source === "handoff" && event.message.workRef !== null && !event.message.senderBotId;
+					const isSyntheticNoRun = event.message.runId === null;
+					const key = `bot:${event.message.botId}`;
+					const nextUnread = { ...(entry.unreadCounts ?? {}) };
+					const nextFailed = { ...(entry.failedAttention ?? {}) };
+					const nextSummaries = { ...(entry.targetSummaries ?? {}) };
+					const shouldIncrementUnread =
+						event.message.role === "assistant" &&
+						!hiddenStub &&
+						!isSilentMsg &&
+						!isInternalHandoff &&
+						!isSyntheticNoRun;
+					if (shouldIncrementUnread) {
+						delete nextFailed[key];
+						if (!markBgUnreadSeen(hostKey, `msg:${event.message.id}`)) {
+							nextUnread[key] = (nextUnread[key] ?? 0) + 1;
+						}
+					}
+					if (!hiddenStub) {
+						const prevSummary = entry.targetSummaries?.[key];
+						nextSummaries[key] = {
+							lastMessageAt: Math.max(prevSummary?.lastMessageAt ?? 0, event.message.createdAt),
+							lastPreview: preview ?? prevSummary?.lastPreview ?? null,
+							unreadCount: nextUnread[key] ?? prevSummary?.unreadCount ?? 0,
+							lastReadAt: prevSummary?.lastReadAt ?? null,
+						};
+					}
+					nextEntry = {
+						...entry,
+						targetSummaries: nextSummaries,
+						unreadCounts: nextUnread,
+						failedAttention: nextFailed,
+					};
+					break;
+				}
+				case "group.message.created": {
+					const hiddenStub = isHiddenBotStubMessage(event.message);
+					const preview = summarizeBotMessagePreview(event.message);
+					const groupMsgRun = event.message.runId
+						? (entry.runs ?? []).find(r => r.id === event.message.runId)
+						: undefined;
+					const groupMsgSession = event.message.sessionId
+						? (entry.groupSessions ?? []).find(s => s.id === event.message.sessionId)
+						: undefined;
+					const originRun = groupMsgSession?.originRunId
+						? (entry.runs ?? []).find(r => r.id === groupMsgSession.originRunId)
+						: undefined;
+					const isSilentGroupMsg = Boolean(
+						(groupMsgRun && isSilentBackgroundBotRun(groupMsgRun, entry.routines)) ||
+							(originRun && isSilentBackgroundBotRun(originRun, entry.routines)),
+					);
+					const isSyncWithOriginSession = groupMsgSession?.syncWithOrigin === true;
+					const key = `group:${event.message.groupId}`;
+					const isArchived = Boolean(entry.groups.find(g => g.id === event.message.groupId)?.archived);
+					const nextUnread = { ...(entry.unreadCounts ?? {}) };
+					const nextFailed = { ...(entry.failedAttention ?? {}) };
+					const nextSummaries = { ...(entry.targetSummaries ?? {}) };
+					if (event.message.senderKind === "bot" && !hiddenStub && !isSilentGroupMsg) {
+						delete nextFailed[key];
+						if (
+							!isArchived &&
+							!isSyncWithOriginSession &&
+							!isMidSessionGroupMessage(event.message, entry.groupSessions) &&
+							!markBgUnreadSeen(hostKey, `gmsg:${event.message.id}`)
+						) {
+							nextUnread[key] = (nextUnread[key] ?? 0) + 1;
+						}
+					}
+					if (!hiddenStub) {
+						const prevSummary = entry.targetSummaries?.[key];
+						nextSummaries[key] = {
+							lastMessageAt: Math.max(prevSummary?.lastMessageAt ?? 0, event.message.createdAt),
+							lastPreview: preview ?? prevSummary?.lastPreview ?? null,
+							unreadCount: isArchived ? 0 : (nextUnread[key] ?? prevSummary?.unreadCount ?? 0),
+							lastReadAt: prevSummary?.lastReadAt ?? null,
+						};
+					}
+					nextEntry = {
+						...entry,
+						targetSummaries: nextSummaries,
+						unreadCounts: nextUnread,
+						failedAttention: nextFailed,
+					};
+					break;
+				}
+				case "briefing.created": {
+					const key = `bot:${event.briefing.botId}`;
+					const nextSummaries = mergeBriefingSummaryIntoTargets(
+						entry.targetSummaries ?? {},
+						[event.briefing],
+						entry.bots,
+					);
+					const shouldInc =
+						event.briefing.tier !== "silent_log" &&
+						event.briefing.readAt === null &&
+						!markBgUnreadSeen(hostKey, `briefing:${event.briefing.id}`);
+					const nextUnread = shouldInc
+						? { ...(entry.unreadCounts ?? {}), [key]: (entry.unreadCounts?.[key] ?? 0) + 1 }
+						: entry.unreadCounts;
+					nextEntry = {
+						...entry,
+						targetSummaries: nextSummaries,
+						...(nextUnread !== entry.unreadCounts ? { unreadCounts: nextUnread } : {}),
+					};
+					break;
+				}
+				default:
+					return {};
+			}
+
+			if (!nextEntry) return {};
+			if (event.type !== "bootstrap" && typeof eventSeq === "number" && Number.isFinite(eventSeq)) {
+				const prevSeq = nextEntry.latestSeq ?? 0;
+				if (eventSeq > prevSeq) {
+					nextEntry = { ...nextEntry, latestSeq: eventSeq };
+				}
+			}
+			return {
+				hostRostersByKey: {
+					...state.hostRostersByKey,
+					[hostKey]: nextEntry,
+				},
+				...(nextCrossCalls ? { crossCallLinks: nextCrossCalls } : {}),
+			};
+		});
+
+		if (terminalBotToFade) {
+			const { botId, endedAt } = terminalBotToFade;
+			const lingeringLinks = get().crossCallLinks.filter(
+				l =>
+					l.state === "active" &&
+					(!l.groupId || l.id.startsWith("toolcall:")) &&
+					l.fromHostKey === hostKey &&
+					l.fromBotId === botId,
+			);
+			if (lingeringLinks.length > 0) {
+				const lingeringIds = new Set(lingeringLinks.map(l => l.id));
+				set(state => ({
+					crossCallLinks: state.crossCallLinks.map(l =>
+						lingeringIds.has(l.id) ? { ...l, state: "fading", endedAt } : l,
+					),
+				}));
+				for (const link of lingeringLinks) {
+					clearCrossCallTimers(link.id);
+					const timer = setTimeout(() => {
+						clearCrossCallTimers(link.id);
+						set(state => ({
+							crossCallLinks: state.crossCallLinks.filter(l => l.id !== link.id),
+						}));
+					}, CROSS_CALL_FADE_MS);
+					crossCallFadeTimers.set(link.id, timer);
+				}
+			}
+		}
+	};
+
+	const clearCrossCallLinksForHost = (targetHostKey: string) => {
+		set(state => {
+			const nextCrossCalls = state.crossCallLinks.filter(link => {
+				const drop = link.fromHostKey === targetHostKey || link.toHostKey === targetHostKey;
+				if (drop) clearCrossCallTimers(link.id);
+				return !drop;
+			});
+			return nextCrossCalls.length !== state.crossCallLinks.length ? { crossCallLinks: nextCrossCalls } : {};
+		});
+	};
+
+	const connectBackgroundObserver = async (handle: BackgroundObserverHandle): Promise<void> => {
+		const isStillValid = () =>
+			!handle.closed &&
+			backgroundObserversActive &&
+			handle.generation === backgroundObserverGeneration &&
+			backgroundObservers.get(handle.hostKey) === handle &&
+			resolveActiveHostKey(get()) !== handle.hostKey;
+
+		if (!isStillValid() || typeof WebSocket === "undefined") return;
+		if (!handle.token) {
+			closeBackgroundObserver(handle.hostKey);
+			return;
+		}
+
+		let settled = false;
+		const scheduleBgReconnect = () => {
+			if (settled) return;
+			settled = true;
+			clearBackgroundWatchdog(handle);
+			if (!isStillValid()) {
+				if (backgroundObservers.get(handle.hostKey) === handle) {
+					closeBackgroundObserver(handle.hostKey);
+				}
+				return;
+			}
+			if (handle.attempts >= BG_OBSERVER_MAX_RECONNECT_ATTEMPTS) {
+				closeBackgroundObserver(handle.hostKey);
+				clearCrossCallLinksForHost(handle.hostKey);
+				set(state => {
+					const prev = state.hostRostersByKey[handle.hostKey];
+					if (!prev || resolveActiveHostKey(state) === handle.hostKey) return {};
+					return {
+						hostRostersByKey: {
+							...state.hostRostersByKey,
+							[handle.hostKey]: {
+								...prev,
+								status: "offline",
+								latencyMs: null,
+							},
+						},
+					};
+				});
+				return;
+			}
+			const delay = BG_OBSERVER_BACKOFF_MS[Math.min(handle.attempts, BG_OBSERVER_BACKOFF_MS.length - 1)] ?? 30_000;
+			handle.attempts += 1;
+			handle.reconnectTimer = setTimeout(() => {
+				handle.reconnectTimer = null;
+				void connectBackgroundObserver(handle);
+			}, delay);
+		};
+
+		const armBgWatchdog = (ws: WebSocket) => {
+			clearBackgroundWatchdog(handle);
+			handle.watchdogTimer = setTimeout(() => {
+				handle.watchdogTimer = null;
+				if (!isStillValid() || handle.ws !== ws) return;
+				handle.ws = null;
+				try {
+					ws.close();
+				} catch {
+					// ignore close error
+				}
+				scheduleBgReconnect();
+			}, BG_OBSERVER_WATCHDOG_MS);
+		};
+
+		const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+		handle.abortController = controller;
+		try {
+			const probed = await probeEventTicket([handle.baseUrl], handle.token, controller?.signal, 8_000, 5_000);
+			if (handle.abortController === controller) {
+				handle.abortController = null;
+			}
+			if (!isStillValid()) return;
+			const wsUrl = new URL(`${probed.baseUrl}/api/events`);
+			wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
+			wsUrl.searchParams.set("ticket", probed.ticket);
+			if (handle.afterSeq > 0) {
+				wsUrl.searchParams.set("afterSeq", String(handle.afterSeq));
+			}
+			const ws = new WebSocket(wsUrl);
+			handle.ws = ws;
+			ws.addEventListener("open", () => {
+				if (!isStillValid() || handle.ws !== ws) {
+					try {
+						ws.close();
+					} catch {
+						// ignore close error
+					}
+					return;
+				}
+				handle.attempts = 0;
+				armBgWatchdog(ws);
+			});
+			ws.addEventListener("message", event => {
+				if (handle.closed || handle.ws !== ws) return;
+				if (resolveActiveHostKey(get()) === handle.hostKey) {
+					closeBackgroundObserver(handle.hostKey);
+					return;
+				}
+				armBgWatchdog(ws);
+				try {
+					const payload = JSON.parse(String(event.data)) as
+						| (BackgroundHostEvent & { seq?: number })
+						| { type: "ping"; ts?: number }
+						| { type: "resync_required"; latestSeq?: number };
+					if (!payload || payload.type === "ping") return;
+					if (payload.type === "resync_required") {
+						const nextSeq =
+							typeof payload.latestSeq === "number" && Number.isFinite(payload.latestSeq)
+								? payload.latestSeq
+								: 0;
+						handle.afterSeq = nextSeq;
+						set(state => {
+							const prev = state.hostRostersByKey[handle.hostKey];
+							const nextCrossCalls = state.crossCallLinks.filter(link => {
+								const drop = link.fromHostKey === handle.hostKey || link.toHostKey === handle.hostKey;
+								if (drop) clearCrossCallTimers(link.id);
+								return !drop;
+							});
+							const crossCallsChanged = nextCrossCalls.length !== state.crossCallLinks.length;
+							const latestSeqChanged = Boolean(prev && prev.latestSeq !== nextSeq);
+							if (!crossCallsChanged && !latestSeqChanged) return {};
+							return {
+								...(crossCallsChanged ? { crossCallLinks: nextCrossCalls } : {}),
+								...(latestSeqChanged && prev
+									? {
+											hostRostersByKey: {
+												...state.hostRostersByKey,
+												[handle.hostKey]: { ...prev, latestSeq: nextSeq },
+											},
+										}
+									: {}),
+							};
+						});
+						void get()
+							.loadAllHostRosters({ hostKey: handle.hostKey })
+							.catch(() => undefined);
+						return;
+					}
+					let frameSeq: number | undefined;
+					if (typeof payload.seq === "number" && Number.isFinite(payload.seq)) {
+						if (payload.seq <= handle.afterSeq) return;
+						handle.afterSeq = payload.seq;
+						frameSeq = payload.seq;
+					}
+					applyBackgroundHostEvent(handle.hostKey, payload, frameSeq);
+				} catch {
+					// ignore malformed background frame
+				}
+			});
+			ws.addEventListener("error", () => {
+				clearBackgroundWatchdog(handle);
+				if (handle.ws === ws) {
+					handle.ws = null;
+					try {
+						ws.close();
+					} catch {
+						// ignore close error
+					}
+				}
+				scheduleBgReconnect();
+			});
+			ws.addEventListener("close", () => {
+				clearBackgroundWatchdog(handle);
+				if (handle.ws === ws) {
+					handle.ws = null;
+				}
+				scheduleBgReconnect();
+			});
+		} catch (error) {
+			if (handle.abortController === controller) {
+				handle.abortController = null;
+			}
+			const apiErr = error as BotApiError | undefined;
+			if (apiErr?.status === 401 || apiErr?.status === 403) {
+				backgroundHostTokens.delete(handle.hostKey);
+				closeBackgroundObserver(handle.hostKey);
+				clearCrossCallLinksForHost(handle.hostKey);
+				const authErrMsg = error instanceof Error ? error.message : `HTTP ${apiErr.status}`;
+				set(state => {
+					const prev = state.hostRostersByKey[handle.hostKey];
+					if (!prev || resolveActiveHostKey(state) === handle.hostKey) return {};
+					return {
+						hostRostersByKey: {
+							...state.hostRostersByKey,
+							[handle.hostKey]: {
+								...prev,
+								status: "needs-repair",
+								latencyMs: null,
+								error: authErrMsg,
+							},
+						},
+					};
+				});
+				return;
+			}
+			scheduleBgReconnect();
+		}
+	};
+
+	const startBackgroundObserver = async (handle: BackgroundObserverHandle): Promise<void> => {
+		if (!handle.token) {
+			let resolvedToken: string | null = null;
+			if (handle.hostKey === "local-docker") {
+				const cred = await readSecureConnection().catch(() => null);
+				if (cred?.isLocalDocker && cred.token) resolvedToken = cred.token;
+			} else if (handle.hostKey.startsWith("remote:")) {
+				const savedId = handle.hostKey.slice("remote:".length);
+				const credStore = typeof window !== "undefined" ? window.omp?.botHost : undefined;
+				const selected = await credStore?.selectSavedHost?.(savedId, { commit: false }).catch(() => null);
+				if (selected?.token) resolvedToken = selected.token;
+			}
+			if (
+				handle.closed ||
+				!backgroundObserversActive ||
+				handle.generation !== backgroundObserverGeneration ||
+				backgroundObservers.get(handle.hostKey) !== handle ||
+				resolveActiveHostKey(get()) === handle.hostKey
+			) {
+				return;
+			}
+			if (!resolvedToken) {
+				closeBackgroundObserver(handle.hostKey);
+				return;
+			}
+			handle.token = resolvedToken;
+			backgroundHostTokens.set(handle.hostKey, resolvedToken);
+		}
+		await connectBackgroundObserver(handle);
 	};
 
 	const initLocalMode = async () => {
@@ -3764,11 +5321,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			window.cancelAnimationFrame(deltaRafId);
 		}
 		deltaRafId = null;
-		if (pendingDmDeltas.size === 0 && pendingGroupDeltas.size === 0) return;
+		if (pendingDmDeltas.size === 0 && pendingGroupDeltas.size === 0 && pendingThreadDeltas.size === 0) return;
 		const dmBatch = [...pendingDmDeltas.entries()];
 		const groupBatch = [...pendingGroupDeltas.entries()];
+		const threadBatch = [...pendingThreadDeltas.entries()];
 		pendingDmDeltas.clear();
 		pendingGroupDeltas.clear();
+		pendingThreadDeltas.clear();
 		set(state => {
 			let nextStreaming = state.streaming;
 			if (dmBatch.length > 0) {
@@ -3788,9 +5347,19 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					nextGroupStreaming[groupId] = existing;
 				}
 			}
+			let nextStreamingByThread = state.streamingByThread;
+			if (threadBatch.length > 0) {
+				nextStreamingByThread = { ...state.streamingByThread };
+				for (const [tid, entry] of threadBatch) {
+					nextStreamingByThread[tid] = entry.replace
+						? entry.delta
+						: `${nextStreamingByThread[tid] ?? ""}${entry.delta}`;
+				}
+			}
 			return {
 				...(dmBatch.length > 0 ? { streaming: nextStreaming } : {}),
 				...(groupBatch.length > 0 ? { groupStreaming: nextGroupStreaming } : {}),
+				...(threadBatch.length > 0 ? { streamingByThread: nextStreamingByThread } : {}),
 			};
 		});
 	};
@@ -4189,6 +5758,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				break;
 			}
 			case "thread.deleted": {
+				pendingThreadDeltas.delete(event.threadId);
 				set(state => {
 					const existing = state.threadsByBot[event.botId] ?? [];
 					const nextThreadMsgs = { ...state.threadMessages };
@@ -4321,6 +5891,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						delete nextThreadMsgs[tid];
 						delete nextThreadLoaded[tid];
 						delete nextThreadStreaming[tid];
+						pendingThreadDeltas.delete(tid);
 					}
 					const removedRunIds = new Set(state.runs.filter(r => r.botId === event.botId).map(r => r.id));
 					const nextToolSteps: Record<string, BotToolStep[]> = {};
@@ -4376,12 +5947,19 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						streamingByThread: nextThreadStreaming,
 						toolSteps: nextToolSteps,
 						runs: state.runs.filter(r => r.botId !== event.botId),
-						delegations: state.delegations.filter(d => d.fromBotId !== event.botId && d.toBotId !== event.botId),
-						crossCallLinks: state.crossCallLinks.filter(link => {
-							const remove = link.fromBotId === event.botId || link.toBotId === event.botId;
-							if (remove) clearCrossCallTimers(link.id);
-							return !remove;
-						}),
+						delegations: state.delegations.filter(
+							d => d.fromBotId !== event.botId && (d.toBotId !== event.botId || isDelegationSettled(d.state)),
+						),
+						crossCallLinks: (() => {
+							const activeKey = resolveActiveHostKey(state);
+							return state.crossCallLinks.filter(link => {
+								const remove =
+									(link.fromHostKey === activeKey && link.fromBotId === event.botId) ||
+									(link.toHostKey === activeKey && link.toBotId === event.botId);
+								if (remove) clearCrossCallTimers(link.id);
+								return !remove;
+							});
+						})(),
 						groups: state.groups.map(g => {
 							if (!g.memberIds.includes(event.botId)) return g;
 							const memberIds = g.memberIds.filter(id => id !== event.botId);
@@ -4484,6 +6062,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						const nextThreadStreaming = { ...state.streamingByThread };
 						if (event.message.role === "assistant" && !isSilentMsg && !otherThreadRunning) {
 							delete nextThreadStreaming[tid];
+							pendingThreadDeltas.delete(tid);
 						}
 						return {
 							threadMessages: { ...state.threadMessages, [tid]: nextList },
@@ -4540,7 +6119,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					}
 					const msgRun = event.message.runId ? state.runs.find(r => r.id === event.message.runId) : undefined;
 					const isSilentMsg = Boolean(msgRun && isSilentBackgroundBotRun(msgRun, state.routines));
-					const isInternalHandoff = event.message.source === "handoff" && !event.message.senderBotId;
+					const isInternalHandoff =
+						event.message.source === "handoff" && event.message.workRef !== null && !event.message.senderBotId;
 					const isSyntheticNoRun = event.message.runId === null;
 					const otherForegroundDmRunning = state.runs.some(
 						r =>
@@ -4712,12 +6292,16 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			case "message.delta": {
 				if (event.threadId) {
 					const tid = event.threadId;
-					set(state => ({
-						streamingByThread: {
-							...state.streamingByThread,
-							[tid]: event.replace ? event.delta : `${state.streamingByThread[tid] ?? ""}${event.delta}`,
-						},
-					}));
+					if (event.replace) {
+						pendingThreadDeltas.set(tid, { delta: event.delta, replace: true });
+					} else {
+						const prev = pendingThreadDeltas.get(tid);
+						pendingThreadDeltas.set(tid, {
+							delta: `${prev?.delta ?? ""}${event.delta}`,
+							replace: prev?.replace ?? false,
+						});
+					}
+					scheduleDeltaFlush();
 					break;
 				}
 				const st = get();
@@ -4785,6 +6369,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							const grp = pendingGroupDeltas.get(event.groupId);
 							grp?.delete(event.botId);
 							if (grp && grp.size === 0) pendingGroupDeltas.delete(event.groupId);
+						} else if (stepRun?.threadId) {
+							pendingThreadDeltas.delete(stepRun.threadId);
 						} else {
 							pendingDmDeltas.delete(event.botId);
 						}
@@ -5063,7 +6649,11 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						if (removedAny) nextToolSteps = pruned;
 					}
 					const isSilentFailureRun = isSilentBackgroundFailureRun(event.run, state.routines);
-					if (event.run.state === "succeeded" && !isSilentFailureRun && runTargetKey in state.failedAttention) {
+					if (
+						((event.run.state === "succeeded" && !isSilentFailureRun) ||
+							((event.run.state === "running" || event.run.state === "queued") && !isSilentBgRun)) &&
+						runTargetKey in state.failedAttention
+					) {
 						nextFailedAttention = { ...state.failedAttention };
 						delete nextFailedAttention[runTargetKey];
 					} else if (event.run.state === "failed" && prevRun?.state !== "failed" && !isSilentFailureRun) {
@@ -5079,6 +6669,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						event.run.retryAttempt > 0;
 					if (runThreadId) {
 						if ((isTerminal && !isSilentBgRun && !hasActiveRunForThread) || isRetrying) {
+							pendingThreadDeltas.delete(runThreadId);
 							if (runThreadId in state.streamingByThread) {
 								nextStreamingByThread = { ...state.streamingByThread };
 								delete nextStreamingByThread[runThreadId];
@@ -5429,143 +7020,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				break;
 			}
 			case "companion.call": {
-				const stNow = get();
-				let fromHostKey = event.fromHostKey?.trim() || "";
-				if (!fromHostKey && event.fromRemoteUrl?.trim()) {
-					const normRemoteUrl =
-						normalizeCompanionRemoteUrlForMatch(event.fromRemoteUrl) ?? event.fromRemoteUrl.trim();
-					if (isLocalDockerHostUrl(normRemoteUrl)) {
-						fromHostKey = "local-docker";
-					} else {
-						const matchedRemote = findMatchingSavedRemoteHost(stNow.savedRemoteHosts, normRemoteUrl);
-						fromHostKey = matchedRemote
-							? `remote:${matchedRemote.id}`
-							: `remote:${normalizeHostUrl(normRemoteUrl)}`;
-					}
-				}
-				if (!fromHostKey) {
-					fromHostKey = resolveActiveHostKey(stNow);
-				}
-				const toHostKey = event.toHostKey?.trim() || "local";
-				const isIncomingEvent = event.callId.startsWith("incoming:");
-				const bareInvokeKey = isIncomingEvent ? event.callId.slice("incoming:".length) : event.callId;
-				const incomingAliasId = isIncomingEvent ? event.callId : `incoming:${event.callId}`;
-				const existingBareLink = isIncomingEvent
-					? stNow.crossCallLinks.find(l => l.id === bareInvokeKey)
-					: undefined;
-				if (isIncomingEvent && existingBareLink) {
-					// Authoritative remote companion.call already exists; enrich any missing target fields on start.
-					if (
-						event.phase === "start" &&
-						((!existingBareLink.toBotId && event.toBotId) ||
-							(!existingBareLink.toBotName && event.toBotName) ||
-							(!existingBareLink.fromBotName && event.fromBotName))
-					) {
-						set(state => ({
-							crossCallLinks: state.crossCallLinks.map(l =>
-								l.id === bareInvokeKey
-									? {
-											...l,
-											toBotId: l.toBotId ?? event.toBotId ?? null,
-											toBotName: l.toBotName ?? event.toBotName ?? null,
-											fromBotName: l.fromBotName ?? event.fromBotName ?? null,
-										}
-									: l,
-							),
-						}));
-					}
-					break;
-				}
-				clearCrossCallTimers(event.callId);
-				if (event.phase === "start") {
-					const existingIncomingAlias = !isIncomingEvent
-						? stNow.crossCallLinks.find(l => l.id === incomingAliasId)
-						: undefined;
-					const callerBot = stNow.bots.find(b => b.id === event.fromBotId);
-					const resolvedToBotId = event.toBotId ?? existingIncomingAlias?.toBotId ?? null;
-					const resolvedToBotName = event.toBotName ?? existingIncomingAlias?.toBotName ?? null;
-					const normTo = normalizePulseBotName(resolvedToBotName);
-					const targetPool =
-						toHostKey === resolveActiveHostKey(stNow)
-							? stNow.bots
-							: (stNow.hostRostersByKey[toHostKey]?.bots ?? []);
-					const eventTargetIsMain = Boolean(
-						resolvedToBotId && targetPool.some(b => b.id === resolvedToBotId && b.isMain),
-					);
-					const nextLink: BotCrossCallLink = {
-						id: event.callId,
-						fromHostKey,
-						fromBotId: event.fromBotId,
-						fromBotName: event.fromBotName ?? callerBot?.name ?? existingIncomingAlias?.fromBotName ?? null,
-						toHostKey,
-						toBotId: resolvedToBotId,
-						toBotName: resolvedToBotName,
-						groupId: event.groupId ?? existingIncomingAlias?.groupId ?? null,
-						label: event.label ?? existingIncomingAlias?.label ?? null,
-						crossMachine: fromHostKey !== toHostKey,
-						state: "active",
-						startedAt: event.at || Date.now(),
-					};
-					set(state => ({
-						crossCallLinks: [
-							...state.crossCallLinks.filter(l => {
-								if (l.id === event.callId) return false;
-								if (!isIncomingEvent && l.id === incomingAliasId) {
-									clearCrossCallTimers(l.id);
-									return false;
-								}
-								if (
-									l.id.startsWith("toolcall:") &&
-									l.fromHostKey === fromHostKey &&
-									l.fromBotId === event.fromBotId &&
-									l.toHostKey === toHostKey
-								) {
-									const lNorm = normalizePulseBotName(l.toBotName);
-									const matchesUuid = Boolean(resolvedToBotId && l.toBotName?.trim() === resolvedToBotId);
-									if (
-										matchesUuid ||
-										lNorm === normTo ||
-										(eventTargetIsMain && (lNorm === "chief" || lNorm === "main"))
-									) {
-										clearCrossCallTimers(l.id);
-										return false;
-									}
-								}
-								return true;
-							}),
-							nextLink,
-						],
-					}));
-					const safetyTimer = setTimeout(() => {
-						clearCrossCallTimers(event.callId);
-						set(state => ({
-							crossCallLinks: state.crossCallLinks.filter(l => l.id !== event.callId),
-						}));
-					}, CROSS_CALL_MAX_ACTIVE_MS);
-					crossCallSafetyTimers.set(event.callId, safetyTimer);
-				} else {
-					const matchedLinkId = stNow.crossCallLinks.some(l => l.id === event.callId)
-						? event.callId
-						: !isIncomingEvent && stNow.crossCallLinks.some(l => l.id === incomingAliasId)
-							? incomingAliasId
-							: null;
-					if (matchedLinkId) {
-						clearCrossCallTimers(matchedLinkId);
-						const endedAt = event.at || Date.now();
-						set(state => ({
-							crossCallLinks: state.crossCallLinks.map(l =>
-								l.id === matchedLinkId ? { ...l, state: "fading", endedAt } : l,
-							),
-						}));
-						const timer = setTimeout(() => {
-							clearCrossCallTimers(matchedLinkId);
-							set(state => ({
-								crossCallLinks: state.crossCallLinks.filter(l => l.id !== matchedLinkId),
-							}));
-						}, CROSS_CALL_FADE_MS);
-						crossCallFadeTimers.set(matchedLinkId, timer);
-					}
-				}
+				applyCompanionCallEvent(event, resolveActiveHostKey(get()));
 				break;
 			}
 			case "audit.created": {
@@ -5643,8 +7098,12 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const nextGroupStreaming = { ...state.groupStreaming };
 					delete nextGroupStreaming[event.groupId];
 					pendingGroupDeltas.delete(event.groupId);
+					const activeKeyForGroupDel = resolveActiveHostKey(state);
 					const nextCrossCallLinks = state.crossCallLinks.filter(link => {
-						if (link.groupId === event.groupId) {
+						if (
+							(link.fromHostKey === activeKeyForGroupDel || link.toHostKey === activeKeyForGroupDel) &&
+							link.groupId === event.groupId
+						) {
 							clearCrossCallTimers(link.id);
 							return false;
 						}
@@ -6332,6 +7791,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		remoteDeployProgress: null,
 		remoteUpgradingHostId: null,
 		switchingHostId: null,
+		switchingToHostKey: null,
 		migratingToRemote: false,
 		lastMigrationResult: null,
 		briefings: [],
@@ -6504,23 +7964,48 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 								const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
 								const timer = setTimeout(() => controller?.abort(), 5_500);
 								try {
-									const [healthRes, botsRes, groupsRes] = await Promise.all([
+									const [healthRes, bootstrapRes] = await Promise.all([
 										fetch(`${dockerBaseUrl}/health`, { signal: controller?.signal }).catch(() => null),
 										headers
-											? fetch(`${dockerBaseUrl}/api/bots`, { headers, signal: controller?.signal }).catch(
-													() => null,
-												)
-											: Promise.resolve(null),
-										headers
-											? fetch(`${dockerBaseUrl}/api/groups`, { headers, signal: controller?.signal }).catch(
-													() => null,
-												)
+											? fetch(`${dockerBaseUrl}/api/bootstrap`, {
+													headers,
+													signal: controller?.signal,
+												}).catch(() => null)
 											: Promise.resolve(null),
 									]);
+									const rawBootstrap = bootstrapRes?.ok
+										? ((await bootstrapRes.json().catch(() => null)) as unknown)
+										: null;
+									const bootstrapSnap =
+										isPlainRecord(rawBootstrap) && Array.isArray(rawBootstrap.bots)
+											? (rawBootstrap as unknown as BotBootstrapSnapshot)
+											: null;
+									let botsRes: Response | null = null;
+									let groupsRes: Response | null = null;
+									if (!bootstrapSnap && headers && (healthRes !== null || bootstrapRes !== null)) {
+										[botsRes, groupsRes] = await Promise.all([
+											fetch(`${dockerBaseUrl}/api/bots`, { headers, signal: controller?.signal }).catch(
+												() => null,
+											),
+											fetch(`${dockerBaseUrl}/api/groups`, { headers, signal: controller?.signal }).catch(
+												() => null,
+											),
+										]);
+									}
 									clearTimeout(timer);
 									if (hostRosterReqSeqByKey.get("local-docker") !== dockerSeq) return;
 									if (resolveActiveHostKey(get()) === "local-docker") return;
-									if (healthRes?.ok || botsRes?.ok) {
+									const dockerAuthFailed =
+										bootstrapRes?.status === 401 ||
+										bootstrapRes?.status === 403 ||
+										botsRes?.status === 401 ||
+										botsRes?.status === 403;
+									const dockerAuthOk = Boolean(bootstrapSnap || botsRes?.ok);
+									if (dockerAuthFailed || !dockerCred?.token) {
+										backgroundHostTokens.delete("local-docker");
+										if (dockerAuthFailed) closeBackgroundObserver("local-docker");
+									}
+									if (healthRes?.ok || bootstrapSnap || botsRes?.ok) {
 										const latencyMs = Math.max(1, Date.now() - startedAt);
 										const healthJson = healthRes?.ok
 											? ((await healthRes.json().catch(() => null)) as {
@@ -6532,40 +8017,96 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 													pendingAttentionCount?: number;
 												} | null)
 											: null;
-										const botsJson = botsRes?.ok
-											? ((await botsRes.json().catch(() => null)) as { bots?: BotProfile[] } | null)
-											: null;
-										const groupsJson = groupsRes?.ok
-											? ((await groupsRes.json().catch(() => null)) as { groups?: BotGroup[] } | null)
-											: null;
+										const botsJson =
+											!bootstrapSnap && botsRes?.ok
+												? ((await botsRes.json().catch(() => null)) as { bots?: BotProfile[] } | null)
+												: null;
+										const groupsJson =
+											!bootstrapSnap && groupsRes?.ok
+												? ((await groupsRes.json().catch(() => null)) as { groups?: BotGroup[] } | null)
+												: null;
+										if (dockerCred?.token && dockerAuthOk && !dockerAuthFailed) {
+											backgroundHostTokens.set("local-docker", dockerCred.token);
+										}
 										const capabilities = Array.isArray(healthJson?.capabilities)
 											? healthJson.capabilities
-											: [];
+											: Array.isArray(bootstrapSnap?.capabilities)
+												? bootstrapSnap.capabilities
+												: [];
 										set(state => {
 											const prev = state.hostRostersByKey["local-docker"];
+											const liveFields = bootstrapSnap
+												? extractLiveRosterFieldsFromBootstrap(bootstrapSnap, prev)
+												: null;
+											const dockerBots = bootstrapSnap
+												? bootstrapSnap.bots
+												: Array.isArray(botsJson?.bots)
+													? botsJson.bots
+													: (prev?.bots ?? []);
+											const activeKeyNow = resolveActiveHostKey(state);
+											const hydratedCrossCalls = bootstrapSnap?.activeCompanionCalls?.length
+												? hydrateActiveCompanionCalls(
+														state.crossCallLinks,
+														bootstrapSnap.activeCompanionCalls,
+														"local-docker",
+														state.savedRemoteHosts,
+														hk =>
+															hk === "local-docker"
+																? dockerBots
+																: hk === activeKeyNow
+																	? state.bots
+																	: (state.hostRostersByKey[hk]?.bots ?? []),
+													)
+												: state.crossCallLinks;
 											return {
+												...(hydratedCrossCalls !== state.crossCallLinks
+													? { crossCallLinks: hydratedCrossCalls }
+													: {}),
 												hostRostersByKey: {
 													...state.hostRostersByKey,
 													"local-docker": {
+														...(prev ?? {}),
 														hostKey: "local-docker",
-														status: "online",
-														latencyMs,
-														appVersion: healthJson?.appVersion ?? prev?.appVersion ?? null,
-														gitCommit: healthJson?.gitCommit ?? prev?.gitCommit ?? null,
-														hostVersion: healthJson?.hostVersion ?? prev?.hostVersion ?? null,
-														backend: healthJson?.hostBackend ?? prev?.backend ?? "docker",
+														status: dockerAuthFailed ? "needs-repair" : "online",
+														latencyMs: dockerAuthFailed ? null : latencyMs,
+														appVersion:
+															healthJson?.appVersion ??
+															bootstrapSnap?.appVersion ??
+															prev?.appVersion ??
+															null,
+														gitCommit:
+															healthJson?.gitCommit ??
+															bootstrapSnap?.gitCommit ??
+															prev?.gitCommit ??
+															null,
+														hostVersion:
+															healthJson?.hostVersion ??
+															bootstrapSnap?.hostVersion ??
+															prev?.hostVersion ??
+															null,
+														backend:
+															healthJson?.hostBackend ??
+															bootstrapSnap?.hostBackend ??
+															prev?.backend ??
+															"docker",
 														capabilities:
 															capabilities.length > 0 ? capabilities : (prev?.capabilities ?? []),
 														canSelfUpgrade:
 															capabilities.includes("host-upgrade") || Boolean(prev?.canSelfUpgrade),
-														bots: Array.isArray(botsJson?.bots) ? botsJson.bots : (prev?.bots ?? []),
-														groups: Array.isArray(groupsJson?.groups)
-															? groupsJson.groups
-															: (prev?.groups ?? []),
+														bots: dockerBots,
+														groups: bootstrapSnap
+															? (bootstrapSnap.groups ?? [])
+															: Array.isArray(groupsJson?.groups)
+																? groupsJson.groups
+																: (prev?.groups ?? []),
+														...(liveFields ?? {}),
 														pendingAttentionCount:
-															typeof healthJson?.pendingAttentionCount === "number"
-																? healthJson.pendingAttentionCount
-																: prev?.pendingAttentionCount,
+															liveFields && Array.isArray(bootstrapSnap?.approvals)
+																? liveFields.pendingAttentionCount
+																: typeof healthJson?.pendingAttentionCount === "number"
+																	? healthJson.pendingAttentionCount
+																	: prev?.pendingAttentionCount,
+														resolvedBaseUrl: dockerBaseUrl,
 														loadedAt: Date.now(),
 														error: null,
 													},
@@ -6618,33 +8159,51 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							const snap = await localBridge.bootstrap();
 							if (hostRosterReqSeqByKey.get("local") !== localSeq) return;
 							if (resolveActiveHostKey(get()) === "local") return;
-							set(state => ({
-								hostRostersByKey: {
-									...state.hostRostersByKey,
-									local: {
-										hostKey: "local",
-										status: "online",
-										latencyMs: 0,
-										appVersion: BOT_HOST_APP_VERSION,
-										gitCommit: null,
-										hostVersion: "2",
-										backend: "local",
-										capabilities: [...ALL_LOCAL_HOST_CAPABILITIES],
-										canSelfUpgrade: false,
-										bots: snap.bots ?? [],
-										groups: snap.groups ?? [],
-										pendingAttentionCount: countPendingAttentionFromCollections({
-											approvals: snap.approvals,
-											deferredApprovals: snap.deferredApprovals,
-											humanRequests: snap.humanRequests,
-											routineProposals: snap.routineProposals,
-											delegations: snap.delegations,
-										}),
-										loadedAt: Date.now(),
-										error: null,
+							set(state => {
+								const prev = state.hostRostersByKey.local;
+								const liveFields = extractLiveRosterFieldsFromBootstrap(snap, prev);
+								const localBots = snap.bots ?? [];
+								const activeKeyNow = resolveActiveHostKey(state);
+								const hydratedCrossCalls = snap.activeCompanionCalls?.length
+									? hydrateActiveCompanionCalls(
+											state.crossCallLinks,
+											snap.activeCompanionCalls,
+											"local",
+											state.savedRemoteHosts,
+											hk =>
+												hk === "local"
+													? localBots
+													: hk === activeKeyNow
+														? state.bots
+														: (state.hostRostersByKey[hk]?.bots ?? []),
+										)
+									: state.crossCallLinks;
+								return {
+									...(hydratedCrossCalls !== state.crossCallLinks
+										? { crossCallLinks: hydratedCrossCalls }
+										: {}),
+									hostRostersByKey: {
+										...state.hostRostersByKey,
+										local: {
+											hostKey: "local",
+											status: "online",
+											latencyMs: 0,
+											appVersion: BOT_HOST_APP_VERSION,
+											gitCommit: null,
+											hostVersion: "2",
+											backend: "local",
+											capabilities: [...ALL_LOCAL_HOST_CAPABILITIES],
+											canSelfUpgrade: false,
+											bots: localBots,
+											groups: snap.groups ?? [],
+											...liveFields,
+											resolvedBaseUrl: null,
+											loadedAt: Date.now(),
+											error: null,
+										},
 									},
-								},
-							}));
+								};
+							});
 						} catch (err) {
 							if (hostRosterReqSeqByKey.get("local") !== localSeq) return;
 							if (resolveActiveHostKey(get()) === "local") return;
@@ -6718,6 +8277,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					(async () => {
 						if (saved.needsRepair || !credStore?.selectSavedHost) {
 							if (!isStillValidTarget()) return;
+							if (saved.needsRepair) {
+								backgroundHostTokens.delete(key);
+								closeBackgroundObserver(key);
+							}
 							set(state => ({
 								hostRostersByKey: {
 									...state.hostRostersByKey,
@@ -6745,6 +8308,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						const selected = await credStore.selectSavedHost(saved.id, { commit: false }).catch(() => null);
 						if (!isStillValidTarget()) return;
 						if (!selected?.token) {
+							backgroundHostTokens.delete(key);
+							closeBackgroundObserver(key);
 							set(state => ({
 								hostRostersByKey: {
 									...state.hostRostersByKey,
@@ -6782,9 +8347,11 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							pendingAttentionCount?: number;
 						}
 						let resolvedHealth: PassiveHealthPayload | null = null;
+						let resolvedBootstrap: BotBootstrapSnapshot | null = null;
 						let resolvedBots: BotProfile[] | null = null;
 						let resolvedGroups: BotGroup[] | null = null;
 						let resolvedLatency: number | null = null;
+						let resolvedBaseUrl: string | null = null;
 						let authFailed = false;
 						let isOnline = false;
 						let lastError: string | null = null;
@@ -6795,44 +8362,79 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
 							const timer = setTimeout(() => controller?.abort(), 5_500);
 							try {
-								const [healthRes, botsRes, groupsRes] = await Promise.all([
+								const [healthRes, bootstrapRes] = await Promise.all([
 									fetch(`${candidateUrl}/health`, { signal: controller?.signal }).catch(err => {
 										lastError = err instanceof Error ? err.message : String(err);
 										return null;
 									}),
-									fetch(`${candidateUrl}/api/bots`, { headers, signal: controller?.signal }).catch(err => {
-										lastError = err instanceof Error ? err.message : String(err);
-										return null;
-									}),
-									fetch(`${candidateUrl}/api/groups`, { headers, signal: controller?.signal }).catch(err => {
-										lastError = err instanceof Error ? err.message : String(err);
-										return null;
-									}),
+									fetch(`${candidateUrl}/api/bootstrap`, { headers, signal: controller?.signal }).catch(
+										err => {
+											lastError = err instanceof Error ? err.message : String(err);
+											return null;
+										},
+									),
 								]);
+								if (bootstrapRes?.status === 401 || bootstrapRes?.status === 403) {
+									clearTimeout(timer);
+									authFailed = true;
+									lastError = `HTTP ${bootstrapRes.status}`;
+									break;
+								}
+								const rawBootstrap = bootstrapRes?.ok
+									? ((await bootstrapRes.json().catch(() => null)) as unknown)
+									: null;
+								const bootstrapSnap =
+									isPlainRecord(rawBootstrap) && Array.isArray(rawBootstrap.bots)
+										? (rawBootstrap as unknown as BotBootstrapSnapshot)
+										: null;
+								let botsRes: Response | null = null;
+								let groupsRes: Response | null = null;
+								if (!bootstrapSnap && (healthRes !== null || bootstrapRes !== null)) {
+									[botsRes, groupsRes] = await Promise.all([
+										fetch(`${candidateUrl}/api/bots`, { headers, signal: controller?.signal }).catch(err => {
+											lastError = err instanceof Error ? err.message : String(err);
+											return null;
+										}),
+										fetch(`${candidateUrl}/api/groups`, { headers, signal: controller?.signal }).catch(
+											err => {
+												lastError = err instanceof Error ? err.message : String(err);
+												return null;
+											},
+										),
+									]);
+								}
 								clearTimeout(timer);
 								if (botsRes?.status === 401 || botsRes?.status === 403) {
 									authFailed = true;
 									lastError = `HTTP ${botsRes.status}`;
 									break;
 								}
-								if (healthRes?.ok || botsRes?.ok) {
+								if (healthRes?.ok || bootstrapSnap || botsRes?.ok) {
 									resolvedLatency = Math.max(1, Date.now() - startedAt);
+									resolvedBaseUrl = candidateUrl;
 									resolvedHealth = healthRes?.ok
 										? ((await healthRes.json().catch(() => null)) as PassiveHealthPayload | null)
 										: null;
-									const botsJson = botsRes?.ok
-										? ((await botsRes.json().catch(() => null)) as { bots?: BotProfile[] } | null)
-										: null;
-									const groupsJson = groupsRes?.ok
-										? ((await groupsRes.json().catch(() => null)) as { groups?: BotGroup[] } | null)
-										: null;
-									resolvedBots = Array.isArray(botsJson?.bots) ? botsJson.bots : null;
-									resolvedGroups = Array.isArray(groupsJson?.groups) ? groupsJson.groups : null;
+									if (bootstrapSnap) {
+										resolvedBootstrap = bootstrapSnap;
+										resolvedBots = bootstrapSnap.bots;
+										resolvedGroups = bootstrapSnap.groups ?? [];
+									} else {
+										const botsJson = botsRes?.ok
+											? ((await botsRes.json().catch(() => null)) as { bots?: BotProfile[] } | null)
+											: null;
+										const groupsJson = groupsRes?.ok
+											? ((await groupsRes.json().catch(() => null)) as { groups?: BotGroup[] } | null)
+											: null;
+										resolvedBots = Array.isArray(botsJson?.bots) ? botsJson.bots : null;
+										resolvedGroups = Array.isArray(groupsJson?.groups) ? groupsJson.groups : null;
+									}
 									isOnline = true;
 									lastError = null;
 									break;
 								}
 								if (healthRes) lastError = `HTTP ${healthRes.status}`;
+								else if (bootstrapRes) lastError = `HTTP ${bootstrapRes.status}`;
 								else if (botsRes) lastError = `HTTP ${botsRes.status}`;
 							} catch (err) {
 								clearTimeout(timer);
@@ -6841,29 +8443,83 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						}
 
 						if (!isStillValidTarget()) return;
-						const capabilities = Array.isArray(resolvedHealth?.capabilities) ? resolvedHealth.capabilities : [];
+						if (authFailed || !selected.token) {
+							backgroundHostTokens.delete(key);
+							closeBackgroundObserver(key);
+						} else if (isOnline) {
+							backgroundHostTokens.set(key, selected.token);
+						}
+						const capabilities = Array.isArray(resolvedHealth?.capabilities)
+							? resolvedHealth.capabilities
+							: Array.isArray(resolvedBootstrap?.capabilities)
+								? resolvedBootstrap.capabilities
+								: [];
 						set(state => {
 							const prev = state.hostRostersByKey[key];
+							const liveFields = resolvedBootstrap
+								? extractLiveRosterFieldsFromBootstrap(resolvedBootstrap, prev)
+								: null;
+							const remoteBots = resolvedBots ?? prev?.bots ?? [];
+							const activeKeyNow = resolveActiveHostKey(state);
+							const hydratedCrossCalls = resolvedBootstrap?.activeCompanionCalls?.length
+								? hydrateActiveCompanionCalls(
+										state.crossCallLinks,
+										resolvedBootstrap.activeCompanionCalls,
+										key,
+										state.savedRemoteHosts,
+										hk =>
+											hk === key
+												? remoteBots
+												: hk === activeKeyNow
+													? state.bots
+													: (state.hostRostersByKey[hk]?.bots ?? []),
+									)
+								: state.crossCallLinks;
 							return {
+								...(hydratedCrossCalls !== state.crossCallLinks ? { crossCallLinks: hydratedCrossCalls } : {}),
 								hostRostersByKey: {
 									...state.hostRostersByKey,
 									[key]: {
+										...(prev ?? {}),
 										hostKey: key,
 										status: authFailed ? "needs-repair" : isOnline ? "online" : "offline",
 										latencyMs: isOnline ? resolvedLatency : null,
-										appVersion: resolvedHealth?.appVersion ?? prev?.appVersion ?? saved.appVersion ?? null,
-										gitCommit: resolvedHealth?.gitCommit ?? prev?.gitCommit ?? saved.gitCommit ?? null,
+										appVersion:
+											resolvedHealth?.appVersion ??
+											resolvedBootstrap?.appVersion ??
+											prev?.appVersion ??
+											saved.appVersion ??
+											null,
+										gitCommit:
+											resolvedHealth?.gitCommit ??
+											resolvedBootstrap?.gitCommit ??
+											prev?.gitCommit ??
+											saved.gitCommit ??
+											null,
 										hostVersion:
-											resolvedHealth?.hostVersion ?? prev?.hostVersion ?? saved.hostVersion ?? null,
-										backend: resolvedHealth?.hostBackend ?? prev?.backend ?? saved.backend ?? null,
+											resolvedHealth?.hostVersion ??
+											resolvedBootstrap?.hostVersion ??
+											prev?.hostVersion ??
+											saved.hostVersion ??
+											null,
+										backend:
+											resolvedHealth?.hostBackend ??
+											resolvedBootstrap?.hostBackend ??
+											prev?.backend ??
+											saved.backend ??
+											null,
 										capabilities: capabilities.length > 0 ? capabilities : (prev?.capabilities ?? []),
 										canSelfUpgrade: capabilities.includes("host-upgrade") || Boolean(prev?.canSelfUpgrade),
-										bots: resolvedBots ?? prev?.bots ?? [],
+										bots: remoteBots,
 										groups: resolvedGroups ?? prev?.groups ?? [],
+										...(liveFields ?? {}),
 										pendingAttentionCount:
-											typeof resolvedHealth?.pendingAttentionCount === "number"
-												? resolvedHealth.pendingAttentionCount
-												: prev?.pendingAttentionCount,
+											liveFields && Array.isArray(resolvedBootstrap?.approvals)
+												? liveFields.pendingAttentionCount
+												: typeof resolvedHealth?.pendingAttentionCount === "number"
+													? resolvedHealth.pendingAttentionCount
+													: prev?.pendingAttentionCount,
+										resolvedBaseUrl: isOnline ? resolvedBaseUrl : (prev?.resolvedBaseUrl ?? null),
 										loadedAt: isOnline ? Date.now() : (prev?.loadedAt ?? null),
 										error: isOnline ? null : (lastError ?? prev?.error ?? null),
 									},
@@ -6878,6 +8534,74 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			if (seq === hostRostersLoadSeq) {
 				set({ hostRostersLoading: false });
 			}
+			if (backgroundObserversActive) {
+				get().syncBackgroundHostObservers();
+			}
+		},
+		applyBackgroundHostEvent: (hostKey, event) => {
+			applyBackgroundHostEvent(hostKey, event);
+		},
+		syncBackgroundHostObservers: () => {
+			backgroundObserversActive = true;
+			if (getLocalBotsBridge()) {
+				ensureLocalSubscription();
+			}
+			const state = get();
+			const activeKey = resolveActiveHostKey(state);
+			const desired = new Map<string, { baseUrl: string; afterSeq: number }>();
+
+			for (const [hostKey, entry] of Object.entries(state.hostRostersByKey)) {
+				if (hostKey === activeKey || hostKey === "local") continue;
+				if (entry.status !== "online") continue;
+				const rawUrl = entry.resolvedBaseUrl?.trim();
+				if (!rawUrl) continue;
+				if (hostKey.startsWith("remote:")) {
+					const savedId = hostKey.slice("remote:".length);
+					if (!state.savedRemoteHosts.some(h => h.id === savedId)) continue;
+				}
+				desired.set(hostKey, {
+					baseUrl: normalizeBaseUrl(rawUrl),
+					afterSeq: typeof entry.latestSeq === "number" && Number.isFinite(entry.latestSeq) ? entry.latestSeq : 0,
+				});
+			}
+
+			for (const [hostKey, handle] of [...backgroundObservers.entries()]) {
+				const want = desired.get(hostKey);
+				const cachedToken = backgroundHostTokens.get(hostKey);
+				const tokenChanged = Boolean(cachedToken && handle.token && handle.token !== cachedToken);
+				if (!want || handle.baseUrl !== want.baseUrl || tokenChanged) {
+					closeBackgroundObserver(hostKey);
+				}
+			}
+
+			const gen = backgroundObserverGeneration;
+			for (const [hostKey, want] of desired) {
+				const existing = backgroundObservers.get(hostKey);
+				if (existing) {
+					existing.afterSeq = Math.max(existing.afterSeq, want.afterSeq);
+					continue;
+				}
+				const handle: BackgroundObserverHandle = {
+					hostKey,
+					baseUrl: want.baseUrl,
+					token: backgroundHostTokens.get(hostKey) ?? "",
+					ws: null,
+					afterSeq: want.afterSeq,
+					reconnectTimer: null,
+					watchdogTimer: null,
+					abortController: null,
+					attempts: 0,
+					closed: false,
+					generation: gen,
+				};
+				backgroundObservers.set(hostKey, handle);
+				void startBackgroundObserver(handle);
+			}
+		},
+		stopBackgroundHostObservers: () => {
+			backgroundObserversActive = false;
+			closeAllBackgroundObservers();
+			backgroundHostTokens.clear();
 		},
 		selectHostTarget: async (hostKey, target) => {
 			const reqSeq = ++selectHostTargetSeq;
@@ -6886,16 +8610,31 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			if (stateNow.activeTarget) {
 				lastTargetByHostKey.set(activeKey, stateNow.activeTarget);
 			}
-			// Same host: switch target immediately with zero reconnect delay.
+			// Same host: cancel any in-flight switch to another host and switch target immediately.
 			if (hostKey === activeKey) {
+				pendingHostSelection = null;
+				if (
+					stateNow.switchingToHostKey !== null ||
+					stateNow.switchingHostId !== null ||
+					pendingSwitchAbortController !== null
+				) {
+					get().cancelHostSwitch();
+				}
 				if (target) {
 					get().setActiveTarget(target);
 					lastTargetByHostKey.set(activeKey, target);
 				}
 				return;
 			}
-			// Preserve the outgoing active host's bots/groups in cache only if it was actually hydrated.
+			const intendedTarget = target ?? lastTargetByHostKey.get(hostKey) ?? null;
+			pendingHostSelection = intendedTarget
+				? { hostKey, target: { kind: intendedTarget.kind, id: intendedTarget.id } }
+				: null;
+			// Preserve the outgoing active host's bots/groups & live telemetry in cache only if it was actually hydrated.
 			const outgoingCache = buildActiveHostCacheEntry(stateNow);
+			if (outgoingCache && stateNow.connection && outgoingCache.hostKey !== "local") {
+				backgroundHostTokens.set(outgoingCache.hostKey, stateNow.connection.token);
+			}
 			const seedOutgoingNav =
 				!applyingHistoryNav &&
 				stateNow.navHistory.length === 0 &&
@@ -6911,32 +8650,60 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							navIndex: 0,
 						}
 					: null;
-			if (outgoingCache || seedOutgoingNav) {
-				set(state => ({
-					...(outgoingCache
-						? {
-								hostRostersByKey: {
-									...state.hostRostersByKey,
-									[activeKey]: outgoingCache,
-								},
-							}
-						: {}),
-					...(seedOutgoingNav ?? {}),
-				}));
+			set(state => ({
+				switchingToHostKey: hostKey,
+				...(outgoingCache
+					? {
+							hostRostersByKey: {
+								...state.hostRostersByKey,
+								[activeKey]: outgoingCache,
+							},
+						}
+					: {}),
+				...(seedOutgoingNav ?? {}),
+			}));
+
+			try {
+				if (hostKey === "local") {
+					await get().switchHostMode("local");
+				} else if (hostKey === "local-docker") {
+					await get().switchHostMode("local-docker");
+				} else if (hostKey.startsWith("remote:")) {
+					const savedId = hostKey.slice("remote:".length);
+					await get().connectSavedRemoteHost(savedId);
+				}
+			} catch (err) {
+				if (reqSeq === selectHostTargetSeq && pendingHostSelection?.hostKey === hostKey) {
+					pendingHostSelection = null;
+				}
+				if (reqSeq === selectHostTargetSeq && get().switchingToHostKey === hostKey) {
+					set({ switchingToHostKey: null });
+				}
+				if (backgroundObserversActive) {
+					get().syncBackgroundHostObservers();
+				}
+				throw err;
 			}
 
-			if (hostKey === "local") {
-				await get().switchHostMode("local");
-			} else if (hostKey === "local-docker") {
-				await get().switchHostMode("local-docker");
-			} else if (hostKey.startsWith("remote:")) {
-				const savedId = hostKey.slice("remote:".length);
-				await get().connectSavedRemoteHost(savedId);
+			if (reqSeq !== selectHostTargetSeq) {
+				if (backgroundObserversActive) {
+					get().syncBackgroundHostObservers();
+				}
+				return;
 			}
-
-			if (reqSeq !== selectHostTargetSeq) return;
+			if (pendingHostSelection?.hostKey === hostKey) {
+				pendingHostSelection = null;
+			}
+			if (get().switchingToHostKey === hostKey) {
+				set({ switchingToHostKey: null });
+			}
 			const after = get();
-			if (resolveActiveHostKey(after) !== hostKey) return;
+			if (resolveActiveHostKey(after) !== hostKey) {
+				if (backgroundObserversActive) {
+					get().syncBackgroundHostObservers();
+				}
+				return;
+			}
 			const desired = target ?? lastTargetByHostKey.get(hostKey) ?? null;
 			const desiredExists = Boolean(
 				desired &&
@@ -6944,9 +8711,26 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						? after.groups.some(g => g.id === desired.id)
 						: after.bots.some(b => b.id === desired.id)),
 			);
+			const alreadySelected = Boolean(
+				desired && after.activeTarget?.kind === desired.kind && after.activeTarget?.id === desired.id,
+			);
 			if (desired && desiredExists) {
-				after.setActiveTarget(desired);
-				lastTargetByHostKey.set(hostKey, desired);
+				if (alreadySelected) {
+					lastTargetByHostKey.set(hostKey, desired);
+					const key = targetKey(desired);
+					if (key) persistMarkRead(key);
+					if (!applyingHistoryNav) {
+						const navUpdate = appendNavHistory(
+							{ ...stateNow, navHistory: after.navHistory, navIndex: after.navIndex },
+							hostKey,
+							desired,
+						);
+						if (navUpdate) set(navUpdate);
+					}
+				} else {
+					after.setActiveTarget(desired);
+					lastTargetByHostKey.set(hostKey, desired);
+				}
 			} else if (after.activeTarget && !applyingHistoryNav) {
 				const navUpdate = appendNavHistory(
 					{ ...stateNow, navHistory: after.navHistory, navIndex: after.navIndex },
@@ -7115,6 +8899,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							const activeConn = get().connection ?? modeMatched;
 							linkCompanionBridgeBestEffort(activeConn.baseUrl, activeConn.token, restoreGen);
 						}
+						if (restoreGen === modeSwitchGeneration && backgroundObserversActive) {
+							get().syncBackgroundHostObservers();
+						}
 						return;
 					}
 					if (!canLocal || preferred === "remote" || preferred === "local-docker") {
@@ -7139,6 +8926,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				set({ restoreAttempted: true });
 				writeActiveHostKey("local");
 				await initLocalMode();
+				if (restoreGen === modeSwitchGeneration && backgroundObserversActive) {
+					get().syncBackgroundHostObservers();
+				}
 			})();
 			try {
 				await restorePromise;
@@ -7152,10 +8942,17 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			lastSelfSeedSyncAt = 0;
 			lastSelfSeedSyncUrl = "";
 			lastSelfSeedSyncDeferred = false;
-			const outgoingCache = buildActiveHostCacheEntry(get());
-			const deployResetPatch = cancelActiveDeployForHostSwitch(get().remoteDeploying);
+			const prevState = get();
+			const outgoingCache = buildActiveHostCacheEntry(prevState);
+			if (outgoingCache && prevState.connection && outgoingCache.hostKey !== "local") {
+				backgroundHostTokens.set(outgoingCache.hostKey, prevState.connection.token);
+			}
+			if (mode === "local-docker") {
+				closeBackgroundObserver("local-docker");
+			}
+			const deployResetPatch = cancelActiveDeployForHostSwitch(prevState.remoteDeploying);
 			const { abortedUpgrade } = abortInFlightConnectionOps();
-			const nextSessionEpoch = get().hostSessionEpoch + 1;
+			const nextSessionEpoch = prevState.hostSessionEpoch + 1;
 			writePreferredMode(mode);
 			clearPhraseTimers();
 			pendingUnreadDividerByTarget.clear();
@@ -7163,7 +8960,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			notifiedConcludedSessionIds.clear();
 			clearAllPendingGroupNotifyTimers();
 			failedMessageLoadTargets.clear();
-			revokeAllSessionBlobUrls(get());
+			revokeAllSessionBlobUrls(prevState);
 			const emptyTransient = emptyTransientHostState();
 			const cachedRosterPatch = outgoingCache
 				? {
@@ -7188,9 +8985,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					connectionState: "disconnected",
 					...(abortedUpgrade ? { remoteUpgradingHostId: null } : {}),
 					switchingHostId: null,
+					switchingToHostKey: null,
 					error: null,
 				});
 				await initLocalMode();
+				if (switchGen === modeSwitchGeneration && backgroundObserversActive) {
+					get().syncBackgroundHostObservers();
+				}
 				return;
 			}
 			if (mode === "local-docker") {
@@ -7209,6 +9010,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					connectionState: "connecting",
 					...(abortedUpgrade ? { remoteUpgradingHostId: null } : {}),
 					switchingHostId: null,
+					switchingToHostKey: null,
 					error: null,
 				});
 				const [status, stored] = await Promise.all([get().refreshDockerStatus(), readSecureConnection()]);
@@ -7224,6 +9026,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 								10_000,
 							);
 							if (switchGen !== modeSwitchGeneration) return;
+							closeBackgroundObserver("local-docker");
 							set({
 								connection: { baseUrl: probed.baseUrl, token: stored.token },
 								connecting: true,
@@ -7231,7 +9034,19 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 								connectionState: "connecting",
 								error: null,
 							});
-							await connectSocket({ prefetchedTicket: probed.ticket });
+							const wsOk = await connectSocket({
+								skipOpenSync: true,
+								connectTimeoutMs: 15_000,
+								prefetchedTicket: probed.ticket,
+							});
+							if (switchGen !== modeSwitchGeneration) return;
+							if (wsOk) {
+								await get().sync();
+								if (switchGen !== modeSwitchGeneration) return;
+							}
+							if (switchGen === modeSwitchGeneration && backgroundObserversActive) {
+								get().syncBackgroundHostObservers();
+							}
 							return;
 						} catch {
 							if (switchGen !== modeSwitchGeneration) return;
@@ -7250,6 +9065,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					connecting: false,
 					connectionState: "disconnected",
 				});
+				if (switchGen === modeSwitchGeneration && backgroundObserversActive) {
+					get().syncBackgroundHostObservers();
+				}
 				return;
 			}
 			closeSocket();
@@ -7266,11 +9084,16 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				connectionState: "connecting",
 				...(abortedUpgrade ? { remoteUpgradingHostId: null } : {}),
 				switchingHostId: null,
+				switchingToHostKey: null,
 				error: null,
 			});
 			const [stored] = await Promise.all([readSecureConnection(), get().loadSavedRemoteHosts()]);
 			if (switchGen !== modeSwitchGeneration) return;
 			if (stored && !stored.isLocalDocker) {
+				const matchedSaved = findMatchingSavedRemoteHost(get().savedRemoteHosts, stored.baseUrl);
+				closeBackgroundObserver(
+					matchedSaved ? `remote:${matchedSaved.id}` : `remote:${normalizeHostUrl(stored.baseUrl)}`,
+				);
 				set({
 					connection: { baseUrl: stored.baseUrl, token: stored.token },
 					connecting: true,
@@ -7282,6 +9105,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const activeConn = get().connection ?? { baseUrl: stored.baseUrl, token: stored.token };
 					linkCompanionBridgeBestEffort(activeConn.baseUrl, activeConn.token, switchGen);
 				}
+				if (switchGen === modeSwitchGeneration && backgroundObserversActive) {
+					get().syncBackgroundHostObservers();
+				}
 			} else {
 				set({
 					...emptyTransient,
@@ -7290,6 +9116,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					connecting: false,
 					connectionState: "disconnected",
 				});
+				if (switchGen === modeSwitchGeneration && backgroundObserversActive) {
+					get().syncBackgroundHostObservers();
+				}
 			}
 		},
 
@@ -7347,7 +9176,16 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						if (pendingSwitchAbortController === switchController) {
 							pendingSwitchAbortController = null;
 						}
-						const outgoingCache = buildActiveHostCacheEntry(get());
+						const prevSafeConnectState = get();
+						const outgoingCache = buildActiveHostCacheEntry(prevSafeConnectState);
+						if (outgoingCache && prevSafeConnectState.connection && outgoingCache.hostKey !== "local") {
+							backgroundHostTokens.set(outgoingCache.hostKey, prevSafeConnectState.connection.token);
+						}
+						closeBackgroundObserver(
+							mode === "local-docker"
+								? "local-docker"
+								: `remote:${findMatchingSavedRemoteHost(prevSafeConnectState.savedRemoteHosts, normalizedUrl)?.id ?? normalizeHostUrl(normalizedUrl)}`,
+						);
 						const { abortedUpgrade } = abortInFlightConnectionOps({ preserveUpgrade });
 						closeSocket();
 						ensureLocalSubscription();
@@ -7356,7 +9194,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						groupNotifyCooldownByGroup.clear();
 						notifiedConcludedSessionIds.clear();
 						clearAllPendingGroupNotifyTimers();
-						revokeAllSessionBlobUrls(get());
+						revokeAllSessionBlobUrls(prevSafeConnectState);
 						set(state => ({
 							...emptyTransientHostState(),
 							...deployResetPatch,
@@ -7372,12 +9210,16 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							connectionState: "disconnected",
 							...(abortedUpgrade ? { remoteUpgradingHostId: null } : {}),
 							switchingHostId: null,
+							switchingToHostKey: null,
 							error: null,
 							hostSafeMode: safeModeResult.safeMode,
 							...(safeModeResult.capabilities ? { hostCapabilities: safeModeResult.capabilities } : {}),
 							...(safeModeResult.hostVersion ? { hostVersion: safeModeResult.hostVersion } : {}),
 							...(safeModeResult.appVersion ? { hostAppVersion: safeModeResult.appVersion } : {}),
 						}));
+						if (backgroundObserversActive) {
+							get().syncBackgroundHostObservers();
+						}
 						return;
 					}
 					throw new Error(errorMessageFromBody(res.status, pairBody));
@@ -7399,7 +9241,22 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				if (pendingSwitchAbortController === switchController) {
 					pendingSwitchAbortController = null;
 				}
-				const outgoingCache = buildActiveHostCacheEntry(get());
+				const prevConnectState = get();
+				const outgoingCache = buildActiveHostCacheEntry(prevConnectState);
+				if (outgoingCache && prevConnectState.connection && outgoingCache.hostKey !== "local") {
+					backgroundHostTokens.set(outgoingCache.hostKey, prevConnectState.connection.token);
+				}
+				const targetHostKey =
+					mode === "local-docker"
+						? "local-docker"
+						: (() => {
+								const matched = findMatchingSavedRemoteHost(prevConnectState.savedRemoteHosts, normalizedUrl);
+								return matched ? `remote:${matched.id}` : `remote:${normalizeHostUrl(normalizedUrl)}`;
+							})();
+				closeBackgroundObserver(targetHostKey);
+				if (metadata?.replaceSavedHostId) {
+					closeBackgroundObserver(`remote:${metadata.replaceSavedHostId}`);
+				}
 				const { abortedUpgrade } = abortInFlightConnectionOps({ preserveUpgrade });
 				closeSocket();
 				ensureLocalSubscription();
@@ -7408,7 +9265,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				groupNotifyCooldownByGroup.clear();
 				notifiedConcludedSessionIds.clear();
 				clearAllPendingGroupNotifyTimers();
-				revokeAllSessionBlobUrls(get());
+				revokeAllSessionBlobUrls(prevConnectState);
 				const connection: BotHostConnection = { baseUrl: normalizedUrl, token: data.token };
 				await writeSecureConnection({
 					...connection,
@@ -7431,29 +9288,43 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					connectionState: "connecting",
 					...(abortedUpgrade ? { remoteUpgradingHostId: null } : {}),
 					switchingHostId: null,
+					switchingToHostKey: null,
 					error: null,
 				}));
 				void get()
 					.loadSavedRemoteHosts()
 					.then(() => {
-						if (gen === modeSwitchGeneration) writeActiveHostKey(resolveActiveHostKey(get()));
+						if (gen === modeSwitchGeneration) {
+							const resolvedKey = resolveActiveHostKey(get());
+							writeActiveHostKey(resolvedKey);
+							closeBackgroundObserver(resolvedKey);
+						}
 					});
 				const wsOk = await connectSocket({ skipOpenSync: true, connectTimeoutMs: 15_000 });
 				if (gen !== modeSwitchGeneration) return;
 				if (!wsOk) {
-					if (get().hostSafeMode?.active) return;
+					if (get().hostSafeMode?.active) {
+						if (backgroundObserversActive) get().syncBackgroundHostObservers();
+						return;
+					}
 					throw new Error(get().error || translate("bots.error.notConnected"));
 				}
 				await get().sync();
 				if (gen !== modeSwitchGeneration) return;
 				if (!get().hostBootstrapLoaded) {
 					closeSocket();
-					if (get().hostSafeMode?.active) return;
+					if (get().hostSafeMode?.active) {
+						if (backgroundObserversActive) get().syncBackgroundHostObservers();
+						return;
+					}
 					throw new Error(get().error || translate("bots.error.notConnected"));
 				}
 				if (mode === "remote") {
 					const activeConn = get().connection ?? connection;
 					linkCompanionBridgeBestEffort(activeConn.baseUrl, activeConn.token, gen);
+				}
+				if (backgroundObserversActive) {
+					get().syncBackgroundHostObservers();
 				}
 			} catch (error) {
 				if (committed) {
@@ -7514,6 +9385,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			let commitGen = -1;
 			set({
 				switchingHostId: id,
+				switchingToHostKey: `remote:${id}`,
 				...(!hadLiveSession
 					? { hostMode: "remote", connecting: true, connected: false, connectionState: "connecting", error: null }
 					: {}),
@@ -7557,7 +9429,12 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						if (pendingSwitchAbortController === switchController) {
 							pendingSwitchAbortController = null;
 						}
-						const outgoingCache = buildActiveHostCacheEntry(get());
+						const prevSafeSavedState = get();
+						const outgoingCache = buildActiveHostCacheEntry(prevSafeSavedState);
+						if (outgoingCache && prevSafeSavedState.connection && outgoingCache.hostKey !== "local") {
+							backgroundHostTokens.set(outgoingCache.hostKey, prevSafeSavedState.connection.token);
+						}
+						closeBackgroundObserver(`remote:${id}`);
 						const { abortedUpgrade } = abortInFlightConnectionOps();
 						closeSocket();
 						ensureLocalSubscription();
@@ -7566,7 +9443,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						groupNotifyCooldownByGroup.clear();
 						notifiedConcludedSessionIds.clear();
 						clearAllPendingGroupNotifyTimers();
-						revokeAllSessionBlobUrls(get());
+						revokeAllSessionBlobUrls(prevSafeSavedState);
 						await store.selectSavedHost(id, { commit: true }).catch(() => null);
 						if (gen !== modeSwitchGeneration) return;
 						const safeConnection: BotHostConnection = {
@@ -7589,6 +9466,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							connectionState: "disconnected",
 							...(abortedUpgrade ? { remoteUpgradingHostId: null } : {}),
 							switchingHostId: null,
+							switchingToHostKey: null,
 							error: null,
 							hostSafeMode: safeModeResult.safeMode,
 							...(safeModeResult.capabilities ? { hostCapabilities: safeModeResult.capabilities } : {}),
@@ -7596,6 +9474,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							...(safeModeResult.appVersion ? { hostAppVersion: safeModeResult.appVersion } : {}),
 						}));
 						void get().loadSavedRemoteHosts();
+						if (backgroundObserversActive) {
+							get().syncBackgroundHostObservers();
+						}
 						return;
 					}
 					throw probeErr;
@@ -7613,7 +9494,12 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				if (pendingSwitchAbortController === switchController) {
 					pendingSwitchAbortController = null;
 				}
-				const outgoingCache = buildActiveHostCacheEntry(get());
+				const prevSavedState = get();
+				const outgoingCache = buildActiveHostCacheEntry(prevSavedState);
+				if (outgoingCache && prevSavedState.connection && outgoingCache.hostKey !== "local") {
+					backgroundHostTokens.set(outgoingCache.hostKey, prevSavedState.connection.token);
+				}
+				closeBackgroundObserver(`remote:${id}`);
 				const { abortedUpgrade } = abortInFlightConnectionOps();
 				closeSocket();
 				ensureLocalSubscription();
@@ -7622,7 +9508,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				groupNotifyCooldownByGroup.clear();
 				notifiedConcludedSessionIds.clear();
 				clearAllPendingGroupNotifyTimers();
-				revokeAllSessionBlobUrls(get());
+				revokeAllSessionBlobUrls(prevSavedState);
 				const committedSelected = await store.selectSavedHost(id, { commit: true });
 				if (gen !== modeSwitchGeneration) return;
 				if (!committedSelected) throw new Error(translate("bots.error.savedHostCredsUnavailable"));
@@ -7647,6 +9533,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					connectionState: "connecting",
 					...(abortedUpgrade ? { remoteUpgradingHostId: null } : {}),
 					switchingHostId: null,
+					switchingToHostKey: null,
 					error: null,
 				}));
 				void get().loadSavedRemoteHosts();
@@ -7657,18 +9544,27 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				});
 				if (gen !== modeSwitchGeneration) return;
 				if (!wsOk) {
-					if (get().hostSafeMode?.active) return;
+					if (get().hostSafeMode?.active) {
+						if (backgroundObserversActive) get().syncBackgroundHostObservers();
+						return;
+					}
 					throw new Error(get().error || translate("bots.error.notConnected"));
 				}
 				await get().sync();
 				if (gen !== modeSwitchGeneration) return;
 				if (!get().hostBootstrapLoaded) {
 					closeSocket();
-					if (get().hostSafeMode?.active) return;
+					if (get().hostSafeMode?.active) {
+						if (backgroundObserversActive) get().syncBackgroundHostObservers();
+						return;
+					}
 					throw new Error(get().error || translate("bots.error.notConnected"));
 				}
 				const activeConn = get().connection ?? connection;
 				linkCompanionBridgeBestEffort(activeConn.baseUrl, activeConn.token, gen);
+				if (backgroundObserversActive) {
+					get().syncBackgroundHostObservers();
+				}
 			} catch (error) {
 				if (committed) {
 					if (commitGen !== modeSwitchGeneration) return;
@@ -7696,26 +9592,75 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					pendingSwitchAbortController = null;
 				}
 				if (get().switchingHostId === id) {
-					set({ switchingHostId: null });
+					set(state => ({
+						switchingHostId: null,
+						...(state.switchingToHostKey === `remote:${id}` ? { switchingToHostKey: null } : {}),
+					}));
 				}
 			}
 		},
 
 		cancelHostSwitch: () => {
+			selectHostTargetSeq += 1;
+			pendingHostSelection = null;
 			abortPendingHostSwitch();
 			set(state => ({
 				switchingHostId: null,
+				switchingToHostKey: null,
 				...(state.connecting && !state.connected
 					? { connecting: false, connectionState: state.connection ? "reconnecting" : "disconnected" }
 					: {}),
 			}));
+			if (backgroundObserversActive) {
+				get().syncBackgroundHostObservers();
+			}
 		},
 
 		updateSavedRemoteHost: async (id, patch) => {
 			const store = typeof window !== "undefined" ? window.omp?.botHost : undefined;
 			if (!store?.updateSavedHost) return get().savedRemoteHosts;
+			const prevHost = get().savedRemoteHosts.find(h => h.id === id);
 			const updated = await store.updateSavedHost(id, patch);
-			set({ savedRemoteHosts: updated });
+			const nextHost = updated.find(h => h.id === id);
+			const patchRecord = patch as Record<string, unknown>;
+			const prevRecord = prevHost as Record<string, unknown> | undefined;
+			const nextRecord = nextHost as Record<string, unknown> | undefined;
+			const endpointChanged = SAVED_HOST_ENDPOINT_PATCH_KEYS.some(field => {
+				if (field in patchRecord && patchRecord[field] !== undefined) {
+					if (!prevRecord) return true;
+					return prevRecord[field] !== patchRecord[field];
+				}
+				if (prevRecord && nextRecord && prevRecord[field] !== nextRecord[field]) {
+					return true;
+				}
+				return false;
+			});
+			const key = `remote:${id}`;
+			if (endpointChanged) {
+				backgroundHostTokens.delete(key);
+				closeBackgroundObserver(key);
+				set(state => {
+					const existing = state.hostRostersByKey[key];
+					if (!existing) return { savedRemoteHosts: updated };
+					return {
+						savedRemoteHosts: updated,
+						hostRostersByKey: {
+							...state.hostRostersByKey,
+							[key]: {
+								...existing,
+								resolvedBaseUrl: null,
+							},
+						},
+					};
+				});
+				if (backgroundObserversActive) {
+					void get()
+						.loadAllHostRosters({ hostKey: key })
+						.catch(() => undefined);
+				}
+			} else {
+				set({ savedRemoteHosts: updated });
+			}
 			return updated;
 		},
 
@@ -7741,6 +9686,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			];
 			const remaining = await store.removeSavedHost(id);
 			const removedKey = `remote:${id}`;
+			closeBackgroundObserver(removedKey);
+			backgroundHostTokens.delete(removedKey);
 			hostRosterReqSeqByKey.delete(removedKey);
 			lastTargetByHostKey.delete(removedKey);
 			set(state => {
@@ -7783,6 +9730,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		disconnect: () => {
 			const prevState = get();
 			const prevConnection = prevState.connection;
+			const disconnectedHostKey = resolveActiveHostKey(prevState);
 			const outgoingCache = buildActiveHostCacheEntry(prevState);
 			const prevSavedHost = prevConnection
 				? findMatchingSavedRemoteHost(prevState.savedRemoteHosts, prevConnection.baseUrl)
@@ -7792,6 +9740,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				...(prevCompanionSnap?.peers?.map(p => p.remoteUrl) ?? []),
 				...(prevCompanionSnap?.remoteUrl ? [prevCompanionSnap.remoteUrl] : []),
 			];
+			pendingHostSelection = null;
 			modeSwitchGeneration += 1;
 			const disconnectGen = modeSwitchGeneration;
 			lastSelfSeedSyncAt = 0;
@@ -7799,8 +9748,22 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			lastSelfSeedSyncDeferred = false;
 			const deployResetPatch = cancelActiveDeployForHostSwitch(prevState.remoteDeploying);
 			const { abortedUpgrade } = abortInFlightConnectionOps();
+			const keepBackgroundAlive = backgroundObserversActive;
+			if (keepBackgroundAlive) {
+				if (disconnectedHostKey !== "local" && disconnectedHostKey !== "remote:unconfigured") {
+					backgroundHostTokens.delete(disconnectedHostKey);
+					closeBackgroundObserver(disconnectedHostKey);
+				}
+			} else {
+				closeAllBackgroundObservers();
+				backgroundHostTokens.clear();
+				seenBgUnreadIdsByHost.clear();
+				clearCrossCallTimers();
+			}
 			closeSocket();
-			teardownLocalSubscription();
+			if (!keepBackgroundAlive || !getLocalBotsBridge()) {
+				teardownLocalSubscription();
+			}
 			clearPhraseTimers();
 			pendingUnreadDividerByTarget.clear();
 			groupNotifyCooldownByGroup.clear();
@@ -7809,23 +9772,42 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			failedMessageLoadTargets.clear();
 			revokeAllSessionBlobUrls(prevState);
 			void clearSecureConnection();
-			set(state => ({
-				...emptyTransientHostState(),
-				...(outgoingCache
-					? { hostRostersByKey: { ...state.hostRostersByKey, [outgoingCache.hostKey]: outgoingCache } }
-					: {}),
-				...deployResetPatch,
-				hostSessionEpoch: state.hostSessionEpoch + 1,
-				connection: null,
-				activePairingCode: null,
-				connectionState: "disconnected",
-				connected: false,
-				connecting: false,
-				...(abortedUpgrade ? { remoteUpgradingHostId: null } : {}),
-				switchingHostId: null,
-				error: null,
-				restoreAttempted: false,
-			}));
+			set(state => {
+				let nextCrossCalls: BotCrossCallLink[];
+				if (!keepBackgroundAlive) {
+					nextCrossCalls = [];
+				} else if (disconnectedHostKey !== "remote:unconfigured") {
+					nextCrossCalls = state.crossCallLinks.filter(link => {
+						const drop = link.fromHostKey === disconnectedHostKey || link.toHostKey === disconnectedHostKey;
+						if (drop) clearCrossCallTimers(link.id);
+						return !drop;
+					});
+				} else {
+					nextCrossCalls = state.crossCallLinks;
+				}
+				return {
+					...emptyTransientHostState(),
+					crossCallLinks: nextCrossCalls,
+					...(outgoingCache
+						? { hostRostersByKey: { ...state.hostRostersByKey, [outgoingCache.hostKey]: outgoingCache } }
+						: {}),
+					...deployResetPatch,
+					hostSessionEpoch: state.hostSessionEpoch + 1,
+					connection: null,
+					activePairingCode: null,
+					connectionState: "disconnected",
+					connected: false,
+					connecting: false,
+					...(abortedUpgrade ? { remoteUpgradingHostId: null } : {}),
+					switchingHostId: null,
+					switchingToHostKey: null,
+					error: null,
+					restoreAttempted: false,
+				};
+			});
+			if (keepBackgroundAlive) {
+				get().syncBackgroundHostObservers();
+			}
 			if (prevConnection) {
 				const prevNormalizedConnUrl = normalizeCompanionRemoteUrlForMatch(prevConnection.baseUrl);
 				const companionMatchesDisconnectedHost = (companionUrl: string | null): boolean => {
@@ -8423,6 +10405,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				delete nextLoaded[threadId];
 				const nextStreaming = { ...state.streamingByThread };
 				delete nextStreaming[threadId];
+				pendingThreadDeltas.delete(threadId);
 				return {
 					threadsByBot: nextThreadsByBot,
 					activeThreadIdByBot: nextActive,
@@ -8631,6 +10614,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					role: payload.role,
 					instructions: payload.instructions ?? "",
 					model: payload.model ?? "",
+					...(payload.fallbackModels !== undefined ? { fallbackModels: payload.fallbackModels } : {}),
 					approvalMode: payload.approvalMode,
 					workDir: payload.workDir,
 					actMode: payload.actMode,
@@ -8805,6 +10789,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					delete nextThreadMsgs[tid];
 					delete nextThreadLoaded[tid];
 					delete nextThreadStreaming[tid];
+					pendingThreadDeltas.delete(tid);
 				}
 				return {
 					messages: nextMessages,
@@ -9820,6 +11805,69 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			} catch (error) {
 				return { ok: false, error: error instanceof Error ? error.message : String(error) };
 			}
+		},
+
+		cancelDelegation: async (workRef, reason) => {
+			const cleanRef = workRef.replace(/^#/, "").trim();
+			if (!cleanRef) {
+				return { cancelled: false, workRef: cleanRef, error: "Invalid delegation reference." };
+			}
+			const bridge = getLocalBotsBridge();
+			let result: BotCancelDelegationResult;
+			if (!isRemoteTransport(get()) && bridge) {
+				if (typeof bridge.cancelDelegation !== "function") {
+					return { cancelled: false, workRef: cleanRef, error: translate("bots.error.notConnected") };
+				}
+				try {
+					result = await bridge.cancelDelegation(cleanRef, reason);
+				} catch (error) {
+					return {
+						cancelled: false,
+						workRef: cleanRef,
+						error: error instanceof Error ? error.message : String(error),
+					};
+				}
+			} else {
+				const connection = get().connection;
+				if (!connection) {
+					return { cancelled: false, workRef: cleanRef, error: translate("bots.error.notConnected") };
+				}
+				try {
+					result = await apiRequest<BotCancelDelegationResult>(
+						connection,
+						`/api/delegations/${encodeURIComponent(cleanRef)}/cancel`,
+						{
+							method: "POST",
+							body: JSON.stringify(reason ? { reason } : {}),
+						},
+					);
+				} catch (error) {
+					return {
+						cancelled: false,
+						workRef: cleanRef,
+						error: error instanceof Error ? error.message : String(error),
+					};
+				}
+			}
+			if (result.cancelled) {
+				const now = Date.now();
+				set(state => {
+					const target = state.delegations.find(d => d.workRef === cleanRef);
+					if (!target || target.state === "cancelled") return {};
+					return {
+						delegations: state.delegations.map(d =>
+							d.workRef === cleanRef ? { ...d, state: "cancelled", updatedAt: Math.max(d.updatedAt, now) } : d,
+						),
+					};
+				});
+			}
+			return result;
+		},
+
+		cancelDelegations: async (workRefs, reason) => {
+			const unique = [...new Set(workRefs.map(r => r.replace(/^#/, "").trim()).filter(Boolean))];
+			if (unique.length === 0) return;
+			await Promise.allSettled(unique.map(ref => get().cancelDelegation(ref, reason)));
 		},
 
 		searchMessages: async (query, limit = 24) => {

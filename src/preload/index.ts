@@ -36,6 +36,7 @@ import type {
 	IpcFsEditResult,
 	IpcFsExplorePayload,
 	IpcFsListResult,
+	IpcFsOpenAudioResult,
 	IpcFsOpenVideoResult,
 	IpcFsReadImageResult,
 	IpcFsReadPlanPayload,
@@ -280,6 +281,8 @@ const botsApi: BotIpcCommandMethods<"bots"> & BotIpcEventMethods<"bots"> = {
 		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_ANSWER_VIEW_CARD, targetKind, messageId, answer, dismissed),
 	answerDelegation: (workRef, answer) =>
 		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_ANSWER_DELEGATION, workRef, answer),
+	cancelDelegation: (workRef, reason) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CANCEL_DELEGATION, workRef, reason),
 	searchMessages: (query, limit) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES, query, limit),
 	exportMigrationBundle: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_EXPORT_MIGRATION, options),
 	exportModelAuthSeed: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED),
@@ -667,8 +670,11 @@ const api: OmpApi = {
 		}) => ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_SAVE_TEXT_FILE, options),
 		exportPdf: (options: { defaultPath: string; html: string }) =>
 			ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_EXPORT_PDF, options),
-		showOpenDialog: (filters?: { name: string; extensions: string[] }[], options?: { directory?: boolean }) =>
-			ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_OPEN_DIALOG, filters, options),
+		showOpenDialog: (
+			filters?: { name: string; extensions: string[] }[],
+			options?: { directory?: boolean; single?: boolean },
+		) => ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_OPEN_DIALOG, filters, options),
+		listTerminalShells: () => ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_LIST_TERMINAL_SHELLS),
 		clipboardRead: () => ipcRenderer.invoke(IPC_COMMANDS.SYSTEM_CLIPBOARD_READ),
 		recorderSave: (path: string, data: ArrayBuffer) =>
 			ipcRenderer.invoke(IPC_COMMANDS.RECORDER_SAVE, { path, data }) as Promise<{ ok: boolean; error?: string }>,
@@ -785,6 +791,9 @@ const api: OmpApi = {
 		openVideo: (path: string, tabId?: string) =>
 			ipcRenderer.invoke(IPC_COMMANDS.FS_OPEN_VIDEO, { path, tabId }) as Promise<IpcFsOpenVideoResult>,
 		releaseVideo: (url: string) => ipcRenderer.invoke(IPC_COMMANDS.FS_RELEASE_VIDEO, url) as Promise<void>,
+		openAudio: (path: string, tabId?: string) =>
+			ipcRenderer.invoke(IPC_COMMANDS.FS_OPEN_AUDIO, { path, tabId }) as Promise<IpcFsOpenAudioResult>,
+		releaseAudio: (url: string) => ipcRenderer.invoke(IPC_COMMANDS.FS_RELEASE_AUDIO, url) as Promise<void>,
 		documentPreview: (path: string, thumbnail: boolean, tabId?: string) =>
 			ipcRenderer.invoke(IPC_COMMANDS.FS_DOCUMENT_PREVIEW, {
 				path,

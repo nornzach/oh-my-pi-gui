@@ -23,6 +23,7 @@ import { MarkdownRenderer } from "../../lib/markdown";
 import { useBtwStore } from "../../stores/btw";
 import { useRuntimeTabId } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
+import { useUiStore } from "../../stores/ui";
 import { Badge, type BadgeVariant, Button, Spinner, TextArea } from "../common";
 import { ZoomableImage } from "../common/ImageViewer";
 import { BtwAnswer } from "./BtwAnswer";
@@ -50,6 +51,7 @@ function formatBtwConversationText(record: BtwHistoryRecord): string {
 export function BtwPanel() {
 	const t = useT();
 	const tabId = useRuntimeTabId();
+	const shiftEnterToSend = useUiStore(state => state.shiftEnterToSend);
 	const records = useBtwStore(state => state.records);
 	const selectedId = useBtwStore(state => state.selectedId);
 	const branchableId = useBtwStore(state => state.branchableId);
@@ -436,7 +438,10 @@ export function BtwPanel() {
 					onChange={event => setDraft(event.target.value)}
 					onKeyDown={event => {
 						if (isImeKeyEvent(event)) return;
-						if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+						if (event.key !== "Enter" || event.altKey) return;
+						const modEnter = (event.metaKey || event.ctrlKey) && !event.shiftKey;
+						const primarySend = !event.metaKey && !event.ctrlKey && event.shiftKey === shiftEnterToSend;
+						if (modEnter || primarySend) {
 							event.preventDefault();
 							void submit();
 						}

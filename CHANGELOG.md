@@ -4,7 +4,72 @@
 
 ### Added
 
-- **Composer syntax highlighting**: The composer highlights OMP syntax, including `@` file mentions, commands, model selections, and references. Known `/skill:name` commands show a centered lightbulb and name when they fit on one line. Editing, selection, and submission still use the original text.
+- **Composer syntax highlighting ([#152](https://github.com/nornzach/oh-my-pi-gui/pull/152))**: The composer highlights OMP syntax (`@` file mentions, secret IDs, commands, `^model` selectors, `#issue` references, links, composer modes, code spans/fences) and standalone magic keywords (`ultrathink`, `chillax`, `orchestrate`, `workflowz`, `jevify`) using Core's TUI gradients. Known `/skill:name` commands show a centered lightbulb and name when they fit on one line. Editing, selection, and submission still use the original text. Thanks [@vivekmyers](https://github.com/vivekmyers)!
+
+## [1.13.1] - 2026-12-30
+
+### Fixed
+
+- **Immediate `auto_retry_start` Short-Circuiting (Eliminates `(5/10)` Stalls on Old & New Sidecars)**:
+  - Both Local (`local-bot/runtime.ts`) and Remote (`bot-host/runtime.ts`) runtimes now detect oversized-body `ECONNRESET` / `413` / session-poison errors right on `auto_retry_start` Attempt 1 (and ordinary failover-eligible retries at Attempt 3 when `fallbackModels` are configured), immediately sending RPC `abort_retry` to break out of 10-round sidecar retry loops while preserving the underlying error (never misclassifying Core's `"Retry cancelled"` as a user cancel) so Tier 1 Session Auto-Heal or Tier 2 Model Failover runs within seconds.
+- **Unblocked Mid-Run Tier 1 Session Auto-Heal & Tier 2 Model Failover on Long Runs**:
+  - Removed the over-strict `!hadAssistantMessage && !hadDelegation && !hadOrphanedToolSteps` guards on Tier 1 Auto-Heal and Tier 2 Model Failover across main and parallel-branch runs, narrowed approval blocking strictly to `pending`/`denied` approvals (never blocking on previously approved steps), expanded long-run healing up to 3 progress-gated heals (`MAX_SESSION_HEALS_PER_RUN = 3`), dropped bloated inline images on large-body resets while keeping disk attachments, and injected `[Partial Output Already Produced]` plus mid-run idempotency guidance so long Chief tasks continue seamlessly without duplicating completed tool steps or delegations.
+- **Core Fresh-Socket `Connection: close` Retry & Large-Body Fast-Fail (`652757fedf5fd20d6fcbf257ce120616752b0185`)**:
+  - Added `shouldRetryError` to `fetchWithRetry` and updated `postOpenAIStream` to force `Connection: close` on retries after socket resets (busting stale keep-alive sockets immediately) while stopping persistent `>= 400KB` `ConnectionLostBeforeResponseError` retries after 2 attempts (normal + fresh socket) and capping `TurnRecovery` large-body pre-response retries at 1.
+- **Reliable macOS arm64 `sidecar-latest` Publishing in CI**:
+  - Wired `release-macos.yml` to publish verified `omp-darwin-arm64` / `omp-darwin-amd64` (+ `.sha256`) binaries straight to `sidecar-latest` during every tag release, skipped competing macOS sidecar builds in `bot-host-images.yml` on `release(gui): v*` commits, and updated `publish-macos-sidecars` to upload whichever architecture succeeds independently.
+
+## [1.13.0] - 2026-12-30
+
+### Added
+
+- **OMP Core `v19.9.0` Sync & GUI Feature Parity (`3d4dcc233d9891be7e537cc9790fc6192542f939`)**:
+  - **Inline `eval` Media Previews (`details.mediaPaths`) & Owner-Scoped Local Audio Streaming**: Extended `VideoFiles` (`omp-video://`) with strict magic-byte audio sniffing (`WAV`, `MP3` ID3/raw frame, `OGG`/`Opus`, `FLAC`, `M4A`/`MP4`, `WebM`, `AAC` ADTS) and HTTP `206` Range streaming behind `FS_OPEN_AUDIO` / `FS_RELEASE_AUDIO`, added `InlineAudioFileAttachment` & `InlineImageFileAttachment`, wired `EvalRenderer` to preview saved video, audio, raster/SVG image, 3D mesh (`.glb`/`.obj.gz`/etc.), and PDF outputs live during streaming and completion, and enabled inline audio/video previews inside `FilesPanel`.
+  - **`help://` Internal URI Rendering & Historical `generate_media` Parity**: Added `help` to `ReadRenderer`'s internal URI schemes so `@media` docs (`help://eval/media*`) render with the internal URI badge instead of broken file paths, and registered `generate_media` in the tool registry & `ImageRenderer` (`details.files` saved-file links + op-aware headers) for saved sessions.
+  - **4-Locale Settings Schema Parity**: Added `media.enabled` translations across `zh`, `ko`, `ru`, and `th` (`734/734` bundled settings covered), removed retired `generate_image.enabled` / `speechgen.enabled`, and updated `tts.localSpeed` copy to reflect `media.speech.speak` (`0.8–1.3`).
+- **3-Tier Phoenix Resilience Engine & Ordered Fallback Models (Local & Remote Bot-Host)**:
+  - **Tier 1 — Session-Poison & Oversized-Payload Auto-Heal**: Automatically detects poisoned multimodal/tool-pairing/role-order/thinking-signature histories plus `413` / large-body `ECONNRESET` drops at Attempt 0, recycles into a clean session carrying bounded sanitized context, and clears stale partial UI streams via `run.updated`.
+  - **Tier 2 — Ordered `fallbackModels` Failover**: Added persisted per-bot `fallbackModels` (up to 5 backup models) across Local, Remote, migration export/import, and `BotSettingsPanel` (`ModelValueSelect` duplicate exclusion + accessible reorder/remove controls), failing over live via `set_model` without mutating the configured primary, tracking 5-minute per-model cooldowns (including default/empty primaries via sentinel keys), and restoring the primary cleanly once cooldown expires.
+  - **Tier 3 — Phoenix Watchdog & Zombie `running` Run Reaper**: Automatically schedules bounded background resurrection (`15s → 45s → 120s`, max 3 attempts) on recoverable terminal failures and reaps orphaned `running` runs after restarts, while strictly preserving CaMeL taint, provenance, trust zones, execution modes, and workspace overrides, excluding external MCP and internal swarm-wave runs, disarming before slow attachment staging on manual user retry, and surfacing `run.session_healed` / `run.model_failover` / `run.phoenix_resurrected` / `run.orphan_reaped` in `BotAutonomyMonitor` across all 5 locales (`en`, `zh`, `ko`, `ru`, `th`).
+
+### Fixed
+
+- **Core Multimodal Placeholder Sanitization & 132× Pre-Response `ECONNRESET` Retry Elimination**:
+  - Neutralized VLM control tokens (`<|image_pad|>`, `<|vision_pad|>`, `<|begin_of_image|>`, `<start_of_image>`, `<IMG_CONTEXT>`, etc.) across all `openai-completions`, `openai-shared` (Responses), and `ollama` text, reasoning, tool-call argument, and unsigned `reasoning_details` replay paths while preserving bare XML/SVG `<image>` tags and degrading empty/blob/double-prefixed image payloads safely.
+  - Stopped `withReplaySafeStreamRetry` from doubling `fetchWithRetry` attempts on pre-response `ConnectionLostBeforeResponseError` in `openai-completions` and `azure-openai-responses` and capped `TurnRecovery` same-model retries for pre-response socket resets at 2, eliminating 7–12 minute stall loops.
+- **Stencil 30-Day Media Quota Guard**: Excluded pure media-budget windows (`omp pass media` / `stencil:30d`) from primary tray ring and `splitQuotaRows` urgency selection whenever chat windows remain available so exhausting monthly media quota never turns chat quota rings red.
+- **Tree-Bus Delegation Pulse Lanes & Bot UI Hardening**:
+  - Replaced overlapping sibling arcs in `BotCallPulseOverlay` with shared vertical tree-bus lanes, prevented Depth-1/2 trunks from slicing across intervening Depth-0 cards, separated cross-machine and intra-host rails (including collapsed hosts), deduplicated shared target dots/ripples, and replaced all undefined `--omp-bg` tokens across Bot panels.
+  - Preserved `run.threadId` on `BotActivityPanel` retries, cleared active-host `failedAttention` on `running`/`queued` updates, forwarded `fallbackModels` on local `createBot()`, prevented `#applyModelOnSession` 55s hangs on displaced sessions, and fenced quarantined/tainted group messages during session-heal recovery.
+
+## [1.12.2] - 2026-12-30
+
+### Added
+
+- **Autonomous Fractal Swarm Engine (`swarm_fanout`, Fractal Ownership & Non-Blocking Waves)**:
+  - Added atomic `swarm_fanout` across both Local (`local-bot`) and Remote (`bot-host`) runtimes for spawning or reusing up to 12 parallel workers in a single tool call with optional team-group auto-creation/linking, event-driven completion wakes (`wake_each`, `wake_all`, `silent`), per-task/batch `timeout_sec`, automatic ephemeral twin cloning on duplicate `to` targets, immediate sidecar release + 120s grace `auto_retire`, and oldest-idle ephemeral reclamation at the 32-bot ceiling.
+  - Promoted every privileged non-quarantined specialist to both orchestrator and executor (`swarm_fanout`, `create_bot`, `create_group`, `group_convene`, `manage_group`, and scoped `retire_bot`/`stop_bot` backed by SQLite `parentBotId` lineage), raised swarm limits (`MAX_DELEGATION_DEPTH = 6`, `MAX_DELEGATIONS_PER_ROOT = 64`, `DEFAULT_MAX_CACHED_SESSIONS = 12`, `DEFAULT_MAX_CONCURRENT_BOOTS = 6`, `MAX_PARALLEL_GROUP_BOTS = 8`), and added `wait_work(mode="any" | "all", timeout_sec=...)`.
+  - Implemented **fractal delegated sub-swarm continuation**: when a delegated specialist launches non-blocking sub-workers via `swarm_fanout`, its parent delegation stays live until sub-swarm waves finish and deliver the final synthesis instead of settling prematurely or orphaning results in private DM.
+- **Team-Group Collaboration Pipeline & Swarm Controls**:
+  - Connected `delegate_work` / `dispatch_work` / `swarm_fanout` to persistent and mission team groups (`<team-group>` context injection, automatic member addition, passive `post_to_group(trigger="none")` milestone updates, and `intent = 'result'` deduplicated final deliverable auto-sync).
+  - Exposed individual **Stop** and batch **Stop all** delegation controls across `DelegationCard` and `DelegationChainCard` backed by `POST /api/delegations/:workRef/cancel` and Local IPC `bots:local-cancel-delegation`, plus superseded recovery badges (`Retried → #W…`) and preserved `toBotName` snapshots after ephemeral worker retirement.
+- **Cross-Host Live Sidebar & Background Observer Pool**:
+  - Added background WebSocket observer pool and persistent Local IPC routing in `useBotHostStore` so live working dots, failure subtitles, approval indicators, group war-room pulses, and intra-/cross-host SVG delegation arcs render across **all** hosts (Local, Local Docker, Remote A/B) without switching active host, with automatic 45s offline host re-probing.
+  - Upgraded `BotRosterSidebar` with fractal child-bot indentation, bottom-up subtree urgency sorting, collapsible ephemeral swarm worker clusters (`>= 4` workers, auto-expanded on approval/error), 68px collapsed-rail alert rollups, and collapsed host anchor pulse rings.
+- **4-Layer Worker Resilience, Stall Watchdog & Chief Auto-Recovery**:
+  - Made uncancelled `prompt_result { status: "aborted" }` retryable (Layer 1), added bounded 1-shot mid-run continuation after tool steps preserving live sessions and `[Original Task Context]` (Layer 2, including Remote parallel branch threads), added early failure wakeup in multi-ref `wait_work` (Layer 3), and added unwatched async failure auto-recovery waking Chief with preserved partial progress & worktree hints (Layer 4, capped at 2 recoveries).
+  - Added inactivity stall watchdogs (default 12m, bounded `auto_retry_start` pause cap), `Retry-After` + `±25%` jittered backoff, resource-lock release during retry sleeps, and `layer1RetryExhausted` guards preventing retry amplification.
+
+### Fixed
+
+- **Scheduling, Queue Coalescing & Restart Hygiene**:
+  - Coalesced wave completions while the parent bot is busy into a single fresh wake instead of N-turn wake storms, enforced strict 3-tier queue priority (`chat` > `handoff`/`manual` > `routine`) so human DMs are never starved by swarm waves, and silenced `[PASS]` / `[HEARTBEAT_OK]` orchestration replies across both DM and group chats.
+  - Reaped orphaned `ephemeral: true` bots during startup reconciliation (before `reconcileComputers()` in Remote Docker mode so zombie containers never boot), protected active `wake_all` batch workers from capacity reclamation, fixed Remote `bot-host` boot semaphore release timing and Docker provisioning concurrency throttling, prioritized ephemeral bots ahead of Chief during LRU session eviction, and prevented `stop_bot`/`resetSession` zombie wakes.
+  - Hardened CaMeL dynamic taint propagation across `delegate_work`, `wait_work`, swarm wave wakes, and Local Layer 4 recovery; restricted `manage_group`/`group_convene` so non-Chief bots cannot remove Chief or hijack group admin; enforced Chief/non-quarantined checks and `isCompanionInvoke` preservation on `local_bot_invoke`.
+- **Cross-Host Sync, Chat Timeline & Render-Storm Prevention**:
+  - Fixed DM-originated group-linked `swarm_fanout` delegations being hidden from Chief's DM (`BotChatPanel`), prevented ephemeral `auto_retire` from deleting settled delegation cards, eliminated phantom `"Queued follow-up message"` bubbles on queued `handoff`/`manual` runs, and ensured Chief's swarm/recovery syntheses (`workRef: null`) increment unread counts while remote companion handoffs (`workRef: "companion:..."`) stay silent.
+  - Eliminated Chief flash, Chief unread wipe, and dropped clicks on inactive Remote / `local-docker` targets via atomic `pendingHostSelection` + awaited `local-docker` `sync()`.
+  - Persisted background WS `latestSeq` with bounded unread deduplication across Coding ↔ Bots tab toggles, preserved live `crossCallLinks` across host switches and `group.deleted` endpoints, hydrated `activeCompanionCalls` and pinned active runs/delegations in `/api/bootstrap`, batched branch-thread deltas at 32ms RAF, stabilized `BotCallPulseOverlay` observers to mount-only, and deduplicated `swarm_fanout` / localized all swarm & retry labels in `BotAutonomyMonitor` across all 5 locales (`en`, `zh`, `ko`, `ru`, `th`).
 
 ## [1.12.1] - 2026-12-30
 

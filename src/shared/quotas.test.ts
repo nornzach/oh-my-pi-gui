@@ -4,14 +4,14 @@
  * between readings so they jump while being read.
  */
 import { describe, expect, it } from "vitest";
-import type { TrayQuota } from "./ipc-types";
+import type { TrayQuota, TrayQuotaLimit } from "./ipc-types";
 import { fullestWindow, quotaLevel, quotaPercentText, remainingQuotaFraction, splitQuotaRows } from "./quotas";
 
-const window = (name: string, fraction: number, exhausted = false) => ({
+const window = (name: string, fraction: number, exhausted = false, limits: TrayQuotaLimit[] = []) => ({
 	window: name,
 	fraction,
 	exhausted,
-	limits: [],
+	limits,
 });
 
 describe("quota ranking", () => {
@@ -21,6 +21,56 @@ describe("quota ranking", () => {
 		expect(
 			[window("5h", 0.74), window("5h", 0.75), window("5h", 0.9), window("5h", 0.2, true)].map(quotaLevel),
 		).toEqual(["ok", "warning", "critical", "critical"]);
+	});
+
+	it("excludes media-only 30d windows from fullestWindow and urgency ranking when chat windows exist", () => {
+		const stencil: TrayQuota = {
+			name: "Stencil",
+			windows: [
+				window("5h", 0.15, false, [{ label: "omp pass", fraction: 0.15, exhausted: false }]),
+				window("wk", 0.35, false, [{ label: "omp pass", fraction: 0.35, exhausted: false }]),
+				window("30d", 1, true, [{ label: "omp pass media", fraction: 1, exhausted: true }]),
+			],
+		};
+
+		const chosen = fullestWindow(stencil);
+		expect(chosen?.window).toBe("wk");
+		expect(chosen?.exhausted).toBe(false);
+		expect(chosen ? quotaLevel(chosen) : undefined).toBe("ok");
+
+		const rows: TrayQuota[] = [
+			{ name: "Claude", windows: [window("5h", 0.8)] },
+			stencil,
+			{ name: "Codex", windows: [window("5h", 0.6)] },
+		];
+		const { top, more } = splitQuotaRows(rows, 2);
+		expect(top.map(quota => quota.name)).toEqual(["Claude", "Codex"]);
+		expect(more.map(quota => quota.name)).toEqual(["Stencil"]);
+	});
+
+	it("falls back to media-only windows when a provider has no non-media windows", () => {
+		const mediaOnly: TrayQuota = {
+			name: "MediaHost",
+			windows: [window("30d", 1, true, [{ label: "omp pass media", fraction: 1, exhausted: true }])],
+		};
+		const chosen = fullestWindow(mediaOnly);
+		expect(chosen?.window).toBe("30d");
+		expect(chosen?.exhausted).toBe(true);
+		expect(chosen ? quotaLevel(chosen) : undefined).toBe("critical");
+	});
+
+	it("keeps a window in primary ranking when it mixes non-media and media limits", () => {
+		const mixed: TrayQuota = {
+			name: "Mixed",
+			windows: [
+				window("5h", 0.2, false, [{ label: "chat", fraction: 0.2, exhausted: false }]),
+				window("30d", 1, true, [
+					{ label: "plan", fraction: 1, exhausted: true },
+					{ label: "plan media", fraction: 1, exhausted: true },
+				]),
+			],
+		};
+		expect(fullestWindow(mixed)?.window).toBe("30d");
 	});
 
 	it("shows the rows nearest a limit, ties to the earlier, both parts in provider order", () => {

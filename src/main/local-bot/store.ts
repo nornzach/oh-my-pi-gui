@@ -122,6 +122,7 @@ import {
 	type UpdateBotMemoryInput,
 	type UpdateGroupInput,
 } from "../../shared/bot-protocol";
+import { normalizeFallbackModels } from "../../shared/bot-retry";
 import { DEFAULT_GLOBAL_APPROVAL_POLICY } from "../../shared/bot-risk";
 import { nextFireAfter } from "../../shared/schedule";
 import type { TaskSchedule } from "../../shared/scheduler-types";
@@ -139,6 +140,7 @@ interface BotRow {
 	avatar_color: string | null;
 	instructions: string;
 	model: string;
+	fallback_models_json?: string | null;
 	engine: BotProfile["engine"];
 	status: BotProfile["status"];
 	section: string | null;
@@ -155,6 +157,8 @@ interface BotRow {
 	trust_zone?: BotTrustZone | null;
 	quiet_hours_json?: string | null;
 	autonomy_track?: BotAutonomyTrack | null;
+	parent_bot_id?: string | null;
+	ephemeral?: number | null;
 	created_at: number;
 	updated_at: number;
 }
@@ -265,6 +269,7 @@ interface RunRow {
 	routine_id: string | null;
 	mcp_grant_id?: string | null;
 	trigger: BotRun["trigger"];
+	source?: BotRun["source"] | null;
 	state: BotRunState;
 	created_at: number;
 	started_at: number | null;
@@ -380,12 +385,16 @@ interface DelegationRow {
 	id: string;
 	work_ref: string;
 	from_bot_id: string;
+	from_bot_name?: string | null;
 	to_bot_id: string;
+	to_bot_name?: string | null;
 	goal: string;
 	summary: string | null;
 	group_id?: string | null;
 	from_run_id?: string | null;
 	parent_work_ref?: string | null;
+	swarm_batch_id?: string | null;
+	supersedes_work_ref?: string | null;
 	handoff_mode?: string | null;
 	state: BotDelegation["state"];
 	result: string | null;
@@ -647,8 +656,20 @@ const fileWatchFromRow = (row: FileWatchRow): BotFileWatch => ({
 
 const MAX_PENDING_CHECK_BACKS_PER_BOT = 50;
 
+function parseFallbackModelsJson(raw: string | null | undefined, primaryModel?: string | null): string[] | undefined {
+	if (!raw) return undefined;
+	try {
+		const parsed = JSON.parse(raw);
+		const normalized = normalizeFallbackModels(parsed, primaryModel);
+		return normalized.length > 0 ? normalized : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 const botFromRow = (row: BotRow): BotProfile => {
 	const quietHours = parseQuietHoursJson(row.quiet_hours_json);
+	const fallbackModels = parseFallbackModelsJson(row.fallback_models_json, row.model);
 	const trustZone: BotTrustZone | undefined =
 		row.trust_zone === "quarantined" || row.trust_zone === "privileged" ? row.trust_zone : undefined;
 	const autonomyTrack: BotAutonomyTrack | undefined =
@@ -663,6 +684,7 @@ const botFromRow = (row: BotRow): BotProfile => {
 		avatarColor: row.avatar_color ?? undefined,
 		instructions: row.instructions,
 		model: row.model,
+		...(fallbackModels ? { fallbackModels } : {}),
 		engine: row.engine,
 		status: row.status,
 		section: row.section,
@@ -679,6 +701,8 @@ const botFromRow = (row: BotRow): BotProfile => {
 		...(trustZone ? { trustZone } : {}),
 		...(quietHours ? { quietHours } : {}),
 		...(autonomyTrack ? { autonomyTrack } : {}),
+		...(row.parent_bot_id ? { parentBotId: row.parent_bot_id } : {}),
+		...(row.ephemeral === 1 ? { ephemeral: true } : {}),
 		createdAt: row.created_at,
 		updatedAt: row.updated_at,
 	};
@@ -922,6 +946,7 @@ const runFromRow = (row: RunRow): BotRun => ({
 	...(row.thread_id ? { threadId: row.thread_id } : {}),
 	routineId: row.routine_id,
 	trigger: row.trigger,
+	...(row.source ? { source: row.source } : {}),
 	state: row.state,
 	createdAt: row.created_at,
 	startedAt: row.started_at,
@@ -1083,12 +1108,16 @@ const delegationFromRow = (row: DelegationRow): BotDelegation => ({
 	id: row.id,
 	workRef: row.work_ref,
 	fromBotId: row.from_bot_id,
+	...(row.from_bot_name != null ? { fromBotName: row.from_bot_name } : {}),
 	toBotId: row.to_bot_id,
+	...(row.to_bot_name != null ? { toBotName: row.to_bot_name } : {}),
 	goal: row.goal,
 	...(row.summary != null ? { summary: row.summary } : {}),
 	...(row.group_id != null ? { groupId: row.group_id } : {}),
 	...(row.from_run_id != null ? { fromRunId: row.from_run_id } : {}),
 	...(row.parent_work_ref != null ? { parentWorkRef: row.parent_work_ref } : {}),
+	...(row.swarm_batch_id != null ? { swarmBatchId: row.swarm_batch_id } : {}),
+	...(row.supersedes_work_ref != null ? { supersedesWorkRef: row.supersedes_work_ref } : {}),
 	...(row.handoff_mode === "transfer" || row.handoff_mode === "assign" ? { handoffMode: row.handoff_mode } : {}),
 	state: row.state,
 	result: row.result,
@@ -1455,7 +1484,11 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 		this.#ensureColumn("bots", "trust_zone", "TEXT");
 		this.#ensureColumn("bots", "quiet_hours_json", "TEXT");
 		this.#ensureColumn("bots", "autonomy_track", "TEXT");
+		this.#ensureColumn("bots", "parent_bot_id", "TEXT");
+		this.#ensureColumn("bots", "ephemeral", "INTEGER NOT NULL DEFAULT 0");
+		this.#ensureColumn("bots", "fallback_models_json", "TEXT");
 		this.#ensureColumn("runs", "group_id", "TEXT");
+		this.#ensureColumn("runs", "source", "TEXT");
 		this.#ensureColumn("runs", "model", "TEXT");
 		this.#ensureColumn("runs", "provider", "TEXT");
 		this.#ensureColumn("runs", "input_tokens", "INTEGER DEFAULT 0");
@@ -1502,6 +1535,10 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 		this.#ensureColumn("delegations", "from_run_id", "TEXT");
 		this.#ensureColumn("delegations", "parent_work_ref", "TEXT");
 		this.#ensureColumn("delegations", "handoff_mode", "TEXT");
+		this.#ensureColumn("delegations", "from_bot_name", "TEXT");
+		this.#ensureColumn("delegations", "to_bot_name", "TEXT");
+		this.#ensureColumn("delegations", "swarm_batch_id", "TEXT");
+		this.#ensureColumn("delegations", "supersedes_work_ref", "TEXT");
 		this.#ensureColumn("messages", "attachments_json", "TEXT");
 		this.#ensureColumn("messages", "client_message_id", "TEXT");
 		this.#ensureColumn("messages", "thread_id", "TEXT");
@@ -2330,6 +2367,11 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 			input.approvalTimeoutSec > 0
 				? Math.max(30, Math.min(86_400, Math.round(input.approvalTimeoutSec)))
 				: 600;
+		const parentBotId =
+			typeof input.parentBotId === "string" && input.parentBotId.trim() ? input.parentBotId.trim() : null;
+		const ephemeral = input.ephemeral === true;
+		const model = input.model?.trim() ?? "";
+		const fallbackModels = normalizeFallbackModels(input.fallbackModels, model);
 		const bot: BotProfile = {
 			id: randomUUID(),
 			name,
@@ -2339,7 +2381,8 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 			avatarShape: input.avatarShape?.trim() || undefined,
 			avatarColor: input.avatarColor?.trim() || undefined,
 			instructions: input.instructions?.trim() ?? "",
-			model: input.model?.trim() ?? "",
+			model,
+			...(fallbackModels.length > 0 ? { fallbackModels } : {}),
 			engine: input.engine ?? "omp",
 			status: "ready",
 			section: input.section ?? null,
@@ -2366,6 +2409,8 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 			...(input.autonomyTrack === "standard" || input.autonomyTrack === "executive"
 				? { autonomyTrack: input.autonomyTrack }
 				: {}),
+			...(parentBotId ? { parentBotId } : {}),
+			...(ephemeral ? { ephemeral: true } : {}),
 			createdAt: now,
 			updatedAt: now,
 		};
@@ -2373,11 +2418,12 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 			.prepare(
 				`INSERT INTO bots(
 					id, name, avatar, role, is_main, avatar_shape, avatar_color,
-					instructions, model, engine, status, section, pinned, approval_mode, work_dir,
+					instructions, model, fallback_models_json, engine, status, section, pinned, approval_mode, work_dir,
 					act_mode, computer_enabled, computer_takeover, cross_instance, approval_timeout_sec,
 					daily_budget_usd, max_run_cost_usd, trust_zone, quiet_hours_json, autonomy_track,
+					parent_bot_id, ephemeral,
 					created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				bot.id,
@@ -2389,6 +2435,7 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 				bot.avatarColor ?? null,
 				bot.instructions,
 				bot.model,
+				fallbackModels.length > 0 ? JSON.stringify(fallbackModels) : null,
 				bot.engine,
 				bot.status,
 				bot.section ?? null,
@@ -2405,13 +2452,18 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 				bot.trustZone ?? null,
 				bot.quietHours ? JSON.stringify(bot.quietHours) : null,
 				bot.autonomyTrack ?? null,
+				parentBotId,
+				ephemeral ? 1 : 0,
 				bot.createdAt,
 				bot.updatedAt,
 			);
 		return bot;
 	}
 
-	updateBot(id: string, patch: UpdateBotInput): BotProfile | null {
+	updateBot(
+		id: string,
+		patch: UpdateBotInput & { parentBotId?: string | null; ephemeral?: boolean },
+	): BotProfile | null {
 		const current = this.getBot(id);
 		if (!current) return null;
 		const nextName = patch.name !== undefined ? patch.name.trim() || current.name : current.name;
@@ -2431,6 +2483,18 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 			patch.autonomyTrack === "standard" || patch.autonomyTrack === "executive"
 				? patch.autonomyTrack
 				: current.autonomyTrack;
+		const nextParentBotId =
+			patch.parentBotId !== undefined
+				? typeof patch.parentBotId === "string" && patch.parentBotId.trim()
+					? patch.parentBotId.trim()
+					: null
+				: (current.parentBotId ?? null);
+		const nextEphemeral = patch.ephemeral !== undefined ? Boolean(patch.ephemeral) : Boolean(current.ephemeral);
+		const nextModel = patch.model !== undefined ? patch.model.trim() : current.model;
+		const nextFallbackModels = normalizeFallbackModels(
+			patch.fallbackModels !== undefined ? patch.fallbackModels : current.fallbackModels,
+			nextModel,
+		);
 		const next: BotProfile = {
 			...current,
 			...patch,
@@ -2438,7 +2502,7 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 			role: patch.role !== undefined ? patch.role.trim().slice(0, 48) || undefined : current.role,
 			avatar: patch.avatar !== undefined ? patch.avatar.trim() || initials(nextName) : current.avatar,
 			instructions: patch.instructions !== undefined ? patch.instructions.trim() : current.instructions,
-			model: patch.model !== undefined ? patch.model.trim() : current.model,
+			model: nextModel,
 			approvalMode: patch.approvalMode ?? current.approvalMode ?? "inherit",
 			actMode: patch.actMode ?? current.actMode ?? "auto",
 			computerEnabled:
@@ -2468,13 +2532,29 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 			...(nextAutonomyTrack ? { autonomyTrack: nextAutonomyTrack } : {}),
 			updatedAt: Date.now(),
 		};
+		if (nextParentBotId) {
+			next.parentBotId = nextParentBotId;
+		} else {
+			delete next.parentBotId;
+		}
+		if (nextEphemeral) {
+			next.ephemeral = true;
+		} else {
+			delete next.ephemeral;
+		}
+		if (nextFallbackModels.length > 0) {
+			next.fallbackModels = nextFallbackModels;
+		} else {
+			delete next.fallbackModels;
+		}
 		this.#db
 			.prepare(
 				`UPDATE bots SET
 					name = ?, avatar = ?, role = ?, avatar_shape = ?, avatar_color = ?,
-					instructions = ?, model = ?, section = ?, pinned = ?, approval_mode = ?, work_dir = ?,
+					instructions = ?, model = ?, fallback_models_json = ?, section = ?, pinned = ?, approval_mode = ?, work_dir = ?,
 					act_mode = ?, computer_enabled = ?, computer_takeover = ?, cross_instance = ?, approval_timeout_sec = ?,
 					daily_budget_usd = ?, max_run_cost_usd = ?, trust_zone = ?, quiet_hours_json = ?, autonomy_track = ?,
+					parent_bot_id = ?, ephemeral = ?,
 					updated_at = ?
 				WHERE id = ?`,
 			)
@@ -2486,6 +2566,7 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 				next.avatarColor ?? null,
 				next.instructions,
 				next.model,
+				nextFallbackModels.length > 0 ? JSON.stringify(nextFallbackModels) : null,
 				next.section ?? null,
 				next.pinned ? 1 : 0,
 				next.approvalMode ?? "inherit",
@@ -2500,6 +2581,8 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 				next.trustZone ?? null,
 				next.quietHours ? JSON.stringify(next.quietHours) : null,
 				next.autonomyTrack ?? null,
+				nextParentBotId,
+				nextEphemeral ? 1 : 0,
 				next.updatedAt,
 				next.id,
 			);
@@ -2517,6 +2600,22 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 	deleteBot(id: string): void {
 		this.flushLogs();
 		this.#tx(() => {
+			const now = Date.now();
+			const targetRow = this.#stmt("SELECT name, parent_bot_id FROM bots WHERE id = ?").get(id) as
+				| { name?: string | null; parent_bot_id?: string | null }
+				| undefined;
+			const parentBotId =
+				targetRow?.parent_bot_id && targetRow.parent_bot_id !== id ? targetRow.parent_bot_id : null;
+			this.#stmt("UPDATE bots SET parent_bot_id = ?, updated_at = ? WHERE parent_bot_id = ?").run(
+				parentBotId,
+				now,
+				id,
+			);
+			if (targetRow?.name) {
+				this.#stmt(
+					"UPDATE delegations SET to_bot_name = ? WHERE to_bot_id = ? AND (to_bot_name IS NULL OR to_bot_name = '') AND state IN ('done', 'failed', 'cancelled')",
+				).run(targetRow.name, id);
+			}
 			this.#stmt("DELETE FROM messages WHERE bot_id = ?").run(id);
 			this.#stmt("DELETE FROM bot_threads WHERE bot_id = ?").run(id);
 			this.#stmt("DELETE FROM tool_steps WHERE bot_id = ?").run(id);
@@ -2530,7 +2629,9 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 			this.#stmt("DELETE FROM routine_executions WHERE bot_id = ?").run(id);
 			this.#stmt("DELETE FROM routine_proposals WHERE bot_id = ?").run(id);
 			this.#stmt("DELETE FROM routines WHERE bot_id = ?").run(id);
-			this.#stmt("DELETE FROM delegations WHERE from_bot_id = ? OR to_bot_id = ?").run(id, id);
+			this.#stmt(
+				"DELETE FROM delegations WHERE from_bot_id = ? OR (to_bot_id = ? AND state NOT IN ('done', 'failed', 'cancelled'))",
+			).run(id, id);
 			this.#memory.deleteScope("bot", id);
 			this.#stmt("DELETE FROM bot_open_loops WHERE bot_id = ?").run(id);
 			this.#stmt("DELETE FROM bot_inner_thoughts WHERE bot_id = ?").run(id);
@@ -3001,7 +3102,7 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 			LEFT JOIN runs r ON r.id = m.run_id
 			LEFT JOIN routines rt ON rt.id = r.routine_id
 			WHERE m.bot_id = ? AND m.thread_id IS NULL AND m.role = 'assistant' AND m.run_id IS NOT NULL AND m.created_at > ?
-				AND NOT (COALESCE(m.source, 'chat') = 'handoff' AND m.sender_bot_id IS NULL)
+				AND NOT (COALESCE(m.source, 'chat') = 'handoff' AND m.work_ref IS NOT NULL AND m.sender_bot_id IS NULL)
 				AND COALESCE(r.trigger, '') != 'routine'
 				AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
 				AND COALESCE(rt.track, 'custom') = 'custom'
@@ -3019,7 +3120,7 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 			LEFT JOIN runs r ON r.id = m.run_id
 			LEFT JOIN routines rt ON rt.id = r.routine_id
 			WHERE m.bot_id = ? AND m.thread_id IS NULL AND m.role = 'assistant' AND m.run_id IS NOT NULL AND m.created_at > ?
-				AND NOT (COALESCE(m.source, 'chat') = 'handoff' AND m.sender_bot_id IS NULL)
+				AND NOT (COALESCE(m.source, 'chat') = 'handoff' AND m.work_ref IS NOT NULL AND m.sender_bot_id IS NULL)
 				AND COALESCE(r.trigger, '') != 'routine'
 				AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
 				AND COALESCE(rt.track, 'custom') = 'custom'
@@ -3559,9 +3660,11 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 		groupId: string | null = null,
 		threadId: string | null = null,
 		mcpGrantId: string | null = null,
+		source: BotRun["source"] | null = null,
 	): BotRun {
 		const normalizedThreadId = threadId?.trim() || null;
 		const normalizedMcpGrantId = mcpGrantId?.trim() || null;
+		const normalizedSource = source ?? null;
 		const run: BotRun = {
 			id: randomUUID(),
 			botId,
@@ -3569,6 +3672,7 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 			...(normalizedThreadId ? { threadId: normalizedThreadId } : {}),
 			routineId,
 			trigger,
+			...(normalizedSource ? { source: normalizedSource } : {}),
 			state: "queued",
 			createdAt: Date.now(),
 			startedAt: null,
@@ -3577,8 +3681,8 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 		};
 		this.#db
 			.prepare(
-				`INSERT INTO runs(id, bot_id, group_id, thread_id, routine_id, mcp_grant_id, trigger, state, created_at, started_at, ended_at, error)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT INTO runs(id, bot_id, group_id, thread_id, routine_id, mcp_grant_id, trigger, source, state, created_at, started_at, ended_at, error)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 			.run(
 				run.id,
@@ -3588,6 +3692,7 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 				run.routineId,
 				normalizedMcpGrantId,
 				run.trigger,
+				normalizedSource,
 				run.state,
 				run.createdAt,
 				run.startedAt,
@@ -3811,7 +3916,7 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 	}
 
 	listRuns(botId?: string, limit = 150): BotRun[] {
-		const rows = (botId
+		const recentRows = (botId
 			? this.#db
 					.prepare(
 						`SELECT r.*, q.position AS queue_order
@@ -3831,7 +3936,32 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 						LIMIT ?`,
 					)
 					.all(limit)) as unknown as RunRow[];
-		return rows.map(runFromRow);
+		const activeRows = (botId
+			? this.#db
+					.prepare(
+						`SELECT r.*, q.position AS queue_order
+						FROM runs r
+						LEFT JOIN queued_runs q ON q.run_id = r.id
+						WHERE r.bot_id = ? AND r.state IN ('queued', 'running')
+						ORDER BY r.created_at DESC`,
+					)
+					.all(botId)
+			: this.#db
+					.prepare(
+						`SELECT r.*, q.position AS queue_order
+						FROM runs r
+						LEFT JOIN queued_runs q ON q.run_id = r.id
+						WHERE r.state IN ('queued', 'running')
+						ORDER BY r.created_at DESC`,
+					)
+					.all()) as unknown as RunRow[];
+		if (activeRows.length === 0) return recentRows.map(runFromRow);
+		const byId = new Map<string, RunRow>();
+		for (const row of recentRows) byId.set(row.id, row);
+		for (const row of activeRows) {
+			if (!byId.has(row.id)) byId.set(row.id, row);
+		}
+		return [...byId.values()].sort((a, b) => b.created_at - a.created_at).map(runFromRow);
 	}
 
 	listRoutineRuns(botId?: string, limit = 150): BotRun[] {
@@ -3921,7 +4051,15 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 		this.#db.prepare("UPDATE tool_steps SET state = 'failed', ended_at = ? WHERE state = 'running'").run(now);
 		this.#db
 			.prepare(
-				"UPDATE delegations SET state = 'failed', result = COALESCE(result, 'App restarted'), updated_at = ? WHERE state IN ('queued', 'running', 'waiting')",
+				`UPDATE delegations
+				SET state = 'failed',
+					result = CASE
+						WHEN state = 'waiting' AND result IS NOT NULL AND result != ''
+							THEN 'App restarted (was waiting: ' || result || ')'
+						ELSE COALESCE(result, 'App restarted')
+					END,
+					updated_at = ?
+				WHERE state IN ('queued', 'running', 'waiting')`,
 			)
 			.run(now);
 		this.#db
@@ -4510,6 +4648,13 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 		return Boolean(row);
 	}
 
+	hasGroupResultForRun(groupId: string, runId: string, senderBotId: string): boolean {
+		const row = this.#stmt(
+			"SELECT 1 AS hit FROM group_messages WHERE group_id = ? AND run_id = ? AND sender_bot_id = ? AND intent = 'result' LIMIT 1",
+		).get(groupId, runId, senderBotId) as { hit: number } | undefined;
+		return Boolean(row);
+	}
+
 	updateGroupMessageViewCard(
 		messageId: string,
 		patch: { state: "answered" | "dismissed"; answer?: string },
@@ -4579,6 +4724,12 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 		fromRunId?: string | null,
 		parentWorkRef?: string | null,
 		handoffMode?: "assign" | "transfer",
+		meta?: {
+			fromBotName?: string | null;
+			toBotName?: string | null;
+			swarmBatchId?: string | null;
+			supersedesWorkRef?: string | null;
+		},
 	): BotDelegation {
 		return this.#tx(() => {
 			const nextNum = Number(this.getSetting("delegation.seq") ?? "0") + 1;
@@ -4590,16 +4741,26 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 			const cleanParentWorkRef = parentWorkRef?.trim() || null;
 			const cleanHandoffMode: "assign" | "transfer" | null =
 				handoffMode === "transfer" ? "transfer" : handoffMode === "assign" ? "assign" : null;
+			const cleanFromBotName =
+				(meta?.fromBotName !== undefined ? meta.fromBotName?.trim() : this.getBot(fromBotId)?.name?.trim()) || null;
+			const cleanToBotName =
+				(meta?.toBotName !== undefined ? meta.toBotName?.trim() : this.getBot(toBotId)?.name?.trim()) || null;
+			const cleanSwarmBatchId = meta?.swarmBatchId?.trim() || null;
+			const cleanSupersedesWorkRef = meta?.supersedesWorkRef?.trim().replace(/^#+/, "") || null;
 			const delegation: BotDelegation = {
 				id: randomUUID(),
 				workRef: `W${nextNum}`,
 				fromBotId,
+				...(cleanFromBotName ? { fromBotName: cleanFromBotName } : {}),
 				toBotId,
+				...(cleanToBotName ? { toBotName: cleanToBotName } : {}),
 				goal,
 				...(cleanSummary ? { summary: cleanSummary } : {}),
 				...(cleanGroupId ? { groupId: cleanGroupId } : {}),
 				...(cleanFromRunId ? { fromRunId: cleanFromRunId } : {}),
 				...(cleanParentWorkRef ? { parentWorkRef: cleanParentWorkRef } : {}),
+				...(cleanSwarmBatchId ? { swarmBatchId: cleanSwarmBatchId } : {}),
+				...(cleanSupersedesWorkRef ? { supersedesWorkRef: cleanSupersedesWorkRef } : {}),
 				...(cleanHandoffMode ? { handoffMode: cleanHandoffMode } : {}),
 				state: "queued",
 				result: null,
@@ -4607,18 +4768,22 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 				updatedAt: now,
 			};
 			this.#stmt(
-				`INSERT INTO delegations(id, work_ref, from_bot_id, to_bot_id, goal, summary, group_id, from_run_id, parent_work_ref, handoff_mode, state, result, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT INTO delegations(id, work_ref, from_bot_id, from_bot_name, to_bot_id, to_bot_name, goal, summary, group_id, from_run_id, parent_work_ref, swarm_batch_id, supersedes_work_ref, handoff_mode, state, result, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			).run(
 				delegation.id,
 				delegation.workRef,
 				delegation.fromBotId,
+				cleanFromBotName,
 				delegation.toBotId,
+				cleanToBotName,
 				delegation.goal,
 				cleanSummary,
 				cleanGroupId,
 				cleanFromRunId,
 				cleanParentWorkRef,
+				cleanSwarmBatchId,
+				cleanSupersedesWorkRef,
 				cleanHandoffMode,
 				delegation.state,
 				delegation.result,
@@ -4739,11 +4904,29 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 		return next;
 	}
 
+	getDelegationByWorkRef(workRef: string): BotDelegation | null {
+		const normalized = workRef.trim().replace(/^#+/, "");
+		if (!normalized) return null;
+		const row = this.#stmt("SELECT * FROM delegations WHERE work_ref = ? ORDER BY created_at DESC LIMIT 1").get(
+			normalized,
+		) as unknown as DelegationRow | undefined;
+		return row ? delegationFromRow(row) : null;
+	}
+
 	listDelegations(limit = 100): BotDelegation[] {
-		const rows = this.#db
+		const recentRows = this.#db
 			.prepare("SELECT * FROM delegations ORDER BY created_at DESC LIMIT ?")
 			.all(limit) as unknown as DelegationRow[];
-		return rows.map(delegationFromRow);
+		const activeRows = this.#db
+			.prepare("SELECT * FROM delegations WHERE state IN ('queued', 'running', 'waiting') ORDER BY created_at DESC")
+			.all() as unknown as DelegationRow[];
+		if (activeRows.length === 0) return recentRows.map(delegationFromRow);
+		const byId = new Map<string, DelegationRow>();
+		for (const row of recentRows) byId.set(row.id, row);
+		for (const row of activeRows) {
+			if (!byId.has(row.id)) byId.set(row.id, row);
+		}
+		return [...byId.values()].sort((a, b) => b.created_at - a.created_at).map(delegationFromRow);
 	}
 
 	clearDelegationsForBot(botId: string): void {

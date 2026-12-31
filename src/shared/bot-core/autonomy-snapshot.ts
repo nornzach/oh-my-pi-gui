@@ -109,6 +109,8 @@ const TOOL_CATEGORY_MAP: Readonly<Record<string, BotAutonomyCallCategory>> = {
 	manage_group: "collab",
 	delegate_work: "collab",
 	dispatch_work: "collab",
+	swarm_fanout: "collab",
+	wait_work: "collab",
 };
 
 /** Single source of truth for SQL `WHERE LOWER(tool_name) IN (...)` filtering. */
@@ -131,7 +133,14 @@ export function classifyAutonomyAudit(action: string): BotAutonomyCallCategory |
 		clean.startsWith("routine.") ||
 		clean === "webhook.fire" ||
 		clean === "webhook.guardrail_cap" ||
-		clean === "file_watch.fire"
+		clean === "file_watch.fire" ||
+		clean === "run.retry" ||
+		clean === "run.resume_retry" ||
+		clean === "run.session_healed" ||
+		clean === "run.model_failover" ||
+		clean === "run.phoenix_resurrect" ||
+		clean === "run.phoenix_exhausted" ||
+		clean === "run.orphan_reaped"
 	) {
 		return "track";
 	}
@@ -157,7 +166,12 @@ export function classifyAutonomyAudit(action: string): BotAutonomyCallCategory |
 		clean.startsWith("speculative.") ||
 		clean.startsWith("human_request.") ||
 		clean.startsWith("deferred_approval.") ||
-		clean.startsWith("group.convene")
+		clean.startsWith("group.convene") ||
+		clean.startsWith("swarm.") ||
+		clean === "delegation.auto_recover_wake" ||
+		clean === "bot.ephemeral_reclaimed" ||
+		clean === "bot.retired" ||
+		clean === "bot.retire"
 	) {
 		return "collab";
 	}
@@ -201,10 +215,57 @@ function pickStringArg(args: Record<string, unknown>, keys: readonly string[]): 
 	return null;
 }
 
+function canonicalCallName(name: string): string {
+	return name
+		.trim()
+		.toLowerCase()
+		.replace(/[._-]+/g, "_");
+}
+
 function summarizeToolArgs(toolName: string, args: Record<string, unknown>): string | null {
+	const safeArgs = args && typeof args === "object" ? args : {};
+	if (toolName === "swarm_fanout") {
+		const taskCount = Array.isArray(safeArgs.tasks) ? safeArgs.tasks.length : 0;
+		const mode = pickStringArg(safeArgs, ["on_complete", "onComplete"]) ?? "wake_each";
+		const group = pickStringArg(safeArgs, ["group", "group_id", "groupId", "create_group_name", "createGroupName"]);
+		const parts: string[] = [];
+		if (taskCount > 0) {
+			parts.push(`${taskCount} ${taskCount === 1 ? "task" : "tasks"}`);
+		}
+		parts.push(mode);
+		if (group) {
+			parts.push(`group: ${group}`);
+		}
+		return truncateText(parts.join(" · "), MAX_SUMMARY_CHARS) ?? "swarm fan-out";
+	}
+	if (toolName === "dispatch_work" || toolName === "delegate_work") {
+		const to = pickStringArg(safeArgs, ["to", "bot", "bot_name", "botName", "toBotId"]);
+		const desc = pickStringArg(safeArgs, ["summary", "goal"]);
+		if (to && desc) return truncateText(`→ ${to}: ${desc}`, MAX_SUMMARY_CHARS);
+		if (to) return truncateText(`→ ${to}`, MAX_SUMMARY_CHARS);
+		if (desc) return truncateText(desc, MAX_SUMMARY_CHARS);
+		return null;
+	}
+	if (toolName === "retire_bot" || toolName === "stop_bot") {
+		const target = pickStringArg(safeArgs, ["bot", "bot_id", "botId", "name", "bot_name", "botName"]);
+		const reason = pickStringArg(safeArgs, ["reason"]);
+		if (target && reason) return truncateText(`${target} · ${reason}`, MAX_SUMMARY_CHARS);
+		if (target) return truncateText(target, MAX_SUMMARY_CHARS);
+		return null;
+	}
+	if (toolName === "wait_work") {
+		const mode = pickStringArg(safeArgs, ["mode"]) ?? "all";
+		const refs = Array.isArray(safeArgs.work_refs)
+			? safeArgs.work_refs
+			: Array.isArray(safeArgs.workRefs)
+				? safeArgs.workRefs
+				: [];
+		const parts = [mode, `${refs.length} ${refs.length === 1 ? "ref" : "refs"}`];
+		return truncateText(parts.join(" · "), MAX_SUMMARY_CHARS);
+	}
 	if (!args || typeof args !== "object") return null;
-	const action = pickStringArg(args, ["action", "mode", "operation", "verdict"]);
-	const target = pickStringArg(args, [
+	const action = pickStringArg(safeArgs, ["action", "mode", "operation", "verdict"]);
+	const target = pickStringArg(safeArgs, [
 		"slug",
 		"name",
 		"service_name",
@@ -230,7 +291,7 @@ function summarizeToolArgs(toolName: string, args: Record<string, unknown>): str
 	if (action) parts.push(action);
 	if (target && target !== action) parts.push(target);
 	if (parts.length === 0 && toolName === "shadow_advisor") {
-		const round = typeof args.round === "number" ? `round ${args.round}` : null;
+		const round = typeof safeArgs.round === "number" ? `round ${safeArgs.round}` : null;
 		if (round) parts.push(round);
 	}
 	return truncateText(parts.join(" · "), MAX_SUMMARY_CHARS);
@@ -482,11 +543,24 @@ export function buildAutonomySnapshot(input: BuildAutonomySnapshotInput): BotAut
 		if (!category) continue;
 		const normalizedAction = entry.action.trim().toLowerCase();
 
-		// Never deduplicate Watchdog quarantine, budget guardrail, or speculative merge/discard events.
+		// Never deduplicate Watchdog quarantine, budget guardrail, speculative merge/discard,
+		// run retries/session heals/model failover/phoenix watchdog, swarm wave wakes/caps,
+		// delegation recovery wakes, or ephemeral reclamation events.
 		const alwaysKeep =
 			normalizedAction === "self_extend.watchdog_quarantine" ||
 			normalizedAction.startsWith("budget.") ||
-			normalizedAction.startsWith("speculative.");
+			normalizedAction.startsWith("speculative.") ||
+			normalizedAction === "run.retry" ||
+			normalizedAction === "run.resume_retry" ||
+			normalizedAction === "run.session_healed" ||
+			normalizedAction === "run.model_failover" ||
+			normalizedAction === "run.phoenix_resurrect" ||
+			normalizedAction === "run.phoenix_exhausted" ||
+			normalizedAction === "run.orphan_reaped" ||
+			normalizedAction === "swarm.wave_wake" ||
+			normalizedAction === "swarm.wave_cap" ||
+			normalizedAction === "delegation.auto_recover_wake" ||
+			normalizedAction === "bot.ephemeral_reclaimed";
 
 		if (!alwaysKeep && entry.runId) {
 			if (
@@ -497,13 +571,23 @@ export function buildAutonomySnapshot(input: BuildAutonomySnapshotInput): BotAut
 			) {
 				continue;
 			}
+			const canonicalAction = canonicalCallName(normalizedAction);
 			const runTools = toolStepKeysByRun.get(entry.runId);
 			if (
-				runTools?.some(
-					t =>
-						(normalizedAction === t.toolName || normalizedAction.startsWith(`${t.toolName}.`)) &&
-						Math.abs(entry.createdAt - t.startedAt) < 120_000,
-				)
+				runTools?.some(t => {
+					if (Math.abs(entry.createdAt - t.startedAt) >= 120_000) return false;
+					const canonicalTool = canonicalCallName(t.toolName);
+					if (canonicalAction === canonicalTool || canonicalAction.startsWith(`${canonicalTool}_`)) {
+						return true;
+					}
+					if (
+						(canonicalAction === "bot_retire" || canonicalAction === "bot_retired") &&
+						canonicalTool === "retire_bot"
+					) {
+						return true;
+					}
+					return false;
+				})
 			) {
 				continue;
 			}

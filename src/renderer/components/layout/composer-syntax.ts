@@ -24,6 +24,8 @@ const SECRET_ID = /^[a-z\d._-]+$/i;
 const SPAN_END = /`+|\r?\n(?=[\t ]*\r?\n| {0,3}(?:`{3}|~{3}))/g;
 const FENCE_END = /^ {0,3}(`{3,}|~{3,})[\t ]*$/gm;
 const LINE_END = /[\r\n]/g;
+/** Very large pastes skip syntax painting entirely (mirrors `MAX_MAGIC_KEYWORD_TEXT_LENGTH`). */
+export const MAX_COMPOSER_SYNTAX_TEXT_LENGTH = 50_000;
 
 function matchAt(pattern: RegExp, text: string, from: number): RegExpExecArray | null {
 	pattern.lastIndex = from;
@@ -77,12 +79,26 @@ function codeFenceEnd(text: string, from: number, endOfRun: number, promptStart:
 	return text.length;
 }
 
-function codeSpanEnd(text: string, endOfRun: number, width: number): number | undefined {
+function codeSpanEnd(
+	text: string,
+	endOfRun: number,
+	width: number,
+	unmatchedUntil: Map<number, number>,
+): number | undefined {
+	const knownStop = unmatchedUntil.get(width);
+	if (knownStop !== undefined && endOfRun <= knownStop) return undefined;
 	SPAN_END.lastIndex = endOfRun;
-	for (let close = SPAN_END.exec(text); close && close[0][0] === "`"; close = SPAN_END.exec(text)) {
+	let stop = text.length;
+	for (let close = SPAN_END.exec(text); close; close = SPAN_END.exec(text)) {
+		if (close[0][0] !== "`") {
+			stop = close.index;
+			break;
+		}
 		if (close[0].length === width) return SPAN_END.lastIndex;
 	}
-	// An unmatched backtick stays literal prose (Core `maskNonProse` parity).
+	// An unmatched backtick stays literal prose (Core `maskNonProse` parity); remember the scan
+	// boundary so repeated runs of this width in the same paragraph stay linear.
+	unmatchedUntil.set(width, stop);
 	return undefined;
 }
 
@@ -102,8 +118,10 @@ export function composerSyntaxTokens(
 	commands: ReadonlyMap<string, AvailableCommand>,
 ): ComposerSyntaxToken[] {
 	const tokens: ComposerSyntaxToken[] = [];
+	if (text.length > MAX_COMPOSER_SYNTAX_TEXT_LENGTH) return tokens;
 	let promptStart = text.search(/\S/u);
 	if (promptStart < 0) return tokens;
+	const unmatchedBacktickUntil = new Map<number, number>();
 
 	const mode = parseComposerMode(text);
 	if (mode) {
@@ -141,7 +159,7 @@ export function composerSyntaxTokens(
 				to = fenceEnd;
 				kind = "code";
 			} else if (char === "`") {
-				const spanEnd = codeSpanEnd(text, runEnd, runEnd - from);
+				const spanEnd = codeSpanEnd(text, runEnd, runEnd - from, unmatchedBacktickUntil);
 				if (spanEnd !== undefined) {
 					to = spanEnd;
 					kind = "code";

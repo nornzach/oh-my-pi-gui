@@ -17,6 +17,7 @@ import {
 	Settings2,
 	Users,
 	X,
+	Zap,
 } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isSilentBackgroundBotRun, isSilentBackgroundFailureRun } from "../../../shared/bot-core/background-runs";
@@ -82,6 +83,261 @@ export interface BotRosterSidebarProps {
 }
 
 type AttentionTier = 1 | 2 | 3 | 4 | 5 | 6;
+
+const MAX_SUBBOT_INDENT_DEPTH = 2;
+const SWARM_CLUSTER_THRESHOLD = 4;
+
+interface SubBotSortMetric {
+	tier: AttentionTier;
+	activityAt: number;
+	updatedAt: number;
+}
+
+interface OrderedSubBot {
+	bot: BotProfile;
+	depth: number;
+	parentId: string | null;
+}
+
+interface EphemeralRollupStatus {
+	tier: AttentionTier;
+	working: boolean;
+}
+
+type FractalDisplayItem =
+	| { kind: "bot"; entry: OrderedSubBot }
+	| {
+			kind: "swarm-cluster";
+			clusterKey: string;
+			parentId: string;
+			depth: number;
+			count: number;
+			runningCount: number;
+			waitingCount: number;
+			failedCount: number;
+			hasUrgent: boolean;
+			expanded: boolean;
+	  };
+
+function subbotIndentClass(depth: number): string | undefined {
+	if (depth <= 0) return undefined;
+	if (depth === 1) return "ml-3 border-l border-(--omp-border-muted)/70 pl-1.5";
+	return "ml-6 border-l border-(--omp-border-muted)/70 pl-1.5";
+}
+
+function orderFractalSubBots(
+	bots: readonly BotProfile[],
+	getMetric: (bot: BotProfile) => SubBotSortMetric,
+): OrderedSubBot[] {
+	if (bots.length === 0) return [];
+	const visibleById = new Map<string, BotProfile>();
+	for (const bot of bots) {
+		visibleById.set(bot.id, bot);
+	}
+
+	const childrenByParent = new Map<string, BotProfile[]>();
+	const roots: BotProfile[] = [];
+	for (const bot of bots) {
+		const parentId = bot.parentBotId ?? null;
+		const parent = parentId && parentId !== bot.id ? visibleById.get(parentId) : undefined;
+		if (parent && !parent.isMain) {
+			let list = childrenByParent.get(parent.id);
+			if (!list) {
+				list = [];
+				childrenByParent.set(parent.id, list);
+			}
+			list.push(bot);
+		} else {
+			roots.push(bot);
+		}
+	}
+
+	// Bottom-up subtree urgency aggregation so an idle specialist whose depth-1/2 worker
+	// needs approval or errored bubbles to the top of the sidebar.
+	const subtreeMetricById = new Map<string, SubBotSortMetric>();
+	const visiting = new Set<string>();
+	const computeSubtreeMetric = (bot: BotProfile): SubBotSortMetric => {
+		const cached = subtreeMetricById.get(bot.id);
+		if (cached) return cached;
+		const own = getMetric(bot);
+		if (visiting.has(bot.id)) return own;
+		visiting.add(bot.id);
+		let bestTier: AttentionTier = own.tier;
+		let maxActivityAt = own.activityAt;
+		let maxUpdatedAt = own.updatedAt;
+		const children = childrenByParent.get(bot.id);
+		if (children) {
+			for (const child of children) {
+				const childMetric = computeSubtreeMetric(child);
+				if (childMetric.tier < bestTier) bestTier = childMetric.tier;
+				if (childMetric.activityAt > maxActivityAt) maxActivityAt = childMetric.activityAt;
+				if (childMetric.updatedAt > maxUpdatedAt) maxUpdatedAt = childMetric.updatedAt;
+			}
+		}
+		visiting.delete(bot.id);
+		const aggregated: SubBotSortMetric = {
+			tier: bestTier,
+			activityAt: maxActivityAt,
+			updatedAt: maxUpdatedAt,
+		};
+		subtreeMetricById.set(bot.id, aggregated);
+		return aggregated;
+	};
+	for (const bot of bots) {
+		computeSubtreeMetric(bot);
+	}
+
+	const compareBySubtree = (a: BotProfile, b: BotProfile): number => {
+		const aMetric = subtreeMetricById.get(a.id) ?? getMetric(a);
+		const bMetric = subtreeMetricById.get(b.id) ?? getMetric(b);
+		if (aMetric.tier !== bMetric.tier) return aMetric.tier - bMetric.tier;
+		if (aMetric.activityAt !== bMetric.activityAt) return bMetric.activityAt - aMetric.activityAt;
+		return bMetric.updatedAt - aMetric.updatedAt;
+	};
+
+	roots.sort(compareBySubtree);
+	for (const list of childrenByParent.values()) {
+		list.sort(compareBySubtree);
+	}
+
+	const ordered: OrderedSubBot[] = [];
+	const visited = new Set<string>();
+
+	const visit = (bot: BotProfile, rawDepth: number, resolvedParentId: string | null) => {
+		if (visited.has(bot.id)) return;
+		visited.add(bot.id);
+		ordered.push({
+			bot,
+			depth: Math.min(rawDepth, MAX_SUBBOT_INDENT_DEPTH),
+			parentId: resolvedParentId,
+		});
+		const children = childrenByParent.get(bot.id);
+		if (!children) return;
+		for (const child of children) {
+			visit(child, rawDepth + 1, bot.id);
+		}
+	};
+
+	for (const root of roots) {
+		visit(root, 0, root.parentBotId ?? null);
+	}
+
+	// Cycle guard: ensure cyclic sub-trees without an external root still render cleanly.
+	if (visited.size < bots.length) {
+		const remaining = bots.filter(b => !visited.has(b.id)).sort(compareBySubtree);
+		for (const orphan of remaining) {
+			if (!visited.has(orphan.id)) {
+				visit(orphan, 0, orphan.parentBotId ?? null);
+			}
+		}
+	}
+
+	return ordered;
+}
+
+function buildFractalDisplayItems(
+	hostKey: string,
+	ordered: readonly OrderedSubBot[],
+	getStatus: (bot: BotProfile) => { tier: AttentionTier; working: boolean; waiting: boolean; failed: boolean },
+	expandedByKey: Readonly<Record<string, boolean>>,
+	forceExpandAll: boolean,
+): FractalDisplayItem[] {
+	if (ordered.length === 0) return [];
+	const directEphemeralByParent = new Map<string, OrderedSubBot[]>();
+	for (const entry of ordered) {
+		if (entry.bot.ephemeral !== true) continue;
+		const pKey = entry.parentId ?? "__root__";
+		let list = directEphemeralByParent.get(pKey);
+		if (!list) {
+			list = [];
+			directEphemeralByParent.set(pKey, list);
+		}
+		list.push(entry);
+	}
+
+	const clusteredParentKeys = new Set<string>();
+	for (const [pKey, list] of directEphemeralByParent) {
+		if (list.length >= SWARM_CLUSTER_THRESHOLD) {
+			clusteredParentKeys.add(pKey);
+		}
+	}
+	if (clusteredParentKeys.size === 0) {
+		return ordered.map(entry => ({ kind: "bot", entry }));
+	}
+
+	// Map each entry index to its owning cluster (direct ephemeral child + its DFS descendants).
+	const entryClusterOwner = new Map<number, string>();
+	const clusterMembers = new Map<string, OrderedSubBot[]>();
+	const clusterDepth = new Map<string, number>();
+	for (let i = 0; i < ordered.length; i += 1) {
+		const entry = ordered[i]!;
+		if (entryClusterOwner.has(i)) continue;
+		const pKey = entry.parentId ?? "__root__";
+		if (entry.bot.ephemeral === true && clusteredParentKeys.has(pKey)) {
+			let members = clusterMembers.get(pKey);
+			if (!members) {
+				members = [];
+				clusterMembers.set(pKey, members);
+				clusterDepth.set(pKey, entry.depth);
+			}
+			entryClusterOwner.set(i, pKey);
+			members.push(entry);
+			// Capture DFS descendants of this ephemeral worker into the same cluster.
+			const baseDepth = entry.depth;
+			for (let j = i + 1; j < ordered.length; j += 1) {
+				const desc = ordered[j]!;
+				if (desc.depth <= baseDepth) break;
+				entryClusterOwner.set(j, pKey);
+				members.push(desc);
+			}
+		}
+	}
+
+	const items: FractalDisplayItem[] = [];
+	const emittedClusters = new Set<string>();
+	for (let i = 0; i < ordered.length; i += 1) {
+		const ownerParentKey = entryClusterOwner.get(i);
+		if (!ownerParentKey) {
+			items.push({ kind: "bot", entry: ordered[i]! });
+			continue;
+		}
+		if (emittedClusters.has(ownerParentKey)) continue;
+		emittedClusters.add(ownerParentKey);
+		const members = clusterMembers.get(ownerParentKey) ?? [];
+		const clusterKey = `${hostKey}:${ownerParentKey}`;
+		let runningCount = 0;
+		let waitingCount = 0;
+		let failedCount = 0;
+		let hasUrgent = false;
+		for (const member of members) {
+			const status = getStatus(member.bot);
+			if (status.working) runningCount += 1;
+			if (status.waiting) waitingCount += 1;
+			if (status.failed) failedCount += 1;
+			if (status.tier <= 3) hasUrgent = true;
+		}
+		const explicit = expandedByKey[clusterKey];
+		const expanded = forceExpandAll || (explicit !== undefined ? explicit : hasUrgent);
+		items.push({
+			kind: "swarm-cluster",
+			clusterKey,
+			parentId: ownerParentKey,
+			depth: clusterDepth.get(ownerParentKey) ?? 0,
+			count: members.length,
+			runningCount,
+			waitingCount,
+			failedCount,
+			hasUrgent,
+			expanded,
+		});
+		if (expanded) {
+			for (const member of members) {
+				items.push({ kind: "bot", entry: member });
+			}
+		}
+	}
+	return items;
+}
 
 const COLLAPSED_HOSTS_STORAGE_KEY = "omp.botHost.collapsedHosts";
 
@@ -179,6 +435,7 @@ interface BotRosterRowProps {
 	hostKey: string;
 	bot: BotProfile;
 	tierKind: "chief" | "sub";
+	subbotDepth?: number;
 	collapsed: boolean;
 	selected: boolean;
 	pulsing: boolean;
@@ -190,6 +447,7 @@ interface BotRosterRowProps {
 	working: boolean;
 	tier: AttentionTier;
 	avatarState: BotAvatarState;
+	ephemeralRollup?: EphemeralRollupStatus | null;
 	subtitle: string;
 	errorSubtitle: string | null;
 	lastMsgAt: number | undefined;
@@ -208,6 +466,7 @@ const BotRosterRow = memo(function BotRosterRow({
 	hostKey,
 	bot,
 	tierKind,
+	subbotDepth = 0,
 	collapsed,
 	selected,
 	pulsing,
@@ -219,6 +478,7 @@ const BotRosterRow = memo(function BotRosterRow({
 	working,
 	tier,
 	avatarState,
+	ephemeralRollup,
 	subtitle,
 	errorSubtitle,
 	lastMsgAt,
@@ -229,9 +489,23 @@ const BotRosterRow = memo(function BotRosterRow({
 }: BotRosterRowProps) {
 	const t = useT();
 	const attentionTotal = pendingCount + pendingProposals;
-	const hasAnyAlert = attentionTotal > 0 || hasPendingExecutiveAttention || unread > 0 || logErrors > 0 || tier <= 3;
+	const rollupTier = ephemeralRollup?.tier ?? 6;
+	const rollupWorking = Boolean(ephemeralRollup?.working);
+	const hasAnyAlert =
+		attentionTotal > 0 ||
+		hasPendingExecutiveAttention ||
+		unread > 0 ||
+		logErrors > 0 ||
+		tier <= 3 ||
+		rollupTier <= 3 ||
+		rollupWorking;
 
 	if (collapsed) {
+		const isErrorDot = tier === 1 || tier === 3 || rollupTier === 1 || rollupTier === 3 || logErrors > 0;
+		const isWarningDot =
+			!isErrorDot && (tier === 2 || rollupTier === 2 || attentionTotal > 0 || hasPendingExecutiveAttention);
+		const isWorkingRollupDot = !isErrorDot && !isWarningDot && rollupWorking && unread === 0;
+		const effectiveAvatarState: BotAvatarState = avatarState === "idle" && rollupWorking ? "working" : avatarState;
 		return (
 			<button
 				type="button"
@@ -251,19 +525,32 @@ const BotRosterRow = memo(function BotRosterRow({
 					interactive={false}
 					shape={bot.avatarShape}
 					size={tierKind === "chief" ? 36 : 30}
-					state={avatarState}
-					still={!working}
+					state={effectiveAvatarState}
+					still={!working && !rollupWorking}
 				/>
 				{hasAnyAlert && (
 					<span
 						data-bot-attention-dot={hasPendingExecutiveAttention ? bot.id : undefined}
+						data-ephemeral-rollup={
+							ephemeralRollup
+								? rollupTier === 1 || rollupTier === 3
+									? "error"
+									: rollupTier === 2
+										? "waiting"
+										: rollupWorking
+											? "working"
+											: undefined
+								: undefined
+						}
 						className={cx(
 							"absolute top-1.5 right-1.5 size-2 rounded-full ring-2 ring-(--omp-sidebar-bg)",
-							tier === 1 || tier === 3 || logErrors > 0
+							isErrorDot
 								? "bg-(--omp-error)"
-								: tier === 2 || attentionTotal > 0 || hasPendingExecutiveAttention
+								: isWarningDot
 									? "bg-(--omp-warning)"
-									: "bg-(--omp-accent)",
+									: isWorkingRollupDot
+										? "omp-bot-node-live bg-(--omp-accent)"
+										: "bg-(--omp-accent)",
 						)}
 					/>
 				)}
@@ -275,10 +562,11 @@ const BotRosterRow = memo(function BotRosterRow({
 
 	return (
 		<div
-			className="group/row relative"
+			className={cx("group/row relative", subbotIndentClass(subbotDepth))}
 			data-bot-anchor={`${hostKey}:${bot.id}`}
 			data-bot-name-anchor={`${hostKey}:${bot.name.trim().toLowerCase()}`}
 			data-bot-chief-anchor={bot.isMain ? hostKey : undefined}
+			data-subbot-depth={subbotDepth > 0 ? subbotDepth : undefined}
 		>
 			<button
 				type="button"
@@ -297,7 +585,7 @@ const BotRosterRow = memo(function BotRosterRow({
 					color={bot.avatarColor}
 					interactive={selected}
 					shape={bot.avatarShape}
-					size={isChief ? 34 : 28}
+					size={isChief ? 34 : subbotDepth > 0 ? 24 : 28}
 					state={avatarState}
 					still={!working}
 				/>
@@ -315,6 +603,14 @@ const BotRosterRow = memo(function BotRosterRow({
 							{isChief && bot.name.trim().toLowerCase() !== t("bots.chiefBadge").trim().toLowerCase() && (
 								<span className="shrink-0 rounded-md bg-(--omp-accent-dim) px-1.5 py-px text-omp-xxs font-medium text-(--omp-accent)">
 									{t("bots.chiefBadge")}
+								</span>
+							)}
+							{bot.ephemeral === true && (
+								<span
+									data-bot-ephemeral-badge={bot.id}
+									className="shrink-0 rounded bg-(--omp-accent)/10 px-1 py-px text-omp-xxs font-medium text-(--omp-accent)"
+								>
+									{t("bots.swarmWorkerBadge")}
 								</span>
 							)}
 						</div>
@@ -447,6 +743,7 @@ export function BotRosterSidebar({
 	const hostRostersLoading = useBotHostStore(s => s.hostRostersLoading);
 	const remoteUpgradingHostId = useBotHostStore(s => s.remoteUpgradingHostId);
 	const switchingHostId = useBotHostStore(s => s.switchingHostId);
+	const switchingToHostKey = useBotHostStore(s => s.switchingToHostKey);
 	const syncingModelCatalog = useBotHostStore(s => s.syncingModelCatalog);
 	const dockerStatus = useBotHostStore(s => s.dockerStatus);
 	const crossCallLinks = useBotHostStore(s => (workspaceActive ? s.crossCallLinks : EMPTY_CROSS_CALLS));
@@ -465,8 +762,10 @@ export function BotRosterSidebar({
 	const computers = useBotHostStore(s => (workspaceActive ? s.computers : EMPTY_COMPUTERS));
 	const messagesByBot = useBotHostStore(s => (workspaceActive ? s.messages : EMPTY_MESSAGES_MAP));
 	const groupMessagesById = useBotHostStore(s => (workspaceActive ? s.groupMessages : EMPTY_GROUP_MESSAGES_MAP));
-	const workingPhrases = useBotHostStore(s => (workspaceActive ? s.workingPhrases : EMPTY_STRING_MAP));
 	const displayPrefs = useBotHostStore(s => s.displayPrefs);
+	const workingPhrases = useBotHostStore(s =>
+		workspaceActive && s.displayPrefs.showToolSteps ? s.workingPhrases : EMPTY_STRING_MAP,
+	);
 	const unreadCounts = useBotHostStore(s => (workspaceActive ? s.unreadCounts : EMPTY_NUMBER_MAP));
 	const failedAttention = useBotHostStore(s => (workspaceActive ? s.failedAttention : EMPTY_STRING_MAP));
 	const dismissedFailedRunIds = useBotHostStore(s => (workspaceActive ? s.dismissedFailedRunIds : EMPTY_TRUE_MAP));
@@ -506,6 +805,7 @@ export function BotRosterSidebar({
 
 	const [collapsed, setCollapsed] = useState(() => (typeof window !== "undefined" ? window.innerWidth < 900 : false));
 	const [collapsedHostKeys, setCollapsedHostKeys] = useState<Record<string, true>>(readCollapsedHostKeys);
+	const [swarmClusterExpandedByKey, setSwarmClusterExpandedByKey] = useState<Record<string, boolean>>({});
 	const [archivedDrawerOpen, setArchivedDrawerOpen] = useState(false);
 	const [desktopAppVersion, setDesktopAppVersion] = useState<string>(BOT_HOST_APP_VERSION);
 	const userToggledCollapseRef = useRef(false);
@@ -529,6 +829,13 @@ export function BotRosterSidebar({
 			writeCollapsedHostKeys(next);
 			return next;
 		});
+	}, []);
+
+	const toggleSwarmCluster = useCallback((clusterKey: string, currentlyExpanded: boolean) => {
+		setSwarmClusterExpandedByKey(prev => ({
+			...prev,
+			[clusterKey]: !currentlyExpanded,
+		}));
 	}, []);
 
 	const expandHostKey = useCallback((key: string) => {
@@ -924,46 +1231,31 @@ export function BotRosterSidebar({
 			: null;
 	}, [rawChiefBot, activeQuery, activeHostMatchesQuery]);
 
-	const subBots = useMemo(() => {
+	const subBots = useMemo<OrderedSubBot[]>(() => {
 		const needle = activeQuery.toLowerCase();
 		const rest = rawChiefBot ? bots.filter(b => b.id !== rawChiefBot.id) : bots;
 		const filtered =
 			!needle || activeHostMatchesQuery
 				? rest
 				: rest.filter(b => b.name.toLowerCase().includes(needle) || (b.role ?? "").toLowerCase().includes(needle));
-		return [...filtered].sort((a, b) => {
-			const aPending =
-				(pendingApprovalsByBot.get(a.id) ?? 0) +
-				(pendingProposalsByBot.get(a.id) ?? 0) +
-				(pendingExecutiveByBot.get(a.id) ?? 0);
-			const bPending =
-				(pendingApprovalsByBot.get(b.id) ?? 0) +
-				(pendingProposalsByBot.get(b.id) ?? 0) +
-				(pendingExecutiveByBot.get(b.id) ?? 0);
-			const aUnread = Math.max(unreadCounts[`bot:${a.id}`] ?? 0, unreadBriefingsByBot.get(a.id) ?? 0);
-			const bUnread = Math.max(unreadCounts[`bot:${b.id}`] ?? 0, unreadBriefingsByBot.get(b.id) ?? 0);
-			const aWorking = activeRunBotIds.has(a.id) || a.status === "provisioning";
-			const bWorking = activeRunBotIds.has(b.id) || b.status === "provisioning";
-			const aFailed = Boolean(failedRunByBot.get(a.id) || failedAttention[`bot:${a.id}`]);
-			const bFailed = Boolean(failedRunByBot.get(b.id) || failedAttention[`bot:${b.id}`]);
-			const aTier = computeBotAttention(a, computers[a.id], aPending, aUnread, aWorking, aFailed).tier;
-			const bTier = computeBotAttention(b, computers[b.id], bPending, bUnread, bWorking, bFailed).tier;
-			if (aTier !== bTier) return aTier - bTier;
-			const aMsgs = messagesByBot[a.id];
-			const bMsgs = messagesByBot[b.id];
-			const aActivity = Math.max(
-				aMsgs && aMsgs.length > 0 ? (aMsgs[aMsgs.length - 1]?.createdAt ?? 0) : 0,
-				targetSummaries[`bot:${a.id}`]?.lastMessageAt ?? 0,
-				latestRunAtByBot.get(a.id) ?? 0,
+		const getSubBotSortMetric = (bot: BotProfile): SubBotSortMetric => {
+			const pending =
+				(pendingApprovalsByBot.get(bot.id) ?? 0) +
+				(pendingProposalsByBot.get(bot.id) ?? 0) +
+				(pendingExecutiveByBot.get(bot.id) ?? 0);
+			const unread = Math.max(unreadCounts[`bot:${bot.id}`] ?? 0, unreadBriefingsByBot.get(bot.id) ?? 0);
+			const working = activeRunBotIds.has(bot.id) || bot.status === "provisioning";
+			const failed = Boolean(failedRunByBot.get(bot.id) || failedAttention[`bot:${bot.id}`]);
+			const tier = computeBotAttention(bot, computers[bot.id], pending, unread, working, failed).tier;
+			const msgs = messagesByBot[bot.id];
+			const activityAt = Math.max(
+				msgs && msgs.length > 0 ? (msgs[msgs.length - 1]?.createdAt ?? 0) : 0,
+				targetSummaries[`bot:${bot.id}`]?.lastMessageAt ?? 0,
+				latestRunAtByBot.get(bot.id) ?? 0,
 			);
-			const bActivity = Math.max(
-				bMsgs && bMsgs.length > 0 ? (bMsgs[bMsgs.length - 1]?.createdAt ?? 0) : 0,
-				targetSummaries[`bot:${b.id}`]?.lastMessageAt ?? 0,
-				latestRunAtByBot.get(b.id) ?? 0,
-			);
-			if (aActivity !== bActivity) return bActivity - aActivity;
-			return b.updatedAt - a.updatedAt;
-		});
+			return { tier, activityAt, updatedAt: bot.updatedAt };
+		};
+		return orderFractalSubBots(filtered, getSubBotSortMetric);
 	}, [
 		bots,
 		rawChiefBot,
@@ -982,6 +1274,99 @@ export function BotRosterSidebar({
 		messagesByBot,
 		latestRunAtByBot,
 	]);
+
+	const activeSubBotDisplayItems = useMemo<FractalDisplayItem[]>(
+		() =>
+			buildFractalDisplayItems(
+				activeHostKey,
+				subBots,
+				bot => {
+					const pending =
+						(pendingApprovalsByBot.get(bot.id) ?? 0) +
+						(pendingProposalsByBot.get(bot.id) ?? 0) +
+						(pendingExecutiveByBot.get(bot.id) ?? 0);
+					const unread = Math.max(unreadCounts[`bot:${bot.id}`] ?? 0, unreadBriefingsByBot.get(bot.id) ?? 0);
+					const working = activeRunBotIds.has(bot.id) || bot.status === "provisioning";
+					const failed = Boolean(failedRunByBot.get(bot.id) || failedAttention[`bot:${bot.id}`]);
+					const { tier } = computeBotAttention(bot, computers[bot.id], pending, unread, working, failed);
+					return { tier, working, waiting: tier === 1 || tier === 2, failed: tier === 3 || failed };
+				},
+				swarmClusterExpandedByKey,
+				activeQuery.length > 0,
+			),
+		[
+			activeHostKey,
+			subBots,
+			pendingApprovalsByBot,
+			pendingProposalsByBot,
+			pendingExecutiveByBot,
+			unreadCounts,
+			unreadBriefingsByBot,
+			activeRunBotIds,
+			failedRunByBot,
+			failedAttention,
+			computers,
+			swarmClusterExpandedByKey,
+			activeQuery.length,
+		],
+	);
+
+	// In the 68px collapsed icon rail, hide ephemeral sub-workers and roll their status dots onto their nearest standing ancestor.
+	const collapsedEphemeralRollupByParentId = useMemo(() => {
+		const map = new Map<string, EphemeralRollupStatus>();
+		if (!collapsed) return map;
+		for (const bot of bots) {
+			if (bot.ephemeral !== true) continue;
+			let ancestor: BotProfile | undefined;
+			let cursorId = bot.parentBotId ?? null;
+			const visited = new Set<string>([bot.id]);
+			while (cursorId && !visited.has(cursorId)) {
+				visited.add(cursorId);
+				const candidate = botsById.get(cursorId);
+				if (!candidate) break;
+				if (candidate.ephemeral !== true) {
+					ancestor = candidate;
+					break;
+				}
+				cursorId = candidate.parentBotId ?? null;
+			}
+			const targetParentId = ancestor?.id ?? rawChiefBot?.id ?? null;
+			if (!targetParentId) continue;
+			const pending =
+				(pendingApprovalsByBot.get(bot.id) ?? 0) +
+				(pendingProposalsByBot.get(bot.id) ?? 0) +
+				(pendingExecutiveByBot.get(bot.id) ?? 0);
+			const unread = Math.max(unreadCounts[`bot:${bot.id}`] ?? 0, unreadBriefingsByBot.get(bot.id) ?? 0);
+			const working = activeRunBotIds.has(bot.id) || bot.status === "provisioning";
+			const failed = Boolean(failedRunByBot.get(bot.id) || failedAttention[`bot:${bot.id}`]);
+			const { tier } = computeBotAttention(bot, computers[bot.id], pending, unread, working, failed);
+			const prev = map.get(targetParentId);
+			map.set(targetParentId, {
+				tier: prev ? (Math.min(prev.tier, tier) as AttentionTier) : tier,
+				working: Boolean(prev?.working || working),
+			});
+		}
+		return map;
+	}, [
+		collapsed,
+		bots,
+		botsById,
+		rawChiefBot?.id,
+		pendingApprovalsByBot,
+		pendingProposalsByBot,
+		pendingExecutiveByBot,
+		unreadCounts,
+		unreadBriefingsByBot,
+		activeRunBotIds,
+		failedRunByBot,
+		failedAttention,
+		computers,
+	]);
+
+	const collapsedRailSubBots = useMemo(
+		() => (collapsed ? subBots.filter(({ bot }) => bot.ephemeral !== true) : subBots),
+		[collapsed, subBots],
+	);
 
 	const activeSessionByGroup = useMemo(() => {
 		const map = new Map<string, BotGroupSession>();
@@ -1057,8 +1442,9 @@ export function BotRosterSidebar({
 		latestRunAtByGroup,
 	]);
 
-	// Combine live cross-machine companion calls + active foreground same-machine delegations into SVG pulse links.
-	const allPulseLinks = useMemo<BotCrossCallLink[]>(() => {
+	// Combine live cross-machine companion calls + active foreground same-machine delegations (across ALL hosts) into SVG pulse links.
+	// Stabilize the returned array reference by structural signature key so unrelated store ticks don't churn BotCallPulseOverlay.
+	const rawPulseLinks = useMemo<BotCrossCallLink[]>(() => {
 		const combined: BotCrossCallLink[] = [...crossCallLinks];
 		const seen = new Set(combined.map(l => l.id));
 		for (const del of delegations) {
@@ -1080,8 +1466,76 @@ export function BotRosterSidebar({
 				endedAt: null,
 			});
 		}
+		for (const [hostKey, cached] of Object.entries(hostRostersByKey)) {
+			if (hostKey === activeHostKey) continue;
+			if (cached.status !== "online") continue;
+			const cachedDelegations = cached.delegations;
+			if (!cachedDelegations || cachedDelegations.length === 0) continue;
+			const cachedRuns = cached.runs;
+			const cachedRoutines = cached.routines;
+			const cachedSilentRunIds = new Set<string>();
+			if (cachedRuns) {
+				for (const run of cachedRuns) {
+					if (isSilentBackgroundBotRun(run, cachedRoutines)) {
+						cachedSilentRunIds.add(run.id);
+					}
+				}
+			}
+			for (const del of cachedDelegations) {
+				if (del.state !== "running" && del.state !== "queued") continue;
+				if (del.fromRunId && cachedSilentRunIds.has(del.fromRunId)) continue;
+				const id = `delegation:${hostKey}:${del.id}`;
+				if (seen.has(id)) continue;
+				seen.add(id);
+				combined.push({
+					id,
+					fromHostKey: hostKey,
+					fromBotId: del.fromBotId,
+					toHostKey: hostKey,
+					toBotId: del.toBotId,
+					crossMachine: false,
+					label: del.goal || null,
+					state: "active",
+					startedAt: del.createdAt,
+					endedAt: null,
+				});
+			}
+		}
 		return combined;
-	}, [crossCallLinks, delegations, activeHostKey, silentRunIds]);
+	}, [crossCallLinks, delegations, activeHostKey, silentRunIds, hostRostersByKey]);
+
+	const pulseLinksKey = useMemo(
+		() =>
+			rawPulseLinks
+				.map(
+					l =>
+						`${l.id}|${l.fromHostKey}|${l.fromBotId ?? ""}|${l.fromBotName ?? ""}|${l.toHostKey}|${l.toBotId ?? ""}|${l.toBotName ?? ""}|${l.groupId ?? ""}|${l.crossMachine ? 1 : 0}|${l.state}`,
+				)
+				.join(";"),
+		[rawPulseLinks],
+	);
+	const stablePulseLinksRef = useRef<{ key: string; links: BotCrossCallLink[] }>({
+		key: "",
+		links: EMPTY_CROSS_CALLS,
+	});
+	if (stablePulseLinksRef.current.key !== pulseLinksKey) {
+		stablePulseLinksRef.current = {
+			key: pulseLinksKey,
+			links: rawPulseLinks.length === 0 ? EMPTY_CROSS_CALLS : rawPulseLinks,
+		};
+	}
+	const allPulseLinks = stablePulseLinksRef.current.links;
+
+	const pulsingHostKeys = useMemo(() => {
+		const set = new Set<string>();
+		for (const link of allPulseLinks) {
+			if (link.state === "active") {
+				set.add(link.fromHostKey);
+				set.add(link.toHostKey);
+			}
+		}
+		return set;
+	}, [allPulseLinks]);
 
 	const activePulseKeys = useMemo(() => {
 		const set = new Set<string>();
@@ -1132,7 +1586,7 @@ export function BotRosterSidebar({
 				hostKind: "local",
 				mode: "local",
 				isActive: localIsActive,
-				isSwitching: false,
+				isSwitching: switchingToHostKey === "local",
 				isUpgrading: false,
 				displayName: localHostProfile.name.trim() || t("bots.mode.local"),
 				description: localHostProfile.description.trim(),
@@ -1190,7 +1644,7 @@ export function BotRosterSidebar({
 				hostKind: "remote",
 				mode: "remote",
 				isActive,
-				isSwitching: switchingHostId === saved.id,
+				isSwitching: switchingHostId === saved.id || switchingToHostKey === hKey,
 				isUpgrading: remoteUpgradingHostId === saved.id,
 				displayName: saved.name,
 				description: saved.description?.trim() ?? "",
@@ -1226,7 +1680,7 @@ export function BotRosterSidebar({
 				hostKind: "local-docker",
 				mode: "local-docker",
 				isActive,
-				isSwitching: false,
+				isSwitching: switchingToHostKey === "local-docker",
 				isUpgrading: false,
 				displayName: t("bots.mode.docker"),
 				description: "",
@@ -1299,6 +1753,7 @@ export function BotRosterSidebar({
 		savedRemoteHosts,
 		hostRostersByKey,
 		switchingHostId,
+		switchingToHostKey,
 		remoteUpgradingHostId,
 		dockerStatus,
 		bots,
@@ -1320,6 +1775,10 @@ export function BotRosterSidebar({
 
 	const selectTarget = useCallback(
 		(target: { kind: "bot" | "group"; id: string }) => {
+			const st = useBotHostStore.getState();
+			if (st.switchingToHostKey !== null || st.switchingHostId !== null) {
+				st.cancelHostSwitch();
+			}
 			if (onSelectTarget) onSelectTarget(target);
 			else setActiveTarget(target);
 		},
@@ -1336,6 +1795,10 @@ export function BotRosterSidebar({
 		(targetHostKey: string, target?: { kind: "bot" | "group"; id: string } | null) => {
 			expandHostKey(targetHostKey);
 			if (targetHostKey === activeHostKey) {
+				const st = useBotHostStore.getState();
+				if (st.switchingToHostKey !== null || st.switchingHostId !== null) {
+					st.cancelHostSwitch();
+				}
 				if (target) selectTarget(target);
 				return;
 			}
@@ -1388,7 +1851,7 @@ export function BotRosterSidebar({
 		[syncModelCatalogToRemote, t],
 	);
 
-	const renderActiveBotRow = (bot: BotProfile, tierKind: "chief" | "sub") => {
+	const renderActiveBotRow = (bot: BotProfile, tierKind: "chief" | "sub", subbotDepth = 0) => {
 		const selected = effectiveTarget?.kind === "bot" && effectiveTarget.id === bot.id;
 		const targetKey = `bot:${bot.id}`;
 		const unread = Math.max(unreadCounts[targetKey] ?? 0, unreadBriefingsByBot.get(bot.id) ?? 0);
@@ -1432,6 +1895,7 @@ export function BotRosterSidebar({
 				hostKey={activeHostKey}
 				bot={bot}
 				tierKind={tierKind}
+				subbotDepth={subbotDepth}
 				collapsed={collapsed}
 				selected={selected}
 				pulsing={isBotPulsing(activeHostKey, bot)}
@@ -1443,6 +1907,7 @@ export function BotRosterSidebar({
 				working={working}
 				tier={tier}
 				avatarState={avatarState}
+				ephemeralRollup={collapsed ? (collapsedEphemeralRollupByParentId.get(bot.id) ?? null) : null}
 				subtitle={subtitle}
 				errorSubtitle={errorSubtitle}
 				lastMsgAt={lastMsgAt}
@@ -1508,16 +1973,101 @@ export function BotRosterSidebar({
 				collapsed ? "c" : "e",
 				activeHostKey,
 				Object.keys(collapsedHostKeys).sort().join(","),
+				Object.entries(swarmClusterExpandedByKey)
+					.map(([k, v]) => `${k}:${v ? 1 : 0}`)
+					.sort()
+					.join(","),
 				chiefBot?.id ?? "",
-				subBots.map(b => b.id).join(","),
+				subBots.map(({ bot, depth }) => `${bot.id}:${depth}`).join(","),
 				activeGroupsList.map(g => g.id).join(","),
 				hostNodes
 					.map(n => {
+						const cached = n.isActive ? undefined : hostRostersByKey[n.hostKey];
+						const cachedRuns = cached?.runs ?? EMPTY_RUNS;
+						const cachedRoutines = cached?.routines ?? EMPTY_ROUTINES;
+						const cachedSummaries = cached?.targetSummaries ?? EMPTY_SUMMARIES_MAP;
+						const cachedSessions = cached?.groupSessions ?? EMPTY_GROUP_SESSIONS;
+						const cachedFailed = cached?.failedAttention ?? EMPTY_STRING_MAP;
+						const cachedApprovals = cached?.approvals ?? EMPTY_APPROVALS;
+						const cachedDeferred = cached?.deferredApprovals ?? EMPTY_DEFERRED_APPROVALS;
+						const cachedHumanReqs = cached?.humanRequests ?? EMPTY_HUMAN_REQUESTS;
+						const cachedProposals = cached?.routineProposals ?? EMPTY_PROPOSALS;
+						const cachedUnread = cached?.unreadCounts ?? EMPTY_NUMBER_MAP;
+						const cachedComputers = cached?.computers ?? EMPTY_COMPUTERS;
+						const cachedDismissed = cached?.dismissedFailedRunIds;
+						const activeBotSig = n.isActive
+							? ""
+							: cachedRuns
+									.filter(
+										r =>
+											(r.state === "running" || r.state === "queued" || r.state === "failed") &&
+											!isSilentBackgroundBotRun(r, cachedRoutines),
+									)
+									.map(r => `${r.botId}:${r.groupId ?? ""}:${r.state}`)
+									.slice(0, 12)
+									.join(",");
+						const liveSessionSig = n.isActive
+							? ""
+							: cachedSessions
+									.filter(s => s.status === "running")
+									.map(s => s.groupId)
+									.join(",");
+						const pendingSig = n.isActive
+							? ""
+							: [
+									cachedApprovals
+										.filter(a => a.state === "pending")
+										.map(a => `${a.botId}:${a.groupId ?? ""}`)
+										.sort()
+										.join(","),
+									cachedDeferred
+										.filter(d => d.status === "pending")
+										.map(d => d.botId)
+										.sort()
+										.join(","),
+									cachedHumanReqs
+										.filter(h => h.status === "pending")
+										.map(h => h.botId)
+										.sort()
+										.join(","),
+									cachedProposals
+										.filter(p => p.state === "pending")
+										.map(p => p.botId)
+										.sort()
+										.join(","),
+								].join(";");
+						const dismissedSig =
+							n.isActive || !cachedDismissed || cachedDismissed.length === 0
+								? ""
+								: [...cachedDismissed].sort().join(",");
 						const orderedBots = [...n.bots].sort((a, b) => {
 							if (Boolean(a.isMain) !== Boolean(b.isMain)) return a.isMain ? -1 : 1;
 							return b.updatedAt - a.updatedAt;
 						});
-						return `${n.hostKey}:${n.status}:${n.isUpgrading ? "u1" : "u0"}:${n.description ? "d1" : "d0"}:${orderedBots.map(b => b.id).join(",")}:${n.groups.map(g => g.id).join(",")}`;
+						const botLayoutSig = orderedBots
+							.map(b => {
+								if (n.isActive) return `${b.id}:${b.parentBotId ?? ""}`;
+								const tKey = `bot:${b.id}`;
+								const summary = cachedSummaries[tKey];
+								const hasSub = Boolean(summary?.lastPreview || cachedFailed[tKey] || b.role);
+								const unread = cachedUnread[tKey] ?? 0;
+								const lastAt = summary?.lastMessageAt ?? 0;
+								const waitingHuman = cachedComputers[b.id]?.controlState === "waiting_human" ? 1 : 0;
+								return `${b.id}:${b.parentBotId ?? ""}:${hasSub ? 1 : 0}:${unread}:${lastAt}:${waitingHuman}`;
+							})
+							.join(",");
+						const groupLayoutSig = n.groups
+							.map(g => {
+								if (n.isActive) return g.id;
+								const tKey = `group:${g.id}`;
+								const summary = cachedSummaries[tKey];
+								const hasSub = Boolean(summary?.lastPreview || cachedFailed[tKey]);
+								const unread = cachedUnread[tKey] ?? 0;
+								const lastAt = summary?.lastMessageAt ?? 0;
+								return `${g.id}:${hasSub ? 1 : 0}:${unread}:${lastAt}`;
+							})
+							.join(",");
+						return `${n.hostKey}:${n.status}:${n.isUpgrading ? "u1" : "u0"}:${n.description ? "d1" : "d0"}:${botLayoutSig}:${groupLayoutSig}:${activeBotSig}:${liveSessionSig}:${pendingSig}:${dismissedSig}`;
 					})
 					.join("|"),
 				activeQuery,
@@ -1527,10 +2077,12 @@ export function BotRosterSidebar({
 			collapsed,
 			activeHostKey,
 			collapsedHostKeys,
+			swarmClusterExpandedByKey,
 			chiefBot,
 			subBots,
 			activeGroupsList,
 			hostNodes,
+			hostRostersByKey,
 			activeQuery,
 			archivedExpanded,
 		],
@@ -1545,6 +2097,40 @@ export function BotRosterSidebar({
 		if (node.status === "online") return "bg-(--omp-success)";
 		return "bg-(--omp-border-strong)";
 	};
+
+	const renderSwarmClusterPill = (item: Extract<FractalDisplayItem, { kind: "swarm-cluster" }>) => (
+		<div key={`cluster:${item.clusterKey}`} className={subbotIndentClass(item.depth)}>
+			<button
+				type="button"
+				aria-expanded={item.expanded}
+				data-swarm-cluster-toggle={item.clusterKey}
+				onClick={() => toggleSwarmCluster(item.clusterKey, item.expanded)}
+				className={cx(
+					"omp-bot-row flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-left text-omp-xxs transition-colors",
+					item.failedCount > 0
+						? "bg-(--omp-error-dim)/45 text-(--omp-error)"
+						: item.waitingCount > 0
+							? "bg-(--omp-warning-dim)/50 text-(--omp-warning)"
+							: "bg-(--omp-accent-dim)/45 text-(--omp-text-secondary) hover:text-(--omp-text)",
+				)}
+			>
+				<span className="flex min-w-0 items-center gap-1 truncate">
+					<Zap size={11} className="shrink-0 text-(--omp-accent)" />
+					<span className="truncate font-medium">
+						{t("bots.swarmClusterCount", { count: item.count })}
+						{item.runningCount > 0 ? ` · ${t("bots.swarmClusterRunning", { count: item.runningCount })}` : ""}
+						{item.waitingCount > 0 ? ` · ${t("bots.swarmClusterWaiting", { count: item.waitingCount })}` : ""}
+						{item.failedCount > 0 ? ` · ${t("bots.swarmClusterFailed", { count: item.failedCount })}` : ""}
+					</span>
+				</span>
+				{item.expanded ? (
+					<ChevronDown size={11} className="shrink-0 text-(--omp-dim)" />
+				) : (
+					<ChevronRight size={11} className="shrink-0 text-(--omp-dim)" />
+				)}
+			</button>
+		</div>
+	);
 
 	const renderActiveHostContents = () => (
 		<div className="mt-1 ml-2.5 flex flex-col gap-2 border-l border-(--omp-border-muted)/70 pl-2">
@@ -1577,7 +2163,11 @@ export function BotRosterSidebar({
 						</button>
 					</div>
 					<div className="flex flex-col gap-0.5">
-						{subBots.map(bot => renderActiveBotRow(bot, "sub"))}
+						{activeSubBotDisplayItems.map(item =>
+							item.kind === "swarm-cluster"
+								? renderSwarmClusterPill(item)
+								: renderActiveBotRow(item.entry.bot, "sub", item.entry.depth),
+						)}
 						{bots.length === 0 && !hasSearchQuery && !connecting && (
 							<div className="rounded-xl border border-dashed border-(--omp-border) p-3 text-center text-omp-xs text-(--omp-muted)">
 								<p>
@@ -1860,6 +2450,126 @@ export function BotRosterSidebar({
 
 	const renderInactiveHostContents = (node: HostTreeNode) => {
 		const cached = hostRostersByKey[node.hostKey];
+		const isHostOnline = node.status === "online" && cached?.status === "online";
+		const cachedRuns = cached?.runs ?? EMPTY_RUNS;
+		const cachedRoutines = cached?.routines ?? EMPTY_ROUTINES;
+		const cachedApprovals = cached?.approvals ?? EMPTY_APPROVALS;
+		const cachedDeferred = cached?.deferredApprovals ?? EMPTY_DEFERRED_APPROVALS;
+		const cachedHumanReqs = cached?.humanRequests ?? EMPTY_HUMAN_REQUESTS;
+		const cachedProposals = cached?.routineProposals ?? EMPTY_PROPOSALS;
+		const cachedComputers = cached?.computers ?? EMPTY_COMPUTERS;
+		const cachedSummaries = cached?.targetSummaries ?? EMPTY_SUMMARIES_MAP;
+		const cachedGroupSessions = cached?.groupSessions ?? EMPTY_GROUP_SESSIONS;
+		const cachedUnread = cached?.unreadCounts ?? EMPTY_NUMBER_MAP;
+		const cachedFailedAttention = cached?.failedAttention ?? EMPTY_STRING_MAP;
+		const dismissedRunIdSet = new Set(cached?.dismissedFailedRunIds ?? []);
+
+		const nodeSilentRunIds = new Set<string>();
+		const nodeActiveRunBotIds = new Set<string>();
+		const nodeActiveRunGroupIds = new Set<string>();
+		const nodeLatestRunAtByBot = new Map<string, number>();
+		const nodeLatestRunAtByGroup = new Map<string, number>();
+		const latestNonSilentDmRunByBot = new Map<string, BotRun>();
+		const latestNonSilentGroupRunByGroup = new Map<string, BotRun>();
+
+		for (const run of cachedRuns) {
+			const isSilent = isSilentBackgroundBotRun(run, cachedRoutines);
+			if (isSilent) nodeSilentRunIds.add(run.id);
+			if (!isSilent) {
+				const ts = run.endedAt ?? run.startedAt ?? run.createdAt;
+				if (run.groupId) {
+					if (isHostOnline && (run.state === "running" || run.state === "queued")) {
+						nodeActiveRunGroupIds.add(run.groupId);
+					}
+					if (ts > (nodeLatestRunAtByGroup.get(run.groupId) ?? 0)) nodeLatestRunAtByGroup.set(run.groupId, ts);
+				} else {
+					if (isHostOnline && (run.state === "running" || run.state === "queued")) {
+						nodeActiveRunBotIds.add(run.botId);
+					}
+					if (ts > (nodeLatestRunAtByBot.get(run.botId) ?? 0)) nodeLatestRunAtByBot.set(run.botId, ts);
+				}
+			}
+			if (run.state !== "skipped_overlap" && !isSilentBackgroundFailureRun(run, cachedRoutines)) {
+				const ts = run.endedAt ?? run.createdAt;
+				if (run.groupId) {
+					const prev = latestNonSilentGroupRunByGroup.get(run.groupId);
+					if (!prev || ts > (prev.endedAt ?? prev.createdAt)) {
+						latestNonSilentGroupRunByGroup.set(run.groupId, run);
+					}
+				} else {
+					const prev = latestNonSilentDmRunByBot.get(run.botId);
+					if (!prev || ts > (prev.endedAt ?? prev.createdAt)) {
+						latestNonSilentDmRunByBot.set(run.botId, run);
+					}
+				}
+			}
+		}
+
+		const nodeFailedRunByBot = new Map<string, BotRun>();
+		for (const [botId, latest] of latestNonSilentDmRunByBot) {
+			if (latest.state !== "failed" || dismissedRunIdSet.has(latest.id)) continue;
+			const failedAt = latest.endedAt ?? latest.createdAt;
+			const summary = cachedSummaries[`bot:${botId}`];
+			if (summary?.lastMessageAt && failedAt && summary.lastMessageAt > failedAt) continue;
+			nodeFailedRunByBot.set(botId, latest);
+		}
+		const nodeFailedRunByGroup = new Map<string, BotRun>();
+		for (const [groupId, latest] of latestNonSilentGroupRunByGroup) {
+			if (latest.state !== "failed" || dismissedRunIdSet.has(latest.id)) continue;
+			const failedAt = latest.endedAt ?? latest.createdAt;
+			const summary = cachedSummaries[`group:${groupId}`];
+			if (summary?.lastMessageAt && failedAt && summary.lastMessageAt > failedAt) continue;
+			nodeFailedRunByGroup.set(groupId, latest);
+		}
+		const hasActiveFailedAttention = (tKey: string): boolean => {
+			const attentionRunId = cachedFailedAttention[tKey];
+			if (!attentionRunId || dismissedRunIdSet.has(attentionRunId)) return false;
+			const matchingRun = cachedRuns.find(r => r.id === attentionRunId);
+			if (matchingRun) {
+				const failedAt = matchingRun.endedAt ?? matchingRun.createdAt;
+				const summary = cachedSummaries[tKey];
+				if (summary?.lastMessageAt && failedAt && summary.lastMessageAt > failedAt) return false;
+			}
+			return true;
+		};
+
+		const nodePendingApprovalsByBot = new Map<string, number>();
+		const nodePendingApprovalsByGroup = new Map<string, number>();
+		for (const item of cachedApprovals) {
+			if (item.state !== "pending") continue;
+			if (item.groupId) {
+				nodePendingApprovalsByGroup.set(item.groupId, (nodePendingApprovalsByGroup.get(item.groupId) ?? 0) + 1);
+			} else {
+				nodePendingApprovalsByBot.set(item.botId, (nodePendingApprovalsByBot.get(item.botId) ?? 0) + 1);
+			}
+		}
+		for (const item of cachedProposals) {
+			if (item.state === "pending") {
+				nodePendingApprovalsByBot.set(item.botId, (nodePendingApprovalsByBot.get(item.botId) ?? 0) + 1);
+			}
+		}
+		const nodePendingExecutiveByBot = new Map<string, number>();
+		for (const item of cachedDeferred) {
+			if (item.status === "pending") {
+				nodePendingExecutiveByBot.set(item.botId, (nodePendingExecutiveByBot.get(item.botId) ?? 0) + 1);
+			}
+		}
+		for (const item of cachedHumanReqs) {
+			if (item.status === "pending") {
+				nodePendingExecutiveByBot.set(item.botId, (nodePendingExecutiveByBot.get(item.botId) ?? 0) + 1);
+			}
+		}
+
+		const nodeActiveSessionByGroup = new Map<string, BotGroupSession>();
+		if (isHostOnline) {
+			for (const session of cachedGroupSessions) {
+				if (session.originRunId && nodeSilentRunIds.has(session.originRunId)) continue;
+				if (session.status === "running" && !nodeActiveSessionByGroup.has(session.groupId)) {
+					nodeActiveSessionByGroup.set(session.groupId, session);
+				}
+			}
+		}
+
 		const hostMatchesQuery =
 			hasSearchQuery &&
 			(node.displayName.toLowerCase().includes(searchNeedle) ||
@@ -1871,10 +2581,66 @@ export function BotRosterSidebar({
 							b.name.toLowerCase().includes(searchNeedle) || (b.role ?? "").toLowerCase().includes(searchNeedle),
 					)
 				: node.bots;
-		const sortedBots = [...filteredBots].sort((a, b) => {
-			if (Boolean(a.isMain) !== Boolean(b.isMain)) return a.isMain ? -1 : 1;
-			return b.updatedAt - a.updatedAt;
-		});
+		const effectiveInactiveBot = (bot: BotProfile): BotProfile =>
+			!isHostOnline && bot.status === "provisioning" ? { ...bot, status: "ready" } : bot;
+		const getInactiveBotSortMetric = (bot: BotProfile): SubBotSortMetric => {
+			const pending = (nodePendingApprovalsByBot.get(bot.id) ?? 0) + (nodePendingExecutiveByBot.get(bot.id) ?? 0);
+			const unread = cachedUnread[`bot:${bot.id}`] ?? 0;
+			const working = isHostOnline && (nodeActiveRunBotIds.has(bot.id) || bot.status === "provisioning");
+			const failed = Boolean(nodeFailedRunByBot.get(bot.id) || hasActiveFailedAttention(`bot:${bot.id}`));
+			const tier = computeBotAttention(
+				effectiveInactiveBot(bot),
+				cachedComputers[bot.id],
+				pending,
+				unread,
+				working,
+				failed,
+			).tier;
+			const activityAt = Math.max(
+				cachedSummaries[`bot:${bot.id}`]?.lastMessageAt ?? 0,
+				nodeLatestRunAtByBot.get(bot.id) ?? 0,
+			);
+			return { tier, activityAt, updatedAt: bot.updatedAt };
+		};
+		const compareInactiveMainBots = (a: BotProfile, b: BotProfile) => {
+			const aMetric = getInactiveBotSortMetric(a);
+			const bMetric = getInactiveBotSortMetric(b);
+			if (aMetric.tier !== bMetric.tier) return aMetric.tier - bMetric.tier;
+			if (aMetric.activityAt !== bMetric.activityAt) return bMetric.activityAt - aMetric.activityAt;
+			return bMetric.updatedAt - aMetric.updatedAt;
+		};
+		const mainBots = filteredBots.filter(b => b.isMain).sort(compareInactiveMainBots);
+		const nonMainBots = filteredBots.filter(b => !b.isMain);
+		const orderedSubBots = orderFractalSubBots(nonMainBots, getInactiveBotSortMetric);
+		const inactiveDisplayItems: FractalDisplayItem[] = [
+			...mainBots.map(bot => ({
+				kind: "bot" as const,
+				entry: { bot, depth: 0, parentId: null },
+			})),
+			...buildFractalDisplayItems(
+				node.hostKey,
+				orderedSubBots,
+				bot => {
+					const pending =
+						(nodePendingApprovalsByBot.get(bot.id) ?? 0) + (nodePendingExecutiveByBot.get(bot.id) ?? 0);
+					const unread = cachedUnread[`bot:${bot.id}`] ?? 0;
+					const working = isHostOnline && (nodeActiveRunBotIds.has(bot.id) || bot.status === "provisioning");
+					const failed = Boolean(nodeFailedRunByBot.get(bot.id) || hasActiveFailedAttention(`bot:${bot.id}`));
+					const { tier } = computeBotAttention(
+						effectiveInactiveBot(bot),
+						cachedComputers[bot.id],
+						pending,
+						unread,
+						working,
+						failed,
+					);
+					return { tier, working, waiting: tier === 1 || tier === 2, failed: tier === 3 || failed };
+				},
+				swarmClusterExpandedByKey,
+				hasSearchQuery,
+			),
+		];
+		const orderedBotsCount = mainBots.length + orderedSubBots.length;
 		const nodeBotsById = new Map<string, BotProfile>();
 		for (const b of node.bots) nodeBotsById.set(b.id, b);
 		const filteredGroups = node.groups.filter(g => {
@@ -1890,7 +2656,7 @@ export function BotRosterSidebar({
 						<Spinner size="sm" />
 						<span>{t("bots.connection.connecting")}</span>
 					</div>
-				) : cached?.status === "loading" && sortedBots.length === 0 && filteredGroups.length === 0 ? (
+				) : cached?.status === "loading" && orderedBotsCount === 0 && filteredGroups.length === 0 ? (
 					<div className="flex items-center gap-1.5 px-2 py-1.5 text-omp-xxs text-(--omp-dim)">
 						<Spinner size="sm" />
 						<span>{t("common.loading")}</span>
@@ -1903,7 +2669,7 @@ export function BotRosterSidebar({
 					>
 						{t("bots.savedHostRepair")}
 					</button>
-				) : sortedBots.length === 0 && filteredGroups.length === 0 ? (
+				) : orderedBotsCount === 0 && filteredGroups.length === 0 ? (
 					<div className="flex items-center justify-between gap-2 px-2 py-1 text-omp-xxs text-(--omp-dim)">
 						<span className="truncate">
 							{node.status === "offline" ? t("bots.connection.offline") : t("bots.hostTree.noBotsYet")}
@@ -1935,51 +2701,184 @@ export function BotRosterSidebar({
 								</button>
 							</div>
 						)}
-						{sortedBots.map(bot => (
-							<div
-								key={bot.id}
-								data-bot-anchor={`${node.hostKey}:${bot.id}`}
-								data-bot-name-anchor={`${node.hostKey}:${bot.name.trim().toLowerCase()}`}
-								data-bot-chief-anchor={bot.isMain ? node.hostKey : undefined}
-							>
-								<button
-									type="button"
-									onClick={() => handleSelectHostTarget(node.hostKey, { kind: "bot", id: bot.id })}
-									title={`${node.displayName} · ${bot.name}${bot.role ? ` (${bot.role})` : ""}`}
-									className={cx(
-										"omp-bot-row flex w-full items-center gap-2 px-1.5 py-1.5 text-left text-(--omp-text-secondary) hover:text-(--omp-text)",
-										isBotPulsing(node.hostKey, bot) && "ring-1 ring-(--omp-accent)/45",
-									)}
+						{inactiveDisplayItems.map(item => {
+							if (item.kind === "swarm-cluster") {
+								return renderSwarmClusterPill(item);
+							}
+							const { bot, depth } = item.entry;
+							const botTargetKey = `bot:${bot.id}`;
+							const working = isHostOnline && (nodeActiveRunBotIds.has(bot.id) || bot.status === "provisioning");
+							const failedRun = nodeFailedRunByBot.get(bot.id);
+							const botFailedAttention = hasActiveFailedAttention(botTargetKey);
+							const hasFailed = Boolean(failedRun || botFailedAttention);
+							const pendingApprovals = nodePendingApprovalsByBot.get(bot.id) ?? 0;
+							const pendingExecutive = nodePendingExecutiveByBot.get(bot.id) ?? 0;
+							const unread = cachedUnread[botTargetKey] ?? 0;
+							const { tier, avatarState } = computeBotAttention(
+								effectiveInactiveBot(bot),
+								cachedComputers[bot.id],
+								pendingApprovals + pendingExecutive,
+								unread,
+								working,
+								hasFailed,
+							);
+							const summary = cachedSummaries[botTargetKey];
+							const lastMsgAt =
+								Math.max(summary?.lastMessageAt ?? 0, nodeLatestRunAtByBot.get(bot.id) ?? 0) || undefined;
+							const errorSubtitle = !working
+								? failedRun?.error || (botFailedAttention ? t("bots.runState.failed") : null)
+								: null;
+							const subtitle = working
+								? t("bots.thinking")
+								: errorSubtitle || summary?.lastPreview || bot.role || null;
+							const pulsing = isHostOnline && isBotPulsing(node.hostKey, bot);
+							return (
+								<div
+									key={bot.id}
+									className={subbotIndentClass(depth)}
+									data-bot-anchor={`${node.hostKey}:${bot.id}`}
+									data-bot-name-anchor={`${node.hostKey}:${bot.name.trim().toLowerCase()}`}
+									data-bot-chief-anchor={bot.isMain ? node.hostKey : undefined}
+									data-subbot-depth={depth > 0 ? depth : undefined}
 								>
-									<BotAvatar
-										botId={bot.id}
-										color={bot.avatarColor}
-										interactive={false}
-										shape={bot.avatarShape}
-										size={bot.isMain ? 26 : 24}
-										state={bot.status === "error" ? "error" : "idle"}
-										still
-									/>
-									<div className="min-w-0 flex-1">
-										<div className="flex items-center gap-1">
-											<span className="truncate text-omp-xs font-medium text-(--omp-text)">{bot.name}</span>
-											{bot.isMain &&
-												bot.name.trim().toLowerCase() !== t("bots.chiefBadge").trim().toLowerCase() && (
-													<span className="shrink-0 rounded bg-(--omp-accent-dim) px-1 py-px text-omp-xxs font-medium text-(--omp-accent)">
-														{t("bots.chiefBadge")}
+									<button
+										type="button"
+										onClick={() => handleSelectHostTarget(node.hostKey, { kind: "bot", id: bot.id })}
+										title={`${node.displayName} · ${bot.name}${bot.role ? ` (${bot.role})` : ""}`}
+										className={cx(
+											"omp-bot-row flex w-full items-center gap-2 px-1.5 py-1.5 text-left text-(--omp-text-secondary) hover:text-(--omp-text)",
+											pulsing && "ring-1 ring-(--omp-accent)/45",
+										)}
+									>
+										<BotAvatar
+											botId={bot.id}
+											color={bot.avatarColor}
+											interactive={false}
+											shape={bot.avatarShape}
+											size={bot.isMain ? 26 : depth > 0 ? 22 : 24}
+											state={avatarState}
+											still={!working}
+										/>
+										<div className="min-w-0 flex-1">
+											<div className="flex items-center justify-between gap-1.5">
+												<div className="flex min-w-0 items-center gap-1">
+													<span className="truncate text-omp-xs font-medium text-(--omp-text)">
+														{bot.name}
 													</span>
-												)}
+													{bot.isMain &&
+														bot.name.trim().toLowerCase() !==
+															t("bots.chiefBadge").trim().toLowerCase() && (
+															<span className="shrink-0 rounded bg-(--omp-accent-dim) px-1 py-px text-omp-xxs font-medium text-(--omp-accent)">
+																{t("bots.chiefBadge")}
+															</span>
+														)}
+													{bot.ephemeral === true && (
+														<span
+															data-bot-ephemeral-badge={bot.id}
+															className="shrink-0 rounded bg-(--omp-accent)/10 px-1 py-px text-omp-xxs font-medium text-(--omp-accent)"
+														>
+															{t("bots.swarmWorkerBadge")}
+														</span>
+													)}
+												</div>
+												{lastMsgAt ? (
+													<span
+														title={formatBotExactDateTime(lastMsgAt)}
+														className={cx(
+															"shrink-0 text-omp-xxs tabular-nums",
+															unread > 0 ? "font-medium text-(--omp-accent)" : "text-(--omp-dim)",
+														)}
+													>
+														{formatBotRosterTime(lastMsgAt, now, timeLabels)}
+													</span>
+												) : null}
+											</div>
+											{(working ||
+												subtitle ||
+												pendingApprovals > 0 ||
+												pendingExecutive > 0 ||
+												unread > 0 ||
+												tier <= 3) && (
+												<div className="mt-0.5 flex items-center justify-between gap-1.5 text-omp-xxs text-(--omp-muted)">
+													<div className="flex min-w-0 items-center gap-1.5">
+														{working && <WorkingDots />}
+														{subtitle && (
+															<span
+																className={cx(
+																	"truncate",
+																	errorSubtitle
+																		? "font-medium text-(--omp-error)"
+																		: unread > 0
+																			? "font-medium text-(--omp-text)"
+																			: !working && !summary?.lastPreview && "text-(--omp-dim)",
+																)}
+															>
+																{subtitle}
+															</span>
+														)}
+													</div>
+													<div className="flex shrink-0 items-center gap-1.5">
+														{pendingExecutive > 0 && (
+															<span
+																data-bot-attention-dot={bot.id}
+																title={t("bots.approvalNeeded")}
+																aria-label={t("bots.approvalNeeded")}
+																className="size-2 shrink-0 rounded-full bg-(--omp-warning)"
+															/>
+														)}
+														{tier === 1 || tier === 3 ? (
+															<AlertTriangle size={12} className="shrink-0 text-(--omp-error)" />
+														) : pendingApprovals > 0 ? (
+															<span className="shrink-0 rounded-full bg-(--omp-warning-dim) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-warning)">
+																{pendingApprovals}
+															</span>
+														) : unread > 0 ? (
+															<span
+																data-bot-unread-badge={bot.id}
+																className="shrink-0 rounded-full bg-(--omp-accent) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-bg-primary)"
+															>
+																{unread}
+															</span>
+														) : null}
+													</div>
+												</div>
+											)}
 										</div>
-										{bot.role && <div className="truncate text-omp-xxs text-(--omp-dim)">{bot.role}</div>}
-									</div>
-								</button>
-							</div>
-						))}
+									</button>
+								</div>
+							);
+						})}
 						{filteredGroups.map(group => {
+							const groupTargetKey = `group:${group.id}`;
 							const memberBots = group.memberIds
 								.map(id => nodeBotsById.get(id))
 								.filter((b): b is BotProfile => Boolean(b));
-							const groupPulsing = activePulseKeys.has(`group:${node.hostKey}:${group.id}`);
+							const liveSession = isHostOnline ? (nodeActiveSessionByGroup.get(group.id) ?? null) : null;
+							const groupWorking = isHostOnline && (Boolean(liveSession) || nodeActiveRunGroupIds.has(group.id));
+							const groupFailedRun = nodeFailedRunByGroup.get(group.id);
+							const groupFailedAttention = hasActiveFailedAttention(groupTargetKey);
+							const groupErrorText = !groupWorking
+								? groupFailedRun?.error || (groupFailedAttention ? t("bots.runState.failed") : null)
+								: null;
+							const hasGroupFailed = Boolean(groupFailedRun || groupFailedAttention);
+							const groupPending = nodePendingApprovalsByGroup.get(group.id) ?? 0;
+							const groupUnread = cachedUnread[groupTargetKey] ?? 0;
+							const summary = cachedSummaries[groupTargetKey];
+							const lastGroupAt =
+								Math.max(
+									summary?.lastMessageAt ?? 0,
+									nodeLatestRunAtByGroup.get(group.id) ?? 0,
+									liveSession?.startedAt ?? 0,
+								) || undefined;
+							const groupSubtitle = liveSession
+								? t("bots.groupSession.sidebarLive", {
+										current: Math.max(1, liveSession.currentRound),
+										max: Math.max(1, liveSession.maxRounds),
+									})
+								: groupWorking
+									? t("bots.thinking")
+									: groupErrorText || summary?.lastPreview || null;
+							const groupPulsing = isHostOnline && activePulseKeys.has(`group:${node.hostKey}:${group.id}`);
 							return (
 								<div key={group.id} data-group-anchor={`${node.hostKey}:${group.id}`}>
 									<button
@@ -1992,9 +2891,67 @@ export function BotRosterSidebar({
 										)}
 									>
 										<RoomAvatar members={memberBots} size={22} />
-										<span className="min-w-0 flex-1 truncate text-omp-xs font-medium text-(--omp-text)">
-											{group.name}
-										</span>
+										<div className="min-w-0 flex-1">
+											<div className="flex items-center justify-between gap-1.5">
+												<span className="truncate text-omp-xs font-medium text-(--omp-text)">
+													{group.name}
+												</span>
+												{lastGroupAt ? (
+													<span
+														title={formatBotExactDateTime(lastGroupAt)}
+														className={cx(
+															"shrink-0 text-omp-xxs tabular-nums",
+															groupUnread > 0 ? "font-medium text-(--omp-accent)" : "text-(--omp-dim)",
+														)}
+													>
+														{formatBotRosterTime(lastGroupAt, now, timeLabels)}
+													</span>
+												) : null}
+											</div>
+											{(groupWorking ||
+												groupSubtitle ||
+												hasGroupFailed ||
+												groupPending > 0 ||
+												groupUnread > 0) && (
+												<div className="mt-0.5 flex items-center justify-between gap-1.5 text-omp-xxs text-(--omp-muted)">
+													<div className="flex min-w-0 items-center gap-1.5">
+														{liveSession ? (
+															<span
+																data-group-live-pulse={group.id}
+																className="omp-bot-node-live ml-0.5 size-1.5 shrink-0 rounded-full bg-(--omp-accent)"
+															/>
+														) : (
+															groupWorking && <WorkingDots />
+														)}
+														{groupSubtitle && (
+															<span
+																className={cx(
+																	"truncate",
+																	liveSession
+																		? "font-medium text-(--omp-accent)"
+																		: groupErrorText
+																			? "font-medium text-(--omp-error)"
+																			: groupUnread > 0 && "font-medium text-(--omp-text)",
+																)}
+															>
+																{groupSubtitle}
+															</span>
+														)}
+													</div>
+													{hasGroupFailed ? (
+														<AlertTriangle size={12} className="shrink-0 text-(--omp-error)" />
+													) : groupPending > 0 ? (
+														<span className="shrink-0 rounded-full bg-(--omp-warning-dim) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-warning)">
+															{groupPending}
+														</span>
+													) : groupUnread > 0 ? (
+														<span className="shrink-0 rounded-full bg-(--omp-accent) px-1.5 py-0.5 text-omp-xxs font-semibold tabular-nums text-(--omp-bg-primary)">
+															{groupUnread}
+														</span>
+													) : null}
+												</div>
+											)}
+										</div>
 									</button>
 								</div>
 							);
@@ -2150,48 +3107,140 @@ export function BotRosterSidebar({
 							data-collapsed-host-strip=""
 							className="flex shrink-0 flex-col items-center gap-1 border-b border-(--omp-border-muted)/80 pb-2"
 						>
-							{hostNodes.map(node => (
-								<button
-									key={node.hostKey}
-									type="button"
-									data-collapsed-host={node.hostKey}
-									aria-label={node.displayName}
-									aria-current={node.isActive ? "true" : undefined}
-									title={
-										node.status === "safe-mode"
-											? `${node.displayName} · ${t("bots.safeMode.badge")}`
-											: node.description
-												? `${node.displayName} · ${node.description}`
-												: node.displayName
-									}
-									onClick={() => handleSelectHostTarget(node.hostKey, null)}
-									className={cx(
-										"omp-bot-row relative flex size-9 shrink-0 items-center justify-center rounded-lg transition-colors",
-										node.isActive
-											? "bg-(--omp-selected-bg) text-(--omp-text) ring-1 ring-(--omp-accent)/45"
-											: "text-(--omp-muted) hover:text-(--omp-text)",
-									)}
-								>
-									<ModeIcon mode={node.mode} />
-									<span
+							{hostNodes.map(node => {
+								const cached = node.isActive ? undefined : hostRostersByKey[node.hostKey];
+								const isNodeOnline = node.status === "online" && cached?.status === "online";
+								const cachedRuns = cached?.runs ?? EMPTY_RUNS;
+								const cachedRoutines = cached?.routines ?? EMPTY_ROUTINES;
+								const cachedSessions = cached?.groupSessions ?? EMPTY_GROUP_SESSIONS;
+								const cachedSummaries = cached?.targetSummaries ?? EMPTY_SUMMARIES_MAP;
+								const dismissedRunIdSet = new Set(cached?.dismissedFailedRunIds ?? []);
+								const hasLiveWorking =
+									!node.isActive &&
+									isNodeOnline &&
+									(cachedRuns.some(
+										r =>
+											(r.state === "running" || r.state === "queued") &&
+											!isSilentBackgroundBotRun(r, cachedRoutines),
+									) ||
+										cachedSessions.some(s => {
+											if (s.status !== "running") return false;
+											const origin = s.originRunId
+												? cachedRuns.find(r => r.id === s.originRunId)
+												: undefined;
+											return !(origin && isSilentBackgroundBotRun(origin, cachedRoutines));
+										}));
+								const hasActiveFailedEntry = Object.entries(cached?.failedAttention ?? EMPTY_STRING_MAP).some(
+									([tKey, runId]) => {
+										if (!runId || dismissedRunIdSet.has(runId)) return false;
+										const matchingRun = cachedRuns.find(r => r.id === runId);
+										if (matchingRun) {
+											const failedAt = matchingRun.endedAt ?? matchingRun.createdAt;
+											const summary = cachedSummaries[tKey];
+											if (summary?.lastMessageAt && failedAt && summary.lastMessageAt > failedAt) {
+												return false;
+											}
+										}
+										return true;
+									},
+								);
+								const hasLiveError =
+									!node.isActive &&
+									(hasActiveFailedEntry ||
+										node.bots.some(b => b.status === "error") ||
+										(() => {
+											const latestByTarget = new Map<string, BotRun>();
+											for (const r of cachedRuns) {
+												if (
+													r.state === "skipped_overlap" ||
+													isSilentBackgroundFailureRun(r, cachedRoutines)
+												) {
+													continue;
+												}
+												const tKey = r.groupId ? `group:${r.groupId}` : `bot:${r.botId}`;
+												const prev = latestByTarget.get(tKey);
+												const ts = r.endedAt ?? r.createdAt;
+												if (!prev || ts > (prev.endedAt ?? prev.createdAt)) {
+													latestByTarget.set(tKey, r);
+												}
+											}
+											for (const [tKey, latest] of latestByTarget) {
+												if (latest.state !== "failed" || dismissedRunIdSet.has(latest.id)) continue;
+												const failedAt = latest.endedAt ?? latest.createdAt;
+												const summary = cachedSummaries[tKey];
+												if (summary?.lastMessageAt && failedAt && summary.lastMessageAt > failedAt) {
+													continue;
+												}
+												return true;
+											}
+											return false;
+										})());
+								const hasLivePending = !node.isActive && (cached?.pendingAttentionCount ?? 0) > 0;
+								const liveActivityTone: "error" | "pending" | "working" | null = hasLiveError
+									? "error"
+									: hasLivePending
+										? "pending"
+										: hasLiveWorking
+											? "working"
+											: null;
+								return (
+									<button
+										key={node.hostKey}
+										type="button"
+										data-collapsed-host={node.hostKey}
+										aria-label={node.displayName}
+										aria-current={node.isActive ? "true" : undefined}
+										title={
+											node.status === "safe-mode"
+												? `${node.displayName} · ${t("bots.safeMode.badge")}`
+												: node.description
+													? `${node.displayName} · ${node.description}`
+													: node.displayName
+										}
+										onClick={() => handleSelectHostTarget(node.hostKey, null)}
 										className={cx(
-											"absolute right-1.5 bottom-1.5 size-1.5 rounded-full ring-2 ring-(--omp-sidebar-bg)",
-											statusDotForNode(node),
+											"omp-bot-row relative flex size-9 shrink-0 items-center justify-center rounded-lg transition-colors",
+											node.isActive
+												? "bg-(--omp-selected-bg) text-(--omp-text) ring-1 ring-(--omp-accent)/45"
+												: "text-(--omp-muted) hover:text-(--omp-text)",
 										)}
-									/>
-								</button>
-							))}
+									>
+										<ModeIcon mode={node.mode} />
+										{liveActivityTone && (
+											<span
+												data-collapsed-host-activity={liveActivityTone}
+												className={cx(
+													"absolute top-1.5 right-1.5 size-1.5 rounded-full ring-2 ring-(--omp-sidebar-bg)",
+													liveActivityTone === "error"
+														? "bg-(--omp-error)"
+														: liveActivityTone === "pending"
+															? "bg-(--omp-warning)"
+															: "omp-bot-node-live bg-(--omp-accent)",
+												)}
+											/>
+										)}
+										<span
+											className={cx(
+												"absolute right-1.5 bottom-1.5 size-1.5 rounded-full ring-2 ring-(--omp-sidebar-bg)",
+												statusDotForNode(node),
+											)}
+										/>
+									</button>
+								);
+							})}
 						</div>
 					)}
 					{chiefBot && (
 						<div>
 							{renderActiveBotRow(chiefBot, "chief")}
-							{(subBots.length > 0 || activeGroupsList.length > 0) && (
+							{(collapsedRailSubBots.length > 0 || activeGroupsList.length > 0) && (
 								<div className="mx-auto mt-2.5 h-px w-6 bg-(--omp-border-muted)/80" />
 							)}
 						</div>
 					)}
-					<div className="flex flex-col gap-0.5">{subBots.map(bot => renderActiveBotRow(bot, "sub"))}</div>
+					<div className="flex flex-col gap-0.5">
+						{collapsedRailSubBots.map(({ bot, depth }) => renderActiveBotRow(bot, "sub", depth))}
+					</div>
 					<div className="flex flex-col gap-0.5">
 						{activeGroupsList.map(group => {
 							const selected = effectiveTarget?.kind === "group" && effectiveTarget.id === group.id;
@@ -2240,7 +3289,7 @@ export function BotRosterSidebar({
 				</div>
 			) : (
 				<div className="min-h-0 flex-1 overflow-y-auto px-2 py-1.5">
-					<div ref={rosterInnerRef} className="relative flex flex-col gap-2.5 pl-2">
+					<div ref={rosterInnerRef} className="relative flex flex-col gap-2.5 pl-3">
 						<BotCallPulseOverlay
 							containerRef={rosterInnerRef}
 							links={allPulseLinks}
@@ -2294,6 +3343,7 @@ export function BotRosterSidebar({
 							if (node.description) tooltipParts.push(node.description);
 							if (node.savedHost?.baseUrl) tooltipParts.push(node.savedHost.baseUrl);
 							const headerTooltip = tooltipParts.join(" · ");
+							const collapsedHostPulsing = !isExpanded && pulsingHostKeys.has(node.hostKey);
 
 							return (
 								<section
@@ -2305,11 +3355,13 @@ export function BotRosterSidebar({
 									{/* Level 1: Machine Header with inline status, description & compact action menu */}
 									<div
 										data-host-anchor={node.hostKey}
+										data-host-pulsing={collapsedHostPulsing ? "true" : undefined}
 										className={cx(
 											"group/host rounded-lg px-1.5 py-1.5 transition-colors",
 											node.isActive
 												? "bg-(--omp-selected-bg)/70 ring-1 ring-(--omp-border-muted)/80"
 												: "hover:bg-(--omp-selected-bg)/45",
+											collapsedHostPulsing && "ring-1 ring-(--omp-accent)/45",
 										)}
 									>
 										<div className="flex items-center gap-1">
@@ -2330,14 +3382,25 @@ export function BotRosterSidebar({
 												title={headerTooltip}
 												onClick={() => {
 													if (node.isActive) {
-														toggleHostExpanded(node.hostKey);
+														const st = useBotHostStore.getState();
+														if (st.switchingToHostKey !== null || st.switchingHostId !== null) {
+															st.cancelHostSwitch();
+														} else {
+															toggleHostExpanded(node.hostKey);
+														}
 													} else {
 														handleSelectHostTarget(node.hostKey, null);
 													}
 												}}
 												className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
 											>
-												<span className={cx("size-1.5 shrink-0 rounded-full", statusDotForNode(node))} />
+												<span
+													className={cx(
+														"size-1.5 shrink-0 rounded-full",
+														statusDotForNode(node),
+														collapsedHostPulsing && "omp-bot-node-live ring-2 ring-(--omp-accent)/50",
+													)}
+												/>
 												<ModeIcon mode={node.mode} />
 												<span className="truncate text-omp-xs font-semibold text-(--omp-text)">
 													{node.displayName}

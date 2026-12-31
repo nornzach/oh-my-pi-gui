@@ -1,4 +1,6 @@
 import {
+	ArrowDown,
+	ArrowUp,
 	Check,
 	ChevronRight,
 	Cloud,
@@ -10,6 +12,7 @@ import {
 	SlidersHorizontal,
 	Sparkles,
 	Trash2,
+	X,
 } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { resolveActiveHostDisplayName } from "../../../shared/bot-host-display";
@@ -29,6 +32,7 @@ import type {
 	BotProfile,
 	BotTrustZone,
 } from "../../../shared/bot-protocol";
+import { MAX_FALLBACK_MODELS, normalizeFallbackModels } from "../../../shared/bot-retry";
 import { cx } from "../../lib/format";
 import { useLang, useT } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
@@ -46,6 +50,10 @@ export interface BotSettingsPanelProps {
 	activeGroup: BotGroup | null;
 	onOpenHostSettings?: () => void;
 	onDirtyChange?: (dirty: boolean) => void;
+}
+
+function sameStringList(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean {
+	return a.length === b.length && a.every((value, idx) => value === b[idx]);
 }
 
 function normalizeBotApprovalDraft(mode: BotApprovalMode | undefined): BotApprovalMode {
@@ -119,6 +127,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	const [botName, setBotName] = useState("");
 	const [botRole, setBotRole] = useState("");
 	const [botModel, setBotModel] = useState("");
+	const [botFallbackModels, setBotFallbackModels] = useState<string[]>([]);
 	const [botShape, setBotShape] = useState("");
 	const [botColor, setBotColor] = useState("");
 	const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
@@ -203,6 +212,8 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		const synced = syncedBotRef.current;
 		if (!synced || !activeBot || synced.id !== activeBot.id) return false;
 		const draftModel = botModel.trim();
+		const draftFallbacks = normalizeFallbackModels(botFallbackModels, draftModel);
+		const syncedFallbacks = normalizeFallbackModels(synced.fallbackModels, synced.model ?? "");
 		const syncedProfile: BotContainerProfile = synced.containerProfile === "headless" ? "headless" : "desktop";
 		const syncedQuota = `${synced.containerCpus ?? (syncedProfile === "headless" ? 1 : 2)}-${synced.containerMemoryMb ?? (syncedProfile === "headless" ? 1024 : 4096)}`;
 		const syncedDaily = synced.dailyBudgetUsd != null ? String(synced.dailyBudgetUsd) : "";
@@ -213,6 +224,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 			botShape !== (synced.avatarShape ?? AVATAR_PRESETS[0]?.id ?? "squircle") ||
 			botColor !== (synced.avatarColor ?? AVATAR_COLORS[0] ?? "#4F7DF3") ||
 			draftModel !== (synced.model ?? "") ||
+			!sameStringList(draftFallbacks, syncedFallbacks) ||
 			botApprovalMode !== normalizeBotApprovalDraft(synced.approvalMode) ||
 			(!synced.isMain && botTrustZone !== normalizeTrustZoneDraft(synced)) ||
 			botComputerEnabled !== Boolean(synced.computerEnabled) ||
@@ -230,6 +242,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		botShape,
 		botColor,
 		botModel,
+		botFallbackModels,
 		botApprovalMode,
 		botTrustZone,
 		botComputerEnabled,
@@ -297,11 +310,27 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 				}
 				const draftModel = botModel.trim();
 				if (activeBot.model !== prevSynced.model) {
+					const nextModel = activeBot.model ?? "";
 					if (draftModel === (prevSynced.model ?? "")) {
-						setBotModel(activeBot.model ?? "");
+						setBotModel(nextModel);
+						setBotFallbackModels(prev => {
+							const pruned = normalizeFallbackModels(prev, nextModel);
+							return sameStringList(prev, pruned) ? prev : pruned;
+						});
 						patched = { ...patched, model: activeBot.model };
-					} else if (draftModel === (activeBot.model ?? "")) {
+					} else if (draftModel === nextModel) {
 						patched = { ...patched, model: activeBot.model };
+					}
+				}
+				const prevFallbacks = normalizeFallbackModels(prevSynced.fallbackModels, prevSynced.model ?? "");
+				const nextFallbacks = normalizeFallbackModels(activeBot.fallbackModels, activeBot.model ?? "");
+				if (!sameStringList(nextFallbacks, prevFallbacks)) {
+					const draftFallbacks = normalizeFallbackModels(botFallbackModels, draftModel);
+					if (sameStringList(draftFallbacks, prevFallbacks)) {
+						setBotFallbackModels(nextFallbacks);
+						patched = { ...patched, fallbackModels: activeBot.fallbackModels };
+					} else if (sameStringList(draftFallbacks, nextFallbacks)) {
+						patched = { ...patched, fallbackModels: activeBot.fallbackModels };
 					}
 				}
 				const nextApproval = normalizeBotApprovalDraft(activeBot.approvalMode);
@@ -415,6 +444,8 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		setBotShape(activeBot.avatarShape ?? AVATAR_PRESETS[0]?.id ?? "squircle");
 		setBotColor(activeBot.avatarColor ?? AVATAR_COLORS[0] ?? "#4F7DF3");
 		setBotModel(activeBot.model ?? "");
+		const nextFallbacks = normalizeFallbackModels(activeBot.fallbackModels, activeBot.model ?? "");
+		setBotFallbackModels(prev => (sameStringList(prev, nextFallbacks) ? prev : nextFallbacks));
 		setBotApprovalMode(normalizeBotApprovalDraft(activeBot.approvalMode));
 		setBotTrustZone(normalizeTrustZoneDraft(activeBot));
 		setBotComputerEnabled(Boolean(activeBot.computerEnabled));
@@ -548,6 +579,33 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		applyPresetNow(preset);
 	};
 
+	const addFallbackModel = (nextModel: string) => {
+		const trimmed = nextModel.trim();
+		if (!trimmed) return;
+		setBotFallbackModels(prev => normalizeFallbackModels([...prev, trimmed], botModel));
+	};
+
+	const excludedFallbackModels = useMemo(
+		() => new Set([botModel.trim(), ...botFallbackModels].filter(Boolean)),
+		[botModel, botFallbackModels],
+	);
+
+	const removeFallbackModel = (targetModel: string) => {
+		setBotFallbackModels(prev => prev.filter(item => item !== targetModel));
+	};
+
+	const moveFallbackModel = (index: number, delta: -1 | 1) => {
+		setBotFallbackModels(prev => {
+			const targetIndex = index + delta;
+			if (index < 0 || index >= prev.length || targetIndex < 0 || targetIndex >= prev.length) return prev;
+			const next = [...prev];
+			const [item] = next.splice(index, 1);
+			if (item === undefined) return prev;
+			next.splice(targetIndex, 0, item);
+			return next;
+		});
+	};
+
 	const handleSaveBot = async (): Promise<boolean> => {
 		if (!activeBot || !botName.trim() || isRemoteDisconnected || botSavingRef.current) return false;
 		const parseBudgetInput = (
@@ -582,12 +640,14 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		setSettingsError(null);
 		try {
 			const resolvedModel = botModel.trim();
+			const resolvedFallbackModels = normalizeFallbackModels(botFallbackModels, resolvedModel);
 			const updated = await updateBot(targetBotId, {
 				name: botName.trim(),
 				role: botRole.trim().slice(0, 48),
 				avatarShape: botShape,
 				avatarColor: botColor,
 				model: resolvedModel,
+				fallbackModels: resolvedFallbackModels,
 				approvalMode: botApprovalMode,
 				trustZone: activeBot.isMain ? "privileged" : botTrustZone,
 				computerEnabled: isDockerHost && botContainerProfile === "headless" ? false : botComputerEnabled,
@@ -612,6 +672,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 				setBotShape(updated.avatarShape ?? AVATAR_PRESETS[0]?.id ?? "squircle");
 				setBotColor(updated.avatarColor ?? AVATAR_COLORS[0] ?? "#4F7DF3");
 				setBotModel(updated.model ?? "");
+				setBotFallbackModels(normalizeFallbackModels(updated.fallbackModels, updated.model ?? ""));
 				setBotApprovalMode(normalizeBotApprovalDraft(updated.approvalMode));
 				setBotTrustZone(normalizeTrustZoneDraft(updated));
 				setBotComputerEnabled(Boolean(updated.computerEnabled));
@@ -842,7 +903,13 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 									id={`${fieldId}-bot-model`}
 									kind="model"
 									value={botModel}
-									onCommit={setBotModel}
+									onCommit={nextModel => {
+										setBotModel(nextModel);
+										const trimmedPrimary = nextModel.trim();
+										if (trimmedPrimary) {
+											setBotFallbackModels(prev => prev.filter(item => item !== trimmedPrimary));
+										}
+									}}
 									placeholder={t("bots.modelDefault")}
 									candidates={hostMode !== "local" ? remoteCandidates : undefined}
 									candidatesLoading={hostMode !== "local" ? modelsLoading : undefined}
@@ -895,6 +962,107 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 									<option value="ask">{t("bots.approvalMode.ask")}</option>
 								</select>
 							</label>
+						</div>
+
+						{/* Ordered Fallback Models (failover chain) */}
+						<div className="flex flex-col gap-1.5 text-omp-xxs" data-bot-fallback-models="">
+							<div className="flex items-center justify-between gap-2">
+								{botFallbackModels.length < MAX_FALLBACK_MODELS ? (
+									<label htmlFor={`${fieldId}-bot-fallback-add`} className="text-(--omp-muted)">
+										{t("bots.fallbackModels")}
+									</label>
+								) : (
+									<span className="text-(--omp-muted)">{t("bots.fallbackModels")}</span>
+								)}
+								{botFallbackModels.length > 0 && (
+									<span className="font-mono tabular-nums text-(--omp-dim)">
+										{botFallbackModels.length}/{MAX_FALLBACK_MODELS}
+									</span>
+								)}
+							</div>
+
+							{botFallbackModels.length > 0 && (
+								<div className="flex flex-col gap-1">
+									{botFallbackModels.map((modelId, index) => (
+										<div
+											key={modelId}
+											data-bot-fallback-item={modelId}
+											className="flex items-center gap-1.5 rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2 py-1"
+										>
+											<span className="shrink-0 font-mono tabular-nums text-(--omp-dim)">#{index + 1}</span>
+											<span
+												className="min-w-0 flex-1 truncate font-mono text-omp-xs text-(--omp-text)"
+												title={modelId}
+											>
+												{modelId}
+											</span>
+											{botFallbackModels.length > 1 && (
+												<div className="flex shrink-0 items-center gap-0.5">
+													<button
+														type="button"
+														disabled={index === 0}
+														aria-label={`${t("queuePanel.moveUp")}: ${modelId}`}
+														title={t("queuePanel.moveUp")}
+														onClick={() => moveFallbackModel(index, -1)}
+														className="rounded p-0.5 text-(--omp-muted) transition-colors hover:bg-(--omp-sidebar-item-hover) hover:text-(--omp-text) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent) disabled:cursor-not-allowed disabled:opacity-35"
+													>
+														<ArrowUp size={11} />
+													</button>
+													<button
+														type="button"
+														disabled={index === botFallbackModels.length - 1}
+														aria-label={`${t("queuePanel.moveDown")}: ${modelId}`}
+														title={t("queuePanel.moveDown")}
+														onClick={() => moveFallbackModel(index, 1)}
+														className="rounded p-0.5 text-(--omp-muted) transition-colors hover:bg-(--omp-sidebar-item-hover) hover:text-(--omp-text) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent) disabled:cursor-not-allowed disabled:opacity-35"
+													>
+														<ArrowDown size={11} />
+													</button>
+												</div>
+											)}
+											<button
+												type="button"
+												aria-label={`${t("bots.removeFallbackModel")}: ${modelId}`}
+												title={t("bots.removeFallbackModel")}
+												onClick={() => removeFallbackModel(modelId)}
+												className="shrink-0 rounded p-0.5 text-(--omp-muted) transition-colors hover:bg-(--omp-sidebar-item-hover) hover:text-(--omp-error) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)"
+											>
+												<X size={11} />
+											</button>
+										</div>
+									))}
+								</div>
+							)}
+
+							{botFallbackModels.length < MAX_FALLBACK_MODELS && (
+								<ModelValueSelect
+									id={`${fieldId}-bot-fallback-add`}
+									kind="model"
+									value=""
+									onCommit={addFallbackModel}
+									placeholder={t("bots.addFallbackModel")}
+									excludeValues={excludedFallbackModels}
+									candidates={hostMode !== "local" ? remoteCandidates : undefined}
+									candidatesLoading={hostMode !== "local" ? modelsLoading : undefined}
+									candidatesError={hostMode !== "local" ? remoteModelsError : undefined}
+									refreshingCandidates={hostMode !== "local" ? remoteModelsLoading : false}
+									onRefreshCandidates={
+										hostMode !== "local" && !isRemoteDisconnected
+											? () => void loadRemoteModels(activeBot?.id, { refresh: true })
+											: undefined
+									}
+									onRetryCandidates={
+										hostMode !== "local" && !isRemoteDisconnected
+											? () => void loadRemoteModels(activeBot?.id)
+											: undefined
+									}
+									allowCustom
+									triggerProps={{ "data-bot-add-fallback-model": "" }}
+									triggerClassName="h-8 py-1 text-omp-xs"
+								/>
+							)}
+
+							<p className="leading-snug text-(--omp-dim)">{t("bots.fallbackModelsHint")}</p>
 						</div>
 
 						{/* CaMeL Trust Zone (worker bots only; hidden on Chief) */}

@@ -9,7 +9,7 @@ export const BOT_ROUTINE_HOST_TOOL: HostToolDefinition = {
 	name: "bot_routine",
 	label: "Manage routines",
 	description:
-		"List routines and current time (action=list) or create, update, pause, resume, delete, or run a routine. Supports heartbeat/suppressNoop quiet checks, precheck_command probes, per-routine model/gateModel overrides, executive tracks, and (for Chief) managing specialist sub-bot routines via target_bot_id. Changes apply immediately under Smart Auto / Executive Auto / Full Auto (with Undo) or show a confirmation card in Strict mode.",
+		"List routines and current time (action=list) or create, update, pause, resume, delete, or run a routine. Supports heartbeat/suppressNoop quiet checks, precheck_command probes, per-routine model/gateModel overrides, executive tracks, and (for Chief) managing specialist sub-bot routines via target_bot_id or standing team-group standups/retrospectives via target_group_id. Changes apply immediately under Smart Auto / Executive Auto / Full Auto (with Undo) or show a confirmation card in Strict mode.",
 	loadMode: "essential",
 	parameters: {
 		type: "object",

@@ -53,13 +53,14 @@ import { type ComposerStore, useComposerStore } from "../stores/composer";
 import { evaluateSessionCostAlert } from "../stores/cost-alerts";
 import { useExtensionUiStore } from "../stores/extension-ui";
 import { type MessagesStore, useMessagesStore } from "../stores/messages";
-import { useModelStore } from "../stores/model";
+import { clearWorkspaceModelCatalogCache, type ModelStore, useModelStore } from "../stores/model";
 import { useNotificationsStore } from "../stores/notifications";
 import { usePlanApprovalStore } from "../stores/plan-approval";
 import { useQueueStore } from "../stores/queue";
 import { type SessionStore, useSessionStore } from "../stores/session";
 import {
 	activeTabCommand,
+	allSessionRuntimes,
 	sessionRuntime,
 	sessionRuntimeStore,
 	type TabCommand,
@@ -1276,6 +1277,36 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 				? window.omp.events.onTabModelCatalogUpdate(handleModelCatalog)
 				: window.omp.events.onModelCatalogUpdate(frame => handleModelCatalog(frame, focusedTabId()));
 
+		// External `omp login` / `omp logout` (agent.db) or `models.yml` edits emit
+		// `models:config-changed` from main. Drop stale workspace SWR caches and
+		// force-refresh ready tabs so newly authenticated providers appear immediately.
+		const unsubModelsConfigChanged =
+			typeof window.omp.models?.onChanged === "function"
+				? window.omp.models.onChanged(() => {
+						clearWorkspaceModelCatalogCache();
+						const runtimes = allSessionRuntimes();
+						if (runtimes.length === 0) {
+							if (useSessionStore.getState().status === "ready") {
+								void useModelStore
+									.getState()
+									.refreshProviders(true)
+									.catch(() => {});
+							}
+							return;
+						}
+						for (const runtime of runtimes) {
+							if (isTabClosed(runtime.tabId)) continue;
+							const tabSession = sessionRuntimeStore<SessionStore>(runtime.tabId, "session");
+							if (tabSession?.getState().status !== "ready") continue;
+							const tabModel = sessionRuntimeStore<ModelStore>(runtime.tabId, "model");
+							void tabModel
+								?.getState()
+								.refreshProviders(true)
+								.catch(() => {});
+						}
+					})
+				: () => {};
+
 		// Cache pushed slash commands in the per-tab SessionStore immediately so
 		// InputArea reuses them without issuing duplicate get_available_commands RPCs.
 		const handleCommandsUpdate = (commands: AvailableCommand[], tabId: string) => {
@@ -1463,6 +1494,7 @@ export function useRpcEvents(heartbeatMs = 15_000): void {
 			unsubStatus();
 			unsubSubagent();
 			unsubModelCatalog();
+			unsubModelsConfigChanged();
 			unsubCommands();
 			unsubConfig();
 			unsubPromptResult();

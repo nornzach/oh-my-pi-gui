@@ -26,6 +26,7 @@ import type {
 	BotTrustZone,
 	BotVaultSecretKind,
 } from "../../shared/bot-protocol";
+import { normalizeFallbackModels } from "../../shared/bot-retry";
 import { nextFireAfter, validateRoutineSchedule } from "../../shared/schedule";
 import type { ChannelConfig } from "./channels/types";
 import { getBotHostBuildInfo } from "./host-build-info";
@@ -221,6 +222,20 @@ function validateOptionalBoolean(record: Record<string, unknown>, key: string): 
 	if (value === undefined) return undefined;
 	if (typeof value !== "boolean") throw new RequestBodyError(`${key} must be a boolean.`, 400);
 	return value;
+}
+
+function validateOptionalFallbackModels(record: Record<string, unknown>, primaryModel?: string): string[] | undefined {
+	const value = record.fallbackModels;
+	if (value === undefined) return undefined;
+	if (!Array.isArray(value)) {
+		throw new RequestBodyError("fallbackModels must be an array of strings.", 400);
+	}
+	for (const item of value) {
+		if (typeof item !== "string") {
+			throw new RequestBodyError("fallbackModels entries must be strings.", 400);
+		}
+	}
+	return normalizeFallbackModels(value, primaryModel);
 }
 
 function validateBotCapabilityFields(
@@ -424,12 +439,18 @@ function parseCreateBotInput(raw: unknown): CreateBotInput {
 	if (instructions !== undefined) input.instructions = instructions;
 	const model = validateOptionalString(raw, "model");
 	if (model !== undefined) input.model = model;
+	const fallbackModels = validateOptionalFallbackModels(raw, model);
+	if (fallbackModels !== undefined) input.fallbackModels = fallbackModels;
 	const section = validateOptionalNullableString(raw, "section");
 	if (section !== undefined) input.section = section;
 	const pinned = validateOptionalBoolean(raw, "pinned");
 	if (pinned !== undefined) input.pinned = pinned;
 	const workDir = validateOptionalNullableString(raw, "workDir");
 	if (workDir !== undefined) input.workDir = workDir;
+	const parentBotId = validateOptionalNullableString(raw, "parentBotId");
+	if (parentBotId !== undefined) input.parentBotId = parentBotId;
+	const ephemeral = validateOptionalBoolean(raw, "ephemeral");
+	if (ephemeral !== undefined) input.ephemeral = ephemeral;
 	return input;
 }
 
@@ -454,12 +475,18 @@ function parseUpdateBotInput(raw: unknown): UpdateBotInput {
 	if (instructions !== undefined) patch.instructions = instructions;
 	const model = validateOptionalString(raw, "model");
 	if (model !== undefined) patch.model = model;
+	const fallbackModels = validateOptionalFallbackModels(raw, model);
+	if (fallbackModels !== undefined) patch.fallbackModels = fallbackModels;
 	const section = validateOptionalNullableString(raw, "section");
 	if (section !== undefined) patch.section = section;
 	const pinned = validateOptionalBoolean(raw, "pinned");
 	if (pinned !== undefined) patch.pinned = pinned;
 	const workDir = validateOptionalNullableString(raw, "workDir");
 	if (workDir !== undefined) patch.workDir = workDir;
+	const parentBotId = validateOptionalNullableString(raw, "parentBotId");
+	if (parentBotId !== undefined) patch.parentBotId = parentBotId;
+	const ephemeral = validateOptionalBoolean(raw, "ephemeral");
+	if (ephemeral !== undefined) patch.ephemeral = ephemeral;
 	return patch;
 }
 
@@ -1502,6 +1529,9 @@ export class BotHostServer {
 							: this.#store.listHumanRequests({ limit: 100 }),
 					companionNodes:
 						typeof this.#runtime.listCompanionNodes === "function" ? this.#runtime.listCompanionNodes() : [],
+					...(typeof this.#runtime.getActiveCompanionCalls === "function"
+						? { activeCompanionCalls: this.#runtime.getActiveCompanionCalls() }
+						: {}),
 					executiveSettings: this.#store.getExecutiveSettings(),
 					...(typeof this.#runtime.getContextUsageMap === "function"
 						? { contextUsageByBot: this.#runtime.getContextUsageMap() }
@@ -2207,6 +2237,18 @@ export class BotHostServer {
 				if (!answer) return error("answer is required.", 400);
 				const result = this.#runtime.answerDelegation(route[1], answer);
 				return result.ok ? json(result) : error(result.error || "Waiting delegation not found.", 404);
+			}
+			if (
+				route.length === 3 &&
+				route[0] === "delegations" &&
+				route[1] &&
+				route[2] === "cancel" &&
+				request.method === "POST"
+			) {
+				const body = await readOptionalJsonRecord(request);
+				const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : undefined;
+				const result = await this.#runtime.cancelDelegationByWorkRef(route[1], reason);
+				return json({ ok: result.cancelled, ...result });
 			}
 			if (route[0] === "threads" && route.length === 2) {
 				const threadId = route[1]!;

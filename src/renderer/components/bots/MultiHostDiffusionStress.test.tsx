@@ -1,5 +1,5 @@
 import { parseHTML } from "linkedom";
-import { act, type ReactElement } from "react";
+import { act, type ReactElement, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isSilentBackgroundFailureRun } from "../../../shared/bot-core/background-runs";
@@ -14,10 +14,12 @@ import type {
 } from "../../../shared/bot-protocol";
 import { I18nProvider } from "../../lib/i18n";
 import { countGroupUnreadMessages, useBotHostStore } from "../../stores/bot-host";
+import { BotActivityPanel } from "./BotActivityPanel";
 import { BotCallPulseOverlay } from "./BotCallPulseOverlay";
 import { BotChatPanel } from "./BotChatPanel";
 import { BotHostActionMenu } from "./BotHostActionMenu";
 import { BotRosterSidebar } from "./BotRosterSidebar";
+import { BotSettingsPanel } from "./BotSettingsPanel";
 import { BotWorkspaceActiveContext } from "./bot-workspace-context";
 import { GroupChatPanel } from "./GroupChatPanel";
 import { HostSettingsModal } from "./HostSettingsModal";
@@ -152,6 +154,19 @@ function PulseOverlayTestHarness({ links }: { links: readonly BotCrossCallLink[]
 	);
 }
 
+function IntraBusHarness({ links }: { links: BotCrossCallLink[] }) {
+	const ref = useRef<HTMLDivElement>(null);
+	return (
+		<div ref={ref} data-pulse-harness-container="" className="relative">
+			<BotCallPulseOverlay containerRef={ref} links={links} layoutVersion="v1" />
+			<div data-bot-anchor="remote:h1:chief">Chief</div>
+			<div data-bot-anchor="remote:h1:hunter">rtc-hunter</div>
+			<div data-bot-anchor="remote:h1:coder">rtc-coder</div>
+			<div data-bot-anchor="remote:h1:worker">pr-worker</div>
+		</div>
+	);
+}
+
 describe("Multi-Host, Pulse Overlay & Silent Background Diffusion Stress Tests", () => {
 	it("hides standalone [HEARTBEAT_OK] / [NOOP] / [PASS] assistant replies while preserving real messages mentioning them", () => {
 		expect(isHiddenBotStubMessage({ role: "assistant", content: "[HEARTBEAT_OK]" })).toBe(true);
@@ -244,23 +259,110 @@ describe("Multi-Host, Pulse Overlay & Silent Background Diffusion Stress Tests",
 		const grpArc = document.querySelector<SVGGElement>('[data-call-link-id="grp-call-1"]');
 		expect(grpArc).not.toBeNull();
 		const grpPathD = grpArc?.querySelector("path")?.getAttribute("d") ?? "";
-		expect(grpPathD).toContain("M 7.0 188.0");
-		expect(grpPathD).toContain("7.0 388.0");
+		expect(grpPathD).toContain("188.0");
+		expect(grpPathD).toContain("388.0");
 
-		// Second parallel cross-machine arc gets fanned onto a distinct lane (strictly different cx!) with staggered animationDelay!
+		// Two overlapping cross-machine calls from distinct sources (group vs remote-chief) occupy cleanly separated spines
+		// with staggered animationDelay and target dots offset off the vertical spine!
 		const secondArc = document.querySelector<SVGGElement>('[data-call-link-id="grp-call-2"]');
 		expect(secondArc).not.toBeNull();
-		const secondPathD = secondArc?.querySelector("path")?.getAttribute("d") ?? "";
-		const cx1 = grpPathD.match(/Q\s+([-\d.]+)/)?.[1];
-		const cx2 = secondPathD.match(/Q\s+([-\d.]+)/)?.[1];
-		expect(cx1).toBeTruthy();
-		expect(cx2).toBeTruthy();
-		expect(cx1).not.toBe(cx2);
+		const spine1 = Number(grpArc?.getAttribute("data-spine-x"));
+		const spine2 = Number(secondArc?.getAttribute("data-spine-x"));
+		expect(spine1).not.toBe(spine2);
+		const firstTargetDot = grpArc?.querySelector("circle");
+		expect(Number(firstTargetDot?.getAttribute("cx"))).toBeGreaterThan(spine1 + 4);
+		const firstPulsePath = grpArc?.querySelector<SVGPathElement>(".omp-bot-call-pulse-path");
 		const secondPulsePath = secondArc?.querySelector<SVGPathElement>(".omp-bot-call-pulse-path");
-		expect(secondPulsePath?.style.animationDelay).toBe("-280ms");
+		expect(firstPulsePath?.style.animationDelay).not.toBe(secondPulsePath?.style.animationDelay);
+		expect([firstPulsePath?.style.animationDelay, secondPulsePath?.style.animationDelay]).toContain("-280ms");
 
 		// Filtered same-machine delegation MUST NOT hijack onto Chief or Host header!
 		expect(document.querySelector('[data-call-link-id="filtered-same-machine"]')).toBeNull();
+		rectSpy.mockRestore();
+	});
+
+	it("separates overlapping distinct callers onto spaced columns while sharing a single trunk for one caller fanning out to multiple targets", async () => {
+		const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+			this: HTMLElement,
+		) {
+			const mk = (left: number, top: number, height: number): DOMRect =>
+				({
+					left,
+					top,
+					right: left + 220,
+					bottom: top + height,
+					width: 220,
+					height,
+					x: left,
+					y: top,
+					toJSON: () => ({}),
+				}) as DOMRect;
+			if (this.hasAttribute("data-pulse-harness-container")) return mk(0, 0, 500);
+			const botAnchor = this.getAttribute("data-bot-anchor");
+			if (botAnchor === "remote:h1:chief") return mk(31, 20, 48);
+			if (botAnchor === "remote:h1:hunter") return mk(31, 90, 48);
+			if (botAnchor === "remote:h1:coder") return mk(31, 150, 48);
+			if (botAnchor === "remote:h1:worker") return mk(47, 210, 44);
+			return mk(0, 0, 0);
+		});
+
+		const links: BotCrossCallLink[] = [
+			{
+				id: "del-chief-hunter",
+				fromHostKey: "remote:h1",
+				fromBotId: "chief",
+				fromBotName: "Chief",
+				toHostKey: "remote:h1",
+				toBotId: "hunter",
+				toBotName: "rtc-hunter",
+				crossMachine: false,
+				state: "active",
+				startedAt: 1,
+			},
+			{
+				id: "del-chief-coder",
+				fromHostKey: "remote:h1",
+				fromBotId: "chief",
+				fromBotName: "Chief",
+				toHostKey: "remote:h1",
+				toBotId: "coder",
+				toBotName: "rtc-coder",
+				crossMachine: false,
+				state: "active",
+				startedAt: 2,
+			},
+			{
+				id: "del-hunter-worker",
+				fromHostKey: "remote:h1",
+				fromBotId: "hunter",
+				fromBotName: "rtc-hunter",
+				toHostKey: "remote:h1",
+				toBotId: "worker",
+				toBotName: "pr-worker",
+				crossMachine: false,
+				state: "active",
+				startedAt: 3,
+			},
+		];
+
+		await mount(<IntraBusHarness links={links} />);
+
+		const chiefBus = document.querySelector<SVGGElement>('[data-bus-group="intra:remote:h1:chief"]');
+		const hunterBus = document.querySelector<SVGGElement>('[data-bus-group="intra:remote:h1:hunter"]');
+		expect(chiefBus).not.toBeNull();
+		expect(hunterBus).not.toBeNull();
+
+		// Chief's 2 delegations share ONE deduplicated trunk while Hunter's overlapping delegation gets a clearly separated column (>= 5px apart).
+		expect(chiefBus?.querySelectorAll("[data-bus-trunk]")).toHaveLength(1);
+		const chiefSpineX = Number(chiefBus?.getAttribute("data-bus-spine-x"));
+		const hunterSpineX = Number(hunterBus?.getAttribute("data-bus-spine-x"));
+		expect(Math.abs(chiefSpineX - hunterSpineX)).toBeGreaterThanOrEqual(5);
+
+		// Target dots sit at the card's left edge (~28.5px), cleanly separated from Chief's vertical spine (~22px).
+		const hunterDotX = Number(
+			document.querySelector('[data-call-link-id="del-chief-hunter"] circle')?.getAttribute("cx"),
+		);
+		expect(hunterDotX).toBeGreaterThan(chiefSpineX + 5);
 		rectSpy.mockRestore();
 	});
 
@@ -1051,7 +1153,321 @@ describe("Multi-Host, Pulse Overlay & Silent Background Diffusion Stress Tests",
 			(globalThis as Record<string, unknown>).window = origWindow;
 		}
 	});
+
+	it("P1-8/P2-13/P0-2: prevents Depth-1 card slicing across Depth-0 cards, separates overlapping cross & intra spines, deduplicates shared target dots, and emits zero var(--omp-bg) strokes", async () => {
+		const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+			this: HTMLElement,
+		) {
+			const mk = (left: number, top: number, height: number): DOMRect =>
+				({
+					left,
+					top,
+					right: left + 220,
+					bottom: top + height,
+					width: 220,
+					height,
+					x: left,
+					y: top,
+					toJSON: () => ({}),
+				}) as DOMRect;
+			if (this.hasAttribute("data-depth-harness")) return mk(0, 0, 500);
+			const botAnchor = this.getAttribute("data-bot-anchor");
+			if (botAnchor === "local:chief") return mk(26, 20, 40);
+			if (botAnchor === "local:sub-a") return mk(42, 80, 40);
+			if (botAnchor === "local:ops") return mk(26, 140, 40);
+			if (botAnchor === "local:sub-b") return mk(42, 200, 40);
+			const hostAnchor = this.getAttribute("data-host-anchor");
+			if (hostAnchor === "remote:h1") return mk(10, 300, 36);
+			return mk(0, 0, 0);
+		});
+
+		const depth0CardLeft = 26;
+		const links: BotCrossCallLink[] = [
+			// Depth-1 sibling call spanning across intervening Depth-0 `local:ops` (left=26)
+			{
+				id: "intra-depth1-siblings",
+				fromHostKey: "local",
+				fromBotId: "sub-a",
+				fromBotName: "SubA",
+				toHostKey: "local",
+				toBotId: "sub-b",
+				toBotName: "SubB",
+				crossMachine: false,
+				state: "active",
+				startedAt: 1,
+			},
+			// Simultaneous intra-host Depth-0 call overlapping the same vertical span
+			{
+				id: "intra-depth0-chief-ops",
+				fromHostKey: "local",
+				fromBotId: "chief",
+				fromBotName: "Chief",
+				toHostKey: "local",
+				toBotId: "ops",
+				toBotName: "Ops",
+				crossMachine: false,
+				state: "active",
+				startedAt: 2,
+			},
+			// Overlapping cross-machine calls from local:chief -> collapsed remote:h1 (fading + active onto same host header!)
+			{
+				id: "cross-dup-fading",
+				fromHostKey: "local",
+				fromBotId: "chief",
+				fromBotName: "Chief",
+				toHostKey: "remote:h1",
+				toBotId: "remote-a",
+				toBotName: "RemoteA",
+				crossMachine: true,
+				state: "fading",
+				startedAt: 3,
+			},
+			{
+				id: "cross-dup-active",
+				fromHostKey: "local",
+				fromBotId: "chief",
+				fromBotName: "Chief",
+				toHostKey: "remote:h1",
+				toBotId: "remote-b",
+				toBotName: "RemoteB",
+				crossMachine: true,
+				state: "active",
+				startedAt: 4,
+			},
+			// Second distinct overlapping cross-machine caller
+			{
+				id: "cross-second-caller",
+				fromHostKey: "local",
+				fromBotId: "ops",
+				fromBotName: "Ops",
+				toHostKey: "remote:h1",
+				toBotId: "remote-c",
+				toBotName: "RemoteC",
+				crossMachine: true,
+				state: "active",
+				startedAt: 5,
+			},
+		];
+
+		try {
+			await mount(<DepthAndCollisionHarness links={links} />);
+
+			// (a) Depth-1 sibling call across intervening Depth-0 card keeps spineX < depth0CardLeft - 4 (never slices Depth-0 card!)
+			const depth1Bus = document.querySelector<SVGGElement>('[data-bus-group="intra:local:sub-a"]');
+			const depth0Bus = document.querySelector<SVGGElement>('[data-bus-group="intra:local:chief"]');
+			expect(depth1Bus).not.toBeNull();
+			expect(depth0Bus).not.toBeNull();
+			const depth1SpineX = Number(depth1Bus?.getAttribute("data-bus-spine-x"));
+			const depth0SpineX = Number(depth0Bus?.getAttribute("data-bus-spine-x"));
+			expect(depth1SpineX).toBeLessThan(depth0CardLeft - 4);
+			expect(depth0SpineX).toBeLessThan(depth0CardLeft - 4);
+			expect(depth1SpineX).not.toBe(depth0SpineX);
+
+			// (b) Simultaneous overlapping cross-machine + intra-host calls maintain distinct non-overlapping spineX!
+			const crossBus1 = document.querySelector<SVGGElement>('[data-bus-group="cross:local:chief"]');
+			const crossBus2 = document.querySelector<SVGGElement>('[data-bus-group="cross:local:ops"]');
+			expect(crossBus1).not.toBeNull();
+			expect(crossBus2).not.toBeNull();
+			const crossSpine1 = Number(crossBus1?.getAttribute("data-bus-spine-x"));
+			const crossSpine2 = Number(crossBus2?.getAttribute("data-bus-spine-x"));
+			expect(crossSpine1).not.toBe(crossSpine2);
+			const maxCrossSpine = Math.max(crossSpine1, crossSpine2);
+			expect(Math.min(depth1SpineX, depth0SpineX)).toBeGreaterThanOrEqual(maxCrossSpine + 3.5);
+			expect(new Set([crossSpine1, crossSpine2, depth0SpineX, depth1SpineX]).size).toBe(4);
+
+			// Duplicate target (x2, y2) onto collapsed remote:h1 renders BOTH <g data-call-link-id> branches
+			// while deduplicating the target dot + ripple ring onto the active branch only!
+			const dupFading = document.querySelector<SVGGElement>('[data-call-link-id="cross-dup-fading"]');
+			const dupActive = document.querySelector<SVGGElement>('[data-call-link-id="cross-dup-active"]');
+			expect(dupFading).not.toBeNull();
+			expect(dupActive).not.toBeNull();
+			expect(dupFading?.querySelectorAll("circle").length).toBe(0);
+			expect(dupActive?.querySelectorAll("circle").length).toBe(2); // 1 target dot + 1 active ripple ring
+
+			// (c) Zero undefined var(--omp-bg) strokes anywhere in the overlay!
+			const overlay = document.querySelector("[data-bot-call-pulse-overlay]");
+			expect(overlay).not.toBeNull();
+			const allCircles = Array.from(overlay?.querySelectorAll("circle") ?? []);
+			expect(allCircles.length).toBeGreaterThan(0);
+			for (const circle of allCircles) {
+				expect(circle.getAttribute("stroke")).not.toBe("var(--omp-bg)");
+			}
+		} finally {
+			rectSpy.mockRestore();
+		}
+	});
+
+	it("P1-3: BotActivityPanel retries failed branch-thread runs using threadMessages and preserves explicit threadId", async () => {
+		const chief = makeBot("b1", "Chief", true);
+		const sendMessage = vi.fn(async () => undefined);
+		const branchRun: BotRun = {
+			id: "run-branch-fail",
+			botId: chief.id,
+			threadId: "thread-branch-42",
+			routineId: null,
+			trigger: "message",
+			state: "failed",
+			createdAt: 2000,
+			startedAt: 2000,
+			endedAt: 2500,
+			error: "Upstream timeout",
+		};
+		const mainRun: BotRun = {
+			id: "run-main-fail",
+			botId: chief.id,
+			threadId: null,
+			routineId: null,
+			trigger: "message",
+			state: "failed",
+			createdAt: 1000,
+			startedAt: 1000,
+			endedAt: 1500,
+			error: "Main timeout",
+		};
+
+		useBotHostStore.setState({
+			hostMode: "local",
+			connected: true,
+			connectionState: "connected",
+			bots: [chief],
+			runs: [branchRun, mainRun],
+			activeThreadIdByBot: { [chief.id]: "thread-other-99" },
+			messages: {
+				[chief.id]: [
+					{
+						id: "m-main-1",
+						botId: chief.id,
+						runId: mainRun.id,
+						role: "user",
+						content: "Main channel question",
+						createdAt: 999,
+					},
+				],
+			},
+			threadMessages: {
+				"thread-branch-42": [
+					{
+						id: "m-branch-1",
+						botId: chief.id,
+						threadId: "thread-branch-42",
+						runId: branchRun.id,
+						role: "user",
+						content: "Branch thread question",
+						createdAt: 1999,
+					},
+				],
+			},
+			sendMessage,
+		});
+
+		await mount(<BotActivityPanel botId={chief.id} initialTab="runs" />);
+
+		const retryButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).filter(
+			btn =>
+				btn.getAttribute("aria-label")?.toLowerCase().includes("retry") ||
+				btn.title.toLowerCase().includes("retry"),
+		);
+		expect(retryButtons).toHaveLength(2);
+
+		await act(async () => {
+			retryButtons[0]?.click();
+		});
+		await act(async () => {
+			retryButtons[1]?.click();
+		});
+
+		expect(sendMessage).toHaveBeenNthCalledWith(1, chief.id, "Branch thread question", undefined, "thread-branch-42");
+		expect(sendMessage).toHaveBeenNthCalledWith(2, chief.id, "Main channel question", undefined, null);
+	});
+
+	it("P1-7/P2-8: BotSettingsPanel excludes selected models from fallback picker, prunes fallbackModels on external model sync, and labels reorder/remove buttons with modelId", async () => {
+		const initialBot: BotProfile = {
+			...makeBot("b-cfg", "ConfigBot"),
+			model: "anthropic/claude-sonnet-4-5",
+			fallbackModels: ["openai/gpt-5", "google/gemini-2.5-pro"],
+		};
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connected: true,
+			connectionState: "connected",
+			bots: [initialBot],
+			remoteModelsLoaded: true,
+			remoteModels: [
+				{ provider: "anthropic", id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" },
+				{ provider: "openai", id: "gpt-5", name: "GPT-5" },
+				{ provider: "google", id: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+				{ provider: "xai", id: "grok-4", name: "Grok 4" },
+			],
+			loadRemoteModels: vi.fn(async () => []),
+		});
+
+		await mount(<BotSettingsPanel activeBot={initialBot} activeGroup={null} />);
+
+		// Reorder & remove buttons include modelId in aria-label and focus-visible ring classes
+		const firstRow = document.querySelector<HTMLElement>('[data-bot-fallback-item="openai/gpt-5"]');
+		expect(firstRow).not.toBeNull();
+		const rowButtons = Array.from(firstRow?.querySelectorAll<HTMLButtonElement>("button") ?? []);
+		expect(rowButtons.length).toBe(3);
+		for (const btn of rowButtons) {
+			expect(btn.getAttribute("aria-label")).toContain("openai/gpt-5");
+			expect(btn.className).toContain("focus-visible:ring-2");
+		}
+
+		// Opening the add-fallback dropdown excludes primary & already-chosen fallbacks while showing remaining models
+		const addFallbackTrigger = document.querySelector<HTMLButtonElement>("[data-bot-add-fallback-model]");
+		expect(addFallbackTrigger).not.toBeNull();
+		await act(async () => {
+			addFallbackTrigger?.click();
+		});
+		const optionTexts = Array.from(document.querySelectorAll<HTMLElement>('[role="option"]')).map(
+			el => el.textContent ?? "",
+		);
+		expect(optionTexts.some(t => t.includes("xai/grok-4"))).toBe(true);
+		expect(optionTexts.some(t => t.includes("anthropic/claude-sonnet-4-5"))).toBe(false);
+		expect(optionTexts.some(t => t.includes("openai/gpt-5"))).toBe(false);
+		expect(optionTexts.some(t => t.includes("google/gemini-2.5-pro"))).toBe(false);
+
+		// Make an unrelated dirty edit (name) and then receive an external activeBot.model update -> "openai/gpt-5"
+		const nameInput = document.querySelector<HTMLInputElement>("input");
+		expect(nameInput).not.toBeNull();
+		const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(nameInput!), "value");
+		desc?.set?.call(nameInput, "ConfigBot Renamed");
+		const inputRec = nameInput as unknown as Record<string, unknown>;
+		const propsKey = Object.getOwnPropertyNames(inputRec).find(k => k.startsWith("__reactProps$"));
+		const inputProps = propsKey ? (inputRec[propsKey] as { onChange?: (ev: object) => void } | undefined) : undefined;
+		await act(async () => {
+			inputProps?.onChange?.({ target: nameInput, currentTarget: nameInput });
+		});
+
+		// External sync updates model to "openai/gpt-5" (keeping dirty name) -> fallback list must prune "openai/gpt-5"!
+		const externallyUpdatedBot: BotProfile = {
+			...initialBot,
+			model: "openai/gpt-5",
+		};
+		await mount(<BotSettingsPanel activeBot={externallyUpdatedBot} activeGroup={null} />);
+
+		expect(document.querySelector('[data-bot-fallback-item="openai/gpt-5"]')).toBeNull();
+		expect(document.querySelector('[data-bot-fallback-item="google/gemini-2.5-pro"]')).not.toBeNull();
+	});
 });
+
+function DepthAndCollisionHarness({ links }: { links: readonly BotCrossCallLink[] }) {
+	const ref = useRef<HTMLDivElement>(null);
+	return (
+		<div ref={ref} data-depth-harness="" className="relative">
+			<BotCallPulseOverlay containerRef={ref} links={links} layoutVersion="v1" />
+			<section data-host-node="local">
+				<div data-bot-anchor="local:chief">Chief</div>
+				<div data-bot-anchor="local:sub-a">SubA</div>
+				<div data-bot-anchor="local:ops">Ops</div>
+				<div data-bot-anchor="local:sub-b">SubB</div>
+			</section>
+			<section data-host-node="remote:h1">
+				<div data-host-anchor="remote:h1">Remote Host</div>
+			</section>
+		</div>
+	);
+}
 
 function UnmemoizedHostSettingsParent() {
 	const hosts = useBotHostStore(s => s.savedRemoteHosts);

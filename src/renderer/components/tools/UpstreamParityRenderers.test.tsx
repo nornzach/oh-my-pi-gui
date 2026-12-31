@@ -401,3 +401,186 @@ describe("omp 19.0.0 coordination protocol renderers", () => {
 		expect(container.textContent).not.toContain("Stopped web");
 	});
 });
+
+async function flushMicrotasks(): Promise<void> {
+	await act(async () => {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setTimeout(resolve, 0);
+		await promise;
+	});
+}
+
+describe("omp 19.9.0 eval mediaPaths previews", () => {
+	it("streams video and audio paths via openVideo/openAudio and releases capabilities on unmount", async () => {
+		const openVideo = vi.fn().mockResolvedValue({ url: "omp-video://media/eval-vid" });
+		const releaseVideo = vi.fn().mockResolvedValue(undefined);
+		const openAudio = vi.fn().mockResolvedValue({ url: "omp-video://media/eval-aud" });
+		const releaseAudio = vi.fn().mockResolvedValue(undefined);
+		const previous = Reflect.get(window, "omp");
+		Reflect.set(window, "omp", { fs: { openVideo, releaseVideo, openAudio, releaseAudio } });
+		try {
+			await mount(
+				<EvalRenderer
+					args={{ code: "await media.video(...); await media.audio(...)", language: "js" }}
+					result={{
+						content: [{ type: "text", text: "Saved media outputs" }],
+						details: {
+							mediaPaths: ["/tmp/out/clip.mp4", "/tmp/out/voice.WAV", "/tmp/out/clip.mp4", "   "],
+						},
+					}}
+				/>,
+			);
+			await flushMicrotasks();
+
+			expect(openVideo).toHaveBeenCalledTimes(1);
+			expect(openVideo).toHaveBeenCalledWith("/tmp/out/clip.mp4", undefined);
+			expect(openAudio).toHaveBeenCalledTimes(1);
+			expect(openAudio).toHaveBeenCalledWith("/tmp/out/voice.WAV", undefined);
+
+			const video = container.querySelector("video");
+			expect(video?.getAttribute("src")).toBe("omp-video://media/eval-vid");
+
+			const audio = container.querySelector("audio");
+			expect(audio?.getAttribute("src")).toBe("omp-video://media/eval-aud");
+			expect(audio?.getAttribute("aria-label")).toBe("voice.WAV");
+
+			await act(async () => root.unmount());
+			expect(releaseVideo).toHaveBeenCalledWith("omp-video://media/eval-vid");
+			expect(releaseAudio).toHaveBeenCalledWith("omp-video://media/eval-aud");
+		} finally {
+			if (previous === undefined) Reflect.deleteProperty(window, "omp");
+			else Reflect.set(window, "omp", previous);
+		}
+	});
+
+	it("previews image and SVG paths safely via readImage and falls back to FileAttachmentCard on failure", async () => {
+		const readImage = vi.fn(async (filePath: string) => {
+			if (filePath.endsWith(".svg")) {
+				return { ok: true, dataUrl: "data:image/svg+xml;base64,PHN2Zy8+", mime: "image/svg+xml", size: 6 };
+			}
+			if (filePath.endsWith(".png")) {
+				return { ok: true, dataUrl: "data:image/png;base64,iVBORw0=", mime: "image/png", size: 12 };
+			}
+			return { ok: false, dataUrl: null, mime: null, size: 0, error: "Not a supported image" };
+		});
+		const openAudio = vi.fn().mockResolvedValue({ url: null, error: "Not a supported audio" });
+		const previous = Reflect.get(window, "omp");
+		Reflect.set(window, "omp", { fs: { readImage, openAudio } });
+		try {
+			await mount(
+				<EvalRenderer
+					args={{ code: "renderCharts()", language: "js" }}
+					result={{
+						content: [],
+						details: {
+							mediaPaths: ["/tmp/diagram.svg", "/tmp/plot.png", "/tmp/broken.webp", "/tmp/broken.opus"],
+						},
+					}}
+				/>,
+			);
+			await flushMicrotasks();
+
+			expect(readImage).toHaveBeenCalledWith("/tmp/diagram.svg", undefined);
+			expect(readImage).toHaveBeenCalledWith("/tmp/plot.png", undefined);
+			expect(readImage).toHaveBeenCalledWith("/tmp/broken.webp", undefined);
+
+			const imgs = [...container.querySelectorAll("img")].map(img => img.getAttribute("src"));
+			expect(imgs).toEqual(["data:image/svg+xml;base64,PHN2Zy8+", "data:image/png;base64,iVBORw0="]);
+			// SVG renders strictly via <img>, never injected as raw inline SVG markup.
+			expect(container.querySelector("audio")).toBeNull();
+			// Failed image and failed audio both degrade to clickable FileAttachmentCard tiles.
+			const cards = [...container.querySelectorAll("[data-file-attachment]")].map(el => el.textContent);
+			expect(cards).toContain("broken.webp");
+			expect(cards).toContain("broken.opus");
+		} finally {
+			if (previous === undefined) Reflect.deleteProperty(window, "omp");
+			else Reflect.set(window, "omp", previous);
+		}
+	});
+
+	it("renders 3D meshes (.glb, .obj.gz) and .pdf outputs as FileAttachmentCard tiles", async () => {
+		const openVideo = vi.fn();
+		const openAudio = vi.fn();
+		const readImage = vi.fn();
+		const previous = Reflect.get(window, "omp");
+		Reflect.set(window, "omp", { fs: { openVideo, openAudio, readImage } });
+		try {
+			await mount(
+				<EvalRenderer
+					args={{ code: "await media.mesh(...)", language: "js" }}
+					result={{
+						content: [],
+						details: {
+							mediaPaths: ["/tmp/asset.glb", "/tmp/scene.obj.gz", "/tmp/report.pdf"],
+						},
+					}}
+				/>,
+			);
+			await flushMicrotasks();
+
+			expect(openVideo).not.toHaveBeenCalled();
+			expect(openAudio).not.toHaveBeenCalled();
+			expect(readImage).not.toHaveBeenCalled();
+
+			const cards = [...container.querySelectorAll("[data-file-attachment]")].map(el => el.textContent);
+			expect(cards).toEqual(["asset.glb", "scene.obj.gz", "report.pdf"]);
+		} finally {
+			if (previous === undefined) Reflect.deleteProperty(window, "omp");
+			else Reflect.set(window, "omp", previous);
+		}
+	});
+
+	it("hides the Evaluating placeholder and shows live media previews while isPartial streams mediaPaths", async () => {
+		const openAudio = vi.fn().mockResolvedValue({ url: "omp-video://media/live-audio" });
+		const releaseAudio = vi.fn().mockResolvedValue(undefined);
+		const previous = Reflect.get(window, "omp");
+		Reflect.set(window, "omp", { fs: { openAudio, releaseAudio } });
+		try {
+			await mount(
+				<EvalRenderer
+					args={{ code: "await media.speech('hi')", language: "js" }}
+					isPartial
+					partialResult={{
+						content: [],
+						details: {
+							mediaPaths: ["/tmp/live.mp3"],
+						},
+					}}
+					result={null}
+				/>,
+			);
+			await flushMicrotasks();
+
+			expect(container.textContent).not.toContain("Evaluating…");
+			expect(container.querySelector("audio")?.getAttribute("src")).toBe("omp-video://media/live-audio");
+		} finally {
+			if (previous === undefined) Reflect.deleteProperty(window, "omp");
+			else Reflect.set(window, "omp", previous);
+		}
+	});
+
+	it("releases a late-resolving audio capability if unmounted before openAudio completes", async () => {
+		const deferred = Promise.withResolvers<{ url: string | null }>();
+		const openAudio = vi.fn(() => deferred.promise);
+		const releaseAudio = vi.fn().mockResolvedValue(undefined);
+		const previous = Reflect.get(window, "omp");
+		Reflect.set(window, "omp", { fs: { openAudio, releaseAudio } });
+		try {
+			await mount(
+				<EvalRenderer
+					args={{ code: "await media.speech('hi')", language: "js" }}
+					result={{ content: [], details: { mediaPaths: ["/tmp/slow.wav"] } }}
+				/>,
+			);
+			await act(async () => root.unmount());
+			await act(async () => {
+				deferred.resolve({ url: "omp-video://media/late-audio" });
+				await deferred.promise;
+			});
+			expect(releaseAudio).toHaveBeenCalledWith("omp-video://media/late-audio");
+		} finally {
+			if (previous === undefined) Reflect.deleteProperty(window, "omp");
+			else Reflect.set(window, "omp", previous);
+		}
+	});
+});

@@ -498,4 +498,275 @@ describe("autonomy-snapshot", () => {
 		expect(snap.brainCommits).toHaveLength(1);
 		expect(snap.hostBackend).toBe("docker");
 	});
+
+	it("classifies retry, ephemeral reclamation, and swarm audits, deduplicates swarm_fanout vs swarm.fanout, and summarizes orchestration tool args", () => {
+		expect(classifyAutonomyTool("wait_work")).toBe("collab");
+		expect(classifyAutonomyTool("swarm_fanout")).toBe("collab");
+
+		expect(classifyAutonomyAudit("run.retry")).toBe("track");
+		expect(classifyAutonomyAudit("run.resume_retry")).toBe("track");
+		expect(classifyAutonomyAudit("run.session_healed")).toBe("track");
+		expect(classifyAutonomyAudit("run.model_failover")).toBe("track");
+		expect(classifyAutonomyAudit("run.phoenix_resurrect")).toBe("track");
+		expect(classifyAutonomyAudit("run.phoenix_exhausted")).toBe("track");
+		expect(classifyAutonomyAudit("bot.ephemeral_reclaimed")).toBe("collab");
+		expect(classifyAutonomyAudit("bot.retired")).toBe("collab");
+		expect(classifyAutonomyAudit("bot.retire")).toBe("collab");
+		expect(classifyAutonomyAudit("swarm.fanout")).toBe("collab");
+		expect(classifyAutonomyAudit("swarm.wave_wake")).toBe("collab");
+		expect(classifyAutonomyAudit("swarm.wave_cap")).toBe("collab");
+		expect(classifyAutonomyAudit("delegation.auto_recover_wake")).toBe("collab");
+
+		const toolSteps: BotToolStep[] = [
+			{
+				id: "step-fanout",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				toolName: "swarm_fanout",
+				args: {
+					tasks: [{ goal: "A" }, { goal: "B" }, { goal: "C" }, { goal: "D" }],
+					on_complete: "wake_each",
+					group: "Release Squad",
+				},
+				state: "succeeded",
+				outputPreview: "Dispatched 4 parallel tasks",
+				startedAt: NOW - 10_000,
+				endedAt: NOW - 9_500,
+			},
+			{
+				id: "step-fanout-minimal",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				toolName: "swarm_fanout",
+				args: {},
+				state: "succeeded",
+				outputPreview: "ok",
+				startedAt: NOW - 9_400,
+				endedAt: NOW - 9_300,
+			},
+			{
+				id: "step-dispatch",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				toolName: "dispatch_work",
+				args: { to: "Researcher", summary: "Audit v2 API docs" },
+				state: "succeeded",
+				outputPreview: "Started #W1",
+				startedAt: NOW - 9_000,
+				endedAt: NOW - 8_800,
+			},
+			{
+				id: "step-delegate",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				toolName: "delegate_work",
+				args: { to: "Prototyper", goal: "Fix flaky parser test" },
+				state: "succeeded",
+				outputPreview: "All green",
+				startedAt: NOW - 8_500,
+				endedAt: NOW - 8_000,
+			},
+			{
+				id: "step-wait",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				toolName: "wait_work",
+				args: { mode: "any", work_refs: ["W1", "W2", "W3"] },
+				state: "succeeded",
+				outputPreview: "W1 settled",
+				startedAt: NOW - 7_500,
+				endedAt: NOW - 7_000,
+			},
+			{
+				id: "step-stop",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				toolName: "stop_bot",
+				args: { bot: "worker-2" },
+				state: "succeeded",
+				outputPreview: "Stopped",
+				startedAt: NOW - 6_500,
+				endedAt: NOW - 6_400,
+			},
+			{
+				id: "step-retire",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				toolName: "retire_bot",
+				args: { bot_id: "bot-temp-9", reason: "Wave complete" },
+				state: "succeeded",
+				outputPreview: "Retired",
+				startedAt: NOW - 6_000,
+				endedAt: NOW - 5_900,
+			},
+		];
+
+		const audit: BotAuditEntry[] = [
+			// Mirror audit of swarm_fanout tool step -> MUST be deduped via canonical ./_ normalization
+			{
+				id: "aud-swarm-fanout-dup",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				action: "swarm.fanout",
+				decision: "allow",
+				detail: "4 tasks dispatched",
+				createdAt: NOW - 9_600,
+			},
+			// Mirror audit of retire_bot tool step on same run -> MUST be deduped
+			{
+				id: "aud-bot-retired-dup",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				action: "bot.retired",
+				decision: "allow",
+				detail: "Retired bot-temp-9",
+				createdAt: NOW - 5_950,
+			},
+			// Distinct swarm/recovery/lifecycle audit events MUST be preserved
+			{
+				id: "aud-wave-wake",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				action: "swarm.wave_wake",
+				decision: "info",
+				detail: "2 workers settled in wave 1",
+				createdAt: NOW - 5_000,
+			},
+			{
+				id: "aud-wave-cap",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				action: "swarm.wave_cap",
+				decision: "deny",
+				detail: "Reached max 40 completion wakes",
+				createdAt: NOW - 4_500,
+			},
+			{
+				id: "aud-auto-recover",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				action: "delegation.auto_recover_wake",
+				decision: "info",
+				detail: "Waking Chief after #W3 failed",
+				createdAt: NOW - 4_000,
+			},
+			{
+				id: "aud-run-retry",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				action: "run.retry",
+				decision: "info",
+				detail: "Attempt 1/3 after stream drop",
+				createdAt: NOW - 3_500,
+			},
+			{
+				id: "aud-resume-retry",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				action: "run.resume_retry",
+				decision: "info",
+				detail: "Resumed interrupted delegation run",
+				createdAt: NOW - 3_000,
+			},
+			{
+				id: "aud-session-healed",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				action: "run.session_healed",
+				decision: "info",
+				detail: "Auto-healed poisoned multimodal session context",
+				createdAt: NOW - 2_500,
+			},
+			{
+				id: "aud-model-failover",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				action: "run.model_failover",
+				decision: "info",
+				detail: "Failed over from anthropic/claude-sonnet-4 to openai/gpt-4o",
+				createdAt: NOW - 2_400,
+			},
+			{
+				id: "aud-phoenix-resurrect",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				action: "run.phoenix_resurrect",
+				decision: "info",
+				detail: "Phoenix resurrection attempt 1/3 scheduled after stall",
+				createdAt: NOW - 2_300,
+			},
+			{
+				id: "aud-phoenix-exhausted",
+				botId: CHIEF.id,
+				runId: "run-swarm-1",
+				action: "run.phoenix_exhausted",
+				decision: "error",
+				detail: "Phoenix exhausted 3/3 resurrection attempts",
+				createdAt: NOW - 2_200,
+			},
+			{
+				id: "aud-ephemeral-reclaim",
+				botId: WORKER.id,
+				runId: null,
+				action: "bot.ephemeral_reclaimed",
+				decision: "info",
+				detail: "Reclaimed idle ephemeral worker after 120s grace window",
+				createdAt: NOW - 2_000,
+			},
+			// Standalone retire audit without a matching tool step MUST appear
+			{
+				id: "aud-standalone-retire",
+				botId: CHIEF.id,
+				runId: null,
+				action: "bot.retire",
+				decision: "allow",
+				detail: "Manual retire of TempWorker",
+				createdAt: NOW - 1_000,
+			},
+		];
+
+		const snap = buildAutonomySnapshot({
+			now: NOW,
+			hostMode: "local",
+			bots: [CHIEF, WORKER],
+			routines: [],
+			runs: [],
+			toolSteps,
+			audit,
+		});
+
+		// Zero duplicate swarm_fanout / swarm.fanout rows
+		const fanoutRows = snap.recentCalls.filter(c => c.name === "swarm_fanout" || c.name === "swarm.fanout");
+		expect(fanoutRows).toHaveLength(2); // step-fanout + step-fanout-minimal; aud-swarm-fanout-dup removed!
+		expect(fanoutRows.every(c => c.source === "tool")).toBe(true);
+		expect(fanoutRows.find(c => c.id === "tool:step-fanout")?.summary).toBe(
+			"4 tasks · wake_each · group: Release Squad",
+		);
+		expect(fanoutRows.find(c => c.id === "tool:step-fanout-minimal")?.summary).not.toBeNull();
+
+		// Human-readable orchestration tool summaries
+		expect(snap.recentCalls.find(c => c.id === "tool:step-dispatch")?.summary).toBe(
+			"→ Researcher: Audit v2 API docs",
+		);
+		expect(snap.recentCalls.find(c => c.id === "tool:step-delegate")?.summary).toBe(
+			"→ Prototyper: Fix flaky parser test",
+		);
+		expect(snap.recentCalls.find(c => c.id === "tool:step-wait")?.summary).toBe("any · 3 refs");
+		expect(snap.recentCalls.find(c => c.id === "tool:step-stop")?.summary).toBe("worker-2");
+		expect(snap.recentCalls.find(c => c.id === "tool:step-retire")?.summary).toBe("bot-temp-9 · Wave complete");
+
+		// Duplicate bot.retired on same run deduped, while standalone bot.retire and all lifecycle/retry audits remain
+		expect(snap.recentCalls.some(c => c.id === "audit:aud-bot-retired-dup")).toBe(false);
+		expect(snap.recentCalls.some(c => c.id === "audit:aud-standalone-retire" && c.category === "collab")).toBe(true);
+		expect(snap.recentCalls.some(c => c.id === "audit:aud-wave-wake" && c.category === "collab")).toBe(true);
+		expect(snap.recentCalls.some(c => c.id === "audit:aud-wave-cap" && c.category === "collab")).toBe(true);
+		expect(snap.recentCalls.some(c => c.id === "audit:aud-auto-recover" && c.category === "collab")).toBe(true);
+		expect(snap.recentCalls.some(c => c.id === "audit:aud-run-retry" && c.category === "track")).toBe(true);
+		expect(snap.recentCalls.some(c => c.id === "audit:aud-resume-retry" && c.category === "track")).toBe(true);
+		expect(snap.recentCalls.some(c => c.id === "audit:aud-session-healed" && c.category === "track")).toBe(true);
+		expect(snap.recentCalls.some(c => c.id === "audit:aud-model-failover" && c.category === "track")).toBe(true);
+		expect(snap.recentCalls.some(c => c.id === "audit:aud-phoenix-resurrect" && c.category === "track")).toBe(true);
+		expect(snap.recentCalls.some(c => c.id === "audit:aud-phoenix-exhausted" && c.category === "track")).toBe(true);
+		expect(snap.recentCalls.some(c => c.id === "audit:aud-ephemeral-reclaim" && c.category === "collab")).toBe(true);
+	});
 });

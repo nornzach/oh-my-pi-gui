@@ -141,7 +141,12 @@ const EMPTY_DELEGATIONS: BotDelegation[] = [];
 const EMPTY_GROUP_SESSIONS: BotGroupSession[] = [];
 const EMPTY_COMPANION_NODES: CompanionNodeInfo[] = [];
 const EMPTY_TOOL_STEPS_MAP: Record<string, BotToolStep[]> = {};
-const EMPTY_PHRASES_MAP: Record<string, string> = {};
+const EMPTY_STRING_LIST: string[] = [];
+const MAX_GROUP_DELEGATION_ROOTS = 50;
+
+function isGroupDelegationLive(state: BotDelegation["state"]): boolean {
+	return state === "running" || state === "queued" || state === "waiting";
+}
 
 /** O(D) parent-adjacency BFS replacing O(D²) repeated linear scans. */
 function collectGroupDelegations(
@@ -149,33 +154,59 @@ function collectGroupDelegations(
 	groupId: string,
 	silentRunIds?: ReadonlySet<string>,
 ): BotDelegation[] {
-	const roots: BotDelegation[] = [];
+	const liveRoots: BotDelegation[] = [];
+	const settledRoots: BotDelegation[] = [];
 	const childrenByParentRef = new Map<string, BotDelegation[]>();
+	const supersedingByRef = new Map<string, BotDelegation[]>();
+	const byWorkRef = new Map<string, BotDelegation>();
 	for (const d of allDelegations) {
 		if (d.fromRunId && silentRunIds?.has(d.fromRunId)) continue;
-		if (d.groupId === groupId && roots.length < 20) {
-			roots.push(d);
+		byWorkRef.set(d.workRef, d);
+		if (d.groupId === groupId) {
+			if (isGroupDelegationLive(d.state)) {
+				liveRoots.push(d);
+			} else {
+				settledRoots.push(d);
+			}
 		}
 		if (d.parentWorkRef) {
 			const list = childrenByParentRef.get(d.parentWorkRef);
 			if (list) list.push(d);
 			else childrenByParentRef.set(d.parentWorkRef, [d]);
 		}
+		if (d.supersedesWorkRef) {
+			const list = supersedingByRef.get(d.supersedesWorkRef);
+			if (list) list.push(d);
+			else supersedingByRef.set(d.supersedesWorkRef, [d]);
+		}
 	}
+	const remainingCap = Math.max(0, MAX_GROUP_DELEGATION_ROOTS - liveRoots.length);
+	const roots = [...liveRoots, ...settledRoots.slice(0, remainingCap)];
 	if (roots.length === 0) return EMPTY_DELEGATIONS;
 	const byId = new Map<string, BotDelegation>();
 	const queue: string[] = [];
+	const enqueue = (item: BotDelegation) => {
+		if (byId.has(item.id)) return;
+		byId.set(item.id, item);
+		queue.push(item.workRef);
+	};
 	for (const root of roots) {
-		byId.set(root.id, root);
-		queue.push(root.workRef);
+		enqueue(root);
 	}
 	for (let q = 0; q < queue.length; q += 1) {
-		const children = childrenByParentRef.get(queue[q]!);
-		if (!children) continue;
-		for (const child of children) {
-			if (byId.has(child.id)) continue;
-			byId.set(child.id, child);
-			queue.push(child.workRef);
+		const ref = queue[q]!;
+		const children = childrenByParentRef.get(ref);
+		if (children) {
+			for (const child of children) enqueue(child);
+		}
+		const replacements = supersedingByRef.get(ref);
+		if (replacements) {
+			for (const rep of replacements) enqueue(rep);
+		}
+		const current = byWorkRef.get(ref);
+		if (current?.supersedesWorkRef) {
+			const superseded = byWorkRef.get(current.supersedesWorkRef);
+			if (superseded) enqueue(superseded);
 		}
 	}
 	return [...byId.values()].sort((a, b) => {
@@ -1505,15 +1536,29 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot, onInspectTeam
 	const targetKey = `group:${group.id}`;
 	const bots = useBotHostStore(s => s.bots);
 	const routines = useBotHostStore(s => (workspaceActive ? s.routines : EMPTY_ROUTINES));
-	const allRuns = useBotHostStore(s => (workspaceActive ? s.runs : EMPTY_RUNS));
-	const groupRuns = useMemo(() => allRuns.filter(r => r.groupId === group.id), [allRuns, group.id]);
-	const silentAllRunIds = useMemo(() => {
-		const set = new Set<string>();
-		for (const run of allRuns) {
-			if (isSilentBackgroundBotRun(run, routines)) set.add(run.id);
-		}
-		return set;
-	}, [allRuns, routines]);
+	const groupRuns = useBotHostStore(
+		useShallow(s => (workspaceActive ? s.runs.filter(r => r.groupId === group.id) : EMPTY_RUNS)),
+	);
+	const relevantSilentRunIdList = useBotHostStore(
+		useShallow(s => {
+			if (!workspaceActive) return EMPTY_STRING_LIST;
+			const wanted = new Set<string>();
+			for (const gs of s.groupSessions) {
+				if (gs.groupId === group.id && gs.originRunId) wanted.add(gs.originRunId);
+			}
+			for (const d of s.delegations) {
+				if (d.groupId === group.id && d.fromRunId) wanted.add(d.fromRunId);
+			}
+			const ids: string[] = [];
+			for (const run of s.runs) {
+				if ((run.groupId === group.id || wanted.has(run.id)) && isSilentBackgroundBotRun(run, s.routines)) {
+					ids.push(run.id);
+				}
+			}
+			return ids.length > 0 ? ids : EMPTY_STRING_LIST;
+		}),
+	);
+	const silentAllRunIds = useMemo(() => new Set(relevantSilentRunIdList), [relevantSilentRunIdList]);
 	const silentGroupRunIds = useMemo(() => {
 		const set = new Set<string>();
 		for (const run of groupRuns) {
@@ -1547,21 +1592,6 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot, onInspectTeam
 	const delegations = useMemo(
 		() => collectGroupDelegations(rawDelegations, group.id, silentAllRunIds),
 		[rawDelegations, group.id, silentAllRunIds],
-	);
-	const runningDelegationBotIds = useMemo(
-		() => [...new Set(delegations.filter(d => d.state === "running").map(d => d.toBotId))],
-		[delegations],
-	);
-	const workingPhrases = useBotHostStore(
-		useShallow(s => {
-			if (!workspaceActive || runningDelegationBotIds.length === 0) return EMPTY_PHRASES_MAP;
-			const picked: Record<string, string> = {};
-			for (const id of runningDelegationBotIds) {
-				const phrase = s.workingPhrases[id];
-				if (phrase) picked[id] = phrase;
-			}
-			return picked;
-		}),
 	);
 	const allApprovals = useBotHostStore(s => (workspaceActive ? s.approvals : EMPTY_APPROVALS));
 	const approvals = useMemo(() => allApprovals.filter(a => a.state === "pending"), [allApprovals]);
@@ -2115,6 +2145,32 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot, onInspectTeam
 					}
 					if (lastChainIdx >= 0) insertAt = lastChainIdx + 1;
 				}
+				if (insertAt === -1 && delegation.supersedesWorkRef) {
+					const supersededRef = delegation.supersedesWorkRef;
+					let lastMatchIdx = -1;
+					for (let i = 0; i < raw.length; i += 1) {
+						const existing = raw[i];
+						if (existing?.kind !== "delegation") continue;
+						if (
+							existing.delegation.workRef === supersededRef ||
+							existing.delegation.supersedesWorkRef === supersededRef
+						) {
+							lastMatchIdx = i;
+						}
+					}
+					if (lastMatchIdx >= 0) insertAt = lastMatchIdx + 1;
+				}
+				if (insertAt === -1 && delegation.swarmBatchId) {
+					const batchId = delegation.swarmBatchId;
+					let lastBatchIdx = -1;
+					for (let i = 0; i < raw.length; i += 1) {
+						const existing = raw[i];
+						if (existing?.kind === "delegation" && existing.delegation.swarmBatchId === batchId) {
+							lastBatchIdx = i;
+						}
+					}
+					if (lastBatchIdx >= 0) insertAt = lastBatchIdx + 1;
+				}
 				if (insertAt === -1) {
 					for (let i = raw.length - 1; i >= 0; i -= 1) {
 						const existing = raw[i];
@@ -2148,6 +2204,10 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot, onInspectTeam
 			}
 			const runGroup: (typeof groupDelegations)[number][] = [cur.delegation];
 			const groupRefs = new Set<string>([cur.delegation.workRef]);
+			const groupBatchIds = new Set<string>(cur.delegation.swarmBatchId ? [cur.delegation.swarmBatchId] : []);
+			const groupSupersededRefs = new Set<string>(
+				cur.delegation.supersedesWorkRef ? [cur.delegation.supersedesWorkRef] : [],
+			);
 			const curRunId = cur.delegation.fromRunId ?? null;
 			const curFromBotId = cur.delegation.fromBotId;
 			let j = idx + 1;
@@ -2156,10 +2216,17 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot, onInspectTeam
 					.delegation;
 				const isChild = Boolean(nextDel.parentWorkRef && groupRefs.has(nextDel.parentWorkRef));
 				const sameRun = Boolean(curRunId && nextDel.fromRunId && nextDel.fromRunId === curRunId);
+				const sameBatch = Boolean(nextDel.swarmBatchId && groupBatchIds.has(nextDel.swarmBatchId));
+				const isSupersedesLink = Boolean(
+					(nextDel.supersedesWorkRef && groupRefs.has(nextDel.supersedesWorkRef)) ||
+						groupSupersededRefs.has(nextDel.workRef),
+				);
 				const sameLegacyBot = !curRunId && !nextDel.fromRunId && nextDel.fromBotId === curFromBotId;
-				if (!isChild && !sameRun && !sameLegacyBot) break;
+				if (!isChild && !sameRun && !sameBatch && !isSupersedesLink && !sameLegacyBot) break;
 				runGroup.push(nextDel);
 				groupRefs.add(nextDel.workRef);
+				if (nextDel.swarmBatchId) groupBatchIds.add(nextDel.swarmBatchId);
+				if (nextDel.supersedesWorkRef) groupSupersededRefs.add(nextDel.supersedesWorkRef);
 				j += 1;
 			}
 			if (runGroup.length >= 2) {
@@ -2577,9 +2644,11 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot, onInspectTeam
 		return Math.min(mergedGroupTimeline.length, needed);
 	}, [renderedWindowCount, mergedGroupTimeline, unreadDividerMessageId, activeFindMsgId, pendingJumpTarget]);
 	const hiddenEarlierCount = Math.max(0, mergedGroupTimeline.length - effectiveWindowCount);
-	if (effectiveWindowCount > renderedWindowCount) {
-		setRenderedWindowCount(effectiveWindowCount);
-	}
+	useEffect(() => {
+		if (effectiveWindowCount > renderedWindowCount) {
+			setRenderedWindowCount(effectiveWindowCount);
+		}
+	}, [effectiveWindowCount, renderedWindowCount]);
 	const windowedGroupTimeline = useMemo(
 		() => (hiddenEarlierCount > 0 ? mergedGroupTimeline.slice(hiddenEarlierCount) : mergedGroupTimeline),
 		[mergedGroupTimeline, hiddenEarlierCount],
@@ -3859,7 +3928,6 @@ export function GroupChatPanel({ group, onOpenDrawer, onSelectBot, onInspectTeam
 														fromBot={botById.get(delegation.fromBotId)}
 														toBot={botById.get(delegation.toBotId)}
 														mode={displayPrefs.delegationDisplay}
-														livePhrase={workingPhrases[delegation.toBotId]}
 														pendingApproval={pendingSubApproval}
 														onResolveApproval={handleResolveApproval}
 														onAnswerDelegation={handleAnswerDelegation}

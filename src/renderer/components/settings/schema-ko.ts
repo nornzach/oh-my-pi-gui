@@ -1030,11 +1030,6 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		description: "오래된 파일 정리 단계에서 항상 유지할 최신 항목 수입니다(기본값: 20).",
 	},
 	"gc.wal": { label: "GC WAL 처리", description: "`omp gc` 실행 시 세션 저장소의 WAL을 정리합니다." },
-	"generate_image.enabled": {
-		label: "이미지 생성",
-		description:
-			"generate_image 도구(텍스트-이미지 생성 및 편집)를 활성화합니다. tools.xdev가 켜져 있으면 xd:// 장치로 노출됩니다.",
-	},
 	"ghidra.installDir": {
 		label: "Ghidra 설치 디렉터리",
 		description:
@@ -1498,6 +1493,11 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 	"mcp.startupTimeoutMs": {
 		label: "MCP 시작 대기 시간",
 		description: "초기 MCP 도구 검색을 기다릴 밀리초입니다. 0이면 연결이 안정될 때까지 기다립니다.",
+	},
+	"media.enabled": {
+		label: "미디어",
+		description:
+			"eval에서 미디어 기능을 활성화합니다: 이미지, 음성 합성 및 전사, 오디오, 비디오, 3D 메시 및 호스팅 작업. 사용 가능한 동작은 로컬 모델과 제공자 로그인 상태에 따라 달라집니다.",
 	},
 	"memories.enabled": {
 		label: "로컬 메모리 (레거시)",
@@ -2285,10 +2285,6 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 		description: "어시스턴트 출력을 읽는 속도입니다. 1이 기본 속도이며 0.8–1.3 범위로 제한됩니다.",
 	},
 	"speech.voice": { label: "음성 읽기 목소리", description: "어시스턴트 출력을 읽을 때 사용하는 Phonon 음성입니다." },
-	"speechgen.enabled": {
-		label: "음성 생성",
-		description: "온디바이스(Phonon) 또는 xAI Grok Voice로 음성 파일을 합성하는 tts 도구를 활성화합니다.",
-	},
 	"spelling.autocomplete": {
 		label: "단어 자동 완성",
 		description:
@@ -2825,7 +2821,8 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 	},
 	"tts.localSpeed": {
 		label: "로컬 TTS 속도",
-		description: "로컬 TTS 백엔드(tts 도구, omp say)의 발화 속도입니다. 1이 기본 속도이며 0.8–1.3 범위로 제한됩니다.",
+		description:
+			"로컬 TTS 백엔드(media.speech.speak, omp say)의 발화 속도입니다. 1이 기본 속도이며 0.8–1.3 범위로 제한됩니다.",
 	},
 	"tts.localVoice": {
 		label: "로컬 TTS 음성",

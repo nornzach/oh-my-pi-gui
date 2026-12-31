@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AvailableCommand } from "../../../shared/rpc-types";
-import { composerSyntaxTokens } from "./composer-syntax";
+import { composerSyntaxTokens, MAX_COMPOSER_SYNTAX_TEXT_LENGTH } from "./composer-syntax";
 
 const stats: AvailableCommand = { name: "stats", description: "Stats", aliases: ["st"] };
 const commands = new Map<string, AvailableCommand>([
@@ -105,7 +105,7 @@ describe("composerSyntaxTokens", () => {
 		expect(painted("->")).toEqual([["mode", "->"]]);
 	});
 
-	it.each([" $HOME", "${value}", "$$SEC1$$", "$ git status", "text ! !! $ $$ ? -> =>", "  -> draft"])(
+	it.each([" $HOME", ["$", "{value}"].join(""), "$$SEC1$$", "$ git status", "text ! !! $ $$ ? -> =>", "  -> draft"])(
 		"does not treat ordinary prose or shell transcripts as a mode: %s",
 		text => expect(painted(text)).toEqual([]),
 	);
@@ -131,5 +131,10 @@ describe("composerSyntaxTokens", () => {
 		expect(painted("Start `\n#42")).toEqual([["reference", "#42"]]);
 		expect(painted("see ` @real")).toEqual([["mention", "@real"]]);
 		expect(painted("Show \\` @real \\`")).toEqual([["mention", "@real"]]);
+	});
+
+	it("skips syntax painting above MAX_COMPOSER_SYNTAX_TEXT_LENGTH to bound large-paste latency", () => {
+		const huge = `${"a".repeat(MAX_COMPOSER_SYNTAX_TEXT_LENGTH)} @file.ts #42`;
+		expect(painted(huge)).toEqual([]);
 	});
 });

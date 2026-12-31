@@ -909,10 +909,10 @@ describe("Batch F (M13): Foreground Queue Controls (Steer / Inline Edit / Reorde
 		expect(useBotHostStore.getState().runs.find(r => r.id === "run-q2")?.queueOrder).toBeUndefined();
 	});
 
-	it("[#6] hides Steer/Edit/Reorder/Fork controls on non-chat handoff runs with message === null", async () => {
+	it("[#6] suppresses phantom user bubble for non-chat handoff runs with message === null while keeping real chat queue controls", async () => {
 		const activeRun = makeRun("run-active", "running", 1_000);
-		const handoffRun = makeRun("run-handoff", "queued", 2_000, { queueOrder: 0 });
-		const chatRun = makeRun("run-chat-q1", "queued", 3_000, { queueOrder: 1 });
+		const handoffRun = makeRun("run-handoff", "queued", 2_000, { queueOrder: 0, source: "handoff" });
+		const chatRun = makeRun("run-chat-q1", "queued", 3_000, { queueOrder: 1, source: "chat" });
 		seedQueuedChat({
 			hostMode: "local",
 			runs: [activeRun, handoffRun, chatRun],
@@ -924,17 +924,16 @@ describe("Batch F (M13): Foreground Queue Controls (Steer / Inline Edit / Reorde
 
 		const el = await mount(<BotChatPanel bot={BOT} />);
 
-		const handoffCard = el.querySelector('[data-bot-queued-run="run-handoff"]');
-		expect(handoffCard).not.toBeNull();
+		// F1-1: internal handoff queued runs must NOT render a phantom "Queued follow-up message" user bubble
+		expect(el.querySelector('[data-bot-queued-run="run-handoff"]')).toBeNull();
 		expect(el.querySelector('[data-bot-queue-controls="run-handoff"]')).toBeNull();
 		expect(el.querySelector('[data-bot-queue-steer="run-handoff"]')).toBeNull();
 		expect(el.querySelector('[data-bot-queue-edit="run-handoff"]')).toBeNull();
 		expect(el.querySelector('[data-bot-queue-move-up="run-handoff"]')).toBeNull();
 		expect(el.querySelector('[data-bot-queue-move-down="run-handoff"]')).toBeNull();
 		expect(el.querySelector('[data-bot-queue-fork="run-handoff"]')).toBeNull();
-		expect(handoffCard?.querySelector('button[aria-label="Cancel queued run"]')).not.toBeNull();
 
-		// Real chat queued run still exposes Steer/Edit/Fork/Cancel, without bogus reorder arrows against the handoff
+		// Real chat queued run still exposes Steer/Edit/Fork/Cancel, without bogus reorder arrows against the hidden handoff
 		expect(el.querySelector('[data-bot-queue-steer="run-chat-q1"]')).not.toBeNull();
 		expect(el.querySelector('[data-bot-queue-edit="run-chat-q1"]')).not.toBeNull();
 		expect(el.querySelector('[data-bot-queue-fork="run-chat-q1"]')).not.toBeNull();

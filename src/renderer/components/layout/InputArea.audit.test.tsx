@@ -456,4 +456,66 @@ describe("InputArea audit regressions", () => {
 		});
 		expect(document.querySelector(".omp-composer-magic-keyword")).toBeNull();
 	});
+
+	it("renders CurrentWorkspaceControl in agent tabs, hides it in chat tabs, and disables it while compacting (#154)", async () => {
+		const runtime = ensureTabRuntime("tab-ws");
+		sessionRuntimeStore<SessionStore>("tab-ws", "session")?.setState({
+			sessionId: "sess-ws",
+			status: "ready",
+			cwd: "/workspace/demo-project",
+			isStreaming: false,
+			isCompacting: false,
+			isBackgroundCompacting: false,
+			availableCommands: [],
+		});
+		useTabsStore.setState({
+			tabs: [{ id: "tab-ws", cwd: "/workspace/demo-project", status: "ready", kind: "agent", unreadDone: false }],
+			activeTabId: "tab-ws",
+		});
+		setFocusedSessionRuntime("tab-ws");
+
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<SessionRuntimeProvider runtime={runtime}>
+						<InputArea />
+					</SessionRuntimeProvider>
+				</I18nProvider>,
+			);
+		});
+
+		const wsButton = document.querySelector("[data-current-workspace-control]") as HTMLButtonElement | null;
+		expect(wsButton).not.toBeNull();
+		expect(wsButton?.textContent).toContain("demo-project");
+		expect(wsButton?.disabled).toBe(false);
+
+		// Compacting disables workspace relocation.
+		await act(async () => {
+			sessionRuntimeStore<SessionStore>("tab-ws", "session")?.setState({ isCompacting: true });
+		});
+		expect((document.querySelector("[data-current-workspace-control]") as HTMLButtonElement | null)?.disabled).toBe(
+			true,
+		);
+
+		// Chat tabs are tool-free and hide the workspace control.
+		commandForTab.mockImplementation(async (_tabId?: string, cmd?: { type?: string }) => {
+			if (cmd?.type === "get_chat_config") {
+				return {
+					type: "response" as const,
+					command: "get_chat_config",
+					success: true as const,
+					data: { history: "all", historyTurns: 0, systemPrompt: "" },
+				};
+			}
+			return { type: "response" as const, command: cmd?.type ?? "noop", success: true as const };
+		});
+		await act(async () => {
+			useTabsStore.setState({
+				tabs: [{ id: "tab-ws", cwd: "/workspace/demo-project", status: "ready", kind: "chat", unreadDone: false }],
+				activeTabId: "tab-ws",
+			});
+		});
+		expect(document.querySelector("[data-current-workspace-control]")).toBeNull();
+		deleteSessionRuntime("tab-ws");
+	});
 });

@@ -130,9 +130,10 @@ describe("image result extraction", () => {
 		expect(extractImageDataUrl(result)).toBeNull();
 	});
 
-	it("reads generate_image's untagged {data, mimeType} pairs as pictures", () => {
-		// Not content blocks — `generate_image` reports the raw bytes it got back,
-		// so a renderer that only understands `{type: "image"}` shows no preview.
+	it("reads saved generate_image and generate_media untagged {data, mimeType} pairs as pictures", () => {
+		// Not content blocks — saved `generate_image` / `generate_media` sessions report
+		// the raw bytes under `details.images`, so a renderer that only understands
+		// `{type: "image"}` shows no preview.
 		const result = {
 			content: [{ type: "text", text: "Provider: openai\nModel: gpt-image-1\nGenerated 2 image(s):" }],
 			details: {

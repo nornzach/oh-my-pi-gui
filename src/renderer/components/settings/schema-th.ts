@@ -848,7 +848,7 @@ export const TH_SETTINGS: Record<string, { label?: string; description?: string 
 	},
 	"tts.localSpeed": {
 		label: "ความเร็ว TTS ในระดับท้องถิ่น",
-		description: "อัตราการพูดของ backend TTS ท้องถิ่น (เครื่องมือ tts, omp say) 1 = ปกติ; ถูกจำกัดไว้ที่ 0.8–1.3",
+		description: "อัตราการพูดของ backend TTS ท้องถิ่น (media.speech.speak, omp say) 1 = ปกติ; ถูกจำกัดไว้ที่ 0.8–1.3",
 	},
 	"speech.enabled": { label: "การถอดเสียง", description: "ให้พูดเสียงออกมาจากผู้ช่วยผ่านลำโพงขณะที่มีการสตรีม" },
 	"speech.mode": {
@@ -1415,14 +1415,10 @@ export const TH_SETTINGS: Record<string, { label?: string; description?: string 
 		label: "บริการ",
 		description: "เปิดใช้งานบริการ bash ที่มีชื่อ และ proc:// supervision สำหรับกระบวนการโปรเจกต์ที่ใช้เวลานานและถูกแชร์",
 	},
-	"speechgen.enabled": {
-		label: "การสร้างเสียง",
-		description: "เปิดใช้งานเครื่องมือ TTS สำหรับการสร้างไฟล์เสียงบนอุปกรณ์ (Phonon) หรือ xAI Grok Voice",
-	},
-	"generate_image.enabled": {
-		label: "สร้างภาพ",
+	"media.enabled": {
+		label: "สื่อ",
 		description:
-			"เปิดใช้งานเครื่องมือ generate_image (การสร้างและแก้ไขภาพจากข้อความ) เมื่อ tools.commands เปิดอยู่ จะถูกใช้เป็นคำสั่งเครื่องมือ",
+			"เปิดใช้งานสื่อใน eval: รูปภาพ การสังเคราะห์และถอดความเสียง เสียง วิดีโอ เมช 3 มิติ และงานที่โฮสต์ไว้ การดำเนินการที่ใช้ได้ขึ้นอยู่กับโมเดลในเครื่องและการเข้าสู่ระบบของผู้ให้บริการ",
 	},
 	"computer.enabled": {
 		label: "คอมพิวเตอร์",

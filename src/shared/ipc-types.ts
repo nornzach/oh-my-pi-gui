@@ -14,6 +14,7 @@ import type {
 	BotBrainCommit,
 	BotBrainFileEntry,
 	BotBriefing,
+	BotCancelDelegationResult,
 	BotComputer,
 	BotConnectorActionInput,
 	BotConnectorActionResult,
@@ -330,6 +331,8 @@ export const IPC_COMMANDS = {
 	SYSTEM_EXPORT_PDF: "system:export-pdf",
 	/** Show open dialog */
 	SYSTEM_OPEN_DIALOG: "system:open-dialog",
+	/** Probe executable shells available on the host for the sidebar terminal picker (#157) */
+	SYSTEM_LIST_TERMINAL_SHELLS: "system:list-terminal-shells",
 	/** Read clipboard */
 	SYSTEM_CLIPBOARD_READ: "system:clipboard-read",
 	/** Show notification */
@@ -431,6 +434,8 @@ export const IPC_COMMANDS = {
 	FS_READ_IMAGE: "fs:read-image",
 	FS_OPEN_VIDEO: "fs:open-video",
 	FS_RELEASE_VIDEO: "fs:release-video",
+	FS_OPEN_AUDIO: "fs:open-audio",
+	FS_RELEASE_AUDIO: "fs:release-audio",
 	FS_DOCUMENT_PREVIEW: "fs:document-preview",
 	/** A plugin's logo (its GitHub owner's avatar) as a data URL */
 	PLUGIN_LOGO: "plugin-catalog:logo",
@@ -567,6 +572,7 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_LIST_SKILLS: "bots:local-list-skills",
 	BOTS_LOCAL_ANSWER_VIEW_CARD: "bots:local-answer-view-card",
 	BOTS_LOCAL_ANSWER_DELEGATION: "bots:local-answer-delegation",
+	BOTS_LOCAL_CANCEL_DELEGATION: "bots:local-cancel-delegation",
 	BOTS_LOCAL_SEARCH_MESSAGES: "bots:local-search-messages",
 	BOTS_LOCAL_EXPORT_MIGRATION: "bots:local-export-migration",
 	BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED: "bots:local-export-model-auth-seed",
@@ -1197,6 +1203,15 @@ export interface IpcFsReadResult {
 	error?: string;
 }
 
+export interface TerminalShellOption {
+	/** Absolute path to the shell executable. */
+	path: string;
+	/** Friendly display label (e.g. "PowerShell 7", "Git Bash", "zsh"). */
+	label: string;
+	/** Platform classification for icons/ordering. */
+	kind: "pwsh" | "powershell" | "cmd" | "git-bash" | "posix" | "custom";
+}
+
 export interface IpcOpenPathResult {
 	ok: boolean;
 	/** The absolute path that was opened/revealed, when successful. */
@@ -1247,6 +1262,11 @@ export interface IpcFsReadImageResult {
 }
 
 export interface IpcFsOpenVideoResult {
+	url: string | null;
+	error?: string;
+}
+
+export interface IpcFsOpenAudioResult {
 	url: string | null;
 	error?: string;
 }
@@ -2020,6 +2040,7 @@ export interface OmpApi {
 			dismissed?: boolean,
 		): Promise<{ ok: boolean }>;
 		answerDelegation?(workRef: string, answer: string): Promise<{ ok: boolean; error?: string }>;
+		cancelDelegation(workRef: string, reason?: string): Promise<BotCancelDelegationResult>;
 		searchMessages?(query: string, limit?: number): Promise<BotMessageSearchHit[]>;
 		exportMigrationBundle?(options?: BotMigrationExportOptions): Promise<BotMigrationBundle>;
 		exportModelAuthSeed?(): Promise<LocalModelAuthSeedSnapshot>;
@@ -2686,8 +2707,10 @@ export interface OmpApi {
 		}): Promise<{ saved: boolean; path?: string; error?: string }>;
 		showOpenDialog(
 			filters?: { name: string; extensions: string[] }[],
-			options?: { directory?: boolean },
+			options?: { directory?: boolean; single?: boolean },
 		): Promise<string[] | null>;
+		/** List executable shells detected on the host machine (#157). */
+		listTerminalShells(): Promise<TerminalShellOption[]>;
 		clipboardRead(): Promise<string>;
 		/** Write a finished recording blob to the user-picked path. */
 		recorderSave(path: string, data: ArrayBuffer): Promise<{ ok: boolean; error?: string }>;
@@ -2754,6 +2777,8 @@ export interface OmpApi {
 		readImage(path: string, tabId?: string): Promise<IpcFsReadImageResult>;
 		openVideo(path: string, tabId?: string): Promise<IpcFsOpenVideoResult>;
 		releaseVideo(url: string): Promise<void>;
+		openAudio(path: string, tabId?: string): Promise<IpcFsOpenAudioResult>;
+		releaseAudio(url: string): Promise<void>;
 		documentPreview(path: string, thumbnail: boolean, tabId?: string): Promise<DocumentPreviewResult>;
 	};
 	pluginCatalog: {

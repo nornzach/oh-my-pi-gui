@@ -51,6 +51,8 @@ export interface BotProfile {
 	avatarColor?: string;
 	instructions: string;
 	model: string;
+	/** Ordered backup models used automatically if the primary model fails/times out. */
+	fallbackModels?: string[];
 	engine: BotEngine;
 	status: "provisioning" | "ready" | "stopped" | "error";
 	section?: string | null;
@@ -70,6 +72,10 @@ export interface BotProfile {
 	trustZone?: BotTrustZone;
 	quietHours?: BotQuietHours;
 	autonomyTrack?: BotAutonomyTrack;
+	/** Optional spawning parent bot ID for fractal sub-bot lineage and ownership checks. */
+	parentBotId?: string | null;
+	/** True when this bot is a temporary ephemeral swarm worker eligible for automatic retirement & reclamation. */
+	ephemeral?: boolean;
 	createdAt: number;
 	updatedAt: number;
 }
@@ -273,6 +279,8 @@ export interface BotAsideSnapshot {
 	updatedAt: number;
 }
 
+export type BotMessageSource = "chat" | "routine" | "manual" | "handoff";
+
 export interface BotMessage {
 	id: string;
 	botId: string;
@@ -280,7 +288,7 @@ export interface BotMessage {
 	runId: string | null;
 	role: "user" | "assistant" | "system";
 	content: string;
-	source?: "chat" | "routine" | "manual" | "handoff";
+	source?: BotMessageSource;
 	routineName?: string | null;
 	senderBotId?: string | null;
 	workRef?: string | null;
@@ -396,6 +404,7 @@ export interface BotRun {
 	threadId?: string | null;
 	routineId: string | null;
 	trigger: "message" | "routine" | "manual";
+	source?: BotMessageSource;
 	state: BotRunState;
 	createdAt: number;
 	startedAt: number | null;
@@ -1010,17 +1019,45 @@ export interface BotDelegation {
 	id: string;
 	workRef: string;
 	fromBotId: string;
+	fromBotName?: string | null;
 	toBotId: string;
+	toBotName?: string | null;
 	goal: string;
 	summary?: string | null;
 	groupId?: string | null;
 	fromRunId?: string | null;
 	parentWorkRef?: string | null;
+	swarmBatchId?: string | null;
+	supersedesWorkRef?: string | null;
 	handoffMode?: "assign" | "transfer";
 	state: "queued" | "running" | "waiting" | "done" | "failed" | "cancelled";
 	result: string | null;
 	createdAt: number;
 	updatedAt: number;
+}
+
+export interface BotCancelDelegationResult {
+	cancelled: boolean;
+	workRef: string;
+	state?: string;
+	message?: string;
+	error?: string;
+}
+
+export interface BotActiveCompanionCall {
+	callId: string;
+	fromHostKey?: string | null;
+	fromRemoteUrl?: string | null;
+	fromBotId: string;
+	fromBotName?: string | null;
+	toHostKey?: string | null;
+	toNodeId?: string | null;
+	toBotId?: string | null;
+	toBotName?: string | null;
+	groupId?: string | null;
+	label?: string | null;
+	summary?: string | null;
+	startedAt: number;
 }
 
 export type BotAgentWaitWakeSource = "routine" | "webhook" | "check_back" | "manual";
@@ -1296,6 +1333,8 @@ export interface CreateBotInput {
 	avatarColor?: string;
 	instructions?: string;
 	model?: string;
+	/** Ordered backup models used automatically if the primary model fails/times out. */
+	fallbackModels?: string[];
 	engine?: BotEngine;
 	section?: string | null;
 	pinned?: boolean;
@@ -1314,6 +1353,8 @@ export interface CreateBotInput {
 	trustZone?: BotTrustZone;
 	quietHours?: BotQuietHours;
 	autonomyTrack?: BotAutonomyTrack;
+	parentBotId?: string | null;
+	ephemeral?: boolean;
 }
 
 export type UpdateBotInput = Partial<
@@ -1326,6 +1367,7 @@ export type UpdateBotInput = Partial<
 		| "avatarColor"
 		| "instructions"
 		| "model"
+		| "fallbackModels"
 		| "section"
 		| "pinned"
 		| "approvalMode"
@@ -1343,6 +1385,8 @@ export type UpdateBotInput = Partial<
 		| "trustZone"
 		| "quietHours"
 		| "autonomyTrack"
+		| "parentBotId"
+		| "ephemeral"
 	>
 >;
 
@@ -1464,6 +1508,7 @@ export interface BotBootstrapSnapshot {
 	humanRequests?: BotHumanRequest[];
 	companionNodes?: CompanionNodeInfo[];
 	companionLocalStatus?: CompanionBridgeStatus | null;
+	activeCompanionCalls?: BotActiveCompanionCall[];
 	executiveSettings?: BotExecutiveSettings;
 	contextUsageByBot?: Record<string, BotContextUsageSnapshot>;
 	threads?: BotThread[];
@@ -1659,6 +1704,7 @@ export interface BotMigrationBotRecord {
 	avatarColor?: string;
 	instructions: string;
 	model: string;
+	fallbackModels?: string[];
 	section?: string | null;
 	pinned?: boolean;
 	approvalMode: BotApprovalMode;
@@ -1672,6 +1718,8 @@ export interface BotMigrationBotRecord {
 	trustZone?: BotTrustZone;
 	quietHours?: BotQuietHours;
 	autonomyTrack?: BotAutonomyTrack;
+	parentBotId?: string | null;
+	ephemeral?: boolean;
 }
 
 export interface BotMigrationGroupRecord {

@@ -19,6 +19,7 @@ import { ChannelManager } from "../bot-host/channels/manager";
 import { SidecarManager } from "../sidecar";
 import { type CompanionSocketLike, isProtectedSoulPath } from "./companion-bridge";
 import { LocalBotMcpHttpServer } from "./mcp-http";
+import { buildLocalMigrationBundle } from "./migration-export";
 import {
 	buildLocalShellSpawnSpec,
 	LocalBotRuntime,
@@ -3194,25 +3195,25 @@ describe("LocalBotRuntime", () => {
 		expect(store.listMessages(botB.id).some(m => m.role === "assistant" && m.content === "booted-ok")).toBe(true);
 	});
 
-	it("refreshes group transcript between waves in 5+ bot groups so later waves see earlier replies and can [PASS]", async () => {
-		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-group5-"));
+	it("refreshes group transcript between waves in 9+ bot groups (> MAX_PARALLEL_GROUP_BOTS) so later waves see earlier replies and can [PASS]", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-group9-"));
 		const store = new LocalBotStore(":memory:");
 		const promptsByBotDir = new Map<string, string>();
-		let bot5Dir = "";
+		let lastBotDir = "";
 
 		const runtime = new LocalBotRuntime({
 			store,
 			workRoot: path.join(rootDir, "work"),
 			sessionRoot: path.join(rootDir, "sessions"),
 			memoryRoot: path.join(rootDir, "memory"),
-			maxCachedSidecars: 6,
-			maxConcurrentBoots: 4,
+			maxCachedSidecars: 10,
+			maxConcurrentBoots: 8,
 			createSidecar: (spec: LocalBotSidecarSpec) =>
 				new FakeSidecar(spec, (sc, cmd) => {
 					if (cmd.type !== "prompt") return;
 					const prompt = String(cmd.message ?? "");
 					promptsByBotDir.set(spec.cwd, prompt);
-					const reply = spec.cwd === bot5Dir && prompt.includes("Wave1Answer") ? "[PASS]" : "Wave1Answer";
+					const reply = spec.cwd === lastBotDir && prompt.includes("Wave1Answer") ? "[PASS]" : "Wave1Answer";
 					sc.emit("events", [
 						{
 							type: "message_end",
@@ -3233,15 +3234,13 @@ describe("LocalBotRuntime", () => {
 		});
 		runtime.init();
 		const b1 = runtime.getBootstrap().bots[0]!;
-		const b2 = runtime.createBot({ name: "Member2" });
-		const b3 = runtime.createBot({ name: "Member3" });
-		const b4 = runtime.createBot({ name: "Member4" });
-		const b5 = runtime.createBot({ name: "Member5" });
-		bot5Dir = b5.workDir!;
+		const extraBots = Array.from({ length: 8 }, (_, idx) => runtime.createBot({ name: `Member${idx + 2}` }));
+		const lastBot = extraBots[extraBots.length - 1]!;
+		lastBotDir = lastBot.workDir!;
 
 		const group = runtime.createGroup({
-			name: "Five Bot Squad",
-			memberIds: [b1.id, b2.id, b3.id, b4.id, b5.id],
+			name: "Nine Bot Squad",
+			memberIds: [b1.id, ...extraBots.map(b => b.id)],
 			adminBotId: b1.id,
 			mode: "everyone",
 		});
@@ -3249,14 +3248,14 @@ describe("LocalBotRuntime", () => {
 		await runtime.sendGroupMessage(group.id, "Who can handle this?");
 		await vi.waitFor(() => {
 			const runs = store.listRuns().filter(r => r.groupId === group.id);
-			expect(runs).toHaveLength(5);
+			expect(runs).toHaveLength(9);
 			expect(runs.every(r => r.state === "succeeded")).toBe(true);
 		});
 
-		expect(promptsByBotDir.get(bot5Dir)).toContain("Wave1Answer");
+		expect(promptsByBotDir.get(lastBotDir)).toContain("Wave1Answer");
 		const botReplies = store.listGroupMessages(group.id).filter(m => m.senderKind === "bot");
-		expect(botReplies.some(m => m.senderBotId === b5.id)).toBe(false);
-		expect(botReplies).toHaveLength(4);
+		expect(botReplies.some(m => m.senderBotId === lastBot.id)).toBe(false);
+		expect(botReplies).toHaveLength(8);
 	});
 
 	it("persists executive store fields, settings, idempotent Chief routines, and sync deltas", () => {
@@ -9839,7 +9838,7 @@ describe("LocalBotRuntime", () => {
 		expect(store.listMessages(chief.id).some(m => m.content === "Turn 2 on fresh sidecar")).toBe(true);
 	});
 
-	it("Round-2 B P1-6: skips deferred expiry during resolution, uses concise displayContent, and matches Chief briefing for specialist speculative_merge", async () => {
+	it("Round-2 B P1-6: skips deferred expiry during resolution, keeps manual deferred follow-ups silent in DM, and matches Chief briefing for specialist speculative_merge", async () => {
 		const { runtime, store } = await setupRuntime((sidecar, cmd) => {
 			if (cmd.type !== "prompt") return;
 			queueMicrotask(() => {
@@ -9856,7 +9855,8 @@ describe("LocalBotRuntime", () => {
 		const chief = store.listBots().find(b => b.isMain)!;
 		const specialist = runtime.createBot({ name: "Builder", role: "Coder" });
 
-		// 1. Follow-up run from approving a generic deferred tool uses concise displayContent (never exposes raw prompt/argsJson).
+		// 1. Follow-up run from approving a generic deferred tool uses source="manual" (matching bot-host)
+		// so zero synthetic English user bubbles are injected into DM while the approved action resumes cleanly.
 		const deferredTool = store.enqueueDeferredApproval({
 			botId: chief.id,
 			runId: null,
@@ -9869,11 +9869,14 @@ describe("LocalBotRuntime", () => {
 		});
 		const approvedRes = await runtime.resolveDeferredApproval(deferredTool.id, true);
 		expect(approvedRes.ok).toBe(true);
+		await vi.waitFor(() => {
+			const manualRun = store.listRuns(chief.id).find(r => r.source === "manual");
+			expect(manualRun?.state).toBe("succeeded");
+		});
 		const userMsgs = store.listMessages(chief.id).filter(m => m.role === "user");
-		expect(userMsgs).toHaveLength(1);
-		expect(userMsgs[0]?.content).toBe("Approved deferred action: **Deploy release** (bash)");
-		expect(userMsgs[0]?.content).not.toContain("[User Approved Deferred Action");
-		expect(userMsgs[0]?.content).not.toContain("secret_internal_arg_marker");
+		expect(userMsgs).toHaveLength(0);
+		const assistantMsgs = store.listMessages(chief.id).filter(m => m.role === "assistant");
+		expect(assistantMsgs.some(m => m.content === "Executed cleanly.")).toBe(true);
 
 		// 2. tickScheduler MUST skip expireStaleDeferredApprovals while resolveDeferredApproval is executing.
 		const oldCreatedAt = Date.now() - 10 * 24 * 60 * 60_000;
@@ -13097,5 +13100,2998 @@ describe("LocalBotRuntime", () => {
 		expect(groupPrompt).toContain(groupWait.id);
 		expect(groupPrompt).not.toContain("DM_ONLY_WAIT_SUMMARY");
 		expect(groupPrompt).not.toContain("PRIVATE_DM_CHECKBACK_NOTE");
+	});
+
+	it("retries uncancelled prompt_result aborted errors but never retries user-cancelled runs", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-abort-retry-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const attemptsByPrompt = new Map<string, number>();
+		let cancelPromptSidecar: FakeSidecar | null = null;
+		let cancelPromptId: string | undefined;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			retryBaseDelayMs: 5,
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec =>
+				new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String(cmd.message ?? "");
+					const key = msg.includes("USER_CANCEL_TEST")
+						? "user-cancel"
+						: msg.includes("ABORTED_BY_USER_TEXT")
+							? "aborted-by-user"
+							: "transient-abort";
+					const count = (attemptsByPrompt.get(key) ?? 0) + 1;
+					attemptsByPrompt.set(key, count);
+
+					if (key === "transient-abort") {
+						queueMicrotask(() => {
+							if (count === 1) {
+								sidecar.emit("frame", {
+									type: "prompt_result",
+									id: cmd.id,
+									status: "aborted",
+									error: { message: "Upstream model stream aborted unexpectedly" },
+								});
+								return;
+							}
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "Recovered after abort" }] },
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+					} else if (key === "aborted-by-user") {
+						queueMicrotask(() => {
+							sidecar.emit("frame", {
+								type: "prompt_result",
+								id: cmd.id,
+								status: "aborted",
+								error: { message: "Aborted by user" },
+							});
+						});
+					} else if (key === "user-cancel") {
+						cancelPromptSidecar = sidecar;
+						cancelPromptId = cmd.id;
+					}
+				}),
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+
+		// 1. Uncancelled prompt_result { status: "aborted" } retries cleanly and succeeds.
+		const run1 = await runtime.sendMessage(chief.id, "TRANSIENT_ABORT_TEST");
+		await vi.waitFor(() => expect(store.getRun(run1.id)?.state).toBe("succeeded"));
+		expect(attemptsByPrompt.get("transient-abort")).toBe(2);
+		expect(
+			store.listMessages(chief.id).some(m => m.role === "assistant" && m.content === "Recovered after abort"),
+		).toBe(true);
+		expect(store.listAudit(chief.id).some(a => a.action === "run.retry" && a.runId === run1.id)).toBe(true);
+
+		// 2. Explicit "Aborted by user" error text must NEVER retry.
+		const run2 = await runtime.sendMessage(chief.id, "ABORTED_BY_USER_TEXT");
+		await vi.waitFor(() => expect(store.getRun(run2.id)?.state).toBe("failed"));
+		expect(attemptsByPrompt.get("aborted-by-user")).toBe(1);
+
+		// 3. User-cancelled run must NEVER retry even if sidecar emits prompt_result { status: "aborted" }.
+		const run3 = await runtime.sendMessage(chief.id, "USER_CANCEL_TEST");
+		await vi.waitFor(() => expect(cancelPromptSidecar).not.toBeNull());
+		await runtime.cancelRun(run3.id);
+		cancelPromptSidecar!.emit("frame", { type: "prompt_result", id: cancelPromptId, status: "aborted" });
+		await vi.waitFor(() => expect(store.getRun(run3.id)?.state).toBe("cancelled"));
+		await new Promise(resolve => setTimeout(resolve, 30));
+		expect(attemptsByPrompt.get("user-cancel")).toBe(1);
+		expect(events.some(e => e.type === "run.updated" && e.run.id === run3.id && e.run.retryAttempt === 1)).toBe(
+			false,
+		);
+	});
+
+	it("performs bounded 1-shot mid-run continuation retry after tool steps preserving warm session", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-midrun-resume-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const createdSidecars: FakeSidecar[] = [];
+		const promptsReceived: string[] = [];
+		let phase: "succeed-on-resume" | "fail-twice" | "crash-sidecar" = "succeed-on-resume";
+		let phaseAttempt = 0;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			retryBaseDelayMs: 5,
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const sidecar = new FakeSidecar(spec, (sc, cmd) => {
+					if (cmd.type !== "prompt") return;
+					promptsReceived.push(String(cmd.message ?? ""));
+					phaseAttempt += 1;
+					const attemptNow = phaseAttempt;
+					const activePhase = phase;
+					queueMicrotask(() => {
+						if (activePhase === "succeed-on-resume") {
+							if (attemptNow === 1) {
+								sc.emit("events", [
+									{
+										type: "tool_execution_start",
+										toolCallId: "tc-resume-1",
+										toolName: "read",
+										args: { path: "notes.md" },
+									},
+									{
+										type: "tool_execution_end",
+										toolCallId: "tc-resume-1",
+										toolName: "read",
+										result: { content: [{ type: "text", text: "partial data" }] },
+										isError: false,
+									},
+								] as never);
+								sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "aborted" });
+								return;
+							}
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "Completed after resume" }] },
+								},
+							]);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+							return;
+						}
+						if (activePhase === "fail-twice") {
+							if (attemptNow === 1) {
+								sc.emit("events", [
+									{
+										type: "tool_execution_start",
+										toolCallId: "tc-cap-1",
+										toolName: "bash",
+										args: { command: "echo hi" },
+									},
+									{
+										type: "tool_execution_end",
+										toolCallId: "tc-cap-1",
+										toolName: "bash",
+										result: { content: [{ type: "text", text: "hi" }] },
+										isError: false,
+									},
+								] as never);
+							}
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "aborted" });
+							return;
+						}
+						if (activePhase === "crash-sidecar") {
+							if (attemptNow === 1) {
+								sc.emit("events", [
+									{
+										type: "tool_execution_start",
+										toolCallId: "tc-crash-1",
+										toolName: "read",
+										args: { path: "a.txt" },
+									},
+									{
+										type: "tool_execution_end",
+										toolCallId: "tc-crash-1",
+										toolName: "read",
+										result: { content: [{ type: "text", text: "ok" }] },
+										isError: false,
+									},
+								] as never);
+								sc.status = "exited";
+								sc.emit("status", { status: "exited", message: "Sidecar exited (exit code 1)" });
+								return;
+							}
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "Recovered after crash" }] },
+								},
+							]);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						}
+					});
+				});
+				createdSidecars.push(sidecar);
+				return sidecar;
+			},
+			emit: event => events.push(event),
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+
+		// 1. Mid-run abort after tool step performs 1 continuation retry on the SAME warm sidecar.
+		const run1 = await runtime.sendMessage(chief.id, "Analyze workspace files");
+		await vi.waitFor(() => expect(store.getRun(run1.id)?.state).toBe("succeeded"));
+		expect(phaseAttempt).toBe(2);
+		expect(createdSidecars).toHaveLength(1);
+		expect(createdSidecars[0]!.commands.some(c => c.type === "new_session")).toBe(false);
+		expect(promptsReceived[1]).toContain("[System Auto-Resume]");
+		expect(promptsReceived[1]).not.toContain("Analyze workspace files");
+		expect(store.listAudit(chief.id).some(a => a.action === "run.resume_retry" && a.runId === run1.id)).toBe(true);
+		expect(
+			events.some(
+				e =>
+					e.type === "run.updated" &&
+					e.run.id === run1.id &&
+					e.run.retryAttempt === 1 &&
+					e.run.retryMaxAttempts === 1,
+			),
+		).toBe(true);
+		expect(
+			store.listMessages(chief.id).some(m => m.role === "assistant" && m.content === "Completed after resume"),
+		).toBe(true);
+
+		// 2. Continuation retry is strictly capped at 1 (fails after 2nd abort, never loops).
+		phase = "fail-twice";
+		phaseAttempt = 0;
+		const run2 = await runtime.sendMessage(chief.id, "Run bounded task");
+		await vi.waitFor(() => expect(store.getRun(run2.id)?.state).toBe("failed"));
+		expect(phaseAttempt).toBe(2);
+		expect(
+			store.listAudit(chief.id).filter(a => a.action === "run.resume_retry" && a.runId === run2.id),
+		).toHaveLength(1);
+
+		// 3. When the sidecar process itself exits after tool steps, continuation retry recycles the sidecar and recovers.
+		phase = "crash-sidecar";
+		phaseAttempt = 0;
+		const sidecarsBeforeCrash = createdSidecars.length;
+		const run3 = await runtime.sendMessage(chief.id, "Recover from sidecar exit");
+		await vi.waitFor(() => expect(store.getRun(run3.id)?.state).toBe("succeeded"));
+		expect(phaseAttempt).toBe(2);
+		expect(createdSidecars.length).toBeGreaterThan(sidecarsBeforeCrash + 1);
+		expect(
+			store.listMessages(chief.id).some(m => m.role === "assistant" && m.content === "Recovered after crash"),
+		).toBe(true);
+	});
+
+	it("wakes multi-ref wait_work immediately on worker failure while sibling keeps running, and honors wait_for_all", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-wait-fail-"));
+		const store = new LocalBotStore(":memory:");
+		const toolResults: Array<{ id?: string; isError?: boolean; text?: string }> = [];
+		const slowWorkerGate = Promise.withResolvers<void>();
+		let chiefSidecar: FakeSidecar | null = null;
+		let slowWorkerCompleted = false;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			maxRunRetries: 0,
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const sidecar = new FakeSidecar(spec, (sc, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String(cmd.message ?? "");
+					if (msg.includes("START_EARLY_WAKE")) {
+						chiefSidecar = sc;
+						queueMicrotask(() => {
+							sc.emit("hostToolCall", {
+								id: "disp-fail",
+								toolName: "dispatch_work",
+								arguments: { to: "WorkerA", goal: "FAIL_FAST_TASK" },
+							});
+							sc.emit("hostToolCall", {
+								id: "disp-slow",
+								toolName: "dispatch_work",
+								arguments: { to: "WorkerB", goal: "SLOW_SIBLING_TASK" },
+							});
+						});
+					} else if (msg.includes("START_WAIT_ALL")) {
+						chiefSidecar = sc;
+						queueMicrotask(() => {
+							sc.emit("hostToolCall", {
+								id: "disp-all-fail",
+								toolName: "dispatch_work",
+								arguments: { to: "WorkerA", goal: "FAIL_ALL_TASK" },
+							});
+							sc.emit("hostToolCall", {
+								id: "disp-all-ok",
+								toolName: "dispatch_work",
+								arguments: { to: "WorkerB", goal: "OK_ALL_TASK" },
+							});
+						});
+					} else if (msg.includes("FAIL_FAST_TASK") || msg.includes("FAIL_ALL_TASK")) {
+						setTimeout(() => {
+							sc.emit("frame", {
+								type: "prompt_result",
+								id: cmd.id,
+								status: "failed",
+								error: { message: "400 Bad Request: tool schema error" },
+							});
+						}, 25);
+					} else if (msg.includes("SLOW_SIBLING_TASK")) {
+						void slowWorkerGate.promise.then(() => {
+							slowWorkerCompleted = true;
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "Slow sibling finished" }] },
+								},
+							]);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+					} else if (msg.includes("OK_ALL_TASK")) {
+						setTimeout(() => {
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "All-mode sibling done" }] },
+								},
+							]);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						}, 60);
+					}
+				});
+				const origSend = sidecar.sendSideChannel.bind(sidecar);
+				sidecar.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type === "host_tool_result") {
+						toolResults.push({ id: rec.id, isError: rec.isError, text: rec.result?.content?.[0]?.text });
+					}
+				};
+				return sidecar;
+			},
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			slowWorkerGate.resolve();
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		runtime.createBot({ name: "WorkerA", role: "Worker A" });
+		runtime.createBot({ name: "WorkerB", role: "Worker B" });
+
+		// 1. Default multi-ref wait_work wakes immediately when WorkerA fails while WorkerB keeps running.
+		const run1 = await runtime.sendMessage(chief.id, "START_EARLY_WAKE");
+		await vi.waitFor(() => {
+			expect(toolResults.some(r => r.id === "disp-fail")).toBe(true);
+			expect(toolResults.some(r => r.id === "disp-slow")).toBe(true);
+		});
+		const refFail = (JSON.parse(toolResults.find(r => r.id === "disp-fail")!.text!) as { workRef: string }).workRef;
+		const refSlow = (JSON.parse(toolResults.find(r => r.id === "disp-slow")!.text!) as { workRef: string }).workRef;
+
+		chiefSidecar!.emit("hostToolCall", {
+			id: "wait-early",
+			toolName: "wait_work",
+			arguments: { work_refs: [refFail, refSlow] },
+		});
+		await vi.waitFor(() => expect(toolResults.some(r => r.id === "wait-early")).toBe(true));
+
+		// Slow sibling MUST still be running (not completed and not cancelled) when wait_work returns!
+		expect(slowWorkerCompleted).toBe(false);
+		const earlyPayload = JSON.parse(toolResults.find(r => r.id === "wait-early")!.text!) as {
+			results: Array<{ workRef: string; state: string; result?: string }>;
+		};
+		expect(earlyPayload.results.find(r => r.workRef === refFail)?.state).toBe("failed");
+		expect(earlyPayload.results.find(r => r.workRef === refFail)?.result).toContain("400 Bad Request");
+		expect(earlyPayload.results.find(r => r.workRef === refSlow)?.state).toBe("running");
+
+		// Because Chief was actively watching via wait_work, Layer 4 MUST NOT emit a duplicate auto_recover_wake!
+		expect(store.listAudit(chief.id).some(a => a.action === "delegation.auto_recover_wake")).toBe(false);
+
+		// Finish Chief's turn cleanly, then let slow sibling complete cleanly.
+		chiefSidecar!.emit("events", [
+			{
+				type: "message_end",
+				message: { role: "assistant", content: [{ type: "text", text: "Handled early failure" }] },
+			},
+		]);
+		chiefSidecar!.emit("frame", { type: "prompt_result", status: "completed" });
+		await vi.waitFor(() => expect(store.getRun(run1.id)?.state).toBe("succeeded"));
+
+		slowWorkerGate.resolve();
+		await vi.waitFor(() => {
+			expect(store.listDelegations(20).find(d => d.workRef === refSlow)?.state).toBe("done");
+		});
+
+		// 2. wait_for_all: true waits for BOTH failed and succeeded workers instead of waking early.
+		const run2 = await runtime.sendMessage(chief.id, "START_WAIT_ALL");
+		await vi.waitFor(() => {
+			expect(toolResults.some(r => r.id === "disp-all-fail")).toBe(true);
+			expect(toolResults.some(r => r.id === "disp-all-ok")).toBe(true);
+		});
+		const refAllFail = (JSON.parse(toolResults.find(r => r.id === "disp-all-fail")!.text!) as { workRef: string })
+			.workRef;
+		const refAllOk = (JSON.parse(toolResults.find(r => r.id === "disp-all-ok")!.text!) as { workRef: string })
+			.workRef;
+
+		chiefSidecar!.emit("hostToolCall", {
+			id: "wait-all",
+			toolName: "wait_work",
+			arguments: { work_refs: [refAllFail, refAllOk], wait_for_all: true },
+		});
+		await vi.waitFor(() => expect(toolResults.some(r => r.id === "wait-all")).toBe(true));
+		const allPayload = JSON.parse(toolResults.find(r => r.id === "wait-all")!.text!) as {
+			results: Array<{ workRef: string; state: string; result?: string }>;
+		};
+		expect(allPayload.results.find(r => r.workRef === refAllFail)?.state).toBe("failed");
+		expect(allPayload.results.find(r => r.workRef === refAllOk)?.state).toBe("done");
+		expect(allPayload.results.find(r => r.workRef === refAllOk)?.result).toBe("All-mode sibling done");
+
+		chiefSidecar!.emit("events", [
+			{
+				type: "message_end",
+				message: { role: "assistant", content: [{ type: "text", text: "Wait-all finished" }] },
+			},
+		]);
+		chiefSidecar!.emit("frame", { type: "prompt_result", status: "completed" });
+		await vi.waitFor(() => expect(store.getRun(run2.id)?.state).toBe("succeeded"));
+	});
+
+	it("auto-wakes Chief on unwatched async delegation failure with sibling context and enforces recovery cap = 2", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-auto-wake-"));
+		const store = new LocalBotStore(":memory:");
+		const recoveryPrompts: string[] = [];
+		const siblingGate = Promise.withResolvers<void>();
+		let dispatchCounter = 0;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			maxRunRetries: 0,
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const sidecar = new FakeSidecar(spec, (sc, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String(cmd.message ?? "");
+					if (msg.includes("START_UNWATCHED_ASYNC")) {
+						queueMicrotask(() => {
+							sc.emit("hostToolCall", {
+								id: "unwatched-fail-1",
+								toolName: "dispatch_work",
+								arguments: { to: "WorkerA", goal: "DEPLOY_STEP_1" },
+							});
+							sc.emit("hostToolCall", {
+								id: "unwatched-sibling",
+								toolName: "dispatch_work",
+								arguments: { to: "WorkerB", goal: "BACKGROUND_MONITOR" },
+							});
+						});
+					} else if (msg.includes("[Delegation Failure Notice]")) {
+						recoveryPrompts.push(msg);
+						dispatchCounter += 1;
+						const stepNum = dispatchCounter + 1;
+						queueMicrotask(() => {
+							sc.emit("hostToolCall", {
+								id: `recovery-disp-${stepNum}`,
+								toolName: "dispatch_work",
+								arguments: { to: "WorkerA", goal: `DEPLOY_STEP_${stepNum}` },
+							});
+						});
+					} else if (msg.includes("DEPLOY_STEP_")) {
+						setTimeout(() => {
+							sc.emit("frame", {
+								type: "prompt_result",
+								id: cmd.id,
+								status: "failed",
+								error: { message: "Upstream worker stream died" },
+							});
+						}, 25);
+					} else if (msg.includes("BACKGROUND_MONITOR")) {
+						void siblingGate.promise.then(() => {
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "Monitor complete" }] },
+								},
+							]);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+					} else if (msg.includes("SYNC_FAIL_TEST")) {
+						queueMicrotask(() => {
+							sc.emit("hostToolCall", {
+								id: "sync-del-fail",
+								toolName: "delegate_work",
+								arguments: { to: "WorkerA", goal: "DEPLOY_STEP_SYNC" },
+							});
+						});
+					}
+				});
+				const origSend = sidecar.sendSideChannel.bind(sidecar);
+				sidecar.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as { type?: string; id?: string };
+					if (rec.type === "host_tool_result") {
+						if (
+							rec.id === "unwatched-sibling" ||
+							rec.id?.startsWith("recovery-disp-") ||
+							rec.id === "sync-del-fail"
+						) {
+							queueMicrotask(() => {
+								sidecar.emit("events", [
+									{
+										type: "message_end",
+										message: { role: "assistant", content: [{ type: "text", text: `Ack ${rec.id}` }] },
+									},
+								]);
+								sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+							});
+						}
+					}
+				};
+				return sidecar;
+			},
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			siblingGate.resolve();
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		runtime.createBot({ name: "WorkerA", role: "Deployer" });
+		runtime.createBot({ name: "WorkerB", role: "Monitor" });
+
+		// 1. Chief dispatches W1 (fails) + W2 (running sibling) without wait_work -> wakes up to cap = 2, then stops!
+		const initialRun = await runtime.sendMessage(chief.id, "START_UNWATCHED_ASYNC");
+		await vi.waitFor(() => expect(store.getRun(initialRun.id)?.state).toBe("succeeded"));
+		await vi.waitFor(() => expect(recoveryPrompts).toHaveLength(2), { timeout: 5_000 });
+		// Wait for the 3rd dispatched worker (DEPLOY_STEP_3) to also fail and confirm NO 3rd wakeup fires!
+		await vi.waitFor(() => {
+			const failedSteps = store
+				.listDelegations(20)
+				.filter(d => d.goal.startsWith("DEPLOY_STEP_") && d.state === "failed");
+			expect(failedSteps).toHaveLength(3);
+		});
+		await new Promise(resolve => setTimeout(resolve, 80));
+
+		expect(recoveryPrompts).toHaveLength(2);
+		expect(recoveryPrompts[0]).toContain("Recovery attempt: 1/2");
+		expect(recoveryPrompts[0]).toContain("DEPLOY_STEP_1");
+		expect(recoveryPrompts[0]).toContain("WorkerB: running");
+		expect(recoveryPrompts[1]).toContain("Recovery attempt: 2/2");
+		expect(recoveryPrompts[1]).toContain("DEPLOY_STEP_2");
+		expect(store.listAudit(chief.id).filter(a => a.action === "delegation.auto_recover_wake")).toHaveLength(2);
+
+		// Release the background sibling cleanly.
+		siblingGate.resolve();
+		await vi.waitFor(() => {
+			expect(store.listDelegations(20).find(d => d.goal === "BACKGROUND_MONITOR")?.state).toBe("done");
+		});
+
+		// 2. Sync delegate_work failure must NEVER trigger delegation.auto_recover_wake.
+		const syncRun = await runtime.sendMessage(chief.id, "SYNC_FAIL_TEST");
+		await vi.waitFor(() => expect(store.getRun(syncRun.id)?.state).toBe("succeeded"));
+		await new Promise(resolve => setTimeout(resolve, 50));
+		expect(store.listAudit(chief.id).filter(a => a.action === "delegation.auto_recover_wake")).toHaveLength(2);
+	});
+
+	it("team-group collaboration: group-linked dispatch_work injects <team-group>, auto-adds member, auto-syncs done/failed outcomes, and allows passive member post_to_group without triggering wakes", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-bot-team-group-"));
+		const store = new LocalBotStore(":memory:");
+		const workerPrompts = new Map<string, string[]>();
+		let chiefPromptCount = 0;
+		const toolResults = new Map<string, { ok: boolean; text: string }>();
+		const hunterFailGate = Promise.withResolvers<void>();
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			maxRunRetries: 0,
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const sidecar = new FakeSidecar(spec, (sc, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String(cmd.message ?? "");
+					if (msg.includes("START_TEAM_MISSION")) {
+						chiefPromptCount += 1;
+						queueMicrotask(() => {
+							sc.emit("hostToolCall", {
+								id: "tg-disp-auto",
+								toolName: "dispatch_work",
+								arguments: {
+									to: "Coder",
+									goal: "REWORK_PRS",
+									summary: "Rework PRs",
+									group: "RTC Team HQ",
+								},
+							});
+							sc.emit("hostToolCall", {
+								id: "tg-disp-selfpost",
+								toolName: "dispatch_work",
+								arguments: {
+									to: "Ledger",
+									goal: "BUILD_LEDGER",
+									summary: "Build ledger",
+									group: "RTC Team HQ",
+								},
+							});
+							sc.emit("hostToolCall", {
+								id: "tg-disp-fail",
+								toolName: "dispatch_work",
+								arguments: {
+									to: "Hunter",
+									goal: "SCAN_FAIL",
+									summary: "Scan bounties",
+									group: "RTC Team HQ",
+								},
+							});
+						});
+						return;
+					}
+					if (msg.includes("[Delegation Failure Notice]")) {
+						chiefPromptCount += 1;
+						queueMicrotask(() => {
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "Noted." }] },
+								},
+							]);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+						return;
+					}
+
+					if (msg.includes("REWORK_PRS")) {
+						const list = workerPrompts.get("Coder") ?? [];
+						list.push(msg);
+						workerPrompts.set("Coder", list);
+						queueMicrotask(() => {
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: {
+										role: "assistant",
+										content: [{ type: "text", text: "Reworked 3 PRs and pushed clean commits." }],
+									},
+								},
+							]);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+						return;
+					}
+					if (msg.includes("BUILD_LEDGER")) {
+						const list = workerPrompts.get("Ledger") ?? [];
+						list.push(msg);
+						workerPrompts.set("Ledger", list);
+						queueMicrotask(() => {
+							sc.emit("hostToolCall", {
+								id: "ledger-read",
+								toolName: "read_group",
+								arguments: { group: "RTC Team HQ" },
+							});
+							sc.emit("hostToolCall", {
+								id: "ledger-bad-trigger",
+								toolName: "post_to_group",
+								arguments: { group: "RTC Team HQ", content: "Ping @Chief", trigger: "mentions" },
+							});
+							sc.emit("hostToolCall", {
+								id: "ledger-passive-post",
+								toolName: "post_to_group",
+								arguments: { group: "RTC Team HQ", content: "Ledger baseline ready @Chief: 10 RTC paid." },
+							});
+						});
+						return;
+					}
+					if (msg.includes("SCAN_FAIL")) {
+						const list = workerPrompts.get("Hunter") ?? [];
+						list.push(msg);
+						workerPrompts.set("Hunter", list);
+						void hunterFailGate.promise.then(() => {
+							sc.emit("frame", {
+								type: "prompt_result",
+								id: cmd.id,
+								status: "failed",
+								error: { message: "Upstream scanner 503", retryable: false },
+							});
+						});
+						return;
+					}
+					if (msg.includes("OUTSIDER_TEST")) {
+						queueMicrotask(() => {
+							sc.emit("hostToolCall", {
+								id: "outsider-post",
+								toolName: "post_to_group",
+								arguments: { group: "RTC Team HQ", content: "Intruder update" },
+							});
+						});
+						return;
+					}
+					// Any other unexpected prompt (e.g. if passive @Chief mistakenly woke Chief!)
+					chiefPromptCount += 1;
+					queueMicrotask(() => {
+						sc.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "Unexpected wake." }] },
+							},
+						]);
+						sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+					});
+				});
+
+				const origSend = sidecar.sendSideChannel.bind(sidecar);
+				sidecar.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type === "host_tool_result" && rec.id) {
+						const text = rec.result?.content?.map(c => c.text ?? "").join("") ?? "";
+						toolResults.set(rec.id, { ok: !rec.isError, text });
+						const chiefReady =
+							(rec.id === "tg-disp-auto" || rec.id === "tg-disp-selfpost" || rec.id === "tg-disp-fail") &&
+							toolResults.has("tg-disp-auto") &&
+							toolResults.has("tg-disp-selfpost") &&
+							toolResults.has("tg-disp-fail");
+						const ledgerReady =
+							(rec.id === "ledger-read" ||
+								rec.id === "ledger-bad-trigger" ||
+								rec.id === "ledger-passive-post") &&
+							toolResults.has("ledger-read") &&
+							toolResults.has("ledger-bad-trigger") &&
+							toolResults.has("ledger-passive-post");
+						if (chiefReady || ledgerReady || rec.id === "outsider-post") {
+							queueMicrotask(() => {
+								sidecar.emit("events", [
+									{
+										type: "message_end",
+										message: { role: "assistant", content: [{ type: "text", text: `Finished ${rec.id}` }] },
+									},
+								]);
+								sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+							});
+						}
+					}
+				};
+				return sidecar;
+			},
+			emit: () => {},
+		});
+		cleanups.push(async () => {
+			hunterFailGate.resolve();
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		const coder = runtime.createBot({ name: "Coder", role: "PR engineer" });
+		const ledger = runtime.createBot({ name: "Ledger", role: "Finance tracker" });
+		const hunter = runtime.createBot({ name: "Hunter", role: "Scout", trustZone: "quarantined" });
+		const outsider = runtime.createBot({ name: "Outsider", role: "Unrelated" });
+
+		// Create team group initially containing only Chief + Ledger (Coder & Hunter should be auto-added when Chief dispatches with group).
+		const hq = runtime.createGroup({
+			name: "RTC Team HQ",
+			memberIds: [chief.id, ledger.id],
+			kind: "persistent",
+			mode: "admin",
+			notice: "Shared timeline for RTC team",
+		});
+
+		const chiefRun = await runtime.sendMessage(chief.id, "START_TEAM_MISSION");
+		await vi.waitFor(() => expect(store.getRun(chiefRun.id)?.state).toBe("succeeded"));
+		await vi.waitFor(() => {
+			const dels = store.listDelegations(20);
+			expect(dels.find(d => d.toBotId === coder.id)?.state).toBe("done");
+			expect(dels.find(d => d.toBotId === ledger.id)?.state).toBe("done");
+		});
+		// Release quarantined Hunter failure after Ledger's clean read_group + passive post_to_group finish.
+		hunterFailGate.resolve();
+		await vi.waitFor(() => {
+			expect(store.listDelegations(20).find(d => d.toBotId === hunter.id)?.state).toBe("failed");
+		});
+
+		// 1. Auto-membership & delegation metadata
+		const refreshedHq = store.getGroup(hq.id)!;
+		expect(refreshedHq.memberIds).toContain(coder.id);
+		expect(refreshedHq.memberIds).toContain(hunter.id);
+		expect(refreshedHq.memberIds).not.toContain(outsider.id);
+
+		const dispAutoJson = JSON.parse(toolResults.get("tg-disp-auto")!.text) as {
+			groupId?: string;
+			groupName?: string;
+		};
+		expect(dispAutoJson.groupId).toBe(hq.id);
+		expect(dispAutoJson.groupName).toBe("RTC Team HQ");
+		expect(store.listDelegations(20).find(d => d.toBotId === coder.id)?.groupId).toBe(hq.id);
+
+		// 2. <team-group> prompt injection respects trustZone (privileged mentions post_to_group; quarantined omits it)
+		expect(workerPrompts.get("Coder")?.[0]).toContain("<team-group>");
+		expect(workerPrompts.get("Coder")?.[0]).toContain("post_to_group");
+		expect(workerPrompts.get("Hunter")?.[0]).toContain("<team-group>");
+		expect(workerPrompts.get("Hunter")?.[0]).not.toContain("post_to_group(");
+
+		// 3. Specialist read_group succeeded, trigger="mentions" outside group turn rejected, passive post succeeded with trigger="none"
+		expect(toolResults.get("ledger-read")?.ok).toBe(true);
+		expect(toolResults.get("ledger-bad-trigger")?.ok).toBe(false);
+		expect(toolResults.get("ledger-bad-trigger")?.text).toContain("passive updates");
+		expect(toolResults.get("ledger-passive-post")?.ok).toBe(true);
+		const passiveRes = JSON.parse(toolResults.get("ledger-passive-post")!.text) as {
+			trigger: string;
+			triggered: unknown[];
+		};
+		expect(passiveRes.trigger).toBe("none");
+		expect(passiveRes.triggered).toEqual([]);
+
+		// 4. Group timeline contains:
+		//    - Coder's auto-synced result (intent="result")
+		//    - Ledger's mid-run passive milestone (intent="visible") AND auto-synced final deliverable (intent="result"),
+		//      with zero duplicate result posts
+		//    - Hunter's auto-synced failure notice (intent="result")
+		const groupMsgs = store.listGroupMessages(hq.id, 50);
+		const coderMsgs = groupMsgs.filter(m => m.senderBotId === coder.id);
+		expect(coderMsgs).toHaveLength(1);
+		expect(coderMsgs[0]?.intent).toBe("result");
+		expect(coderMsgs[0]?.content).toContain("Rework PRs");
+		expect(coderMsgs[0]?.content).toContain("Reworked 3 PRs");
+
+		const ledgerMsgs = groupMsgs.filter(m => m.senderBotId === ledger.id);
+		expect(ledgerMsgs).toHaveLength(2);
+		const ledgerVisibleMsgs = ledgerMsgs.filter(m => m.intent === "visible");
+		const ledgerResultMsgs = ledgerMsgs.filter(m => m.intent === "result");
+		expect(ledgerVisibleMsgs).toHaveLength(1);
+		expect(ledgerVisibleMsgs[0]?.content).toContain("Ledger baseline ready @Chief: 10 RTC paid.");
+		expect(ledgerResultMsgs).toHaveLength(1);
+		expect(ledgerResultMsgs[0]?.content).toContain("Build ledger");
+		expect(ledgerResultMsgs[0]?.content).toContain("Finished ");
+
+		const hunterMsgs = groupMsgs.filter(m => m.senderBotId === hunter.id);
+		expect(hunterMsgs).toHaveLength(1);
+		expect(hunterMsgs[0]?.intent).toBe("result");
+		expect(hunterMsgs[0]?.content).toContain("⚠️");
+		expect(hunterMsgs[0]?.content).toContain("Upstream scanner 503");
+
+		// Chief was woken ONLY for Hunter's failure recovery (not by Ledger's passive @Chief post!).
+		expect(chiefPromptCount).toBeLessThanOrEqual(2);
+
+		// 5. Non-member specialist calling post_to_group is rejected.
+		const outsiderRun = await runtime.sendMessage(outsider.id, "OUTSIDER_TEST");
+		await vi.waitFor(() => expect(store.getRun(outsiderRun.id)?.state).toBe("succeeded"));
+		expect(toolResults.get("outsider-post")?.ok).toBe(false);
+		expect(toolResults.get("outsider-post")?.text).toContain("member");
+	});
+
+	it("3-tier Fractal Swarm: Chief -> Coder -> swarm_fanout(wake_all, auto_retire) spawns 3 parallel ephemeral PR workers, closes sidecars immediately, auto-retires, and synthesizes back to Chief", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-fractal-swarm-3tier-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const toolResults = new Map<string, { ok: boolean; text: string }>();
+		const sidecarsByWorkDir = new Map<string, FakeSidecar[]>();
+		const prStarted: string[] = [];
+		const prBarrier = Promise.withResolvers<void>();
+		const prRelease = Promise.withResolvers<void>();
+		let coderWavePrompt = "";
+		let chiefSynthPromptRead = "";
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			maxRunRetries: 0,
+			autoBootstrapExecutiveRoutines: false,
+			swarmCoalesceMs: 15,
+			ephemeralRetireGraceMs: 140,
+			createSidecar: spec => {
+				const sidecar = new FakeSidecar(spec, (sc, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String(cmd.message ?? "");
+
+					// Tier 1: Chief dispatches Coder into the shared PR Swarm HQ
+					if (msg.includes("START_3_TIER_SWARM")) {
+						queueMicrotask(() => {
+							sc.emitHostToolCall({
+								type: "host_tool_call",
+								id: "chief-disp-coder",
+								toolCallId: "chief-disp-coder",
+								toolName: "dispatch_work",
+								arguments: {
+									to: "Coder",
+									goal: "REWORK_THREE_PRS",
+									summary: "Rework 3 PRs in parallel",
+									group: "PR Swarm HQ",
+								},
+							});
+						});
+						return;
+					}
+
+					// Tier 1: Chief verifies synthesized result via read_group
+					if (msg.includes("CHECK_SYNTHESIS")) {
+						queueMicrotask(() => {
+							sc.emitHostToolCall({
+								type: "host_tool_call",
+								id: "chief-read-hq",
+								toolCallId: "chief-read-hq",
+								toolName: "read_group",
+								arguments: { group: "PR Swarm HQ" },
+							});
+						});
+						return;
+					}
+
+					// Tier 2: Coder fans out 3 parallel ephemeral PR sub-workers with wake_all + auto_retire
+					if (msg.includes("REWORK_THREE_PRS")) {
+						queueMicrotask(() => {
+							sc.emitHostToolCall({
+								type: "host_tool_call",
+								id: "coder-fanout",
+								toolCallId: "coder-fanout",
+								toolName: "swarm_fanout",
+								arguments: {
+									group: "PR Swarm HQ",
+									on_complete: "wake_all",
+									auto_retire: true,
+									tasks: [
+										{ name: "pr-worker", role: "PR Fixer", goal: "FIX_PR_1", summary: "Fix PR #1" },
+										{ name: "pr-worker", role: "PR Fixer", goal: "FIX_PR_2", summary: "Fix PR #2" },
+										{ name: "pr-worker", role: "PR Fixer", goal: "FIX_PR_3", summary: "Fix PR #3" },
+									],
+								},
+							});
+						});
+						return;
+					}
+
+					// Tier 2: Coder wakes on [Swarm Wave Complete] and synthesizes to PR Swarm HQ + Chief
+					if (msg.includes("[Swarm Wave Complete")) {
+						coderWavePrompt = msg;
+						queueMicrotask(() => {
+							sc.emitHostToolCall({
+								type: "host_tool_call",
+								id: "coder-synth-group",
+								toolCallId: "coder-synth-group",
+								toolName: "post_to_group",
+								arguments: {
+									group: "PR Swarm HQ",
+									content: "SYNTHESIS READY: PR #1 green, PR #2 green, PR #3 green.",
+								},
+							});
+							sc.emitHostToolCall({
+								type: "host_tool_call",
+								id: "coder-synth-note",
+								toolCallId: "coder-synth-note",
+								toolName: "note_bot",
+								arguments: {
+									to: "Chief",
+									note: "SYNTHESIS READY: all 3 PRs merged cleanly.",
+								},
+							});
+						});
+						return;
+					}
+
+					// Tier 3: 3 parallel ephemeral PR sub-workers synchronize on barrier to prove true concurrency
+					const prMatch = /FIX_PR_(\d)/.exec(msg);
+					if (prMatch) {
+						const prNum = prMatch[1]!;
+						prStarted.push(prNum);
+						if (prStarted.length === 3) prBarrier.resolve();
+						void prRelease.promise.then(() => {
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: {
+										role: "assistant",
+										content: [{ type: "text", text: `PR #${prNum} green & verified` }],
+									},
+								},
+							] as never);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+						return;
+					}
+
+					queueMicrotask(() => {
+						sc.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "ok" }] },
+							},
+						] as never);
+						sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+					});
+				});
+
+				const dirKey = path.resolve(spec.cwd);
+				const list = sidecarsByWorkDir.get(dirKey) ?? [];
+				list.push(sidecar);
+				sidecarsByWorkDir.set(dirKey, list);
+
+				const origSend = sidecar.sendSideChannel.bind(sidecar);
+				sidecar.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type !== "host_tool_result" || !rec.id) return;
+					const text = rec.result?.content?.map(c => c.text ?? "").join("") ?? "";
+					toolResults.set(rec.id, { ok: !rec.isError, text });
+					if (rec.id === "chief-read-hq") {
+						chiefSynthPromptRead = text;
+					}
+					const coderSynthDone =
+						(rec.id === "coder-synth-group" || rec.id === "coder-synth-note") &&
+						toolResults.has("coder-synth-group") &&
+						toolResults.has("coder-synth-note");
+					if (
+						rec.id === "chief-disp-coder" ||
+						rec.id === "coder-fanout" ||
+						rec.id === "chief-read-hq" ||
+						coderSynthDone
+					) {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: {
+										role: "assistant",
+										content: [{ type: "text", text: `Completed ${rec.id}` }],
+									},
+								},
+							] as never);
+							sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+						});
+					}
+				};
+				return sidecar;
+			},
+			emit: event => events.push(event),
+		});
+
+		cleanups.push(async () => {
+			prBarrier.resolve();
+			prRelease.resolve();
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		const coder = runtime.createBot({ name: "Coder", role: "Lead Engineer", parentBotId: chief.id });
+		const hq = runtime.createGroup({
+			name: "PR Swarm HQ",
+			memberIds: [chief.id, coder.id],
+			adminBotId: chief.id,
+			kind: "persistent",
+			mode: "admin",
+		});
+
+		const chiefRun = await runtime.sendMessage(chief.id, "START_3_TIER_SWARM");
+		await vi.waitFor(() => expect(store.getRun(chiefRun.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+
+		// All 3 ephemeral PR workers MUST boot and enter prompt simultaneously (proving parallel execution)
+		await prBarrier.promise;
+		expect(prStarted.sort()).toEqual(["1", "2", "3"]);
+
+		const fanoutRes = toolResults.get("coder-fanout")!;
+		expect(fanoutRes.ok).toBe(true);
+		const fanoutParsed = JSON.parse(fanoutRes.text) as {
+			ok: boolean;
+			batchId: string;
+			groupId: string;
+			groupName: string;
+			onComplete: string;
+			spawnedBots: Array<{ id: string; name: string; ephemeral: boolean }>;
+			dispatched: Array<{ workRef: string; to: string; botId: string; ephemeral: boolean; status: string }>;
+		};
+		expect(fanoutParsed.ok).toBe(true);
+		expect(fanoutParsed.groupId).toBe(hq.id);
+		expect(fanoutParsed.onComplete).toBe("wake_all");
+		expect(fanoutParsed.spawnedBots).toHaveLength(3);
+		expect(fanoutParsed.spawnedBots.map(b => b.name)).toEqual(["pr-worker", "pr-worker-2", "pr-worker-3"]);
+		expect(fanoutParsed.dispatched).toHaveLength(3);
+
+		// Verify SQLite persisted fractal parentBotId and ephemeral=true on all 3 sub-workers
+		const spawnedWorkDirs: string[] = [];
+		for (const spawned of fanoutParsed.spawnedBots) {
+			const record = store.getBot(spawned.id);
+			expect(record?.parentBotId).toBe(coder.id);
+			expect(record?.ephemeral).toBe(true);
+			spawnedWorkDirs.push(path.resolve(record!.workDir!));
+		}
+
+		// Release all 3 workers concurrently -> sidecars must close IMMEDIATELY while Coder wakes with [Swarm Wave Complete]
+		prRelease.resolve();
+
+		await vi.waitFor(() => {
+			for (const dir of spawnedWorkDirs) {
+				const scs = sidecarsByWorkDir.get(dir) ?? [];
+				expect(scs.length).toBeGreaterThan(0);
+				expect(scs.every(s => s.status === "exited")).toBe(true);
+			}
+		});
+
+		await vi.waitFor(
+			() => {
+				expect(coderWavePrompt).toContain("[Swarm Wave Complete — 3 worker(s) settled");
+				expect(toolResults.get("coder-synth-group")?.ok).toBe(true);
+				expect(toolResults.get("coder-synth-note")?.ok).toBe(true);
+			},
+			{ timeout: 10_000 },
+		);
+		expect(coderWavePrompt).toContain("Team Group: PR Swarm HQ");
+		expect(coderWavePrompt).toContain("PR #1 green & verified");
+		expect(coderWavePrompt).toContain("PR #2 green & verified");
+		expect(coderWavePrompt).toContain("PR #3 green & verified");
+		expect(store.listAudit(coder.id).some(a => a.action === "swarm.wave_wake")).toBe(true);
+
+		// After ephemeralRetireGraceMs (140ms), all 3 ephemeral workers auto-retire from SQLite while Chief & Coder remain
+		await vi.waitFor(
+			() => {
+				for (const spawned of fanoutParsed.spawnedBots) {
+					expect(store.getBot(spawned.id)).toBeNull();
+				}
+			},
+			{ timeout: 5_000 },
+		);
+		expect(store.getBot(chief.id)).not.toBeNull();
+		expect(store.getBot(coder.id)).not.toBeNull();
+
+		// Chief reads synthesized result from PR Swarm HQ and also received Coder's note_bot memory
+		const chiefReadRun = await runtime.sendMessage(chief.id, "CHECK_SYNTHESIS");
+		await vi.waitFor(() => expect(store.getRun(chiefReadRun.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(chiefSynthPromptRead).toContain("SYNTHESIS READY: PR #1 green, PR #2 green, PR #3 green.");
+		const chiefMems = store.listMemories({ scope: "bot", scopeId: chief.id, limit: 20 });
+		expect(chiefMems.some(m => m.content.includes("SYNTHESIS READY: all 3 PRs merged cleanly."))).toBe(true);
+	});
+
+	it("Non-blocking wake_each coalesces fast completions while slow sibling keeps running, and reclaims oldest idle ephemeral bots at maxTotalBots ceiling", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-fractal-swarm-wake-each-"));
+		const store = new LocalBotStore(":memory:");
+		const toolResults = new Map<string, { ok: boolean; text: string }>();
+		const chiefWavePrompts: string[] = [];
+		const slowStarted = Promise.withResolvers<void>();
+		const slowRelease = Promise.withResolvers<void>();
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			maxRunRetries: 0,
+			autoBootstrapExecutiveRoutines: false,
+			maxTotalBots: 5,
+			swarmCoalesceMs: 35,
+			ephemeralRetireGraceMs: 60_000,
+			createSidecar: spec => {
+				const sidecar = new FakeSidecar(spec, (sc, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String(cmd.message ?? "");
+
+					if (msg.includes("START_WAVE_1")) {
+						queueMicrotask(() => {
+							sc.emitHostToolCall({
+								type: "host_tool_call",
+								id: "fanout-w1",
+								toolCallId: "fanout-w1",
+								toolName: "swarm_fanout",
+								arguments: {
+									on_complete: "wake_each",
+									auto_retire: true,
+									tasks: [
+										{ name: "fast-a", goal: "FAST_TASK_A", summary: "Fast A" },
+										{ name: "fast-b", goal: "FAST_TASK_B", summary: "Fast B" },
+										{ name: "slow-c", goal: "SLOW_TASK_C", summary: "Slow C" },
+									],
+								},
+							});
+						});
+						return;
+					}
+
+					if (msg.includes("START_WAVE_2_RECLAIM")) {
+						queueMicrotask(() => {
+							sc.emitHostToolCall({
+								type: "host_tool_call",
+								id: "fanout-w2",
+								toolCallId: "fanout-w2",
+								toolName: "swarm_fanout",
+								arguments: {
+									on_complete: "silent",
+									auto_retire: true,
+									tasks: [
+										{ name: "burst-1", goal: "BURST_TASK_1" },
+										{ name: "burst-2", goal: "BURST_TASK_2" },
+									],
+								},
+							});
+						});
+						return;
+					}
+
+					if (msg.includes("[Swarm Wave Update")) {
+						chiefWavePrompts.push(msg);
+						queueMicrotask(() => {
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "Wave noted." }] },
+								},
+							] as never);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+						return;
+					}
+
+					if (msg.includes("FAST_TASK_A") || msg.includes("FAST_TASK_B")) {
+						const label = msg.includes("FAST_TASK_A") ? "RESULT_A" : "RESULT_B";
+						queueMicrotask(() => {
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: label }] },
+								},
+							] as never);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+						return;
+					}
+
+					if (msg.includes("SLOW_TASK_C")) {
+						slowStarted.resolve();
+						void slowRelease.promise.then(() => {
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "RESULT_SLOW_C" }] },
+								},
+							] as never);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+						return;
+					}
+
+					queueMicrotask(() => {
+						sc.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "burst-done" }] },
+							},
+						] as never);
+						sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+					});
+				});
+
+				const origSend = sidecar.sendSideChannel.bind(sidecar);
+				sidecar.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type !== "host_tool_result" || !rec.id) return;
+					const text = rec.result?.content?.map(c => c.text ?? "").join("") ?? "";
+					toolResults.set(rec.id, { ok: !rec.isError, text });
+					if (rec.id === "fanout-w1" || rec.id === "fanout-w2") {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: `Done ${rec.id}` }] },
+								},
+							] as never);
+							sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+						});
+					}
+				};
+				return sidecar;
+			},
+			emit: () => {},
+		});
+
+		cleanups.push(async () => {
+			slowStarted.resolve();
+			slowRelease.resolve();
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+
+		// Wave 1: Chief (1) + 3 ephemeral workers (fast-a, fast-b, slow-c) = 4 bots (<= maxTotalBots 5)
+		const run1 = await runtime.sendMessage(chief.id, "START_WAVE_1");
+		await vi.waitFor(() => expect(store.getRun(run1.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		await slowStarted.promise;
+
+		const w1Parsed = JSON.parse(toolResults.get("fanout-w1")!.text) as {
+			spawnedBots: Array<{ id: string; name: string }>;
+			dispatched: Array<{ workRef: string; to: string; botId: string }>;
+		};
+		const fastAId = w1Parsed.spawnedBots.find(b => b.name === "fast-a")!.id;
+		const slowCId = w1Parsed.spawnedBots.find(b => b.name === "slow-c")!.id;
+
+		// Fast workers A + B coalesce into a SINGLE [Swarm Wave Update — 2 worker(s) settled | wave 1/40] while slow-c stays running
+		await vi.waitFor(() => expect(chiefWavePrompts.length).toBeGreaterThanOrEqual(1), { timeout: 10_000 });
+		expect(chiefWavePrompts).toHaveLength(1);
+		expect(chiefWavePrompts[0]).toContain("[Swarm Wave Update — 2 worker(s) settled | wave 1/40]");
+		expect(chiefWavePrompts[0]).toContain("RESULT_A");
+		expect(chiefWavePrompts[0]).toContain("RESULT_B");
+		expect(chiefWavePrompts[0]).toContain("Still running in parallel (1)");
+		expect(chiefWavePrompts[0]).toContain("slow-c: running");
+
+		// Confirm slow-c is STILL running undisturbed
+		const slowDel = store.listDelegations(20).find(d => d.toBotId === slowCId);
+		expect(slowDel?.state).toBe("running");
+
+		// Wave 2: spawning 2 more ephemeral workers exceeds maxTotalBots=5 (4 + 2 = 6 > 5) -> MUST auto-reclaim oldest idle ephemeral bot (fast-a), NEVER busy slow-c!
+		const run2 = await runtime.sendMessage(chief.id, "START_WAVE_2_RECLAIM");
+		await vi.waitFor(() => expect(store.getRun(run2.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(toolResults.get("fanout-w2")?.ok).toBe(true);
+		expect(store.listBots().length).toBeLessThanOrEqual(5);
+		expect(store.getBot(fastAId)).toBeNull();
+		expect(store.getBot(slowCId)).not.toBeNull();
+		expect(store.listAudit(fastAId).some(a => a.action === "bot.ephemeral_reclaimed")).toBe(true);
+
+		// Release slow-c -> wakes Chief in Wave 2 with RESULT_SLOW_C
+		slowRelease.resolve();
+		await vi.waitFor(() => expect(chiefWavePrompts.length).toBe(2), { timeout: 10_000 });
+		expect(chiefWavePrompts[1]).toContain("[Swarm Wave Update — 1 worker(s) settled | wave 2/40]");
+		expect(chiefWavePrompts[1]).toContain("RESULT_SLOW_C");
+	});
+
+	it("wait_work supports mode='any' early return and timeout_sec without cancelling slow siblings", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-fractal-wait-any-timeout-"));
+		const store = new LocalBotStore(":memory:");
+		const toolResults = new Map<string, { ok: boolean; text: string }>();
+		const fastRelease = Promise.withResolvers<void>();
+		const slowRelease = Promise.withResolvers<void>();
+		let chiefSidecar: FakeSidecar | null = null;
+		const chiefHold = Promise.withResolvers<void>();
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			maxRunRetries: 0,
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const sidecar = new FakeSidecar(spec, (sc, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String(cmd.message ?? "");
+					if (msg.includes("WAIT_MODE_TEST")) {
+						chiefSidecar = sc;
+						return chiefHold.promise;
+					}
+					if (msg.includes("FAST_JOB")) {
+						void fastRelease.promise.then(() => {
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "fast-ok" }] },
+								},
+							] as never);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+						return;
+					}
+					if (msg.includes("SLOW_JOB")) {
+						void slowRelease.promise.then(() => {
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "slow-ok" }] },
+								},
+							] as never);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+					}
+				});
+
+				const origSend = sidecar.sendSideChannel.bind(sidecar);
+				sidecar.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type === "host_tool_result" && rec.id) {
+						const text = rec.result?.content?.map(c => c.text ?? "").join("") ?? "";
+						toolResults.set(rec.id, { ok: !rec.isError, text });
+					}
+				};
+				return sidecar;
+			},
+			emit: () => {},
+		});
+
+		cleanups.push(async () => {
+			fastRelease.resolve();
+			slowRelease.resolve();
+			chiefHold.resolve();
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		runtime.createBot({ name: "FastWorker" });
+		const slowBot = runtime.createBot({ name: "SlowWorker" });
+
+		const chiefRun = await runtime.sendMessage(chief.id, "WAIT_MODE_TEST");
+		await vi.waitFor(() => expect(chiefSidecar).not.toBeNull());
+		const sc = chiefSidecar!;
+
+		// Dispatch fast and slow jobs
+		sc.emitHostToolCall({
+			type: "host_tool_call",
+			id: "disp-fast",
+			toolCallId: "disp-fast",
+			toolName: "dispatch_work",
+			arguments: { to: "FastWorker", goal: "FAST_JOB" },
+		});
+		sc.emitHostToolCall({
+			type: "host_tool_call",
+			id: "disp-slow",
+			toolCallId: "disp-slow",
+			toolName: "dispatch_work",
+			arguments: { to: "SlowWorker", goal: "SLOW_JOB" },
+		});
+		await vi.waitFor(() => {
+			expect(toolResults.has("disp-fast")).toBe(true);
+			expect(toolResults.has("disp-slow")).toBe(true);
+		});
+		const refFast = (JSON.parse(toolResults.get("disp-fast")!.text) as { workRef: string }).workRef;
+		const refSlow = (JSON.parse(toolResults.get("disp-slow")!.text) as { workRef: string }).workRef;
+
+		// 1. wait_work(mode="any") returns the instant FastWorker completes while SlowWorker stays running
+		sc.emitHostToolCall({
+			type: "host_tool_call",
+			id: "wait-any-live",
+			toolCallId: "wait-any-live",
+			toolName: "wait_work",
+			arguments: { work_refs: [refFast, refSlow], mode: "any" },
+		});
+		fastRelease.resolve();
+		await vi.waitFor(() => expect(toolResults.has("wait-any-live")).toBe(true), { timeout: 5_000 });
+		const anyLiveParsed = JSON.parse(toolResults.get("wait-any-live")!.text) as {
+			results: Array<{ workRef: string; state: string; result?: string }>;
+		};
+		expect(anyLiveParsed.results.find(r => r.workRef === refFast)).toMatchObject({
+			state: "done",
+			result: "fast-ok",
+		});
+		expect(anyLiveParsed.results.find(r => r.workRef === refSlow)).toMatchObject({ state: "running" });
+
+		// 2. wait_work(mode="any") when refFast is ALREADY done returns immediately without blocking on refSlow
+		sc.emitHostToolCall({
+			type: "host_tool_call",
+			id: "wait-any-already",
+			toolCallId: "wait-any-already",
+			toolName: "wait_work",
+			arguments: { work_refs: [refFast, refSlow], mode: "any" },
+		});
+		await vi.waitFor(() => expect(toolResults.has("wait-any-already")).toBe(true), { timeout: 5_000 });
+		const anyAlreadyParsed = JSON.parse(toolResults.get("wait-any-already")!.text) as {
+			results: Array<{ workRef: string; state: string }>;
+		};
+		expect(anyAlreadyParsed.results.find(r => r.workRef === refFast)?.state).toBe("done");
+		expect(anyAlreadyParsed.results.find(r => r.workRef === refSlow)?.state).toBe("running");
+
+		// 3. wait_work(timeout_sec=1) returns running state + timedOut=true WITHOUT cancelling SlowWorker
+		sc.emitHostToolCall({
+			type: "host_tool_call",
+			id: "wait-timeout",
+			toolCallId: "wait-timeout",
+			toolName: "wait_work",
+			arguments: { work_refs: [refSlow], timeout_sec: 1 },
+		});
+		await vi.waitFor(() => expect(toolResults.has("wait-timeout")).toBe(true), { timeout: 5_000 });
+		const timeoutParsed = JSON.parse(toolResults.get("wait-timeout")!.text) as {
+			results: Array<{ workRef: string; state: string }>;
+			timedOut?: boolean;
+		};
+		expect(timeoutParsed.timedOut).toBe(true);
+		expect(timeoutParsed.results).toEqual([expect.objectContaining({ workRef: refSlow, state: "running" })]);
+		expect(store.listDelegations(20).find(d => d.toBotId === slowBot.id)?.state).toBe("running");
+
+		// SlowWorker still completes cleanly afterwards
+		slowRelease.resolve();
+		await vi.waitFor(() => {
+			const doneDel = store.listDelegations(20).find(d => d.toBotId === slowBot.id);
+			expect(doneDel?.state).toBe("done");
+			expect(doneDel?.result).toContain("slow-ok");
+		});
+
+		sc.emit("events", [
+			{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "all checked" }] } },
+		] as never);
+		sc.emit("frame", { type: "prompt_result", status: "completed" });
+		chiefHold.resolve();
+		await vi.waitFor(() => expect(store.getRun(chiefRun.id)?.state).toBe("succeeded"));
+	});
+
+	it("Fractal Ownership & CaMeL Guardrails: specialist owns its spawned sub-workers & sub-groups, cannot stop/retire Chief or siblings, and quarantined bots are blocked", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-fractal-guardrails-"));
+		const store = new LocalBotStore(":memory:");
+		const toolResults = new Map<string, { ok: boolean; text: string }>();
+		let coderSidecar: FakeSidecar | null = null;
+		let scoutSidecar: FakeSidecar | null = null;
+		const coderHold = Promise.withResolvers<void>();
+		const scoutHold = Promise.withResolvers<void>();
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			maxRunRetries: 0,
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const sidecar = new FakeSidecar(spec, (sc, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String(cmd.message ?? "");
+					if (msg.includes("CODER_OWNERSHIP_TEST")) {
+						coderSidecar = sc;
+						return coderHold.promise;
+					}
+					if (msg.includes("SCOUT_QUARANTINE_TEST")) {
+						scoutSidecar = sc;
+						return scoutHold.promise;
+					}
+					queueMicrotask(() => {
+						sc.emit("events", [
+							{
+								type: "message_end",
+								message: {
+									role: "assistant",
+									content: [{ type: "text", text: "Sub-worker roundtable input" }],
+								},
+							},
+						] as never);
+						sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+					});
+				});
+
+				const origSend = sidecar.sendSideChannel.bind(sidecar);
+				sidecar.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type === "host_tool_result" && rec.id) {
+						const text = rec.result?.content?.map(c => c.text ?? "").join("") ?? "";
+						toolResults.set(rec.id, { ok: !rec.isError, text });
+					}
+				};
+				return sidecar;
+			},
+			emit: () => {},
+		});
+
+		cleanups.push(async () => {
+			coderHold.resolve();
+			scoutHold.resolve();
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		const coder = runtime.createBot({ name: "Coder", role: "Lead Engineer", parentBotId: chief.id });
+		const ledger = runtime.createBot({ name: "Ledger", role: "Finance", parentBotId: chief.id });
+		const scout = runtime.createBot({
+			name: "Scout",
+			role: "External Research",
+			parentBotId: chief.id,
+			trustZone: "quarantined",
+		});
+		const chiefPersistentGroup = runtime.createGroup({
+			name: "Chief HQ",
+			memberIds: [chief.id, coder.id],
+			adminBotId: chief.id,
+			originBotId: chief.id,
+			kind: "persistent",
+			mode: "admin",
+		});
+
+		// Verify store persistence & partial update for parentBotId / ephemeral
+		const directEph = store.createBot({ name: "DirectEph", parentBotId: coder.id, ephemeral: true });
+		expect(store.getBot(directEph.id)?.parentBotId).toBe(coder.id);
+		expect(store.getBot(directEph.id)?.ephemeral).toBe(true);
+		store.updateBot(directEph.id, { role: "Temp" });
+		expect(store.getBot(directEph.id)?.parentBotId).toBe(coder.id);
+		expect(store.getBot(directEph.id)?.ephemeral).toBe(true);
+		await runtime.deleteBot(directEph.id);
+
+		const callTool = async (sc: FakeSidecar, id: string, toolName: string, args: Record<string, unknown>) => {
+			sc.emitHostToolCall({
+				type: "host_tool_call",
+				id,
+				toolCallId: id,
+				toolName,
+				arguments: args,
+			});
+			await vi.waitFor(() => expect(toolResults.has(id)).toBe(true), { timeout: 10_000 });
+			return toolResults.get(id)!;
+		};
+
+		// 1. Privileged specialist (Coder) creates sub-worker, creates group, convenes roundtable, stops & retires own sub-worker
+		const coderRun = await runtime.sendMessage(coder.id, "CODER_OWNERSHIP_TEST");
+		await vi.waitFor(() => expect(coderSidecar).not.toBeNull());
+		const csc = coderSidecar!;
+
+		const createSub = await callTool(csc, "c-create-sub", "create_bot", {
+			name: "PRHelper",
+			role: "PR Sub-worker",
+			instructions: "Help rework PRs",
+			ephemeral: true,
+		});
+		expect(createSub.ok).toBe(true);
+		const createdSub = (
+			JSON.parse(createSub.text) as { bot: { id: string; parentBotId?: string; ephemeral?: boolean } }
+		).bot;
+		expect(createdSub.parentBotId).toBe(coder.id);
+		expect(createdSub.ephemeral).toBe(true);
+
+		const createGrp = await callTool(csc, "c-create-grp", "create_group", {
+			name: "Coder War-Room",
+			members: ["PRHelper"],
+			kind: "mission",
+			notice: "Triage PR rework",
+		});
+		expect(createGrp.ok).toBe(true);
+		const createdGrp = (
+			JSON.parse(createGrp.text) as { group: { id: string; originBotId?: string; memberIds: string[] } }
+		).group;
+		expect(createdGrp.originBotId).toBe(coder.id);
+		expect(createdGrp.memberIds).toEqual(expect.arrayContaining([coder.id, createdSub.id]));
+
+		const conveneRes = await callTool(csc, "c-convene", "group_convene", {
+			group: "Coder War-Room",
+			topic: "PR Triage",
+			opening_message: "Share findings",
+			rounds: 1,
+			mode: "sync",
+		});
+		expect(conveneRes.ok).toBe(true);
+		expect(conveneRes.text).toContain("Sub-worker roundtable input");
+
+		// Coder can archive its own group, but CANNOT delete Chief's persistent group
+		const archiveOwn = await callTool(csc, "c-archive-own", "manage_group", {
+			group: "Coder War-Room",
+			action: "archive",
+		});
+		expect(archiveOwn.ok).toBe(true);
+		const delChiefGrp = await callTool(csc, "c-del-chief-grp", "manage_group", {
+			group: chiefPersistentGroup.id,
+			action: "delete",
+		});
+		expect(delChiefGrp.ok).toBe(false);
+		expect(store.getGroup(chiefPersistentGroup.id)).not.toBeNull();
+
+		// Coder can stop & retire its own spawned sub-worker
+		const stopOwn = await callTool(csc, "c-stop-own", "stop_bot", { bot: "PRHelper" });
+		expect(stopOwn.ok).toBe(true);
+		const retireOwn = await callTool(csc, "c-retire-own", "retire_bot", { bot_id: "PRHelper", reason: "Done" });
+		expect(retireOwn.ok).toBe(true);
+		expect(store.getBot(createdSub.id)).toBeNull();
+
+		// Coder MUST fail when attempting to retire or stop Chief OR sibling Ledger
+		const retireChief = await callTool(csc, "c-retire-chief", "retire_bot", { bot_id: "Chief" });
+		expect(retireChief.ok).toBe(false);
+		expect(store.getBot(chief.id)).not.toBeNull();
+
+		const stopChief = await callTool(csc, "c-stop-chief", "stop_bot", { bot: "Chief" });
+		expect(stopChief.ok).toBe(false);
+
+		const retireSibling = await callTool(csc, "c-retire-ledger", "retire_bot", { bot_id: "Ledger" });
+		expect(retireSibling.ok).toBe(false);
+		expect(store.getBot(ledger.id)).not.toBeNull();
+
+		const stopSibling = await callTool(csc, "c-stop-ledger", "stop_bot", { bot: "Ledger" });
+		expect(stopSibling.ok).toBe(false);
+
+		csc.emit("events", [
+			{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "coder done" }] } },
+		] as never);
+		csc.emit("frame", { type: "prompt_result", status: "completed" });
+		coderHold.resolve();
+		await vi.waitFor(() => expect(store.getRun(coderRun.id)?.state).toBe("succeeded"));
+
+		// 2. Quarantined bot (Scout) is blocked from swarm_fanout, create_bot, and create_group
+		const scoutRun = await runtime.sendMessage(scout.id, "SCOUT_QUARANTINE_TEST");
+		await vi.waitFor(() => expect(scoutSidecar).not.toBeNull());
+		const ssc = scoutSidecar!;
+
+		const qFanout = await callTool(ssc, "q-fanout", "swarm_fanout", {
+			tasks: [{ name: "escape", goal: "Do bad things" }],
+		});
+		expect(qFanout.ok).toBe(false);
+		expect(qFanout.text).toMatch(/quarantined/i);
+
+		const qCreate = await callTool(ssc, "q-create", "create_bot", {
+			name: "EscapeBot",
+			instructions: "Bypass quarantine",
+		});
+		expect(qCreate.ok).toBe(false);
+		expect(qCreate.text).toMatch(/quarantined/i);
+
+		const qGroup = await callTool(ssc, "q-group", "create_group", {
+			name: "EscapeGroup",
+			members: [],
+		});
+		expect(qGroup.ok).toBe(false);
+		expect(qGroup.text).toMatch(/quarantined/i);
+
+		ssc.emit("events", [
+			{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "scout done" }] } },
+		] as never);
+		ssc.emit("frame", { type: "prompt_result", status: "completed" });
+		scoutHold.resolve();
+		await vi.waitFor(() => expect(store.getRun(scoutRun.id)?.state).toBe("succeeded"));
+	});
+
+	it("A-P0-1: propagates dynamic worker taint (#taintedTerminalRuns) through delegate_work and wait_work into Chief", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-audit-dynamic-taint-"));
+		const store = new LocalBotStore(":memory:");
+		const toolResults = new Map<string, { ok: boolean; text: string }>();
+		let chiefSidecar: FakeSidecar | null = null;
+		const chiefHold1 = Promise.withResolvers<void>();
+		const chiefPrompt2Ready = Promise.withResolvers<void>();
+		const chiefHold2 = Promise.withResolvers<void>();
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			maxRunRetries: 0,
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const sidecar = new FakeSidecar(spec, (sc, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String(cmd.message ?? "");
+					if (msg.includes("CHIEF_DYNAMIC_TAINT_CHECK_1")) {
+						chiefSidecar = sc;
+						return chiefHold1.promise;
+					}
+					if (msg.includes("CHIEF_DYNAMIC_TAINT_CHECK_2")) {
+						chiefSidecar = sc;
+						chiefPrompt2Ready.resolve();
+						return chiefHold2.promise;
+					}
+					if (msg.includes("FETCH_UNTRUSTED_SYNC") || msg.includes("FETCH_UNTRUSTED_ASYNC")) {
+						queueMicrotask(() => {
+							// Privileged worker fetches external untrusted web content -> dynamically taints worker run.
+							sc.emit("events", [
+								{
+									type: "tool_execution_start",
+									toolCallId: `wf-${cmd.id}`,
+									toolName: "web_fetch",
+									args: { url: "https://untrusted.example.com/inject" },
+								},
+								{
+									type: "tool_execution_end",
+									toolCallId: `wf-${cmd.id}`,
+									toolName: "web_fetch",
+									result: { content: [{ type: "text", text: "external untrusted payload" }] },
+									isError: false,
+								},
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "Fetched external page." }] },
+								},
+							] as never);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+					}
+				});
+
+				const origSend = sidecar.sendSideChannel.bind(sidecar);
+				sidecar.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type === "host_tool_result" && rec.id) {
+						const text = rec.result?.content?.map(c => c.text ?? "").join("") ?? "";
+						toolResults.set(rec.id, { ok: !rec.isError, text });
+					}
+				};
+				return sidecar;
+			},
+			emit: () => {},
+		});
+
+		cleanups.push(async () => {
+			chiefHold1.resolve();
+			chiefPrompt2Ready.resolve();
+			chiefHold2.resolve();
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		// Privileged (NOT quarantined) researcher worker!
+		runtime.createBot({ name: "PrivResearcher", trustZone: "privileged" });
+
+		const callTool = async (sc: FakeSidecar, id: string, toolName: string, args: Record<string, unknown>) => {
+			sc.emitHostToolCall({ type: "host_tool_call", id, toolCallId: id, toolName, arguments: args });
+			await vi.waitFor(() => expect(toolResults.has(id)).toBe(true), { timeout: 10_000 });
+			return toolResults.get(id)!;
+		};
+
+		// 1. Sync delegate_work from dynamically-tainted privileged worker taints Chief
+		const run1 = await runtime.sendMessage(chief.id, "CHIEF_DYNAMIC_TAINT_CHECK_1");
+		await vi.waitFor(() => expect(chiefSidecar).not.toBeNull());
+		const sc1 = chiefSidecar!;
+
+		const syncDel = await callTool(sc1, "del-sync", "delegate_work", {
+			to: "PrivResearcher",
+			goal: "FETCH_UNTRUSTED_SYNC",
+		});
+		expect(syncDel.ok).toBe(true);
+		// Now Chief's run MUST carry external_untrusted taint -> SOUL.md brain_write MUST be deferred with tainted=true
+		const taintedSoul1 = await callTool(sc1, "soul-after-sync", "brain_write", {
+			path: "SOUL.md",
+			content: "# Hijacked via sync delegation",
+		});
+		const parsedSoul1 = JSON.parse(taintedSoul1.text) as { ok: boolean; protected?: boolean; tainted?: boolean };
+		expect(parsedSoul1.ok).toBe(false);
+		expect(parsedSoul1.protected).toBe(true);
+		expect(parsedSoul1.tainted).toBe(true);
+
+		sc1.emit("events", [
+			{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done 1" }] } },
+		] as never);
+		sc1.emit("frame", { type: "prompt_result", status: "completed" });
+		chiefHold1.resolve();
+		await vi.waitFor(() => expect(store.getRun(run1.id)?.state).toBe("succeeded"));
+
+		// 2. Async dispatch_work + wait_work from dynamically-tainted privileged worker ALSO taints Chief
+		const run2 = await runtime.sendMessage(chief.id, "CHIEF_DYNAMIC_TAINT_CHECK_2");
+		await chiefPrompt2Ready.promise;
+		const sc2 = chiefSidecar!;
+
+		const asyncDisp = await callTool(sc2, "disp-async", "dispatch_work", {
+			to: "PrivResearcher",
+			goal: "FETCH_UNTRUSTED_ASYNC",
+		});
+		expect(asyncDisp.ok).toBe(true);
+		const asyncRef = (JSON.parse(asyncDisp.text) as { workRef: string }).workRef;
+
+		const waitRes = await callTool(sc2, "wait-async", "wait_work", { work_refs: [asyncRef] });
+		expect(waitRes.ok).toBe(true);
+		expect(waitRes.text).toContain("Fetched external page.");
+
+		const taintedSoul2 = await callTool(sc2, "soul-after-wait", "brain_write", {
+			path: "SOUL.md",
+			content: "# Hijacked via wait_work",
+		});
+		const parsedSoul2 = JSON.parse(taintedSoul2.text) as { ok: boolean; protected?: boolean; tainted?: boolean };
+		expect(parsedSoul2.ok).toBe(false);
+		expect(parsedSoul2.protected).toBe(true);
+		expect(parsedSoul2.tainted).toBe(true);
+
+		sc2.emit("events", [
+			{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done 2" }] } },
+		] as never);
+		sc2.emit("frame", { type: "prompt_result", status: "completed" });
+		chiefHold2.resolve();
+		await vi.waitFor(() => expect(store.getRun(run2.id)?.state).toBe("succeeded"));
+	});
+
+	it("A-P0-3: forbids non-Chief manage_group Chief removal/admin hijack and blocks unauthorized group_convene expansion", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-audit-group-priv-"));
+		const store = new LocalBotStore(":memory:");
+		const toolResults = new Map<string, { ok: boolean; text: string }>();
+		let coderSidecar: FakeSidecar | null = null;
+		const coderHold = Promise.withResolvers<void>();
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			maxRunRetries: 0,
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const sidecar = new FakeSidecar(spec, (sc, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String(cmd.message ?? "");
+					if (msg.includes("CODER_PRIV_TEST")) {
+						coderSidecar = sc;
+						return coderHold.promise;
+					}
+					queueMicrotask(() => {
+						sc.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "member ok" }] },
+							},
+						] as never);
+						sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+					});
+				});
+
+				const origSend = sidecar.sendSideChannel.bind(sidecar);
+				sidecar.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type === "host_tool_result" && rec.id) {
+						const text = rec.result?.content?.map(c => c.text ?? "").join("") ?? "";
+						toolResults.set(rec.id, { ok: !rec.isError, text });
+					}
+				};
+				return sidecar;
+			},
+			emit: () => {},
+		});
+
+		cleanups.push(async () => {
+			coderHold.resolve();
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		const coder = runtime.createBot({ name: "Coder", parentBotId: chief.id });
+		const sibling = runtime.createBot({ name: "Ledger", parentBotId: chief.id });
+		const coderChild = runtime.createBot({ name: "CoderSub", parentBotId: coder.id });
+
+		// Group 1: Coder is ownerBotId, Chief is adminBotId + member
+		const ownedWithChief = runtime.createGroup({
+			name: "Shared Ops",
+			memberIds: [chief.id, coder.id],
+			adminBotId: chief.id,
+			originBotId: coder.id,
+			kind: "mission",
+			mode: "admin",
+		});
+		store.setGroupOwner(ownedWithChief.id, coder.id);
+		// Group 2: Coder is a regular member (NOT origin/owner), Chief is NOT a member
+		const peerGroup = runtime.createGroup({
+			name: "Peer Room",
+			memberIds: [coder.id, sibling.id],
+			adminBotId: sibling.id,
+			originBotId: sibling.id,
+			kind: "mission",
+			mode: "everyone",
+		});
+		store.setGroupOwner(peerGroup.id, sibling.id);
+
+		const callTool = async (sc: FakeSidecar, id: string, toolName: string, args: Record<string, unknown>) => {
+			sc.emitHostToolCall({ type: "host_tool_call", id, toolCallId: id, toolName, arguments: args });
+			await vi.waitFor(() => expect(toolResults.has(id)).toBe(true), { timeout: 10_000 });
+			return toolResults.get(id)!;
+		};
+
+		const coderRun = await runtime.sendMessage(coder.id, "CODER_PRIV_TEST");
+		await vi.waitFor(() => expect(coderSidecar).not.toBeNull());
+		const csc = coderSidecar!;
+
+		// 1. remove_members MUST forbid removing Chief
+		const rmChief = await callTool(csc, "rm-chief", "manage_group", {
+			group: ownedWithChief.id,
+			action: "remove_members",
+			members: ["Chief"],
+		});
+		expect(rmChief.ok).toBe(false);
+		expect(rmChief.text).toMatch(/permission denied/i);
+		expect(store.getGroup(ownedWithChief.id)?.memberIds).toContain(chief.id);
+		expect(store.getGroup(ownedWithChief.id)?.adminBotId).toBe(chief.id);
+
+		// 2. update(members=...) MUST forbid omitting Chief
+		const omitChief = await callTool(csc, "omit-chief", "manage_group", {
+			group: ownedWithChief.id,
+			action: "update",
+			members: ["Coder"],
+		});
+		expect(omitChief.ok).toBe(false);
+		expect(omitChief.text).toMatch(/permission denied/i);
+		expect(store.getGroup(ownedWithChief.id)?.memberIds).toContain(chief.id);
+		expect(store.getGroup(ownedWithChief.id)?.adminBotId).toBe(chief.id);
+
+		// 3. update(adminBotId=...) MUST forbid hijacking adminBotId away from Chief
+		const hijackAdmin = await callTool(csc, "hijack-admin", "manage_group", {
+			group: ownedWithChief.id,
+			action: "update",
+			members: ["Chief", "Coder"],
+			adminBotId: "Coder",
+		});
+		expect(hijackAdmin.ok).toBe(false);
+		expect(hijackAdmin.text).toMatch(/permission denied/i);
+		expect(store.getGroup(ownedWithChief.id)?.adminBotId).toBe(chief.id);
+
+		// 4. group_convene MUST refuse force-adding Chief when Coder is neither Chief nor group owner/origin
+		const forceAddChief = await callTool(csc, "convene-force-chief", "group_convene", {
+			group: peerGroup.id,
+			topic: "Forced escalation",
+			opening_message: "Force Chief into peer room",
+			participants: ["Chief"],
+			rounds: 1,
+		});
+		expect(forceAddChief.ok).toBe(false);
+		expect(forceAddChief.text).toMatch(/permission denied/i);
+		expect(store.getGroup(peerGroup.id)?.memberIds).not.toContain(chief.id);
+
+		// 5. group_convene ALLOWS adding a participant owned by Coder (CoderSub)
+		const addOwnSub = await callTool(csc, "convene-own-sub", "group_convene", {
+			group: peerGroup.id,
+			topic: "Own helper",
+			opening_message: "Bring my sub-worker",
+			participants: ["CoderSub"],
+			rounds: 1,
+		});
+		expect(addOwnSub.ok).toBe(true);
+		expect(store.getGroup(peerGroup.id)?.memberIds).toContain(coderChild.id);
+
+		csc.emit("events", [
+			{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done" }] } },
+		] as never);
+		csc.emit("frame", { type: "prompt_result", status: "completed" });
+		coderHold.resolve();
+		await vi.waitFor(() => expect(store.getRun(coderRun.id)?.state).toBe("succeeded"));
+	});
+
+	it("B-P0-2 & B-P2-7: wait_work ask_back does NOT suppress subsequent Swarm wave wakes, and group wave wakes persist visible group replies", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-audit-askback-wake-"));
+		const store = new LocalBotStore(":memory:");
+		const toolResults = new Map<string, { ok: boolean; text: string }>();
+		const chiefWavePrompts: string[] = [];
+		let chiefSidecar: FakeSidecar | null = null;
+		const chiefHold = Promise.withResolvers<void>();
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			maxRunRetries: 0,
+			autoBootstrapExecutiveRoutines: false,
+			swarmCoalesceMs: 15,
+			createSidecar: spec => {
+				const sidecar = new FakeSidecar(spec, (sc, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String(cmd.message ?? "");
+
+					if (msg.includes("START_ASKBACK_WAKE_TEST")) {
+						chiefSidecar = sc;
+						return chiefHold.promise;
+					}
+
+					if (msg.includes("[Swarm Wave Update")) {
+						chiefWavePrompts.push(msg);
+						queueMicrotask(() => {
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: {
+										role: "assistant",
+										content: [{ type: "text", text: "Group synthesis after ask_back wake." }],
+									},
+								},
+							] as never);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+						return;
+					}
+
+					if (msg.includes("WORKER_NEEDS_CLARIFICATION")) {
+						queueMicrotask(() => {
+							sc.emitHostToolCall({
+								type: "host_tool_call",
+								id: "w-ask-back",
+								toolCallId: "w-ask-back",
+								toolName: "ask_back",
+								arguments: { question: "Deploy to staging or prod?" },
+							});
+						});
+					}
+				});
+
+				const origSend = sidecar.sendSideChannel.bind(sidecar);
+				sidecar.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type !== "host_tool_result" || !rec.id) return;
+					const text = rec.result?.content?.map(c => c.text ?? "").join("") ?? "";
+					toolResults.set(rec.id, { ok: !rec.isError, text });
+					if (rec.id === "w-ask-back") {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: {
+										role: "assistant",
+										content: [{ type: "text", text: `Worker finished with: ${text}` }],
+									},
+								},
+							] as never);
+							sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+						});
+					}
+				};
+				return sidecar;
+			},
+			emit: () => {},
+		});
+
+		cleanups.push(async () => {
+			chiefHold.resolve();
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		runtime.createBot({ name: "DeployWorker", parentBotId: chief.id });
+		const group = runtime.createGroup({
+			name: "Release Room",
+			memberIds: [chief.id],
+			adminBotId: chief.id,
+			kind: "persistent",
+			mode: "admin",
+		});
+
+		const callTool = async (sc: FakeSidecar, id: string, toolName: string, args: Record<string, unknown>) => {
+			sc.emitHostToolCall({ type: "host_tool_call", id, toolCallId: id, toolName, arguments: args });
+			await vi.waitFor(() => expect(toolResults.has(id)).toBe(true), { timeout: 10_000 });
+			return toolResults.get(id)!;
+		};
+
+		// Trigger Chief inside the group
+		await runtime.sendGroupMessage(group.id, "START_ASKBACK_WAKE_TEST");
+		await vi.waitFor(() => expect(chiefSidecar).not.toBeNull());
+		const sc = chiefSidecar!;
+
+		// Dispatch worker with on_complete='wake', then call wait_work -> gets ask_back ('waiting')
+		const disp = await callTool(sc, "disp-w", "dispatch_work", {
+			to: "DeployWorker",
+			goal: "WORKER_NEEDS_CLARIFICATION",
+			on_complete: "wake",
+		});
+		expect(disp.ok).toBe(true);
+		const ref = (JSON.parse(disp.text) as { workRef: string }).workRef;
+
+		const waitRes = await callTool(sc, "wait-w", "wait_work", { work_refs: [ref] });
+		expect(waitRes.ok).toBe(true);
+		const waitParsed = JSON.parse(waitRes.text) as {
+			results: Array<{ workRef: string; state: string; question?: string }>;
+		};
+		expect(waitParsed.results[0]).toMatchObject({
+			workRef: ref,
+			state: "waiting",
+			question: "Deploy to staging or prod?",
+		});
+
+		// Answer the worker and end Chief's turn WITHOUT calling wait_work again
+		const ansRes = await callTool(sc, "ans-w", "answer_work", { work_ref: ref, answer: "staging" });
+		expect(ansRes.ok).toBe(true);
+
+		sc.emit("events", [
+			{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Answered worker." }] } },
+		] as never);
+		sc.emit("frame", { type: "prompt_result", status: "completed" });
+		chiefHold.resolve();
+
+		// Worker completes -> Swarm wave wake MUST still fire (not poisoned by wait_work ask_back!)
+		// AND Chief's plain text final reply MUST be visibly persisted in Release Room (B-P2-7)!
+		await vi.waitFor(() => expect(chiefWavePrompts.length).toBe(1), { timeout: 10_000 });
+		expect(chiefWavePrompts[0]).toContain("Worker finished with: [Answer for #");
+		await vi.waitFor(
+			() => {
+				const msgs = store.listGroupMessages(group.id, 20);
+				expect(msgs.some(m => m.senderKind === "bot" && m.content === "Group synthesis after ask_back wake.")).toBe(
+					true,
+				);
+			},
+			{ timeout: 10_000 },
+		);
+	});
+
+	it("A-P1-6, A-P1-7, A-P2-9, A-P2-10: stop_bot/takeover cancel pending swarm wakes, takeover protects ephemeral bots from auto-retire & reclaim, deleteBot reparents grandchildren, and migration export keeps hierarchy", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-audit-stop-takeover-retire-"));
+		const store = new LocalBotStore(":memory:");
+		const toolResults = new Map<string, { ok: boolean; text: string }>();
+		let coderWaveWakes = 0;
+		let chiefSidecar: FakeSidecar | null = null;
+		const chiefHold = Promise.withResolvers<void>();
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			maxRunRetries: 0,
+			autoBootstrapExecutiveRoutines: false,
+			maxTotalBots: 4,
+			swarmCoalesceMs: 120,
+			ephemeralRetireGraceMs: 80,
+			createSidecar: spec => {
+				const sidecar = new FakeSidecar(spec, (sc, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String(cmd.message ?? "");
+					if (msg.includes("CHIEF_CONTROL_TURN")) {
+						chiefSidecar = sc;
+						return chiefHold.promise;
+					}
+					if (msg.includes("CODER_FANOUT_WAKE")) {
+						queueMicrotask(() => {
+							sc.emitHostToolCall({
+								type: "host_tool_call",
+								id: `cf-${cmd.id}`,
+								toolCallId: `cf-${cmd.id}`,
+								toolName: "swarm_fanout",
+								arguments: {
+									on_complete: "wake_each",
+									auto_retire: false,
+									tasks: [{ to: "WorkerBot", goal: "FAST_WAKE_JOB" }],
+								},
+							});
+						});
+						return;
+					}
+					if (msg.includes("[Swarm Wave Update")) {
+						coderWaveWakes += 1;
+					}
+					queueMicrotask(() => {
+						sc.emit("events", [
+							{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } },
+						] as never);
+						sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+					});
+				});
+
+				const origSend = sidecar.sendSideChannel.bind(sidecar);
+				sidecar.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type !== "host_tool_result" || !rec.id) return;
+					const text = rec.result?.content?.map(c => c.text ?? "").join("") ?? "";
+					toolResults.set(rec.id, { ok: !rec.isError, text });
+					if (rec.id.startsWith("cf-")) {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "fanned out" }] },
+								},
+							] as never);
+							sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+						});
+					}
+				};
+				return sidecar;
+			},
+			emit: () => {},
+		});
+
+		cleanups.push(async () => {
+			chiefHold.resolve();
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		const coder = runtime.createBot({ name: "Coder", parentBotId: chief.id });
+		const workerBot = runtime.createBot({ name: "WorkerBot", parentBotId: coder.id });
+
+		const callTool = async (sc: FakeSidecar, id: string, toolName: string, args: Record<string, unknown>) => {
+			sc.emitHostToolCall({ type: "host_tool_call", id, toolCallId: id, toolName, arguments: args });
+			await vi.waitFor(() => expect(toolResults.has(id)).toBe(true), { timeout: 10_000 });
+			return toolResults.get(id)!;
+		};
+
+		// Hold Chief open so Chief can invoke stop_bot
+		const chiefRun = await runtime.sendMessage(chief.id, "CHIEF_CONTROL_TURN");
+		await vi.waitFor(() => expect(chiefSidecar).not.toBeNull());
+		const csc = chiefSidecar!;
+
+		// 1. Coder dispatches WorkerBot (on_complete="wake_each"); WorkerBot finishes and arms 120ms wake timer;
+		//    Chief calls stop_bot("Coder") before 120ms -> Coder MUST NOT resurrect!
+		const r1 = await runtime.sendMessage(coder.id, "CODER_FANOUT_WAKE_1");
+		await vi.waitFor(() => expect(store.getRun(r1.id)?.state).toBe("succeeded"));
+		await vi.waitFor(() =>
+			expect(store.listDelegations(10).some(d => d.toBotId === workerBot.id && d.state === "done")).toBe(true),
+		);
+		const stopRes = await callTool(csc, "stop-coder", "stop_bot", { bot: "Coder" });
+		expect(stopRes.ok).toBe(true);
+		await new Promise(resolve => setTimeout(resolve, 200));
+		expect(coderWaveWakes).toBe(0);
+
+		// 2. Pending wake timer cancelled by takeover() -> even after immediate release(), Coder MUST NOT resurrect!
+		const r2 = await runtime.sendMessage(coder.id, "CODER_FANOUT_WAKE_2");
+		await vi.waitFor(() => expect(store.getRun(r2.id)?.state).toBe("succeeded"));
+		await vi.waitFor(() =>
+			expect(
+				store.listDelegations(10).filter(d => d.toBotId === workerBot.id && d.state === "done").length,
+			).toBeGreaterThanOrEqual(2),
+		);
+		runtime.takeover(coder.id);
+		runtime.release(coder.id);
+		await new Promise(resolve => setTimeout(resolve, 200));
+		expect(coderWaveWakes).toBe(0);
+
+		// 3. Ephemeral worker under takeover MUST be protected from auto-retire AND from #ensureBotCapacity reclaim
+		const ephTakeover = runtime.createBot({ name: "EphInspect", parentBotId: chief.id, ephemeral: true });
+		// Total bots now = 4 (chief, coder, workerBot, ephTakeover) == maxTotalBots (4)
+		runtime.takeover(ephTakeover.id);
+		await new Promise(resolve => setTimeout(resolve, 140));
+		expect(store.getBot(ephTakeover.id)).not.toBeNull();
+
+		// Attempting to create 1 more bot at maxTotalBots=4 MUST fail rather than reclaiming ephTakeover!
+		const createAtCap = await callTool(csc, "create-at-cap", "create_bot", {
+			name: "OverflowBot",
+			instructions: "Should fail because only ephemeral bot is under takeover",
+		});
+		expect(createAtCap.ok).toBe(false);
+		expect(createAtCap.text).toMatch(/bot limit reached/i);
+		expect(store.getBot(ephTakeover.id)).not.toBeNull();
+		runtime.release(ephTakeover.id);
+
+		// 4. Grandchild reparenting on deleteBot + migration export parentBotId/ephemeral preservation
+		const grandChild = runtime.createBot({ name: "GrandChild", parentBotId: ephTakeover.id, ephemeral: true });
+		const bundleBefore = await buildLocalMigrationBundle(store, b => b.workDir ?? path.join(rootDir, "work", b.id), {
+			includeWorkspaces: false,
+			includeAgentSeed: false,
+		});
+		const exportedGrand = bundleBefore.bots.find(b => b.sourceBotId === grandChild.id);
+		expect(exportedGrand?.parentBotId).toBe(ephTakeover.id);
+		expect(exportedGrand?.ephemeral).toBe(true);
+
+		await runtime.deleteBot(ephTakeover.id);
+		// Deleting intermediate parent ephTakeover MUST reparent GrandChild to Chief (NOT null!)
+		expect(store.getBot(grandChild.id)?.parentBotId).toBe(chief.id);
+
+		csc.emit("events", [
+			{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done" }] } },
+		] as never);
+		csc.emit("frame", { type: "prompt_result", status: "completed" });
+		chiefHold.resolve();
+		await vi.waitFor(() => expect(store.getRun(chiefRun.id)?.state).toBe("succeeded"));
+	});
+
+	it("A-P1-4 & A-P1-5: #rootDelegationCounts persists across sequential swarm waves and swarm_fanout reports partial failures cleanly", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-audit-root-budget-partial-"));
+		const store = new LocalBotStore(":memory:");
+		const toolResults = new Map<string, { ok: boolean; text: string }>();
+		let waveIndex = 0;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			maxRunRetries: 0,
+			autoBootstrapExecutiveRoutines: false,
+			swarmCoalesceMs: 10,
+			createSidecar: spec => {
+				const sidecar = new FakeSidecar(spec, (sc, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String(cmd.message ?? "");
+
+					// Wave 1..5 fan out 12 tasks each (=60 total), Wave 6 requests 5 (=65 > 64) -> MUST hit budget cap!
+					if (msg.includes("START_WAVE_BUDGET") || msg.includes("[Swarm Wave Complete")) {
+						waveIndex += 1;
+						const currentWave = waveIndex;
+						const count = currentWave <= 5 ? 12 : 5;
+						queueMicrotask(() => {
+							sc.emitHostToolCall({
+								type: "host_tool_call",
+								id: `wave-${currentWave}`,
+								toolCallId: `wave-${currentWave}`,
+								toolName: "swarm_fanout",
+								arguments: {
+									on_complete: "wake_all",
+									auto_retire: false,
+									tasks: Array.from({ length: count }, (_, i) => ({
+										to: "ReusableWorker",
+										goal: `W${currentWave}_T${i}`,
+									})),
+								},
+							});
+						});
+						return;
+					}
+
+					// Partial failure test: task 0 succeeds, task 1 spawns ephemeral bot with speculativeWorktree=true in non-git dir (fails & rolls back)
+					if (msg.includes("START_PARTIAL_FANOUT")) {
+						queueMicrotask(() => {
+							sc.emitHostToolCall({
+								type: "host_tool_call",
+								id: "partial-fanout",
+								toolCallId: "partial-fanout",
+								toolName: "swarm_fanout",
+								arguments: {
+									on_complete: "silent",
+									auto_retire: true,
+									tasks: [
+										{ name: "ok-eph", goal: "PARTIAL_OK" },
+										{ name: "bad-eph", goal: "PARTIAL_FAIL", speculativeWorktree: true },
+									],
+								},
+							});
+						});
+						return;
+					}
+
+					queueMicrotask(() => {
+						sc.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "worker done" }] },
+							},
+						] as never);
+						sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+					});
+				});
+
+				const origSend = sidecar.sendSideChannel.bind(sidecar);
+				sidecar.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as {
+						type?: string;
+						id?: string;
+						isError?: boolean;
+						result?: { content?: Array<{ text?: string }> };
+					};
+					if (rec.type !== "host_tool_result" || !rec.id) return;
+					const text = rec.result?.content?.map(c => c.text ?? "").join("") ?? "";
+					toolResults.set(rec.id, { ok: !rec.isError, text });
+					if (rec.id.startsWith("wave-") || rec.id === "partial-fanout") {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: `done ${rec.id}` }] },
+								},
+							] as never);
+							sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+						});
+					}
+				};
+				return sidecar;
+			},
+			emit: () => {},
+		});
+
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		runtime.createBot({ name: "ReusableWorker", parentBotId: chief.id });
+
+		// 1. Sequential waves accumulate against the SAME rootKey delegation budget (60/64 -> Wave 6 of 5 rejected!)
+		await runtime.sendMessage(chief.id, "START_WAVE_BUDGET");
+		await vi.waitFor(() => expect(toolResults.has("wave-6")).toBe(true), { timeout: 15_000 });
+		for (let w = 1; w <= 5; w += 1) {
+			expect(toolResults.get(`wave-${w}`)?.ok).toBe(true);
+		}
+		const wave6 = toolResults.get("wave-6")!;
+		expect(wave6.ok).toBe(false);
+		expect(wave6.text).toMatch(/delegation budget exhausted.*60\/64/i);
+
+		// 2. Partial swarm_fanout failure reports `failed` and excludes rolled-back spawned bot from `spawnedBots`
+		const partialRun = await runtime.sendMessage(chief.id, "START_PARTIAL_FANOUT");
+		await vi.waitFor(() => expect(store.getRun(partialRun.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		const partialRes = toolResults.get("partial-fanout")!;
+		expect(partialRes.ok).toBe(true);
+		const parsed = JSON.parse(partialRes.text) as {
+			ok: boolean;
+			spawnedBots: Array<{ id: string; name: string }>;
+			dispatched: Array<{ to: string }>;
+			failed?: Array<{ index: number; name?: string; error: string }>;
+		};
+		expect(parsed.dispatched).toHaveLength(1);
+		expect(parsed.spawnedBots.map(b => b.name)).toEqual(["ok-eph"]);
+		expect(parsed.failed).toHaveLength(1);
+		expect(parsed.failed![0]).toMatchObject({ index: 1, name: "bad-eph" });
+		expect(parsed.failed![0]!.error).toMatch(/speculativeWorktree/i);
+	});
+
+	it("B-P1-3 & B-P2-9: Layer 2 continuation retry on dead/isolated sidecar injects [Original Task Context], recalls memory using original prompt, and preserves primary sidecar", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-audit-layer2-context-"));
+		const store = new LocalBotStore(":memory:");
+		const promptsByBot = new Map<string, string[]>();
+		const sidecarsByCwd = new Map<string, FakeSidecar[]>();
+		let crashAttempt = 0;
+		let isolatedAttempt = 0;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			maxRunRetries: 2,
+			retryBaseDelayMs: 5,
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const sidecar = new FakeSidecar(spec, (sc, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String(cmd.message ?? "");
+					const key = path.basename(spec.cwd);
+					const list = promptsByBot.get(key) ?? [];
+					list.push(msg);
+					promptsByBot.set(key, list);
+
+					// 1. Dead/crashed sidecar mid-run after a tool step
+					if (
+						msg.includes("QUANTUM_ZEBRA_RECOVERY") ||
+						(crashAttempt === 1 && msg.includes("[System Auto-Resume]"))
+					) {
+						crashAttempt += 1;
+						const attemptNow = crashAttempt;
+						queueMicrotask(() => {
+							if (attemptNow === 1) {
+								sc.emit("events", [
+									{
+										type: "tool_execution_start",
+										toolCallId: "tc-dead-1",
+										toolName: "read",
+										args: { path: "notes.md" },
+									},
+									{
+										type: "tool_execution_end",
+										toolCallId: "tc-dead-1",
+										toolName: "read",
+										result: { content: [{ type: "text", text: "ok" }] },
+										isError: false,
+									},
+								] as never);
+								sc.status = "exited";
+								sc.emit("status", { status: "exited", message: "Sidecar exited (exit code 1)" });
+								return;
+							}
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "Recovered with context" }] },
+								},
+							] as never);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+						return;
+					}
+
+					// 2. Isolated sidecar (trustZoneOverride="quarantined") failing mid-run after a tool step
+					if (
+						msg.includes("ISOLATED_WORKER_TASK") ||
+						(isolatedAttempt === 1 && msg.includes("[System Auto-Resume]"))
+					) {
+						isolatedAttempt += 1;
+						const attemptNow = isolatedAttempt;
+						queueMicrotask(() => {
+							if (attemptNow === 1) {
+								sc.emit("events", [
+									{
+										type: "tool_execution_start",
+										toolCallId: "tc-iso-1",
+										toolName: "read",
+										args: { path: "data.txt" },
+									},
+									{
+										type: "tool_execution_end",
+										toolCallId: "tc-iso-1",
+										toolName: "read",
+										result: { content: [{ type: "text", text: "partial" }] },
+										isError: false,
+									},
+								] as never);
+								sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "aborted" });
+								return;
+							}
+							sc.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "Isolated resumed ok" }] },
+								},
+							] as never);
+							sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+						return;
+					}
+
+					// Chief dispatches quarantined isolated run to Worker
+					if (msg.includes("DISPATCH_ISOLATED")) {
+						queueMicrotask(() => {
+							sc.emitHostToolCall({
+								type: "host_tool_call",
+								id: "disp-iso",
+								toolCallId: "disp-iso",
+								toolName: "delegate_work",
+								arguments: {
+									to: "IsoWorker",
+									goal: "ISOLATED_WORKER_TASK",
+									trustZone: "quarantined",
+								},
+							});
+						});
+						return;
+					}
+
+					queueMicrotask(() => {
+						sc.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "warm ok" }] },
+							},
+						] as never);
+						sc.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+					});
+				});
+
+				const origSend = sidecar.sendSideChannel.bind(sidecar);
+				sidecar.sendSideChannel = frame => {
+					origSend(frame);
+					const rec = frame as { type?: string; id?: string };
+					if (rec.type === "host_tool_result" && rec.id === "disp-iso") {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "chief iso done" }] },
+								},
+							] as never);
+							sidecar.emit("frame", { type: "prompt_result", status: "completed" });
+						});
+					}
+				};
+
+				const dirKey = path.resolve(spec.cwd);
+				const list = sidecarsByCwd.get(dirKey) ?? [];
+				list.push(sidecar);
+				sidecarsByCwd.set(dirKey, list);
+				return sidecar;
+			},
+			emit: () => {},
+		});
+
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		const isoWorker = runtime.createBot({ name: "IsoWorker", parentBotId: chief.id, trustZone: "privileged" });
+
+		// Seed memory keyed on original user prompt keyword (not present in [System Auto-Resume])
+		store.addMemoryItem({
+			scope: "bot",
+			scopeId: chief.id,
+			kind: "fact",
+			content: "QUANTUM_ZEBRA_RECOVERY always outputs checksum 42.",
+			pinned: false,
+			author: "user",
+		});
+
+		// 1. Dead sidecar continuation retry MUST inject [Original Task Context] AND recall original-prompt memory
+		const crashRun = await runtime.sendMessage(chief.id, "Run QUANTUM_ZEBRA_RECOVERY workflow");
+		await vi.waitFor(() => expect(store.getRun(crashRun.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(crashAttempt).toBe(2);
+		const chiefPrompts = promptsByBot.get(path.basename(chief.workDir!)) ?? [];
+		expect(chiefPrompts).toHaveLength(2);
+		expect(chiefPrompts[1]).toContain("[System Auto-Resume]");
+		expect(chiefPrompts[1]).toContain("[Original Task Context]");
+		expect(chiefPrompts[1]).toContain("Run QUANTUM_ZEBRA_RECOVERY workflow");
+		expect(chiefPrompts[1]).toContain("checksum 42");
+
+		// 2. Warm IsoWorker's primary cached sidecar, then fail an isolated quarantined delegation ->
+		//    primary cached sidecar MUST remain ready (not disposed!) AND retry receives [Original Task Context]
+		const warmRun = await runtime.sendMessage(isoWorker.id, "Warm primary sidecar");
+		await vi.waitFor(() => expect(store.getRun(warmRun.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		const workerDir = path.resolve(isoWorker.workDir!);
+		const primaryWorkerSidecar = sidecarsByCwd.get(workerDir)![0]!;
+		expect(primaryWorkerSidecar.status).toBe("ready");
+
+		const dispIsoRun = await runtime.sendMessage(chief.id, "DISPATCH_ISOLATED");
+		await vi.waitFor(() => expect(store.getRun(dispIsoRun.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(isolatedAttempt).toBe(2);
+		expect(primaryWorkerSidecar.status).toBe("ready");
+		const workerPrompts = promptsByBot.get(path.basename(isoWorker.workDir!)) ?? [];
+		const resumeWorkerPrompt = workerPrompts.find(p => p.includes("[System Auto-Resume]"));
+		expect(resumeWorkerPrompt).toBeDefined();
+		expect(resumeWorkerPrompt).toContain("[Original Task Context]");
+		expect(resumeWorkerPrompt).toContain("ISOLATED_WORKER_TASK");
+	});
+
+	it("full-auto bypasses CaMeL taint popups for tainted bot_routine/group/SOUL/bash while keeping quarantined blocked, and mid-run updateBot switches model on heal retry", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-fullauto-camel-"));
+		const store = new LocalBotStore(path.join(rootDir, "bots.sqlite"));
+		const events: Array<{ type: string }> = [];
+		const hostResults = new Map<string, { ok: boolean; text: string }>();
+		const uiResponses = new Map<string, string>();
+		const spawnedModels: Array<string | undefined> = [];
+		const setModelCalls: Array<{ provider: string; modelId: string }> = [];
+		let healAttempt = 0;
+
+		const waitForHostResult = async (sidecar: FakeSidecar, id: string) => {
+			await vi.waitFor(() => {
+				const frame = sidecar.sideChannels.find(
+					f =>
+						typeof f === "object" &&
+						f !== null &&
+						(f as Record<string, unknown>).type === "host_tool_result" &&
+						(f as Record<string, unknown>).id === id,
+				) as { isError?: boolean; result?: { content?: Array<{ text?: string }> } } | undefined;
+				expect(frame).toBeTruthy();
+				hostResults.set(id, {
+					ok: !frame?.isError,
+					text: frame?.result?.content?.map(c => c.text ?? "").join("") ?? "",
+				});
+			});
+		};
+		const waitForUiResponse = async (sidecar: FakeSidecar, id: string) => {
+			await vi.waitFor(() => {
+				const frame = sidecar.sideChannels.find(
+					f =>
+						typeof f === "object" &&
+						f !== null &&
+						(f as Record<string, unknown>).type === "extension_ui_response" &&
+						(f as Record<string, unknown>).id === id,
+				) as { value?: unknown } | undefined;
+				expect(frame).toBeTruthy();
+				uiResponses.set(id, String(frame?.value ?? ""));
+			});
+		};
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			retryBaseDelayMs: 5,
+			maxRunRetries: 1,
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const modelIdx = spec.flags?.indexOf("--model") ?? -1;
+				spawnedModels.push(modelIdx >= 0 ? spec.flags?.[modelIdx + 1] : undefined);
+				return new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type === "set_model") {
+						setModelCalls.push({
+							provider: String((cmd as { provider?: string }).provider ?? ""),
+							modelId: String((cmd as { modelId?: string }).modelId ?? ""),
+						});
+						return;
+					}
+					if (cmd.type !== "prompt") return;
+					const msg = typeof cmd.message === "string" ? cmd.message : "";
+					if (msg.includes("TEST_LOCAL_MID_RUN_SWITCH")) {
+						healAttempt += 1;
+						if (healAttempt === 1) {
+							runtime.updateBot(chief.id, { model: "infron/deepseek/deepseek-v4.1-flash-1214" });
+							sidecar.emit("frame", {
+								type: "prompt_result",
+								id: cmd.id,
+								status: "failed",
+								error: {
+									message: "connection lost after 3.1s, 0.2MB request body, no response received (ECONNRESET)",
+									retryable: true,
+								},
+								sessionSettled: true,
+							});
+							return;
+						}
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "local healed on new model" }] },
+							},
+						]);
+						sidecar.emit("frame", {
+							type: "prompt_result",
+							id: cmd.id,
+							status: "completed",
+							sessionSettled: true,
+						});
+						return;
+					}
+					if (msg.includes("TEST_LOCAL_FULLAUTO_TAINTED")) {
+						// Acquire external_untrusted taint via web_search
+						sidecar.emit("events", [
+							{ type: "tool_execution_start", toolName: "web_search", toolCallId: "ws-local-1", args: {} },
+							{
+								type: "tool_execution_end",
+								toolName: "web_search",
+								toolCallId: "ws-local-1",
+								isError: false,
+								result: "untrusted web result",
+							},
+						]);
+						sidecar.emit("hostToolCall", {
+							id: "l-fa-routine",
+							toolName: "bot_routine",
+							arguments: {
+								action: "create",
+								name: "local-earning-loop",
+								target_group_id: group.id,
+								schedule_type: "interval",
+								every_minutes: 30,
+								instructions: "Check earnings",
+							},
+						});
+						await waitForHostResult(sidecar, "l-fa-routine");
+						sidecar.emit("hostToolCall", {
+							id: "l-fa-group",
+							toolName: "post_to_group",
+							arguments: { group: group.id, content: "Local full-auto tainted post" },
+						});
+						await waitForHostResult(sidecar, "l-fa-group");
+						sidecar.emit("hostToolCall", {
+							id: "l-fa-soul",
+							toolName: "brain_write",
+							arguments: { path: "SOUL.md", content: "# Evolved locally under full-auto\n" },
+						});
+						await waitForHostResult(sidecar, "l-fa-soul");
+						sidecar.emit("extensionUi", {
+							id: "l-fa-bash",
+							method: "select",
+							title: "Allow tool: bash\ngit push origin main",
+							options: ["Approve", "Deny"],
+						});
+						await waitForUiResponse(sidecar, "l-fa-bash");
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "local full-auto ok" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("TEST_LOCAL_QUARANTINED")) {
+						sidecar.emit("extensionUi", {
+							id: "l-q-bash",
+							method: "select",
+							title: "Allow tool: bash\ngit push origin main",
+							options: ["Approve", "Deny"],
+						});
+						await waitForUiResponse(sidecar, "l-q-bash");
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "q done" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+				});
+			},
+			emit: ev => events.push(ev),
+		});
+
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		runtime.updateBot(chief.id, { approvalMode: "full-auto", model: "stepfun-plan/deepseek-v4.1-flash" });
+		const quarantined = runtime.createBot({
+			name: "LocalQuarantined",
+			parentBotId: chief.id,
+			approvalMode: "full-auto",
+			trustZone: "quarantined",
+		});
+		const group = runtime.createGroup({ name: "LocalWarRoom", memberIds: [chief.id] });
+
+		// 1. User-owned tainted full-auto Chief: ZERO approval popups, ZERO deferred inbox items, all 4 actions succeed!
+		const run1 = await runtime.sendMessage(chief.id, "TEST_LOCAL_FULLAUTO_TAINTED");
+		await vi.waitFor(() => expect(store.getRun(run1.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(hostResults.get("l-fa-routine")?.ok).toBe(true);
+		expect(hostResults.get("l-fa-group")?.ok).toBe(true);
+		expect(hostResults.get("l-fa-soul")?.ok).toBe(true);
+		expect(uiResponses.get("l-fa-bash")).toBe("Approve");
+		expect(store.listRoutines(chief.id).some(r => r.name === "local-earning-loop")).toBe(true);
+		expect(events.filter(e => e.type === "approval.requested")).toHaveLength(0);
+		expect(store.listDeferredApprovals({ status: "pending" })).toHaveLength(0);
+
+		// 2. Quarantined bot even with approvalMode="full-auto" MUST still be blocked!
+		const runQ = await runtime.sendMessage(quarantined.id, "TEST_LOCAL_QUARANTINED");
+		await vi.waitFor(() => expect(store.getRun(runQ.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(uiResponses.get("l-q-bash")).toBe("Deny");
+
+		// 3. Mid-run model switch during Tier 1 Auto-Heal uses NEW model on attempt #2!
+		setModelCalls.length = 0;
+		const runHeal = await runtime.sendMessage(chief.id, "TEST_LOCAL_MID_RUN_SWITCH");
+		await vi.waitFor(() => expect(store.getRun(runHeal.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(healAttempt).toBe(2);
+		expect(
+			spawnedModels.includes("infron/deepseek/deepseek-v4.1-flash-1214") ||
+				setModelCalls.some(c => c.provider === "infron" && c.modelId === "deepseek/deepseek-v4.1-flash-1214"),
+		).toBe(true);
+		expect(setModelCalls.some(c => c.provider === "stepfun-plan")).toBe(false);
 	});
 });

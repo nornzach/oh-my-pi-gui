@@ -630,7 +630,8 @@ describe("BotRosterSidebar", () => {
 			expect(overlay).not.toBeNull();
 			const arcGroup = overlay?.querySelector('[data-call-link-id="call-1"]');
 			expect(arcGroup?.getAttribute("data-cross-machine")).toBe("true");
-			expect(arcGroup?.querySelectorAll("path").length).toBe(3);
+			expect(arcGroup?.querySelectorAll("path").length).toBe(2);
+			expect(overlay?.querySelectorAll("[data-bus-trunk]").length).toBe(1);
 		} finally {
 			proto.getBoundingClientRect = origRect;
 		}
@@ -852,5 +853,816 @@ describe("BotRosterSidebar", () => {
 		} finally {
 			Object.defineProperty(window, "omp", { configurable: true, value: prevOmp });
 		}
+	});
+
+	it("renders live animations, WorkingDots, failed error subtitle, war-room pulse, and intra-host delegation arc on inactive Remote Host B while viewing Remote Host A", async () => {
+		const hostAChief = makeBot({ id: "a-chief", name: "HostAChief", isMain: true });
+		const hostBChief = makeBot({ id: "b-chief", name: "HostBChief", isMain: true, role: "Lead" });
+		const hostBWorker = makeBot({ id: "b-worker", name: "HostBWorker", role: "Coder" });
+		const hostBFailed = makeBot({ id: "b-failed", name: "HostBFailed", role: "QA" });
+		const hostBWaiting = makeBot({ id: "b-waiting", name: "HostBWaiting", role: "Ops" });
+		const hostBGroup = makeGroup({
+			id: "b-war-room",
+			name: "HostB War Room",
+			memberIds: [hostBChief.id, hostBWorker.id],
+		});
+		const now = Date.now();
+		const loadAllHostRosters = vi.fn(async () => {});
+
+		useBotHostStore.setState({
+			...initialBotState,
+			hostMode: "remote",
+			connection: { baseUrl: "http://100.90.1.10:18780", token: "tok-a" },
+			connectionState: "connected",
+			connected: true,
+			bots: [hostAChief],
+			groups: [],
+			savedRemoteHosts: [
+				{
+					id: "host-a",
+					name: "Remote Host A",
+					baseUrl: "http://100.90.1.10:18780",
+					lastConnectedAt: now,
+				},
+				{
+					id: "host-b",
+					name: "Remote Host B",
+					baseUrl: "http://100.90.1.20:18780",
+					lastConnectedAt: now - 1000,
+				},
+			],
+			hostRostersByKey: {
+				"remote:host-b": {
+					hostKey: "remote:host-b",
+					status: "online",
+					latencyMs: 18,
+					appVersion: "1.11.0",
+					gitCommit: null,
+					hostVersion: "2",
+					backend: "native",
+					capabilities: [],
+					canSelfUpgrade: true,
+					bots: [hostBChief, hostBWorker, hostBFailed, hostBWaiting],
+					groups: [hostBGroup],
+					runs: [
+						makeRun({ id: "run-b-work", botId: hostBWorker.id, state: "running", createdAt: now - 500 }),
+						makeRun({
+							id: "run-b-fail",
+							botId: hostBFailed.id,
+							state: "failed",
+							error: "Bot run aborted",
+							createdAt: now - 400,
+							endedAt: now - 300,
+						}),
+						makeRun({
+							id: "run-b-silent",
+							botId: hostBChief.id,
+							routineId: "track:heartbeat",
+							trigger: "routine",
+							state: "running",
+							createdAt: now - 200,
+						}),
+					],
+					delegations: [
+						{
+							id: "del-live",
+							workRef: "w-1",
+							fromBotId: hostBChief.id,
+							toBotId: hostBWorker.id,
+							goal: "Patch billing worker",
+							state: "running",
+							result: null,
+							createdAt: now - 450,
+							updatedAt: now - 450,
+						},
+						{
+							id: "del-silent",
+							workRef: "w-2",
+							fromBotId: hostBChief.id,
+							toBotId: hostBWaiting.id,
+							fromRunId: "run-b-silent",
+							goal: "Silent background check",
+							state: "running",
+							result: null,
+							createdAt: now - 150,
+							updatedAt: now - 150,
+						},
+					],
+					approvals: [
+						{
+							id: "app-b-1",
+							botId: hostBWaiting.id,
+							runId: "run-b-wait",
+							title: "Run production deploy",
+							body: "Confirm deploy",
+							options: ["Approve", "Deny"],
+							state: "pending",
+							createdAt: now - 100,
+							resolvedAt: null,
+						},
+					],
+					groupSessions: [
+						{
+							id: "gs-b-1",
+							groupId: hostBGroup.id,
+							groupName: hostBGroup.name,
+							initiatedByBotId: hostBChief.id,
+							originRunId: null,
+							topic: "Incident triage",
+							status: "running",
+							currentRound: 2,
+							maxRounds: 4,
+							participantIds: [hostBChief.id, hostBWorker.id],
+							activeSpeakerIds: [hostBWorker.id],
+							passedByRound: {},
+							conclusionSummary: null,
+							humanIntervened: false,
+							startedAt: now - 500,
+							endedAt: null,
+						},
+					],
+					targetSummaries: {
+						[`bot:${hostBWaiting.id}`]: {
+							lastMessageAt: now - 120_000,
+							lastPreview: "Waiting for deploy approval",
+							unreadCount: 0,
+							lastReadAt: null,
+						},
+					},
+					pendingAttentionCount: 1,
+					resolvedBaseUrl: "http://100.90.1.20:18780",
+					loadedAt: now,
+					error: null,
+				},
+			},
+			loadAllHostRosters,
+		});
+
+		const proto = Element.prototype as { getBoundingClientRect: () => DOMRect };
+		const origRect = proto.getBoundingClientRect;
+		proto.getBoundingClientRect = function mockRect(this: Element): DOMRect {
+			const anchor = this.getAttribute?.("data-bot-anchor");
+			const offsets: Record<string, number> = {
+				"remote:host-a:a-chief": 40,
+				"remote:host-b:b-chief": 120,
+				"remote:host-b:b-worker": 170,
+				"remote:host-b:b-failed": 220,
+				"remote:host-b:b-waiting": 270,
+			};
+			if (anchor && anchor in offsets) {
+				const top = offsets[anchor]!;
+				return {
+					top,
+					bottom: top + 36,
+					left: 10,
+					right: 240,
+					width: 230,
+					height: 36,
+					x: 10,
+					y: top,
+					toJSON: () => ({}),
+				};
+			}
+			return { top: 0, bottom: 400, left: 0, right: 260, width: 260, height: 400, x: 0, y: 0, toJSON: () => ({}) };
+		};
+
+		try {
+			await mount(
+				<BotRosterSidebar onOpenCreateBot={vi.fn()} onOpenCreateGroup={vi.fn()} onOpenSettings={vi.fn()} />,
+			);
+
+			// 1. Running bot on inactive Host B renders animated BotAvatar (still={false} -> <span>, not <div role="img">), WorkingDots, and Thinking…
+			const workerRow = document.querySelector<HTMLElement>('[data-bot-anchor="remote:host-b:b-worker"]');
+			expect(workerRow).not.toBeNull();
+			const workerAvatar = workerRow?.querySelector<HTMLElement>("[data-bot-avatar]");
+			expect(workerAvatar?.getAttribute("data-bot-avatar-state")).toBe("working");
+			expect(workerAvatar?.tagName.toLowerCase()).toBe("span");
+			expect(workerRow?.querySelectorAll(".omp-bot-dot").length).toBe(3);
+			expect(workerRow?.textContent).toContain("Thinking…");
+
+			// 2. Silent background run on Host B Chief must NOT show Thinking… and keeps still avatar.
+			const chiefRow = document.querySelector<HTMLElement>('[data-bot-anchor="remote:host-b:b-chief"]');
+			expect(chiefRow?.textContent).not.toContain("Thinking…");
+			expect(chiefRow?.querySelector("[data-bot-avatar]")?.getAttribute("data-bot-avatar-state")).toBe("idle");
+
+			// 3. Failed bot on inactive Host B renders its red error subtitle and error avatar state.
+			const failedRow = document.querySelector<HTMLElement>('[data-bot-anchor="remote:host-b:b-failed"]');
+			expect(failedRow?.textContent).toContain("Bot run aborted");
+			expect(failedRow?.querySelector("[data-bot-avatar]")?.getAttribute("data-bot-avatar-state")).toBe("error");
+
+			// 4. Waiting bot on inactive Host B shows message preview + pending approval badge + waiting avatar state.
+			const waitingRow = document.querySelector<HTMLElement>('[data-bot-anchor="remote:host-b:b-waiting"]');
+			expect(waitingRow?.textContent).toContain("Waiting for deploy approval");
+			expect(waitingRow?.querySelector("[data-bot-avatar]")?.getAttribute("data-bot-avatar-state")).toBe("waiting");
+
+			// 5. Active group war room on inactive Host B renders live war-room pulse indicator.
+			const groupRow = document.querySelector<HTMLElement>('[data-group-anchor="remote:host-b:b-war-room"]');
+			expect(groupRow?.querySelector('[data-group-live-pulse="b-war-room"]')).not.toBeNull();
+
+			// 6. Live intra-host delegation pulse arc renders in BotCallPulseOverlay for Host B (and ignores silent delegation).
+			const overlay = document.querySelector("[data-bot-call-pulse-overlay]");
+			expect(overlay?.querySelector('[data-call-link-id="delegation:remote:host-b:del-live"]')).not.toBeNull();
+			expect(overlay?.querySelector('[data-call-link-id="delegation:remote:host-b:del-silent"]')).toBeNull();
+
+			// 7. Collapsed sidebar machine pill for Host B reflects live error/attention status.
+			const collapseBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Collapse roster"]');
+			await click(collapseBtn);
+			const hostBPill = document.querySelector<HTMLButtonElement>('[data-collapsed-host="remote:host-b"]');
+			expect(hostBPill?.querySelector('[data-collapsed-host-activity="error"]')).not.toBeNull();
+		} finally {
+			proto.getBoundingClientRect = origRect;
+		}
+	});
+
+	it("renders fractal sub-bot trees with depth cap, ephemeral swarm badges, and simultaneous multi-tier pulse arcs on active and inactive hosts", async () => {
+		const now = Date.now();
+		// Active host (local) bots
+		const localChief = makeBot({ id: "l-chief", name: "Chief", isMain: true, updatedAt: now - 5000 });
+		const localOps = makeBot({ id: "l-ops", name: "ops-lead", role: "Ops", updatedAt: now - 1000 });
+		const localCoder = makeBot({
+			id: "l-rtc-coder",
+			name: "rtc-coder",
+			role: "RTC Engineer",
+			parentBotId: localChief.id,
+			updatedAt: now - 2000,
+		});
+		const localRework1 = makeBot({
+			id: "l-pr-rework-1",
+			name: "pr-rework-1",
+			role: "Swarm worker",
+			parentBotId: localCoder.id,
+			ephemeral: true,
+			updatedAt: now - 100,
+		});
+		const localRework2 = makeBot({
+			id: "l-pr-rework-2",
+			name: "pr-rework-2",
+			role: "Swarm worker",
+			parentBotId: localCoder.id,
+			ephemeral: true,
+			updatedAt: now - 50,
+		});
+		const localLeaf2 = makeBot({
+			id: "l-leaf-2",
+			name: "leaf-depth-2",
+			parentBotId: localRework1.id,
+			ephemeral: true,
+			updatedAt: now - 200,
+		});
+		const localLeaf3 = makeBot({
+			id: "l-leaf-3",
+			name: "leaf-depth-3",
+			parentBotId: localLeaf2.id,
+			ephemeral: true,
+			updatedAt: now - 150,
+		});
+
+		// Inactive host (remote:host-b) bots
+		const bChief = makeBot({ id: "b-chief", name: "Chief", isMain: true, updatedAt: now - 5000 });
+		const bOps = makeBot({ id: "b-ops", name: "b-ops-lead", role: "Ops", updatedAt: now - 1000 });
+		const bCoder = makeBot({
+			id: "b-rtc-coder",
+			name: "rtc-coder",
+			role: "RTC Engineer",
+			parentBotId: bChief.id,
+			updatedAt: now - 2000,
+		});
+		const bRework1 = makeBot({
+			id: "b-pr-rework-1",
+			name: "pr-rework-1",
+			role: "Swarm worker",
+			parentBotId: bCoder.id,
+			ephemeral: true,
+			updatedAt: now - 100,
+		});
+		const bRework2 = makeBot({
+			id: "b-pr-rework-2",
+			name: "pr-rework-2",
+			role: "Swarm worker",
+			parentBotId: bCoder.id,
+			ephemeral: true,
+			updatedAt: now - 50,
+		});
+		const bLeaf2 = makeBot({
+			id: "b-leaf-2",
+			name: "b-leaf-depth-2",
+			parentBotId: bRework1.id,
+			ephemeral: true,
+			updatedAt: now - 200,
+		});
+		const bLeaf3 = makeBot({
+			id: "b-leaf-3",
+			name: "b-leaf-depth-3",
+			parentBotId: bLeaf2.id,
+			ephemeral: true,
+			updatedAt: now - 150,
+		});
+
+		useBotHostStore.setState({
+			...initialBotState,
+			hostMode: "local",
+			connectionState: "connected",
+			connected: true,
+			bots: [localChief, localRework2, localLeaf3, localCoder, localLeaf2, localOps, localRework1],
+			runs: [
+				makeRun({ id: "run-l-coder", botId: localCoder.id, state: "running", createdAt: now - 500 }),
+				makeRun({ id: "run-l-rw1", botId: localRework1.id, state: "running", createdAt: now - 400 }),
+			],
+			delegations: [
+				{
+					id: "del-l-1",
+					workRef: "w-l-1",
+					fromBotId: localChief.id,
+					toBotId: localCoder.id,
+					goal: "Fix PR review comments",
+					state: "running",
+					result: null,
+					createdAt: now - 480,
+					updatedAt: now - 480,
+				},
+				{
+					id: "del-l-2",
+					workRef: "w-l-2",
+					fromBotId: localCoder.id,
+					toBotId: localRework1.id,
+					goal: "Patch test flake",
+					state: "running",
+					result: null,
+					createdAt: now - 380,
+					updatedAt: now - 380,
+				},
+			],
+			savedRemoteHosts: [
+				{
+					id: "host-b",
+					name: "Remote Host B",
+					baseUrl: "http://100.90.1.20:18780",
+					lastConnectedAt: now,
+				},
+			],
+			hostRostersByKey: {
+				"remote:host-b": {
+					hostKey: "remote:host-b",
+					status: "online",
+					latencyMs: 22,
+					appVersion: "1.11.0",
+					gitCommit: null,
+					hostVersion: "2",
+					backend: "native",
+					capabilities: [],
+					canSelfUpgrade: true,
+					bots: [bChief, bRework2, bLeaf3, bCoder, bLeaf2, bOps, bRework1],
+					groups: [],
+					runs: [
+						makeRun({ id: "run-b-coder", botId: bCoder.id, state: "running", createdAt: now - 500 }),
+						makeRun({ id: "run-b-rw1", botId: bRework1.id, state: "running", createdAt: now - 400 }),
+					],
+					delegations: [
+						{
+							id: "del-b-1",
+							workRef: "w-b-1",
+							fromBotId: bChief.id,
+							toBotId: bCoder.id,
+							goal: "Remote RTC rework",
+							state: "running",
+							result: null,
+							createdAt: now - 480,
+							updatedAt: now - 480,
+						},
+						{
+							id: "del-b-2",
+							workRef: "w-b-2",
+							fromBotId: bCoder.id,
+							toBotId: bRework1.id,
+							goal: "Remote shard 1",
+							state: "running",
+							result: null,
+							createdAt: now - 380,
+							updatedAt: now - 380,
+						},
+					],
+					loadedAt: now,
+					error: null,
+				},
+			},
+			loadAllHostRosters: vi.fn(async () => {}),
+		});
+
+		const proto = Element.prototype as { getBoundingClientRect: () => DOMRect };
+		const origRect = proto.getBoundingClientRect;
+		proto.getBoundingClientRect = function mockRect(this: Element): DOMRect {
+			const anchor = this.getAttribute?.("data-bot-anchor");
+			const offsets: Record<string, number> = {
+				"local:l-chief": 40,
+				"local:l-rtc-coder": 90,
+				"local:l-pr-rework-1": 130,
+				"local:l-leaf-2": 170,
+				"local:l-leaf-3": 210,
+				"local:l-pr-rework-2": 250,
+				"local:l-ops": 290,
+				"remote:host-b:b-chief": 360,
+				"remote:host-b:b-rtc-coder": 410,
+				"remote:host-b:b-pr-rework-1": 450,
+				"remote:host-b:b-leaf-2": 490,
+				"remote:host-b:b-leaf-3": 530,
+				"remote:host-b:b-pr-rework-2": 570,
+				"remote:host-b:b-ops": 610,
+			};
+			if (anchor && anchor in offsets) {
+				const top = offsets[anchor]!;
+				return {
+					top,
+					bottom: top + 34,
+					left: 10,
+					right: 240,
+					width: 230,
+					height: 34,
+					x: 10,
+					y: top,
+					toJSON: () => ({}),
+				};
+			}
+			return { top: 0, bottom: 700, left: 0, right: 260, width: 260, height: 700, x: 0, y: 0, toJSON: () => ({}) };
+		};
+
+		try {
+			await mount(
+				<BotRosterSidebar onOpenCreateBot={vi.fn()} onOpenCreateGroup={vi.fn()} onOpenSettings={vi.fn()} />,
+			);
+
+			// 1. Active host: Chief pinned top, rtc-coder (running) ahead of idle ops-lead, and sub-workers nested immediately underneath rtc-coder in DFS order.
+			const localAnchors = [...document.querySelectorAll<HTMLElement>('[data-bot-anchor^="local:"]')].map(el =>
+				el.getAttribute("data-bot-anchor"),
+			);
+			expect(localAnchors).toEqual([
+				"local:l-chief",
+				"local:l-rtc-coder",
+				"local:l-pr-rework-1",
+				"local:l-leaf-2",
+				"local:l-leaf-3",
+				"local:l-pr-rework-2",
+				"local:l-ops",
+			]);
+
+			// Depth attributes on active host: standing bots have no depth, direct sub-workers = 1, depth 2 & 3 both capped at 2.
+			expect(
+				document.querySelector('[data-bot-anchor="local:l-chief"]')?.getAttribute("data-subbot-depth"),
+			).toBeNull();
+			expect(
+				document.querySelector('[data-bot-anchor="local:l-rtc-coder"]')?.getAttribute("data-subbot-depth"),
+			).toBeNull();
+			expect(
+				document.querySelector('[data-bot-anchor="local:l-pr-rework-1"]')?.getAttribute("data-subbot-depth"),
+			).toBe("1");
+			expect(
+				document.querySelector('[data-bot-anchor="local:l-pr-rework-2"]')?.getAttribute("data-subbot-depth"),
+			).toBe("1");
+			expect(document.querySelector('[data-bot-anchor="local:l-leaf-2"]')?.getAttribute("data-subbot-depth")).toBe(
+				"2",
+			);
+			expect(document.querySelector('[data-bot-anchor="local:l-leaf-3"]')?.getAttribute("data-subbot-depth")).toBe(
+				"2",
+			);
+
+			// 2. Inactive host: identical fractal ordering & depth capping.
+			const remoteAnchors = [...document.querySelectorAll<HTMLElement>('[data-bot-anchor^="remote:host-b:"]')].map(
+				el => el.getAttribute("data-bot-anchor"),
+			);
+			expect(remoteAnchors).toEqual([
+				"remote:host-b:b-chief",
+				"remote:host-b:b-rtc-coder",
+				"remote:host-b:b-pr-rework-1",
+				"remote:host-b:b-leaf-2",
+				"remote:host-b:b-leaf-3",
+				"remote:host-b:b-pr-rework-2",
+				"remote:host-b:b-ops",
+			]);
+			expect(
+				document.querySelector('[data-bot-anchor="remote:host-b:b-rtc-coder"]')?.getAttribute("data-subbot-depth"),
+			).toBeNull();
+			expect(
+				document
+					.querySelector('[data-bot-anchor="remote:host-b:b-pr-rework-1"]')
+					?.getAttribute("data-subbot-depth"),
+			).toBe("1");
+			expect(
+				document
+					.querySelector('[data-bot-anchor="remote:host-b:b-pr-rework-2"]')
+					?.getAttribute("data-subbot-depth"),
+			).toBe("1");
+			expect(
+				document.querySelector('[data-bot-anchor="remote:host-b:b-leaf-2"]')?.getAttribute("data-subbot-depth"),
+			).toBe("2");
+			expect(
+				document.querySelector('[data-bot-anchor="remote:host-b:b-leaf-3"]')?.getAttribute("data-subbot-depth"),
+			).toBe("2");
+
+			// 3. Ephemeral Swarm badge renders ONLY for ephemeral: true workers and NOT for standing bots (on BOTH active & inactive hosts).
+			for (const ephemeralId of [
+				"l-pr-rework-1",
+				"l-pr-rework-2",
+				"l-leaf-2",
+				"l-leaf-3",
+				"b-pr-rework-1",
+				"b-pr-rework-2",
+				"b-leaf-2",
+				"b-leaf-3",
+			]) {
+				const badge = document.querySelector(`[data-bot-ephemeral-badge="${ephemeralId}"]`);
+				expect(badge).not.toBeNull();
+				expect(badge?.textContent).toBe("Swarm");
+			}
+			for (const standingId of ["l-chief", "l-rtc-coder", "l-ops", "b-chief", "b-rtc-coder", "b-ops"]) {
+				expect(document.querySelector(`[data-bot-ephemeral-badge="${standingId}"]`)).toBeNull();
+			}
+
+			// 4. Multi-tier delegations (Chief -> rtc-coder AND rtc-coder -> pr-rework-1) BOTH appear simultaneously in BotCallPulseOverlay on BOTH hosts!
+			const overlay = document.querySelector("[data-bot-call-pulse-overlay]");
+			expect(overlay).not.toBeNull();
+			expect(overlay?.querySelector('[data-call-link-id="delegation:del-l-1"]')).not.toBeNull();
+			expect(overlay?.querySelector('[data-call-link-id="delegation:del-l-2"]')).not.toBeNull();
+			expect(overlay?.querySelector('[data-call-link-id="delegation:remote:host-b:del-b-1"]')).not.toBeNull();
+			expect(overlay?.querySelector('[data-call-link-id="delegation:remote:host-b:del-b-2"]')).not.toBeNull();
+
+			// 5. Filtering out the parent promotes matching sub-workers cleanly to top-level (depth 0 / no indent).
+			const searchInput = document.querySelector<HTMLInputElement>("input[data-bot-roster-search]");
+			await typeInto(searchInput, "pr-rework-2");
+			expect(
+				document.querySelector('[data-bot-anchor="local:l-pr-rework-2"]')?.getAttribute("data-subbot-depth"),
+			).toBeNull();
+			expect(
+				document
+					.querySelector('[data-bot-anchor="remote:host-b:b-pr-rework-2"]')
+					?.getAttribute("data-subbot-depth"),
+			).toBeNull();
+		} finally {
+			proto.getBoundingClientRect = origRect;
+		}
+	});
+
+	it("renders cyclic parentBotId references without looping or dropping bots", async () => {
+		const now = Date.now();
+		const chief = makeBot({ id: "c-chief", name: "Chief", isMain: true, updatedAt: now - 300 });
+		const cycleA = makeBot({ id: "cycle-a", name: "CycleA", parentBotId: "cycle-b", updatedAt: now - 100 });
+		const cycleB = makeBot({ id: "cycle-b", name: "CycleB", parentBotId: "cycle-a", updatedAt: now - 200 });
+		const selfCycle = makeBot({
+			id: "cycle-self",
+			name: "SelfCycle",
+			parentBotId: "cycle-self",
+			updatedAt: now - 50,
+		});
+
+		useBotHostStore.setState({
+			...initialBotState,
+			hostMode: "local",
+			connectionState: "connected",
+			connected: true,
+			bots: [chief, cycleA, cycleB, selfCycle],
+		});
+
+		await mount(<BotRosterSidebar onOpenCreateBot={vi.fn()} onOpenCreateGroup={vi.fn()} onOpenSettings={vi.fn()} />);
+
+		const anchors = [...document.querySelectorAll<HTMLElement>('[data-bot-anchor^="local:"]')].map(el =>
+			el.getAttribute("data-bot-anchor"),
+		);
+		expect(anchors).toEqual(["local:c-chief", "local:cycle-self", "local:cycle-a", "local:cycle-b"]);
+	});
+
+	it("hides WorkingDots, live war-room pulses, and SVG delegation arcs on offline inactive hosts, and suppresses dismissed or superseded failed runs (C-P2-1/2)", async () => {
+		const now = Date.now();
+		const activeChief = makeBot({ id: "a-chief", name: "ActiveChief", isMain: true });
+		const offlineChief = makeBot({ id: "off-chief", name: "OfflineChief", isMain: true, role: "Lead" });
+		const offlineWorker = makeBot({
+			id: "off-worker",
+			name: "OfflineWorker",
+			role: "Coder",
+			status: "provisioning",
+		});
+		const dismissedFailBot = makeBot({ id: "off-dismissed", name: "DismissedFailBot", role: "QA" });
+		const supersededFailBot = makeBot({ id: "off-superseded", name: "SupersededFailBot", role: "Ops" });
+		const offlineGroup = makeGroup({
+			id: "off-war-room",
+			name: "Offline War Room",
+			memberIds: [offlineChief.id, offlineWorker.id],
+		});
+
+		useBotHostStore.setState({
+			...initialBotState,
+			hostMode: "remote",
+			connection: { baseUrl: "http://100.90.1.10:18780", token: "tok-a" },
+			connectionState: "connected",
+			connected: true,
+			bots: [activeChief],
+			savedRemoteHosts: [
+				{
+					id: "host-a",
+					name: "Host A",
+					baseUrl: "http://100.90.1.10:18780",
+					lastConnectedAt: now,
+				},
+				{
+					id: "host-off",
+					name: "Offline Host",
+					baseUrl: "http://100.90.1.99:18780",
+					lastConnectedAt: now - 1000,
+				},
+			],
+			hostRostersByKey: {
+				"remote:host-off": {
+					hostKey: "remote:host-off",
+					status: "offline",
+					latencyMs: null,
+					appVersion: "1.11.0",
+					gitCommit: null,
+					hostVersion: "2",
+					backend: "native",
+					capabilities: [],
+					canSelfUpgrade: true,
+					bots: [offlineChief, offlineWorker, dismissedFailBot, supersededFailBot],
+					groups: [offlineGroup],
+					runs: [
+						makeRun({ id: "run-off-live", botId: offlineWorker.id, state: "running", createdAt: now - 500 }),
+						makeRun({
+							id: "run-dismissed",
+							botId: dismissedFailBot.id,
+							state: "failed",
+							error: "Dismissed error should stay hidden",
+							createdAt: now - 400,
+							endedAt: now - 300,
+						}),
+						makeRun({
+							id: "run-superseded",
+							botId: supersededFailBot.id,
+							state: "failed",
+							error: "Superseded error should stay hidden",
+							createdAt: now - 400,
+							endedAt: now - 300,
+						}),
+					],
+					dismissedFailedRunIds: ["run-dismissed"],
+					failedAttention: { [`bot:${dismissedFailBot.id}`]: "run-dismissed" },
+					targetSummaries: {
+						[`bot:${supersededFailBot.id}`]: {
+							lastMessageAt: now - 100,
+							lastPreview: "Recovered cleanly",
+							unreadCount: 0,
+							lastReadAt: null,
+						},
+					},
+					delegations: [
+						{
+							id: "del-off-ghost",
+							workRef: "w-ghost",
+							fromBotId: offlineChief.id,
+							toBotId: offlineWorker.id,
+							goal: "Frozen delegation",
+							state: "running",
+							result: null,
+							createdAt: now - 450,
+							updatedAt: now - 450,
+						},
+					],
+					groupSessions: [
+						{
+							id: "gs-off-live",
+							groupId: offlineGroup.id,
+							groupName: offlineGroup.name,
+							initiatedByBotId: offlineChief.id,
+							originRunId: null,
+							topic: "Frozen room",
+							status: "running",
+							currentRound: 2,
+							maxRounds: 4,
+							participantIds: [offlineChief.id, offlineWorker.id],
+							activeSpeakerIds: [offlineWorker.id],
+							passedByRound: {},
+							conclusionSummary: null,
+							humanIntervened: false,
+							startedAt: now - 500,
+							endedAt: null,
+						},
+					],
+					resolvedBaseUrl: "http://100.90.1.99:18780",
+					loadedAt: now - 60_000,
+					error: "ECONNREFUSED",
+				},
+			},
+			loadAllHostRosters: vi.fn(async () => {}),
+		});
+
+		const proto = Element.prototype as { getBoundingClientRect: () => DOMRect };
+		const origRect = proto.getBoundingClientRect;
+		proto.getBoundingClientRect = function mockRect(this: Element): DOMRect {
+			const anchor = this.getAttribute?.("data-bot-anchor");
+			const offsets: Record<string, number> = {
+				"remote:host-a:a-chief": 40,
+				"remote:host-off:off-chief": 120,
+				"remote:host-off:off-worker": 170,
+				"remote:host-off:off-dismissed": 220,
+				"remote:host-off:off-superseded": 270,
+			};
+			if (anchor && anchor in offsets) {
+				const top = offsets[anchor]!;
+				return {
+					top,
+					bottom: top + 36,
+					left: 10,
+					right: 240,
+					width: 230,
+					height: 36,
+					x: 10,
+					y: top,
+					toJSON: () => ({}),
+				};
+			}
+			return { top: 0, bottom: 400, left: 0, right: 260, width: 260, height: 400, x: 0, y: 0, toJSON: () => ({}) };
+		};
+
+		try {
+			await mount(
+				<BotRosterSidebar onOpenCreateBot={vi.fn()} onOpenCreateGroup={vi.fn()} onOpenSettings={vi.fn()} />,
+			);
+
+			// 1. Offline banner renders, and offline inactive host renders ZERO WorkingDots, ZERO "working" avatar state, ZERO war-room live pulses, and ZERO SVG delegation arcs!
+			expect(document.querySelector('[data-host-offline-banner="remote:host-off"]')).not.toBeNull();
+			const workerRow = document.querySelector<HTMLElement>('[data-bot-anchor="remote:host-off:off-worker"]');
+			expect(workerRow?.querySelectorAll(".omp-bot-dot")).toHaveLength(0);
+			expect(workerRow?.textContent).not.toContain("Thinking…");
+			expect(workerRow?.querySelector("[data-bot-avatar]")?.getAttribute("data-bot-avatar-state")).toBe("idle");
+			expect(document.querySelector('[data-group-live-pulse="off-war-room"]')).toBeNull();
+			expect(document.querySelector('[data-call-link-id="delegation:remote:host-off:del-off-ghost"]')).toBeNull();
+
+			// 2. Dismissed failed run & superseded failed run do NOT resurrect error subtitles or error avatars!
+			const dismissedRow = document.querySelector<HTMLElement>('[data-bot-anchor="remote:host-off:off-dismissed"]');
+			expect(dismissedRow?.textContent).not.toContain("Dismissed error should stay hidden");
+			expect(dismissedRow?.querySelector("[data-bot-avatar]")?.getAttribute("data-bot-avatar-state")).toBe("idle");
+
+			const supersededRow = document.querySelector<HTMLElement>(
+				'[data-bot-anchor="remote:host-off:off-superseded"]',
+			);
+			expect(supersededRow?.textContent).toContain("Recovered cleanly");
+			expect(supersededRow?.textContent).not.toContain("Superseded error should stay hidden");
+			expect(supersededRow?.querySelector("[data-bot-avatar]")?.getAttribute("data-bot-avatar-state")).toBe("idle");
+
+			// 3. Collapsed rail shows neither live working dot nor false error dot for the offline host.
+			await click(document.querySelector<HTMLButtonElement>('button[aria-label="Collapse roster"]'));
+			const offPill = document.querySelector<HTMLButtonElement>('[data-collapsed-host="remote:host-off"]');
+			expect(offPill?.querySelector("[data-collapsed-host-activity]")).toBeNull();
+		} finally {
+			proto.getBoundingClientRect = origRect;
+		}
+	});
+
+	it("calls cancelHostSwitch when clicking back to the active host while another host switch is in flight (C-P1-1)", async () => {
+		const now = Date.now();
+		const hostAChief = makeBot({ id: "a-chief", name: "HostAChief", isMain: true });
+		const hostBChief = makeBot({ id: "b-chief", name: "HostBChief", isMain: true });
+		const cancelHostSwitch = vi.fn(() => {
+			useBotHostStore.setState({ switchingHostId: null, switchingToHostKey: null });
+		});
+
+		useBotHostStore.setState({
+			...initialBotState,
+			hostMode: "remote",
+			connection: { baseUrl: "http://100.90.1.10:18780", token: "tok-a" },
+			connectionState: "connected",
+			connected: true,
+			bots: [hostAChief],
+			switchingHostId: "host-b",
+			switchingToHostKey: "remote:host-b",
+			savedRemoteHosts: [
+				{ id: "host-a", name: "Host A", baseUrl: "http://100.90.1.10:18780", lastConnectedAt: now },
+				{ id: "host-b", name: "Host B", baseUrl: "http://100.90.1.20:18780", lastConnectedAt: now - 1000 },
+			],
+			hostRostersByKey: {
+				"remote:host-b": {
+					hostKey: "remote:host-b",
+					status: "online",
+					latencyMs: 12,
+					appVersion: "1.11.0",
+					gitCommit: null,
+					hostVersion: "2",
+					backend: "native",
+					capabilities: [],
+					canSelfUpgrade: true,
+					bots: [hostBChief],
+					groups: [],
+					loadedAt: now,
+					error: null,
+				},
+			},
+			cancelHostSwitch,
+			loadAllHostRosters: vi.fn(async () => {}),
+		});
+
+		await mount(<BotRosterSidebar onOpenCreateBot={vi.fn()} onOpenCreateGroup={vi.fn()} onOpenSettings={vi.fn()} />);
+
+		// Collapse sidebar and click the active Host A pill while switching to Host B -> cancels pending switch to B!
+		await click(document.querySelector<HTMLButtonElement>('button[aria-label="Collapse roster"]'));
+		const hostAPill = document.querySelector<HTMLButtonElement>('[data-collapsed-host="remote:host-a"]');
+		expect(hostAPill).not.toBeNull();
+		await click(hostAPill);
+		expect(cancelHostSwitch).toHaveBeenCalledTimes(1);
+		expect(useBotHostStore.getState().switchingToHostKey).toBeNull();
 	});
 });

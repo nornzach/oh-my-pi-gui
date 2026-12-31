@@ -12,10 +12,12 @@ import {
 	Network,
 	PanelRightOpen,
 	ShieldAlert,
+	Square,
 	X,
 	XCircle,
 } from "lucide-react";
 import { type FormEvent, type KeyboardEvent, memo, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { partitionApprovalOptions } from "../../../shared/approval-prompt";
 import type { BotApproval, BotDelegation, BotDelegationDisplayMode, BotProfile } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
@@ -24,6 +26,8 @@ import { isImeKeyEvent } from "../../lib/ime";
 import { useBotHostStore } from "../../stores/bot-host";
 import { BotAvatar } from "./avatar/BotAvatar";
 import { formatDelegationSummary } from "./delegation-format";
+
+const EMPTY_DELEGATIONS: BotDelegation[] = [];
 
 function isDelegationLive(state: BotDelegation["state"]): boolean {
 	return state === "running" || state === "queued" || state === "waiting";
@@ -148,6 +152,8 @@ export interface DelegationChainCardProps {
 	approvals: readonly BotApproval[];
 	onResolveApproval?: (approvalId: string, approved: boolean, choice?: string) => void | Promise<void>;
 	onAnswerDelegation?: (workRef: string, answer: string) => void | { ok: boolean; error?: string } | Promise<unknown>;
+	onCancelDelegation?: (workRef: string) => void | Promise<unknown>;
+	onCancelDelegations?: (workRefs: string[]) => void | Promise<unknown>;
 	onSelectBot?: (botId: string) => void;
 	onInspectTeammate?: (botId: string) => void;
 }
@@ -359,14 +365,35 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 	approvals,
 	onResolveApproval,
 	onAnswerDelegation,
+	onCancelDelegation,
+	onCancelDelegations,
 	onSelectBot,
 	onInspectTeammate,
 }: DelegationChainCardProps) {
 	const t = useT();
-	const hasLive = delegations.some(d => isDelegationLive(d.state));
+	const storeCancelDelegation = useBotHostStore(s => s.cancelDelegation);
+	const storeCancelDelegations = useBotHostStore(s => s.cancelDelegations);
+	const liveWorkRefs = useMemo(
+		() => delegations.filter(d => isDelegationLive(d.state)).map(d => d.workRef),
+		[delegations],
+	);
+	const hasLive = liveWorkRefs.length > 0;
 	const hasWaiting = delegations.some(d => d.state === "waiting");
 	const [expanded, setExpanded] = useState(mode === "detailed" || hasLive || hasWaiting);
+	const [stoppingAll, setStoppingAll] = useState(false);
+	const stoppingAllRef = useRef(false);
+	const [cancellingRefs, setCancellingRefs] = useState<Record<string, boolean>>({});
+	const cancellingRefsRef = useRef<Set<string>>(new Set());
+	const mountedRef = useRef(true);
 	const prevAttentionRef = useRef(hasLive || hasWaiting);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+
 	useEffect(() => {
 		const attention = hasLive || hasWaiting;
 		if (attention && !prevAttentionRef.current) {
@@ -375,12 +402,85 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 		prevAttentionRef.current = attention;
 	}, [hasLive, hasWaiting]);
 
+	const failedWorkRefs = useMemo(
+		() => delegations.filter(d => d.state === "failed").map(d => d.workRef),
+		[delegations],
+	);
+	const externalReplacements = useBotHostStore(
+		useShallow(s => {
+			if (failedWorkRefs.length === 0) return EMPTY_DELEGATIONS;
+			const set = new Set(failedWorkRefs);
+			const matches = s.delegations.filter(d => Boolean(d.supersedesWorkRef && set.has(d.supersedesWorkRef)));
+			return matches.length > 0 ? matches : EMPTY_DELEGATIONS;
+		}),
+	);
+	const replacementByFailedRef = useMemo(() => {
+		const map = new Map<string, BotDelegation>();
+		for (const d of [...delegations, ...externalReplacements]) {
+			if (!d.supersedesWorkRef) continue;
+			const prev = map.get(d.supersedesWorkRef);
+			if (!prev || d.createdAt >= prev.createdAt) {
+				map.set(d.supersedesWorkRef, d);
+			}
+		}
+		return map;
+	}, [delegations, externalReplacements]);
+
 	const forest = useMemo(() => buildDelegationForest(delegations), [delegations]);
 	if (mode === "hidden" || delegations.length === 0) return null;
 
+	const handleCancelOne = (workRef: string) => {
+		if (cancellingRefsRef.current.has(workRef)) return;
+		cancellingRefsRef.current.add(workRef);
+		setCancellingRefs(prev => ({ ...prev, [workRef]: true }));
+		const cancelFn = onCancelDelegation ?? storeCancelDelegation;
+		void Promise.resolve()
+			.then(() => cancelFn(workRef))
+			.catch(() => undefined)
+			.finally(() => {
+				cancellingRefsRef.current.delete(workRef);
+				if (mountedRef.current) {
+					setCancellingRefs(prev => {
+						if (!(workRef in prev)) return prev;
+						const next = { ...prev };
+						delete next[workRef];
+						return next;
+					});
+				}
+			});
+	};
+
+	const handleStopAll = () => {
+		if (liveWorkRefs.length === 0 || stoppingAllRef.current) return;
+		stoppingAllRef.current = true;
+		setStoppingAll(true);
+		const cancelAllFn = onCancelDelegations ?? storeCancelDelegations;
+		void Promise.resolve()
+			.then(() => cancelAllFn(liveWorkRefs))
+			.catch(() => undefined)
+			.finally(() => {
+				stoppingAllRef.current = false;
+				if (mountedRef.current) setStoppingAll(false);
+			});
+	};
+
 	const doneCount = delegations.filter(d => d.state === "done").length;
-	const failedCount = delegations.filter(d => d.state === "failed").length;
-	const rootBot = botsById.get(forest[0]?.delegation.fromBotId ?? delegations[0]!.fromBotId);
+	const failedCount = delegations.filter(d => {
+		if (d.state !== "failed") return false;
+		const replacement = replacementByFailedRef.get(d.workRef);
+		if (replacement && (replacement.state === "done" || isDelegationLive(replacement.state))) {
+			return false;
+		}
+		return true;
+	}).length;
+	const supersededRecoveredCount = delegations.filter(d => {
+		if (d.state !== "failed") return false;
+		const replacement = replacementByFailedRef.get(d.workRef);
+		return Boolean(replacement && replacement.state === "done");
+	}).length;
+	const rootDelegation = forest[0]?.delegation ?? delegations[0]!;
+	const rootBot = botsById.get(rootDelegation.fromBotId);
+	const rootFromName = rootBot?.name ?? rootDelegation.fromBotName ?? rootDelegation.fromBotId ?? "Bot";
 	const showBody = expanded;
 	const claimedApprovalIds = new Set<string>();
 
@@ -390,14 +490,17 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 		const nextVisited = new Set(visited);
 		nextVisited.add(delegation.id);
 		const toBot = botsById.get(delegation.toBotId);
-		const targetName = toBot?.name ?? delegation.toBotId;
+		const targetName = toBot?.name ?? delegation.toBotName ?? delegation.toBotId;
 		const live = isDelegationLive(delegation.state);
+		const replacement = delegation.state === "failed" ? replacementByFailedRef.get(delegation.workRef) : undefined;
+		const isSuperseded = Boolean(replacement);
 		const summary = formatDelegationSummary(delegation, t);
 		const pendingApproval = live
 			? approvals.find(a => a.state === "pending" && a.botId === delegation.toBotId && !claimedApprovalIds.has(a.id))
 			: undefined;
 		if (pendingApproval) claimedApprovalIds.add(pendingApproval.id);
 		const indentClass = depth === 0 ? "" : depth === 1 ? "ml-4" : "ml-5";
+		const elbowStroke = isSuperseded ? "var(--omp-border)" : edgeColorVar(delegation.state);
 
 		return (
 			<div key={delegation.id} className={cx("relative", indentClass)}>
@@ -419,21 +522,23 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 						<path
 							d="M 4 0 V 14 Q 4 18 8 18 H 17"
 							fill="none"
-							stroke={edgeColorVar(delegation.state)}
+							stroke={elbowStroke}
 							strokeWidth="1.75"
 							strokeLinecap="round"
 							className={cx(live && "omp-bot-flow-edge-live")}
 						/>
-						<circle cx="16.5" cy="18" r="2.2" fill={edgeColorVar(delegation.state)} />
+						<circle cx="16.5" cy="18" r="2.2" fill={elbowStroke} />
 					</svg>
 
 					<div
 						data-bot-delegation={delegation.workRef}
 						data-state={delegation.state}
+						data-delegation-superseded={replacement?.workRef ?? undefined}
 						className={cx(
 							"omp-bot-surface-subtle min-w-0 flex-1 rounded-xl px-2.5 py-2 transition-colors",
 							delegation.state === "running" && "border border-(--omp-accent)/30",
 							delegation.state === "waiting" && "border border-(--omp-warning)/40",
+							isSuperseded && "opacity-65",
 						)}
 					>
 						<div className="flex flex-wrap items-center justify-between gap-2">
@@ -450,14 +555,19 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 												? "working"
 												: delegation.state === "waiting"
 													? "waiting"
-													: delegation.state === "failed"
+													: delegation.state === "failed" && !isSuperseded
 														? "error"
 														: "done"
 										}
 										still={!live}
 									/>
 								</div>
-								<span className="font-mono text-omp-xxs font-semibold text-(--omp-accent)">
+								<span
+									className={cx(
+										"font-mono text-omp-xxs font-semibold",
+										isSuperseded ? "text-(--omp-dim) line-through" : "text-(--omp-accent)",
+									)}
+								>
 									#{delegation.workRef}
 								</span>
 								{onSelectBot && toBot ? (
@@ -487,10 +597,32 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 								{delegation.state === "running" && <LiveToolBadge botId={delegation.toBotId} />}
 							</div>
 							<div className="flex shrink-0 items-center gap-1.5 text-omp-xxs">
-								<StateGlyph state={delegation.state} size={12} />
-								<span className="text-(--omp-muted)">
-									{t(`bots.delegation.${delegation.state}` as Parameters<typeof t>[0])}
-								</span>
+								{live && (
+									<button
+										type="button"
+										disabled={Boolean(cancellingRefs[delegation.workRef]) || stoppingAll}
+										data-bot-delegation-cancel={delegation.workRef}
+										onClick={() => handleCancelOne(delegation.workRef)}
+										title={t("bots.delegation.cancel")}
+										className="inline-flex items-center gap-0.5 rounded-md border border-(--omp-error)/35 bg-(--omp-error-dim)/60 px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-error) transition-colors hover:bg-(--omp-error-dim) disabled:cursor-not-allowed disabled:opacity-45"
+									>
+										<Square size={8} className="fill-current" />
+										<span>{t("bots.delegation.cancel")}</span>
+									</button>
+								)}
+								{isSuperseded && replacement ? (
+									<span className="inline-flex items-center gap-1 rounded-full bg-(--omp-selected-bg) px-1.5 py-px font-mono text-omp-xxs text-(--omp-dim)">
+										<XCircle size={11} className="shrink-0 text-(--omp-dim)" />
+										{t("bots.delegation.retriedAs", { ref: replacement.workRef })}
+									</span>
+								) : (
+									<>
+										<StateGlyph state={delegation.state} size={12} />
+										<span className="text-(--omp-muted)">
+											{t(`bots.delegation.${delegation.state}` as Parameters<typeof t>[0])}
+										</span>
+									</>
+								)}
 							</div>
 						</div>
 
@@ -534,17 +666,20 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 		);
 	};
 
+	const allEffectivelyDone =
+		failedCount === 0 && !hasLive && doneCount + supersededRecoveredCount === delegations.length;
+
 	return (
 		<div
 			data-bot-delegation-chain=""
 			data-live={hasLive ? "true" : "false"}
-			className="omp-bot-card flex flex-col gap-2 px-3 py-2.5"
+			className="omp-bot-card flex flex-wrap items-center gap-x-1.5 gap-y-2 px-3 py-2.5"
 		>
 			<button
 				type="button"
 				aria-expanded={showBody}
 				onClick={() => setExpanded(prev => !prev)}
-				className="flex w-full items-center justify-between gap-2 text-left"
+				className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
 			>
 				<div className="flex min-w-0 items-center gap-2">
 					<span className="text-(--omp-muted)">
@@ -564,7 +699,7 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 					<GitBranch size={12} className="shrink-0 text-(--omp-accent)" />
 					<span className="truncate text-omp-xs font-semibold text-(--omp-text)">
 						{t("bots.topology.chainTitle", {
-							from: rootBot?.name ?? forest[0]?.delegation.fromBotId ?? "Bot",
+							from: rootFromName,
 							count: delegations.length,
 						})}
 					</span>
@@ -581,7 +716,7 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 							"rounded-full px-2 py-0.5 font-mono tabular-nums",
 							failedCount > 0
 								? "bg-(--omp-error-dim) text-(--omp-error)"
-								: doneCount === delegations.length
+								: allEffectivelyDone
 									? "bg-(--omp-success-dim) text-(--omp-success)"
 									: "bg-(--omp-selected-bg) text-(--omp-muted)",
 						)}
@@ -590,9 +725,21 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 					</span>
 				</div>
 			</button>
+			{hasLive && (
+				<button
+					type="button"
+					disabled={stoppingAll}
+					data-bot-delegation-stop-all=""
+					onClick={handleStopAll}
+					className="inline-flex shrink-0 items-center gap-1 rounded-full border border-(--omp-error)/35 bg-(--omp-error-dim)/70 px-2 py-0.5 text-omp-xxs font-medium text-(--omp-error) transition-colors hover:bg-(--omp-error-dim) disabled:cursor-not-allowed disabled:opacity-45"
+				>
+					<Square size={8} className="fill-current" />
+					{t("bots.delegation.stopAll", { count: liveWorkRefs.length })}
+				</button>
+			)}
 
 			{showBody && (
-				<div className="flex flex-col gap-1.5 pl-1">
+				<div className="flex w-full basis-full flex-col gap-1.5 pl-1">
 					{forest.map((root, idx) => renderBranch(root, 0, idx === forest.length - 1, new Set()))}
 				</div>
 			)}
@@ -619,8 +766,16 @@ export const BotTeamTopologyGraph = memo(function BotTeamTopologyGraph({
 	const svgUid = useId().replace(/:/g, "");
 	const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
 
-	const recentDelegations = useMemo(() => delegations.slice(0, 18), [delegations]);
+	const recentDelegations = useMemo(() => delegations.slice(0, 40), [delegations]);
 	const botsById = useMemo(() => new Map(bots.map(b => [b.id, b])), [bots]);
+	const fallbackNameById = useMemo(() => {
+		const map = new Map<string, string>();
+		for (const d of recentDelegations) {
+			if (d.fromBotName && !map.has(d.fromBotId)) map.set(d.fromBotId, d.fromBotName);
+			if (d.toBotName && !map.has(d.toBotId)) map.set(d.toBotId, d.toBotName);
+		}
+		return map;
+	}, [recentDelegations]);
 
 	const graph = useMemo(() => {
 		if (recentDelegations.length === 0) return null;
@@ -894,7 +1049,7 @@ export const BotTeamTopologyGraph = memo(function BotTeamTopologyGraph({
 
 					{[...graph.positions.entries()].map(([id, pos]) => {
 						const bot = botsById.get(id);
-						const name = bot?.name ?? id;
+						const name = bot?.name ?? fallbackNameById.get(id) ?? id;
 						const displayLabel = truncateDisplayWidth(name, 11);
 						const live = graph.liveNodes.has(id);
 						const isSelected = effectiveSelectedBotId === id;

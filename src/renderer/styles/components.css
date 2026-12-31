@@ -1700,7 +1700,7 @@
 /* Magic keywords (ultrathink, …): the keyword's own static HSL gradient paints the word.
    Paint-only and compositor-safe: no background-position keyframes. */
 .omp-composer-magic-keyword {
-	background-size: 300% 100%;
+	background-size: 100% 100%;
 	-webkit-background-clip: text;
 	background-clip: text;
 	color: transparent;

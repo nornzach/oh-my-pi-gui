@@ -12,6 +12,8 @@ import {
 import { useT } from "../../lib/i18n";
 import { PREVIEW_SCROLL_SM } from "../../lib/preview";
 import { CodeBlock } from "../chat/CodeBlock";
+import { FileAttachmentCard } from "../common/FileAttachmentCard";
+import { InlineAudioFileAttachment, InlineImageFileAttachment, InlineVideoAttachment } from "../common/MediaAttachment";
 import { ResultImages } from "./ResultImages";
 import type { ToolRendererProps } from "./ToolCard";
 
@@ -132,6 +134,41 @@ function extractHelperCalls(details: Record<string, unknown> | undefined): {
 
 const MAX_COLLAPSED_HELPERS = 6;
 
+type EvalMediaKind = "video" | "audio" | "image" | "file";
+
+const EVAL_VIDEO_EXTENSIONS = new Set(["mp4", "m4v", "mov", "webm"]);
+const EVAL_AUDIO_EXTENSIONS = new Set(["mp3", "m4a", "wav", "aac", "flac", "ogg", "oga", "opus"]);
+const EVAL_IMAGE_EXTENSIONS = new Set(["png", "apng", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "svg"]);
+
+function extensionOf(name: string): string | undefined {
+	const dot = name.lastIndexOf(".");
+	return dot > 0 ? name.slice(dot + 1) : undefined;
+}
+
+function classifyMediaPath(filePath: string): EvalMediaKind {
+	const slash = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"));
+	const ext = extensionOf(filePath.slice(slash + 1).toLowerCase());
+	if (!ext) return "file";
+	if (EVAL_VIDEO_EXTENSIONS.has(ext)) return "video";
+	if (EVAL_AUDIO_EXTENSIONS.has(ext)) return "audio";
+	if (EVAL_IMAGE_EXTENSIONS.has(ext)) return "image";
+	return "file";
+}
+
+function extractMediaPaths(details: Record<string, unknown> | undefined): string[] {
+	if (!details || !Array.isArray(details.mediaPaths)) return [];
+	const seen = new Set<string>();
+	const paths: string[] = [];
+	for (const raw of details.mediaPaths) {
+		if (typeof raw !== "string") continue;
+		const trimmed = raw.trim();
+		if (trimmed.length === 0 || seen.has(trimmed)) continue;
+		seen.add(trimmed);
+		paths.push(trimmed);
+	}
+	return paths;
+}
+
 /** Eval: code cell with language badge, helper-call summary trace, and output below. */
 export function EvalRenderer({ args, result, isError, isPartial, partialResult }: ToolRendererProps) {
 	const t = useT();
@@ -143,6 +180,7 @@ export function EvalRenderer({ args, result, isError, isPartial, partialResult }
 	const details = resultDetails(effective);
 	const output = resultText(effective);
 	const images = extractImageDataUrls(effective);
+	const mediaPaths = useMemo(() => extractMediaPaths(details), [details]);
 	const { events, elided, notice, asyncState } = useMemo(() => extractHelperCalls(details), [details]);
 	const [showAllHelpers, setShowAllHelpers] = useState(false);
 
@@ -266,7 +304,18 @@ export function EvalRenderer({ args, result, isError, isPartial, partialResult }
 				</div>
 			)}
 			<ResultImages images={images} />
-			{isPartial && !output && images.length === 0 && events.length === 0 && (
+			{mediaPaths.length > 0 && (
+				<div className="flex flex-wrap items-start gap-2">
+					{mediaPaths.map(filePath => {
+						const kind = classifyMediaPath(filePath);
+						if (kind === "video") return <InlineVideoAttachment key={filePath} filePath={filePath} />;
+						if (kind === "audio") return <InlineAudioFileAttachment key={filePath} filePath={filePath} />;
+						if (kind === "image") return <InlineImageFileAttachment key={filePath} filePath={filePath} />;
+						return <FileAttachmentCard key={filePath} path={filePath} />;
+					})}
+				</div>
+			)}
+			{isPartial && !output && images.length === 0 && events.length === 0 && mediaPaths.length === 0 && (
 				<div className="text-omp-sm italic text-[var(--omp-accent)]">{t("tools.eval.evaluating")}</div>
 			)}
 		</div>

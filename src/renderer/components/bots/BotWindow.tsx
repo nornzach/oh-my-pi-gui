@@ -90,6 +90,8 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 	const activeTarget = useBotHostStore(s => s.activeTarget);
 	const dismissedFailedRunIds = useBotHostStore(s => (active ? s.dismissedFailedRunIds : EMPTY_TRUE_MAP));
 	const restoreConnection = useBotHostStore(s => s.restoreConnection);
+	const syncBackgroundHostObservers = useBotHostStore(s => s.syncBackgroundHostObservers);
+	const stopBackgroundHostObservers = useBotHostStore(s => s.stopBackgroundHostObservers);
 	const loadBriefings = useBotHostStore(s => s.loadBriefings);
 	const loadDeferredApprovals = useBotHostStore(s => s.loadDeferredApprovals);
 	const loadHumanRequests = useBotHostStore(s => s.loadHumanRequests);
@@ -286,6 +288,72 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 			void restoreConnection().catch(() => undefined);
 		}
 	}, [active, restoreConnection]);
+
+	useEffect(() => {
+		if (!active) {
+			stopBackgroundHostObservers();
+			return;
+		}
+		syncBackgroundHostObservers();
+		return () => {
+			stopBackgroundHostObservers();
+		};
+	}, [active, syncBackgroundHostObservers, stopBackgroundHostObservers]);
+
+	const lastWakeRosterRefreshRef = useRef(0);
+	useEffect(() => {
+		if (!active || typeof window === "undefined") return;
+		const triggerWakeRefresh = () => {
+			const now = Date.now();
+			if (now - lastWakeRosterRefreshRef.current < 2_000) return;
+			const st = useBotHostStore.getState();
+			if (st.hostRostersLoading) return;
+			const hasMultiHost =
+				st.savedRemoteHosts.length > 0 ||
+				Object.keys(st.hostRostersByKey).length > 0 ||
+				st.hostMode !== "local" ||
+				Boolean(st.dockerStatus?.running);
+			if (!hasMultiHost) return;
+			lastWakeRosterRefreshRef.current = now;
+			void st.loadAllHostRosters().catch(() => undefined);
+		};
+		const onOnline = () => triggerWakeRefresh();
+		const onVisibilityChange = () => {
+			if (typeof document !== "undefined" && document.visibilityState === "visible") {
+				triggerWakeRefresh();
+			}
+		};
+		window.addEventListener("online", onOnline);
+		if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+			document.addEventListener("visibilitychange", onVisibilityChange);
+		}
+		const offlineProbeTimer = window.setInterval(() => {
+			if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+			const st = useBotHostStore.getState();
+			if (st.hostRostersLoading) return;
+			const activeKey = resolveActiveHostKey(st);
+			const offlineHostKeys: string[] = [];
+			for (const saved of st.savedRemoteHosts) {
+				if (saved.needsRepair) continue;
+				const key = `remote:${saved.id}`;
+				if (key === activeKey) continue;
+				if (st.hostRostersByKey[key]?.status === "offline") {
+					offlineHostKeys.push(key);
+				}
+			}
+			if (offlineHostKeys.length === 0) return;
+			for (const hostKey of offlineHostKeys) {
+				void st.loadAllHostRosters({ hostKey }).catch(() => undefined);
+			}
+		}, 45_000);
+		return () => {
+			window.clearInterval(offlineProbeTimer);
+			window.removeEventListener("online", onOnline);
+			if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+				document.removeEventListener("visibilitychange", onVisibilityChange);
+			}
+		};
+	}, [active]);
 
 	const activeTargetKey = activeTarget ? `${activeTarget.kind}:${activeTarget.id}` : "";
 	useEffect(() => {
@@ -966,7 +1034,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 										<span
 											aria-hidden="true"
 											className={cx(
-												"absolute top-1 right-1 size-1.5 rounded-full ring-2 ring-(--omp-bg)",
+												"absolute top-1 right-1 size-1.5 rounded-full ring-2 ring-(--omp-bg-primary)",
 												activeLogErrorCount > 0 || autonomyAlertCount > 0
 													? "bg-(--omp-error)"
 													: pendingRoutineProposalCount > 0

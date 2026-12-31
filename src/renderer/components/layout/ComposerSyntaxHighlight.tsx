@@ -102,11 +102,11 @@ export function ComposerSyntaxHighlight({
 			if (!hidden) syncLayout();
 		};
 		apiRef.current = { syncLayout, syncSelection };
+		observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(syncLayout);
+		observer?.observe(textarea);
 		mirror.hidden = shouldHide();
 		syncLayout();
 
-		observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(syncLayout);
-		observer?.observe(textarea);
 		textarea.addEventListener("scroll", syncScroll);
 		textarea.addEventListener("selectionchange", syncSelection);
 		textarea.addEventListener("focus", syncSelection);
@@ -147,7 +147,7 @@ export function ComposerSyntaxHighlight({
 							<span
 								className="omp-composer-magic-keyword"
 								data-word={segment.keyword.word}
-								style={{ backgroundImage: `linear-gradient(90deg, ${stops}, ${stops})` }}
+								style={{ backgroundImage: `linear-gradient(90deg, ${stops})` }}
 							>
 								{literal}
 							</span>

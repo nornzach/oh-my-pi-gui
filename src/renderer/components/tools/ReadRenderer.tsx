@@ -52,7 +52,7 @@ export function svgPreviewDataUrl(path: string, text: string): string | null {
 }
 
 const INTERNAL_URI_RE =
-	/^(git|pr|mr|issue|agent|session|skill|memory|rule|cfg|vault|ssh|history|conflict|security|mcp|omp):\/\/(.*)$/i;
+	/^(git|pr|mr|issue|agent|session|skill|memory|rule|cfg|vault|ssh|history|conflict|security|mcp|omp|help):\/\/(.*)$/i;
 
 export function ReadRenderer({ args, result, isError, isPartial, partialResult }: ToolRendererProps) {
 	const t = useT();

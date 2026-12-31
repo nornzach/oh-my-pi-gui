@@ -63,6 +63,8 @@ const WorkspaceFileEditor = lazy(() => import("./WorkspaceFileEditor").then(m =>
 const PREVIEW_MAX_BYTES = 200_000;
 const SVG_NAME = /\.svg$/i;
 const SVG_MIME = "image/svg+xml";
+const VIDEO_NAME = /\.(?:mp4|m4v|mov|webm)$/i;
+const AUDIO_NAME = /\.(?:mp3|m4a|wav|aac|flac|ogg|oga|opus)$/i;
 
 interface PreviewImage {
 	url: string;
@@ -70,10 +72,16 @@ interface PreviewImage {
 	bytes?: number;
 }
 
+interface PreviewMedia {
+	kind: "video" | "audio";
+	url: string;
+}
+
 interface PreviewState {
 	path: string;
 	content: string | null;
 	image: PreviewImage | null;
+	media: PreviewMedia | null;
 	pages: DocumentPage[] | null;
 	/** What to say about the file when there is nothing of it to show. */
 	notice: { title: string; hint?: string } | null;
@@ -81,7 +89,15 @@ interface PreviewState {
 	truncated: boolean;
 }
 
-const NOTHING_LOADED = { content: null, image: null, pages: null, notice: null, loading: false, truncated: false };
+const NOTHING_LOADED = {
+	content: null,
+	image: null,
+	media: null,
+	pages: null,
+	notice: null,
+	loading: false,
+	truncated: false,
+};
 
 function expandedFolders(path: string): string[] {
 	const parts = path.split("/");
@@ -164,6 +180,14 @@ export function FilesPanel() {
 		if (requestedPath) useFileTabs.getState().open(cwd, requestedPath, requestedLine, requestId);
 	}, [cwd, sessionScope, requestedPath, requestedLine, requestId, closeFilePreview]);
 	const previewVersion = useRef(0);
+	const mediaUrlRef = useRef<PreviewMedia | null>(null);
+	const releaseCurrentMedia = useCallback(() => {
+		const current = mediaUrlRef.current;
+		if (!current) return;
+		mediaUrlRef.current = null;
+		if (current.kind === "video") void window.omp?.fs?.releaseVideo?.(current.url);
+		else void window.omp?.fs?.releaseAudio?.(current.url);
+	}, []);
 	const [expanded, setExpanded] = useState<Set<string>>(new Set());
 	const { directories, query, term, setQuery, showIgnored, setShowIgnored, search, refresh } = useWorkspaceExplorer(
 		cwd,
@@ -427,8 +451,35 @@ export function FilesPanel() {
 	const openPreview = useCallback(
 		async (path: string) => {
 			const version = ++previewVersion.current;
+			releaseCurrentMedia();
 			setPreview({ ...NOTHING_LOADED, path, loading: true });
 			try {
+				if (VIDEO_NAME.test(path) && typeof window.omp?.fs?.openVideo === "function") {
+					const opened = await window.omp.fs.openVideo(path, tabId ?? undefined).catch(() => null);
+					if (version !== previewVersion.current) {
+						if (opened?.url) void window.omp?.fs?.releaseVideo?.(opened.url);
+						return;
+					}
+					if (opened?.url) {
+						const media: PreviewMedia = { kind: "video", url: opened.url };
+						mediaUrlRef.current = media;
+						setPreview({ ...NOTHING_LOADED, path, media });
+						return;
+					}
+				}
+				if (AUDIO_NAME.test(path) && typeof window.omp?.fs?.openAudio === "function") {
+					const opened = await window.omp.fs.openAudio(path, tabId ?? undefined).catch(() => null);
+					if (version !== previewVersion.current) {
+						if (opened?.url) void window.omp?.fs?.releaseAudio?.(opened.url);
+						return;
+					}
+					if (opened?.url) {
+						const media: PreviewMedia = { kind: "audio", url: opened.url };
+						mediaUrlRef.current = media;
+						setPreview({ ...NOTHING_LOADED, path, media });
+						return;
+					}
+				}
 				if (OFFICE_DOCUMENT.test(path)) {
 					const document = await window.omp.fs.documentPreview(path, false, tabId ?? undefined);
 					if (version !== previewVersion.current) return;
@@ -487,7 +538,7 @@ export function FilesPanel() {
 				});
 			}
 		},
-		[t, tabId],
+		[releaseCurrentMedia, t, tabId],
 	);
 
 	// The bytes passed the sniff but didn't decode. An SVG still has its source to show.
@@ -501,14 +552,25 @@ export function FilesPanel() {
 		});
 	}, [t]);
 
+	const onMediaFailed = useCallback(() => {
+		releaseCurrentMedia();
+		setPreview(current =>
+			current ? { ...current, media: null, notice: { title: t("filesPanel.binary") } } : current,
+		);
+	}, [releaseCurrentMedia, t]);
+
 	// biome-ignore lint/correctness/useExhaustiveDependencies: requestId and refreshNonce re-read the file from disk.
 	useEffect(() => {
 		if (filePreviewPath) void openPreview(filePreviewPath);
-		else setPreview(null);
+		else {
+			releaseCurrentMedia();
+			setPreview(null);
+		}
 		return () => {
 			previewVersion.current++;
+			releaseCurrentMedia();
 		};
-	}, [filePreviewPath, openPreview, requestId, refreshNonce]);
+	}, [filePreviewPath, openPreview, releaseCurrentMedia, requestId, refreshNonce]);
 
 	const insertMention = useCallback(
 		(path: string) => {
@@ -578,11 +640,12 @@ export function FilesPanel() {
 	});
 	// An SVG draws on the same terms: a link that named a line wants its source.
 	const previewImage = filePreviewLine === null || !activePreview?.content ? (activePreview?.image ?? null) : null;
-	const editing = hasDraft && !formattedPreview && !previewImage;
+	const editing = hasDraft && !formattedPreview && !previewImage && !activePreview?.media;
 	const wantsEditor =
 		!isSessionOutputPath(filePreviewPath ?? "") &&
 		!formattedPreview &&
 		!previewImage &&
+		!activePreview?.media &&
 		typeof activePreview?.content === "string" &&
 		typeof window.omp?.fs?.openEdit === "function";
 	// Reload disk content into clean drafts whenever the file is opened, revisited (requestId),
@@ -842,6 +905,35 @@ export function FilesPanel() {
 								contentRef={setPreviewContent}
 								onFailed={onImageFailed}
 							/>
+						) : activePreview.media ? (
+							<div
+								ref={setPreviewContent}
+								className="flex min-h-full flex-col items-center justify-center gap-3 p-4"
+							>
+								{activePreview.media.kind === "video" ? (
+									<video
+										controls
+										playsInline
+										preload="metadata"
+										className="max-h-[70vh] max-w-full rounded-md border border-(--omp-border-muted)"
+										src={activePreview.media.url}
+										onError={onMediaFailed}
+									>
+										<track kind="captions" />
+									</video>
+								) : (
+									<audio
+										aria-label={basename(filePreviewPath)}
+										controls
+										preload="metadata"
+										className="w-full max-w-md rounded-md"
+										src={activePreview.media.url}
+										onError={onMediaFailed}
+									>
+										<track kind="captions" />
+									</audio>
+								)}
+							</div>
 						) : activePreview.pages ? (
 							<DocumentPreview
 								key={filePreviewPath}

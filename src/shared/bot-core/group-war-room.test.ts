@@ -3,11 +3,13 @@ import type { BotGroup, BotGroupMessage, BotGroupSession, BotProfile } from "../
 import { classifyBotActionRisk, isTaintedActionBlocked, READONLY_HOST_TOOLS } from "../bot-risk";
 import {
 	buildCompanionRoundtablePrompt,
+	buildDelegationTeamGroupContext,
 	buildGroupContextBlock,
 	buildRoundtablePrompt,
 	clampConveneRounds,
 	formatCompanionSpeakerLabel,
 	formatConcludedSessionSummary,
+	formatDelegationGroupSyncMessage,
 	formatGroupSessionTranscriptForChief,
 	formatGroupTranscriptWithFencing,
 	GROUP_CONVENE_DEFAULT_ROUNDS,
@@ -438,5 +440,65 @@ describe("group-war-room (Plan 28)", () => {
 		]);
 		expect(chiefSummary.passedByRound).toEqual({ 2: ["zach-macbook · Chief"] });
 		expect(formatConcludedSessionSummary(session, botById)).toContain("Architect · zach-macbook · Chief");
+	});
+
+	it("exposes group param on delegation tools, read_group + passive post_to_group to workers, and builds team-group sync messages", () => {
+		const chiefTools = botHostToolDefinitions(true);
+		const delegateProps = (
+			chiefTools.find(t => t.name === "delegate_work")!.parameters as { properties: Record<string, unknown> }
+		).properties;
+		const dispatchProps = (
+			chiefTools.find(t => t.name === "dispatch_work")!.parameters as { properties: Record<string, unknown> }
+		).properties;
+		expect(delegateProps.group).toBeDefined();
+		expect(dispatchProps.group).toBeDefined();
+
+		const workerTools = botHostToolDefinitions(false);
+		const workerNames = new Set(workerTools.map(t => t.name));
+		expect(workerNames.has("read_group")).toBe(true);
+		expect(workerNames.has("post_to_group")).toBe(true);
+		const workerPostProps = (
+			workerTools.find(t => t.name === "post_to_group")!.parameters as {
+				properties: { trigger?: { enum?: string[] } };
+			}
+		).properties;
+		expect(workerPostProps.trigger?.enum).toEqual(["none"]);
+
+		const quarantinedWorkerNames = new Set(filterToolsForTrustZone(workerTools, "quarantined").map(t => t.name));
+		expect(quarantinedWorkerNames.has("read_group")).toBe(true);
+		expect(quarantinedWorkerNames.has("post_to_group")).toBe(false);
+
+		const group = makeGroup({ name: "RTC Team HQ", kind: "persistent", notice: "Sync PRs and payouts" });
+		const chief = makeBot({ id: "b-chief", name: "Chief", isMain: true });
+		const coder = makeBot({ id: "b-coder", name: "rtc-coder", role: "PR engineer", trustZone: "privileged" });
+		const hunter = makeBot({ id: "b-hunter", name: "rtc-hunter", role: "Scout", trustZone: "quarantined" });
+
+		const privCtx = buildDelegationTeamGroupContext({ group, members: [chief, coder, hunter], targetBot: coder });
+		expect(privCtx).toContain("<team-group>");
+		expect(privCtx).toContain("group: RTC Team HQ (persistent)");
+		expect(privCtx).toContain('read_group(group="RTC Team HQ")');
+		expect(privCtx).toContain('post_to_group(group="RTC Team HQ"');
+
+		const quarCtx = buildDelegationTeamGroupContext({ group, members: [chief, coder, hunter], targetBot: hunter });
+		expect(quarCtx).toContain('read_group(group="RTC Team HQ")');
+		expect(quarCtx).not.toContain("post_to_group(");
+
+		const doneMsg = formatDelegationGroupSyncMessage({
+			workRef: "W3",
+			summary: "建台账基线",
+			goal: "Build baseline ledger",
+			state: "done",
+			result: "Open PR 22, paid 10 RTC.",
+		});
+		expect(doneMsg).toBe("**[W3] 建台账基线**\nOpen PR 22, paid 10 RTC.");
+
+		const failMsg = formatDelegationGroupSyncMessage({
+			workRef: "W1",
+			summary: "首轮赚钱扫描",
+			goal: "Scan bounties",
+			state: "failed",
+			result: "Bot run aborted.",
+		});
+		expect(failMsg).toBe("⚠️ **[W1] 首轮赚钱扫描** — failed: Bot run aborted.");
 	});
 });

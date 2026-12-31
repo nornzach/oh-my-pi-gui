@@ -22,18 +22,17 @@ export interface BotTeammateSplitPanelProps {
 }
 
 const EMPTY_MESSAGES: BotMessage[] = [];
+const EMPTY_TOOL_STEPS_BY_RUN: Record<string, BotToolStep[]> = {};
 
 export function BotTeammateSplitPanel({ bot, onOpenInMain }: BotTeammateSplitPanelProps) {
 	const t = useT();
 	const messages = useBotHostStore(s => s.messages[bot.id] ?? EMPTY_MESSAGES);
 	const loaded = useBotHostStore(s => Boolean(s.messagesLoadedByBot[bot.id]));
 	const dmStreamingText = useBotHostStore(s => s.streaming[bot.id] ?? "");
-	const groupStreamingById = useBotHostStore(s => s.groupStreaming);
 	const groups = useBotHostStore(s => s.groups);
 	const workingPhrase = useBotHostStore(s => s.workingPhrases[bot.id]);
 	const routines = useBotHostStore(s => s.routines);
 	const runs = useBotHostStore(useShallow(s => s.runs.filter(r => r.botId === bot.id && !r.threadId)));
-	const toolStepsByRun = useBotHostStore(s => s.toolSteps);
 	const loadMessages = useBotHostStore(s => s.loadMessages);
 	const sendMessage = useBotHostStore(s => s.sendMessage);
 	const cancelRun = useBotHostStore(s => s.cancelRun);
@@ -54,6 +53,36 @@ export function BotTeammateSplitPanel({ bot, onOpenInMain }: BotTeammateSplitPan
 	);
 	const isWorking = activeRuns.length > 0 || bot.status === "provisioning";
 	const latestActiveRun = activeRuns.find(r => r.state === "running") ?? activeRuns[0] ?? null;
+	const latestActiveGroupId = latestActiveRun?.groupId ?? null;
+	const botRunIdSet = useMemo(() => new Set(runs.map(r => r.id)), [runs]);
+
+	const groupStreamingText = useBotHostStore(s => {
+		if (latestActiveGroupId) {
+			const activeGroupStream = s.groupStreaming[latestActiveGroupId]?.[bot.id];
+			if (activeGroupStream) return activeGroupStream;
+		}
+		for (const map of Object.values(s.groupStreaming)) {
+			const text = map[bot.id];
+			if (text) return text;
+		}
+		return "";
+	});
+
+	const toolStepsByRun = useBotHostStore(
+		useShallow(s => {
+			if (botRunIdSet.size === 0) return EMPTY_TOOL_STEPS_BY_RUN;
+			let hasAny = false;
+			const picked: Record<string, BotToolStep[]> = {};
+			for (const runId of botRunIdSet) {
+				const steps = s.toolSteps[runId];
+				if (steps && steps.length > 0) {
+					picked[runId] = steps;
+					hasAny = true;
+				}
+			}
+			return hasAny ? picked : EMPTY_TOOL_STEPS_BY_RUN;
+		}),
+	);
 
 	const groupById = useMemo(() => new Map(groups.map(g => [g.id, g])), [groups]);
 
@@ -74,18 +103,7 @@ export function BotTeammateSplitPanel({ bot, onOpenInMain }: BotTeammateSplitPan
 		return null;
 	}, [runs, routines, toolStepsByRun, groupById]);
 
-	const streamingText = useMemo(() => {
-		if (dmStreamingText) return dmStreamingText;
-		if (latestActiveRun?.groupId) {
-			const activeGroupStream = groupStreamingById[latestActiveRun.groupId]?.[bot.id];
-			if (activeGroupStream) return activeGroupStream;
-		}
-		for (const map of Object.values(groupStreamingById)) {
-			const text = map[bot.id];
-			if (text) return text;
-		}
-		return "";
-	}, [dmStreamingText, latestActiveRun?.groupId, groupStreamingById, bot.id]);
+	const streamingText = dmStreamingText || groupStreamingText;
 
 	const activeGroupName = latestActiveRun?.groupId ? (groupById.get(latestActiveRun.groupId)?.name ?? null) : null;
 
@@ -232,7 +250,7 @@ export function BotTeammateSplitPanel({ bot, onOpenInMain }: BotTeammateSplitPan
 
 			<form
 				onSubmit={e => void handleSubmit(e)}
-				className="border-t border-(--omp-border-muted) bg-(--omp-bg) p-2.5"
+				className="border-t border-(--omp-border-muted) bg-(--omp-bg-primary) p-2.5" // surface-ok: docked teammate quick-reply footer covers scrolling transcript
 			>
 				<div className="flex items-center gap-1.5 rounded-xl border border-(--omp-border) bg-(--omp-input-bg) px-2.5 py-1.5 focus-within:border-(--omp-accent)">
 					<input
