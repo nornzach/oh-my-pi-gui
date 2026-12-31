@@ -1638,8 +1638,13 @@
 	box-shadow: var(--omp-shadow-md);
 }
 
-.omp-composer-text, .omp-composer-prediction, .omp-bot-composer-text {
+.omp-composer-text, .omp-composer-prediction, .omp-bot-composer-text, .omp-composer-syntax-highlight {
 	font-size: calc(var(--text-omp-md) * var(--composer-font-scale, 1));
+}
+.omp-composer-text, .omp-composer-syntax-highlight {
+	line-height: 1.5;
+	white-space: pre-wrap;
+	overflow-wrap: break-word;
 }
 .omp-composer-text {
 	min-height: min(calc(var(--composer-rows) * 1lh), 40cqh);
@@ -1647,6 +1652,81 @@
 .omp-composer-text::placeholder, .omp-bot-composer-text::placeholder {
 	font-size: calc(var(--text-omp-xs) * var(--composer-font-scale, 1));
 }
+.omp-composer-text:has(+ .omp-composer-syntax-highlight:not([hidden])) {
+	color: transparent;
+	caret-color: var(--omp-text);
+}
+.omp-composer-syntax-highlight {
+	position: absolute;
+	inset: 0;
+	z-index: -1;
+	overflow: hidden;
+	overflow-anchor: none;
+	pointer-events: none;
+	user-select: none;
+	color: var(--omp-text);
+}
+.omp-composer-syntax-token {
+	--composer-token-tint: var(--omp-syntax-keyword);
+	color: color-mix(in srgb, var(--composer-token-tint) 85%, var(--omp-text));
+}
+.omp-composer-syntax-token:is([data-kind="skill"], [data-kind="mention"], [data-kind="secret"]) {
+	--composer-pill-fill: color-mix(in srgb, var(--composer-token-tint) 14%, transparent);
+	background-color: var(--composer-pill-fill);
+	border-radius: 0.45em;
+	box-decoration-break: clone;
+}
+.omp-composer-syntax-token[data-kind="skill"] {
+	--composer-token-tint: var(--omp-syntax-function);
+	position: relative;
+	box-shadow: inset 0 0 0 1px var(--composer-pill-fill);
+}
+.omp-composer-syntax-token:is([data-kind="mention"], [data-kind="secret"]) {
+	/* Paint the side insets without changing native caret or wrap positions. */
+	box-shadow: -2px 0 var(--composer-pill-fill), 2px 0 var(--composer-pill-fill);
+}
+.omp-composer-syntax-token[data-kind="mention"] { --composer-token-tint: var(--omp-syntax-type); }
+.omp-composer-syntax-token[data-kind="secret"] { --composer-token-tint: var(--omp-warning); }
+.omp-composer-syntax-token[data-kind="model"] { --composer-token-tint: var(--omp-syntax-number); }
+.omp-composer-syntax-token[data-kind="reference"] { --composer-token-tint: var(--omp-accent); }
+.omp-composer-syntax-token[data-kind="link"] {
+	--composer-token-tint: var(--omp-link);
+	text-decoration: underline color-mix(in srgb, currentColor 45%, transparent);
+	text-underline-offset: 0.16em;
+}
+.omp-composer-syntax-token[data-kind="mode"] { --composer-token-tint: var(--omp-success); }
+.omp-composer-syntax-token[data-kind="code"] { --composer-token-tint: var(--omp-syntax-string); }
+
+/* Magic keywords (ultrathink, …): the keyword's own static HSL gradient paints the word.
+   Paint-only and compositor-safe: no background-position keyframes. */
+.omp-composer-magic-keyword {
+	background-size: 100% 100%;
+	-webkit-background-clip: text;
+	background-clip: text;
+	color: transparent;
+}
+
+.omp-composer-skill-label {
+	position: absolute;
+	inset-inline: 0;
+	inset-block-start: 50%;
+	margin-inline: auto;
+	inline-size: max-content;
+	display: flex;
+	align-items: center;
+	gap: 0.24em;
+	line-height: 1;
+	white-space: nowrap;
+	transform: translateY(-50%);
+	visibility: hidden;
+}
+.omp-composer-skill-label svg {
+	flex: none;
+	inline-size: 0.86em;
+	block-size: 0.86em;
+}
+.omp-composer-syntax-token[data-compact] .omp-composer-skill-source { color: transparent; }
+.omp-composer-syntax-token[data-compact] .omp-composer-skill-label { visibility: visible; }
 
 /* Dictation line: sits in the composer between the text and the toolbar while the
    microphone is in use. Recording reads red (the mic button's color); the words

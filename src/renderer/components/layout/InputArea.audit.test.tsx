@@ -419,6 +419,44 @@ describe("InputArea audit regressions", () => {
 		expect(sessionRuntimeStore<SessionStore>("tab-b", "session")?.getState().availableCommands).toEqual([]);
 	});
 
+	it("glows enabled magic keywords in the composer mirror and drops them when toggled off", async () => {
+		const runtime = ensureTabRuntime("tab-a");
+		sessionRuntimeStore<SessionStore>("tab-a", "session")?.setState({
+			sessionId: "s-a",
+			status: "ready",
+			cwd: "/work",
+		});
+		sessionRuntimeStore<ComposerStore>("tab-a", "composer")?.setState({ draft: "ultrathink please" });
+		useTabsStore.setState({
+			tabs: [{ id: "tab-a", cwd: "/work", status: "ready", kind: "agent", unreadDone: false }],
+			activeTabId: "tab-a",
+		});
+		setFocusedSessionRuntime("tab-a");
+
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<SessionRuntimeProvider runtime={runtime}>
+						<InputArea />
+					</SessionRuntimeProvider>
+				</I18nProvider>,
+			);
+		});
+
+		const glow = document.querySelector(".omp-composer-magic-keyword");
+		expect(glow?.getAttribute("data-word")).toBe("ultrathink");
+		expect(glow?.getAttribute("style")).toContain("linear-gradient");
+		// The mirrored text equals the draft: paint only, never a normalized copy.
+		expect(glow?.textContent).toBe("ultrathink");
+
+		await act(async () => {
+			sessionRuntimeStore<SettingsStore>("tab-a", "settings")?.setState({
+				magicKeywordsOff: new Set(["ultrathink"]),
+			});
+		});
+		expect(document.querySelector(".omp-composer-magic-keyword")).toBeNull();
+	});
+
 	it("renders CurrentWorkspaceControl in agent tabs, hides it in chat tabs, and disables it while compacting (#154)", async () => {
 		const runtime = ensureTabRuntime("tab-ws");
 		sessionRuntimeStore<SessionStore>("tab-ws", "session")?.setState({
@@ -478,5 +516,6 @@ describe("InputArea audit regressions", () => {
 			});
 		});
 		expect(document.querySelector("[data-current-workspace-control]")).toBeNull();
+		deleteSessionRuntime("tab-ws");
 	});
 });

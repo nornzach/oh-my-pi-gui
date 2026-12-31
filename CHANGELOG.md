@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Composer syntax highlighting ([#152](https://github.com/nornzach/oh-my-pi-gui/pull/152))**: The composer highlights OMP syntax (`@` file mentions, secret IDs, commands, `^model` selectors, `#issue` references, links, composer modes, code spans/fences) and standalone magic keywords (`ultrathink`, `chillax`, `orchestrate`, `workflowz`, `jevify`) using Core's TUI gradients. Known `/skill:name` commands show a centered lightbulb and name when they fit on one line. Editing, selection, and submission still use the original text. Thanks [@vivekmyers](https://github.com/vivekmyers)!
+
 ## [1.13.1] - 2026-12-30
 
 ### Fixed

@@ -399,7 +399,16 @@ if (process.argv.includes("stats")) {
 						"providers",
 						"modes",
 						"hotkeys",
-					].map(name => ({ name, source: "builtin", textModeExecutable: false, description: name })),
+					]
+						.map(name => ({ name, source: "builtin", textModeExecutable: false, description: name }))
+						.concat(
+							["skill:adversarial-expert-review", "skill:fixture/deep-review"].map(name => ({
+								name,
+								source: "skill",
+								textModeExecutable: false,
+								description: name,
+							})),
+						),
 				});
 				break;
 			case "get_context_report":
