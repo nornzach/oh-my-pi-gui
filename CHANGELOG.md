@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+## [1.13.4] - 2027-01-02
+
+### Added
+
+- **Interactive Bot Terminal & Workspace File Management**:
+  - Added an interactive xterm.js + Bun PTY terminal across Local, Native, and Docker Bot runtimes with resize, pause/resume, output coalescing, and clean process teardown.
+  - Added workspace file browser CRUD (`mkdir`, rename, delete, drag-and-drop upload) and rich inline `attach_file` artifact previews (Markdown, CSV, SVG, PDF, and sandboxed HTML).
+- **Zero-Public-URL Omnichannel Messaging & Telegram Enhancements**:
+  - Added built-in zero-public-URL two-way WebSocket adapters for Slack Socket Mode, Discord Gateway v10, and Feishu/Lark WS (zero-dep `pbbp2` protobuf codec), alongside Telegram slash commands, safe media handling, chunked HTML/plain-text fallback, and interactive approval/human-request callbacks.
+- **Bot Transparency, War-Room Controls & Companion Mesh**:
+  - Added `BotBrainPanel`, `BotMemoryPanel` V2 inspector, `BotBriefingArchiveModal`, interactive `BotAutonomyMonitor`, speculative diff preview, Run Execution Waterfall with prompt cache-hit metrics, War-Room start/pause/resume/extend controls, message Edit & Fork, and `Cmd+E` multi-format conversation export.
+  - Added bidirectional Companion `remote_bot_invoke` and 3-way `.conflict.*.md` brain sync, Health Doctor diagnostics with 1-click self-heal, External Vault CLI providers (`1Password op`, `Bitwarden bw`), MCP edit/logs/presets, symmetric migration export/import bundles, host spend caps, Bot voice auto-speak, and full 5-locale (`en`, `zh`, `ko`, `ru`, `th`) i18n parity.
+
+### Fixed
+
+- **Proxy, DNS, WebSocket Tunneling & `ECONNRESET` Retry Hardening**:
+  - Removed hardcoded `223.5.5.5` (AliDNS) and `registry.npmmirror.com` mirror defaults from `scripts/install-bot-host.sh` (defaulting Linux stub/Tailscale/fake-ip Docker DNS to global `1.1.1.1,8.8.8.8`, excluding Clash `198.18.0.0/15`, and adding `OMP_BOT_DNS_CUSTOM=1` upgrade preservation).
+  - Hardened Docker & Native Bot Host proxy handling: added `extra_hosts: ["host.docker.internal:host-gateway"]` across `compose.yml`, `install-bot-host.sh`, and bot containers, rewrote loopback proxies to `host.docker.internal` inside Docker/Podman, propagated `host.docker.internal`/loopback/IMDS into `NO_PROXY`, passed live `.env` proxy updates via `-e KEY` on `execOmp`, sanitized unsupported `socks*://` proxy schemes, added `PI_PROXY`-aware `fetch` and env-only `curl` fallback (zero credentials in argv), and enabled Bun `{ proxy }` WebSockets for remote channels.
+  - Wired HTTP(S) `CONNECT` `ProxiedWebSocket` (with binary frame support and 15s connect timeout) into Local Bot's `ChannelManager` merging inherited `process.env` with GUI proxy settings, recycled idle/busy Local Bot sidecars and WS channels immediately on proxy changes, and raised `bot-retry.ts`'s large-body `ECONNRESET` session-poison threshold to `>= 400KB / 0.4MB` to stop false-positive `0.1MB` `Auto-healing session` wipes.
+- **Memory, Performance, Token Efficiency & Security Isolation**:
+  - Added CJK-bigram FTS5 memory recall, conflict detection, and deterministic pinned summaries; cut host tool schema tokens ~65% via `discoverable` mode, delta-gated `<situational-brief>` turns, and aligned `anthropic-5m` prompt caching; added 16ms lossless WS delta coalescing, memoized React transcript rows, and SQLite WAL/index/longevity GC.
+  - Hardened Browser Secret Bubble & remote CDP TTL/runtime gating, CaMeL `quarantined` floor enforcement, strict symlink/ancestor path containment across Docker & Native file routes and `attach_file`, argv secret-leak elimination, non-root host container privilege drop, Xvfb/RFB hardening, and sanitized attachment preview/download URLs.
+
 ## [1.13.3] - 2027-01-01
 
 ### Added
