@@ -19611,4 +19611,367 @@ describe("LocalBotRuntime", () => {
 		expect(isSensitiveAttachPath("SOUL.md")).toBe(true);
 		expect(isSensitiveAttachPath("reports/q1.csv")).toBe(false);
 	}, 20_000);
+
+	it("Wave 4.5: recycleSidecarsOnProxyChange immediately disposes idle sidecars while letting active primary and parallel-branch turns finish before recycling via proxyGeneration", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-bot-wave45-proxy-"));
+		const workRoot = path.join(rootDir, "work");
+		const sessionRoot = path.join(rootDir, "sessions");
+		const memoryRoot = path.join(rootDir, "memory");
+		const store = new LocalBotStore(path.join(rootDir, "bots.db"));
+		const events: BotEvent[] = [];
+		const spawned: Array<{ sc: FakeSidecar; spec: LocalBotSidecarSpec }> = [];
+
+		const chiefTurn1Started = Promise.withResolvers<void>();
+		const chiefTurn1Release = Promise.withResolvers<void>();
+		const chiefMain2Started = Promise.withResolvers<void>();
+		const chiefMain2Release = Promise.withResolvers<void>();
+		const branchTurn1Started = Promise.withResolvers<void>();
+		const branchTurn1Release = Promise.withResolvers<void>();
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot,
+			sessionRoot,
+			memoryRoot,
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const sc = new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String((cmd as { message?: string }).message ?? "");
+					if (msg.includes("BRANCH_INFLIGHT_TURN")) {
+						branchTurn1Started.resolve();
+						await branchTurn1Release.promise;
+					} else if (msg.includes("CHIEF_MAIN_HOLD_FOR_BRANCH")) {
+						chiefMain2Started.resolve();
+						await chiefMain2Release.promise;
+					} else if (msg.includes("CHIEF_INFLIGHT_TURN")) {
+						chiefTurn1Started.resolve();
+						await chiefTurn1Release.promise;
+					}
+					sidecar.emit("events", [
+						{
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text: `ok:${msg.slice(-24)}` }] },
+						},
+					]);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+				});
+				spawned.push({ sc, spec });
+				return sc;
+			},
+			emit: ev => events.push(ev),
+		});
+
+		cleanups.push(async () => {
+			chiefTurn1Release.resolve();
+			chiefMain2Release.resolve();
+			branchTurn1Release.resolve();
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		const worker = runtime.createBot({ name: "IdleWorker", role: "Helper", approvalMode: "full-auto" });
+
+		// 1. Boot IdleWorker and let its turn finish so its sidecar sits idle in cache.
+		const workerRun1 = await runtime.sendMessage(worker.id, "WORKER_TURN_1");
+		await vi.waitFor(() => expect(store.getRun(workerRun1.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		const workerSidecar1 = spawned[0]!.sc;
+		expect(workerSidecar1.status).toBe("ready");
+
+		// 2. Start an in-flight turn on Chief and pause mid-turn.
+		const chiefRun1 = await runtime.sendMessage(chief.id, "CHIEF_INFLIGHT_TURN");
+		await chiefTurn1Started.promise;
+		const chiefSidecar1 = spawned[1]!.sc;
+		expect(chiefSidecar1.status).toBe("ready");
+
+		// 3. Proxy change: IdleWorker is disposed immediately; active Chief is NOT aborted.
+		await runtime.recycleSidecarsOnProxyChange();
+		expect(workerSidecar1.status).toBe("exited");
+		expect(chiefSidecar1.status).toBe("ready");
+		expect(store.getRun(chiefRun1.id)?.state).toBe("running");
+
+		// 4. Let Chief's in-flight turn finish — it completes cleanly AND immediately recycles stale chiefSidecar1.
+		chiefTurn1Release.resolve();
+		await vi.waitFor(() => expect(store.getRun(chiefRun1.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		await vi.waitFor(() => expect(chiefSidecar1.status).toBe("exited"), { timeout: 3_000 });
+
+		// 5. Subsequent turns on both bots spawn brand-new sidecars with updated proxy env.
+		const beforeRespawnCount = spawned.length;
+		const workerRun2 = await runtime.sendMessage(worker.id, "WORKER_TURN_2");
+		await vi.waitFor(() => expect(store.getRun(workerRun2.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		const chiefRun2 = await runtime.sendMessage(chief.id, "CHIEF_TURN_2");
+		await vi.waitFor(() => expect(store.getRun(chiefRun2.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		expect(spawned.length).toBe(beforeRespawnCount + 2);
+		const workerSidecar2 = spawned[beforeRespawnCount]!.sc;
+		const chiefSidecar2 = spawned[beforeRespawnCount + 1]!.sc;
+		expect(workerSidecar2).not.toBe(workerSidecar1);
+		expect(chiefSidecar2).not.toBe(chiefSidecar1);
+		expect(workerSidecar2.status).toBe("ready");
+		expect(chiefSidecar2.status).toBe("ready");
+
+		// 6. Parallel branch thread active during proxy change also completes cleanly, then recycles immediately.
+		const chiefHoldRun = await runtime.sendMessage(chief.id, "CHIEF_MAIN_HOLD_FOR_BRANCH");
+		await chiefMain2Started.promise;
+		const queuedForBranch = await runtime.sendMessage(chief.id, "BRANCH_INFLIGHT_TURN");
+		const branchSpawnBefore = spawned.length;
+		const forked = await runtime.forkQueuedRunToBranch(queuedForBranch.id, "Proxy Branch");
+		await branchTurn1Started.promise;
+		const branchSidecar1 = spawned[branchSpawnBefore]!.sc;
+		expect(branchSidecar1.status).toBe("ready");
+
+		await runtime.recycleSidecarsOnProxyChange();
+		// Idle workerSidecar2 disposed immediately; both active chiefSidecar2 & branchSidecar1 stay alive.
+		expect(workerSidecar2.status).toBe("exited");
+		expect(chiefSidecar2.status).toBe("ready");
+		expect(branchSidecar1.status).toBe("ready");
+
+		chiefMain2Release.resolve();
+		branchTurn1Release.resolve();
+		await vi.waitFor(() => expect(store.getRun(chiefHoldRun.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		await vi.waitFor(() => expect(store.getRun(forked.run.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		await vi.waitFor(() => expect(chiefSidecar2.status).toBe("exited"), { timeout: 3_000 });
+		await vi.waitFor(() => expect(branchSidecar1.status).toBe("exited"), { timeout: 3_000 });
+	}, 20_000);
+
+	it("Wave 4.5 review (#148 #3b & #7, #159 #2): merges inherited process.env proxy with deps.proxyEnv overlay/direct override on ChannelManager WS and immediately recycles stale sidecar when active out-of-band RPC finishes", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-bot-wave45-ws-rpc-"));
+		const workRoot = path.join(rootDir, "work");
+		const sessionRoot = path.join(rootDir, "sessions");
+		const memoryRoot = path.join(rootDir, "memory");
+		const store = new LocalBotStore(path.join(rootDir, "bots.db"));
+		const events: BotEvent[] = [];
+		const spawned: FakeSidecar[] = [];
+
+		const rpcStarted = Promise.withResolvers<void>();
+		const rpcRelease = Promise.withResolvers<void>();
+		let holdMcpRpc = false;
+
+		// Save and clear process-level proxy env vars for hermetic testing of inherited vs overlay vs direct.
+		const proxyEnvKeys = [
+			"PI_PROXY",
+			"HTTPS_PROXY",
+			"https_proxy",
+			"HTTP_PROXY",
+			"http_proxy",
+			"ALL_PROXY",
+			"all_proxy",
+			"NO_PROXY",
+			"no_proxy",
+		] as const;
+		const savedProcessProxyEnv: Record<string, string | undefined> = {};
+		for (const key of proxyEnvKeys) {
+			savedProcessProxyEnv[key] = process.env[key];
+			delete process.env[key];
+		}
+
+		// Intercept direct native WebSocket ONLY for our synthetic direct-check hostname so proxyDirect verification
+		// is deterministic and performs zero external DNS/network I/O.
+		const directWsSeen = Promise.withResolvers<string>();
+		const OriginalWebSocket = globalThis.WebSocket;
+		class DirectStubWebSocket {
+			readyState = 0;
+			send(): void {}
+			close(): void {
+				this.readyState = 3;
+			}
+			addEventListener(): void {}
+			removeEventListener(): void {}
+		}
+		globalThis.WebSocket = new Proxy(OriginalWebSocket, {
+			construct(target, args, newTarget) {
+				const rawUrl = args[0];
+				const urlStr = typeof rawUrl === "string" ? rawUrl : rawUrl instanceof URL ? rawUrl.toString() : "";
+				if (urlStr.includes("direct-check.slack.com")) {
+					directWsSeen.resolve(urlStr);
+					return new DirectStubWebSocket() as unknown as WebSocket;
+				}
+				return Reflect.construct(target, args, newTarget) as WebSocket;
+			},
+		});
+
+		// Spin up two loopback HTTP CONNECT spy servers so we can prove LocalBotRuntime's ChannelManager WS
+		// inherits `process.env.HTTPS_PROXY`, reconnects to a new proxy on `recycleSidecarsOnProxyChange()`,
+		// and honors `proxyDirect` (`{ HTTPS_PROXY: "" }`) over inherited `process.env`!
+		const openProxySockets = new Set<net.Socket>();
+		const startConnectProxySpy = async () => {
+			const targets: string[] = [];
+			const seen = Promise.withResolvers<void>();
+			const server = net.createServer(socket => {
+				openProxySockets.add(socket);
+				socket.once("close", () => openProxySockets.delete(socket));
+				socket.once("data", chunk => {
+					const firstLine = chunk.toString("utf8").split("\r\n")[0] ?? "";
+					const match = /^CONNECT\s+(\S+)\s+HTTP\/1\.\d/i.exec(firstLine);
+					if (match?.[1]) {
+						targets.push(match[1]);
+						seen.resolve();
+					}
+					// Keep the tunnel open so SlackSocketAdapter stays running without self-reconnecting.
+					socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+				});
+			});
+			const listening = Promise.withResolvers<number>();
+			server.listen(0, "127.0.0.1", () => {
+				const addr = server.address();
+				listening.resolve(typeof addr === "object" && addr ? addr.port : 0);
+			});
+			return { server, port: await listening.promise, targets, seen };
+		};
+		const proxy1 = await startConnectProxySpy();
+		const proxy2 = await startConnectProxySpy();
+
+		// Inherited terminal proxy points at proxy1; deps.proxyEnv() initially returns only the NO_PROXY overlay
+		// (matching resolveProxyForSpawn() when no explicit GUI proxyUrl pref is set).
+		process.env.HTTPS_PROXY = `http://127.0.0.1:${proxy1.port}`;
+		let currentProxyEnv: Record<string, string> = {
+			NO_PROXY: "localhost,127.0.0.1",
+			no_proxy: "localhost,127.0.0.1",
+		};
+		let slackWsUrl = "wss://wss-primary.slack.com/link/?ticket=test-w45";
+		const fetchImpl = vi.fn(async (input: string | URL | Request) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("apps.connections.open")) {
+				return new Response(JSON.stringify({ ok: true, url: slackWsUrl }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				});
+			}
+			return new Response(JSON.stringify({ ok: true }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		});
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot,
+			sessionRoot,
+			memoryRoot,
+			autoBootstrapExecutiveRoutines: false,
+			fetchImpl,
+			proxyEnv: async () => ({ ...currentProxyEnv }),
+			createSidecar: spec => {
+				const sc = new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type === "prompt") {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "booted" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (cmd.type === "get_mcp_servers") {
+						if (holdMcpRpc) {
+							rpcStarted.resolve();
+							await rpcRelease.promise;
+						}
+						return { data: { servers: [] } };
+					}
+				});
+				spawned.push(sc);
+				return sc;
+			},
+			emit: ev => events.push(ev),
+		});
+
+		cleanups.push(async () => {
+			rpcRelease.resolve();
+			await runtime.dispose();
+			store.close();
+			globalThis.WebSocket = OriginalWebSocket;
+			for (const key of proxyEnvKeys) {
+				const original = savedProcessProxyEnv[key];
+				if (original === undefined) delete process.env[key];
+				else process.env[key] = original;
+			}
+			for (const sock of openProxySockets) sock.destroy();
+			openProxySockets.clear();
+			const closeServer = (srv: net.Server) => {
+				const d = Promise.withResolvers<void>();
+				srv.close(() => d.resolve());
+				return d.promise;
+			};
+			await Promise.all([closeServer(proxy1.server), closeServer(proxy2.server)]);
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+
+		// 1a. Finding #159 #2: Inherited process.env.HTTPS_PROXY + overlay `{ NO_PROXY }` must tunnel through proxy1.
+		await runtime.updateExecutiveSettings({
+			messagingChannels: [
+				{
+					id: "ch-slack-ws-proxy",
+					kind: "slack",
+					name: "Slack Proxy WS",
+					enabled: true,
+					mode: "socket",
+					appToken: "xapp-test-token",
+					botToken: "xoxb-test-token",
+					allowedUserIds: ["U123"],
+					updatedAt: Date.now(),
+				},
+			],
+		});
+		await vi.waitFor(() => expect(proxy1.targets).toContain("wss-primary.slack.com:443"), { timeout: 5_000 });
+		await proxy1.seen.promise;
+		expect(proxy2.targets).toHaveLength(0);
+
+		// 1b. Finding #3b & #154: Explicit GUI proxy override + recycleSidecarsOnProxyChange() force-restarts WS onto proxy2.
+		currentProxyEnv = {
+			HTTPS_PROXY: `http://127.0.0.1:${proxy2.port}`,
+			https_proxy: `http://127.0.0.1:${proxy2.port}`,
+		};
+		await runtime.recycleSidecarsOnProxyChange();
+		await vi.waitFor(() => expect(proxy2.targets).toContain("wss-primary.slack.com:443"), { timeout: 5_000 });
+		await proxy2.seen.promise;
+
+		// 1c. Finding #159 #2 (proxyDirect): Empty-string proxy override must defeat inherited process.env.HTTPS_PROXY
+		//     and connect directly instead of dialing proxy1 or proxy2.
+		slackWsUrl = "wss://direct-check.slack.com/link/?ticket=direct";
+		currentProxyEnv = {
+			PI_PROXY: "",
+			HTTPS_PROXY: "",
+			https_proxy: "",
+			HTTP_PROXY: "",
+			http_proxy: "",
+			ALL_PROXY: "",
+			all_proxy: "",
+		};
+		await runtime.recycleSidecarsOnProxyChange();
+		const directUrl = await directWsSeen.promise;
+		expect(directUrl).toBe("wss://direct-check.slack.com/link/?ticket=direct");
+		expect(proxy1.targets).not.toContain("direct-check.slack.com:443");
+		expect(proxy2.targets).not.toContain("direct-check.slack.com:443");
+
+		// Disable channel before testing RPC recycling so background reconnect timers stay quiet.
+		await runtime.updateExecutiveSettings({ messagingChannels: [] });
+
+		// 2. Finding #7: Out-of-band tracked RPC (`#activeRpcCounts > 0`) on idle bot holds sidecar alive during
+		//    recycleSidecarsOnProxyChange(), then IMMEDIATELY recycles it when the RPC finishes (zero idle lag).
+		const bootRun = await runtime.sendMessage(chief.id, "Boot chief");
+		await vi.waitFor(() => expect(store.getRun(bootRun.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		const sidecar1 = spawned[0]!;
+		expect(sidecar1.status).toBe("ready");
+
+		holdMcpRpc = true;
+		const rpcPromise = runtime.searchConnectors("", { botId: chief.id, refresh: true });
+		await rpcStarted.promise;
+		await runtime.recycleSidecarsOnProxyChange();
+		// Still alive while tracked RPC is in flight.
+		expect(sidecar1.status).toBe("ready");
+
+		// Completing the tracked RPC drops #activeRpcCounts to 0 -> immediate disposal!
+		rpcRelease.resolve();
+		await rpcPromise;
+		expect(sidecar1.status).toBe("exited");
+	}, 20_000);
 });

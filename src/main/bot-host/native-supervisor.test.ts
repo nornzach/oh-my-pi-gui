@@ -6,6 +6,7 @@ import {
 	NativeHostSupervisor,
 	resolveDefaultOmpBin,
 	rewriteVirtualPathsInShellScript,
+	sanitizeNativeProxyEnv,
 	validateNativeWorkDir,
 } from "./native-supervisor";
 import type { BotProfile } from "./protocol";
@@ -368,6 +369,95 @@ sleep 30
 
 		s1.close();
 		s2.close();
+		await supervisor.dispose();
+	});
+
+	test("Wave-4.5: strips unsupported socks*:// proxy vars while preserving HTTP/HTTPS proxies when spawning native omp", async () => {
+		const sanitized = sanitizeNativeProxyEnv({
+			HTTP_PROXY: "http://127.0.0.1:7890",
+			HTTPS_PROXY: "https://proxy.example:8443",
+			ALL_PROXY: "socks5://127.0.0.1:1080",
+			all_proxy: "socks5h://127.0.0.1:1080",
+			PI_PROXY: "http://127.0.0.1:7891",
+			http_proxy: "socks4://127.0.0.1:1080",
+			NO_PROXY: "localhost,127.0.0.1",
+			KEEP_ME: "yes",
+		});
+		expect(sanitized.HTTP_PROXY).toBe("http://127.0.0.1:7890");
+		expect(sanitized.HTTPS_PROXY).toBe("https://proxy.example:8443");
+		expect(sanitized.PI_PROXY).toBe("http://127.0.0.1:7891");
+		expect(sanitized.NO_PROXY).toBe("localhost,127.0.0.1");
+		expect(sanitized.KEEP_ME).toBe("yes");
+		expect(sanitized.ALL_PROXY).toBeUndefined();
+		expect(sanitized.all_proxy).toBeUndefined();
+		expect(sanitized.http_proxy).toBeUndefined();
+
+		// End-to-end live spawn via connectExec verifying actual child process env
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-native-proxy-"));
+		cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
+		const dataDir = path.join(root, "data");
+		const agentDir = path.join(root, "agent");
+		const envDumpFile = path.join(root, "child-env.json");
+		const fakeBin = path.join(root, "fake-omp-proxy.sh");
+		await fs.writeFile(
+			fakeBin,
+			`#!/bin/sh
+printf '{"ALL_PROXY":"%s","HTTPS_PROXY":"%s","PI_PROXY":"%s"}\\n' "\${ALL_PROXY:-}" "\${HTTPS_PROXY:-}" "\${PI_PROXY:-}" > ${JSON.stringify(envDumpFile)}
+echo '{"type":"log","level":"info","message":"env-dumped"}'
+sleep 30
+`,
+			{ mode: 0o755 },
+		);
+
+		const prevAll = process.env.ALL_PROXY;
+		const prevHttps = process.env.HTTPS_PROXY;
+		const prevPi = process.env.PI_PROXY;
+		process.env.ALL_PROXY = "socks5://127.0.0.1:1080";
+		process.env.HTTPS_PROXY = "http://127.0.0.1:7890";
+		process.env.PI_PROXY = "http://127.0.0.1:7891";
+		cleanups.push(() => {
+			if (prevAll === undefined) delete process.env.ALL_PROXY;
+			else process.env.ALL_PROXY = prevAll;
+			if (prevHttps === undefined) delete process.env.HTTPS_PROXY;
+			else process.env.HTTPS_PROXY = prevHttps;
+			if (prevPi === undefined) delete process.env.PI_PROXY;
+			else process.env.PI_PROXY = prevPi;
+		});
+
+		const supervisor = new NativeHostSupervisor({ dataDir, agentDir, ompBin: fakeBin });
+		cleanups.push(() => supervisor.dispose());
+		const dumpedReady = Promise.withResolvers<void>();
+		const session = await supervisor.connectExec(
+			makeBot("55555555-5555-4555-8555-555555555555"),
+			"",
+			frame => {
+				if (
+					frame &&
+					typeof frame === "object" &&
+					(frame as { type?: unknown }).type === "log" &&
+					(frame as { message?: unknown }).message === "env-dumped"
+				) {
+					dumpedReady.resolve();
+				}
+			},
+			() => dumpedReady.resolve(),
+		);
+		await dumpedReady.promise;
+		const dumped = JSON.parse(await fs.readFile(envDumpFile, "utf8")) as Record<string, string>;
+		expect(dumped.ALL_PROXY).toBe("");
+		expect(dumped.HTTPS_PROXY).toBe("http://127.0.0.1:7890");
+		expect(dumped.PI_PROXY).toBe("http://127.0.0.1:7891");
+		session.close();
+
+		// #148 Finding #6: command() also sanitizes socks5:// from process.env and extra env overrides
+		const cmdRes = await supervisor.command(
+			"55555555-5555-4555-8555-555555555555",
+			["/bin/sh", "-c", 'printf "%s|%s" "$ALL_PROXY" "$HTTPS_PROXY"'],
+			{ env: { ALL_PROXY: "socks5h://127.0.0.1:1080" } },
+		);
+		expect(cmdRes.exitCode).toBe(0);
+		expect(cmdRes.stdout).toBe("|http://127.0.0.1:7890");
+
 		await supervisor.dispose();
 	});
 });

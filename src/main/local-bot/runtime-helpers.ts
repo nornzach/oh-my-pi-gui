@@ -1,9 +1,11 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { CIRCUIT_BREAKER_THRESHOLD } from "../../shared/bot-core/autonomy-snapshot";
 import type { BotBrainFs } from "../../shared/bot-core/brain-fs";
+import { isRecord } from "../../shared/bot-core/message-utils";
 import {
 	PRECHECK_MAX_STDOUT_BYTES,
 	type PrecheckDecision,
@@ -22,6 +24,7 @@ import type {
 	MessagingChannelConfig,
 } from "../../shared/bot-protocol";
 import type { ChannelStatusSnapshot } from "../../shared/ipc-types";
+import type { RpcMcpServerInput } from "../../shared/rpc-types";
 import type { ChannelConfig, ChannelQuietHours } from "../bot-host/channels/types";
 import type { StoredChannelSecret } from "./store";
 
@@ -60,6 +63,74 @@ const SENSITIVE_ATTACH_FILENAMES = new Set([
 const SENSITIVE_ATTACH_ENV_RE = /^\.env(?:\..+)?$/i;
 const SAFE_ATTACH_ENV_EXAMPLE_RE = /^\.env\.(?:example|sample|template)$/i;
 const SENSITIVE_ATTACH_EXT_RE = /\.(?:pem|key|p12|pfx|jks|kdbx)$/i;
+
+export function parseRawMcpServerEntry(rawJson: string, name: string): RpcMcpServerInput | null {
+	try {
+		const parsed = JSON.parse(rawJson) as unknown;
+		if (!isRecord(parsed) || !isRecord(parsed.mcpServers)) return null;
+		const entry = parsed.mcpServers[name];
+		if (!isRecord(entry)) return null;
+		const url = typeof entry.url === "string" && entry.url.trim() ? entry.url.trim() : undefined;
+		const command = typeof entry.command === "string" && entry.command.trim() ? entry.command.trim() : undefined;
+		const rawType = entry.type ?? entry.transport;
+		const transport: "stdio" | "http" | "sse" =
+			rawType === "stdio" || rawType === "http" || rawType === "sse"
+				? rawType
+				: command && !url
+					? "stdio"
+					: url
+						? "http"
+						: "stdio";
+		const timeoutVal =
+			typeof entry.timeoutMs === "number" && Number.isFinite(entry.timeoutMs) && entry.timeoutMs > 0
+				? Math.round(entry.timeoutMs)
+				: typeof entry.timeout === "number" && Number.isFinite(entry.timeout) && entry.timeout > 0
+					? Math.round(entry.timeout)
+					: undefined;
+		const platforms = Array.isArray(entry.platforms)
+			? entry.platforms
+					.filter((item): item is string => typeof item === "string")
+					.map(item => item.trim())
+					.filter(Boolean)
+			: undefined;
+		if (transport === "http" || transport === "sse") {
+			if (!url) return null;
+			const headers: Record<string, string> = {};
+			if (isRecord(entry.headers)) {
+				for (const [k, v] of Object.entries(entry.headers)) {
+					if (typeof v === "string") headers[k] = v;
+				}
+			}
+			return {
+				transport,
+				url,
+				...(Object.keys(headers).length > 0 ? { headers } : {}),
+				...(timeoutVal !== undefined ? { timeoutMs: timeoutVal } : {}),
+				...(platforms && platforms.length > 0 ? { platforms } : {}),
+			};
+		}
+		if (!command) return null;
+		const args = Array.isArray(entry.args)
+			? entry.args.filter((item): item is string => typeof item === "string")
+			: undefined;
+		const env: Record<string, string> = {};
+		if (isRecord(entry.env)) {
+			for (const [k, v] of Object.entries(entry.env)) {
+				if (typeof v === "string") env[k] = v;
+			}
+		}
+		return {
+			transport: "stdio",
+			command,
+			...(args && args.length > 0 ? { args } : {}),
+			...(Object.keys(env).length > 0 ? { env } : {}),
+			...(timeoutVal !== undefined ? { timeoutMs: timeoutVal } : {}),
+			...(platforms && platforms.length > 0 ? { platforms } : {}),
+		};
+	} catch {
+		return null;
+	}
+}
 
 export function killBgProcess(child: ChildProcess, signal: NodeJS.Signals = "SIGTERM"): void {
 	try {
@@ -233,6 +304,87 @@ export async function runShellPrecheck(
 		deferred.resolve(parsePrecheckOutput(exitCode, stdout, { timedOut, stdoutTruncated }));
 	});
 	return await deferred.promise;
+}
+
+export function resolveConfinedPath(root: string, relPath: string): string {
+	if (/[\0\r\n]/.test(relPath)) {
+		throw new Error("Path must remain inside the bot workspace.");
+	}
+	const trimmed = relPath.trim();
+	const normalizedRoot = path.resolve(root);
+	if (trimmed === "" || trimmed === "." || trimmed === "/") {
+		return normalizedRoot;
+	}
+	if (path.isAbsolute(trimmed)) {
+		const absCandidate = path.resolve(trimmed);
+		if (absCandidate === normalizedRoot || absCandidate.startsWith(`${normalizedRoot}${path.sep}`)) {
+			return absCandidate;
+		}
+		try {
+			const realRoot = realpathSync(normalizedRoot);
+			if (absCandidate === realRoot || absCandidate.startsWith(`${realRoot}${path.sep}`)) {
+				const rel = path.relative(realRoot, absCandidate);
+				return rel ? path.join(normalizedRoot, rel) : normalizedRoot;
+			}
+		} catch {
+			// root not yet created on disk; reject below
+		}
+		throw new Error("Path must remain inside the bot workspace.");
+	}
+	const resolved = path.resolve(normalizedRoot, trimmed);
+	if (resolved !== normalizedRoot && !resolved.startsWith(`${normalizedRoot}${path.sep}`)) {
+		throw new Error("Path must remain inside the bot workspace.");
+	}
+	return resolved;
+}
+
+export async function resolveConfinedRealPath(root: string, relPath: string, mode: "read" | "write"): Promise<string> {
+	const target = resolveConfinedPath(root, relPath);
+	const realRoot = await fs.realpath(root);
+	const isInside = (candidate: string) => candidate === realRoot || candidate.startsWith(`${realRoot}${path.sep}`);
+	if (mode === "read") {
+		const realTarget = await fs.realpath(target);
+		if (!isInside(realTarget)) {
+			throw new Error("Path must remain inside the bot workspace.");
+		}
+		return realTarget;
+	}
+	// Write mode: forbid writing through any existing symlink along the path or at target itself.
+	const relFromRoot = path.relative(path.resolve(root), target);
+	if (relFromRoot) {
+		const parts = relFromRoot.split(path.sep).filter(Boolean);
+		let cursor = path.resolve(root);
+		for (const segment of parts) {
+			cursor = path.join(cursor, segment);
+			try {
+				const st = await fs.lstat(cursor);
+				if (st.isSymbolicLink()) {
+					throw new Error("Symlinks are not allowed inside the bot workspace.");
+				}
+			} catch (err) {
+				if ((err as NodeJS.ErrnoException)?.code === "ENOENT") break;
+				throw err;
+			}
+		}
+	}
+	// Verify nearest existing ancestor resolves inside realRoot.
+	let ancestor = target;
+	while (ancestor !== path.dirname(ancestor)) {
+		try {
+			const realAncestor = await fs.realpath(ancestor);
+			if (!isInside(realAncestor)) {
+				throw new Error("Path must remain inside the bot workspace.");
+			}
+			break;
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+				ancestor = path.dirname(ancestor);
+				continue;
+			}
+			throw err;
+		}
+	}
+	return target;
 }
 
 export function formatByteSize(bytes: number): string {

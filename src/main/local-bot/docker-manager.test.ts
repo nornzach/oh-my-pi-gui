@@ -229,6 +229,7 @@ describe("LocalDockerManager (SB-P2-5)", () => {
 			execCommand,
 			getProxyEnv: async () => ({
 				HTTP_PROXY: "http://127.0.0.1:7890",
+				ALL_PROXY: "socks5://127.0.0.1:1080",
 				NO_PROXY: "corp.internal",
 			}),
 		});
@@ -244,14 +245,20 @@ describe("LocalDockerManager (SB-P2-5)", () => {
 		for (const requiredHost of [
 			"corp.internal",
 			"127.0.0.1",
+			"127.0.0.0/8",
 			"localhost",
 			"::1",
+			"host.docker.internal",
+			"169.254.0.0/16",
+			"metadata.google.internal",
 			"omp-bot-host-supervisor",
 			"supervisor",
 			"host",
 		]) {
 			expect(overrideYaml).toContain(requiredHost);
 		}
+		expect(overrideYaml).toContain("http://host.docker.internal:7890");
+		expect(overrideYaml).not.toContain("socks5");
 		expect(overrideYaml).toContain("NO_PROXY:");
 		expect(overrideYaml).toContain("no_proxy:");
 

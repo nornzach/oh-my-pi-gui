@@ -794,8 +794,11 @@ describe("SshBotDeployer", () => {
 			fs.readFile(installerPath, "utf8"),
 		]);
 
-		// P0-16: compose.yml passes NO_PROXY & no_proxy with internal hosts on both supervisor and host.
-		expect(composeYaml).toContain("127.0.0.1,localhost,::1,omp-bot-host-supervisor,supervisor,host");
+		// P0-16 + #148 #2b: compose.yml passes NO_PROXY & no_proxy with internal/loopback/host-gateway/IMDS hosts on both supervisor and host.
+		expect(composeYaml).toContain(
+			"127.0.0.1,127.0.0.0/8,localhost,::1,host.docker.internal,169.254.0.0/16,metadata.google.internal,omp-bot-host-supervisor,supervisor,host",
+		);
+		expect(composeYaml.match(/host\.docker\.internal:host-gateway/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
 		expect(composeYaml.match(/NO_PROXY:/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
 		expect(composeYaml.match(/no_proxy:/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
 
@@ -863,5 +866,20 @@ describe("SshBotDeployer", () => {
 				await expect(fs.stat(canary)).rejects.toThrow();
 			}
 		}
+
+		// Wave-4.5: install-bot-host.sh must never hardcode China-specific DNS/ISP/npm mirrors
+		// and must default stub/Tailscale Docker DNS strictly to global resolvers (1.1.1.1,8.8.8.8).
+		expect(installerSh).not.toMatch(
+			/223\.5\.5\.5|223\.6\.6\.6|119\.29\.29\.29|114\.114\.114\.114|180\.76\.76\.76|alidns|aliyun|dnspod|npmmirror|taobao|daocloud|tsinghua|ustc|chinamobile|chinaunicom|chinatelecom/i,
+		);
+		expect(installerSh).toContain('PERSIST_OMP_BOT_DNS="1.1.1.1,8.8.8.8"');
+		expect(installerSh).toMatch(/PERSIST_OMP_BOT_DNS="\$\{HOST_RESOLV_SERVER\},1\.1\.1\.1,8\.8\.8\.8"/);
+		// #148 Findings #1, #2b, #4: extra_hosts on supervisor & host, host.docker.internal/IMDS in NO_PROXY,
+		// Clash fake-ip 198.18.0.0/15 exclusion, lowercase proxy persistence, and OMP_BOT_DNS_CUSTOM upgrade guard.
+		expect(installerSh.match(/host\.docker\.internal:host-gateway/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
+		expect(installerSh).toContain("host.docker.internal,169.254.0.0/16,metadata.google.internal");
+		expect(installerSh).toContain("198\\.(18|19)\\.");
+		expect(installerSh).toContain("OMP_BOT_DNS_CUSTOM=");
+		expect(installerSh).toContain("PERSIST_HTTPS_PROXY_LOWER=");
 	});
 });

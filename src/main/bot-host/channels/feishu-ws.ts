@@ -25,22 +25,23 @@ import {
 	type Pbbp2Frame,
 	withPbbp2Header,
 } from "./feishu-pbbp2";
-import type {
-	ChannelActionKind,
-	ChannelActionOutcome,
-	ChannelInboundCallbacks,
-	ChannelSendResult,
-	ChannelTestResult,
-	ChannelWebSocketFactory,
-	ChannelWebSocketLike,
-	FeishuChannelConfig,
-	FetchLike,
-	InboundChannelAction,
-	InboundChannelMessage,
-	MessagingChannelAdapter,
-	OutboundApprovalPayload,
-	OutboundBriefingPayload,
-	OutboundHumanRequestPayload,
+import {
+	type ChannelActionKind,
+	type ChannelActionOutcome,
+	type ChannelInboundCallbacks,
+	type ChannelSendResult,
+	type ChannelTestResult,
+	type ChannelWebSocketFactory,
+	type ChannelWebSocketLike,
+	createDefaultChannelWebSocket,
+	type FeishuChannelConfig,
+	type FetchLike,
+	type InboundChannelAction,
+	type InboundChannelMessage,
+	type MessagingChannelAdapter,
+	type OutboundApprovalPayload,
+	type OutboundBriefingPayload,
+	type OutboundHumanRequestPayload,
 } from "./types";
 
 const FEISHU_CHINA_BASE = "https://open.feishu.cn";
@@ -76,10 +77,6 @@ interface ChunkAssembly {
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: false });
-
-function defaultWebSocketFactory(url: string): ChannelWebSocketLike {
-	return new WebSocket(url) as unknown as ChannelWebSocketLike;
-}
 
 function truncateText(text: string, maxChars: number): string {
 	if (text.length <= maxChars) return text;
@@ -245,7 +242,7 @@ export class FeishuWsAdapter implements MessagingChannelAdapter {
 		this.#allowInboundCommands = config.allowInboundCommands !== false;
 		this.#callbacks = options.callbacks ?? {};
 		this.#fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
-		this.#webSocketFactory = options.webSocketFactory ?? defaultWebSocketFactory;
+		this.#webSocketFactory = options.webSocketFactory ?? (url => createDefaultChannelWebSocket(url));
 		this.#now = options.now ?? (() => new Date());
 		this.#reconnectDelaysMs = options.reconnectDelaysMs ?? RECONNECT_BACKOFF_MS;
 	}

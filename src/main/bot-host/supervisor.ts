@@ -9,7 +9,7 @@ import type { Server, ServerWebSocket, Subprocess } from "bun";
 import { isValidVaultKeyName } from "../../shared/bot-core/secret-vault";
 import { isSensitiveSecretKey } from "../../shared/bot-core/secrets";
 import { BOT_SIDECAR_RETRY_YAML, isDefaultPrimaryModelKey } from "../../shared/bot-retry";
-import { mergeNoProxy } from "../../shared/proxy";
+import { isSupportedHttpProxyUrl, mergeNoProxy, rewriteLoopbackProxyForDocker } from "../../shared/proxy";
 import {
 	ensureAgentDbSchemaVersion,
 	mergeAgentDbCredentials,
@@ -778,16 +778,35 @@ const PROXY_ENV_KEYS = [
 	"all_proxy",
 ] as const;
 
-const INTERNAL_DOCKER_NO_PROXY = "127.0.0.1,localhost,::1,omp-bot-host-supervisor,supervisor,host";
+const INTERNAL_DOCKER_NO_PROXY =
+	"127.0.0.1,127.0.0.0/8,localhost,::1,host.docker.internal,169.254.0.0/16,metadata.google.internal,omp-bot-host-supervisor,supervisor,host";
 
-export function buildContainerProxyEnvArgs(env: Record<string, string | undefined> = process.env): string[] {
-	const args: string[] = [];
+export function resolveContainerProxyEnvMap(
+	env: Record<string, string | undefined> = process.env,
+	options?: { includeEmptyCleared?: boolean },
+): Record<string, string> {
+	const resolved: Record<string, string> = {};
+	const includeEmptyCleared = options?.includeEmptyCleared === true;
 	for (const key of PROXY_ENV_KEYS) {
-		const val = env[key]?.trim();
-		if (val) args.push("-e", `${key}=${val}`);
+		const raw = env[key]?.trim();
+		if (raw && isSupportedHttpProxyUrl(raw)) {
+			resolved[key] = rewriteLoopbackProxyForDocker(raw).url;
+		} else if (includeEmptyCleared) {
+			resolved[key] = "";
+		}
 	}
 	const mergedNoProxy = mergeNoProxy(env.NO_PROXY, env.no_proxy, INTERNAL_DOCKER_NO_PROXY);
-	args.push("-e", `NO_PROXY=${mergedNoProxy}`, "-e", `no_proxy=${mergedNoProxy}`);
+	resolved.NO_PROXY = mergedNoProxy;
+	resolved.no_proxy = mergedNoProxy;
+	return resolved;
+}
+
+export function buildContainerProxyEnvArgs(env: Record<string, string | undefined> = process.env): string[] {
+	const resolved = resolveContainerProxyEnvMap(env);
+	const args: string[] = [];
+	for (const [key, val] of Object.entries(resolved)) {
+		args.push("-e", `${key}=${val}`);
+	}
 	return args;
 }
 
@@ -846,6 +865,7 @@ export interface BuildContainerRunArgsInput {
 	dnsRunArgs: string[];
 	proxyRunArgs: string[];
 	useAuthGateway: boolean;
+	authGatewayUrl?: string;
 	authFile?: string;
 	localSupervisorSeed: boolean;
 	mountSeedIntoBot: boolean;
@@ -853,8 +873,6 @@ export interface BuildContainerRunArgsInput {
 }
 
 export function buildContainerRunArgs(input: BuildContainerRunArgsInput): string[] {
-	const needsHostGateway =
-		input.useAuthGateway || input.proxyRunArgs.some(arg => arg.includes("host.docker.internal"));
 	const pidsLimit = input.profile === "headless" ? "512" : "2048";
 	return [
 		"run",
@@ -863,7 +881,9 @@ export function buildContainerRunArgs(input: BuildContainerRunArgsInput): string
 		input.name,
 		"--network",
 		input.network,
-		...(needsHostGateway ? ["--add-host=host.docker.internal:host-gateway"] : []),
+		// Always register host.docker.internal so live `.env` proxy additions via `startExec`
+		// work on Linux without recreating existing bot containers (#148 Finding #1).
+		"--add-host=host.docker.internal:host-gateway",
 		...input.dnsRunArgs,
 		"--restart",
 		"unless-stopped",
@@ -952,6 +972,7 @@ async function createContainer(
 		dnsRunArgs,
 		proxyRunArgs,
 		useAuthGateway,
+		authGatewayUrl: process.env.OMP_BOT_AUTH_GATEWAY_URL?.trim() || undefined,
 		authFile,
 		localSupervisorSeed,
 		mountSeedIntoBot,
@@ -3110,10 +3131,17 @@ async function startExec(
 		}
 	}
 
-	// Pass secret env values via the docker subprocess environment (`-e KEY` without `=VALUE`)
-	// so Vault secrets never appear in `/proc/<pid>/cmdline`, `ps aux`, or audit logs (P4-01).
+	// Pass sanitized/rewritten current proxy env vars AND vault secrets via the docker
+	// subprocess environment (`-e KEY` without `=VALUE`) so neither proxy credentials nor
+	// Vault secrets appear in `/proc/<pid>/cmdline`, `ps aux`, or audit logs (P4-01), while
+	// existing containers immediately pick up `.env` proxy edits & socks5 stripping without recreation.
+	const execProxyEnv = resolveContainerProxyEnvMap(process.env, { includeEmptyCleared: true });
 	const extraEnvArgs: string[] = [];
 	const validatedExtraEnv: Record<string, string> = {};
+	for (const [key, val] of Object.entries(execProxyEnv)) {
+		extraEnvArgs.push("-e", key);
+		validatedExtraEnv[key] = val;
+	}
 	if (init.extraEnv) {
 		let count = 0;
 		for (const [key, val] of Object.entries(init.extraEnv)) {
@@ -3121,6 +3149,7 @@ async function startExec(
 			if (
 				isValidVaultKeyName(key) &&
 				!RESERVED_EXEC_ENV_KEYS.has(key) &&
+				!(key in execProxyEnv) &&
 				typeof val === "string" &&
 				!val.includes("\0")
 			) {

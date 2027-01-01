@@ -357,6 +357,7 @@ interface Wave2LocalBotRuntimeCapabilities {
 	): Promise<BotExternalVaultProviderStatus>;
 	runDoctor(): Promise<BotDoctorReport>;
 	runDoctorHeal(action: BotDoctorHealAction): Promise<BotDoctorHealResult>;
+	recycleSidecarsOnProxyChange(): Promise<void>;
 }
 
 interface Wave2LocalBotRuntime
@@ -3850,10 +3851,14 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			throw new Error("Invalid preference key");
 		}
 		prefsStore.set(payload.key, payload.value);
-		// The proxy is spawn-time env: invalidate cached PAC resolution and refresh warm spares.
+		// The proxy is spawn-time env: invalidate cached PAC resolution, refresh warm spares,
+		// and recycle idle/cached Local Bot sidecars so they immediately pick up the new proxy config.
 		if (payload.key === "proxyUrl" || payload.key === "proxyDirect") {
 			deps.invalidateProxyCache?.();
 			sidecarPool.refreshSpare();
+			const liveLocalBots: Wave2LocalBotRuntime | null =
+				deps.getLocalBots?.() ?? resolvedLocalBots ?? deps.localBots ?? null;
+			void liveLocalBots?.recycleSidecarsOnProxyChange?.().catch(() => undefined);
 		}
 		if (payload.key === "language" && isLanguage(payload.value)) {
 			deps.getLocalBots?.()?.syncLanguage(payload.value);
@@ -3994,6 +3999,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		stagedSettingsImports.delete(request.previewId);
 		if ("proxyUrl" in result.appliedGuiPrefs || "proxyDirect" in result.appliedGuiPrefs) {
 			deps.invalidateProxyCache?.();
+			const liveLocalBots: Wave2LocalBotRuntime | null =
+				deps.getLocalBots?.() ?? resolvedLocalBots ?? deps.localBots ?? null;
+			void liveLocalBots?.recycleSidecarsOnProxyChange?.().catch(() => undefined);
 		}
 		if (
 			"proxyUrl" in result.appliedGuiPrefs ||

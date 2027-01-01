@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { LocalDockerStatus } from "../../shared/bot-protocol";
-import { mergeNoProxy } from "../../shared/proxy";
+import { isSupportedHttpProxyUrl, mergeNoProxy, rewriteLoopbackProxyForDocker } from "../../shared/proxy";
 import { materializeLocalAgentSeedDir } from "./agent-seed";
 
 const execFileAsync = promisify(execFile);
@@ -46,30 +46,11 @@ const CONTAINER_PROXY_KEYS = [
 	"all_proxy",
 	"no_proxy",
 ] as const;
-const INTERNAL_DOCKER_NO_PROXY = "127.0.0.1,localhost,::1,omp-bot-host-supervisor,supervisor,host";
+const INTERNAL_DOCKER_NO_PROXY =
+	"127.0.0.1,127.0.0.0/8,localhost,::1,host.docker.internal,169.254.0.0/16,metadata.google.internal,omp-bot-host-supervisor,supervisor,host";
 
 interface PersistedDockerConfig {
 	token: string;
-}
-
-function rewriteLoopbackProxyForContainer(rawUrl: string): string {
-	const trimmed = rawUrl.trim();
-	if (!trimmed) return "";
-	try {
-		const parsed = new URL(trimmed);
-		if (
-			parsed.hostname === "127.0.0.1" ||
-			parsed.hostname === "localhost" ||
-			parsed.hostname === "::1" ||
-			parsed.hostname === "[::1]"
-		) {
-			parsed.hostname = "host.docker.internal";
-			return parsed.toString().replace(/\/$/, "");
-		}
-		return trimmed;
-	} catch {
-		return trimmed;
-	}
 }
 
 export class LocalDockerManager {
@@ -328,8 +309,13 @@ export class LocalDockerManager {
 		for (const key of CONTAINER_PROXY_KEYS) {
 			const value = raw[key] ?? process.env[key];
 			if (!value?.trim()) continue;
-			out[key] =
-				key === "NO_PROXY" || key === "no_proxy" ? value.trim() : rewriteLoopbackProxyForContainer(value.trim());
+			const trimmed = value.trim();
+			if (key === "NO_PROXY" || key === "no_proxy") {
+				out[key] = trimmed;
+				continue;
+			}
+			if (!isSupportedHttpProxyUrl(trimmed)) continue;
+			out[key] = rewriteLoopbackProxyForDocker(trimmed).url;
 		}
 		const mergedNoProxy = mergeNoProxy(out.NO_PROXY, out.no_proxy, INTERNAL_DOCKER_NO_PROXY);
 		out.NO_PROXY = mergedNoProxy;

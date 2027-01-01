@@ -34,8 +34,9 @@ import {
 	parseCompanionBridgeFrame,
 	serializeCompanionBridgeFrame,
 } from "../../shared/companion-bridge-protocol";
-import { isUnsupportedProxyUrl, LOCAL_NO_PROXY, mergeNoProxy } from "../../shared/proxy";
+import { isSupportedHttpProxyUrl, isUnsupportedProxyUrl, LOCAL_NO_PROXY, mergeNoProxy } from "../../shared/proxy";
 import { type ActivityDigest, type ActivityHub, type ActivitySourceId, ALL_ACTIVITY_SOURCES } from "../activity-hub";
+import type { ChannelWebSocketFactory, ChannelWebSocketLike } from "../bot-host/channels/types";
 import type { LocalBotStore } from "./store";
 
 const DEFAULT_PING_INTERVAL_MS = 25_000;
@@ -523,7 +524,8 @@ type ProxiedSocketListener =
 	| ((event: { code?: number; reason?: string }) => void)
 	| ((event: unknown) => void);
 
-class ProxiedWebSocket implements CompanionSocketLike {
+export class ProxiedWebSocket implements CompanionSocketLike, ChannelWebSocketLike {
+	binaryType?: string;
 	#readyState = 0;
 	#listeners = new Map<string, Set<ProxiedSocketListener>>();
 	#connectReq: http.ClientRequest | null = null;
@@ -568,11 +570,16 @@ class ProxiedWebSocket implements CompanionSocketLike {
 		this.#listeners.get(type)?.delete(listener);
 	}
 
-	send(data: string): void {
+	send(data: string | Uint8Array): void {
 		if (this.#readyState !== 1 || !this.#rawSocket || this.#rawSocket.destroyed) {
 			throw new Error("WebSocket is not open.");
 		}
-		this.#rawSocket.write(encodeClientWsFrame(0x1, Buffer.from(data, "utf8")));
+		if (typeof data === "string") {
+			this.#rawSocket.write(encodeClientWsFrame(0x1, Buffer.from(data, "utf8")));
+			return;
+		}
+		const buf = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+		this.#rawSocket.write(encodeClientWsFrame(0x2, buf));
 	}
 
 	close(code = 1000, reason = ""): void {
@@ -676,12 +683,16 @@ class ProxiedWebSocket implements CompanionSocketLike {
 			headers: connectHeaders,
 		});
 		this.#connectReq = req;
+		req.setTimeout(15_000, () => {
+			this.#fail("Proxy CONNECT timed out.");
+		});
 
 		req.on("error", err => {
 			this.#fail(`Proxy connection failed: ${extractErrorText(err)}`);
 		});
 
 		req.on("connect", (res, tunnelSocket, head) => {
+			req.setTimeout(0);
 			this.#connectReq = null;
 			if (this.#closed) {
 				tunnelSocket.destroy();
@@ -900,7 +911,13 @@ class ProxiedWebSocket implements CompanionSocketLike {
 			}
 			if (opcode === 0x1 || opcode === 0x2) {
 				if (fin) {
-					this.#emit("message", { data: opcode === 0x1 ? payload.toString("utf8") : payload });
+					const data =
+						opcode === 0x1
+							? payload.toString("utf8")
+							: this.binaryType === "arraybuffer"
+								? payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength)
+								: payload;
+					this.#emit("message", { data });
 				} else {
 					this.#fragOpcode = opcode;
 					this.#fragChunks = [payload];
@@ -925,11 +942,160 @@ class ProxiedWebSocket implements CompanionSocketLike {
 					this.#fragOpcode = null;
 					this.#fragChunks = [];
 					this.#fragBytes = 0;
-					this.#emit("message", { data: assembledOpcode === 0x1 ? full.toString("utf8") : full });
+					const data =
+						assembledOpcode === 0x1
+							? full.toString("utf8")
+							: this.binaryType === "arraybuffer"
+								? full.buffer.slice(full.byteOffset, full.byteOffset + full.byteLength)
+								: full;
+					this.#emit("message", { data });
 				}
 			}
 		}
 	}
+}
+
+export type WebSocketProxyResolver = (url: string) => Promise<string | null> | string | null;
+
+export interface CreateProxiedWebSocketFactoryOptions {
+	createDirectSocket?: (url: string) => ChannelWebSocketLike;
+	createProxiedSocket?: (url: string, proxyUrl: string) => ChannelWebSocketLike;
+}
+
+class DeferredProxyWebSocket implements ChannelWebSocketLike {
+	#delegate: ChannelWebSocketLike | null = null;
+	#closed = false;
+	#binaryType: string | undefined;
+	readonly #listeners: Array<{ type: string; listener: ProxiedSocketListener }> = [];
+
+	constructor(
+		url: string,
+		proxyPromise: Promise<string | null>,
+		createDirect: (url: string) => ChannelWebSocketLike,
+		createProxied: (url: string, proxyUrl: string) => ChannelWebSocketLike,
+	) {
+		void proxyPromise
+			.catch(() => null)
+			.then(resolved => {
+				if (this.#closed) return;
+				const proxyUrl =
+					typeof resolved === "string" && isSupportedHttpProxyUrl(resolved.trim()) ? resolved.trim() : null;
+				let socket: ChannelWebSocketLike;
+				try {
+					socket = proxyUrl ? createProxied(url, proxyUrl) : createDirect(url);
+				} catch (err) {
+					this.#closed = true;
+					this.#emitLocal("error", err);
+					this.#emitLocal("close", { code: 1006, reason: extractErrorText(err) });
+					return;
+				}
+				if (this.#binaryType !== undefined) {
+					socket.binaryType = this.#binaryType;
+				}
+				for (const entry of this.#listeners) {
+					this.#attachToDelegate(socket, entry.type, entry.listener);
+				}
+				this.#delegate = socket;
+			});
+	}
+
+	get readyState(): number {
+		if (this.#closed) return 3;
+		return this.#delegate?.readyState ?? 0;
+	}
+
+	get binaryType(): string | undefined {
+		return this.#delegate ? this.#delegate.binaryType : this.#binaryType;
+	}
+
+	set binaryType(value: string | undefined) {
+		this.#binaryType = value;
+		if (this.#delegate) {
+			this.#delegate.binaryType = value;
+		}
+	}
+
+	send(data: string | Uint8Array): void {
+		if (!this.#delegate || this.#closed) {
+			throw new Error("WebSocket is not open.");
+		}
+		this.#delegate.send(data);
+	}
+
+	close(code = 1000, reason = ""): void {
+		if (this.#delegate) {
+			this.#delegate.close(code, reason);
+			return;
+		}
+		if (this.#closed) return;
+		this.#closed = true;
+		queueMicrotask(() => {
+			this.#emitLocal("close", { code, reason });
+		});
+	}
+
+	addEventListener(type: "open", listener: () => void): void;
+	addEventListener(type: "message", listener: (event: { data: unknown }) => void): void;
+	addEventListener(type: "close", listener: (event: { code?: number; reason?: string }) => void): void;
+	addEventListener(type: "error", listener: (event: unknown) => void): void;
+	addEventListener(type: string, listener: ProxiedSocketListener): void {
+		this.#listeners.push({ type, listener });
+		if (this.#delegate) {
+			this.#attachToDelegate(this.#delegate, type, listener);
+		}
+	}
+
+	#attachToDelegate(socket: ChannelWebSocketLike, type: string, listener: ProxiedSocketListener): void {
+		if (type === "open") socket.addEventListener("open", listener as () => void);
+		else if (type === "message") socket.addEventListener("message", listener as (event: { data: unknown }) => void);
+		else if (type === "close")
+			socket.addEventListener("close", listener as (event: { code?: number; reason?: string }) => void);
+		else if (type === "error") socket.addEventListener("error", listener as (event: unknown) => void);
+	}
+
+	#emitLocal(type: string, payload?: unknown): void {
+		for (const entry of [...this.#listeners]) {
+			if (entry.type !== type) continue;
+			try {
+				if (payload === undefined) {
+					(entry.listener as () => void)();
+				} else {
+					(entry.listener as (arg: unknown) => void)(payload);
+				}
+			} catch {
+				// Isolate listener errors.
+			}
+		}
+	}
+}
+
+/**
+ * Creates a `ChannelWebSocketFactory` suitable for Electron/Node (e.g. `LocalBotRuntime`'s
+ * `ChannelManager`) that tunnels WebSockets over HTTP/HTTPS `CONNECT` via `ProxiedWebSocket`
+ * whenever `resolveProxyForUrl(url)` yields a supported HTTP/HTTPS proxy URL, and falls back
+ * to direct native `WebSocket` otherwise. Supports both synchronous and async resolvers as well
+ * as text (Slack/Discord) and binary `Uint8Array`/`ArrayBuffer` (Feishu `pbbp2`) frames.
+ */
+export function createProxiedWebSocketFactory(
+	resolveProxyForUrl: WebSocketProxyResolver,
+	options?: CreateProxiedWebSocketFactoryOptions,
+): ChannelWebSocketFactory {
+	const createDirect =
+		options?.createDirectSocket ??
+		((targetUrl: string) => new WebSocket(targetUrl) as unknown as ChannelWebSocketLike);
+	const createProxied =
+		options?.createProxiedSocket ??
+		((targetUrl: string, proxyUrl: string) => new ProxiedWebSocket(targetUrl, proxyUrl));
+
+	return (url: string): ChannelWebSocketLike => {
+		const resolved = resolveProxyForUrl(url);
+		if (resolved !== null && typeof resolved === "object" && "then" in resolved) {
+			return new DeferredProxyWebSocket(url, resolved, createDirect, createProxied);
+		}
+		const proxyUrl =
+			typeof resolved === "string" && isSupportedHttpProxyUrl(resolved.trim()) ? resolved.trim() : null;
+		return proxyUrl ? createProxied(url, proxyUrl) : createDirect(url);
+	};
 }
 
 function defaultWebSocketFactory(url: string, options?: CompanionSocketOptions): CompanionSocketLike {

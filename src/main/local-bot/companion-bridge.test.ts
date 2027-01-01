@@ -11,6 +11,7 @@ import {
 	serializeCompanionBridgeFrame,
 } from "../../shared/companion-bridge-protocol";
 import type { ActivityDigest, ActivitySourceHealth } from "../activity-hub";
+import type { ChannelWebSocketLike } from "../bot-host/channels/types";
 import {
 	CompanionMeshHub,
 	type CompanionSocketLike as HubSocketLike,
@@ -23,6 +24,7 @@ import {
 	CompanionBridgeClient,
 	type CompanionBridgeDeps,
 	type CompanionBridgeStatus,
+	createProxiedWebSocketFactory,
 	isAllowedSyncBrainPath as isClientAllowedSyncBrainPath,
 } from "./companion-bridge";
 
@@ -1656,5 +1658,128 @@ describe("Wave-3 F-24 Bidirectional Mesh, Hop/Cycle Guard, CaMeL Taint & Base-SH
 		}
 		expect(localInvocations[0]?.hopCount).toBe(1);
 		expect(localInvocations[0]?.visitedNodes).toEqual(["remote-hub-1", "desktop-node-1"]);
+	});
+
+	it("#148 Finding #3a: createProxiedWebSocketFactory bridges sync/async proxy resolution, ignores socks5, forwards binaryType/Uint8Array, and cancels pre-resolution close", async () => {
+		const proxiedCalls: Array<{ url: string; proxyUrl: string }> = [];
+		const directCalls: string[] = [];
+
+		class RecordingChannelSocket implements ChannelWebSocketLike {
+			readyState = 0;
+			binaryType?: string;
+			readonly sent: Array<string | Uint8Array> = [];
+			readonly closed: Array<{ code?: number; reason?: string }> = [];
+			readonly #listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+
+			send(data: string | Uint8Array): void {
+				this.sent.push(data);
+			}
+			close(code?: number, reason?: string): void {
+				this.readyState = 3;
+				this.closed.push({ code, reason });
+				this.emit("close", { code, reason });
+			}
+			addEventListener(type: "open", listener: () => void): void;
+			addEventListener(type: "message", listener: (event: { data: unknown }) => void): void;
+			addEventListener(type: "close", listener: (event: { code?: number; reason?: string }) => void): void;
+			addEventListener(type: "error", listener: (event: unknown) => void): void;
+			addEventListener(type: string, listener: SocketEventListener): void {
+				let set = this.#listeners.get(type);
+				if (!set) {
+					set = new Set();
+					this.#listeners.set(type, set);
+				}
+				set.add(listener as (...args: unknown[]) => void);
+			}
+			emit(type: string, payload?: unknown): void {
+				for (const fn of this.#listeners.get(type) ?? []) {
+					if (payload === undefined) fn();
+					else fn(payload);
+				}
+			}
+		}
+
+		const createdSockets: RecordingChannelSocket[] = [];
+		const makeOpts = () => ({
+			createDirectSocket: (url: string) => {
+				directCalls.push(url);
+				const s = new RecordingChannelSocket();
+				createdSockets.push(s);
+				return s;
+			},
+			createProxiedSocket: (url: string, proxyUrl: string) => {
+				proxiedCalls.push({ url, proxyUrl });
+				const s = new RecordingChannelSocket();
+				createdSockets.push(s);
+				return s;
+			},
+		});
+
+		// 1) Synchronous HTTP proxy -> routes to proxied socket; socks5 -> falls back to direct socket
+		const syncFactory = createProxiedWebSocketFactory(
+			url => (url.includes("discord") ? "http://127.0.0.1:7890" : "socks5://127.0.0.1:1080"),
+			makeOpts(),
+		);
+		syncFactory("wss://gateway.discord.gg/?v=10");
+		syncFactory("wss://wss-primary.slack.com/link");
+		expect(proxiedCalls).toEqual([{ url: "wss://gateway.discord.gg/?v=10", proxyUrl: "http://127.0.0.1:7890" }]);
+		expect(directCalls).toEqual(["wss://wss-primary.slack.com/link"]);
+
+		// 2) Async proxy resolver -> buffers binaryType & listeners, forwards send(Uint8Array) once resolved
+		const deferred = Promise.withResolvers<string | null>();
+		const asyncFactory = createProxiedWebSocketFactory(() => deferred.promise, makeOpts());
+		const ws = asyncFactory("wss://msg-frontier.feishu.cn/ws/v2");
+		ws.binaryType = "arraybuffer";
+		expect(ws.readyState).toBe(0);
+		let opened = false;
+		const received: unknown[] = [];
+		ws.addEventListener("open", () => {
+			opened = true;
+		});
+		ws.addEventListener("message", ev => {
+			received.push(ev.data);
+		});
+
+		deferred.resolve("http://127.0.0.1:7899");
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(proxiedCalls.at(-1)).toEqual({
+			url: "wss://msg-frontier.feishu.cn/ws/v2",
+			proxyUrl: "http://127.0.0.1:7899",
+		});
+		const underlying = createdSockets.at(-1)!;
+		expect(underlying.binaryType).toBe("arraybuffer");
+		underlying.readyState = 1;
+		underlying.emit("open");
+		expect(opened).toBe(true);
+		const binPayload = new Uint8Array([1, 2, 3, 4]);
+		ws.send(binPayload);
+		expect(underlying.sent).toEqual([binPayload]);
+		underlying.emit("message", { data: binPayload.buffer });
+		expect(received).toHaveLength(1);
+
+		// 2b) Closing after delegate attaches reflects delegate's CLOSING (2) state rather than jumping to CLOSED (3) (#159 Finding #4)
+		underlying.close = () => {
+			underlying.readyState = 2;
+		};
+		ws.close(1000, "graceful");
+		expect(ws.readyState).toBe(2);
+		underlying.readyState = 3;
+		expect(ws.readyState).toBe(3);
+
+		// 3) Closing before async resolution settles cancels socket creation cleanly and emits close
+		const cancelDeferred = Promise.withResolvers<string | null>();
+		const cancelFactory = createProxiedWebSocketFactory(() => cancelDeferred.promise, makeOpts());
+		const beforeCount = createdSockets.length;
+		const canceledWs = cancelFactory("wss://gateway.discord.gg/?v=10");
+		const closedPromise = Promise.withResolvers<{ code?: number; reason?: string }>();
+		canceledWs.addEventListener("close", ev => closedPromise.resolve(ev));
+		canceledWs.close(1000, "cancelled");
+		expect(canceledWs.readyState).toBe(3);
+		cancelDeferred.resolve("http://127.0.0.1:7890");
+		const closeEv = await closedPromise.promise;
+		expect(closeEv).toEqual({ code: 1000, reason: "cancelled" });
+		expect(createdSockets.length).toBe(beforeCount);
 	});
 });

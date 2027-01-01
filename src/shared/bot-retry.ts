@@ -592,10 +592,25 @@ const SESSION_POISON_EXCLUDED_PATTERNS: RegExp[] = [
 	/controlling this bot['’]s computer/i,
 ];
 
-const LARGE_BODY_CONNECTION_RESET_PATTERNS: RegExp[] = [
-	/\b(?:http|status|code|error)\s*[:=]?\s*413\b|^\s*413\b|\bpayload too large\b|\brequest entity too large\b|\bbody too large\b|\brequest body exceeds\b/i,
-	/connection lost after [^\n]{0,40}\b(?:\d+(?:\.\d+)?\s*mb|\d{3,}\s*kb)\s+request body[^\n]{0,80}(?:econnreset|socket hang up|reset|closed|no response)/i,
-];
+const HTTP_413_LARGE_BODY_RE =
+	/\b(?:http|status|code|error)\s*[:=]?\s*413\b|^\s*413\b|\bpayload too large\b|\brequest entity too large\b|\bbody too large\b|\brequest body exceeds\b/i;
+
+const CONNECTION_LOST_BODY_SIZE_RE =
+	/connection lost after [^\n]{0,40}?(?<![.\d])(\d+(?:\.\d+)?)\s*(kb|mb|gb)\s+request body[^\n]{0,80}(?:econnreset|socket hang up|reset|closed|no response)/i;
+
+/** Aligned with Core's 400KB / 0.4MB threshold so normal ~100KB Bot turns never falsely wipe sessions on network ECONNRESET. */
+const LARGE_BODY_RESET_MIN_KB = 400;
+
+function isLargeBodyConnectionResetMessage(message: string): boolean {
+	if (HTTP_413_LARGE_BODY_RE.test(message)) return true;
+	const match = CONNECTION_LOST_BODY_SIZE_RE.exec(message);
+	if (!match) return false;
+	const amount = Number(match[1]);
+	if (!Number.isFinite(amount) || amount <= 0) return false;
+	const unit = match[2]!.toLowerCase();
+	const sizeKb = unit === "gb" ? amount * 1_000_000 : unit === "mb" ? amount * 1_000 : amount;
+	return sizeKb >= LARGE_BODY_RESET_MIN_KB;
+}
 
 const SESSION_POISON_PATTERNS: RegExp[] = [
 	// Corrupted tool-call / tool-result pairing in transcript
@@ -608,22 +623,17 @@ const SESSION_POISON_PATTERNS: RegExp[] = [
 	/context[ _-]?length[ _-]?exceeded|maximum context length|prompt is too long|too many tokens|exceeds? (?:the )?(?:model'?s? )?context (?:window|limit|length)|input(?:s)? (?:are |is )?too long/i,
 	// Cross-model thinking / signature corruption
 	/invalid.*thinking.*signature|thinking.*block.*(?:corrupt|invalid|malformed)|redacted_thinking/i,
-	// Oversized request payload / bloated session dropped by server or proxy (413 / large-body ECONNRESET)
-	...LARGE_BODY_CONNECTION_RESET_PATTERNS,
 ];
 
 /**
  * Detects oversized request body drops (HTTP 413 or pre-response `ECONNRESET` on a
- * multi-hundred-KB / multi-MB request body) where resending the identical bloated
- * transcript keeps failing until the session is slimmed/reset.
+ * `>= 400KB / 0.4MB` request body) where resending the identical bloated transcript
+ * keeps failing until the session is slimmed/reset.
  */
 export function isLargeBodyConnectionResetError(error: unknown): boolean {
 	const message = botRunErrorMessage(error).trim();
 	if (!message) return false;
-	for (const pattern of LARGE_BODY_CONNECTION_RESET_PATTERNS) {
-		if (pattern.test(message)) return true;
-	}
-	return false;
+	return isLargeBodyConnectionResetMessage(message);
 }
 
 /**
@@ -683,6 +693,7 @@ export function isSessionPoisonError(error: unknown): boolean {
 	}
 	if (!message) return false;
 	if (isMultimodalSessionPoisonError(error)) return true;
+	if (isLargeBodyConnectionResetMessage(message)) return true;
 	for (const pattern of SESSION_POISON_PATTERNS) {
 		if (pattern.test(message)) return true;
 	}

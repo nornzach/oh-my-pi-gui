@@ -34,7 +34,7 @@ TUNNEL_TOKEN="${CLOUDFLARED_TUNNEL_TOKEN:-}"
 PUBLIC_URL=""
 BIND_ADDR="127.0.0.1:18780"
 BIND_ADDR_EXPLICIT="0"
-INTERNAL_NO_PROXY="127.0.0.1,localhost,::1,omp-bot-host-supervisor,supervisor,host"
+INTERNAL_NO_PROXY="127.0.0.1,127.0.0.0/8,localhost,::1,host.docker.internal,169.254.0.0/16,metadata.google.internal,omp-bot-host-supervisor,supervisor,host"
 CONTROL_IMAGE="${OMP_BOT_CONTROL_IMAGE:-ghcr.io/nornzach/omp-bot-control:latest}"
 DESKTOP_IMAGE="${OMP_BOT_DESKTOP_IMAGE:-ghcr.io/nornzach/omp-bot-desktop:latest}"
 HEADLESS_IMAGE="${OMP_BOT_HEADLESS_IMAGE:-ghcr.io/nornzach/omp-bot-headless:latest}"
@@ -1035,12 +1035,6 @@ install_native_host() {
           sleep 2
         fi
       done
-      if [ "$NPM_FALLBACK_OK" != "1" ] && [ -z "${NPM_CONFIG_REGISTRY:-}${BUN_CONFIG_REGISTRY:-}" ]; then
-        echo "[phase:pulling-images] Retrying npm omp CLI installation via npmmirror..."
-        if NPM_CONFIG_REGISTRY="https://registry.npmmirror.com" "$BUN_BIN" install -g @oh-my-pi/pi-coding-agent --registry=https://registry.npmmirror.com; then
-          NPM_FALLBACK_OK="1"
-        fi
-      fi
       if [ "$NPM_FALLBACK_OK" != "1" ]; then
         echo "[omp-bot-host] Failed to provision omp CLI: fork sidecar download (${OMP_DIAG:-unavailable}) and npm fallback both failed." >&2
         echo "[omp-bot-host] Remediation: ensure outbound HTTPS access to GitHub/npm (or configure proxy), install omp.app on this Mac, or re-deploy from omp GUI so it pushes the local sidecar directly over SSH." >&2
@@ -1722,6 +1716,9 @@ read_prev_env() {
 PERSIST_HTTP_PROXY="${HTTP_PROXY:-$(read_prev_env HTTP_PROXY)}"
 PERSIST_HTTPS_PROXY="${HTTPS_PROXY:-$(read_prev_env HTTPS_PROXY)}"
 PERSIST_ALL_PROXY="${ALL_PROXY:-$(read_prev_env ALL_PROXY)}"
+PERSIST_HTTP_PROXY_LOWER="${http_proxy:-$(read_prev_env http_proxy)}"
+PERSIST_HTTPS_PROXY_LOWER="${https_proxy:-$(read_prev_env https_proxy)}"
+PERSIST_ALL_PROXY_LOWER="${all_proxy:-$(read_prev_env all_proxy)}"
 PERSIST_NO_PROXY="$(merge_no_proxy "${NO_PROXY:-}" "${no_proxy:-}" "$(read_prev_env NO_PROXY)" "$(read_prev_env no_proxy)")"
 PERSIST_PI_PROXY="${PI_PROXY:-$(read_prev_env PI_PROXY)}"
 PERSIST_OMP_BOT_RECOVERY_TOKEN="${OMP_BOT_RECOVERY_TOKEN:-$(read_prev_env OMP_BOT_RECOVERY_TOKEN)}"
@@ -1729,9 +1726,21 @@ PERSIST_OMP_BOT_RECOVERY_TOKEN="${OMP_BOT_RECOVERY_TOKEN:-$(read_prev_env OMP_BO
 if [ "$EXPOSURE_MODE" = "cloudflare-tunnel" ] && [ -z "$TUNNEL_TOKEN" ] && [ -n "$PUBLIC_URL" ]; then
   TUNNEL_TOKEN="$(read_prev_env CLOUDFLARED_TUNNEL_TOKEN)"
 fi
-PERSIST_OMP_BOT_DNS="${OMP_BOT_DNS:-$(read_prev_env OMP_BOT_DNS)}"
-# On Linux hosts with Tailscale MagicDNS (100.100.100.100 / fd7a:115c:a1e0::53) or systemd-resolved stub (127.0.0.53),
-# isolated Docker bridge containers often fail all lookups with getaddrinfo EAI_AGAIN unless
+# Preserve explicitly configured custom DNS (OMP_BOT_DNS_CUSTOM=1 or caller-provided OMP_BOT_DNS);
+# otherwise re-derive cleanly on install/upgrade so stale auto-generated resolvers never linger.
+PREV_OMP_BOT_DNS_CUSTOM="$(read_prev_env OMP_BOT_DNS_CUSTOM)"
+if [ -n "${OMP_BOT_DNS:-}" ]; then
+  PERSIST_OMP_BOT_DNS="$OMP_BOT_DNS"
+  PERSIST_OMP_BOT_DNS_CUSTOM="1"
+elif [ "$PREV_OMP_BOT_DNS_CUSTOM" = "1" ]; then
+  PERSIST_OMP_BOT_DNS="$(read_prev_env OMP_BOT_DNS)"
+  PERSIST_OMP_BOT_DNS_CUSTOM="1"
+else
+  PERSIST_OMP_BOT_DNS=""
+  PERSIST_OMP_BOT_DNS_CUSTOM=""
+fi
+# On Linux hosts with Tailscale MagicDNS (100.100.100.100 / fd7a:115c:a1e0::53), systemd-resolved stub (127.0.0.53),
+# or TUN fake-ip DNS (198.18.0.0/15), isolated Docker bridge containers often fail or stall lookups unless
 # real upstream resolvers (capped to 3 for Docker/glibc MAXNS) are passed via OMP_BOT_DNS / compose dns:.
 if [ -z "$PERSIST_OMP_BOT_DNS" ] && [ "$OS_KERNEL_INIT" = "Linux" ]; then
   HOST_RESOLV_SERVER=""
@@ -1739,7 +1748,7 @@ if [ -z "$PERSIST_OMP_BOT_DNS" ] && [ "$OS_KERNEL_INIT" = "Linux" ]; then
     if [ -r "$resolv_file" ]; then
       HOST_RESOLV_SERVER="$(awk '/^[[:space:]]*nameserver[[:space:]]+/ {
         ns=$2
-        if (ns ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && ns !~ /^127\./ && ns != "100.100.100.100") {
+        if (ns ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && ns !~ /^127\./ && ns != "100.100.100.100" && ns !~ /^198\.(18|19)\./) {
           print ns
           exit
         }
@@ -1747,11 +1756,11 @@ if [ -z "$PERSIST_OMP_BOT_DNS" ] && [ "$OS_KERNEL_INIT" = "Linux" ]; then
       [ -n "$HOST_RESOLV_SERVER" ] && break
     fi
   done
-  if [ -r /etc/resolv.conf ] && grep -Eq '^[[:space:]]*nameserver[[:space:]]+(100\.100\.100\.100|127\.|fd7a:115c:a1e0::53)' /etc/resolv.conf; then
-    if [ -n "$HOST_RESOLV_SERVER" ] && [ "$HOST_RESOLV_SERVER" != "223.5.5.5" ] && [ "$HOST_RESOLV_SERVER" != "1.1.1.1" ]; then
-      PERSIST_OMP_BOT_DNS="${HOST_RESOLV_SERVER},223.5.5.5,1.1.1.1"
+  if [ -r /etc/resolv.conf ] && grep -Eq '^[[:space:]]*nameserver[[:space:]]+(100\.100\.100\.100|127\.|198\.(18|19)\.|fd7a:115c:a1e0::53)' /etc/resolv.conf; then
+    if [ -n "$HOST_RESOLV_SERVER" ] && [ "$HOST_RESOLV_SERVER" != "1.1.1.1" ] && [ "$HOST_RESOLV_SERVER" != "8.8.8.8" ]; then
+      PERSIST_OMP_BOT_DNS="${HOST_RESOLV_SERVER},1.1.1.1,8.8.8.8"
     else
-      PERSIST_OMP_BOT_DNS="223.5.5.5,1.1.1.1,8.8.8.8"
+      PERSIST_OMP_BOT_DNS="1.1.1.1,8.8.8.8"
     fi
   fi
 fi
@@ -1788,10 +1797,15 @@ CLOUDFLARED_TUNNEL_TOKEN=$TUNNEL_TOKEN
 HTTP_PROXY=${PERSIST_HTTP_PROXY}
 HTTPS_PROXY=${PERSIST_HTTPS_PROXY}
 ALL_PROXY=${PERSIST_ALL_PROXY}
+http_proxy=${PERSIST_HTTP_PROXY_LOWER}
+https_proxy=${PERSIST_HTTPS_PROXY_LOWER}
+all_proxy=${PERSIST_ALL_PROXY_LOWER}
 NO_PROXY=${PERSIST_NO_PROXY}
 no_proxy=${PERSIST_NO_PROXY}
 PI_PROXY=${PERSIST_PI_PROXY}
+# Set OMP_BOT_DNS_CUSTOM=1 alongside manual OMP_BOT_DNS edits to preserve custom resolvers across upgrades.
 OMP_BOT_DNS=${PERSIST_OMP_BOT_DNS}
+OMP_BOT_DNS_CUSTOM=${PERSIST_OMP_BOT_DNS_CUSTOM}
 EOF
 chmod 600 "$ENV_FILE"
 
@@ -1897,6 +1911,8 @@ services:
     init: true
     logging: *default-logging
     command: ["bun", "run", "src/main/bot-host/index.ts"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       OMP_BOT_ROLE: supervisor
       SUPERVISOR_TOKEN: \${SUPERVISOR_TOKEN:?SUPERVISOR_TOKEN must be set}
@@ -1913,8 +1929,11 @@ services:
       HTTP_PROXY: \${HTTP_PROXY:-}
       HTTPS_PROXY: \${HTTPS_PROXY:-}
       ALL_PROXY: \${ALL_PROXY:-}
-      NO_PROXY: \${NO_PROXY:-127.0.0.1,localhost,::1,omp-bot-host-supervisor,supervisor,host}
-      no_proxy: \${no_proxy:-\${NO_PROXY:-127.0.0.1,localhost,::1,omp-bot-host-supervisor,supervisor,host}}
+      http_proxy: \${http_proxy:-}
+      https_proxy: \${https_proxy:-}
+      all_proxy: \${all_proxy:-}
+      NO_PROXY: \${NO_PROXY:-127.0.0.1,127.0.0.0/8,localhost,::1,host.docker.internal,169.254.0.0/16,metadata.google.internal,omp-bot-host-supervisor,supervisor,host}
+      no_proxy: \${no_proxy:-\${NO_PROXY:-127.0.0.1,127.0.0.0/8,localhost,::1,host.docker.internal,169.254.0.0/16,metadata.google.internal,omp-bot-host-supervisor,supervisor,host}}
       PI_PROXY: \${PI_PROXY:-}
       OMP_BOT_DNS: \${OMP_BOT_DNS:-}
     volumes:
@@ -1936,6 +1955,8 @@ services:
     init: true
     logging: *default-logging
     command: ["bun", "run", "src/main/bot-host/index.ts"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       OMP_BOT_ROLE: host
       OMP_BOT_SUPERVISOR_URL: http://omp-bot-host-supervisor:7800
@@ -1951,8 +1972,11 @@ services:
       HTTP_PROXY: \${HTTP_PROXY:-}
       HTTPS_PROXY: \${HTTPS_PROXY:-}
       ALL_PROXY: \${ALL_PROXY:-}
-      NO_PROXY: \${NO_PROXY:-127.0.0.1,localhost,::1,omp-bot-host-supervisor,supervisor,host}
-      no_proxy: \${no_proxy:-\${NO_PROXY:-127.0.0.1,localhost,::1,omp-bot-host-supervisor,supervisor,host}}
+      http_proxy: \${http_proxy:-}
+      https_proxy: \${https_proxy:-}
+      all_proxy: \${all_proxy:-}
+      NO_PROXY: \${NO_PROXY:-127.0.0.1,127.0.0.0/8,localhost,::1,host.docker.internal,169.254.0.0/16,metadata.google.internal,omp-bot-host-supervisor,supervisor,host}
+      no_proxy: \${no_proxy:-\${NO_PROXY:-127.0.0.1,127.0.0.0/8,localhost,::1,host.docker.internal,169.254.0.0/16,metadata.google.internal,omp-bot-host-supervisor,supervisor,host}}
       PI_PROXY: \${PI_PROXY:-}
     ports:
       - "\${OMP_BOT_BIND:-127.0.0.1:18780}:8080"

@@ -13,6 +13,7 @@ import {
 	ensureContainerImage,
 	provisionBotGatewayAuth,
 	resolveBotDnsArgs,
+	resolveContainerProxyEnvMap,
 	type SupervisorDependencies,
 	sanitizeSeedMcpJson,
 	startSupervisor,
@@ -1553,7 +1554,8 @@ for (let i = 1; i < chunks.length; i += 1) {
 		expect(headlessArgs).toContain("max-size=20m");
 		expect(headlessArgs).toContain("max-file=3");
 		expect(headlessArgs[headlessArgs.indexOf("--pids-limit") + 1]).toBe("512");
-		expect(headlessArgs).not.toContain("--add-host=host.docker.internal:host-gateway");
+		// Unconditionally registered so later `.env` proxy additions via `startExec` resolve on Linux (#148 Finding #1).
+		expect(headlessArgs).toContain("--add-host=host.docker.internal:host-gateway");
 
 		const desktopWithGatewayArgs = buildContainerRunArgs({
 			name: "omp-bot-22222222-2222-4222-8222-222222222222",
@@ -1690,5 +1692,125 @@ for (let i = 1; i < chunks.length; i += 1) {
 		});
 		expect(allowed.exitCode).toBe(0);
 		expect(new TextDecoder().decode(allowed.stdout)).toBe("hello-ok");
+	});
+
+	test("Wave-4.5: strips socks5:// proxies, rewrites loopback proxies to host.docker.internal with host-gateway, and passes current proxy env on execOmp via -e KEY", async () => {
+		// 1) buildContainerProxyEnvArgs + resolveContainerProxyEnvMap strip socks*:// and rewrite loopback to host.docker.internal
+		const proxyArgs = buildContainerProxyEnvArgs({
+			HTTP_PROXY: "http://user:s3cr3t@127.0.0.1:7890",
+			HTTPS_PROXY: "http://localhost:7891",
+			PI_PROXY: "http://[::1]:7892",
+			ALL_PROXY: "socks5://127.0.0.1:1080",
+			all_proxy: "socks5h://127.0.0.1:1080",
+			http_proxy: "socks4://127.0.0.1:1080",
+			NO_PROXY: "corp.internal",
+		});
+		expect(proxyArgs).toContain("HTTP_PROXY=http://user:s3cr3t@host.docker.internal:7890");
+		expect(proxyArgs).toContain("HTTPS_PROXY=http://host.docker.internal:7891");
+		expect(proxyArgs).toContain("PI_PROXY=http://host.docker.internal:7892");
+		expect(proxyArgs.join(" ")).not.toContain("socks5");
+		expect(proxyArgs.join(" ")).not.toContain("socks4");
+		expect(proxyArgs.join(" ")).not.toContain("ALL_PROXY=");
+		expect(proxyArgs.join(" ")).not.toContain("all_proxy=");
+
+		// 2) buildContainerRunArgs auto-adds --add-host=host.docker.internal:host-gateway for rewritten proxy OR authGatewayUrl
+		const runArgsFromProxy = buildContainerRunArgs({
+			name: "omp-bot-45454545-4545-4454-8454-454545454545",
+			network: "omp-bot",
+			profile: "headless",
+			image: "ghcr.io/nornzach/omp-bot-headless:latest",
+			cpus: "1",
+			memory: "1024m",
+			volume: "omp-bot-vol-45",
+			dnsRunArgs: [],
+			proxyRunArgs: proxyArgs,
+			useAuthGateway: false,
+			localSupervisorSeed: false,
+			mountSeedIntoBot: false,
+		});
+		expect(runArgsFromProxy).toContain("--add-host=host.docker.internal:host-gateway");
+
+		const runArgsFromGatewayUrl = buildContainerRunArgs({
+			name: "omp-bot-45454545-4545-4454-8454-454545454546",
+			network: "omp-bot",
+			profile: "headless",
+			image: "ghcr.io/nornzach/omp-bot-headless:latest",
+			cpus: "1",
+			memory: "1024m",
+			volume: "omp-bot-vol-46",
+			dnsRunArgs: [],
+			proxyRunArgs: [],
+			useAuthGateway: false,
+			authGatewayUrl: "http://host.docker.internal:8090",
+			localSupervisorSeed: false,
+			mountSeedIntoBot: false,
+		});
+		expect(runArgsFromGatewayUrl).toContain("--add-host=host.docker.internal:host-gateway");
+
+		// 3) resolveContainerProxyEnvMap({ includeEmptyCleared: true }) clears stripped/unset proxy keys
+		const clearedMap = resolveContainerProxyEnvMap(
+			{ HTTPS_PROXY: "http://127.0.0.1:7890", ALL_PROXY: "socks5://127.0.0.1:1080" },
+			{ includeEmptyCleared: true },
+		);
+		expect(clearedMap.HTTPS_PROXY).toBe("http://host.docker.internal:7890");
+		expect(clearedMap.ALL_PROXY).toBe("");
+		expect(clearedMap.HTTP_PROXY).toBe("");
+
+		// 4) Live execOmp passes rewritten proxy env via `-e KEY` + spawnEnv (zero proxy credentials in argv)
+		const prevHttps = process.env.HTTPS_PROXY;
+		const prevAll = process.env.ALL_PROXY;
+		const prevPi = process.env.PI_PROXY;
+		const proxySecret = "proxy-pass-w45-secret";
+		process.env.HTTPS_PROXY = `http://alice:${proxySecret}@127.0.0.1:7890`;
+		process.env.ALL_PROXY = "socks5://127.0.0.1:1080";
+		process.env.PI_PROXY = "http://localhost:7895";
+		cleanups.push(() => {
+			if (prevHttps === undefined) delete process.env.HTTPS_PROXY;
+			else process.env.HTTPS_PROXY = prevHttps;
+			if (prevAll === undefined) delete process.env.ALL_PROXY;
+			else process.env.ALL_PROXY = prevAll;
+			if (prevPi === undefined) delete process.env.PI_PROXY;
+			else process.env.PI_PROXY = prevPi;
+		});
+
+		const botId = "45454545-4545-4454-8454-454545454547";
+		let capturedArgs: string[] = [];
+		let capturedEnv: Record<string, string> | undefined;
+		const { client } = startTestSupervisor({
+			inspectContainer: async () => ({ exists: true, attached: true, state: "running" }),
+			spawnExec: (_container, args, env) => {
+				capturedArgs = args;
+				capturedEnv = env;
+				return Bun.spawn([process.execPath, "-e", 'console.log(JSON.stringify({ type: "ready" }));'], {
+					stdin: "pipe",
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+			},
+		});
+
+		const done = Promise.withResolvers<void>();
+		await client.connectExec(
+			makeBot(botId),
+			"",
+			() => {},
+			() => done.resolve(),
+		);
+		await done.promise;
+
+		expect(capturedArgs.join(" ")).not.toContain(proxySecret);
+		expect(capturedArgs.join(" ")).not.toContain("socks5");
+		expect(capturedArgs).toContain("HTTPS_PROXY");
+		expect(capturedArgs).toContain("ALL_PROXY");
+		expect(capturedArgs).toContain("PI_PROXY");
+		expect(capturedArgs).toContain("NO_PROXY");
+		expect(capturedEnv?.HTTPS_PROXY).toBe(`http://alice:${proxySecret}@host.docker.internal:7890`);
+		expect(capturedEnv?.PI_PROXY).toBe("http://host.docker.internal:7895");
+		expect(capturedEnv?.ALL_PROXY).toBe("");
+		expect(capturedEnv?.NO_PROXY).toContain("omp-bot-host-supervisor");
+		expect(capturedEnv?.NO_PROXY).toContain("host.docker.internal");
+		expect(capturedEnv?.NO_PROXY).toContain("127.0.0.0/8");
+		expect(capturedEnv?.NO_PROXY).toContain("169.254.0.0/16");
+		expect(capturedEnv?.NO_PROXY).toContain("metadata.google.internal");
 	});
 });

@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+	createBotHostProxyFetch,
+	isRunningInsideDockerBackend,
+	prepareBotHostProxyEnv,
+	sanitizeUnsupportedBotHostProxyEnv,
+} from "../index";
+import {
 	DISCORD_DEFAULT_INTENTS,
 	DiscordGatewayAdapter,
 	isAllowedDiscordWsUrl,
@@ -16,7 +22,14 @@ import {
 import { FeishuWsAdapter, isAllowedFeishuWsUrl, parseFeishuCallbackAction } from "./feishu-ws";
 import { ChannelManager } from "./manager";
 import { isAllowedSlackWsUrl, parseSlackActionId, SlackSocketAdapter } from "./slack-socket";
-import type { ChannelWebSocketLike, FetchLike, InboundChannelAction, InboundChannelMessage } from "./types";
+import {
+	type BunWebSocketConstructor,
+	type ChannelWebSocketLike,
+	createDefaultChannelWebSocket,
+	type FetchLike,
+	type InboundChannelAction,
+	type InboundChannelMessage,
+} from "./types";
 
 interface RecordedFetch {
 	url: string;
@@ -1033,5 +1046,139 @@ describe("Wave-4 Red-Team Hardening (RT4-01, RT4-02, RT4-03)", () => {
 		await Bun.sleep(100);
 		expect(gatewayFetches).toBe(2);
 		expect(sockets[2]?.url).toContain("wss://gateway.discord.gg");
+	});
+
+	test("Wave-4.5: createDefaultChannelWebSocket passes HTTP/HTTPS proxy option, skips socks5/NO_PROXY, and bot-host proxy fetch honors PI_PROXY", async () => {
+		const wsCalls: Array<{ url: string; options?: { proxy?: string } }> = [];
+		class RecordingWebSocket extends FakeChannelWebSocket {
+			constructor(url: string, options?: { proxy?: string }) {
+				super(url, false);
+				wsCalls.push({ url, options });
+			}
+		}
+		const RecordingCtor: BunWebSocketConstructor = RecordingWebSocket;
+
+		// 1) PI_PROXY wins over HTTPS_PROXY and passes `{ proxy }`
+		createDefaultChannelWebSocket(
+			"wss://gateway.discord.gg/?v=10&encoding=json",
+			{
+				PI_PROXY: "http://127.0.0.1:7890",
+				HTTPS_PROXY: "http://127.0.0.1:7891",
+			},
+			RecordingCtor,
+		);
+		expect(wsCalls.at(-1)).toEqual({
+			url: "wss://gateway.discord.gg/?v=10&encoding=json",
+			options: { proxy: "http://127.0.0.1:7890" },
+		});
+
+		// 2) Unsupported socks5:// is skipped and falls back to HTTP/HTTPS or direct (no options)
+		createDefaultChannelWebSocket(
+			"wss://wss-primary.slack.com/link/?ticket=abc",
+			{
+				ALL_PROXY: "socks5://127.0.0.1:1080",
+				HTTPS_PROXY: "socks5h://127.0.0.1:1080",
+			},
+			RecordingCtor,
+		);
+		expect(wsCalls.at(-1)).toEqual({
+			url: "wss://wss-primary.slack.com/link/?ticket=abc",
+			options: undefined,
+		});
+
+		// 3) NO_PROXY bypass omits `{ proxy }`
+		createDefaultChannelWebSocket(
+			"wss://msg-frontier.feishu.cn/ws/v2",
+			{
+				HTTPS_PROXY: "http://127.0.0.1:7890",
+				NO_PROXY: ".feishu.cn,localhost",
+			},
+			RecordingCtor,
+		);
+		expect(wsCalls.at(-1)).toEqual({
+			url: "wss://msg-frontier.feishu.cn/ws/v2",
+			options: undefined,
+		});
+
+		// 3b) Non-Bun runtime (Electron/Node) must NOT pass Bun-only `{ proxy }` options object (#148 Finding #3)
+		createDefaultChannelWebSocket(
+			"wss://gateway.discord.gg/?v=10&encoding=json",
+			{ PI_PROXY: "http://127.0.0.1:7890" },
+			RecordingCtor,
+			{ isBunRuntime: false },
+		);
+		expect(wsCalls.at(-1)).toEqual({
+			url: "wss://gateway.discord.gg/?v=10&encoding=json",
+			options: undefined,
+		});
+
+		// 4) bot-host global fetch proxy wrapper honors PI_PROXY, respects NO_PROXY, skips socks5, and keeps explicit init.proxy
+		const fetchCalls: Array<{ input: string; proxy?: unknown }> = [];
+		const baseFetch = Object.assign(
+			async (input: string | URL | Request, init?: RequestInit & { proxy?: unknown }): Promise<Response> => {
+				const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+				fetchCalls.push({ input: url, proxy: init?.proxy });
+				return new Response("ok", { status: 200 });
+			},
+			{ preconnect: () => {} },
+		) as unknown as typeof globalThis.fetch;
+
+		const wrapped = createBotHostProxyFetch(baseFetch, {
+			PI_PROXY: "http://127.0.0.1:7890",
+			ALL_PROXY: "socks5://127.0.0.1:1080",
+			NO_PROXY: "127.0.0.1,localhost,.internal",
+		});
+
+		await wrapped("https://api.telegram.org/bot123/getMe");
+		expect(fetchCalls.at(-1)).toEqual({
+			input: "https://api.telegram.org/bot123/getMe",
+			proxy: "http://127.0.0.1:7890",
+		});
+
+		await wrapped("http://127.0.0.1:18780/health");
+		expect(fetchCalls.at(-1)).toEqual({
+			input: "http://127.0.0.1:18780/health",
+			proxy: undefined,
+		});
+
+		await wrapped("https://api.telegram.org/bot123/getMe", {
+			proxy: "http://custom-caller-proxy:9999",
+		} as RequestInit);
+		expect(fetchCalls.at(-1)).toEqual({
+			input: "https://api.telegram.org/bot123/getMe",
+			proxy: "http://custom-caller-proxy:9999",
+		});
+
+		// 5) sanitizeUnsupportedBotHostProxyEnv removes socks5:// while preserving HTTP/HTTPS proxies
+		const mutableEnv: Record<string, string | undefined> = {
+			ALL_PROXY: "socks5://127.0.0.1:1080",
+			HTTP_PROXY: "http://127.0.0.1:7890",
+			HTTPS_PROXY: "socks5h://127.0.0.1:1080",
+			PI_PROXY: "https://proxy.example:8443",
+		};
+		sanitizeUnsupportedBotHostProxyEnv(mutableEnv);
+		expect(mutableEnv.ALL_PROXY).toBeUndefined();
+		expect(mutableEnv.HTTPS_PROXY).toBeUndefined();
+		expect(mutableEnv.HTTP_PROXY).toBe("http://127.0.0.1:7890");
+		expect(mutableEnv.PI_PROXY).toBe("https://proxy.example:8443");
+
+		// 6) prepareBotHostProxyEnv with rewriteLoopbackForDocker rewrites 127.0.0.1/localhost/[::1] for Docker host container (#148 Finding #1)
+		const dockerHostEnv: Record<string, string | undefined> = {
+			HTTP_PROXY: "http://127.0.0.1:7890",
+			HTTPS_PROXY: "http://localhost:7891",
+			PI_PROXY: "http://[::1]:7892",
+			ALL_PROXY: "socks5://127.0.0.1:1080",
+		};
+		prepareBotHostProxyEnv(dockerHostEnv, { rewriteLoopbackForDocker: true });
+		expect(dockerHostEnv.HTTP_PROXY).toBe("http://host.docker.internal:7890");
+		expect(dockerHostEnv.HTTPS_PROXY).toBe("http://host.docker.internal:7891");
+		expect(dockerHostEnv.PI_PROXY).toBe("http://host.docker.internal:7892");
+		expect(dockerHostEnv.ALL_PROXY).toBeUndefined();
+
+		// 7) isRunningInsideDockerBackend detects Docker & Podman containers while never rewriting Native or bare-metal (#159 Finding #3)
+		expect(isRunningInsideDockerBackend({}, p => p === "/.dockerenv")).toBe(true);
+		expect(isRunningInsideDockerBackend({}, p => p === "/run/.containerenv")).toBe(true);
+		expect(isRunningInsideDockerBackend({ OMP_BOT_BACKEND: "native" }, p => p === "/.dockerenv")).toBe(false);
+		expect(isRunningInsideDockerBackend({ OMP_BOT_BACKEND: "docker" }, () => false)).toBe(false);
 	});
 });

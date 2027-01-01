@@ -10,6 +10,7 @@ import type {
 	ChannelEventFilterType,
 	MessagingChannelMode,
 } from "../../../shared/bot-protocol";
+import { resolveHttpProxyForUrl } from "../../../shared/proxy";
 
 export type { ChannelDeliveryKind, ChannelDeliveryRecord, ChannelEventFilterType, MessagingChannelMode };
 
@@ -214,6 +215,30 @@ export interface ChannelWebSocketLike {
 }
 
 export type ChannelWebSocketFactory = (url: string) => ChannelWebSocketLike;
+
+export type BunWebSocketConstructor = new (url: string, options?: { proxy?: string }) => ChannelWebSocketLike;
+
+/**
+ * Default WebSocket factory for omnichannel WS adapters (Slack Socket Mode,
+ * Discord Gateway v10, Feishu WS). Passes Bun's `{ proxy }` option when
+ * `PI_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` resolves to an HTTP/HTTPS
+ * proxy for `url` (respecting `NO_PROXY` and skipping unsupported `socks*://`).
+ */
+export function createDefaultChannelWebSocket(
+	url: string,
+	env?: Record<string, string | undefined>,
+	WebSocketCtor: BunWebSocketConstructor = WebSocket as unknown as BunWebSocketConstructor,
+	options?: { isBunRuntime?: boolean },
+): ChannelWebSocketLike {
+	// Only pass Bun's `{ proxy }` WebSocket option when running on Bun;
+	// Node/Electron WHATWG WebSocket ignores non-protocol options objects (#148 Finding #3).
+	const isBun = options?.isBunRuntime ?? typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
+	const proxy = isBun ? resolveHttpProxyForUrl(url, env) : null;
+	if (proxy) {
+		return new WebSocketCtor(url, { proxy });
+	}
+	return new WebSocketCtor(url);
+}
 
 export interface ChannelSendResult {
 	ok: boolean;

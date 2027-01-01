@@ -15,22 +15,23 @@
 
 import { createHash } from "node:crypto";
 import { redactBotSecrets } from "../../../shared/bot-core/secrets";
-import type {
-	ChannelActionKind,
-	ChannelActionOutcome,
-	ChannelInboundCallbacks,
-	ChannelSendResult,
-	ChannelTestResult,
-	ChannelWebSocketFactory,
-	ChannelWebSocketLike,
-	FetchLike,
-	InboundChannelAction,
-	InboundChannelMessage,
-	MessagingChannelAdapter,
-	OutboundApprovalPayload,
-	OutboundBriefingPayload,
-	OutboundHumanRequestPayload,
-	SlackChannelConfig,
+import {
+	type ChannelActionKind,
+	type ChannelActionOutcome,
+	type ChannelInboundCallbacks,
+	type ChannelSendResult,
+	type ChannelTestResult,
+	type ChannelWebSocketFactory,
+	type ChannelWebSocketLike,
+	createDefaultChannelWebSocket,
+	type FetchLike,
+	type InboundChannelAction,
+	type InboundChannelMessage,
+	type MessagingChannelAdapter,
+	type OutboundApprovalPayload,
+	type OutboundBriefingPayload,
+	type OutboundHumanRequestPayload,
+	type SlackChannelConfig,
 } from "./types";
 
 const DEFAULT_SLACK_API_BASE = "https://slack.com/api";
@@ -71,10 +72,6 @@ interface SlackSocketEnvelope {
 	envelope_id?: string;
 	reason?: string;
 	payload?: Record<string, unknown>;
-}
-
-function defaultWebSocketFactory(url: string): ChannelWebSocketLike {
-	return new WebSocket(url) as unknown as ChannelWebSocketLike;
 }
 
 function truncateText(text: string, maxChars: number): string {
@@ -202,7 +199,7 @@ export class SlackSocketAdapter implements MessagingChannelAdapter {
 		this.#allowInboundCommands = config.allowInboundCommands !== false;
 		this.#callbacks = options.callbacks ?? {};
 		this.#fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
-		this.#webSocketFactory = options.webSocketFactory ?? defaultWebSocketFactory;
+		this.#webSocketFactory = options.webSocketFactory ?? (url => createDefaultChannelWebSocket(url));
 		this.#now = options.now ?? (() => new Date());
 		this.#reconnectDelaysMs = options.reconnectDelaysMs ?? RECONNECT_BACKOFF_MS;
 	}

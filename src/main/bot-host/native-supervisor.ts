@@ -8,6 +8,7 @@ import * as posixPath from "node:path/posix";
 import type { Subprocess } from "bun";
 import { isValidVaultKeyName } from "../../shared/bot-core/secret-vault";
 import { BOT_SIDECAR_RETRY_YAML, isDefaultPrimaryModelKey } from "../../shared/bot-retry";
+import { isSupportedHttpProxyUrl } from "../../shared/proxy";
 import type { RpcChunkFrame } from "../../shared/rpc-types";
 import { ChunkReassembler } from "../rpc-bridge";
 import {
@@ -78,6 +79,33 @@ const RESERVED_EXEC_ENV_KEYS = new Set([
 	"DYLD_LIBRARY_PATH",
 	"NODE_OPTIONS",
 ]);
+const NATIVE_PROXY_ENV_KEYS = [
+	"HTTP_PROXY",
+	"HTTPS_PROXY",
+	"ALL_PROXY",
+	"PI_PROXY",
+	"http_proxy",
+	"https_proxy",
+	"all_proxy",
+] as const;
+
+/**
+ * Strips unsupported proxy schemes (such as `socks5://`, `socks5h://`, `socks4://`)
+ * from a spawned `omp` environment so Bun's native `fetch` never throws
+ * `UnsupportedProxyProtocol`, while preserving valid `http://` / `https://` proxies.
+ */
+export function sanitizeNativeProxyEnv(
+	env: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+	const out: Record<string, string | undefined> = { ...env };
+	for (const key of NATIVE_PROXY_ENV_KEYS) {
+		const raw = out[key]?.trim();
+		if (raw && !isSupportedHttpProxyUrl(raw)) {
+			delete out[key];
+		}
+	}
+	return out;
+}
 const ALLOWED_ACT_MODES = new Set<BotActMode>(["auto", "on", "off"]);
 const ALLOWED_TAKEOVER_POLICIES = new Set<BotComputerTakeover>(["fallback", "foreground", "always", "refuse"]);
 const FORBIDDEN_WORKDIR_PREFIXES = [
@@ -1132,8 +1160,10 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			stderr: "pipe",
 			detached: process.platform !== "win32",
 			env: {
-				...process.env,
-				...(validatedEnv ?? {}),
+				...sanitizeNativeProxyEnv({
+					...process.env,
+					...(validatedEnv ?? {}),
+				}),
 				LANG: process.env.LANG || locale,
 				LC_ALL: locale,
 				OMP_BOT_ID: botId,
@@ -1461,7 +1491,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			cwd: workspaceDir,
 			detached: process.platform !== "win32",
 			env: {
-				...process.env,
+				...sanitizeNativeProxyEnv(process.env),
 				TERM: "xterm-256color",
 				COLORTERM: "truecolor",
 				LANG: process.env.LANG || locale,
@@ -1706,8 +1736,10 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 				stderr: "pipe",
 				detached: process.platform !== "win32",
 				env: {
-					...process.env,
-					...validatedExtraEnv,
+					...sanitizeNativeProxyEnv({
+						...process.env,
+						...validatedExtraEnv,
+					}),
 					LANG: process.env.LANG || locale,
 					LC_ALL: locale,
 					OMP_BOT_ID: bot.id,

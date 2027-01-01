@@ -1351,4 +1351,61 @@ describe("registerIpcHandlers security & lifecycle fixes", () => {
 			query: "咖啡",
 		});
 	});
+
+	it("recycles idle/cached Local Bot sidecars when proxyUrl or proxyDirect changes in PREFS_SET (Wave 4.5)", async () => {
+		const invalidateProxyCache = vi.fn();
+		const refreshSpare = vi.fn();
+		const recycleSidecarsOnProxyChange = vi.fn(async () => undefined);
+
+		handleMap.clear();
+		onMap.clear();
+		registerIpcHandlers({
+			sidecarPool: {
+				sidecarForWindow: () => null,
+				sidecarForTab: () => null,
+				tabForSidecar: () => null,
+				activeTabForWindow: () => null,
+				refreshSpare,
+				hostToolExecutor: null,
+			},
+			browserHost: {},
+			sessionIndex: { sessionsDir, onChange: null },
+			statsClient: { port: 0 },
+			statsRestart: () => "exhausted",
+			logWatcher: { onLines: null, getSnapshot: () => ({ lines: [], nextSequence: 0 }) },
+			memoryWatcher: { onChange: null, onError: null },
+			customThemesWatcher: { onChange: null, dir: workspaceDir },
+			conversationIndex: null,
+			windowManager: {
+				recordFor: () => ({ cwd: workspaceDir }),
+				subscribeWindowClosed: vi.fn(),
+				getAllWindows: () => [win],
+				getTargetWindow: () => win,
+				setRunProgress: vi.fn(),
+			},
+			benchmarkBinaryPath: process.execPath,
+			benchmarkEnv: async () => process.env,
+			proxyWarnings: async () => [],
+			invalidateProxyCache,
+			spawnWindow: vi.fn(() => null),
+			initialCwd: () => workspaceDir,
+			schedulerHost: null,
+			getLocalBots: () => ({ recycleSidecarsOnProxyChange }),
+		} as never);
+
+		const prefsSet = handleMap.get(IPC_COMMANDS.PREFS_SET)!;
+		await prefsSet({ sender }, { key: "proxyUrl", value: "http://127.0.0.1:7890" });
+		expect(invalidateProxyCache).toHaveBeenCalledTimes(1);
+		expect(refreshSpare).toHaveBeenCalledTimes(1);
+		expect(recycleSidecarsOnProxyChange).toHaveBeenCalledTimes(1);
+
+		await prefsSet({ sender }, { key: "proxyDirect", value: true });
+		expect(invalidateProxyCache).toHaveBeenCalledTimes(2);
+		expect(refreshSpare).toHaveBeenCalledTimes(2);
+		expect(recycleSidecarsOnProxyChange).toHaveBeenCalledTimes(2);
+
+		// Unrelated prefs must NOT recycle bot sidecars
+		await prefsSet({ sender }, { key: "theme", value: "dark" });
+		expect(recycleSidecarsOnProxyChange).toHaveBeenCalledTimes(2);
+	});
 });

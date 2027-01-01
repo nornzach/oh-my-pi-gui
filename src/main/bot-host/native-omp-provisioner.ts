@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Subprocess } from "bun";
+import { resolveHttpProxyForUrl } from "../../shared/proxy";
 
 const DEFAULT_SIDECAR_RELEASE_BASE =
 	process.env.OMP_BOT_SIDECAR_RELEASE_URL?.trim().replace(/\/+$/, "") ||
@@ -192,6 +193,69 @@ interface DownloadAttemptOutcome {
 	reason?: string;
 }
 
+const CURL_PROXY_ENV_KEYS = [
+	"HTTP_PROXY",
+	"HTTPS_PROXY",
+	"ALL_PROXY",
+	"PI_PROXY",
+	"http_proxy",
+	"https_proxy",
+	"all_proxy",
+] as const;
+
+/**
+ * Builds `curl` argv WITHOUT `-x <proxy>` so Basic Auth proxy credentials never
+ * appear in `ps aux` or `/proc/<pid>/cmdline` (P4-01, #159 Finding #1).
+ */
+export function buildCurlDownloadArgs(curlBin: string, url: string, destPath: string): string[] {
+	return [
+		curlBin,
+		"-fsSL",
+		"--retry",
+		"2",
+		"--retry-delay",
+		"1",
+		"--connect-timeout",
+		"15",
+		"--max-time",
+		"120",
+		"-o",
+		destPath,
+		url,
+	];
+}
+
+/**
+ * Builds a sanitized child environment for the `curl` fallback matching
+ * `resolveHttpProxyForUrl(url, baseEnv)`: forwards `PI_PROXY`/HTTP/HTTPS proxy
+ * via env vars (never argv) and clears all proxy vars to `""` when bypassed by
+ * `NO_PROXY`, local/IMDS, or unsupported `socks*://` schemes.
+ */
+export function buildCurlDownloadEnv(
+	url: string,
+	baseEnv: Record<string, string | undefined> = process.env,
+): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (const [k, v] of Object.entries(baseEnv)) {
+		if (typeof v === "string") out[k] = v;
+	}
+	const resolvedProxy = resolveHttpProxyForUrl(url, baseEnv);
+	if (resolvedProxy) {
+		out.HTTP_PROXY = resolvedProxy;
+		out.HTTPS_PROXY = resolvedProxy;
+		out.http_proxy = resolvedProxy;
+		out.https_proxy = resolvedProxy;
+		out.ALL_PROXY = "";
+		out.all_proxy = "";
+		out.PI_PROXY = "";
+	} else {
+		for (const key of CURL_PROXY_ENV_KEYS) {
+			out[key] = "";
+		}
+	}
+	return out;
+}
+
 async function defaultDownloadBinaryWithDetail(url: string, destPath: string): Promise<DownloadAttemptOutcome> {
 	let lastReason = "download failed";
 	let hardClientError = false;
@@ -228,22 +292,9 @@ async function defaultDownloadBinaryWithDetail(url: string, destPath: string): P
 		const curlBin = Bun.which("curl");
 		if (curlBin) {
 			const res = await runCmd(
-				[
-					curlBin,
-					"-fsSL",
-					"--retry",
-					"2",
-					"--retry-delay",
-					"1",
-					"--connect-timeout",
-					"15",
-					"--max-time",
-					"120",
-					"-o",
-					destPath,
-					url,
-				],
+				buildCurlDownloadArgs(curlBin, url, destPath),
 				DOWNLOAD_TIMEOUT_MS + 10_000,
+				buildCurlDownloadEnv(url, process.env),
 			);
 			if (res.exitCode === 0) {
 				try {
@@ -263,8 +314,17 @@ async function defaultDownloadBinaryWithDetail(url: string, destPath: string): P
 	return { ok: false, reason: lastReason };
 }
 
-async function runCmd(args: string[], timeoutMs: number): Promise<{ stdout: string; exitCode: number }> {
-	const child = Bun.spawn(args, { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+async function runCmd(
+	args: string[],
+	timeoutMs: number,
+	env?: Record<string, string>,
+): Promise<{ stdout: string; exitCode: number }> {
+	const child = Bun.spawn(args, {
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "ignore",
+		...(env ? { env } : {}),
+	});
 	let timedOut = false;
 	const timer = setTimeout(() => {
 		timedOut = true;

@@ -3,7 +3,12 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { ensureNativeForkOmpBinary, probeOmpSupportsConnectorRpc } from "./native-omp-provisioner";
+import {
+	buildCurlDownloadArgs,
+	buildCurlDownloadEnv,
+	ensureNativeForkOmpBinary,
+	probeOmpSupportsConnectorRpc,
+} from "./native-omp-provisioner";
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -218,5 +223,45 @@ describe("native-omp-provisioner", () => {
 		expect(res.source).not.toBe("github-release");
 		expect(res.diagnostic).toContain("SHA-256 digest unavailable");
 		await expect(fs.stat(path.join(hostDir, "bin", "omp"))).rejects.toThrow();
+	});
+
+	test("#159 Finding #1: curl fallback keeps proxy credentials out of argv and passes sanitized proxy env", () => {
+		const url = "https://github.com/org/repo/releases/download/v1/omp";
+		const proxyWithSecret = "http://alice:s3cr3t-curl-pass@127.0.0.1:7890";
+		const args = buildCurlDownloadArgs("curl", url, "/tmp/omp");
+		expect(args).not.toContain("-x");
+		expect(args.join(" ")).not.toContain("s3cr3t-curl-pass");
+		expect(args).toContain(url);
+
+		const withPiProxy = buildCurlDownloadEnv(url, {
+			PI_PROXY: proxyWithSecret,
+			HTTPS_PROXY: "http://127.0.0.1:7891",
+			ALL_PROXY: "socks5://127.0.0.1:1080",
+			PATH: "/usr/bin",
+		});
+		expect(withPiProxy.HTTPS_PROXY).toBe(proxyWithSecret);
+		expect(withPiProxy.HTTP_PROXY).toBe(proxyWithSecret);
+		expect(withPiProxy.https_proxy).toBe(proxyWithSecret);
+		expect(withPiProxy.http_proxy).toBe(proxyWithSecret);
+		expect(withPiProxy.ALL_PROXY).toBe("");
+		expect(withPiProxy.all_proxy).toBe("");
+		expect(withPiProxy.PI_PROXY).toBe("");
+		expect(withPiProxy.PATH).toBe("/usr/bin");
+
+		const bypassed = buildCurlDownloadEnv(url, {
+			PI_PROXY: proxyWithSecret,
+			NO_PROXY: "github.com",
+		});
+		expect(bypassed.HTTPS_PROXY).toBe("");
+		expect(bypassed.HTTP_PROXY).toBe("");
+		expect(bypassed.ALL_PROXY).toBe("");
+		expect(bypassed.PI_PROXY).toBe("");
+
+		const socksOnly = buildCurlDownloadEnv(url, {
+			ALL_PROXY: "socks5://127.0.0.1:1080",
+		});
+		expect(socksOnly.ALL_PROXY).toBe("");
+		expect(socksOnly.HTTPS_PROXY).toBe("");
+		expect(socksOnly.HTTP_PROXY).toBe("");
 	});
 });

@@ -858,4 +858,36 @@ describe("bot-retry", () => {
 			expect(isPhoenixResurrectableError(certErr, { hasFallbackModels: true }), certErr.message).toBe(false);
 		}
 	});
+
+	it("gates large-body ECONNRESET session-poison detection at >= 400KB / 0.4MB so normal ~0.1MB Bot turns do not wipe sessions (Wave 4.5)", () => {
+		const smallBodyResets = [
+			"connection lost after 2.7s, 0.1MB request body, no response received (ECONNRESET)",
+			"connection lost after 2.7s, 0.2MB request body, no response received (ECONNRESET)",
+			"connection lost after 2.7s, 0.39MB request body, no response received (ECONNRESET)",
+			"connection lost after 1.8s, 350KB request body, no response received (ECONNRESET)",
+			"connection lost after 1.8s, 399KB request body, no response received (socket hang up)",
+		];
+		for (const msg of smallBodyResets) {
+			expect(isLargeBodyConnectionResetError(msg), msg).toBe(false);
+			expect(isSessionPoisonError(msg), msg).toBe(false);
+			expect(shouldShortCircuitSidecarAutoRetry(msg, 1, { hasFallbackModels: false }), msg).toBe(false);
+			// Ordinary network ECONNRESET remains retryable on transport/run retry without wiping session
+			expect(isRetryableBotRunError(msg), msg).toBe(true);
+		}
+
+		const largeBodyResets = [
+			"connection lost after 2.7s, 0.4MB request body, no response received (ECONNRESET)",
+			"connection lost after 2.7s, 0.6MB request body, no response received (ECONNRESET)",
+			"connection lost after 4.1s, 1.2MB request body, no response received (ECONNRESET)",
+			"connection lost after 3.0s, 500KB request body, no response received (ECONNRESET)",
+			"connection lost after 8.5s, 32.0MB request body, no response received (socket hang up)",
+			"connection lost after 2.0s, 400KB request body, no response received (reset)",
+			"HTTP 413 Payload Too Large",
+		];
+		for (const msg of largeBodyResets) {
+			expect(isLargeBodyConnectionResetError(msg), msg).toBe(true);
+			expect(isSessionPoisonError(msg), msg).toBe(true);
+			expect(shouldShortCircuitSidecarAutoRetry(msg, 1, { hasFallbackModels: false }), msg).toBe(true);
+		}
+	});
 });
