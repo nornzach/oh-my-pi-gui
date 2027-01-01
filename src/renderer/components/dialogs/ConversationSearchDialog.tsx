@@ -39,6 +39,7 @@ import {
 import { basename, cx, formatClock, formatTimeAgo } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
+import { formatPlatformShortcutText } from "../../lib/keymap";
 import { useSessionStore } from "../../stores/session";
 import { folderMembership, orderedFolders, useSessionFolders } from "../../stores/session-folders";
 import { useSidebarPrefs } from "../../stores/sidebar-prefs";
@@ -391,7 +392,7 @@ function SearchPanel() {
 				key={`${item.result.path}:${item.hit.entryId}`}
 				onClick={(event: ReactMouseEvent) => openHit(item, event.metaKey || event.ctrlKey)}
 				onMouseMove={() => setActiveIndex(index)}
-				title={t("search.openHint")}
+				title={formatPlatformShortcutText(t("search.openHint"))}
 				type="button"
 			>
 				<span

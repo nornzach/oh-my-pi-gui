@@ -47,7 +47,16 @@ import { cx, formatClock, formatDuration } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { parseComposerMode } from "../../lib/input-modes";
-import { effectiveOverrides, FOLLOW_UP_CHORD, isComposerShortcut, isFollowUpSend, onEscape } from "../../lib/keymap";
+import {
+	actionChords,
+	effectiveOverrides,
+	FOLLOW_UP_CHORD,
+	formatChordDisplay,
+	isComposerShortcut,
+	isFollowUpSend,
+	onEscape,
+	shortcutEntry,
+} from "../../lib/keymap";
 import { abortActiveTurn } from "../../lib/messages";
 import { useNowTick } from "../../lib/now-tick";
 import {
@@ -2346,7 +2355,15 @@ export function InputArea() {
 												id: "composer-editor",
 												label: t("editor.title"),
 												icon: SquarePen,
-												hint: "⌃G",
+												hint: (() => {
+													const entry = shortcutEntry("composer.editor");
+													const eff = effectiveOverrides(
+														useUiStore.getState().keymapOverrides,
+														useUiStore.getState().keymapDisabled,
+													);
+													const chord = entry ? actionChords(entry, eff)[0] : "⌃G";
+													return chord ? formatChordDisplay(chord) : undefined;
+												})(),
 												onSelect: () => {
 													setAddMenu(null);
 													openDraftEditor();
@@ -2356,7 +2373,15 @@ export function InputArea() {
 												id: "composer-history",
 												label: t("input.history.title"),
 												icon: History,
-												hint: "⌃R",
+												hint: (() => {
+													const entry = shortcutEntry("composer.history");
+													const eff = effectiveOverrides(
+														useUiStore.getState().keymapOverrides,
+														useUiStore.getState().keymapDisabled,
+													);
+													const chord = entry ? actionChords(entry, eff)[0] : "⌃R";
+													return chord ? formatChordDisplay(chord) : undefined;
+												})(),
 												onSelect: () => {
 													setAddMenu(null);
 													setHistorySearchOpen(true);

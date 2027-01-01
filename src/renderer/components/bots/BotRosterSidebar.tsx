@@ -28,6 +28,7 @@ import {
 	normalizeSemverString,
 } from "../../../shared/bot-host-version";
 import { type BotPreviewInput, summarizeBotMessagePreview } from "../../../shared/bot-message-preview";
+import { localizeDefaultChiefPreview } from "../../../shared/bot-presets";
 import type {
 	BotApproval,
 	BotBriefing,
@@ -50,7 +51,7 @@ import type {
 	SavedRemoteHost,
 } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
-import { useT } from "../../lib/i18n";
+import { useLang, useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { useMinuteTick } from "../../lib/now-tick";
 import { resolveActiveHostKey, useBotHostStore } from "../../stores/bot-host";
@@ -724,6 +725,7 @@ export function BotRosterSidebar({
 	onEditTarget,
 }: BotRosterSidebarProps) {
 	const t = useT();
+	const { lang: uiLang } = useLang();
 	const workspaceActive = useBotWorkspaceActive();
 	const hostMode = useBotHostStore(s => s.hostMode);
 	const connection = useBotHostStore(s => (workspaceActive ? s.connection : null));
@@ -1877,10 +1879,13 @@ export function BotRosterSidebar({
 		const lastBotMsgAt = botMsgs && botMsgs.length > 0 ? (botMsgs[botMsgs.length - 1]?.createdAt ?? 0) : 0;
 		const summaryAt = summary?.lastMessageAt ?? 0;
 		const msgSnippet = latestPreviewText(botMsgs);
-		const lastSnippet =
+		const rawSnippet =
 			summary?.lastPreview && summaryAt > lastBotMsgAt
 				? summary.lastPreview
 				: (msgSnippet ?? summary?.lastPreview ?? null);
+		const lastSnippet = bot.isMain
+			? localizeDefaultChiefPreview(rawSnippet, uiLang, hostMode === "local" ? "local" : "remote")
+			: rawSnippet;
 		const lastMsgAt = Math.max(lastBotMsgAt, summaryAt, latestRunAtByBot.get(bot.id) ?? 0) || undefined;
 		const errorSubtitle = !working
 			? failedRun?.error || (failedAttention[targetKey] ? t("bots.runState.failed") : null)
@@ -2728,9 +2733,14 @@ export function BotRosterSidebar({
 							const errorSubtitle = !working
 								? failedRun?.error || (botFailedAttention ? t("bots.runState.failed") : null)
 								: null;
-							const subtitle = working
-								? t("bots.thinking")
-								: errorSubtitle || summary?.lastPreview || bot.role || null;
+							const previewText = bot.isMain
+								? localizeDefaultChiefPreview(
+										summary?.lastPreview,
+										uiLang,
+										node.hostKey === "local" ? "local" : "remote",
+									)
+								: summary?.lastPreview;
+							const subtitle = working ? t("bots.thinking") : errorSubtitle || previewText || bot.role || null;
 							const pulsing = isHostOnline && isBotPulsing(node.hostKey, bot);
 							return (
 								<div

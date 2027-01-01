@@ -8,7 +8,7 @@ import type { RefObject } from "react";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
-import { onEscape } from "../../lib/keymap";
+import { formatPlatformShortcutText, onEscape } from "../../lib/keymap";
 
 export interface TranscriptFindBarProps {
 	query: string;
@@ -80,8 +80,8 @@ export function TranscriptFindBar({
 				type="button"
 				onClick={() => onStep(-1)}
 				disabled={total === 0}
-				aria-label={t("chat.find.previous")}
-				title={t("chat.find.previous")}
+				aria-label={formatPlatformShortcutText(t("chat.find.previous"))}
+				title={formatPlatformShortcutText(t("chat.find.previous"))}
 				className={stepButton}
 			>
 				<ChevronUp size={15} />

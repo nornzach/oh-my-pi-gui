@@ -20,6 +20,10 @@ import {
 	EDITABLE_SHORTCUTS,
 	effectiveOverrides,
 	findShortcutConflict,
+	formatChordDisplay,
+	formatPlatformShortcutText,
+	formatShortcutDisplay,
+	formatShortcutList,
 	isComposerShortcut,
 	isFollowUpSend,
 	isSelectAll,
@@ -362,5 +366,46 @@ describe("sanitizeDisabled", () => {
 			"retry",
 		]);
 		expect(sanitizeDisabled({ retry: true })).toEqual([]);
+	});
+});
+
+describe("platform shortcut formatting (#158)", () => {
+	it("preserves macOS glyphs on macOS and renders Windows/Linux key names off macOS", () => {
+		expect(formatChordDisplay("⌥A", "mac")).toBe("⌥A");
+		expect(formatChordDisplay("⌥⇧M", "mac")).toBe("⌥⇧M");
+		expect(formatChordDisplay("⇧⌃F", "mac")).toBe("⇧⌃F");
+
+		expect(formatChordDisplay("⌥A", "windows")).toBe("Alt+A");
+		expect(formatChordDisplay("⌥⇧M", "windows")).toBe("Alt+Shift+M");
+		expect(formatChordDisplay("⇧⌃F", "windows")).toBe("Ctrl+Shift+F");
+		expect(formatChordDisplay("⌃/", "windows")).toBe("Ctrl+/");
+		expect(formatChordDisplay("⌃↵", "windows")).toBe("Ctrl+Enter");
+		expect(formatChordDisplay("⌃⇥", "windows")).toBe("Ctrl+Tab");
+		expect(formatChordDisplay("⌥⇧⌃←", "windows")).toBe("Ctrl+Alt+Shift+Left");
+		expect(formatChordDisplay("⇧⌘K", "windows")).toBe("Shift+Win+K");
+		expect(formatChordDisplay("⇧⌘K", "linux")).toBe("Shift+Super+K");
+	});
+
+	it("formats built-in keys, alternatives, and inline hint text cleanly for Windows", () => {
+		expect(formatShortcutDisplay("Enter / ⇧Enter", "windows")).toBe("Enter / Shift+Enter");
+		expect(formatShortcutDisplay("F3 / ⇧F3", "windows")).toBe("F3 / Shift+F3");
+		expect(formatShortcutDisplay("⌃-click", "windows")).toBe("Ctrl-click");
+		expect(formatShortcutDisplay("⇧-click", "windows")).toBe("Shift-click");
+		expect(formatShortcutDisplay("⌫", "windows")).toBe("Backspace");
+		expect(formatShortcutDisplay("⇧Tab", "windows")).toBe("Shift+Tab");
+		expect(formatShortcutDisplay("⇧Tab", "mac")).toBe("⇧Tab");
+		expect(formatShortcutList(["⌃K", "⌃K"], "windows")).toBe("Ctrl+K");
+
+		expect(formatPlatformShortcutText("Write Back (⌘↵)", "windows")).toBe("Write Back (Ctrl+Enter)");
+		expect(formatPlatformShortcutText("Write Back (⌘↵)", "mac")).toBe("Write Back (⌘↵)");
+		expect(formatPlatformShortcutText("Click to open · ⌥-click to open beside", "windows")).toBe(
+			"Click to open · Alt-click to open beside",
+		);
+		expect(formatPlatformShortcutText("↵ to save · ⇧↵ for a new line", "windows")).toBe(
+			"Enter to save · Shift+Enter for a new line",
+		);
+		expect(formatPlatformShortcutText("Enter to send · ⌘/Ctrl+Enter to draft · Esc to close", "windows")).toBe(
+			"Enter to send · Ctrl+Enter to draft · Esc to close",
+		);
 	});
 });

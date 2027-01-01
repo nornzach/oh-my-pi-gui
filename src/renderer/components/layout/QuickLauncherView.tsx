@@ -7,6 +7,7 @@ import { CornerDownLeft, Sparkles, X } from "lucide-react";
 import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
+import { formatPlatformShortcutText } from "../../lib/keymap";
 import { watchSystemTheme } from "../../lib/theme";
 import { applyThemeByName, getPersistedThemeSelection, type ThemeSelection } from "../../lib/themes";
 import { initCustomThemes } from "../../stores/custom-themes";
@@ -115,7 +116,7 @@ export function QuickLauncherView() {
 				</button>
 			</div>
 			<div className="flex items-center justify-between gap-2 border-t border-(--omp-border-muted) pt-2 text-omp-xs text-(--omp-dim)">
-				<span>{t("quickLauncher.hint")}</span>
+				<span>{formatPlatformShortcutText(t("quickLauncher.hint"))}</span>
 				<div className="flex items-center gap-1.5">
 					<button
 						className="rounded border border-(--omp-border-muted) px-2 py-0.5 text-omp-xs text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:opacity-40"

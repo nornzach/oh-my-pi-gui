@@ -327,6 +327,88 @@ export function isChineseLocale(lang?: string): boolean {
 	return Boolean(lang?.toLowerCase().startsWith("zh"));
 }
 
+type ChiefWelcomeLang = "en" | "zh" | "ko" | "ru" | "th";
+
+function normalizeChiefWelcomeLang(lang?: string): ChiefWelcomeLang {
+	const clean = lang?.trim().toLowerCase() ?? "";
+	if (clean.startsWith("zh")) return "zh";
+	if (clean.startsWith("ko")) return "ko";
+	if (clean.startsWith("ru")) return "ru";
+	if (clean.startsWith("th")) return "th";
+	return "en";
+}
+
+/** Resolve default bot language for standalone/headless remote bot-host processes from env. */
+export function resolveHostDefaultLanguage(env: Record<string, string | undefined> = process.env): string {
+	const raw = env.OMP_BOT_LANG || env.LC_ALL || env.LC_MESSAGES || env.LANG;
+	return normalizeChiefWelcomeLang(raw);
+}
+
+const CHIEF_WELCOME_MESSAGES: Record<ChiefWelcomeLang, { local: string; remote: string }> = {
+	zh: {
+		local: "你好，我是 **Chief**（个人核心幕僚长）。你可以直接向我下达任务、让我组建专职团队，或者随口告诉我你希望调整的巡检节奏与关注重点 — 先告诉我你想完成什么？",
+		remote:
+			"你好，我是 **Chief**（远程主机主调度）。你可以直接向我下达任务，也可以让我帮你创建专职子 Bot、组建群聊或安排定时工作流 — 先告诉我你想完成什么？",
+	},
+	en: {
+		local: "Hi, I'm **Chief**, your personal Chief of Staff. You can hand me a task directly, ask me to assemble a specialist team, or tell me in plain language how you'd like to tune my focus and cadence — what would you like to get done first?",
+		remote:
+			"Hi, I'm **Chief**, your remote host coordinator. You can assign me tasks directly, ask me to create specialist sub-bots or group chats, or schedule recurring workflows — what would you like to work on first?",
+	},
+	ko: {
+		local: "안녕하세요, 개인 전담 비서실장 **Chief**입니다. 바로 작업을 맡기거나 전문 팀을 꾸려 달라고 요청하셔도 좋고, 점검 주기나 관심 영역을 편하게 말씀해 주셔도 됩니다 — 무엇부터 시작할까요?",
+		remote:
+			"안녕하세요, 원격 호스트 총괄 코디네이터 **Chief**입니다. 바로 작업을 지시하거나 전문 서브 Bot·그룹 채팅 생성, 반복 워크플로 예약을 요청하실 수 있습니다 — 무엇부터 도와드릴까요?",
+	},
+	ru: {
+		local: "Привет! Я **Chief**, ваш личный руководитель штаба. Вы можете сразу поставить мне задачу, попросить собрать команду профильных ботов или просто сказать, как настроить ритм проверок и приоритеты — с чего начнём?",
+		remote:
+			"Привет! Я **Chief**, координатор удалённого хоста. Вы можете напрямую ставить мне задачи, просить создать профильных под-ботов или групповые чаты, а также настраивать регулярные рабочие процессы — с чего начнём?",
+	},
+	th: {
+		local: "สวัสดี ฉันคือ **Chief** หัวหน้าทีมผู้ช่วยส่วนตัวของคุณ คุณสามารถมอบหมายงานให้ฉันได้โดยตรง ให้ฉันจัดตั้งทีมบอตเฉพาะทาง หรือบอกจังหวะการติดตามและหัวข้อที่อยากโฟกัสได้เลย — อยากเริ่มทำอะไรก่อนดี?",
+		remote:
+			"สวัสดี ฉันคือ **Chief** ผู้ประสานงานหลักของโฮสต์ระยะไกล คุณสามารถมอบหมายงานให้ฉันได้โดยตรง ให้สร้างบอตเฉพาะทางหรือห้องแชทกลุ่ม รวมถึงตั้งเวลาเวิร์กโฟลว์อัตโนมัติได้ — อยากเริ่มจากงานไหนก่อนดี?",
+	},
+};
+
+const ALL_DEFAULT_CHIEF_WELCOMES = new Set<string>(
+	Object.values(CHIEF_WELCOME_MESSAGES).flatMap(entry => [entry.local, entry.remote]),
+);
+
+const ALL_DEFAULT_CHIEF_WELCOME_PLAIN = [...ALL_DEFAULT_CHIEF_WELCOMES].map(text => text.replace(/\*\*/g, ""));
+
+export function defaultChiefWelcomeMessage(lang?: string, scope: "local" | "remote" = "local"): string {
+	return CHIEF_WELCOME_MESSAGES[normalizeChiefWelcomeLang(lang)][scope];
+}
+
+export function isDefaultChiefWelcomeMessage(content: string): boolean {
+	const trimmed = content.trim();
+	return ALL_DEFAULT_CHIEF_WELCOMES.has(trimmed);
+}
+
+/**
+ * If a sidebar preview snippet came from an untouched built-in Chief welcome message
+ * (even truncated with `…`), translate it into the active UI language.
+ */
+export function localizeDefaultChiefPreview(
+	preview: string | null | undefined,
+	lang: string | undefined,
+	scope: "local" | "remote" = "local",
+): string | null {
+	if (!preview) return null;
+	const trimmed = preview.trim();
+	if (!trimmed) return null;
+	const plain = trimmed.replace(/\*\*/g, "");
+	const withoutEllipsis = plain.endsWith("…") ? plain.slice(0, -1).trimEnd() : plain;
+	const matchesBuiltIn =
+		ALL_DEFAULT_CHIEF_WELCOMES.has(trimmed) ||
+		(withoutEllipsis.length >= 12 &&
+			ALL_DEFAULT_CHIEF_WELCOME_PLAIN.some(welcome => welcome.startsWith(withoutEllipsis)));
+	if (!matchesBuiltIn) return preview;
+	return defaultChiefWelcomeMessage(lang, scope).replace(/\*\*/g, "");
+}
+
 export function getPresetById(id: BotPresetId): BotRolePreset {
 	return BOT_ROLE_PRESETS.find(p => p.id === id) ?? BOT_ROLE_PRESETS[0]!;
 }
@@ -334,6 +416,15 @@ export function getPresetById(id: BotPresetId): BotRolePreset {
 export function defaultChiefInstructions(lang?: string): string {
 	const preset = getPresetById("chief");
 	return isChineseLocale(lang) ? preset.instructions.zh : preset.instructions.en;
+}
+
+export function isDefaultChiefInstructions(text: string): boolean {
+	const trimmed = text.trim();
+	return (
+		isLegacyDefaultChiefInstructions(trimmed) ||
+		trimmed === defaultChiefInstructions("zh").trim() ||
+		trimmed === defaultChiefInstructions("en").trim()
+	);
 }
 
 export function isLegacyDefaultChiefInstructions(text: string): boolean {

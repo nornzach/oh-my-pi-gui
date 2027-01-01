@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { I18nProvider } from "../../lib/i18n";
-import { defaultChords, SHORTCUT_ENTRIES } from "../../lib/keymap";
+import { defaultChords, formatChordDisplay, formatShortcutList, SHORTCUT_ENTRIES } from "../../lib/keymap";
 import { useUiStore } from "../../stores/ui";
 import { HotkeysDialog } from "./HotkeysDialog";
 
@@ -61,7 +61,7 @@ describe("HotkeysDialog", () => {
 		await mount();
 		const chords = displayedChords();
 		for (const entry of SHORTCUT_ENTRIES) {
-			const displayed = defaultChords(entry).join(" / ");
+			const displayed = formatShortcutList(defaultChords(entry));
 			expect(
 				chords.filter(chord => chord === displayed),
 				entry.id,
@@ -72,7 +72,7 @@ describe("HotkeysDialog", () => {
 	it("shows a turned-off shortcut as off instead of keys that do nothing", async () => {
 		useUiStore.setState({ keymapDisabled: ["window.toggle"] });
 		await mount();
-		expect(displayedChords()).not.toContain("⇧⌘O");
+		expect(displayedChords()).not.toContain(formatChordDisplay("⇧⌘O"));
 		expect(document.body.textContent).toContain("Off");
 	});
 
@@ -90,7 +90,7 @@ describe("HotkeysDialog", () => {
 		useUiStore.setState({ keymapOverrides: { retry: ["⌥⇧R"] } });
 		await mount();
 		const chords = displayedChords();
-		expect(chords).toContain("⌥⇧R");
-		expect(chords).not.toContain("⌥R");
+		expect(chords).toContain(formatChordDisplay("⌥⇧R"));
+		expect(chords).not.toContain(formatChordDisplay("⌥R"));
 	});
 });

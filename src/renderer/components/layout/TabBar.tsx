@@ -52,7 +52,7 @@ import { saveGuiPreference } from "../../lib/display-preferences";
 import { basename, cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
-import { actionChords, KEYMAP_ACTION_BY_ID, onEscape } from "../../lib/keymap";
+import { actionChords, formatChordDisplay, KEYMAP_ACTION_BY_ID, onEscape } from "../../lib/keymap";
 import { startFolderDrag } from "../../lib/session-folder-drag";
 import { copySessionId, copySessionLink, insertSessionReference } from "../../lib/session-reference";
 import { sessionHasContent } from "../../lib/session-title";
@@ -1112,8 +1112,12 @@ function NewTabMenu({ buttonClass }: { buttonClass: string }) {
 	const openTab = useTabsStore(s => s.openTab);
 	const openWorktreeDialog = useUiStore(s => s.openWorktreeDialog);
 	const keymapOverrides = useEffectiveKeymapOverrides();
-	const [agentChord = ""] = actionChords(KEYMAP_ACTION_BY_ID["tab.new"], keymapOverrides);
-	const [chatChord = ""] = actionChords(KEYMAP_ACTION_BY_ID["tab.newChat"], keymapOverrides);
+	const [agentRawChord = ""] = actionChords(KEYMAP_ACTION_BY_ID["tab.new"], keymapOverrides);
+	const [chatRawChord = ""] = actionChords(KEYMAP_ACTION_BY_ID["tab.newChat"], keymapOverrides);
+	const [worktreeRawChord = ""] = actionChords(KEYMAP_ACTION_BY_ID["tab.newWorktree"], keymapOverrides);
+	const agentChord = agentRawChord ? formatChordDisplay(agentRawChord) : "";
+	const chatChord = chatRawChord ? formatChordDisplay(chatRawChord) : "";
+	const worktreeChord = worktreeRawChord ? formatChordDisplay(worktreeRawChord) : "";
 	const [menuAnchor, setMenuAnchor] = useState<ContextMenuAnchor | null>(null);
 	const triggerRef = useRef<HTMLButtonElement>(null);
 
@@ -1158,7 +1162,7 @@ function NewTabMenu({ buttonClass }: { buttonClass: string }) {
 		{
 			id: "new-tab-worktree",
 			label: t("tabs.new.worktree"),
-			hint: "⌥T",
+			hint: worktreeChord || undefined,
 			icon: GitBranchPlus,
 			onSelect: () => {
 				setMenuAnchor(null);

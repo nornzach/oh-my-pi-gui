@@ -43,6 +43,7 @@ import {
 	markGpuShutdownInProgress,
 	scheduleGpuHealthyCleanup,
 } from "./gpu-fallback";
+import { getMainLanguage } from "./i18n";
 import { firstUsableCwd } from "./initial-cwd";
 import { registerIpcHandlers } from "./ipc";
 import { LocalDockerManager } from "./local-bot/docker-manager";
@@ -1023,6 +1024,7 @@ if (gotLock) {
 						vaultCrypto: resolveVaultCrypto(userData),
 						hostSourceRepo: detectHostSourceRepo(collectRegisteredWorkspaces()),
 						appVersion: app.getVersion(),
+						getLanguage: () => getMainLanguage(),
 						registeredWorkspaces: collectRegisteredWorkspaces,
 						fetchImpl: (input: string | URL | Request, init?: RequestInit) =>
 							net.fetch(input instanceof URL ? input.toString() : input, init),

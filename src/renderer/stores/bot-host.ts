@@ -382,14 +382,48 @@ let activeModelSyncFlight: ActiveModelSyncFlight | null = null;
 let lastSelfSeedSyncAt = 0;
 let lastSelfSeedSyncUrl = "";
 let lastSelfSeedSyncDeferred = false;
-const MAX_RECONNECT_DELAY_MS = 30_000;
+const MAX_RECONNECT_DELAY_MS = 20_000;
 const BASE_RECONNECT_DELAY_MS = 1000;
 const WS_HANDSHAKE_TIMEOUT_MS = 15_000;
+const WS_CLIENT_PING_INTERVAL_MS = 20_000;
+const WS_ACTIVE_PROBE_SILENCE_MS = 40_000;
+const WS_WATCHDOG_MS = 70_000;
+const SYNC_RETRY_DELAYS_MS = [1_500, 3_000, 6_000, 12_000] as const;
+const MESSAGE_LOAD_RETRY_DELAYS_MS = [1_500, 3_000, 6_000] as const;
+const PROBE_HEDGE_STAGGER_MS = 2_500;
+const API_IDEMPOTENT_RETRY_DELAYS_MS = [150, 350] as const;
+const UNHEALTHY_URL_COOLDOWN_MS = 60_000;
+const unhealthyBaseUrlUntil = new Map<string, number>();
+
+function markBaseUrlUnhealthy(baseUrl: string): void {
+	if (!baseUrl) return;
+	unhealthyBaseUrlUntil.set(baseUrl, Date.now() + UNHEALTHY_URL_COOLDOWN_MS);
+}
+
+function markBaseUrlHealthy(baseUrl: string): void {
+	if (!baseUrl) return;
+	unhealthyBaseUrlUntil.delete(baseUrl);
+}
+
+function isBaseUrlInCooldown(baseUrl: string): boolean {
+	const until = unhealthyBaseUrlUntil.get(baseUrl);
+	if (!until) return false;
+	if (Date.now() >= until) {
+		unhealthyBaseUrlUntil.delete(baseUrl);
+		return false;
+	}
+	return true;
+}
+const MAX_GAP_BRIDGE_PAGES = 5;
+const MAX_MERGED_RUNS = 500;
+const MAX_MERGED_DELEGATIONS = 500;
+const MAX_MERGED_GROUP_SESSIONS = 100;
+const MAX_MERGED_BRIEFINGS = 200;
 const WORKING_PHRASE_HOLD_MS = 5000;
 const DELTA_FLUSH_MIN_INTERVAL_MS = 32;
 const MESSAGE_PAGE_SIZE = 200;
 const GROUP_MESSAGE_PAGE_SIZE = 250;
-const MAX_GROUP_SESSIONS = 50;
+const MAX_GROUP_SESSIONS = 100;
 const MAX_NOTIFIED_CONCLUDED_SESSIONS = 200;
 const GROUP_NOTIFY_COALESCE_MS = 5_000;
 const ALL_LOCAL_HOST_CAPABILITIES = [
@@ -1023,6 +1057,7 @@ interface BotHostState {
 	savedRemoteHosts: SavedRemoteHost[];
 	activePairingCode: string | null;
 	connectionState: ConnectionState;
+	reconnectingSince: number | null;
 	connected: boolean;
 	connecting: boolean;
 	error: string | null;
@@ -1662,6 +1697,7 @@ interface BackgroundObserverHandle {
 	afterSeq: number;
 	reconnectTimer: NodeJS.Timeout | null;
 	watchdogTimer: NodeJS.Timeout | null;
+	pingTimer: NodeJS.Timeout | null;
 	abortController: AbortController | null;
 	attempts: number;
 	closed: boolean;
@@ -1677,6 +1713,10 @@ function clearBackgroundWatchdog(handle: BackgroundObserverHandle): void {
 	if (handle.watchdogTimer) {
 		clearTimeout(handle.watchdogTimer);
 		handle.watchdogTimer = null;
+	}
+	if (handle.pingTimer) {
+		clearInterval(handle.pingTimer);
+		handle.pingTimer = null;
 	}
 }
 
@@ -1965,13 +2005,24 @@ let jumpToRunNonce = 0;
 let connectorSearchSeq = 0;
 let reconnectTimer: NodeJS.Timeout | null = null;
 let socketWatchdogTimer: NodeJS.Timeout | null = null;
+let socketProbeTimer: NodeJS.Timeout | null = null;
+let socketPingTimer: NodeJS.Timeout | null = null;
 let socketHandshakeTimer: NodeJS.Timeout | null = null;
+let postConnectSyncRetryTimer: NodeJS.Timeout | null = null;
+let postConnectSyncRetryAttempt = 0;
+let gapReconcileTimer: NodeJS.Timeout | null = null;
+let messageLoadRetryTimer: NodeJS.Timeout | null = null;
+let messageLoadRetryAttempt = 0;
 let onlineCleanup: (() => void) | null = null;
 let reconnectAttempts = 0;
 let lastEventSeq = 0;
+let lastSyncFailed = false;
 let restorePromise: Promise<void> | null = null;
 let syncPromise: Promise<void> | null = null;
 let syncPromiseGen = -1;
+let syncPromiseEpoch = -1;
+let syncEpoch = 0;
+let trailingSyncPending = false;
 let localUnsubscribe: (() => void) | null = null;
 let localSubscribedBridge: LocalBotsBridgeWithExecutive | null = null;
 let deltaRafId: number | null = null;
@@ -2191,6 +2242,7 @@ function emptyTransientHostState() {
 		hasMoreGroupMessages: {} as Record<string, boolean>,
 		loadingOlderByTarget: {} as Record<string, boolean>,
 		optimisticQueuedIds: {} as Record<string, true>,
+		reconnectingSince: null as number | null,
 		skillsByBot: {} as Record<string, BotSkillItem[]>,
 		connectorSnapshot: null as BotConnectorSnapshot | null,
 		connectorSnapshotBotId: null as string | null,
@@ -2415,6 +2467,17 @@ function isRemoteTransport(state: BotHostState): boolean {
 	return state.connection !== null && state.hostMode !== "local";
 }
 
+function safeWsSend(ws: WebSocket | null | undefined, payload: Record<string, unknown>): boolean {
+	if (!ws || typeof ws.send !== "function") return false;
+	if (typeof ws.readyState === "number" && ws.readyState >= 2) return false;
+	try {
+		ws.send(JSON.stringify(payload));
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 function clearTimers(): void {
 	if (reconnectTimer) {
 		clearTimeout(reconnectTimer);
@@ -2424,10 +2487,32 @@ function clearTimers(): void {
 		clearTimeout(socketWatchdogTimer);
 		socketWatchdogTimer = null;
 	}
+	if (socketProbeTimer) {
+		clearTimeout(socketProbeTimer);
+		socketProbeTimer = null;
+	}
+	if (socketPingTimer) {
+		clearInterval(socketPingTimer);
+		socketPingTimer = null;
+	}
 	if (socketHandshakeTimer) {
 		clearTimeout(socketHandshakeTimer);
 		socketHandshakeTimer = null;
 	}
+	if (postConnectSyncRetryTimer) {
+		clearTimeout(postConnectSyncRetryTimer);
+		postConnectSyncRetryTimer = null;
+	}
+	postConnectSyncRetryAttempt = 0;
+	if (gapReconcileTimer) {
+		clearTimeout(gapReconcileTimer);
+		gapReconcileTimer = null;
+	}
+	if (messageLoadRetryTimer) {
+		clearTimeout(messageLoadRetryTimer);
+		messageLoadRetryTimer = null;
+	}
+	messageLoadRetryAttempt = 0;
 }
 
 function clearDeltaBuffer(): void {
@@ -2592,60 +2677,179 @@ export function buildCandidateHostUrls(
 	return getSavedHostCandidateUrls(host, primaryUrl);
 }
 
-async function probeEventTicket(
+async function probeSingleEventTicketUrl(
+	baseUrl: string,
+	token: string,
+	timeoutMs: number,
+	signal?: AbortSignal,
+): Promise<{ baseUrl: string; ticket: string }> {
+	if (signal?.aborted) {
+		throw new Error("Connection cancelled.");
+	}
+	const reqSignal = combineAbortSignals(timeoutMs, signal);
+	const res = await fetch(`${baseUrl}/api/events`, {
+		method: "POST",
+		headers: {
+			"content-type": "application/json",
+			authorization: `Bearer ${token}`,
+		},
+		...(reqSignal ? { signal: reqSignal } : {}),
+	});
+	if (!res.ok) {
+		const body = await res.text();
+		const err: BotApiError = new Error(errorMessageFromBody(res.status, body));
+		err.status = res.status;
+		err.body = body;
+		const parsedBody = tryParseJsonRecord(body);
+		const safeModeInfo = parseSafeModePayload(parsedBody);
+		if (safeModeInfo) {
+			err.safeModeInfo = safeModeInfo;
+			err.safeModeBaseUrl = baseUrl;
+			err.safeModeMeta = extractSafeModeHostMeta(parsedBody);
+		}
+		throw err;
+	}
+	const data = (await res.json()) as { ticket?: unknown };
+	if (typeof data.ticket !== "string" || !data.ticket) {
+		throw new Error("Server returned an invalid event ticket.");
+	}
+	return { baseUrl, ticket: data.ticket };
+}
+
+function isFatalProbeError(error: unknown, outerSignal?: AbortSignal): boolean {
+	if (outerSignal?.aborted) return true;
+	const apiErr = error as BotApiError | undefined;
+	return apiErr?.status === 401 || apiErr?.status === 403 || Boolean(apiErr?.safeModeInfo);
+}
+
+async function probeEventTicketOnce(
 	urls: string[],
 	token: string,
 	signal?: AbortSignal,
 	primaryTimeoutMs = 15_000,
 	fallbackTimeoutMs = 10_000,
 ): Promise<{ baseUrl: string; ticket: string; usedFallback: boolean }> {
+	if (urls.length === 0) {
+		throw new Error("Unable to reach remote Bot Host.");
+	}
+	if (urls.length === 1) {
+		const res = await probeSingleEventTicketUrl(urls[0]!, token, primaryTimeoutMs, signal);
+		return { ...res, usedFallback: false };
+	}
+
+	// Multi-path hedged probing: try primary URL first; if it fails fast or stalls past
+	// PROBE_HEDGE_STAGGER_MS (e.g. dead Tailscale route while LAN/publicUrl is healthy),
+	// race the remaining candidate URLs in parallel and take the first healthy answer.
+	const raceController = typeof AbortController !== "undefined" ? new AbortController() : null;
+	const onOuterAbort = () => raceController?.abort(signal?.reason);
+	signal?.addEventListener("abort", onOuterAbort, { once: true });
+	const combinedSignal = raceController ? raceController.signal : signal;
+
+	const deferred = Promise.withResolvers<{ baseUrl: string; ticket: string; usedFallback: boolean }>();
+	let settled = false;
+	let fallbackStarted = false;
+	let remaining = urls.length;
 	let lastError: unknown = null;
-	for (let i = 0; i < urls.length; i += 1) {
-		const baseUrl = urls[i]!;
-		if (signal?.aborted) {
-			throw new Error("Connection cancelled.");
+	let hedgeTimer: NodeJS.Timeout | null = null;
+
+	const finishSuccess = (result: { baseUrl: string; ticket: string; usedFallback: boolean }) => {
+		if (settled) return;
+		settled = true;
+		if (hedgeTimer) {
+			clearTimeout(hedgeTimer);
+			hedgeTimer = null;
 		}
-		const reqSignal = combineAbortSignals(i === 0 ? primaryTimeoutMs : fallbackTimeoutMs, signal);
-		try {
-			const res = await fetch(`${baseUrl}/api/events`, {
-				method: "POST",
-				headers: {
-					"content-type": "application/json",
-					authorization: `Bearer ${token}`,
+		markBaseUrlHealthy(result.baseUrl);
+		if (result.usedFallback && urls[0] && urls[0] !== result.baseUrl) {
+			markBaseUrlUnhealthy(urls[0]);
+		}
+		raceController?.abort();
+		deferred.resolve(result);
+	};
+
+	const finishFailure = (err: unknown) => {
+		if (settled) return;
+		settled = true;
+		if (hedgeTimer) {
+			clearTimeout(hedgeTimer);
+			hedgeTimer = null;
+		}
+		raceController?.abort();
+		deferred.reject(err instanceof Error ? err : new Error("Unable to reach remote Bot Host."));
+	};
+
+	const launchFallbackUrls = () => {
+		if (settled || fallbackStarted) return;
+		fallbackStarted = true;
+		if (hedgeTimer) {
+			clearTimeout(hedgeTimer);
+			hedgeTimer = null;
+		}
+		for (let i = 1; i < urls.length; i += 1) {
+			const url = urls[i]!;
+			void probeSingleEventTicketUrl(url, token, fallbackTimeoutMs, combinedSignal).then(
+				res => finishSuccess({ ...res, usedFallback: true }),
+				err => {
+					if (settled) return;
+					if (isFatalProbeError(err, signal)) {
+						finishFailure(err);
+						return;
+					}
+					lastError = err;
+					remaining -= 1;
+					if (remaining <= 0) finishFailure(lastError);
 				},
-				...(reqSignal ? { signal: reqSignal } : {}),
-			});
-			if (!res.ok) {
-				const body = await res.text();
-				const err: BotApiError = new Error(errorMessageFromBody(res.status, body));
-				err.status = res.status;
-				err.body = body;
-				const parsedBody = tryParseJsonRecord(body);
-				const safeModeInfo = parseSafeModePayload(parsedBody);
-				if (safeModeInfo) {
-					err.safeModeInfo = safeModeInfo;
-					err.safeModeBaseUrl = baseUrl;
-					err.safeModeMeta = extractSafeModeHostMeta(parsedBody);
-					throw err;
-				}
-				// Auth failures won't succeed on an alternate route; fail fast.
-				if (res.status === 401 || res.status === 403) throw err;
-				lastError = err;
-				continue;
+			);
+		}
+	};
+
+	hedgeTimer = setTimeout(launchFallbackUrls, PROBE_HEDGE_STAGGER_MS);
+	void probeSingleEventTicketUrl(urls[0]!, token, primaryTimeoutMs, combinedSignal).then(
+		res => finishSuccess({ ...res, usedFallback: false }),
+		err => {
+			if (settled) return;
+			if (isFatalProbeError(err, signal)) {
+				finishFailure(err);
+				return;
 			}
-			const data = (await res.json()) as { ticket?: unknown };
-			if (typeof data.ticket !== "string" || !data.ticket) {
-				lastError = new Error("Server returned an invalid event ticket.");
-				continue;
+			lastError = err;
+			remaining -= 1;
+			if (remaining <= 0) {
+				finishFailure(lastError);
+				return;
 			}
-			return { baseUrl, ticket: data.ticket, usedFallback: i > 0 };
+			launchFallbackUrls();
+		},
+	);
+
+	try {
+		return await deferred.promise;
+	} finally {
+		signal?.removeEventListener("abort", onOuterAbort);
+		if (hedgeTimer) clearTimeout(hedgeTimer);
+	}
+}
+
+async function probeEventTicket(
+	urls: string[],
+	token: string,
+	signal?: AbortSignal,
+	primaryTimeoutMs = 15_000,
+	fallbackTimeoutMs = 10_000,
+	options?: { transientRetries?: number },
+): Promise<{ baseUrl: string; ticket: string; usedFallback: boolean }> {
+	const maxRetries = Math.max(0, options?.transientRetries ?? 0);
+	let lastError: unknown = null;
+	for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+		try {
+			return await probeEventTicketOnce(urls, token, signal, primaryTimeoutMs, fallbackTimeoutMs);
 		} catch (error) {
-			const apiErr = error as BotApiError | undefined;
-			const status = apiErr?.status;
-			if (status === 401 || status === 403 || apiErr?.safeModeInfo || signal?.aborted) {
+			lastError = error;
+			if (attempt >= maxRetries || isFatalProbeError(error, signal)) {
 				throw error;
 			}
-			lastError = error;
+			const slept = await abortableSleep(300, signal);
+			if (!slept) throw error;
 		}
 	}
 	throw lastError instanceof Error ? lastError : new Error("Unable to reach remote Bot Host.");
@@ -2935,38 +3139,103 @@ function reconcileUncertainSendsByIds(
 	};
 }
 
+function isTransientApiError(error: unknown, outerSignal?: AbortSignal): boolean {
+	if (outerSignal?.aborted) return false;
+	const apiErr = error as BotApiError | undefined;
+	if (apiErr?.safeModeInfo) return false;
+	if (typeof apiErr?.status === "number") {
+		return (
+			apiErr.status === 408 ||
+			apiErr.status === 429 ||
+			apiErr.status === 502 ||
+			apiErr.status === 503 ||
+			apiErr.status === 504
+		);
+	}
+	return true;
+}
+
 async function apiRequest<T>(
 	connection: BotHostConnection,
 	path: string,
-	init?: RequestInit & { timeoutMs?: number },
+	init?: RequestInit & { timeoutMs?: number; retryable?: boolean; maxRetries?: number; alternateBaseUrls?: string[] },
 ): Promise<T> {
 	const timeoutMs = init?.timeoutMs ?? 30_000;
-	const signal = init?.signal ? init.signal : combineAbortSignals(timeoutMs, getConnectionAbortSignal());
-	const { timeoutMs: _timeoutMs, ...fetchInit } = init ?? {};
-	const res = await fetch(`${connection.baseUrl}${path}`, {
-		...fetchInit,
-		...(signal ? { signal } : {}),
-		headers: {
-			"content-type": "application/json",
-			authorization: `Bearer ${connection.token}`,
-			...(fetchInit.headers ?? {}),
-		},
-	});
-	if (!res.ok) {
-		const body = await res.text();
-		const err: BotApiError = new Error(errorMessageFromBody(res.status, body));
-		err.status = res.status;
-		err.body = body;
-		const parsedBody = tryParseJsonRecord(body);
-		const safeModeInfo = parseSafeModePayload(parsedBody);
-		if (safeModeInfo) {
-			err.safeModeInfo = safeModeInfo;
-			err.safeModeBaseUrl = connection.baseUrl;
-			err.safeModeMeta = extractSafeModeHostMeta(parsedBody);
+	const method = (init?.method ?? "GET").toUpperCase();
+	const isIdempotent = init?.retryable === true || method === "GET" || method === "HEAD" || method === "OPTIONS";
+	const maxRetries = Math.max(0, init?.maxRetries ?? (isIdempotent ? API_IDEMPOTENT_RETRY_DELAYS_MS.length : 0));
+	const outerSignal = init?.signal ?? getConnectionAbortSignal();
+	const {
+		timeoutMs: _timeoutMs,
+		retryable: _retryable,
+		maxRetries: _maxRetries,
+		alternateBaseUrls,
+		...fetchInit
+	} = init ?? {};
+	const healthyAlternates: string[] = [];
+	if (isIdempotent && Array.isArray(alternateBaseUrls)) {
+		for (const candidate of alternateBaseUrls) {
+			if (
+				candidate &&
+				candidate !== connection.baseUrl &&
+				!healthyAlternates.includes(candidate) &&
+				!isBaseUrlInCooldown(candidate)
+			) {
+				healthyAlternates.push(candidate);
+			}
 		}
-		throw err;
 	}
-	return (await res.json()) as T;
+
+	let lastError: unknown = null;
+	for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+		// Retry the active primary URL first to absorb momentary single-packet jitter;
+		// only fail over to a non-cooldown alternate URL if the primary fails twice in a row.
+		const useAlternate = attempt >= 2 && healthyAlternates.length > 0;
+		const targetBaseUrl = useAlternate
+			? healthyAlternates[(attempt - 2) % healthyAlternates.length]!
+			: connection.baseUrl;
+		const effectiveTimeoutMs = useAlternate ? Math.min(timeoutMs, 8_000) : timeoutMs;
+		const signal = init?.signal ? init.signal : combineAbortSignals(effectiveTimeoutMs, outerSignal);
+		try {
+			const res = await fetch(`${targetBaseUrl}${path}`, {
+				...fetchInit,
+				...(signal ? { signal } : {}),
+				headers: {
+					"content-type": "application/json",
+					authorization: `Bearer ${connection.token}`,
+					...(fetchInit.headers ?? {}),
+				},
+			});
+			if (!res.ok) {
+				const body = await res.text();
+				const err: BotApiError = new Error(errorMessageFromBody(res.status, body));
+				err.status = res.status;
+				err.body = body;
+				const parsedBody = tryParseJsonRecord(body);
+				const safeModeInfo = parseSafeModePayload(parsedBody);
+				if (safeModeInfo) {
+					err.safeModeInfo = safeModeInfo;
+					err.safeModeBaseUrl = targetBaseUrl;
+					err.safeModeMeta = extractSafeModeHostMeta(parsedBody);
+				}
+				throw err;
+			}
+			markBaseUrlHealthy(targetBaseUrl);
+			return (await res.json()) as T;
+		} catch (error) {
+			lastError = error;
+			if (useAlternate && isTransientApiError(error, outerSignal)) {
+				markBaseUrlUnhealthy(targetBaseUrl);
+			}
+			if (attempt >= maxRetries || !isTransientApiError(error, outerSignal)) {
+				throw error;
+			}
+			const delayMs = API_IDEMPOTENT_RETRY_DELAYS_MS[Math.min(attempt, API_IDEMPOTENT_RETRY_DELAYS_MS.length - 1)]!;
+			const slept = await abortableSleep(delayMs, outerSignal);
+			if (!slept) throw error;
+		}
+	}
+	throw lastError instanceof Error ? lastError : new Error("Remote Bot Host request failed.");
 }
 
 export function connectorItemKey(itemType: "plugin" | "mcp", id: string): string {
@@ -3274,7 +3543,156 @@ function upsertRun(runs: BotRun[], run: BotRun): BotRun[] {
 			: run;
 	const next = upsertById(runs, incoming);
 	next.sort((a, b) => b.createdAt - a.createdAt);
-	return next.slice(0, 150);
+	return next.slice(0, MAX_MERGED_RUNS);
+}
+
+/**
+ * Detects a disjoint chronological gap between already-loaded persisted history (`existing`)
+ * and a freshly fetched tail page (`incoming`). When `true`, blindly stitching `existing`
+ * onto `incoming` would leave a permanent unrecoverable hole in the middle of the timeline.
+ */
+export function hasMessageWindowGap<T extends { id: string; createdAt: number }>(
+	existing: readonly T[],
+	incoming: readonly T[],
+	pageSize: number,
+): {
+	hasGap: boolean;
+	prevLatestCreatedAt: number;
+	incomingEarliestCreatedAt: number;
+	olderExistingIds: Set<string>;
+} {
+	if (incoming.length < pageSize) {
+		return {
+			hasGap: false,
+			prevLatestCreatedAt: 0,
+			incomingEarliestCreatedAt: 0,
+			olderExistingIds: new Set<string>(),
+		};
+	}
+	const incomingIds = new Set<string>();
+	let incomingEarliestCreatedAt = Number.POSITIVE_INFINITY;
+	for (const msg of incoming) {
+		incomingIds.add(msg.id);
+		if (msg.createdAt < incomingEarliestCreatedAt) incomingEarliestCreatedAt = msg.createdAt;
+	}
+	if (!Number.isFinite(incomingEarliestCreatedAt)) {
+		return {
+			hasGap: false,
+			prevLatestCreatedAt: 0,
+			incomingEarliestCreatedAt: 0,
+			olderExistingIds: new Set<string>(),
+		};
+	}
+	const existingIds = new Set<string>();
+	const olderExistingIds = new Set<string>();
+	let olderLatestCreatedAt = Number.NEGATIVE_INFINITY;
+	for (const msg of existing) {
+		if (msg.id.startsWith("optimistic:")) continue;
+		existingIds.add(msg.id);
+		if (!incomingIds.has(msg.id) && msg.createdAt < incomingEarliestCreatedAt) {
+			olderExistingIds.add(msg.id);
+			if (msg.createdAt > olderLatestCreatedAt) olderLatestCreatedAt = msg.createdAt;
+		}
+	}
+	if (olderExistingIds.size === 0 || !Number.isFinite(olderLatestCreatedAt)) {
+		return {
+			hasGap: false,
+			prevLatestCreatedAt: 0,
+			incomingEarliestCreatedAt: 0,
+			olderExistingIds,
+		};
+	}
+	// Check left-edge overlap specifically: a single live WS message at the newest tail of `incoming`
+	// must NEVER mask a middle hole between `olderExistingIds` and the start of `incoming`.
+	const firstIncoming = incoming[0];
+	const leftEdgeOverlaps =
+		(firstIncoming !== undefined && existingIds.has(firstIncoming.id)) ||
+		incoming.some(msg => msg.createdAt === incomingEarliestCreatedAt && existingIds.has(msg.id));
+	return {
+		hasGap: !leftEdgeOverlaps,
+		prevLatestCreatedAt: olderLatestCreatedAt,
+		incomingEarliestCreatedAt,
+		olderExistingIds,
+	};
+}
+
+function isLiveRunOrDelegationState(state: string): boolean {
+	return state === "running" || state === "queued" || state === "waiting";
+}
+
+function mergePreservedRuns(
+	existing: readonly BotRun[],
+	incoming: readonly BotRun[],
+	botIds: ReadonlySet<string>,
+	groupIds: ReadonlySet<string>,
+	resetBotIds: ReadonlySet<string>,
+): BotRun[] {
+	const incomingIds = new Set(incoming.map(r => r.id));
+	const merged = [...incoming];
+	for (const run of existing) {
+		if (incomingIds.has(run.id)) continue;
+		// Authoritative server list always contains every live run; only preserve settled history.
+		if (isLiveRunOrDelegationState(run.state)) continue;
+		if (!botIds.has(run.botId)) continue;
+		if (run.groupId && !groupIds.has(run.groupId)) continue;
+		if (!run.groupId && !run.routineId && resetBotIds.has(run.botId)) continue;
+		merged.push(run);
+	}
+	merged.sort((a, b) => b.createdAt - a.createdAt);
+	return merged.slice(0, MAX_MERGED_RUNS);
+}
+
+function mergePreservedDelegations(
+	existing: readonly BotDelegation[],
+	incoming: readonly BotDelegation[],
+	botIds: ReadonlySet<string>,
+	groupIds: ReadonlySet<string>,
+	resetBotIds: ReadonlySet<string>,
+): BotDelegation[] {
+	const incomingIds = new Set(incoming.map(d => d.id));
+	const merged = [...incoming];
+	for (const delegation of existing) {
+		if (incomingIds.has(delegation.id)) continue;
+		if (isLiveRunOrDelegationState(delegation.state)) continue;
+		if (!botIds.has(delegation.fromBotId)) continue;
+		if (delegation.groupId && !groupIds.has(delegation.groupId)) continue;
+		if (!delegation.groupId && resetBotIds.has(delegation.fromBotId)) continue;
+		merged.push(delegation);
+	}
+	merged.sort((a, b) => b.createdAt - a.createdAt);
+	return merged.slice(0, MAX_MERGED_DELEGATIONS);
+}
+
+function mergePreservedGroupSessions(
+	existing: readonly BotGroupSession[],
+	incoming: readonly BotGroupSession[],
+	groupIds: ReadonlySet<string>,
+): BotGroupSession[] {
+	const incomingIds = new Set(incoming.map(s => s.id));
+	const merged = [...incoming];
+	for (const session of existing) {
+		if (incomingIds.has(session.id)) continue;
+		if (session.status === "running") continue;
+		if (!groupIds.has(session.groupId)) continue;
+		merged.push(session);
+	}
+	return sortAndCapGroupSessions(merged).slice(0, MAX_MERGED_GROUP_SESSIONS);
+}
+
+function mergePreservedBriefings(
+	existing: readonly BotBriefing[],
+	incoming: readonly BotBriefing[],
+	botIds: ReadonlySet<string>,
+): BotBriefing[] {
+	const incomingIds = new Set(incoming.map(b => b.id));
+	const merged = [...incoming];
+	for (const item of existing) {
+		if (incomingIds.has(item.id)) continue;
+		if (!botIds.has(item.botId)) continue;
+		merged.push(item);
+	}
+	merged.sort((a, b) => b.createdAt - a.createdAt);
+	return merged.slice(0, MAX_MERGED_BRIEFINGS);
 }
 
 function applyQueueOrder(runs: BotRun[], botId: string, runIds: readonly string[], threadId?: string | null): BotRun[] {
@@ -3812,11 +4230,23 @@ function applyBootstrapSnapshot(
 		nextActiveBotId = resolveDefaultBotId(bots, state.activeBotId);
 		nextActiveTarget = resolveDefaultTarget(bots, groups, state.activeTarget, nextActiveBotId);
 	}
+	const isSameHostRefresh = state.hostBootstrapLoaded && (!modeOverride || modeOverride === state.hostMode);
 	const incomingSteps = groupStepsByRun(data.toolSteps);
 	const incomingGroupMessages = groupMessagesByGroup(data.groupMessages);
+	const perGroupLimit = Math.max(
+		1,
+		Math.min(GROUP_MESSAGE_PAGE_SIZE, Math.ceil(GROUP_MESSAGE_PAGE_SIZE / Math.max(1, groups.length))),
+	);
 	const mergedGroupMessages: Record<string, BotGroupMessage[]> = { ...state.groupMessages };
 	for (const [groupId, list] of Object.entries(incomingGroupMessages)) {
-		mergedGroupMessages[groupId] = mergeGroupMessages(state.groupMessages[groupId] ?? [], list);
+		const existingGroupMsgs = state.groupMessages[groupId] ?? [];
+		// Avoid gluing a disjoint bootstrap tail slice directly onto older cached group messages;
+		// full loadGroupMessages(groupId) will bridge the gap cleanly without creating a middle hole.
+		if (hasMessageWindowGap(existingGroupMsgs, list, perGroupLimit).hasGap) {
+			mergedGroupMessages[groupId] = existingGroupMsgs;
+		} else {
+			mergedGroupMessages[groupId] = mergeGroupMessages(existingGroupMsgs, list);
+		}
 	}
 	const botIdSet = new Set(bots.map(b => b.id));
 	const groupIdSet = new Set(groups.map(g => g.id));
@@ -3826,10 +4256,18 @@ function applyBootstrapSnapshot(
 		(key.startsWith("bot:") && botIdSet.has(key.slice(4))) ||
 		(key.startsWith("group:") && groupIdSet.has(key.slice(6)));
 	const nextSummaries: Record<string, BotTargetSummary> = {};
+	const resetBotIds = new Set<string>();
 	for (const [key, summary] of Object.entries(data.targetSummaries ?? {})) {
-		if (isValidKey(key)) nextSummaries[key] = summary;
+		if (isValidKey(key)) {
+			nextSummaries[key] = summary;
+			if (key.startsWith("bot:") && summary.lastMessageAt === null) {
+				resetBotIds.add(key.slice(4));
+			}
+		}
 	}
-	const nextGroupSessions = sortAndCapGroupSessions(data.groupSessions ?? []);
+	const nextGroupSessions = isSameHostRefresh
+		? mergePreservedGroupSessions(state.groupSessions, data.groupSessions ?? [], groupIdSet)
+		: sortAndCapGroupSessions(data.groupSessions ?? []);
 	for (const session of nextGroupSessions) {
 		if (session.status === "concluded") {
 			markNotifiedConcludedSession(session.id);
@@ -3862,11 +4300,18 @@ function applyBootstrapSnapshot(
 		}
 	}
 	// Reconcile group unread counts via the unified message rule whenever the full unread window is already loaded.
-	const perGroupLimit = Math.max(
-		1,
-		Math.min(GROUP_MESSAGE_PAGE_SIZE, Math.ceil(GROUP_MESSAGE_PAGE_SIZE / Math.max(1, groups.length))),
-	);
-	const nextRuns = data.runs ?? [];
+	const nextRuns = isSameHostRefresh
+		? mergePreservedRuns(state.runs, data.runs ?? [], botIdSet, groupIdSet, resetBotIds)
+		: (data.runs ?? []);
+	const nextDelegations = isSameHostRefresh
+		? mergePreservedDelegations(state.delegations, data.delegations ?? [], botIdSet, groupIdSet, resetBotIds)
+		: (data.delegations ?? []);
+	const nextBriefings =
+		data.briefings !== undefined
+			? isSameHostRefresh
+				? mergePreservedBriefings(state.briefings, data.briefings, botIdSet)
+				: data.briefings
+			: undefined;
 	const nextRoutines = data.routines ?? state.routines;
 	for (const group of groups) {
 		const key = `group:${group.id}`;
@@ -4025,6 +4470,43 @@ function applyBootstrapSnapshot(
 		data.briefings ?? state.briefings,
 		bots,
 	);
+	const validThreadsByBot: Record<string, BotThread[]> = {};
+	const validThreadIdSet = new Set<string>();
+	for (const thread of data.threads ?? []) {
+		if (thread.archived || !botIdSet.has(thread.botId)) continue;
+		validThreadIdSet.add(thread.id);
+		const arr = validThreadsByBot[thread.botId] ?? [];
+		arr.push(thread);
+		validThreadsByBot[thread.botId] = arr;
+	}
+	const runningThreadIds = new Set(
+		nextRuns
+			.filter(r => r.state === "running" && !r.groupId && r.threadId && !isSilentBackgroundBotRun(r, nextRoutines))
+			.map(r => r.threadId!),
+	);
+	const nextActiveThreadIdByBot: Record<string, string | null> = {};
+	const nextThreadMessages: Record<string, BotMessage[]> = {};
+	const nextThreadMessagesLoaded: Record<string, boolean> = {};
+	const nextStreamingByThread: Record<string, string> = {};
+	if (isSameHostRefresh) {
+		for (const [botId, tid] of Object.entries(state.activeThreadIdByBot)) {
+			if (!botIdSet.has(botId)) continue;
+			if (tid === null || validThreadIdSet.has(tid)) {
+				nextActiveThreadIdByBot[botId] = tid;
+			}
+		}
+		for (const [tid, list] of Object.entries(state.threadMessages)) {
+			if (validThreadIdSet.has(tid)) nextThreadMessages[tid] = list;
+		}
+		for (const [tid, loaded] of Object.entries(state.threadMessagesLoaded)) {
+			if (loaded && validThreadIdSet.has(tid)) nextThreadMessagesLoaded[tid] = true;
+		}
+		for (const [tid, text] of Object.entries(state.streamingByThread)) {
+			if (validThreadIdSet.has(tid) && runningThreadIds.has(tid)) {
+				nextStreamingByThread[tid] = text;
+			}
+		}
+	}
 	return {
 		...(modeOverride ? { hostMode: modeOverride } : {}),
 		hostVersion: effectiveMode === "local" ? "local" : (data.hostVersion ?? null),
@@ -4052,7 +4534,7 @@ function applyBootstrapSnapshot(
 		audit: data.audit ?? [],
 		groups,
 		groupSessions: nextGroupSessions,
-		delegations: data.delegations ?? [],
+		delegations: nextDelegations,
 		toolSteps: nextToolSteps,
 		groupMessages: Object.keys(incomingGroupMessages).length > 0 ? mergedGroupMessages : state.groupMessages,
 		messagesLoadedByBot: nextMessagesLoadedByBot,
@@ -4067,21 +4549,12 @@ function applyBootstrapSnapshot(
 		contextUsageByBot: data.contextUsageByBot ?? {},
 		promptSuggestionsByBot: {},
 		asideByBot: {},
-		threadsByBot: (() => {
-			const grouped: Record<string, BotThread[]> = {};
-			for (const thread of data.threads ?? []) {
-				if (thread.archived) continue;
-				const arr = grouped[thread.botId] ?? [];
-				arr.push(thread);
-				grouped[thread.botId] = arr;
-			}
-			return grouped;
-		})(),
-		activeThreadIdByBot: {},
-		threadMessages: {},
-		threadMessagesLoaded: {},
-		streamingByThread: {},
-		...(data.briefings !== undefined ? { briefings: data.briefings } : {}),
+		threadsByBot: validThreadsByBot,
+		activeThreadIdByBot: nextActiveThreadIdByBot,
+		threadMessages: nextThreadMessages,
+		threadMessagesLoaded: nextThreadMessagesLoaded,
+		streamingByThread: nextStreamingByThread,
+		...(nextBriefings !== undefined ? { briefings: nextBriefings } : {}),
 		...(data.openLoops !== undefined ? { openLoops: data.openLoops } : {}),
 		...(data.deferredApprovals !== undefined ? { deferredApprovals: data.deferredApprovals } : {}),
 		...(data.humanRequests !== undefined ? { humanRequests: data.humanRequests } : {}),
@@ -5087,11 +5560,25 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
 		handle.abortController = controller;
 		try {
-			const probed = await probeEventTicket([handle.baseUrl], handle.token, controller?.signal, 8_000, 5_000);
+			const matchedSaved = handle.hostKey.startsWith("remote:")
+				? get().savedRemoteHosts.find(h => `remote:${h.id}` === handle.hostKey)
+				: undefined;
+			const bgCandidates = getSavedHostCandidateUrls(matchedSaved, handle.baseUrl);
+			const probed = await probeEventTicket(
+				bgCandidates.length > 0 ? bgCandidates : [handle.baseUrl],
+				handle.token,
+				controller?.signal,
+				8_000,
+				5_000,
+				{ transientRetries: 0 },
+			);
 			if (handle.abortController === controller) {
 				handle.abortController = null;
 			}
 			if (!isStillValid()) return;
+			if (probed.baseUrl !== handle.baseUrl) {
+				handle.baseUrl = probed.baseUrl;
+			}
 			const wsUrl = new URL(`${probed.baseUrl}/api/events`);
 			wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
 			wsUrl.searchParams.set("ticket", probed.ticket);
@@ -5111,6 +5598,11 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				}
 				handle.attempts = 0;
 				armBgWatchdog(ws);
+				handle.pingTimer = setInterval(() => {
+					if (!isStillValid() || handle.ws !== ws) return;
+					safeWsSend(ws, { type: "ping", ts: Date.now() });
+				}, WS_CLIENT_PING_INTERVAL_MS);
+				handle.pingTimer.unref?.();
 			});
 			ws.addEventListener("message", event => {
 				if (handle.closed || handle.ws !== ws) return;
@@ -5123,8 +5615,14 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const payload = JSON.parse(String(event.data)) as
 						| (BackgroundHostEvent & { seq?: number })
 						| { type: "ping"; ts?: number }
+						| { type: "pong"; ts?: number }
 						| { type: "resync_required"; latestSeq?: number };
-					if (!payload || payload.type === "ping") return;
+					if (!payload) return;
+					if (payload.type === "ping") {
+						safeWsSend(ws, { type: "pong", ts: typeof payload.ts === "number" ? payload.ts : Date.now() });
+						return;
+					}
+					if (payload.type === "pong") return;
 					if (payload.type === "resync_required") {
 						const nextSeq =
 							typeof payload.latestSeq === "number" && Number.isFinite(payload.latestSeq)
@@ -5392,8 +5890,78 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		flushPendingDeltas();
 	};
 
+	const scheduleMessageLoadRetry = () => {
+		if (messageLoadRetryTimer || failedMessageLoadTargets.size === 0) return;
+		const delay =
+			MESSAGE_LOAD_RETRY_DELAYS_MS[Math.min(messageLoadRetryAttempt, MESSAGE_LOAD_RETRY_DELAYS_MS.length - 1)]!;
+		if (messageLoadRetryAttempt >= MESSAGE_LOAD_RETRY_DELAYS_MS.length) return;
+		messageLoadRetryAttempt += 1;
+		const startGen = modeSwitchGeneration;
+		messageLoadRetryTimer = setTimeout(() => {
+			messageLoadRetryTimer = null;
+			if (startGen !== modeSwitchGeneration) return;
+			const st = get();
+			if (isRemoteTransport(st) && !st.connected && st.connectionState !== "connected") return;
+			const active = st.activeTarget;
+			const activeKey = targetKey(active);
+			if (active && activeKey && failedMessageLoadTargets.has(activeKey)) {
+				if (active.kind === "bot") void get().loadMessages(active.id);
+				else void get().loadGroupMessages(active.id);
+			}
+		}, delay);
+	};
+
+	const runGuaranteedSync = (expectedGen: number): void => {
+		if (postConnectSyncRetryTimer) {
+			clearTimeout(postConnectSyncRetryTimer);
+			postConnectSyncRetryTimer = null;
+		}
+		postConnectSyncRetryAttempt = 0;
+		syncEpoch += 1;
+		const attemptSync = () => {
+			if (expectedGen !== socketGeneration || !get().connection || get().hostMode === "local") return;
+			void get()
+				.sync()
+				.then(() => {
+					if (expectedGen !== socketGeneration) return;
+					if (!lastSyncFailed) {
+						postConnectSyncRetryAttempt = 0;
+						return;
+					}
+					if (postConnectSyncRetryAttempt >= SYNC_RETRY_DELAYS_MS.length) return;
+					const delay = SYNC_RETRY_DELAYS_MS[postConnectSyncRetryAttempt]!;
+					postConnectSyncRetryAttempt += 1;
+					postConnectSyncRetryTimer = setTimeout(() => {
+						postConnectSyncRetryTimer = null;
+						attemptSync();
+					}, delay);
+				})
+				.catch(() => {
+					if (expectedGen !== socketGeneration) return;
+					if (postConnectSyncRetryAttempt >= SYNC_RETRY_DELAYS_MS.length) return;
+					const delay = SYNC_RETRY_DELAYS_MS[postConnectSyncRetryAttempt]!;
+					postConnectSyncRetryAttempt += 1;
+					postConnectSyncRetryTimer = setTimeout(() => {
+						postConnectSyncRetryTimer = null;
+						attemptSync();
+					}, delay);
+				});
+		};
+		attemptSync();
+	};
+
+	const scheduleGapReconcileSync = (expectedGen: number): void => {
+		if (gapReconcileTimer) return;
+		gapReconcileTimer = setTimeout(() => {
+			gapReconcileTimer = null;
+			if (expectedGen !== socketGeneration) return;
+			runGuaranteedSync(expectedGen);
+		}, 250);
+	};
+
 	const connectSocket = async (options?: {
 		skipOpenSync?: boolean;
+		forceSyncOnOpen?: boolean;
 		connectTimeoutMs?: number;
 		handshakeTimeoutMs?: number;
 		prefetchedTicket?: string;
@@ -5411,7 +5979,15 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			socket = null;
 		}
 		const armWatchdog = (ws: WebSocket) => {
+			if (socketProbeTimer) clearTimeout(socketProbeTimer);
 			if (socketWatchdogTimer) clearTimeout(socketWatchdogTimer);
+			// Active two-stage probe: nudge the server with a client ping at 40s of silence before
+			// declaring the TCP connection dead at 70s.
+			socketProbeTimer = setTimeout(() => {
+				socketProbeTimer = null;
+				if (generation !== socketGeneration || socket !== ws) return;
+				safeWsSend(ws, { type: "ping", ts: Date.now() });
+			}, WS_ACTIVE_PROBE_SILENCE_MS);
 			socketWatchdogTimer = setTimeout(() => {
 				if (generation !== socketGeneration || socket !== ws) return;
 				try {
@@ -5419,19 +5995,27 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				} catch {
 					// ignore close error
 				}
-			}, 70_000);
+			}, WS_WATCHDOG_MS);
 		};
 		if (!onlineCleanup && typeof window !== "undefined" && typeof window.addEventListener === "function") {
 			const triggerWakeReconnect = () => {
-				if (!get().connection || get().hostMode === "local" || get().connectionState !== "reconnecting") {
+				const st = get();
+				if (!st.connection || st.hostMode === "local") return;
+				const now = Date.now();
+				if (st.connectionState === "connected" && socket) {
+					// Actively verify half-open sockets immediately after macOS sleep / Wi-Fi roam.
+					if (now - lastWakeReconnectAt >= 5_000) {
+						lastWakeReconnectAt = now;
+						safeWsSend(socket, { type: "ping", ts: now });
+					}
 					return;
 				}
-				const now = Date.now();
+				if (st.connectionState !== "reconnecting") return;
 				if (now - lastWakeReconnectAt < 1500) return;
 				lastWakeReconnectAt = now;
 				reconnectAttempts = 0;
 				clearTimers();
-				void connectSocket();
+				void connectSocket({ forceSyncOnOpen: true });
 			};
 			const onVisibility = () => {
 				if (typeof document !== "undefined" && document.visibilityState === "visible") {
@@ -5466,6 +6050,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					getConnectionAbortSignal(),
 					options?.connectTimeoutMs ?? 15_000,
 					10_000,
+					{ transientRetries: 1 },
 				);
 				if (generation !== socketGeneration || get().connection !== current) return false;
 				ticket = probed.ticket;
@@ -5497,14 +6082,15 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					clearTimers();
 					socket = null;
 					if (!get().connection || get().hostMode === "local") return;
-					set({
+					set(state => ({
 						connected: false,
 						connecting: false,
 						connectionState: "reconnecting",
+						reconnectingSince: state.reconnectingSince ?? Date.now(),
 						pendingOAuth: null,
 						error: "WebSocket connection timed out.",
-					});
-					scheduleReconnect(connectSocket);
+					}));
+					scheduleReconnect(() => connectSocket({ forceSyncOnOpen: true }));
 				}
 			}, handshakeTimeoutMs);
 			nextSocket.addEventListener("open", () => {
@@ -5516,17 +6102,25 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				}
 				reconnectAttempts = 0;
 				armWatchdog(nextSocket);
+				socketPingTimer = setInterval(() => {
+					if (generation !== socketGeneration || socket !== nextSocket) return;
+					safeWsSend(nextSocket, { type: "ping", ts: Date.now() });
+				}, WS_CLIENT_PING_INTERVAL_MS);
+				socketPingTimer.unref?.();
 				const needsBootstrap = !get().hostBootstrapLoaded;
 				set(state => ({
 					connected: true,
 					connecting: false,
 					connectionState: "connected",
+					reconnectingSince: null,
 					...(state.hostBootstrapLoaded ? { error: null } : {}),
 				}));
-				if ((!options?.skipOpenSync && lastEventSeq === 0) || (needsBootstrap && !syncPromise)) {
-					void get()
-						.sync()
-						.catch(() => undefined);
+				if (
+					options?.forceSyncOnOpen ||
+					(!options?.skipOpenSync && lastEventSeq === 0) ||
+					(needsBootstrap && !syncPromise)
+				) {
+					runGuaranteedSync(generation);
 				} else {
 					const active = get().activeTarget;
 					const activeKey = targetKey(active);
@@ -5543,9 +6137,17 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const payload = JSON.parse(String(event.data)) as
 						| (BotEvent & { seq?: number })
 						| { type: "ping"; ts?: number }
+						| { type: "pong"; ts?: number }
 						| { type: "resync_required"; latestSeq?: number };
 					if (!payload) return;
-					if (payload.type === "ping") return;
+					if (payload.type === "ping") {
+						safeWsSend(nextSocket, {
+							type: "pong",
+							ts: typeof payload.ts === "number" ? payload.ts : Date.now(),
+						});
+						return;
+					}
+					if (payload.type === "pong") return;
 					if (payload.type === "resync_required") {
 						lastEventSeq = 0;
 						const activeKey = resolveActiveHostKey(get());
@@ -5562,13 +6164,16 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 									: {}),
 							};
 						});
-						void get()
-							.sync()
-							.catch(() => undefined);
+						runGuaranteedSync(generation);
 						return;
 					}
 					if (typeof payload.seq === "number" && payload.seq > 0) {
 						if (payload.seq <= lastEventSeq) return;
+						// Detect skipped sequence numbers (e.g. mid-flight drop or server-side truncation)
+						// and reconcile automatically so no messages are silently lost.
+						if (lastEventSeq > 0 && payload.seq > lastEventSeq + 1) {
+							scheduleGapReconcileSync(generation);
+						}
 						lastEventSeq = payload.seq;
 					}
 					applyEvent(payload);
@@ -5592,11 +6197,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						connected: false,
 						connecting: false,
 						connectionState: "reconnecting",
+						reconnectingSince:
+							state.reconnectingSince ?? (state.connected && state.hostBootstrapLoaded ? Date.now() : null),
 						pendingOAuth: null,
 						crossCallLinks: nextCrossCalls,
 					};
 				});
-				scheduleReconnect(connectSocket);
+				scheduleReconnect(() => connectSocket({ forceSyncOnOpen: true }));
 			});
 			return true;
 		} catch (error) {
@@ -5608,6 +6215,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					connected: false,
 					connecting: false,
 					connectionState: "disconnected",
+					reconnectingSince: null,
 					pendingOAuth: null,
 					error: error instanceof Error ? error.message : String(error),
 				});
@@ -5638,6 +6246,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					connected: false,
 					connecting: false,
 					connectionState: "disconnected",
+					reconnectingSince: null,
 					pendingOAuth: null,
 					error: null,
 					hostSafeMode: safeModeResult.safeMode,
@@ -5647,14 +6256,15 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				});
 				return false;
 			}
-			set({
+			set(state => ({
 				connected: false,
 				connecting: false,
 				connectionState: "reconnecting",
+				reconnectingSince: state.reconnectingSince ?? Date.now(),
 				pendingOAuth: null,
 				error: error instanceof Error ? error.message : String(error),
-			});
-			scheduleReconnect(connectSocket);
+			}));
+			scheduleReconnect(() => connectSocket({ forceSyncOnOpen: true }));
 			return false;
 		}
 	};
@@ -7725,6 +8335,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		savedRemoteHosts: [],
 		activePairingCode: null,
 		connectionState: "disconnected",
+		reconnectingSince: null,
 		connected: false,
 		connecting: false,
 		error: null,
@@ -8589,6 +9200,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					afterSeq: want.afterSeq,
 					reconnectTimer: null,
 					watchdogTimer: null,
+					pingTimer: null,
 					abortController: null,
 					attempts: 0,
 					closed: false,
@@ -9855,11 +10467,17 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 
 		sync: async () => {
 			const gen = modeSwitchGeneration;
+			const reqSyncEpoch = syncEpoch;
 			if (syncPromise && syncPromiseGen === gen) {
+				if (syncPromiseEpoch !== reqSyncEpoch) {
+					trailingSyncPending = true;
+				}
 				await syncPromise;
-				return;
+				if (!trailingSyncPending || gen !== modeSwitchGeneration) return;
 			}
+			trailingSyncPending = false;
 			syncPromiseGen = gen;
+			syncPromiseEpoch = syncEpoch;
 			const currentSync = (async () => {
 				const bridge = getLocalBotsBridge();
 				if (!isRemoteTransport(get())) {
@@ -9905,9 +10523,16 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				}
 				const connection = get().connection;
 				if (!connection) return;
+				lastSyncFailed = false;
+				const matchedSavedForSync =
+					get().hostMode === "remote"
+						? findMatchingSavedRemoteHost(get().savedRemoteHosts, connection.baseUrl)
+						: undefined;
+				const syncCandidateUrls = getSavedHostCandidateUrls(matchedSavedForSync, connection.baseUrl);
 				try {
 					const data = await apiRequest<BotBootstrapSnapshot>(connection, "/api/bootstrap", {
 						timeoutMs: 30_000,
+						alternateBaseUrls: syncCandidateUrls,
 					});
 					if (gen !== modeSwitchGeneration || get().connection !== connection) return;
 					const bootstrapSafeMode = parseSafeModePayload(data);
@@ -9918,6 +10543,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							connected: false,
 							connecting: false,
 							connectionState: "disconnected",
+							reconnectingSince: null,
 							error: null,
 							hostSafeMode: bootstrapSafeMode,
 							...(rawMeta.capabilities ? { hostCapabilities: rawMeta.capabilities } : {}),
@@ -9931,11 +10557,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					}
 					flushPendingDeltas();
 					const patch = applyBootstrapSnapshot(get(), data);
+					lastSyncFailed = false;
 					set({
 						...patch,
 						connected: true,
 						connecting: false,
 						connectionState: "connected",
+						reconnectingSince: null,
 						hostSafeMode: null,
 						error: null,
 					});
@@ -9968,8 +10596,16 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					}
 					const target = patch.activeTarget ?? get().activeTarget;
 					if (target?.kind === "bot") {
+						const activeThreadId = get().activeThreadIdByBot[target.id];
 						await Promise.all([
 							get().loadMessages(target.id),
+							...(activeThreadId
+								? [
+										get()
+											.loadThreadMessages(target.id, activeThreadId)
+											.catch(() => undefined),
+									]
+								: []),
 							get()
 								.refreshComputer(target.id)
 								.catch(() => undefined),
@@ -10020,6 +10656,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						});
 						return;
 					}
+					lastSyncFailed = true;
 					set({ error: error instanceof Error ? error.message : String(error) });
 				}
 			})();
@@ -10030,7 +10667,12 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				if (syncPromise === currentSync) {
 					syncPromise = null;
 					syncPromiseGen = -1;
+					syncPromiseEpoch = -1;
 				}
+			}
+			if (trailingSyncPending && gen === modeSwitchGeneration) {
+				trailingSyncPending = false;
+				await get().sync();
 			}
 		},
 
@@ -10049,9 +10691,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			reconnectAttempts = 0;
 			clearTimers();
 			clearDeltaBuffer();
-			lastEventSeq = 0;
+			// Preserve `lastEventSeq` so the reconnecting socket replays missed events immediately via
+			// `?afterSeq=`, AND force a reconciled post-open `sync()` so nothing is ever skipped.
 			set({ connecting: true, connectionState: "connecting", error: null });
-			await connectSocket();
+			await connectSocket({ forceSyncOnOpen: true });
 		},
 
 		setActiveBotId: setActiveBotInternal,
@@ -10262,30 +10905,129 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			const gen = modeSwitchGeneration;
 			const bridge = getLocalBotsBridge();
 			let msgs: BotMessage[] = [];
+			let connectionForBridge: BotHostConnection | null = null;
+			let candidateUrls: string[] | undefined;
 			if (!isRemoteTransport(get()) && bridge) {
-				msgs = await bridge.loadMessages(botId, { limit: 200, threadId });
+				msgs = await bridge.loadMessages(botId, { limit: MESSAGE_PAGE_SIZE, threadId });
 			} else {
 				const connection = get().connection;
 				if (!connection) return;
+				connectionForBridge = connection;
+				const matchedSaved =
+					get().hostMode === "remote"
+						? findMatchingSavedRemoteHost(get().savedRemoteHosts, connection.baseUrl)
+						: undefined;
+				candidateUrls = getSavedHostCandidateUrls(matchedSaved, connection.baseUrl);
 				const res = await apiRequest<{ messages: BotMessage[] }>(
 					connection,
-					`/api/bots/${botId}/messages?limit=200&threadId=${encodeURIComponent(threadId)}`,
+					`/api/bots/${botId}/messages?limit=${MESSAGE_PAGE_SIZE}&threadId=${encodeURIComponent(threadId)}`,
+					{ alternateBaseUrls: candidateUrls },
 				);
+				if (gen !== modeSwitchGeneration || get().connection !== connection) return;
 				msgs = res.messages ?? [];
 			}
 			if (gen !== modeSwitchGeneration) return;
-			set(state => ({
-				threadMessages: { ...state.threadMessages, [threadId]: msgs },
-				threadMessagesLoaded: { ...state.threadMessagesLoaded, [threadId]: true },
-			}));
+			const initialPrevThread = get().threadMessages[threadId] ?? [];
+			const threadGap = hasMessageWindowGap(initialPrevThread, msgs, MESSAGE_PAGE_SIZE);
+			let bridgedThreadMsgs = msgs;
+			let unbridgedThreadGap = false;
+			if (threadGap.hasGap) {
+				const seenBridgeIds = new Set(msgs.map(m => m.id));
+				let cursor = threadGap.incomingEarliestCreatedAt;
+				let inclusiveCursor = true;
+				let bridgedFully = false;
+				for (let pageIdx = 0; pageIdx < MAX_GAP_BRIDGE_PAGES; pageIdx += 1) {
+					const queryBefore = inclusiveCursor ? cursor + 1 : cursor;
+					let olderPage: BotMessage[];
+					try {
+						if (!isRemoteTransport(get()) && bridge) {
+							olderPage = await bridge.loadMessages(botId, {
+								limit: MESSAGE_PAGE_SIZE,
+								beforeCreatedAt: queryBefore,
+								threadId,
+							});
+						} else if (connectionForBridge) {
+							const pageRes = await apiRequest<{ messages: BotMessage[] }>(
+								connectionForBridge,
+								`/api/bots/${botId}/messages?limit=${MESSAGE_PAGE_SIZE}&threadId=${encodeURIComponent(threadId)}&before=${encodeURIComponent(String(queryBefore))}`,
+								{ alternateBaseUrls: candidateUrls },
+							);
+							olderPage = pageRes.messages ?? [];
+						} else {
+							break;
+						}
+					} catch {
+						break;
+					}
+					if (gen !== modeSwitchGeneration || (connectionForBridge && get().connection !== connectionForBridge)) {
+						return;
+					}
+					const uniquePage = olderPage.filter(m => !seenBridgeIds.has(m.id));
+					for (const m of uniquePage) seenBridgeIds.add(m.id);
+					if (uniquePage.length > 0) {
+						bridgedThreadMsgs = [...uniquePage, ...bridgedThreadMsgs];
+					}
+					let pageEarliest = Number.POSITIVE_INFINITY;
+					let overlapped = false;
+					for (const m of olderPage) {
+						if (threadGap.olderExistingIds.has(m.id)) overlapped = true;
+						if (m.createdAt < pageEarliest) pageEarliest = m.createdAt;
+					}
+					if (
+						overlapped ||
+						olderPage.length < MESSAGE_PAGE_SIZE ||
+						(Number.isFinite(pageEarliest) && pageEarliest <= threadGap.prevLatestCreatedAt)
+					) {
+						bridgedFully = true;
+						break;
+					}
+					if (Number.isFinite(pageEarliest) && pageEarliest < cursor) {
+						cursor = pageEarliest;
+						inclusiveCursor = true;
+					} else if (inclusiveCursor) {
+						inclusiveCursor = false;
+					} else {
+						break;
+					}
+				}
+				unbridgedThreadGap = !bridgedFully;
+			}
+			set(state => {
+				const prevList = state.threadMessages[threadId] ?? [];
+				let merged: BotMessage[];
+				if (unbridgedThreadGap && bridgedThreadMsgs.length > 0) {
+					let bridgedEarliest = Number.POSITIVE_INFINITY;
+					for (const m of bridgedThreadMsgs) {
+						if (m.createdAt < bridgedEarliest) bridgedEarliest = m.createdAt;
+					}
+					const retained = prevList.filter(m => m.id.startsWith("optimistic:") || m.createdAt >= bridgedEarliest);
+					merged = mergeMessages(retained, bridgedThreadMsgs);
+				} else {
+					merged = mergeMessages(prevList, bridgedThreadMsgs);
+				}
+				return {
+					threadMessages: {
+						...state.threadMessages,
+						[threadId]: merged,
+					},
+					threadMessagesLoaded: { ...state.threadMessagesLoaded, [threadId]: true },
+				};
+			});
 		},
 
 		selectThread: async (botId, threadId) => {
+			const alreadyLoaded = Boolean(threadId && get().threadMessagesLoaded[threadId]);
 			set(state => ({
 				activeThreadIdByBot: { ...state.activeThreadIdByBot, [botId]: threadId },
 			}));
-			if (threadId && !get().threadMessagesLoaded[threadId]) {
-				await get().loadThreadMessages(botId, threadId);
+			if (threadId) {
+				if (alreadyLoaded) {
+					await get()
+						.loadThreadMessages(botId, threadId)
+						.catch(() => undefined);
+				} else {
+					await get().loadThreadMessages(botId, threadId);
+				}
 			}
 		},
 
@@ -10864,8 +11606,15 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			} else {
 				const connection = get().connection;
 				if (!connection) return;
+				const matchedSaved =
+					get().hostMode === "remote"
+						? findMatchingSavedRemoteHost(get().savedRemoteHosts, connection.baseUrl)
+						: undefined;
+				const candidateUrls = getSavedHostCandidateUrls(matchedSaved, connection.baseUrl);
 				try {
-					const res = await apiRequest<{ messages: BotMessage[] }>(connection, `/api/bots/${botId}/messages`);
+					const res = await apiRequest<{ messages: BotMessage[] }>(connection, `/api/bots/${botId}/messages`, {
+						alternateBaseUrls: candidateUrls,
+					});
 					if (
 						gen !== modeSwitchGeneration ||
 						get().connection !== connection ||
@@ -10887,9 +11636,89 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 								? { messagesLoadedByBot: { ...state.messagesLoadedByBot, [botId]: true } }
 								: state,
 						);
+						scheduleMessageLoadRetry();
 					}
 					return;
 				}
+			}
+			if (!isCurrentlyActive()) return;
+			// Bridge offline gaps automatically when > MESSAGE_PAGE_SIZE rows arrived since our last load,
+			// so reconnect NEVER stitches a permanent silent hole in the middle of the chat.
+			const initialPrevList = get().messages[botId] ?? [];
+			const gapInfo = hasMessageWindowGap(initialPrevList, incoming, MESSAGE_PAGE_SIZE);
+			let bridgedIncoming = incoming;
+			let unbridgedGap = false;
+			if (gapInfo.hasGap) {
+				const seenBridgeIds = new Set(incoming.map(m => m.id));
+				let cursor = gapInfo.incomingEarliestCreatedAt;
+				let inclusiveCursor = true;
+				let bridgedFully = false;
+				const connectionForBridge = isRemoteTransport(get()) ? get().connection : null;
+				const matchedSavedBridge =
+					connectionForBridge && get().hostMode === "remote"
+						? findMatchingSavedRemoteHost(get().savedRemoteHosts, connectionForBridge.baseUrl)
+						: undefined;
+				const bridgeCandidateUrls = connectionForBridge
+					? getSavedHostCandidateUrls(matchedSavedBridge, connectionForBridge.baseUrl)
+					: undefined;
+				for (let pageIdx = 0; pageIdx < MAX_GAP_BRIDGE_PAGES; pageIdx += 1) {
+					const queryBefore = inclusiveCursor ? cursor + 1 : cursor;
+					let olderPage: BotMessage[];
+					try {
+						if (!isRemoteTransport(get()) && bridge) {
+							olderPage = await bridge.loadMessages(botId, {
+								limit: MESSAGE_PAGE_SIZE,
+								beforeCreatedAt: queryBefore,
+							});
+						} else if (connectionForBridge) {
+							const pageRes = await apiRequest<{ messages: BotMessage[] }>(
+								connectionForBridge,
+								`/api/bots/${botId}/messages?limit=${MESSAGE_PAGE_SIZE}&before=${encodeURIComponent(String(queryBefore))}`,
+								{ alternateBaseUrls: bridgeCandidateUrls },
+							);
+							olderPage = pageRes.messages ?? [];
+						} else {
+							break;
+						}
+					} catch {
+						break;
+					}
+					if (
+						gen !== modeSwitchGeneration ||
+						(connectionForBridge && get().connection !== connectionForBridge) ||
+						(loadMessagesGenByBot.get(botId) ?? 0) !== botLoadGen
+					) {
+						return;
+					}
+					const uniquePage = olderPage.filter(m => !seenBridgeIds.has(m.id));
+					for (const m of uniquePage) seenBridgeIds.add(m.id);
+					if (uniquePage.length > 0) {
+						bridgedIncoming = [...uniquePage, ...bridgedIncoming];
+					}
+					let pageEarliest = Number.POSITIVE_INFINITY;
+					let overlapped = false;
+					for (const m of olderPage) {
+						if (gapInfo.olderExistingIds.has(m.id)) overlapped = true;
+						if (m.createdAt < pageEarliest) pageEarliest = m.createdAt;
+					}
+					if (
+						overlapped ||
+						olderPage.length < MESSAGE_PAGE_SIZE ||
+						(Number.isFinite(pageEarliest) && pageEarliest <= gapInfo.prevLatestCreatedAt)
+					) {
+						bridgedFully = true;
+						break;
+					}
+					if (Number.isFinite(pageEarliest) && pageEarliest < cursor) {
+						cursor = pageEarliest;
+						inclusiveCursor = true;
+					} else if (inclusiveCursor) {
+						inclusiveCursor = false;
+					} else {
+						break;
+					}
+				}
+				unbridgedGap = !bridgedFully;
 			}
 			if (!isCurrentlyActive()) return;
 			const key = `bot:${botId}`;
@@ -10899,7 +11728,31 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				if (!state.bots.some(b => b.id === botId)) return state;
 				applied = true;
 				const prevList = state.messages[botId] ?? [];
-				const merged = mergeMessages(prevList, incoming);
+				let merged: BotMessage[];
+				if (unbridgedGap && bridgedIncoming.length > 0) {
+					let bridgedEarliest = Number.POSITIVE_INFINITY;
+					for (const m of bridgedIncoming) {
+						if (m.createdAt < bridgedEarliest) bridgedEarliest = m.createdAt;
+					}
+					const retainedForMerge = prevList.filter(
+						m => m.id.startsWith("optimistic:") || m.createdAt >= bridgedEarliest,
+					);
+					const droppedPreGap = prevList.filter(
+						m => !m.id.startsWith("optimistic:") && m.createdAt < bridgedEarliest,
+					);
+					merged = mergeMessages(retainedForMerge, bridgedIncoming);
+					if (droppedPreGap.length > 0) {
+						const keepUrls = new Set<string>();
+						for (const msg of merged) {
+							for (const att of msg.attachments ?? []) {
+								if (att.previewUrl?.startsWith("blob:")) keepUrls.add(att.previewUrl);
+							}
+						}
+						for (const dropped of droppedPreGap) revokeBlobUrls(dropped.attachments, keepUrls);
+					}
+				} else {
+					merged = mergeMessages(prevList, bridgedIncoming);
+				}
 				const remainingIds = new Set(merged.map(m => m.id));
 				let nextOptimisticQueued = state.optimisticQueuedIds;
 				for (const msg of prevList) {
@@ -10925,7 +11778,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				const reconciled = reconcileUncertainSendsByIds(
 					state,
 					key,
-					incoming
+					bridgedIncoming
 						.filter(m => m.role === "user" && typeof m.clientMessageId === "string")
 						.map(m => m.clientMessageId!),
 				);
@@ -10943,7 +11796,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					},
 					hasMoreMessagesByBot: {
 						...state.hasMoreMessagesByBot,
-						[botId]: prevHasMore === false ? false : incoming.length >= MESSAGE_PAGE_SIZE,
+						[botId]: unbridgedGap ? true : prevHasMore === false ? false : incoming.length >= MESSAGE_PAGE_SIZE,
 					},
 					unreadDividerMessageIdByTarget: nextDividers,
 					...(reconciled.uncertainSendsByTarget
@@ -10956,6 +11809,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			});
 			if (applied) {
 				failedMessageLoadTargets.delete(key);
+				if (failedMessageLoadTargets.size === 0) messageLoadRetryAttempt = 0;
 				if (pending) pendingUnreadDividerByTarget.delete(key);
 			}
 		},
@@ -10978,31 +11832,53 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			}));
 			try {
 				const bridge = getLocalBotsBridge();
-				let older: BotMessage[] = [];
-				if (!isRemoteTransport(get()) && bridge) {
-					older = await bridge.loadMessages(botId, { limit: MESSAGE_PAGE_SIZE, beforeCreatedAt: earliest });
-				} else {
+				const fetchOlderPage = async (beforeTs: number): Promise<BotMessage[]> => {
+					if (!isRemoteTransport(get()) && bridge) {
+						return await bridge.loadMessages(botId, { limit: MESSAGE_PAGE_SIZE, beforeCreatedAt: beforeTs });
+					}
 					const connection = get().connection;
 					if (!connection) throw new Error(translate("bots.error.notConnected"));
+					const matchedSaved =
+						get().hostMode === "remote"
+							? findMatchingSavedRemoteHost(get().savedRemoteHosts, connection.baseUrl)
+							: undefined;
 					const res = await apiRequest<{ messages: BotMessage[] }>(
 						connection,
-						`/api/bots/${botId}/messages?limit=${MESSAGE_PAGE_SIZE}&before=${encodeURIComponent(String(earliest))}`,
+						`/api/bots/${botId}/messages?limit=${MESSAGE_PAGE_SIZE}&before=${encodeURIComponent(String(beforeTs))}`,
+						{ alternateBaseUrls: getSavedHostCandidateUrls(matchedSaved, connection.baseUrl) },
 					);
-					older = res.messages ?? [];
-				}
+					return res.messages ?? [];
+				};
+				let older = await fetchOlderPage(earliest);
 				if (gen !== modeSwitchGeneration || (loadMessagesGenByBot.get(botId) ?? 0) !== botLoadGen) return;
+				const currentIds = new Set((get().messages[botId] ?? []).map(m => m.id));
+				let uniqueOlder = older.filter(m => !currentIds.has(m.id));
+				// If run-grouped ordering caused a full page overlap, step cursor once to the page's earliest timestamp
+				// instead of prematurely terminating pagination.
+				if (older.length >= MESSAGE_PAGE_SIZE && uniqueOlder.length === 0) {
+					let pageMin = Number.POSITIVE_INFINITY;
+					for (const m of older) {
+						if (m.createdAt < pageMin) pageMin = m.createdAt;
+					}
+					if (Number.isFinite(pageMin) && pageMin < earliest) {
+						older = await fetchOlderPage(pageMin);
+						if (gen !== modeSwitchGeneration || (loadMessagesGenByBot.get(botId) ?? 0) !== botLoadGen) return;
+						const refreshedIds = new Set((get().messages[botId] ?? []).map(m => m.id));
+						uniqueOlder = older.filter(m => !refreshedIds.has(m.id));
+					}
+				}
 				set(state => {
 					const current = state.messages[botId] ?? [];
 					const seen = new Set(current.map(m => m.id));
-					const uniqueOlder = older.filter(m => !seen.has(m.id));
+					const dedupedOlder = uniqueOlder.filter(m => !seen.has(m.id));
 					return {
 						messages: {
 							...state.messages,
-							[botId]: uniqueOlder.length > 0 ? [...uniqueOlder, ...current] : current,
+							[botId]: dedupedOlder.length > 0 ? [...dedupedOlder, ...current] : current,
 						},
 						hasMoreMessagesByBot: {
 							...state.hasMoreMessagesByBot,
-							[botId]: older.length >= MESSAGE_PAGE_SIZE && uniqueOlder.length > 0,
+							[botId]: older.length >= MESSAGE_PAGE_SIZE && dedupedOlder.length > 0,
 						},
 					};
 				});
@@ -11367,10 +12243,16 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			} else {
 				const connection = get().connection;
 				if (!connection) return;
+				const matchedSaved =
+					get().hostMode === "remote"
+						? findMatchingSavedRemoteHost(get().savedRemoteHosts, connection.baseUrl)
+						: undefined;
+				const candidateUrls = getSavedHostCandidateUrls(matchedSaved, connection.baseUrl);
 				try {
 					const res = await apiRequest<{ messages: BotGroupMessage[] }>(
 						connection,
 						`/api/groups/${groupId}/messages`,
+						{ alternateBaseUrls: candidateUrls },
 					);
 					if (
 						gen !== modeSwitchGeneration ||
@@ -11392,9 +12274,87 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 								? { groupMessagesLoaded: { ...state.groupMessagesLoaded, [groupId]: true } }
 								: state,
 						);
+						scheduleMessageLoadRetry();
 					}
 					return;
 				}
+			}
+			// Bridge offline group message gaps so reconnect never creates a silent middle hole.
+			const initialPrevGroup = get().groupMessages[groupId] ?? [];
+			const groupGapInfo = hasMessageWindowGap(initialPrevGroup, incoming, GROUP_MESSAGE_PAGE_SIZE);
+			let bridgedGroupIncoming = incoming;
+			let unbridgedGroupGap = false;
+			if (groupGapInfo.hasGap) {
+				const seenBridgeIds = new Set(incoming.map(m => m.id));
+				let cursor = groupGapInfo.incomingEarliestCreatedAt;
+				let inclusiveCursor = true;
+				let bridgedFully = false;
+				const connectionForBridge = isRemoteTransport(get()) ? get().connection : null;
+				const matchedSavedBridge =
+					connectionForBridge && get().hostMode === "remote"
+						? findMatchingSavedRemoteHost(get().savedRemoteHosts, connectionForBridge.baseUrl)
+						: undefined;
+				const bridgeCandidateUrls = connectionForBridge
+					? getSavedHostCandidateUrls(matchedSavedBridge, connectionForBridge.baseUrl)
+					: undefined;
+				for (let pageIdx = 0; pageIdx < MAX_GAP_BRIDGE_PAGES; pageIdx += 1) {
+					const queryBefore = inclusiveCursor ? cursor + 1 : cursor;
+					let olderPage: BotGroupMessage[];
+					try {
+						if (!isRemoteTransport(get()) && bridge) {
+							olderPage = await bridge.loadGroupMessages(groupId, {
+								limit: GROUP_MESSAGE_PAGE_SIZE,
+								beforeCreatedAt: queryBefore,
+							});
+						} else if (connectionForBridge) {
+							const pageRes = await apiRequest<{ messages: BotGroupMessage[] }>(
+								connectionForBridge,
+								`/api/groups/${groupId}/messages?limit=${GROUP_MESSAGE_PAGE_SIZE}&before=${encodeURIComponent(String(queryBefore))}`,
+								{ alternateBaseUrls: bridgeCandidateUrls },
+							);
+							olderPage = pageRes.messages ?? [];
+						} else {
+							break;
+						}
+					} catch {
+						break;
+					}
+					if (
+						gen !== modeSwitchGeneration ||
+						(connectionForBridge && get().connection !== connectionForBridge) ||
+						(loadGroupMessagesGenByGroup.get(groupId) ?? 0) !== groupLoadGen
+					) {
+						return;
+					}
+					const uniquePage = olderPage.filter(m => !seenBridgeIds.has(m.id));
+					for (const m of uniquePage) seenBridgeIds.add(m.id);
+					if (uniquePage.length > 0) {
+						bridgedGroupIncoming = [...uniquePage, ...bridgedGroupIncoming];
+					}
+					let pageEarliest = Number.POSITIVE_INFINITY;
+					let overlapped = false;
+					for (const m of olderPage) {
+						if (groupGapInfo.olderExistingIds.has(m.id)) overlapped = true;
+						if (m.createdAt < pageEarliest) pageEarliest = m.createdAt;
+					}
+					if (
+						overlapped ||
+						olderPage.length < GROUP_MESSAGE_PAGE_SIZE ||
+						(Number.isFinite(pageEarliest) && pageEarliest <= groupGapInfo.prevLatestCreatedAt)
+					) {
+						bridgedFully = true;
+						break;
+					}
+					if (Number.isFinite(pageEarliest) && pageEarliest < cursor) {
+						cursor = pageEarliest;
+						inclusiveCursor = true;
+					} else if (inclusiveCursor) {
+						inclusiveCursor = false;
+					} else {
+						break;
+					}
+				}
+				unbridgedGroupGap = !bridgedFully;
 			}
 			const key = `group:${groupId}`;
 			const isActiveGroup = get().activeTarget?.kind === "group" && get().activeTarget?.id === groupId;
@@ -11405,7 +12365,32 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				const group = state.groups.find(g => g.id === groupId);
 				if (!group) return state;
 				applied = true;
-				const merged = mergeGroupMessages(state.groupMessages[groupId] ?? [], incoming);
+				const prevGroupList = state.groupMessages[groupId] ?? [];
+				let merged: BotGroupMessage[];
+				if (unbridgedGroupGap && bridgedGroupIncoming.length > 0) {
+					let bridgedEarliest = Number.POSITIVE_INFINITY;
+					for (const m of bridgedGroupIncoming) {
+						if (m.createdAt < bridgedEarliest) bridgedEarliest = m.createdAt;
+					}
+					const retainedForMerge = prevGroupList.filter(
+						m => m.id.startsWith("optimistic:") || m.createdAt >= bridgedEarliest,
+					);
+					const droppedPreGap = prevGroupList.filter(
+						m => !m.id.startsWith("optimistic:") && m.createdAt < bridgedEarliest,
+					);
+					merged = mergeGroupMessages(retainedForMerge, bridgedGroupIncoming);
+					if (droppedPreGap.length > 0) {
+						const keepUrls = new Set<string>();
+						for (const msg of merged) {
+							for (const att of msg.attachments ?? []) {
+								if (att.previewUrl?.startsWith("blob:")) keepUrls.add(att.previewUrl);
+							}
+						}
+						for (const dropped of droppedPreGap) revokeBlobUrls(dropped.attachments, keepUrls);
+					}
+				} else {
+					merged = mergeGroupMessages(prevGroupList, bridgedGroupIncoming);
+				}
 				let nextDividers = state.unreadDividerMessageIdByTarget;
 				if (pending && isActiveGroup) {
 					const list = merged.filter(m =>
@@ -11430,7 +12415,11 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					}
 				}
 				const prevHasMore = state.hasMoreGroupMessages[groupId];
-				const nextHasMore = prevHasMore === false ? false : incoming.length >= GROUP_MESSAGE_PAGE_SIZE;
+				const nextHasMore = unbridgedGroupGap
+					? true
+					: prevHasMore === false
+						? false
+						: incoming.length >= GROUP_MESSAGE_PAGE_SIZE;
 				const activelyViewed = isTargetActivelyViewed(state.activeTarget, key);
 				const isArchived = Boolean(group.archived);
 				const prevSummary = state.targetSummaries[key];
@@ -11497,7 +12486,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				const reconciled = reconcileUncertainSendsByIds(
 					state,
 					key,
-					incoming
+					bridgedGroupIncoming
 						.filter(m => m.senderKind === "user" && typeof m.clientMessageId === "string")
 						.map(m => m.clientMessageId!),
 				);
@@ -11527,6 +12516,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			});
 			if (applied) {
 				failedMessageLoadTargets.delete(key);
+				if (failedMessageLoadTargets.size === 0) messageLoadRetryAttempt = 0;
 				if (pending) pendingUnreadDividerByTarget.delete(key);
 				if (persistReadAt !== null) persistMarkRead(key, persistReadAt);
 			}
@@ -11550,35 +12540,56 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			}));
 			try {
 				const bridge = getLocalBotsBridge();
-				let older: BotGroupMessage[] = [];
-				if (!isRemoteTransport(get()) && bridge) {
-					older = await bridge.loadGroupMessages(groupId, {
-						limit: GROUP_MESSAGE_PAGE_SIZE,
-						beforeCreatedAt: earliest,
-					});
-				} else {
+				const fetchOlderPage = async (beforeTs: number): Promise<BotGroupMessage[]> => {
+					if (!isRemoteTransport(get()) && bridge) {
+						return await bridge.loadGroupMessages(groupId, {
+							limit: GROUP_MESSAGE_PAGE_SIZE,
+							beforeCreatedAt: beforeTs,
+						});
+					}
 					const connection = get().connection;
 					if (!connection) throw new Error(translate("bots.error.notConnected"));
+					const matchedSaved =
+						get().hostMode === "remote"
+							? findMatchingSavedRemoteHost(get().savedRemoteHosts, connection.baseUrl)
+							: undefined;
 					const res = await apiRequest<{ messages: BotGroupMessage[] }>(
 						connection,
-						`/api/groups/${groupId}/messages?limit=${GROUP_MESSAGE_PAGE_SIZE}&before=${encodeURIComponent(String(earliest))}`,
+						`/api/groups/${groupId}/messages?limit=${GROUP_MESSAGE_PAGE_SIZE}&before=${encodeURIComponent(String(beforeTs))}`,
+						{ alternateBaseUrls: getSavedHostCandidateUrls(matchedSaved, connection.baseUrl) },
 					);
-					older = res.messages ?? [];
-				}
+					return res.messages ?? [];
+				};
+				let older = await fetchOlderPage(earliest);
 				if (gen !== modeSwitchGeneration || (loadGroupMessagesGenByGroup.get(groupId) ?? 0) !== groupLoadGen)
 					return;
+				const currentIds = new Set((get().groupMessages[groupId] ?? []).map(m => m.id));
+				let uniqueOlder = older.filter(m => !currentIds.has(m.id));
+				if (older.length >= GROUP_MESSAGE_PAGE_SIZE && uniqueOlder.length === 0) {
+					let pageMin = Number.POSITIVE_INFINITY;
+					for (const m of older) {
+						if (m.createdAt < pageMin) pageMin = m.createdAt;
+					}
+					if (Number.isFinite(pageMin) && pageMin < earliest) {
+						older = await fetchOlderPage(pageMin);
+						if (gen !== modeSwitchGeneration || (loadGroupMessagesGenByGroup.get(groupId) ?? 0) !== groupLoadGen)
+							return;
+						const refreshedIds = new Set((get().groupMessages[groupId] ?? []).map(m => m.id));
+						uniqueOlder = older.filter(m => !refreshedIds.has(m.id));
+					}
+				}
 				set(state => {
 					const current = state.groupMessages[groupId] ?? [];
 					const seen = new Set(current.map(m => m.id));
-					const uniqueOlder = older.filter(m => !seen.has(m.id));
+					const dedupedOlder = uniqueOlder.filter(m => !seen.has(m.id));
 					return {
 						groupMessages: {
 							...state.groupMessages,
-							[groupId]: uniqueOlder.length > 0 ? [...uniqueOlder, ...current] : current,
+							[groupId]: dedupedOlder.length > 0 ? [...dedupedOlder, ...current] : current,
 						},
 						hasMoreGroupMessages: {
 							...state.hasMoreGroupMessages,
-							[groupId]: older.length >= GROUP_MESSAGE_PAGE_SIZE && uniqueOlder.length > 0,
+							[groupId]: older.length >= GROUP_MESSAGE_PAGE_SIZE && dedupedOlder.length > 0,
 						},
 					};
 				});

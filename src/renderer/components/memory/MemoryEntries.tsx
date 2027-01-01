@@ -8,6 +8,7 @@ import type { RpcMemoryEditOutcome, RpcMemoryListEntry } from "../../../shared/r
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
+import { formatPlatformShortcutText } from "../../lib/keymap";
 import { Button, TextArea } from "../common";
 
 /** How long a destructive button stays armed after its first click. */
@@ -145,7 +146,7 @@ export function AddNote({
 			) : (
 				text.length > 0 && (
 					<p className="text-omp-xs text-(--omp-dim)">
-						{t("memory.notes.enterHint")}
+						{formatPlatformShortcutText(t("memory.notes.enterHint"))}
 						{text.length > 800 && ` · ${text.length}/1000`}
 					</p>
 				)

@@ -10,6 +10,7 @@ import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import type { SubagentSnapshot } from "../../../../shared/rpc-types";
 import { cx } from "../../../lib/format";
 import { useT } from "../../../lib/i18n";
+import { formatPlatformShortcutText } from "../../../lib/keymap";
 import { useNowTick } from "../../../lib/now-tick";
 import { useAgentPagesStore } from "../../../stores/agent-pages";
 import { useMessagesStore } from "../../../stores/messages";
@@ -112,7 +113,7 @@ const SubagentRow = memo(function SubagentRow({
 					<button
 						className="flex min-w-0 flex-1 items-start gap-1.5 py-2 pr-2.5 pl-1 text-left"
 						onClick={event => onOpen(agent.id, event.altKey)}
-						title={t("agents.openHint")}
+						title={formatPlatformShortcutText(t("agents.openHint"))}
 						type="button"
 					>
 						<span className="min-w-0 flex-1">

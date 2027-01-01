@@ -98,6 +98,115 @@ export type KeymapOverrides = Record<string, string[]>;
 /** Whether this renderer runs on macOS, where ⌘ is the command key. */
 export const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
+/** Whether this renderer runs on Windows (used for `Win` vs `Super` modifier display). */
+export const IS_WINDOWS =
+	typeof navigator !== "undefined" && (/Win/i.test(navigator.platform) || /Windows/i.test(navigator.userAgent ?? ""));
+
+export type ShortcutPlatform = "mac" | "windows" | "linux";
+
+/** Active display platform for human-readable shortcut formatting. */
+export const SHORTCUT_PLATFORM: ShortcutPlatform = IS_MAC ? "mac" : IS_WINDOWS ? "windows" : "linux";
+
+const OFF_MAC_KEY_LABELS: Record<string, string> = {
+	"↑": "Up",
+	"↓": "Down",
+	"←": "Left",
+	"→": "Right",
+	"↵": "Enter",
+	"⇥": "Tab",
+	"␣": "Space",
+	"⎋": "Esc",
+	"⌫": "Backspace",
+	"⌦": "Delete",
+};
+
+/**
+ * Format a single canonical chord for display on the target platform.
+ * macOS keeps compact Apple modifier glyphs (`⌘K`, `⌥⇧M`, `⇧⌃P`);
+ * Windows/Linux use idiomatic readable key names (`Ctrl+K`, `Alt+Shift+M`, `Ctrl+Shift+P`).
+ */
+export function formatChordDisplay(chord: string, platform: ShortcutPlatform = SHORTCUT_PLATFORM): string {
+	const trimmed = chord.trim();
+	if (!trimmed || platform === "mac") return chord;
+	const parsed = parseChord(trimmed);
+	if (!parsed) return trimmed;
+	const parts: string[] = [];
+	if (parsed.ctrl) parts.push("Ctrl");
+	if (parsed.alt) parts.push("Alt");
+	if (parsed.shift) parts.push("Shift");
+	if (parsed.meta) parts.push(platform === "windows" ? "Win" : "Super");
+	parts.push(OFF_MAC_KEY_LABELS[parsed.key] ?? parsed.key);
+	return parts.join("+");
+}
+
+function formatSingleShortcutTokenOffMac(token: string, platform: ShortcutPlatform): string {
+	const trimmed = token.trim();
+	if (!trimmed) return "";
+	if (parseChord(trimmed)) return formatChordDisplay(trimmed, platform);
+	const clickMatch = /^([⌃⌥⇧⌘])-click$/u.exec(trimmed);
+	if (clickMatch) {
+		const mod = clickMatch[1];
+		if (mod === "⌃" || mod === "⌘") return "Ctrl-click";
+		if (mod === "⌥") return "Alt-click";
+		if (mod === "⇧") return "Shift-click";
+	}
+	if (trimmed.startsWith("⇧") && trimmed.length > 1) {
+		const rest = trimmed.slice(1);
+		return `Shift+${OFF_MAC_KEY_LABELS[rest] ?? rest}`;
+	}
+	return OFF_MAC_KEY_LABELS[trimmed] ?? trimmed;
+}
+
+/**
+ * Format any shortcut string (single chord, slash-separated alternatives like
+ * `⌘K / ⌃K` or `F3 / ⇧F3`, or built-in keys like `⇧Enter`, `⇧Tab`, `⌫`, `⌃-click`)
+ * for human display on the target platform.
+ */
+export function formatShortcutDisplay(raw: string, platform: ShortcutPlatform = SHORTCUT_PLATFORM): string {
+	if (!raw || platform === "mac") return raw;
+	const parts = raw.split(/\s+\/\s+/);
+	const formatted: string[] = [];
+	for (const part of parts) {
+		const next = formatSingleShortcutTokenOffMac(part, platform);
+		if (next && !formatted.includes(next)) formatted.push(next);
+	}
+	return formatted.join(" / ");
+}
+
+/** Format a list of canonical chords for display, deduplicated after platform formatting. */
+export function formatShortcutList(chords: readonly string[], platform: ShortcutPlatform = SHORTCUT_PLATFORM): string {
+	const formatted: string[] = [];
+	for (const chord of chords) {
+		const next = formatChordDisplay(chord, platform);
+		if (next && !formatted.includes(next)) formatted.push(next);
+	}
+	return formatted.join(" / ");
+}
+
+/**
+ * Adapt localized UI hint text containing inline macOS key glyphs (e.g. `(⌘↵)`,
+ * `(⌥T)`, `⌘-click`, `⇧Enter`, `↵`) to readable Windows/Linux key names off macOS.
+ */
+export function formatPlatformShortcutText(text: string, platform: ShortcutPlatform = SHORTCUT_PLATFORM): string {
+	if (!text || platform === "mac") return text;
+	return text
+		.replace(/⌘\/Ctrl/gu, "Ctrl")
+		.replace(/⌘-click/gu, "Ctrl-click")
+		.replace(/⌃-click/gu, "Ctrl-click")
+		.replace(/⌥-click/gu, "Alt-click")
+		.replace(/⇧-click/gu, "Shift-click")
+		.replace(/⇧Enter\b/gu, "Shift+Enter")
+		.replace(/⇧Tab\b/gu, "Shift+Tab")
+		.replace(/⇧↵/gu, "Shift+Enter")
+		.replace(/[⌥⇧⌃⌘]+(?:F(?:1[0-2]|[1-9])|[A-Za-z0-9,./=+\-[\]\\;'`↑↓←→↵⇥␣⎋⌫⌦])/gu, match =>
+			formatChordDisplay(platformChord(match, false), platform),
+		)
+		.replace(/↵/gu, "Enter")
+		.replace(/⇥/gu, "Tab")
+		.replace(/⌫/gu, "Backspace")
+		.replace(/⌦/gu, "Delete");
+}
+
 /** Anything an Escape handler can claim: React synthetic events and native events alike. */
 interface EscapeCapable {
 	key: string;
@@ -419,8 +528,8 @@ export function shortcutEntry(id: string): ShortcutEntry | undefined {
 	return shortcutById.get(id);
 }
 
-/** The composer's follow-up send chord as the platform's keyboard has it. */
-export const FOLLOW_UP_CHORD = platformChord("⌘↵");
+/** The composer's follow-up send chord as displayed on this platform's keyboard. */
+export const FOLLOW_UP_CHORD = formatChordDisplay(platformChord("⌘↵"));
 
 /**
  * Whether Enter (or a send-button click) with these modifiers sends a follow-up,

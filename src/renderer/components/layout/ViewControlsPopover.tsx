@@ -25,7 +25,7 @@ import { setDisplayPreference, useDisplayPreference } from "../../lib/display-pr
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
-import { actionChords, KEYMAP_ACTION_BY_ID } from "../../lib/keymap";
+import { actionChords, formatChordDisplay, KEYMAP_ACTION_BY_ID } from "../../lib/keymap";
 import { setCodeLineNumbersPref, useCodeLineNumbers } from "../../lib/markdown";
 import {
 	applyChatWidthPreference,
@@ -111,7 +111,8 @@ export function ViewControlsPopover({
 	const codeLineNumbers = useCodeLineNumbers();
 	const showTokenUsage = useDisplayPreference("showTokenUsage");
 	const keymapOverrides = useEffectiveKeymapOverrides();
-	const [widthChord = ""] = actionChords(KEYMAP_ACTION_BY_ID["view.chatWidth"], keymapOverrides);
+	const [widthRawChord = ""] = actionChords(KEYMAP_ACTION_BY_ID["view.chatWidth"], keymapOverrides);
+	const widthChord = widthRawChord ? formatChordDisplay(widthRawChord) : "";
 
 	const processPreset = resolveProcessPreset({
 		transcriptDetail,

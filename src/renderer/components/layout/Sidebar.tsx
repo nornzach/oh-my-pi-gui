@@ -75,7 +75,14 @@ import { useViewportWidth } from "../../hooks/use-viewport-width";
 import { avatarHue, basename, cx, formatTimeAgo } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
-import { compileKeymap, KEYMAP_ACTIONS, onEscape } from "../../lib/keymap";
+import {
+	compileKeymap,
+	formatChordDisplay,
+	formatPlatformShortcutText,
+	formatShortcutList,
+	KEYMAP_ACTIONS,
+	onEscape,
+} from "../../lib/keymap";
 import { startFolderDrag } from "../../lib/session-folder-drag";
 import {
 	copySessionId,
@@ -322,7 +329,11 @@ export function Sidebar() {
 		}
 		return chords;
 	}, [keymapOverrides]);
-	const paletteShortcut = (actionChords.get("palette") ?? []).join(" / ");
+	const primaryShortcut = (action: string) => {
+		const chord = actionChords.get(action)?.[0];
+		return chord ? formatChordDisplay(chord) : undefined;
+	};
+	const paletteShortcut = formatShortcutList(actionChords.get("palette") ?? []);
 	const [defaultWorkspace, setDefaultWorkspace] = useState<string | null>(null);
 	const switchPendingTo = useSessionStore(s => s.switchPending?.toId ?? null);
 	// Resizable left rail (mirrors PanelContainer's right-rail drag, but the
@@ -1631,7 +1642,7 @@ export function Sidebar() {
 			id: "commands",
 			icon: Command,
 			label: t("titlebar.commands"),
-			shortcut: actionChords.get("palette")?.[0],
+			shortcut: primaryShortcut("palette"),
 			title: t("titlebar.commandsHint", { shortcut: paletteShortcut }),
 			onClick: () => useUiStore.getState().openCommandPalette(),
 		},
@@ -1640,7 +1651,7 @@ export function Sidebar() {
 			icon: TextSearch,
 			label: t("titlebar.search"),
 			title: t("titlebar.searchHint"),
-			shortcut: actionChords.get("search.conversations")?.[0],
+			shortcut: primaryShortcut("search.conversations"),
 			onClick: () => useUiStore.getState().openConversationSearch(),
 		},
 		{
@@ -1648,7 +1659,7 @@ export function Sidebar() {
 			page: "agentHubOpen",
 			icon: Bot,
 			label: t("titlebar.agentHub"),
-			shortcut: actionChords.get("agents.hub")?.[0],
+			shortcut: primaryShortcut("agents.hub"),
 			onClick: () => useUiStore.getState().openAgentHub(),
 		},
 		{
@@ -1671,7 +1682,7 @@ export function Sidebar() {
 							plural: pendingSkillReviews === 1 ? "" : "s",
 						})
 					: undefined,
-			shortcut: actionChords.get("memory.open")?.[0],
+			shortcut: primaryShortcut("memory.open"),
 			badge: pendingSkillReviews,
 			onClick: () => useUiStore.getState().openMemory(pendingSkillReviews > 0 ? "skills" : undefined),
 		},
@@ -1687,7 +1698,7 @@ export function Sidebar() {
 			page: "prCenterOpen",
 			icon: GitPullRequest,
 			label: t("titlebar.prCenter"),
-			shortcut: actionChords.get("pr.center")?.[0],
+			shortcut: primaryShortcut("pr.center"),
 			onClick: () => useUiStore.getState().openPrCenter(),
 		},
 		{
@@ -1734,7 +1745,7 @@ export function Sidebar() {
 			page: "hotkeysOpen",
 			icon: Keyboard,
 			label: t("titlebar.hotkeys"),
-			shortcut: actionChords.get("hotkeys")?.[0],
+			shortcut: primaryShortcut("hotkeys"),
 			onClick: () => useUiStore.getState().openHotkeys(),
 		},
 		{
@@ -1870,7 +1881,7 @@ export function Sidebar() {
 					</span>
 				) : null}
 				{!item.badge && item.shortcut && (
-					<span className="shrink-0 text-omp-xxs tracking-wide text-[var(--omp-dim)] opacity-0 transition-opacity group-hover/nav:opacity-100 group-focus-visible/nav:opacity-100">
+					<span className="shrink-0 whitespace-nowrap text-omp-xxs tracking-wide text-[var(--omp-dim)] opacity-0 transition-opacity group-hover/nav:opacity-100 group-focus-visible/nav:opacity-100">
 						{item.shortcut}
 					</span>
 				)}
@@ -2039,7 +2050,7 @@ export function Sidebar() {
 						aria-label={t("sidebar.bulk.select")}
 						aria-pressed={selecting}
 						onClick={() => (selecting ? endSelection() : startSelection([]))}
-						title={t("sidebar.bulk.selectHint")}
+						title={formatPlatformShortcutText(t("sidebar.bulk.selectHint"))}
 						className={cx(
 							"omp-pressable flex size-5 shrink-0 items-center justify-center rounded-md",
 							selecting
@@ -2384,14 +2395,14 @@ export function Sidebar() {
 						style={{
 							left: Math.max(
 								8,
-								Math.min(moreMenu.x, (Number.isFinite(window.innerWidth) ? window.innerWidth : 1024) - 248),
+								Math.min(moreMenu.x, (Number.isFinite(window.innerWidth) ? window.innerWidth : 1024) - 296),
 							),
 							top: Math.max(
 								8,
 								Math.min(moreMenu.y, (Number.isFinite(window.innerHeight) ? window.innerHeight : 768) - 280),
 							),
 						}}
-						className="omp-pop-in fixed z-[100] min-w-[220px] max-w-[280px] rounded-xl border border-(--omp-modal-border) bg-(--omp-modal-bg) p-1.5 shadow-(--omp-shadow-lg)"
+						className="omp-pop-in fixed z-[100] min-w-[240px] max-w-[310px] rounded-xl border border-(--omp-modal-border) bg-(--omp-modal-bg) p-1.5 shadow-(--omp-shadow-lg)"
 					>
 						{secondaryNavigation.map(item => {
 							const Icon = item.icon;
@@ -2427,7 +2438,7 @@ export function Sidebar() {
 										<Icon aria-hidden="true" size={14} className="shrink-0 text-(--omp-muted)" />
 										<span className="min-w-0 flex-1 truncate">{item.label}</span>
 										{item.shortcut && (
-											<span className="shrink-0 font-mono text-omp-xxs text-(--omp-dim)">
+											<span className="shrink-0 whitespace-nowrap font-mono text-omp-xxs text-(--omp-dim)">
 												{item.shortcut}
 											</span>
 										)}

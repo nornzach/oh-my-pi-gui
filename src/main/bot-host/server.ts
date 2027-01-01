@@ -57,6 +57,7 @@ import {
 
 interface EventSocket {
 	pingTimer?: NodeJS.Timeout;
+	lastActivityAt?: number;
 	tokenId?: string;
 	afterSeq?: number;
 	botId?: string;
@@ -68,8 +69,9 @@ interface EventSocket {
 	remote?: WebSocket;
 }
 
-const WS_BACKPRESSURE_DROP_DELTA_BYTES = 1024 * 1024;
-const WS_BACKPRESSURE_CLOSE_BYTES = 4 * 1024 * 1024;
+const WS_BACKPRESSURE_DROP_DELTA_BYTES = 2 * 1024 * 1024;
+const WS_BACKPRESSURE_CLOSE_BYTES = 16 * 1024 * 1024;
+const EVENT_SOCKET_PING_INTERVAL_MS = 20_000;
 const MAX_WEBHOOK_BODY_BYTES = 256 * 1024;
 const MAX_WAIT_WEBHOOK_BODY_BYTES = 32 * 1024;
 const WAIT_WEBHOOK_TOKEN_RATE_LIMIT_PER_MIN = 20;
@@ -1238,6 +1240,10 @@ export class BotHostServer {
 				return respond(error("Not found.", 404));
 			},
 			websocket: {
+				// Tolerate brief Tailscale/Wi-Fi/NAT stalls while keeping protocol pings active.
+				idleTimeout: 180,
+				sendPings: true,
+				maxPayloadLength: 16 * 1024 * 1024,
 				open: socket => {
 					if (socket.data.companion) {
 						this.#companionSockets.add(socket);
@@ -1249,6 +1255,7 @@ export class BotHostServer {
 						void this.#openVnc(socket);
 						return;
 					}
+					socket.data.lastActivityAt = Date.now();
 					this.#eventSockets.add(socket);
 					if (socket.data.afterSeq !== undefined) {
 						const replay = this.#runtime.events.replaySince(socket.data.afterSeq);
@@ -1259,11 +1266,26 @@ export class BotHostServer {
 								// ignore
 							}
 						} else {
+							let replayIncomplete = false;
 							for (const entry of replay.events) {
 								try {
+									const buffered =
+										typeof socket.getBufferedAmount === "function" ? socket.getBufferedAmount() : 0;
+									if (buffered > WS_BACKPRESSURE_CLOSE_BYTES / 2) {
+										replayIncomplete = true;
+										break;
+									}
 									socket.send(JSON.stringify({ ...entry.event, seq: entry.seq }));
 								} catch {
+									replayIncomplete = true;
 									break;
+								}
+							}
+							if (replayIncomplete) {
+								try {
+									socket.send(JSON.stringify({ type: "resync_required", latestSeq: replay.latestSeq }));
+								} catch {
+									// ignore
 								}
 							}
 						}
@@ -1274,7 +1296,7 @@ export class BotHostServer {
 						} catch {
 							// socket closing
 						}
-					}, 25_000);
+					}, EVENT_SOCKET_PING_INTERVAL_MS);
 					pingTimer.unref?.();
 					socket.data.pingTimer = pingTimer;
 				},
@@ -1295,6 +1317,25 @@ export class BotHostServer {
 				message: (socket, message) => {
 					if (socket.data.companion) {
 						void this.#runtime.companionHub?.handleMessage(socket, message);
+						return;
+					}
+					if (!socket.data.botId && !socket.data.vnc) {
+						// Event socket bidirectional heartbeat: reply pong to client pings and track liveness.
+						if (typeof message === "string" && message.length <= 512) {
+							try {
+								const parsed = JSON.parse(message) as { type?: unknown; ts?: unknown };
+								if (parsed && typeof parsed === "object") {
+									socket.data.lastActivityAt = Date.now();
+									if (parsed.type === "ping") {
+										const ts =
+											typeof parsed.ts === "number" && Number.isFinite(parsed.ts) ? parsed.ts : Date.now();
+										socket.send(JSON.stringify({ type: "pong", ts, serverTs: Date.now() }));
+									}
+								}
+							} catch {
+								// ignore malformed heartbeat frame
+							}
+						}
 						return;
 					}
 					let outbound: string | Buffer | Uint8Array = message;
@@ -1503,24 +1544,24 @@ export class BotHostServer {
 					bots,
 					routines: this.#store.listRoutines(),
 					routineProposals: this.#store.listRoutineProposals(),
-					runs: this.#store.listRuns(),
+					runs: this.#store.listRuns(undefined, 250),
 					approvals: this.#store.listApprovals(),
 					audit: this.#store.listAudit(),
 					groups: this.#store.listGroups(),
 					groupMessages: this.#store.listGroupMessages(),
 					groupSessions:
 						typeof this.#runtime.listGroupSessions === "function"
-							? this.#runtime.listGroupSessions({ limit: 30 })
-							: this.#store.listGroupSessions({ limit: 30 }),
+							? this.#runtime.listGroupSessions({ limit: 60 })
+							: this.#store.listGroupSessions({ limit: 60 }),
 					toolSteps: this.#store.listToolSteps(),
-					delegations: this.#store.listDelegations(),
+					delegations: this.#store.listDelegations(250),
 					computers,
 					targetSummaries: this.#store.listTargetSummaries(),
 					workspaceSettings: this.#store.getWorkspaceSettings(),
 					latestSeq: this.#runtime.events.latestSeq,
 					dailyRoutineRunsByBot: this.#store.getDailyRoutineCountsByBot(Date.now() - 24 * 60 * 60_000),
 					dailyCostByBot: this.#store.getDailyCostByBot(startOfTodayMs()),
-					briefings: this.#store.listBriefings({ limit: 50 }),
+					briefings: this.#store.listBriefings({ limit: 100 }),
 					openLoops: this.#store.listOpenLoops({ limit: 100 }),
 					deferredApprovals: this.#store.listDeferredApprovals({ limit: 100 }),
 					humanRequests:
@@ -1819,12 +1860,17 @@ export class BotHostServer {
 					}
 					if (route.length === 3 && request.method === "GET") {
 						const rawLimit = Number(url.searchParams.get("limit") ?? 200);
-						const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.round(rawLimit))) : 200;
+						const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(1000, Math.round(rawLimit))) : 200;
 						const rawBefore = url.searchParams.get("before");
 						const parsedBefore = rawBefore !== null ? Number(rawBefore) : Number.NaN;
 						const beforeCreatedAt = Number.isFinite(parsedBefore) && parsedBefore > 0 ? parsedBefore : undefined;
+						const rawAfter = url.searchParams.get("after");
+						const parsedAfter = rawAfter !== null ? Number(rawAfter) : Number.NaN;
+						const afterCreatedAt = Number.isFinite(parsedAfter) && parsedAfter > 0 ? parsedAfter : undefined;
 						const threadId = url.searchParams.get("threadId")?.trim() || null;
-						return json({ messages: this.#store.listMessages(botId, limit, beforeCreatedAt, threadId) });
+						return json({
+							messages: this.#store.listMessages(botId, limit, beforeCreatedAt, threadId, afterCreatedAt),
+						});
 					}
 					if (route.length === 3 && request.method === "POST") {
 						const body = await readJsonRecord(request, MAX_MESSAGE_JSON_BODY_BYTES);
@@ -2399,12 +2445,17 @@ export class BotHostServer {
 						}
 						if (route.length === 3 && request.method === "GET") {
 							const rawLimit = Number(url.searchParams.get("limit") ?? 250);
-							const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.round(rawLimit))) : 250;
+							const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(1000, Math.round(rawLimit))) : 250;
 							const rawBefore = url.searchParams.get("before");
 							const parsedBefore = rawBefore !== null ? Number(rawBefore) : Number.NaN;
 							const beforeCreatedAt =
 								Number.isFinite(parsedBefore) && parsedBefore > 0 ? parsedBefore : undefined;
-							return json({ messages: this.#store.listGroupMessages(groupId, limit, beforeCreatedAt) });
+							const rawAfter = url.searchParams.get("after");
+							const parsedAfter = rawAfter !== null ? Number(rawAfter) : Number.NaN;
+							const afterCreatedAt = Number.isFinite(parsedAfter) && parsedAfter > 0 ? parsedAfter : undefined;
+							return json({
+								messages: this.#store.listGroupMessages(groupId, limit, beforeCreatedAt, afterCreatedAt),
+							});
 						}
 						if (route.length === 3 && request.method === "POST") {
 							const body = await readJsonRecord(request, MAX_MESSAGE_JSON_BODY_BYTES);

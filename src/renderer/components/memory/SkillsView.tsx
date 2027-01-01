@@ -12,6 +12,7 @@ import { describeError } from "../../lib/errors";
 import { cx, formatTimeAgo } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
+import { formatPlatformShortcutText } from "../../lib/keymap";
 import { MarkdownRenderer } from "../../lib/markdown";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { useSessionStore } from "../../stores/session";
@@ -337,7 +338,9 @@ function SkillCard({
 								>
 									{t("common.cancel")}
 								</Button>
-								<span className="ml-auto text-omp-xs text-(--omp-dim)">{t("memory.skills.editHint")}</span>
+								<span className="ml-auto text-omp-xs text-(--omp-dim)">
+									{formatPlatformShortcutText(t("memory.skills.editHint"))}
+								</span>
 							</div>
 						</div>
 					) : (

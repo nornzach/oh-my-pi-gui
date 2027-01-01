@@ -43,6 +43,7 @@ import { partitionApprovalOptions } from "../../../shared/approval-prompt";
 import { isSilentBackgroundBotRun, isSilentBackgroundFailureRun } from "../../../shared/bot-core/background-runs";
 import { SHADOW_ADVISOR_TOOL_NAME } from "../../../shared/bot-core/shadow-advisor";
 import { isHiddenBotStubMessage } from "../../../shared/bot-message-preview";
+import { defaultChiefWelcomeMessage, isDefaultChiefWelcomeMessage } from "../../../shared/bot-presets";
 import type {
 	BotApproval,
 	BotAttachment,
@@ -513,8 +514,16 @@ const BotMessageRow = memo(function BotMessageRow({
 	onToggleHandoff,
 }: BotMessageRowProps) {
 	const t = useT();
+	const { lang } = useLang();
+	const hostMode = useBotHostStore(s => s.hostMode);
+	const displayContent = useMemo(() => {
+		if (bot.isMain && msg.role === "assistant" && msg.runId === null && isDefaultChiefWelcomeMessage(msg.content)) {
+			return defaultChiefWelcomeMessage(lang, hostMode === "local" ? "local" : "remote");
+		}
+		return msg.content;
+	}, [bot.isMain, msg.role, msg.runId, msg.content, lang, hostMode]);
 	const settledClass = !animateItem && !isHighlighted ? "omp-bot-settled-row" : "";
-	const handleQuote = useCallback(() => onQuote(toBlockquote(msg.content)), [msg.content, onQuote]);
+	const handleQuote = useCallback(() => onQuote(toBlockquote(displayContent)), [displayContent, onQuote]);
 	const handleEdit = useCallback(() => onEdit(msg.content), [msg.content, onEdit]);
 	const handleRetry = useCallback(() => {
 		if (regeneratePrompt) onRetryPrompt(regeneratePrompt);
@@ -667,7 +676,7 @@ const BotMessageRow = memo(function BotMessageRow({
 				<BotMessageAttachments attachments={msg.attachments} botId={bot.id} />
 				{showMarkdownContent && (
 					<div className="omp-bot-prose min-w-0 break-words text-omp-md text-(--omp-text)">
-						<MarkdownRenderer content={msg.content} />
+						<MarkdownRenderer content={displayContent} />
 					</div>
 				)}
 				{msg.viewCard && (
@@ -680,7 +689,7 @@ const BotMessageRow = memo(function BotMessageRow({
 					/>
 				)}
 				<BotMessageActionBar
-					content={msg.content}
+					content={displayContent}
 					disabled={sending}
 					onQuote={handleQuote}
 					onBranch={handleBranch}
@@ -740,7 +749,7 @@ const BotMessageRow = memo(function BotMessageRow({
 				<BotMessageAttachments attachments={msg.attachments} botId={bot.id} />
 				{showMarkdownContent && (
 					<div className="omp-bot-prose min-w-0 break-words text-omp-md text-(--omp-text)">
-						<MarkdownRenderer content={msg.content} />
+						<MarkdownRenderer content={displayContent} />
 					</div>
 				)}
 				{msg.viewCard && (
@@ -753,7 +762,7 @@ const BotMessageRow = memo(function BotMessageRow({
 					/>
 				)}
 				<BotMessageActionBar
-					content={msg.content}
+					content={displayContent}
 					disabled={sending}
 					onQuote={handleQuote}
 					onBranch={handleBranch}

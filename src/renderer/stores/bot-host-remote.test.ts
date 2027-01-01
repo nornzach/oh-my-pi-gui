@@ -1,6 +1,19 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BotGroup, BotGroupMessage, BotGroupSession } from "../../shared/bot-protocol";
-import { countGroupUnreadMessages, shouldCountGroupMessageUnread, useBotHostStore } from "./bot-host";
+import type {
+	BotBriefing,
+	BotDelegation,
+	BotGroup,
+	BotGroupMessage,
+	BotGroupSession,
+	BotMessage,
+	BotRun,
+} from "../../shared/bot-protocol";
+import {
+	countGroupUnreadMessages,
+	hasMessageWindowGap,
+	shouldCountGroupMessageUnread,
+	useBotHostStore,
+} from "./bot-host";
 import { useUiStore } from "./ui";
 
 const initialState = useBotHostStore.getState();
@@ -2958,6 +2971,674 @@ describe("bot-host store remote upgrade & migration flows", () => {
 			useBotHostStore.getState().disconnect();
 			globalThis.fetch = origFetch;
 			(globalThis as Record<string, unknown>).window = origWindow;
+		}
+	});
+
+	it("preserves messages, branch threads, runs, delegations, group sessions, and briefings with zero loss across repeated disconnect/reconnect cycles including >200-msg offline gaps + live WS race", async () => {
+		const origWebSocket = globalThis.WebSocket;
+		const origFetch = globalThis.fetch;
+		const hostUrl = "http://100.109.33.119:18780";
+		const botId = "chief-1";
+		const workerId = "scout-1";
+		const threadId = "th-1";
+
+		const makeDm = (n: number, createdAt = 10_000 + n * 10, extra: Partial<BotMessage> = {}): BotMessage => ({
+			id: `m-${n}`,
+			botId,
+			runId: `run-${n}`,
+			role: n % 2 === 0 ? "assistant" : "user",
+			source: "chat",
+			content: `Message ${n}`,
+			createdAt,
+			...extra,
+		});
+		const makeRun = (n: number): BotRun => ({
+			id: `run-${n}`,
+			botId,
+			routineId: null,
+			trigger: "message",
+			state: "succeeded",
+			createdAt: 10_000 + n * 10,
+			startedAt: 10_001 + n * 10,
+			endedAt: 10_005 + n * 10,
+			error: null,
+		});
+		const makeDelegation = (n: number): BotDelegation => ({
+			id: `del-${n}`,
+			workRef: `W${n}`,
+			fromBotId: botId,
+			fromRunId: `run-${n}`,
+			toBotId: workerId,
+			goal: `Task ${n}`,
+			state: "done",
+			result: null,
+			createdAt: 10_000 + n * 10,
+			updatedAt: 10_005 + n * 10,
+		});
+		const makeSession = (n: number): BotGroupSession => ({
+			id: `gs-${n}`,
+			groupId: "grp-1",
+			groupName: "Ops",
+			initiatedByBotId: botId,
+			originRunId: `run-${n}`,
+			topic: `Session ${n}`,
+			participantIds: [botId, workerId],
+			activeSpeakerIds: [],
+			passedByRound: {},
+			currentRound: 1,
+			maxRounds: 4,
+			status: "concluded",
+			conclusionSummary: null,
+			humanIntervened: false,
+			startedAt: 10_000 + n * 10,
+			endedAt: 10_008 + n * 10,
+		});
+		const makeBriefing = (n: number): BotBriefing => ({
+			id: `br-${n}`,
+			botId,
+			tier: "digest",
+			title: `Briefing ${n}`,
+			summary: `Summary ${n}`,
+			bodyMd: `Body ${n}`,
+			topicTags: [],
+			deliveredAt: 10_000 + n * 10,
+			readAt: null,
+			rating: 0,
+			createdAt: 10_000 + n * 10,
+		});
+
+		// Verify pure unit behavior of hasMessageWindowGap on the killer live-WS race!
+		const preGap = Array.from({ length: 50 }, (_, i) => makeDm(i + 1));
+		const liveTail = makeDm(351);
+		const latest200 = Array.from({ length: 200 }, (_, i) => makeDm(152 + i));
+		const raceGap = hasMessageWindowGap([...preGap, liveTail], latest200, 200);
+		expect(raceGap.hasGap).toBe(true);
+		expect(raceGap.olderExistingIds.size).toBe(50);
+		expect(raceGap.olderExistingIds.has("m-50")).toBe(true);
+		expect(raceGap.olderExistingIds.has("m-351")).toBe(false);
+		// Normal contiguous overlap has NO gap!
+		const fullExisting = Array.from({ length: 200 }, (_, i) => makeDm(i + 1));
+		const shifted200 = Array.from({ length: 200 }, (_, i) => makeDm(101 + i));
+		expect(hasMessageWindowGap(fullExisting, shifted200, 200).hasGap).toBe(false);
+
+		interface FakeWsInstance {
+			url: string;
+			readyState: number;
+			sent: string[];
+			handlers: Record<string, Array<(ev: unknown) => void>>;
+			emit: (type: string, ev?: unknown) => void;
+		}
+		const wsInstances: FakeWsInstance[] = [];
+		class FakeWebSocket {
+			static OPEN = 1;
+			static CLOSED = 3;
+			readyState = 1;
+			url: string;
+			sent: string[] = [];
+			handlers: Record<string, Array<(ev: unknown) => void>> = {};
+			constructor(url: string | URL) {
+				this.url = String(url);
+				wsInstances.push(this);
+			}
+			addEventListener(type: string, fn: (ev: unknown) => void) {
+				const list = this.handlers[type] ?? [];
+				list.push(fn);
+				this.handlers[type] = list;
+			}
+			send(data: string) {
+				this.sent.push(data);
+			}
+			close() {
+				this.readyState = 3;
+			}
+			emit(type: string, ev: unknown = {}) {
+				for (const fn of [...(this.handlers[type] ?? [])]) fn(ev);
+			}
+		}
+		globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+
+		// Backing server DB simulated across 3 outages
+		const dbMessages: BotMessage[] = Array.from({ length: 50 }, (_, i) => makeDm(i + 1));
+		const dbThreadMessages: BotMessage[] = [
+			makeDm(9001, 50_000, { threadId, content: "Branch msg 1" }),
+			makeDm(9002, 50_010, { threadId, content: "Branch msg 2" }),
+		];
+		const initialRuns = Array.from({ length: 140 }, (_, i) => makeRun(i + 1));
+		const initialDelegations = Array.from({ length: 140 }, (_, i) => makeDelegation(i + 1));
+		const initialSessions = Array.from({ length: 40 }, (_, i) => makeSession(i + 1));
+		const initialBriefings = Array.from({ length: 65 }, (_, i) => makeBriefing(i + 1));
+		let serverLatestSeq = 100;
+		let failBootstrapOnce = false;
+		const serverBootstrapWindowRuns = initialRuns.slice(-100);
+		const serverBootstrapWindowDelegations = initialDelegations.slice(-100);
+		const serverBootstrapWindowSessions = initialSessions.slice(-20);
+		const serverBootstrapWindowBriefings = initialBriefings.slice(-30);
+
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+			const url = new URL(String(input));
+			if (url.pathname === "/api/events") {
+				return new Response(JSON.stringify({ ticket: `t-${wsInstances.length + 1}` }), { status: 200 });
+			}
+			if (url.pathname === "/api/bootstrap") {
+				if (failBootstrapOnce) {
+					failBootstrapOnce = false;
+					return new Response("gateway timeout", { status: 503 });
+				}
+				return new Response(
+					JSON.stringify({
+						hostVersion: "2",
+						hostBackend: "native",
+						latestSeq: serverLatestSeq,
+						bots: [
+							{
+								id: botId,
+								name: "Chief",
+								avatar: "CH",
+								instructions: "",
+								model: "",
+								engine: "omp",
+								status: "ready",
+								isMain: true,
+								createdAt: 1,
+								updatedAt: 1,
+							},
+							{
+								id: workerId,
+								name: "Scout",
+								avatar: "SC",
+								instructions: "",
+								model: "",
+								engine: "omp",
+								status: "ready",
+								createdAt: 1,
+								updatedAt: 1,
+							},
+						],
+						groups: [
+							{
+								id: "grp-1",
+								name: "Ops",
+								notice: "",
+								memberIds: [botId, workerId],
+								createdAt: 1,
+								updatedAt: 1,
+							},
+						],
+						runs: serverBootstrapWindowRuns,
+						delegations: serverBootstrapWindowDelegations,
+						groupSessions: serverBootstrapWindowSessions,
+						briefings: serverBootstrapWindowBriefings,
+						threads: [
+							{
+								id: threadId,
+								botId,
+								title: "Investigate",
+								archived: false,
+								createdAt: 100,
+								updatedAt: 200,
+							},
+						],
+						routines: [],
+						approvals: [],
+						audit: [],
+						toolSteps: [],
+						groupMessages: [],
+						computers: {},
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.pathname === `/api/bots/${botId}/messages`) {
+				const limit = Number(url.searchParams.get("limit") ?? 200);
+				const beforeRaw = url.searchParams.get("before");
+				const reqThread = url.searchParams.get("threadId");
+				const source = reqThread === threadId ? dbThreadMessages : dbMessages;
+				let filtered = source;
+				if (beforeRaw !== null) {
+					const before = Number(beforeRaw);
+					filtered = source.filter(m => m.createdAt < before);
+				}
+				return new Response(JSON.stringify({ messages: filtered.slice(-limit) }), { status: 200 });
+			}
+			if (url.pathname === `/api/bots/${botId}/computer`) {
+				return new Response(JSON.stringify({ computer: null }), { status: 200 });
+			}
+			return new Response("not found", { status: 404 });
+		}) as unknown as typeof fetch;
+
+		try {
+			// Seed initial connected session with 140 runs/delegations, 40 sessions, 65 briefings, active branch thread
+			useBotHostStore.setState({
+				hostMode: "remote",
+				hostBootstrapLoaded: true,
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: hostUrl, token: "tok" },
+				activeBotId: botId,
+				activeTarget: { kind: "bot", id: botId },
+				bots: [
+					{
+						id: botId,
+						name: "Chief",
+						avatar: "CH",
+						instructions: "",
+						model: "",
+						engine: "omp",
+						status: "ready",
+						isMain: true,
+						createdAt: 1,
+						updatedAt: 1,
+					},
+				],
+				messages: { [botId]: dbMessages.slice() },
+				messagesLoadedByBot: { [botId]: true },
+				runs: initialRuns,
+				delegations: initialDelegations,
+				groupSessions: initialSessions,
+				briefings: initialBriefings,
+				activeThreadIdByBot: { [botId]: threadId },
+				threadMessages: { [threadId]: [dbThreadMessages[0]!] },
+				threadMessagesLoaded: { [threadId]: true },
+			});
+
+			// Establish initial WS and wait for its initial post-open sync to complete (threadMessages grows to 2)
+			await useBotHostStore.getState().reconnectNow();
+			const ws0 = wsInstances.at(-1)!;
+			ws0.emit("open");
+			ws0.emit("message", {
+				data: JSON.stringify({ type: "log", botId, level: "info", message: "ping", seq: 100 }),
+			});
+			await vi.waitFor(() => expect(useBotHostStore.getState().threadMessages[threadId]).toHaveLength(2));
+
+			// === OUTAGE #1: 30 new messages + 1 new branch message occur offline, user clicks reconnectNow() ===
+			for (let n = 51; n <= 80; n += 1) dbMessages.push(makeDm(n));
+			dbThreadMessages.push(makeDm(9003, 50_020, { threadId, content: "Branch msg 3" }));
+			serverLatestSeq = 135;
+			ws0.emit("close");
+			await useBotHostStore.getState().reconnectNow();
+			const ws1 = wsInstances.at(-1)!;
+			// MUST preserve afterSeq=100 instead of zeroing to 0!
+			expect(ws1.url).toContain("afterSeq=100");
+			ws1.emit("open");
+			await vi.waitFor(() => {
+				const st = useBotHostStore.getState();
+				expect(st.messages[botId]).toHaveLength(80);
+				expect(st.threadMessages[threadId]).toHaveLength(3);
+			});
+			const s1 = useBotHostStore.getState();
+			expect(s1.messages[botId]?.map(m => m.id)).toEqual(dbMessages.map(m => m.id));
+			// Branch thread selection AND messages preserved + refreshed!
+			expect(s1.activeThreadIdByBot[botId]).toBe(threadId);
+			expect(s1.threadMessages[threadId]).toHaveLength(3);
+			// Settled runs/delegations/groupSessions/briefings beyond server's narrow bootstrap window MUST NOT vanish!
+			expect(s1.runs.length).toBe(140);
+			expect(s1.delegations.length).toBe(140);
+			expect(s1.groupSessions.length).toBe(40);
+			expect(s1.briefings.length).toBe(65);
+
+			// === OUTAGE #2: 260 new messages occur offline (including same-ms pair at page boundary!)
+			//     AND a live WS message m-341 arrives BEFORE loadMessages finishes! ===
+			const sharedBoundaryTs = 10_000 + 141 * 10;
+			for (let n = 81; n <= 340; n += 1) {
+				// Force m-140 and m-141 to share the exact same millisecond timestamp right at the 200-row cut!
+				const ts = n === 140 || n === 141 ? sharedBoundaryTs : 10_000 + n * 10;
+				dbMessages.push(makeDm(n, ts));
+			}
+			const liveAfterOutage2 = makeDm(341, 10_000 + 341 * 10);
+			dbMessages.push(liveAfterOutage2);
+			serverLatestSeq = 400;
+			ws1.emit("close");
+			await useBotHostStore.getState().reconnectNow();
+			const ws2 = wsInstances.at(-1)!;
+			expect(ws2.url).toContain("afterSeq=135");
+			// Deliver live WS message m-341 right before open-triggered loadMessages finishes!
+			ws2.emit("message", {
+				data: JSON.stringify({ type: "message.created", message: liveAfterOutage2, seq: 400 }),
+			});
+			ws2.emit("open");
+			await vi.waitFor(() => expect(useBotHostStore.getState().messages[botId]).toHaveLength(341));
+			const s2 = useBotHostStore.getState();
+			// EVERY SINGLE message from m-1 through m-341 (including same-ms m-140 & m-141!) is present with ZERO holes!
+			expect(s2.messages[botId]?.map(m => m.id)).toEqual(dbMessages.map(m => m.id));
+
+			// === OUTAGE #3: Server restarted (resync_required!), first /api/bootstrap fails transiently (503),
+			//     AND >1,200 messages happened offline (unbridged gap must NOT stitch a permanent middle hole!) ===
+			for (let n = 342; n <= 1700; n += 1) dbMessages.push(makeDm(n));
+			serverLatestSeq = 12; // server restarted with fresh seq
+			failBootstrapOnce = true;
+			ws2.emit("message", {
+				data: JSON.stringify({ type: "resync_required", latestSeq: 12 }),
+			});
+			await vi.waitFor(() => {
+				const msgs = useBotHostStore.getState().messages[botId] ?? [];
+				expect(msgs.at(-1)?.id).toBe("m-1700");
+			});
+			const s3 = useBotHostStore.getState();
+			const s3Msgs = s3.messages[botId] ?? [];
+			// Must contain a contiguous tail window (NO silent middle hole glued onto m-1..m-341!)
+			expect(s3Msgs[0]?.id).not.toBe("m-1");
+			expect(s3Msgs.length).toBeGreaterThanOrEqual(1_000);
+			// Verify strict contiguity of IDs in the retained window
+			const firstNum = Number(s3Msgs[0]!.id.slice(2));
+			for (let i = 0; i < s3Msgs.length; i += 1) {
+				expect(s3Msgs[i]!.id).toBe(`m-${firstNum + i}`);
+			}
+			// And hasMoreMessagesByBot MUST be true so scrolling up fetches m-1..m-(firstNum-1) seamlessly!
+			expect(s3.hasMoreMessagesByBot[botId]).toBe(true);
+		} finally {
+			useBotHostStore.getState().disconnect();
+			globalThis.WebSocket = origWebSocket;
+			globalThis.fetch = origFetch;
+		}
+	});
+
+	it("bridges offline group message gaps cleanly and never glues disjoint bootstrap tail slices onto older group history", async () => {
+		const origFetch = globalThis.fetch;
+		const hostUrl = "http://100.109.33.119:18780";
+		const groupId = "grp-gap";
+		const makeGrpMsg = (n: number): BotGroupMessage => ({
+			id: `gm-${n}`,
+			groupId,
+			runId: `gr-${n}`,
+			senderKind: "bot",
+			senderBotId: "b1",
+			content: `Group msg ${n}`,
+			mentions: [],
+			intent: "visible",
+			createdAt: 20_000 + n * 10,
+		});
+
+		const dbGroupMsgs: BotGroupMessage[] = Array.from({ length: 371 }, (_, i) => makeGrpMsg(i + 1));
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+			const url = new URL(String(input));
+			if (url.pathname === "/api/bootstrap") {
+				return new Response(
+					JSON.stringify({
+						hostVersion: "2",
+						hostBackend: "native",
+						latestSeq: 500,
+						bots: [
+							{
+								id: "b1",
+								name: "Scout",
+								avatar: "SC",
+								instructions: "",
+								model: "",
+								engine: "omp",
+								status: "ready",
+								createdAt: 1,
+								updatedAt: 1,
+							},
+						],
+						groups: [
+							{ id: groupId, name: "LowRisk", notice: "", memberIds: ["b1"], createdAt: 1, updatedAt: 1 },
+							{ id: "grp-2", name: "Room 2", notice: "", memberIds: ["b1"], createdAt: 1, updatedAt: 1 },
+							{ id: "grp-3", name: "Room 3", notice: "", memberIds: ["b1"], createdAt: 1, updatedAt: 1 },
+							{ id: "grp-4", name: "Room 4", notice: "", memberIds: ["b1"], createdAt: 1, updatedAt: 1 },
+							{ id: "grp-5", name: "Room 5", notice: "", memberIds: ["b1"], createdAt: 1, updatedAt: 1 },
+						],
+						// Bootstrap only sends a small perGroupLimit tail slice (last 50 of 371)
+						groupMessages: dbGroupMsgs.slice(-50),
+						runs: [],
+						delegations: [],
+						groupSessions: [],
+						routines: [],
+						approvals: [],
+						audit: [],
+						toolSteps: [],
+						computers: {},
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.pathname === `/api/groups/${groupId}/messages`) {
+				const limit = Number(url.searchParams.get("limit") ?? 250);
+				const beforeRaw = url.searchParams.get("before");
+				const filtered =
+					beforeRaw !== null ? dbGroupMsgs.filter(m => m.createdAt < Number(beforeRaw)) : dbGroupMsgs;
+				return new Response(JSON.stringify({ messages: filtered.slice(-limit) }), { status: 200 });
+			}
+			return new Response("not found", { status: 404 });
+		}) as unknown as typeof fetch;
+
+		try {
+			// Client cached gm-1..gm-50 + stray live gm-371 before sync runs
+			useBotHostStore.setState({
+				hostMode: "remote",
+				hostBootstrapLoaded: true,
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: hostUrl, token: "tok" },
+				activeTarget: { kind: "group", id: groupId },
+				groups: [
+					{
+						id: groupId,
+						name: "LowRisk",
+						notice: "",
+						memberIds: ["b1"],
+						adminBotId: null,
+						mode: "everyone",
+						workDir: null,
+						createdAt: 1,
+						updatedAt: 1,
+					},
+				],
+				groupMessages: { [groupId]: [...dbGroupMsgs.slice(0, 50), dbGroupMsgs[370]!] },
+				groupMessagesLoaded: { [groupId]: true },
+			});
+
+			await useBotHostStore.getState().sync();
+			const finalGroupMsgs = useBotHostStore.getState().groupMessages[groupId] ?? [];
+			expect(finalGroupMsgs).toHaveLength(371);
+			expect(finalGroupMsgs.map(m => m.id)).toEqual(dbGroupMsgs.map(m => m.id));
+		} finally {
+			useBotHostStore.getState().disconnect();
+			globalThis.fetch = origFetch;
+		}
+	});
+
+	it("performs bidirectional WS ping/pong, 40s active probe before 70s watchdog, seq-gap reconciliation, and automatic retry for failed loadMessages + hedged multi-path failover", async () => {
+		const origWebSocket = globalThis.WebSocket;
+		const origFetch = globalThis.fetch;
+		vi.useFakeTimers();
+
+		const deadUrl = "https://dead-tunnel.trycloudflare.com";
+		const tailscaleUrl = "http://100.109.33.119:18780";
+		const botId = "chief-net";
+
+		interface FakeWs {
+			url: string;
+			readyState: number;
+			sent: string[];
+			closed: boolean;
+			handlers: Record<string, Array<(ev: unknown) => void>>;
+			emit: (type: string, ev?: unknown) => void;
+		}
+		const wsList: FakeWs[] = [];
+		class FakeWebSocket {
+			static OPEN = 1;
+			static CLOSED = 3;
+			readyState = 1;
+			url: string;
+			sent: string[] = [];
+			closed = false;
+			handlers: Record<string, Array<(ev: unknown) => void>> = {};
+			constructor(url: string | URL) {
+				this.url = String(url);
+				wsList.push(this);
+			}
+			addEventListener(type: string, fn: (ev: unknown) => void) {
+				const list = this.handlers[type] ?? [];
+				list.push(fn);
+				this.handlers[type] = list;
+			}
+			send(data: string) {
+				this.sent.push(data);
+			}
+			close() {
+				this.closed = true;
+				this.readyState = 3;
+			}
+			emit(type: string, ev: unknown = {}) {
+				for (const fn of [...(this.handlers[type] ?? [])]) fn(ev);
+			}
+		}
+		globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+
+		let bootstrapCount = 0;
+		let msgFetchCount = 0;
+		let failFirstMsgLoad = true;
+		let transientGetFailures = 2;
+
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = new URL(String(input));
+			// Primary tunnel hangs indefinitely until aborted!
+			if (url.origin === deadUrl) {
+				const deferred = Promise.withResolvers<Response>();
+				init?.signal?.addEventListener("abort", () => {
+					deferred.reject(new DOMException("Aborted", "AbortError"));
+				});
+				return deferred.promise;
+			}
+			if (url.pathname === "/api/events") {
+				return new Response(JSON.stringify({ ticket: "tok-tailscale" }), { status: 200 });
+			}
+			if (url.pathname === "/api/bootstrap") {
+				bootstrapCount += 1;
+				return new Response(
+					JSON.stringify({
+						hostVersion: "2",
+						hostBackend: "native",
+						latestSeq: 25,
+						bots: [
+							{
+								id: botId,
+								name: "Chief",
+								avatar: "CH",
+								instructions: "",
+								model: "",
+								engine: "omp",
+								status: "ready",
+								createdAt: 1,
+								updatedAt: 1,
+							},
+						],
+						groups: [],
+						runs: [],
+						delegations: [],
+						groupSessions: [],
+						routines: [],
+						approvals: [],
+						audit: [],
+						toolSteps: [],
+						groupMessages: [],
+						computers: {},
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.pathname === `/api/bots/${botId}/messages`) {
+				msgFetchCount += 1;
+				if (failFirstMsgLoad) {
+					// Fail all 3 attempts of the first loadMessages call (initial + 2 idempotent retries) to exercise scheduleMessageLoadRetry!
+					if (msgFetchCount <= 3) {
+						return new Response("upstream bad gateway", { status: 502 });
+					}
+					failFirstMsgLoad = false;
+				} else if (transientGetFailures > 0) {
+					// On next call, fail twice with 502 and succeed transparently on attempt 3 via apiRequest idempotent retry!
+					transientGetFailures -= 1;
+					return new Response("transient 502", { status: 502 });
+				}
+				return new Response(
+					JSON.stringify({
+						messages: [
+							{
+								id: "m-recovered",
+								botId,
+								runId: "r-1",
+								role: "assistant",
+								source: "chat",
+								content: "Recovered after retry",
+								createdAt: 99_000,
+							},
+						],
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.pathname === `/api/bots/${botId}/computer`) {
+				return new Response(JSON.stringify({ computer: null }), { status: 200 });
+			}
+			return new Response("not found", { status: 404 });
+		}) as unknown as typeof fetch;
+
+		try {
+			useBotHostStore.setState({
+				hostMode: "remote",
+				hostBootstrapLoaded: true,
+				connected: false,
+				connectionState: "reconnecting",
+				connection: { baseUrl: deadUrl, token: "tok" },
+				activeBotId: botId,
+				activeTarget: { kind: "bot", id: botId },
+				savedRemoteHosts: [
+					{
+						id: "h-mac",
+						name: "Mac Mini",
+						baseUrl: deadUrl,
+						sshHost: "100.109.33.119",
+						lastConnectedAt: 10,
+					},
+				],
+			});
+
+			// 1. Hedged failover: dead primary hangs, fallback Tailscale URL launches at 2.5s and wins fast (< 4s vs 15s serial!)
+			const reconnectPromise = useBotHostStore.getState().reconnectNow();
+			await vi.advanceTimersByTimeAsync(2_600);
+			await reconnectPromise;
+			expect(useBotHostStore.getState().connection?.baseUrl).toBe(tailscaleUrl);
+			const ws = wsList.at(-1)!;
+			expect(ws.url).toContain("100.109.33.119:18780/api/events");
+
+			// Open WS -> initial sync runs, loadMessages fails 3x -> schedules automatic message load retry!
+			ws.emit("open");
+			await vi.advanceTimersByTimeAsync(600);
+			expect(bootstrapCount).toBe(1);
+			expect(useBotHostStore.getState().messages[botId] ?? []).toHaveLength(0);
+
+			// Advance past 1.5s retry delay -> loadMessages retries (and absorbs 2 transient 502s inside apiRequest!) -> recovers!
+			await vi.advanceTimersByTimeAsync(2_200);
+			expect(useBotHostStore.getState().messages[botId]?.map(m => m.id)).toEqual(["m-recovered"]);
+
+			// 2. Client replies `{ type: "pong" }` immediately to server `{ type: "ping" }`
+			ws.sent.length = 0;
+			ws.emit("message", { data: JSON.stringify({ type: "ping", ts: 4242 }) });
+			expect(ws.sent.map(s => JSON.parse(s))).toEqual([{ type: "pong", ts: 4242 }]);
+
+			// 3. Seq gap detection: bootstrap left latestSeq=25; receive seq=26, then jump to seq=40 -> triggers debounced reconciliation sync at 250ms!
+			const beforeGapSyncs = bootstrapCount;
+			ws.emit("message", { data: JSON.stringify({ type: "log", botId, level: "info", message: "a", seq: 26 }) });
+			ws.emit("message", { data: JSON.stringify({ type: "log", botId, level: "info", message: "b", seq: 40 }) });
+			await vi.advanceTimersByTimeAsync(300);
+			expect(bootstrapCount).toBe(beforeGapSyncs + 1);
+
+			// 4. Periodic 20s client ping + 40s active silence probe + 70s watchdog close (and pong resets watchdog!)
+			ws.sent.length = 0;
+			await vi.advanceTimersByTimeAsync(20_000);
+			expect(ws.sent.some(s => JSON.parse(s).type === "ping")).toBe(true);
+			// Server replies pong at 20s -> watchdog resets, socket stays open at 65s!
+			ws.emit("message", { data: JSON.stringify({ type: "pong", ts: 1 }) });
+			await vi.advanceTimersByTimeAsync(45_000);
+			expect(ws.closed).toBe(false);
+			// Total silence reaches 70s (25s more after 45s) -> watchdog closes half-open socket cleanly!
+			await vi.advanceTimersByTimeAsync(25_500);
+			expect(ws.closed).toBe(true);
+		} finally {
+			useBotHostStore.getState().disconnect();
+			vi.useRealTimers();
+			globalThis.WebSocket = origWebSocket;
+			globalThis.fetch = origFetch;
 		}
 	});
 });

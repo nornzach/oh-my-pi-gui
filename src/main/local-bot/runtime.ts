@@ -1423,6 +1423,7 @@ export interface LocalBotRuntimeDeps {
 	sidecarBrowserAttacher?: (sidecar: LocalBotSidecar) => () => void;
 	hostSourceRepo?: string | null;
 	appVersion?: string;
+	getLanguage?: () => string;
 	registeredWorkspaces?: () => string[];
 	fetchImpl?: FetchLike;
 	proxyEnv?: () => Promise<Record<string, string>>;
@@ -1670,6 +1671,7 @@ export class LocalBotRuntime {
 	#companionDisconnectEpoch = 0;
 	readonly #companionBridgeOps = new Map<string, Promise<{ ok: boolean; error?: string }>>();
 	readonly #appVersion?: string;
+	readonly #getLanguage?: () => string;
 	readonly #getRegisteredWorkspaces?: () => string[];
 	readonly #autoBootstrapExecutiveRoutines: boolean;
 	#brainReadyPromise: Promise<void> | null = null;
@@ -1830,6 +1832,7 @@ export class LocalBotRuntime {
 		this.#sessionRoot = deps.sessionRoot;
 		this.#memoryRoot = deps.memoryRoot;
 		this.#appVersion = deps.appVersion;
+		this.#getLanguage = deps.getLanguage;
 		this.#getRegisteredWorkspaces = deps.registeredWorkspaces;
 		this.#autoBootstrapExecutiveRoutines = deps.autoBootstrapExecutiveRoutines !== false;
 		const brainRoot = deps.brainRoot ?? path.join(path.dirname(deps.memoryRoot), "brain");
@@ -2419,7 +2422,7 @@ export class LocalBotRuntime {
 	}
 
 	async init(): Promise<void> {
-		const chief = this.#store.ensureChiefBot(this.#workRoot);
+		const chief = this.#store.ensureChiefBot(this.#workRoot, this.#getLanguage?.());
 		if (this.#autoBootstrapExecutiveRoutines) {
 			this.#store.syncChiefExecutiveRoutines(chief.id, this.#store.getExecutiveSettings());
 		}
@@ -2434,6 +2437,16 @@ export class LocalBotRuntime {
 		this.#fileWatcher.sync(this.#store.listFileWatches());
 		void this.#botLab.restorePersistedServices().catch(() => undefined);
 		await this.#ensureBrainReady().catch(() => undefined);
+	}
+
+	syncLanguage(lang: string): void {
+		const { bot, message } = this.#store.syncChiefLanguage(lang);
+		if (bot) {
+			this.#emit({ type: "bot.updated", bot });
+		}
+		if (message) {
+			this.#emit({ type: "message.updated", message });
+		}
 	}
 
 	async #handleInboundChannelMessage(inbound: InboundChannelMessage): Promise<void> {

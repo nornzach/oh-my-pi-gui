@@ -14,6 +14,7 @@ import { useEffect, useRef, useState } from "react";
 import { describeError } from "../../lib/errors";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
+import { formatPlatformShortcutText } from "../../lib/keymap";
 import { useUiStore } from "../../stores/ui";
 import { Button, Modal, Spinner } from "../common";
 
@@ -177,7 +178,7 @@ export function ComposerEditorDialog() {
 							{t("editor.cancel")}
 						</Button>
 						<Button onClick={save} size="sm">
-							{t("editor.save")}
+							{formatPlatformShortcutText(t("editor.save"))}
 						</Button>
 					</span>
 				</div>

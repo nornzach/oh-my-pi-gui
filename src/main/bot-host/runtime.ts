@@ -365,7 +365,9 @@ export interface SequencedBotEvent {
 }
 type SequencedListener = (entry: SequencedBotEvent) => void;
 
-const MAX_EVENT_RING = 2_000;
+// Hold 10,000 sequenced events (~5x prior 2,000 ring) so busy multi-bot swarms survive
+// multi-minute network drops with seamless zero-loss WebSocket replay instead of resync storms.
+const MAX_EVENT_RING = 10_000;
 const DELTA_COALESCE_MS = 32;
 const DEFAULT_IDLE_SESSION_MS = 10 * 60_000;
 const DEFAULT_MAX_CACHED_SESSIONS = SWARM_DEFAULT_MAX_CACHED_SESSIONS;

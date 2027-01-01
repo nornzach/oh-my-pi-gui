@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## [1.13.3] - 2027-01-01
+
+### Added
+
+- **OMP Core `v19.9.1` Upstream Sync (`fe252eb063356f2ddd727b2947a9ac8e2367060e`)**:
+  - Synced 254 upstream commits including thinking level display/cycling in the `^` model selector, per-agent `/btw` & mid-turn asides with thinking output, silent `omp pass` reconnect recovery, print compaction recovery, and the macOS appearance observer immediate-stop hang fix (`pi_natives` `v19.9.1`).
+- **Remote Bot Host Connection Resilience, Bidirectional Heartbeat & Multi-Path Failover**:
+  - Implemented bidirectional `/api/events` WebSocket `ping`/`pong` keepalive (`20s` client & server pings, `40s` active silence probe, `70s` watchdog, immediate wake/online/focus liveness probes, `180s` Bun server `idleTimeout`, and `16 MiB` backpressure tolerance).
+  - Upgraded event ticket probing to 2.5s hedged multi-path failover across primary, `publicUrl`, and direct `sshHost` endpoints, added automatic idempotent GET retries with 60s unhealthy-URL cooldown, expanded the server event replay ring from `2,000` to `10,000`, added inclusive `?after=<ms>` forward catch-up (limit up to `1000`), and added a 5-second silent reconnect grace window in `BotConnectionBanner` so brief Tailscale/Wi-Fi blips recover without banner flicker.
+
+### Fixed
+
+- **Zero-Message-Loss Remote Bot Reconnect & Automatic Offline Gap Bridging**:
+  - Preserved `lastEventSeq` across manual `reconnectNow()` and auto-reconnect (sending `?afterSeq=` immediately) while enforcing retried post-open reconciliation (`runGuaranteedSync` + `syncEpoch` so in-flight stale syncs never swallow reconnect syncs), `seq`-gap detection, and incomplete-replay `resync_required` emission.
+  - Added left-edge gap detection (`hasMessageWindowGap`) and multi-page backward gap bridging (`?before=<cursor + 1>`, up to 5 pages, same-millisecond safe and backward-compatible with older remote hosts) across DM, group, and branch threads so reconnects never stitch permanent middle holes—even when a live WebSocket message races ahead of `loadMessages`.
+  - Preserved settled `runs`, `delegations`, `groupSessions`, `briefings`, and active branch threads (`activeThreadIdByBot` / `threadMessages`) across same-host reconnects and expanded `/api/bootstrap` windows (`250` runs/delegations, `60` group sessions, `100` briefings).
+- **Windows & Linux Platform-Native Shortcut Labels ([#158](https://github.com/nornzach/oh-my-pi-gui/issues/158))**:
+  - Formatted shortcut badges, keycaps, menus, and tooltips as readable `Ctrl+...` / `Alt+...` / `Shift+...` / `Win+...` (`Super+...` on Linux) off macOS across `Sidebar`, `HotkeysDialog`, `ShortcutsSettingsPage`, `CommandPalette`, `TabBar`, `InputArea`, `ViewControlsPopover`, `DictationStrip`, and inline hint strings, while preserving Apple glyphs (`⌘`/`⌥`/`⇧`/`⌃`) on macOS and keeping canonical keymap storage unchanged.
+- **Chief Bot Language Alignment with GUI & Host Locale ([#159](https://github.com/nornzach/oh-my-pi-gui/issues/159))**:
+  - Aligned newly bootstrapped Chief instructions and welcome messages to the configured GUI language (`en`, `zh`, `ko`, `ru`, `th`) on local runtimes and `OMP_BOT_LANG`/`LANG` on remote hosts instead of hardcoding Chinese.
+  - Automatically aligned existing untouched default Chief instructions and untouched initial welcome messages on startup and live language switches (`PREFS_SET`), and localized untouched default Chief welcome bubbles and sidebar previews to the active UI language without modifying customized prompts or conversations.
+
 ## [1.13.2] - 2026-12-31
 
 ### Added

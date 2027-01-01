@@ -1,7 +1,13 @@
 import { Settings2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useT } from "../../lib/i18n";
-import { actionChords, SHORTCUT_SECTIONS, shortcutSectionRows } from "../../lib/keymap";
+import {
+	actionChords,
+	formatShortcutDisplay,
+	formatShortcutList,
+	SHORTCUT_SECTIONS,
+	shortcutSectionRows,
+} from "../../lib/keymap";
 import { useEffectiveKeymapOverrides, useUiStore } from "../../stores/ui";
 import { Button, Input, Kbd, Modal } from "../common";
 
@@ -35,17 +41,31 @@ export function HotkeysDialog({ open }: { open: boolean }) {
 		return SHORTCUT_SECTIONS.map(section => ({
 			section,
 			rows: shortcutSectionRows(section, shiftEnterToSend)
-				.map(
-					(row): ResolvedRow =>
-						row.kind === "entry"
-							? {
-									id: row.entry.id,
-									label: t(row.entry.labelKey),
-									keys: actionChords(row.entry, overrides).join(" / "),
-								}
-							: { id: row.row.labelKey, label: t(row.row.labelKey), keys: row.row.keys },
+				.map(row => {
+					if (row.kind === "entry") {
+						const raw = actionChords(row.entry, overrides);
+						return {
+							id: row.entry.id,
+							label: t(row.entry.labelKey),
+							keys: formatShortcutList(raw),
+							rawKeys: raw.join(" / "),
+						};
+					}
+					return {
+						id: row.row.labelKey,
+						label: t(row.row.labelKey),
+						keys: formatShortcutDisplay(row.row.keys),
+						rawKeys: row.row.keys,
+					};
+				})
+				.filter(
+					row =>
+						!q ||
+						row.label.toLowerCase().includes(q) ||
+						(row.keys || off).toLowerCase().includes(q) ||
+						row.rawKeys.toLowerCase().includes(q),
 				)
-				.filter(row => !q || row.label.toLowerCase().includes(q) || (row.keys || off).toLowerCase().includes(q)),
+				.map(({ id, label, keys }): ResolvedRow => ({ id, label, keys })),
 		})).filter(group => group.rows.length > 0);
 	}, [query, t, overrides, shiftEnterToSend]);
 

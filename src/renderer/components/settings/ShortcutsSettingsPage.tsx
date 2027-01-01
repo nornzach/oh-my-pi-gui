@@ -18,6 +18,9 @@ import {
 	chordFromEvent,
 	defaultChords,
 	findShortcutConflict,
+	formatChordDisplay,
+	formatShortcutDisplay,
+	formatShortcutList,
 	parseChord,
 	SHORTCUT_SECTIONS,
 	type ShortcutConflict,
@@ -156,8 +159,12 @@ export function ShortcutsSettingsPage() {
 			rows: shortcutSectionRows(section, shiftEnterToSend).filter(row => {
 				if (!q) return true;
 				const name = t(row.kind === "entry" ? row.entry.labelKey : row.row.labelKey).toLowerCase();
-				const keys = row.kind === "entry" ? actionChords(row.entry, effective).join(" ") : row.row.keys;
-				return name.includes(q) || keys.toLowerCase().includes(q);
+				const rawKeys = row.kind === "entry" ? actionChords(row.entry, effective).join(" ") : row.row.keys;
+				const displayKeys =
+					row.kind === "entry"
+						? formatShortcutList(actionChords(row.entry, effective))
+						: formatShortcutDisplay(row.row.keys);
+				return name.includes(q) || displayKeys.toLowerCase().includes(q) || rawKeys.toLowerCase().includes(q);
 			}),
 		})).filter(section => section.rows.length > 0);
 	}, [query, t, effective, shiftEnterToSend]);
@@ -181,7 +188,7 @@ export function ShortcutsSettingsPage() {
 		) : (
 			<div className="flex items-center gap-3 px-3 py-2" key={row.labelKey}>
 				<span className="min-w-0 flex-1 text-omp-md text-(--omp-text)">{t(row.labelKey)}</span>
-				<Kbd variant="keycap">{row.keys}</Kbd>
+				<Kbd variant="keycap">{formatShortcutDisplay(row.keys)}</Kbd>
 				<span className="w-[4.75rem] shrink-0 text-right text-omp-xs text-(--omp-dim)">
 					{t("shortcuts.builtIn")}
 				</span>
@@ -192,14 +199,14 @@ export function ShortcutsSettingsPage() {
 		if (entry.fixed) {
 			return renderBuiltIn({
 				section: entry.group,
-				keys: defaultChords(entry).join(" / "),
+				keys: formatShortcutList(defaultChords(entry)),
 				labelKey: entry.labelKey,
 			});
 		}
 		const on = !disabled.includes(entry.id);
 		const customized = saved[entry.id] !== undefined;
 		// A turned-off shortcut still shows its chord, struck through, so turning it back on is predictable.
-		const keys = actionChords(entry, saved).join(" / ");
+		const keys = formatShortcutList(actionChords(entry, saved));
 		const active = recording?.id === entry.id ? recording : null;
 		const isGlobalShortcut = entry.id === "window.toggle" || entry.id === "screenAsk.capture";
 		const hint = isGlobalShortcut
@@ -222,7 +229,7 @@ export function ShortcutsSettingsPage() {
 					{active ? (
 						<span className="flex shrink-0 items-center gap-1">
 							<Kbd className="border-(--omp-border-accent) text-(--omp-text)" variant="keycap">
-								{active.chord ?? t("hotkeys.remap.pressChord")}
+								{active.chord ? formatChordDisplay(active.chord) : t("hotkeys.remap.pressChord")}
 							</Kbd>
 							<button
 								aria-label={t("common.cancel")}

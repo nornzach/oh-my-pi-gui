@@ -12,7 +12,7 @@ import type { SessionInfo } from "../../../shared/ipc-types";
 import type { AgentMessage } from "../../../shared/rpc-types";
 import { useSidebarRecency } from "../../hooks/use-sidebar-recency";
 import { I18nProvider } from "../../lib/i18n";
-import { IS_MAC } from "../../lib/keymap";
+import { formatChordDisplay, IS_MAC } from "../../lib/keymap";
 import { useAgentPagesStore } from "../../stores/agent-pages";
 import type { MessagesStore } from "../../stores/messages";
 import { useNotificationsStore } from "../../stores/notifications";
@@ -291,12 +291,12 @@ describe("Sidebar menus and pinned ordering", () => {
 
 		const commandCenter = navigation?.querySelector('button[data-command-center-entry="true"]');
 		// The hover hint names the first configured chord; the tooltip lists them all.
-		// Off macOS the default ⌘K is ⌃K, the other default, so it is listed once.
-		expect(commandCenter?.textContent).toContain(IS_MAC ? "⌘K" : "⌃K");
-		expect(commandCenter?.getAttribute("title")).toContain(IS_MAC ? "(⌘K / ⌃K)" : "(⌃K)");
+		// Off macOS the default ⌘K becomes Ctrl+K (human-readable Windows/Linux format), listed once.
+		expect(commandCenter?.textContent).toContain(IS_MAC ? "⌘K" : "Ctrl+K");
+		expect(commandCenter?.getAttribute("title")).toContain(IS_MAC ? "(⌘K / ⌃K)" : "(Ctrl+K)");
 		await act(async () => useUiStore.setState({ keymapOverrides: { palette: ["⌘⇧K"] } }));
-		expect(commandCenter?.textContent).toContain("⇧⌘K");
-		expect(commandCenter?.textContent).not.toContain("⌃K");
+		expect(commandCenter?.textContent).toContain(formatChordDisplay("⇧⌘K"));
+		expect(commandCenter?.textContent).not.toContain(IS_MAC ? "⌃K" : "Ctrl+K");
 		await act(async () => useUiStore.setState({ keymapOverrides: {} }));
 
 		await act(async () => useUiStore.setState({ settingsOpen: false }));

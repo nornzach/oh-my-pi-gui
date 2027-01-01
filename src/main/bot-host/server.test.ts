@@ -335,3 +335,155 @@ describe("BotHostServer message body limits and path validation HTTP status", ()
 		expect(resumedBody.routine.consecutiveFailures ?? 0).toBe(0);
 	});
 });
+
+describe("BotHostServer reconnect resilience, heartbeat, replay ring, and catch-up APIs", () => {
+	test("answers client ping with pong on /api/events, accepts client pong, retains 10k replay ring, and supports ?after= catch-up + expanded bootstrap windows", async () => {
+		const store = new BotStore(":memory:");
+		const events = new BotEventBus();
+		const bot = store.createBot({ name: "Chief" });
+		const worker = store.createBot({ name: "Scout" });
+		const group = store.createGroup({ name: "Ops Room", memberIds: [bot.id, worker.id] });
+
+		// 1. Verify MAX_EVENT_RING retains >2,000 events without truncation.
+		for (let i = 0; i < 2_500; i += 1) {
+			events.emit({ type: "log", botId: bot.id, level: "info", message: `evt-${i}`, createdAt: 1000 + i });
+		}
+		const replay = events.replaySince(100);
+		expect(replay.truncated).toBe(false);
+		expect(replay.events).toHaveLength(2_400);
+		expect(replay.events[0]?.seq).toBe(101);
+		expect(replay.events.at(-1)?.seq).toBe(2_500);
+
+		// 2. Seed >100 runs & delegations so we verify expanded /api/bootstrap windows (250).
+		for (let i = 0; i < 140; i += 1) {
+			const run = store.createRun(bot.id, "message");
+			store.updateRun(run.id, { state: "succeeded", endedAt: Date.now() + i });
+			store.createDelegation(bot.id, worker.id, `Task ${i}`, null, null, run.id);
+		}
+
+		// 3. Seed DM and group messages (including same-millisecond siblings).
+		const dmIds: string[] = [];
+		for (let i = 0; i < 12; i += 1) {
+			const msg = store.addMessage(bot.id, i % 2 === 0 ? "user" : "assistant", `dm-${i}`, null);
+			dmIds.push(msg.id);
+		}
+		const groupIds: string[] = [];
+		for (let i = 0; i < 12; i += 1) {
+			const msg = store.addGroupMessage(group.id, "user", null, `grp-${i}`);
+			groupIds.push(msg.id);
+		}
+		const allDm = store.listMessages(bot.id, 1000);
+		const allGrp = store.listGroupMessages(group.id, 1000);
+		expect(allDm).toHaveLength(12);
+		expect(allGrp).toHaveLength(12);
+		const dmPivot = allDm[6]!.createdAt;
+		const grpPivot = allGrp[6]!.createdAt;
+
+		const runtime = {
+			events,
+			hostBackend: "native",
+		} as unknown as BotRuntime;
+
+		const host = new BotHostServer(store, runtime);
+		const server = host.start(0);
+		cleanups.push(() => {
+			host.stop();
+			store.close();
+		});
+		const baseUrl = `http://127.0.0.1:${server.port}`;
+		const headers = { authorization: `Bearer ${host.pairing.token}` };
+
+		// Verify expanded /api/bootstrap windows (>100 runs and delegations preserved)
+		const bootRes = await fetch(`${baseUrl}/api/bootstrap`, { headers });
+		expect(bootRes.status).toBe(200);
+		const bootJson = (await bootRes.json()) as {
+			runs: Array<{ id: string }>;
+			delegations: Array<{ id: string }>;
+			latestSeq: number;
+		};
+		expect(bootJson.runs.length).toBe(140);
+		expect(bootJson.delegations.length).toBe(140);
+		expect(bootJson.latestSeq).toBe(2_500);
+
+		// Verify ?after=<ms>&limit=1000 inclusive forward catch-up on both DM and group routes
+		const dmAfterRes = await fetch(
+			`${baseUrl}/api/bots/${bot.id}/messages?after=${encodeURIComponent(String(dmPivot))}&limit=1000`,
+			{ headers },
+		);
+		expect(dmAfterRes.status).toBe(200);
+		const dmAfterBody = (await dmAfterRes.json()) as { messages: Array<{ id: string; createdAt: number }> };
+		expect(dmAfterBody.messages.length).toBeGreaterThanOrEqual(6);
+		expect(dmAfterBody.messages.every(m => m.createdAt >= dmPivot)).toBe(true);
+		expect(dmAfterBody.messages.some(m => m.id === allDm[6]!.id)).toBe(true);
+		expect(dmAfterBody.messages.at(-1)?.id).toBe(allDm.at(-1)?.id);
+
+		const grpAfterRes = await fetch(
+			`${baseUrl}/api/groups/${group.id}/messages?after=${encodeURIComponent(String(grpPivot))}&limit=1000`,
+			{ headers },
+		);
+		expect(grpAfterRes.status).toBe(200);
+		const grpAfterBody = (await grpAfterRes.json()) as { messages: Array<{ id: string; createdAt: number }> };
+		expect(grpAfterBody.messages.length).toBeGreaterThanOrEqual(6);
+		expect(grpAfterBody.messages.every(m => m.createdAt >= grpPivot)).toBe(true);
+		expect(grpAfterBody.messages.some(m => m.id === allGrp[6]!.id)).toBe(true);
+		expect(grpAfterBody.messages.at(-1)?.id).toBe(allGrp.at(-1)?.id);
+
+		// 4. Verify bidirectional /api/events WebSocket ping/pong & replay afterSeq=2498
+		const ticketRes = await fetch(`${baseUrl}/api/events`, { method: "POST", headers });
+		expect(ticketRes.status).toBe(200);
+		const { ticket } = (await ticketRes.json()) as { ticket: string };
+
+		const received: Array<Record<string, unknown>> = [];
+		const pongReceived = Promise.withResolvers<Record<string, unknown>>();
+		const liveEventReceived = Promise.withResolvers<Record<string, unknown>>();
+
+		const ws = new WebSocket(
+			`ws://127.0.0.1:${server.port}/api/events?ticket=${encodeURIComponent(ticket)}&afterSeq=2498`,
+		);
+		cleanups.push(() => {
+			try {
+				ws.close();
+			} catch {
+				// ignore close error
+			}
+		});
+		ws.addEventListener("open", () => {
+			ws.send(JSON.stringify({ type: "ping", ts: 987654 }));
+			ws.send(JSON.stringify({ type: "pong", ts: 987655 }));
+		});
+		ws.addEventListener("message", ev => {
+			const parsed = JSON.parse(String(ev.data)) as Record<string, unknown>;
+			received.push(parsed);
+			if (parsed.type === "pong") {
+				pongReceived.resolve(parsed);
+			}
+			if (parsed.type === "log" && parsed.message === "after-pong-live") {
+				liveEventReceived.resolve(parsed);
+			}
+		});
+
+		const pong = await Promise.race([
+			pongReceived.promise,
+			Bun.sleep(3000).then(() => {
+				throw new Error("Timed out waiting for server pong");
+			}),
+		]);
+		expect(pong.type).toBe("pong");
+		expect(pong.ts).toBe(987654);
+		expect(typeof pong.serverTs).toBe("number");
+
+		// Replay frames 2499 and 2500 arrived cleanly without truncation
+		const replayedSeqs = received.filter(r => r.type === "log").map(r => r.seq);
+		expect(replayedSeqs).toEqual([2499, 2500]);
+
+		// Socket remains healthy after client ping/pong and delivers subsequent live events
+		events.emit({ type: "log", botId: bot.id, level: "info", message: "after-pong-live", createdAt: Date.now() });
+		const liveEvt = await Promise.race([
+			liveEventReceived.promise,
+			Bun.sleep(3000).then(() => {
+				throw new Error("Timed out waiting for live event after pong");
+			}),
+		]);
+		expect(liveEvt.seq).toBe(2501);
+	});
+});

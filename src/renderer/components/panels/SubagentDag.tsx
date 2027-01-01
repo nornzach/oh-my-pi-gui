@@ -14,6 +14,7 @@ import { type MouseEvent, memo, useCallback, useEffect, useId, useMemo, useState
 import type { SubagentSnapshot } from "../../../shared/rpc-types";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { formatPlatformShortcutText } from "../../lib/keymap";
 import { useNowTick } from "../../lib/now-tick";
 import { useMessagesStore } from "../../stores/messages";
 import { useSubagentsStore } from "../../stores/subagents";
@@ -278,7 +279,9 @@ export function SubagentDag({
 				</div>
 			) : (
 				<div className="shrink-0 space-y-0.5 border-t border-(--omp-border-muted) px-3 py-1.5">
-					<div className="text-omp-xs text-(--omp-dim)">{onOpen ? t("agents.openHint") : t("dag.clickNode")}</div>
+					<div className="text-omp-xs text-(--omp-dim)">
+						{onOpen ? formatPlatformShortcutText(t("agents.openHint")) : t("dag.clickNode")}
+					</div>
 					{layout.unresolved.length > 0 && (
 						<div className="text-omp-xxs text-(--omp-dim) italic">
 							{t("dag.unresolved", {

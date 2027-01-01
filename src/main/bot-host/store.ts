@@ -47,7 +47,12 @@ import {
 	isInternalScheduledPromptMessage,
 	summarizeBotMessagePreview,
 } from "../../shared/bot-message-preview";
-import { defaultChiefInstructions, isLegacyDefaultChiefInstructions } from "../../shared/bot-presets";
+import {
+	defaultChiefInstructions,
+	defaultChiefWelcomeMessage,
+	isLegacyDefaultChiefInstructions,
+	resolveHostDefaultLanguage,
+} from "../../shared/bot-presets";
 import {
 	type ActivitySourceId,
 	type BotAgentWait,
@@ -2648,9 +2653,10 @@ export class BotStore implements BotMcpStoreAdapter {
 		return this.syncChiefExecutiveRoutines(botId, this.getExecutiveSettings(), now);
 	}
 
-	ensureChiefBot(): BotProfile {
+	ensureChiefBot(lang?: string): BotProfile {
 		const existing = this.listBots().find(bot => bot.isMain);
 		if (existing) return existing;
+		const effectiveLang = lang ?? resolveHostDefaultLanguage();
 		const chief = this.createBot({
 			name: "Chief",
 			role: "Chief of Staff",
@@ -2658,7 +2664,7 @@ export class BotStore implements BotMcpStoreAdapter {
 			avatar: "CH",
 			avatarShape: "shield",
 			avatarColor: "#4F7DF3",
-			instructions: defaultChiefInstructions("zh"),
+			instructions: defaultChiefInstructions(effectiveLang),
 			model: "",
 			approvalMode: "executive-auto",
 			autonomyTrack: "executive",
@@ -2668,12 +2674,7 @@ export class BotStore implements BotMcpStoreAdapter {
 			crossInstance: false,
 			containerProfile: "headless",
 		});
-		this.addMessage(
-			chief.id,
-			"assistant",
-			"你好，我是 **Chief**（远程主机主调度）。你可以直接向我下达任务，也可以让我帮你创建专职子 Bot、组建群聊或安排定时工作流 — 先告诉我你想完成什么？",
-			null,
-		);
+		this.addMessage(chief.id, "assistant", defaultChiefWelcomeMessage(effectiveLang, "remote"), null);
 		return chief;
 	}
 
@@ -3152,7 +3153,7 @@ export class BotStore implements BotMcpStoreAdapter {
 			"SELECT role, source, content, view_card_json, attachments_json, created_at FROM messages WHERE bot_id = ? AND thread_id IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 5",
 		);
 		const botPreviewFallbackStmt = this.#db.query(
-			"SELECT role, source, content, view_card_json, attachments_json, created_at FROM messages WHERE bot_id = ? AND thread_id IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 80",
+			"SELECT role, source, content, view_card_json, attachments_json, created_at FROM messages WHERE bot_id = ? AND thread_id IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 250",
 		);
 		const botLatestUserAtStmt = this.#db.query(
 			"SELECT COALESCE(MAX(created_at), 0) AS ts FROM messages WHERE bot_id = ? AND thread_id IS NULL AND role = 'user' AND COALESCE(source, 'chat') = 'chat'",
@@ -3225,7 +3226,7 @@ export class BotStore implements BotMcpStoreAdapter {
 			"SELECT sender_kind, content, view_card_json, attachments_json, created_at FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 5",
 		);
 		const groupPreviewFallbackStmt = this.#db.query(
-			"SELECT sender_kind, content, view_card_json, attachments_json, created_at FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 80",
+			"SELECT sender_kind, content, view_card_json, attachments_json, created_at FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 250",
 		);
 		const groupLatestUserAtStmt = this.#db.query(
 			"SELECT COALESCE(MAX(created_at), 0) AS ts FROM group_messages WHERE group_id = ? AND sender_kind = 'user'",
@@ -3319,9 +3320,16 @@ export class BotStore implements BotMcpStoreAdapter {
 		return row !== null;
 	}
 
-	listMessages(botId: string, limit = 200, beforeCreatedAt?: number, threadId?: string | null): BotMessage[] {
+	listMessages(
+		botId: string,
+		limit = 200,
+		beforeCreatedAt?: number,
+		threadId?: string | null,
+		afterCreatedAt?: number,
+	): BotMessage[] {
 		const safeLimit = clampStoreLimit(limit, 200, 2000);
 		const hasBefore = typeof beforeCreatedAt === "number" && Number.isFinite(beforeCreatedAt);
+		const hasAfter = !hasBefore && typeof afterCreatedAt === "number" && Number.isFinite(afterCreatedAt);
 		const normalizedThreadId = threadId?.trim() || null;
 		const rows = (
 			normalizedThreadId
@@ -3343,9 +3351,9 @@ export class BotStore implements BotMcpStoreAdapter {
 								ORDER BY _ord_ts ASC, _ord_r ASC, _ord_role ASC, _ord_m ASC
 							`)
 							.all(botId, normalizedThreadId, beforeCreatedAt, safeLimit)
-					: this.#db
-							.query(`
-								SELECT * FROM (
+					: hasAfter
+						? this.#db
+								.query(`
 									SELECT m.*,
 										COALESCE(r.created_at, m.created_at) AS _ord_ts,
 										COALESCE(r.rowid, m.rowid) AS _ord_r,
@@ -3353,13 +3361,28 @@ export class BotStore implements BotMcpStoreAdapter {
 										m.rowid AS _ord_m
 									FROM messages m
 									LEFT JOIN runs r ON r.id = m.run_id
-									WHERE m.bot_id = ? AND m.thread_id = ?
-									ORDER BY _ord_ts DESC, _ord_r DESC, _ord_role DESC, _ord_m DESC
+									WHERE m.bot_id = ? AND m.thread_id = ? AND (m.created_at >= ? OR COALESCE(r.created_at, m.created_at) >= ?)
+									ORDER BY _ord_ts ASC, _ord_r ASC, _ord_role ASC, _ord_m ASC
 									LIMIT ?
-								)
-								ORDER BY _ord_ts ASC, _ord_r ASC, _ord_role ASC, _ord_m ASC
-							`)
-							.all(botId, normalizedThreadId, safeLimit)
+								`)
+								.all(botId, normalizedThreadId, afterCreatedAt, afterCreatedAt, safeLimit)
+						: this.#db
+								.query(`
+									SELECT * FROM (
+										SELECT m.*,
+											COALESCE(r.created_at, m.created_at) AS _ord_ts,
+											COALESCE(r.rowid, m.rowid) AS _ord_r,
+											CASE WHEN m.role = 'user' THEN 0 ELSE 1 END AS _ord_role,
+											m.rowid AS _ord_m
+										FROM messages m
+										LEFT JOIN runs r ON r.id = m.run_id
+										WHERE m.bot_id = ? AND m.thread_id = ?
+										ORDER BY _ord_ts DESC, _ord_r DESC, _ord_role DESC, _ord_m DESC
+										LIMIT ?
+									)
+									ORDER BY _ord_ts ASC, _ord_r ASC, _ord_role ASC, _ord_m ASC
+								`)
+								.all(botId, normalizedThreadId, safeLimit)
 				: hasBefore
 					? this.#db
 							.query(`
@@ -3378,9 +3401,9 @@ export class BotStore implements BotMcpStoreAdapter {
 								ORDER BY _ord_ts ASC, _ord_r ASC, _ord_role ASC, _ord_m ASC
 							`)
 							.all(botId, beforeCreatedAt, safeLimit)
-					: this.#db
-							.query(`
-								SELECT * FROM (
+					: hasAfter
+						? this.#db
+								.query(`
 									SELECT m.*,
 										COALESCE(r.created_at, m.created_at) AS _ord_ts,
 										COALESCE(r.rowid, m.rowid) AS _ord_r,
@@ -3388,13 +3411,28 @@ export class BotStore implements BotMcpStoreAdapter {
 										m.rowid AS _ord_m
 									FROM messages m
 									LEFT JOIN runs r ON r.id = m.run_id
-									WHERE m.bot_id = ? AND m.thread_id IS NULL
-									ORDER BY _ord_ts DESC, _ord_r DESC, _ord_role DESC, _ord_m DESC
+									WHERE m.bot_id = ? AND m.thread_id IS NULL AND (m.created_at >= ? OR COALESCE(r.created_at, m.created_at) >= ?)
+									ORDER BY _ord_ts ASC, _ord_r ASC, _ord_role ASC, _ord_m ASC
 									LIMIT ?
-								)
-								ORDER BY _ord_ts ASC, _ord_r ASC, _ord_role ASC, _ord_m ASC
-							`)
-							.all(botId, safeLimit)
+								`)
+								.all(botId, afterCreatedAt, afterCreatedAt, safeLimit)
+						: this.#db
+								.query(`
+									SELECT * FROM (
+										SELECT m.*,
+											COALESCE(r.created_at, m.created_at) AS _ord_ts,
+											COALESCE(r.rowid, m.rowid) AS _ord_r,
+											CASE WHEN m.role = 'user' THEN 0 ELSE 1 END AS _ord_role,
+											m.rowid AS _ord_m
+										FROM messages m
+										LEFT JOIN runs r ON r.id = m.run_id
+										WHERE m.bot_id = ? AND m.thread_id IS NULL
+										ORDER BY _ord_ts DESC, _ord_r DESC, _ord_role DESC, _ord_m DESC
+										LIMIT ?
+									)
+									ORDER BY _ord_ts ASC, _ord_r ASC, _ord_role ASC, _ord_m ASC
+								`)
+								.all(botId, safeLimit)
 		) as MessageRow[];
 		return rows.map(messageFromRow);
 	}
@@ -5222,9 +5260,15 @@ export class BotStore implements BotMcpStoreAdapter {
 		return { ...msg, viewCard: nextCard };
 	}
 
-	listGroupMessages(groupId?: string, limit = 250, beforeCreatedAt?: number): BotGroupMessage[] {
+	listGroupMessages(
+		groupId?: string,
+		limit = 250,
+		beforeCreatedAt?: number,
+		afterCreatedAt?: number,
+	): BotGroupMessage[] {
 		const safeLimit = clampStoreLimit(limit, 250, 2000);
 		const hasBefore = typeof beforeCreatedAt === "number" && Number.isFinite(beforeCreatedAt);
+		const hasAfter = !hasBefore && typeof afterCreatedAt === "number" && Number.isFinite(afterCreatedAt);
 		if (groupId) {
 			const rows = (
 				hasBefore
@@ -5235,13 +5279,19 @@ export class BotStore implements BotMcpStoreAdapter {
 								) ORDER BY created_at ASC, _ord_row ASC
 							`)
 							.all(groupId, beforeCreatedAt, safeLimit)
-					: this.#db
-							.query(`
-								SELECT * FROM (
-									SELECT *, rowid AS _ord_row FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
-								) ORDER BY created_at ASC, _ord_row ASC
-							`)
-							.all(groupId, safeLimit)
+					: hasAfter
+						? this.#db
+								.query(`
+									SELECT *, rowid AS _ord_row FROM group_messages WHERE group_id = ? AND created_at >= ? ORDER BY created_at ASC, _ord_row ASC LIMIT ?
+								`)
+								.all(groupId, afterCreatedAt, safeLimit)
+						: this.#db
+								.query(`
+									SELECT * FROM (
+										SELECT *, rowid AS _ord_row FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+									) ORDER BY created_at ASC, _ord_row ASC
+								`)
+								.all(groupId, safeLimit)
 			) as GroupMessageRow[];
 			return rows.map(groupMessageFromRow);
 		}

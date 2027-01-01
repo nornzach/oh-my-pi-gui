@@ -338,6 +338,100 @@ describe("BotWindow", () => {
 		expect(document.querySelector('[aria-label="Connected"]')).not.toBeNull();
 	});
 
+	it("hides the connection banner during the 5s silent reconnect grace window and reveals it once the grace expires", async () => {
+		vi.useFakeTimers();
+		try {
+			seedBot();
+			const startedAt = Date.now();
+			useBotHostStore.setState({
+				hostMode: "remote",
+				hostBootstrapLoaded: true,
+				connected: false,
+				connecting: false,
+				connectionState: "reconnecting",
+				reconnectingSince: startedAt,
+				error: null,
+			});
+			await mount();
+			// Inside 5s grace window: no jarring banner flash
+			expect(document.querySelector("[data-bot-connection-banner]")).toBeNull();
+
+			// Still hidden at 4s
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(4_000);
+			});
+			expect(document.querySelector("[data-bot-connection-banner]")).toBeNull();
+
+			// Revealed cleanly once 5s elapses
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(1_200);
+			});
+			expect(document.querySelector("[data-bot-connection-banner]")).not.toBeNull();
+
+			// Clears immediately when reconnected
+			await act(async () => {
+				useBotHostStore.setState({
+					connected: true,
+					connectionState: "connected",
+					reconnectingSince: null,
+					error: null,
+				});
+			});
+			expect(document.querySelector("[data-bot-connection-banner]")).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("renders untouched Chinese default Chief welcome in English when GUI language is English, while leaving custom messages unchanged (#159)", async () => {
+		seedBot();
+		const chief = makeBot({ id: "chief-en", name: "Chief", isMain: true });
+		useBotHostStore.setState({
+			hostMode: "local",
+			connected: true,
+			connectionState: "connected",
+			bots: [chief],
+			activeBotId: chief.id,
+			activeTarget: { kind: "bot", id: chief.id },
+			messages: {
+				[chief.id]: [
+					{
+						id: "m-welcome",
+						botId: chief.id,
+						runId: null,
+						role: "assistant",
+						source: "chat",
+						content:
+							"你好，我是 **Chief**（个人核心幕僚长）。你可以直接向我下达任务、让我组建专职团队，或者随口告诉我你希望调整的巡检节奏与关注重点 — 先告诉我你想完成什么？",
+						createdAt: 100,
+					},
+					{
+						id: "m-custom",
+						botId: chief.id,
+						runId: "run-1",
+						role: "assistant",
+						source: "chat",
+						content: "这是一条普通中文回复，不应被改写。",
+						createdAt: 200,
+					},
+				],
+			},
+			messagesLoadedByBot: { [chief.id]: true },
+			targetSummaries: {
+				[`bot:${chief.id}`]: {
+					lastMessageAt: 100,
+					lastPreview: "你好，我是 Chief（个人核心幕僚长）。你可以直接向我下达任务…",
+					unreadCount: 0,
+					lastReadAt: 100,
+				},
+			},
+		});
+		await mount();
+		expect(document.body.textContent).toContain("Hi, I'm Chief, your personal Chief of Staff");
+		expect(document.body.textContent).not.toContain("你好，我是 Chief（个人核心幕僚长）");
+		expect(document.body.textContent).toContain("这是一条普通中文回复，不应被改写。");
+	});
+
 	it("keeps Host Settings reachable with 0 bots and renders SVG avatar fallback for Chief", async () => {
 		useBotHostStore.setState({
 			connected: true,

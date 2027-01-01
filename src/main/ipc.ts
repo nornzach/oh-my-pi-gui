@@ -3108,6 +3108,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			sidecarPool.refreshSpare();
 		}
 		if (payload.key === "language" && isLanguage(payload.value)) {
+			deps.getLocalBots?.()?.syncLanguage(payload.value);
 			createMenu(windowManager, deps.spawnWindow, deps.browserHost);
 			for (const window of BrowserWindow.getAllWindows()) {
 				if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
@@ -3260,6 +3261,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		}
 		let menuRebuilt = false;
 		if (isLanguage(result.appliedGuiPrefs.language)) {
+			deps.getLocalBots?.()?.syncLanguage(result.appliedGuiPrefs.language);
 			createMenu(windowManager, deps.spawnWindow, deps.browserHost);
 			menuRebuilt = true;
 			for (const window of BrowserWindow.getAllWindows()) {

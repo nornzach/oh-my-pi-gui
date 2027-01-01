@@ -25,6 +25,7 @@ import { describeError } from "../../lib/errors";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
+import { formatShortcutDisplay, platformChord } from "../../lib/keymap";
 import { retryLastTurn as retryLastTurnShared } from "../../lib/messages";
 import { openHandoffDialog } from "../../stores/fork-handoff";
 import { useModelStore } from "../../stores/model";
@@ -653,7 +654,7 @@ function CommandPaletteOpen({ open }: { open: boolean }) {
 								{toggleOn ? t("palette.on") : t("palette.off")}
 							</span>
 						)}
-						{item.shortcut && <Kbd>{item.shortcut}</Kbd>}
+						{item.shortcut && <Kbd>{formatShortcutDisplay(platformChord(item.shortcut))}</Kbd>}
 					</span>
 					<span className="block truncate text-omp-xs text-(--omp-muted)">
 						{disabled

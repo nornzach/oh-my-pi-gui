@@ -49,7 +49,13 @@ import {
 	isInternalScheduledPromptMessage,
 	summarizeBotMessagePreview,
 } from "../../shared/bot-message-preview";
-import { defaultChiefInstructions, isLegacyDefaultChiefInstructions } from "../../shared/bot-presets";
+import {
+	defaultChiefInstructions,
+	defaultChiefWelcomeMessage,
+	isDefaultChiefInstructions,
+	isDefaultChiefWelcomeMessage,
+	isLegacyDefaultChiefInstructions,
+} from "../../shared/bot-presets";
 import {
 	type ActivitySourceId,
 	type BotActMode,
@@ -2305,16 +2311,24 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 		return this.syncChiefExecutiveRoutines(botId, effectiveSettings);
 	}
 
-	ensureChiefBot(defaultWorkRoot: string): BotProfile {
+	ensureChiefBot(defaultWorkRoot: string, lang?: string): BotProfile {
 		const existing = this.listBots();
 		const main = existing.find(bot => bot.isMain);
 		if (main) {
 			const patch: UpdateBotInput = {};
-			if (isLegacyDefaultChiefInstructions(main.instructions)) {
+			if (lang && isDefaultChiefInstructions(main.instructions)) {
+				const targetInstructions = defaultChiefInstructions(lang);
+				if (main.instructions.trim() !== targetInstructions.trim()) {
+					patch.instructions = targetInstructions;
+				}
+			} else if (isLegacyDefaultChiefInstructions(main.instructions)) {
 				patch.instructions = defaultChiefInstructions(detectChiefInstructionLang(main.instructions));
 			}
 			if (!main.autonomyTrack) {
 				patch.autonomyTrack = "executive";
+			}
+			if (lang) {
+				this.#syncUntouchedChiefWelcome(main.id, lang);
 			}
 			if (Object.keys(patch).length > 0) {
 				return this.updateBot(main.id, patch) ?? main;
@@ -2322,6 +2336,7 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 			return main;
 		}
 		if (existing.length > 0) return existing[0]!;
+		const effectiveLang = lang ?? "en";
 		const chief = this.createBot({
 			name: "Chief",
 			role: "Chief of Staff",
@@ -2332,18 +2347,50 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 			approvalMode: "executive-auto",
 			autonomyTrack: "executive",
 			pinned: true,
-			instructions: defaultChiefInstructions("zh"),
+			instructions: defaultChiefInstructions(effectiveLang),
 			workDir: path.join(defaultWorkRoot, "chief"),
 		});
 		this.updateBotStatus(chief.id, "ready");
-		this.addMessage(
-			chief.id,
-			"assistant",
-			"你好，我是 **Chief**（个人核心幕僚长）。你可以直接向我下达任务、让我组建专职团队，或者随口告诉我你希望调整的巡检节奏与关注重点 — 先告诉我你想完成什么？",
-			null,
-			{ source: "chat" },
-		);
+		this.addMessage(chief.id, "assistant", defaultChiefWelcomeMessage(effectiveLang, "local"), null, {
+			source: "chat",
+		});
 		return this.getBot(chief.id)!;
+	}
+
+	/**
+	 * Align Chief's untouched default instructions and untouched initial welcome message
+	 * when the user switches the GUI language, without altering customized prompts or conversations.
+	 */
+	syncChiefLanguage(lang: string): { bot?: BotProfile; message?: BotMessage } {
+		const main = this.listBots().find(bot => bot.isMain);
+		if (!main) return {};
+		let updatedBot: BotProfile | undefined;
+		if (isDefaultChiefInstructions(main.instructions)) {
+			const targetInstructions = defaultChiefInstructions(lang);
+			if (main.instructions.trim() !== targetInstructions.trim()) {
+				updatedBot = this.updateBot(main.id, { instructions: targetInstructions }) ?? undefined;
+			}
+		}
+		const updatedMessage = this.#syncUntouchedChiefWelcome(main.id, lang) ?? undefined;
+		return {
+			...(updatedBot ? { bot: updatedBot } : {}),
+			...(updatedMessage ? { message: updatedMessage } : {}),
+		};
+	}
+
+	#syncUntouchedChiefWelcome(botId: string, lang: string): BotMessage | null {
+		const rows = this.#stmt(
+			"SELECT * FROM messages WHERE bot_id = ? AND thread_id IS NULL ORDER BY rowid ASC LIMIT 3",
+		).all(botId) as unknown as MessageRow[];
+		if (rows.length !== 1) return null;
+		const row = rows[0]!;
+		if (row.role !== "assistant" || row.run_id !== null || !isDefaultChiefWelcomeMessage(row.content)) {
+			return null;
+		}
+		const targetContent = defaultChiefWelcomeMessage(lang, "local");
+		if (row.content.trim() === targetContent.trim()) return null;
+		this.#stmt("UPDATE messages SET content = ? WHERE id = ?").run(targetContent, row.id);
+		return messageFromRow({ ...row, content: targetContent });
 	}
 
 	listBots(): BotProfile[] {

@@ -1,4 +1,5 @@
 import { AlertTriangle, ArrowUpCircle, LoaderCircle, Wifi, WifiOff, X } from "lucide-react";
+import { useEffect, useState } from "react";
 import { findMatchingSavedRemoteHost } from "../../../shared/bot-host-url";
 import type { BotComputer, BotHostSafeModeInfo, BotProfile } from "../../../shared/bot-protocol";
 import { describeError } from "../../lib/errors";
@@ -142,6 +143,8 @@ export function BotConnectionBadge() {
 	);
 }
 
+const RECONNECT_BANNER_GRACE_MS = 5_000;
+
 export function BotConnectionBanner({ onOpenSettings }: { onOpenSettings?: () => void }) {
 	const t = useT();
 	const hostMode = useBotHostStore(state => state.hostMode);
@@ -150,6 +153,8 @@ export function BotConnectionBanner({ onOpenSettings }: { onOpenSettings?: () =>
 	const connected = useBotHostStore(state => state.connected);
 	const connecting = useBotHostStore(state => state.connecting);
 	const connectionState = useBotHostStore(state => state.connectionState);
+	const reconnectingSince = useBotHostStore(state => state.reconnectingSince);
+	const hostBootstrapLoaded = useBotHostStore(state => state.hostBootstrapLoaded);
 	const error = useBotHostStore(state => state.error);
 	const hostSafeMode = useBotHostStore(state => state.hostSafeMode);
 	const reconnectNow = useBotHostStore(state => state.reconnectNow);
@@ -157,7 +162,21 @@ export function BotConnectionBanner({ onOpenSettings }: { onOpenSettings?: () =>
 	const clearError = useBotHostStore(state => state.clearError);
 	const isConnecting = connecting || connectionState === "connecting";
 	const reconnecting = connectionState === "reconnecting";
+	const inSilentReconnectGrace =
+		reconnecting &&
+		hostBootstrapLoaded &&
+		!error &&
+		reconnectingSince !== null &&
+		Date.now() - reconnectingSince < RECONNECT_BANNER_GRACE_MS;
+	const [, setGraceTick] = useState(0);
+	useEffect(() => {
+		if (!inSilentReconnectGrace || reconnectingSince === null) return;
+		const remaining = Math.max(50, RECONNECT_BANNER_GRACE_MS - (Date.now() - reconnectingSince));
+		const timer = setTimeout(() => setGraceTick(n => n + 1), remaining);
+		return () => clearTimeout(timer);
+	}, [inSilentReconnectGrace, reconnectingSince]);
 	if (hostSafeMode?.active) return null;
+	if (inSilentReconnectGrace) return null;
 	if (connected && !isConnecting && !reconnecting && !error) return null;
 	const canRetryConnection = hostMode === "local" || connection !== null;
 	const localLabel = localHostProfile.name.trim() || t("bots.mode.local");

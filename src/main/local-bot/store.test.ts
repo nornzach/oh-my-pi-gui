@@ -41,6 +41,42 @@ describe("LocalBotStore", () => {
 		expect(store.listBots()).toHaveLength(1);
 	});
 
+	it("aligns Chief instructions and welcome message to the GUI language without touching customized bots (#159)", () => {
+		const workRoot = path.join(os.tmpdir(), "omp-local-bot-lang-test");
+
+		// 1. English UI bootstraps English Chief instructions and English welcome message.
+		const enStore = createMemoryStore();
+		const enChief = enStore.ensureChiefBot(workRoot, "en");
+		expect(enChief.instructions).toContain("## Role (Personal Chief of Staff)");
+		expect(enChief.instructions).not.toContain("你是用户的");
+		const enMsgs = enStore.listMessages(enChief.id);
+		expect(enMsgs).toHaveLength(1);
+		expect(enMsgs[0]?.content).toContain("Hi, I'm **Chief**");
+
+		// 2. Existing untouched Chinese Chief (upgrading from <=v1.13.2) auto-aligns when opened in English UI
+		//    and switches cleanly back and forth via syncChiefLanguage().
+		const legacyStore = createMemoryStore();
+		const zhChief = legacyStore.ensureChiefBot(workRoot, "zh");
+		expect(zhChief.instructions).toContain("你是用户的");
+		expect(legacyStore.listMessages(zhChief.id)[0]?.content).toContain("你好，我是 **Chief**");
+
+		const upgradedToEn = legacyStore.ensureChiefBot(workRoot, "en");
+		expect(upgradedToEn.instructions).toContain("## Role (Personal Chief of Staff)");
+		expect(legacyStore.listMessages(zhChief.id)[0]?.content).toContain("Hi, I'm **Chief**");
+
+		const switchedToKo = legacyStore.syncChiefLanguage("ko");
+		expect(switchedToKo.message?.content).toContain("안녕하세요");
+
+		// 3. Customized instructions or active conversations are NEVER overwritten on language change.
+		legacyStore.updateBot(zhChief.id, { instructions: "Custom English instructions only" });
+		legacyStore.addMessage(zhChief.id, "user", "Let's start working", null, { source: "chat" });
+		const afterCustom = legacyStore.syncChiefLanguage("zh");
+		expect(afterCustom.bot).toBeUndefined();
+		expect(afterCustom.message).toBeUndefined();
+		expect(legacyStore.getBot(zhChief.id)?.instructions).toBe("Custom English instructions only");
+		expect(legacyStore.listMessages(zhChief.id)[0]?.content).toContain("안녕하세요");
+	});
+
 	it("groups messages by run start time so queued replies follow their turn", async () => {
 		const store = createMemoryStore();
 		const bot = store.createBot({ name: "Worker", avatar: "WK" });
