@@ -1,7 +1,15 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import * as crypto from "node:crypto";
 import { ChannelManager, isWithinQuietHours } from "./manager";
-import { parseTelegramCallbackData, TelegramChannelAdapter, type TelegramUpdate } from "./telegram";
+import {
+	chunkTelegramText,
+	formatHumanRequestCallbackData,
+	isSafeTelegramFilePath,
+	parseTelegramCallbackData,
+	TELEGRAM_BOT_COMMANDS,
+	TelegramChannelAdapter,
+	type TelegramUpdate,
+} from "./telegram";
 import type {
 	ChannelConfig,
 	ChannelManagerPersistedState,
@@ -11,8 +19,14 @@ import type {
 	MessagingChannelAdapter,
 	OutboundApprovalPayload,
 	OutboundBriefingPayload,
+	OutboundHumanRequestPayload,
 } from "./types";
-import { computeFeishuSignature, computeWebhookSignature, WebhookChannelAdapter } from "./webhook";
+import {
+	computeFeishuSignature,
+	computeWebhookSignature,
+	verifyWebhookSignature,
+	WebhookChannelAdapter,
+} from "./webhook";
 
 interface RecordedRequest {
 	url: string;
@@ -465,10 +479,22 @@ describe("WebhookChannelAdapter", () => {
 		);
 		expect((await generic.sendBriefing(makeBriefing())).ok).toBe(true);
 		expect(requests[2].headers["x-custom-header"]).toBe("chief");
-		const expectedSig = `sha256=${crypto.createHmac("sha256", genericSecret).update(requests[2].body).digest("hex")}`;
-		expect(await computeWebhookSignature(requests[2].body, genericSecret)).toBe(expectedSig);
-		expect(requests[2].headers["x-omp-signature"]).toBe(expectedSig);
-		expect(requests[2].headers["x-omp-timestamp"]).toBe(String(Math.floor(fixedNow.getTime() / 1000)));
+		const expectedTimestamp = String(Math.floor(fixedNow.getTime() / 1000));
+		const expectedBoundSig = `sha256=${crypto.createHmac("sha256", genericSecret).update(`${expectedTimestamp}.${requests[2].body}`).digest("hex")}`;
+		const expectedLegacySig = `sha256=${crypto.createHmac("sha256", genericSecret).update(requests[2].body).digest("hex")}`;
+		expect(await computeWebhookSignature(requests[2].body, genericSecret, expectedTimestamp)).toBe(expectedBoundSig);
+		expect(await computeWebhookSignature(requests[2].body, genericSecret)).toBe(expectedLegacySig);
+		expect(requests[2].headers["x-omp-signature"]).toBe(expectedBoundSig);
+		expect(requests[2].headers["x-omp-signature-256"]).toBe(expectedBoundSig);
+		expect(requests[2].headers["x-omp-timestamp"]).toBe(expectedTimestamp);
+		expect(requests[2].headers["x-webhook-timestamp"]).toBe(expectedTimestamp);
+		expect(await verifyWebhookSignature(requests[2].body, genericSecret, expectedBoundSig, expectedTimestamp)).toBe(
+			true,
+		);
+		expect(await verifyWebhookSignature(requests[2].body, genericSecret, expectedLegacySig, expectedTimestamp)).toBe(
+			true,
+		);
+		expect(await verifyWebhookSignature(requests[2].body, genericSecret, expectedBoundSig, "1")).toBe(false);
 	});
 
 	test("returns clean error results without throwing on HTTP errors or network failures", async () => {
@@ -1936,5 +1962,695 @@ describe("TelegramChannelAdapter non-blocking dispatch & immediate offset persis
 		await stopPromise;
 
 		expect(handledTexts).toEqual(["msg-1"]);
+	});
+
+	test("truncates plain text before HTML escaping, falls back to plain text on Telegram 400 parse errors, and chunks long sendText (P1-37)", async () => {
+		const { fetchImpl, requests } = createMockFetch(req => {
+			if (req.url.endsWith("/sendMessage")) {
+				if (req.json.parse_mode === "HTML" && String(req.json.text).includes("FORCE_PARSE_ERROR")) {
+					return new Response(
+						JSON.stringify({
+							ok: false,
+							error_code: 400,
+							description:
+								"Bad Request: can't parse entities: Can't find end of the entity starting at byte offset 42",
+						}),
+						{ status: 400 },
+					);
+				}
+				return new Response(JSON.stringify({ ok: true, result: { message_id: 100 } }), { status: 200 });
+			}
+			return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+		});
+
+		const adapter = new TelegramChannelAdapter(
+			{
+				id: "tg-html",
+				name: "TG HTML",
+				kind: "telegram",
+				enabled: true,
+				botToken: "777:TOK",
+				allowedChatIds: ["10001"],
+			},
+			{ fetchImpl },
+		);
+
+		// 1) Heavy HTML special characters (<>&) in briefing body never exceed Telegram limit or leave unclosed tags/entities.
+		const heavyBriefing = makeBriefing({
+			title: `<script>&"title"`.repeat(20),
+			summary: `a < b && c > d `.repeat(150),
+			bodyMd: `<code>&<></code> `.repeat(600),
+		});
+		const bfRes = await adapter.sendBriefing(heavyBriefing);
+		expect(bfRes.ok).toBe(true);
+		const sentHtml = String(requests[0]?.json.text ?? "");
+		expect(sentHtml.length).toBeLessThanOrEqual(3_900);
+		// Every opened <b> or <code> tag must have a matching close tag, and no broken entity tail like `&am…`.
+		expect((sentHtml.match(/<b>/g) ?? []).length).toBe((sentHtml.match(/<\/b>/g) ?? []).length);
+		expect((sentHtml.match(/<code>/g) ?? []).length).toBe((sentHtml.match(/<\/code>/g) ?? []).length);
+		expect(sentHtml).not.toMatch(/&(?!(?:amp|lt|gt|quot);)/);
+
+		// 2) Telegram HTTP 400 "can't parse entities" automatically retries without parse_mode using plain fallback.
+		requests.length = 0;
+		const fallbackRes = await adapter.sendBriefing(
+			makeBriefing({ title: "FORCE_PARSE_ERROR briefing", summary: "Summary <ok>" }),
+		);
+		expect(fallbackRes.ok).toBe(true);
+		expect(requests).toHaveLength(2);
+		expect(requests[0]?.json.parse_mode).toBe("HTML");
+		expect(requests[1]?.json.parse_mode).toBeUndefined();
+		expect(String(requests[1]?.json.text)).toContain("FORCE_PARSE_ERROR briefing");
+
+		// 3) Long sendText (>3,900 chars) chunks cleanly on newline/word boundaries across multiple sendMessage calls.
+		const longParaA = `${"Paragraph A word ".repeat(150)}\n\n`;
+		const longParaB = `${"Paragraph B word ".repeat(150)}\n`;
+		const longParaC = "Paragraph C tail.";
+		const fullText = longParaA + longParaB + longParaC;
+		const chunks = chunkTelegramText(fullText, 3_900);
+		expect(chunks.length).toBeGreaterThanOrEqual(2);
+		expect(chunks.every(chunk => chunk.length <= 3_900)).toBe(true);
+		expect(chunks.join("\n")).toContain("Paragraph C tail.");
+
+		requests.length = 0;
+		const textRes = await adapter.sendText(fullText);
+		expect(textRes.ok).toBe(true);
+		expect(requests).toHaveLength(chunks.length);
+		for (const req of requests) {
+			expect(String(req.json.text).length).toBeLessThanOrEqual(3_900);
+		}
+	});
+
+	test("Telegram testConnection validates real test message delivery to allowedChatIds (F-22)", async () => {
+		// 1) Configured allowedChatIds -> getMe + real sendMessage delivery succeeds.
+		const okMock = createMockFetch(req => {
+			if (req.url.endsWith("/getMe")) {
+				return new Response(
+					JSON.stringify({ ok: true, result: { id: 1, username: "omp_live_bot", first_name: "OMP" } }),
+					{ status: 200 },
+				);
+			}
+			if (req.url.endsWith("/sendMessage")) {
+				return new Response(JSON.stringify({ ok: true, result: { message_id: 55 } }), { status: 200 });
+			}
+			return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+		});
+		const okAdapter = new TelegramChannelAdapter(
+			{
+				id: "tg-test-ok",
+				name: "TG OK",
+				kind: "telegram",
+				enabled: true,
+				botToken: "888:TOK",
+				allowedChatIds: ["10001", "20002"],
+			},
+			{ fetchImpl: okMock.fetchImpl },
+		);
+		const okRes = await okAdapter.testConnection();
+		expect(okRes.ok).toBe(true);
+		expect(okRes.message).toContain("@omp_live_bot");
+		expect(okRes.message).toContain("2 chat(s)");
+		expect(typeof okRes.latencyMs).toBe("number");
+		expect(okMock.requests.filter(r => r.url.endsWith("/sendMessage")).map(r => r.json.chat_id)).toEqual([
+			"10001",
+			"20002",
+		]);
+
+		// 2) Bad chatId fails sendMessage -> testConnection reports ok:false with delivery failure detail.
+		const badChatMock = createMockFetch(req => {
+			if (req.url.endsWith("/getMe")) {
+				return new Response(
+					JSON.stringify({ ok: true, result: { id: 1, username: "omp_live_bot", first_name: "OMP" } }),
+					{ status: 200 },
+				);
+			}
+			return new Response(
+				JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: chat not found" }),
+				{ status: 400 },
+			);
+		});
+		const badChatAdapter = new TelegramChannelAdapter(
+			{
+				id: "tg-test-bad",
+				name: "TG Bad Chat",
+				kind: "telegram",
+				enabled: true,
+				botToken: "888:TOK",
+				allowedChatIds: ["999999"],
+			},
+			{ fetchImpl: badChatMock.fetchImpl },
+		);
+		const badRes = await badChatAdapter.testConnection();
+		expect(badRes.ok).toBe(false);
+		expect(badRes.message).toContain("chat not found");
+
+		// 3) Empty allowedChatIds -> getMe passes and message clarifies delivery not tested.
+		const emptyAdapter = new TelegramChannelAdapter(
+			{
+				id: "tg-test-empty",
+				name: "TG Empty",
+				kind: "telegram",
+				enabled: true,
+				botToken: "888:TOK",
+				allowedChatIds: [],
+			},
+			{ fetchImpl: okMock.fetchImpl },
+		);
+		const emptyRes = await emptyAdapter.testConnection();
+		expect(emptyRes.ok).toBe(true);
+		expect(emptyRes.message).toContain("delivery not tested");
+	});
+
+	test("ChannelManager serializes configure/dispose, drops permanent 4xx in flushQueuedBriefings, caps retries, and re-looks up live entries (P1-38)", async () => {
+		// 1) Concurrent configure() + dispose() serialize cleanly so no orphan adapter stays running after dispose.
+		const activeAdapters = new Set<string>();
+		const startGate = Promise.withResolvers<void>();
+		const firstStartEntered = Promise.withResolvers<void>();
+		const manager1 = new ChannelManager({
+			adapterFactory: (config): MessagingChannelAdapter => ({
+				id: config.id,
+				kind: config.kind,
+				start: async () => {
+					activeAdapters.add(config.name);
+					if (config.name === "v1") {
+						firstStartEntered.resolve();
+						await startGate.promise;
+					}
+				},
+				stop: async () => {
+					activeAdapters.delete(config.name);
+				},
+				sendBriefing: async () => ({ ok: true, channelId: config.id, kind: config.kind }),
+				sendApproval: async () => ({ ok: true, channelId: config.id, kind: config.kind }),
+				sendText: async () => ({ ok: true, channelId: config.id, kind: config.kind }),
+				testConnection: async () => ({ ok: true, message: "ok" }),
+			}),
+		});
+		const cfg1 = manager1.configure([
+			{ id: "ch-race", name: "v1", kind: "webhook", enabled: true, webhookUrl: "https://a.local" },
+		]);
+		await firstStartEntered.promise;
+		const cfg2 = manager1.configure([
+			{ id: "ch-race", name: "v2", kind: "webhook", enabled: true, webhookUrl: "https://b.local" },
+		]);
+		const disp = manager1.dispose();
+		startGate.resolve();
+		await Promise.all([cfg1, cfg2, disp]);
+		expect(activeAdapters.size).toBe(0);
+		expect(manager1.status()).toEqual([]);
+
+		// 2) Permanent 4xx dropped immediately; transient 5xx capped at 5 attempts; reconfigured channel does not re-queue into stale entry.
+		let currentTime = new Date("2026-12-27T15:30:00.000Z"); // 23:30 Asia/Shanghai (quiet hours)
+		let mode: "400" | "500" = "400";
+		const manager2 = new ChannelManager({
+			now: () => currentTime,
+			adapterFactory: (config): MessagingChannelAdapter => ({
+				id: config.id,
+				kind: config.kind,
+				start: async () => {},
+				stop: async () => {},
+				sendBriefing: async () => ({
+					ok: false,
+					channelId: config.id,
+					kind: config.kind,
+					statusCode: mode === "400" ? 400 : 500,
+					error: mode === "400" ? "Bad Request" : "Internal Server Error",
+				}),
+				sendApproval: async () => ({ ok: true, channelId: config.id, kind: config.kind }),
+				sendText: async () => ({ ok: true, channelId: config.id, kind: config.kind }),
+				testConnection: async () => ({ ok: true, message: "ok" }),
+			}),
+		});
+		cleanups.push(() => manager2.dispose());
+
+		await manager2.configure([
+			{
+				id: "ch-flush",
+				name: "Flush Hook",
+				kind: "webhook",
+				enabled: true,
+				webhookUrl: "https://hooks.example.com/flush",
+				quietHours: { start: "23:00", end: "08:00", timeZone: "Asia/Shanghai" },
+			},
+		]);
+
+		// Permanent 400 failure dropped on first flush attempt.
+		await manager2.dispatchBriefing(makeBriefing({ briefingId: "bf-perm-400", tier: "proactive" }));
+		expect(manager2.status()[0]?.queuedBriefings).toBe(1);
+		currentTime = new Date("2026-12-28T00:30:00.000Z"); // 08:30 Asia/Shanghai
+		await manager2.flushQueuedBriefings();
+		expect(manager2.status()[0]?.queuedBriefings).toBe(0);
+
+		// Transient 500 failure retries up to 5 times, then drops so the queue cannot grow forever.
+		currentTime = new Date("2026-12-27T15:30:00.000Z");
+		mode = "500";
+		await manager2.dispatchBriefing(makeBriefing({ briefingId: "bf-transient-500", tier: "proactive" }));
+		currentTime = new Date("2026-12-28T00:30:00.000Z");
+		for (let i = 1; i <= 4; i += 1) {
+			await manager2.flushQueuedBriefings();
+			expect(manager2.status()[0]?.queuedBriefings).toBe(1);
+		}
+		await manager2.flushQueuedBriefings();
+		expect(manager2.status()[0]?.queuedBriefings).toBe(0);
+
+		// Removing a channel mid-flush ensures failed items are not re-queued into an orphaned entry.
+		const midFlushEntered = Promise.withResolvers<void>();
+		const midFlushRelease = Promise.withResolvers<void>();
+		let currentTime3 = new Date("2026-12-27T15:30:00.000Z");
+		const manager3 = new ChannelManager({
+			now: () => currentTime3,
+			adapterFactory: (config): MessagingChannelAdapter => ({
+				id: config.id,
+				kind: config.kind,
+				start: async () => {},
+				stop: async () => {},
+				sendBriefing: async () => {
+					midFlushEntered.resolve();
+					await midFlushRelease.promise;
+					return { ok: false, channelId: config.id, kind: config.kind, statusCode: 503, error: "Down" };
+				},
+				sendApproval: async () => ({ ok: true, channelId: config.id, kind: config.kind }),
+				sendText: async () => ({ ok: true, channelId: config.id, kind: config.kind }),
+				testConnection: async () => ({ ok: true, message: "ok" }),
+			}),
+		});
+		cleanups.push(() => manager3.dispose());
+		await manager3.configure([
+			{
+				id: "ch-vanish",
+				name: "Vanish",
+				kind: "webhook",
+				enabled: true,
+				webhookUrl: "https://hooks.example.com/vanish",
+				quietHours: { start: "23:00", end: "08:00", timeZone: "Asia/Shanghai" },
+			},
+		]);
+		await manager3.dispatchBriefing(makeBriefing({ briefingId: "bf-vanish", tier: "proactive" }));
+		currentTime3 = new Date("2026-12-28T00:30:00.000Z");
+		const flushPromise = manager3.flushQueuedBriefings();
+		await midFlushEntered.promise;
+		await manager3.configure([]);
+		midFlushRelease.resolve();
+		await flushPromise;
+		expect(manager3.status()).toEqual([]);
+	});
+
+	test("ChannelManager timeout aborts AbortSignal passed to Telegram and Webhook adapters to prevent duplicate delivery (P1-39)", async () => {
+		let webhookAttempts = 0;
+		const webhookSignals: AbortSignal[] = [];
+		const webhookFetch: FetchLike = async (_input, init) => {
+			webhookAttempts += 1;
+			if (init?.signal) webhookSignals.push(init.signal);
+			return new Response("gateway error", { status: 502 });
+		};
+
+		const managerWh = new ChannelManager({
+			sendTimeoutMs: 40,
+			adapterFactory: config =>
+				new WebhookChannelAdapter(config as Extract<ChannelConfig, { webhookUrl: string }>, {
+					fetchImpl: webhookFetch,
+					maxRetries: 3,
+					retryBaseDelayMs: 5_000,
+				}),
+		});
+		cleanups.push(() => managerWh.dispose());
+		await managerWh.configure([
+			{
+				id: "wh-abort",
+				name: "Abort Hook",
+				kind: "webhook",
+				enabled: true,
+				webhookUrl: "https://hooks.example.com/abort",
+			},
+		]);
+		const whRes = await managerWh.dispatchBriefing(makeBriefing({ briefingId: "bf-abort-wh" }));
+		expect(whRes[0]?.ok).toBe(false);
+		expect(whRes[0]?.error).toContain("timed out");
+		await Bun.sleep(60);
+		expect(webhookAttempts).toBe(1);
+		expect(webhookSignals[0]?.aborted).toBe(true);
+
+		let tgAttempts = 0;
+		const tgSignals: AbortSignal[] = [];
+		const tgFetch: FetchLike = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.endsWith("/sendMessage")) {
+				tgAttempts += 1;
+				if (init?.signal) tgSignals.push(init.signal);
+				return new Response(
+					JSON.stringify({
+						ok: false,
+						error_code: 429,
+						description: "Too Many Requests",
+						parameters: { retry_after: 5 },
+					}),
+					{ status: 429 },
+				);
+			}
+			return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
+		};
+		const managerTg = new ChannelManager({
+			sendTimeoutMs: 40,
+			adapterFactory: config =>
+				new TelegramChannelAdapter(config as Extract<ChannelConfig, { kind: "telegram" }>, {
+					fetchImpl: tgFetch,
+					maxRateLimitRetries: 3,
+				}),
+		});
+		cleanups.push(() => managerTg.dispose());
+		await managerTg.configure([
+			{
+				id: "tg-abort",
+				name: "Abort TG",
+				kind: "telegram",
+				enabled: true,
+				botToken: "555:TOK",
+				allowedChatIds: ["10001"],
+			},
+		]);
+		const tgRes = await managerTg.dispatchBriefing(makeBriefing({ briefingId: "bf-abort-tg" }));
+		expect(tgRes[0]?.ok).toBe(false);
+		expect(tgRes[0]?.error).toContain("timed out");
+		await Bun.sleep(60);
+		expect(tgAttempts).toBe(1);
+		expect(tgSignals[0]?.aborted).toBe(true);
+	});
+});
+
+describe("Wave-3 External Channels: Telegram F-22 & Webhook/ChannelManager F-23", () => {
+	test("Telegram registers setMyCommands, handles safe media download + oversize notice, and 64-byte-safe human_request callbacks (F-22)", async () => {
+		const inboundMessages: InboundChannelMessage[] = [];
+		const inboundActions: InboundChannelAction[] = [];
+		const photoReceived = Promise.withResolvers<void>();
+		const hrActionReceived = Promise.withResolvers<void>();
+		let pollRound = 0;
+		let hrShortCallbackData = "";
+
+		const smallPngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		const { fetchImpl, requests } = createMockFetch(req => {
+			if (req.url.endsWith("/setMyCommands")) {
+				return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+			}
+			if (req.url.endsWith("/sendMessage")) {
+				return new Response(JSON.stringify({ ok: true, result: { message_id: 77 } }), { status: 200 });
+			}
+			if (req.url.endsWith("/getFile")) {
+				const fileId = String(req.json.file_id ?? "");
+				if (fileId === "photo-ok") {
+					return new Response(
+						JSON.stringify({
+							ok: true,
+							result: { file_id: "photo-ok", file_path: "photos/pic_1.png", file_size: 8 },
+						}),
+						{ status: 200 },
+					);
+				}
+				return new Response(JSON.stringify({ ok: false, description: "not found" }), { status: 404 });
+			}
+			if (req.url.includes("/file/bot555:TOK/photos/pic_1.png")) {
+				return new Response(smallPngBytes, { status: 200, headers: { "content-type": "image/png" } });
+			}
+			if (req.url.endsWith("/answerCallbackQuery") || req.url.endsWith("/editMessageReplyMarkup")) {
+				return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+			}
+			if (req.url.endsWith("/getUpdates")) {
+				pollRound += 1;
+				if (pollRound === 1) {
+					const updates: TelegramUpdate[] = [
+						{
+							update_id: 901,
+							message: {
+								message_id: 10,
+								from: { id: 42, username: "alice" },
+								chat: { id: 10001 },
+								caption: "Check this screenshot",
+								photo: [{ file_id: "photo-ok", file_size: 8 }],
+							},
+						},
+						{
+							update_id: 902,
+							message: {
+								message_id: 11,
+								from: { id: 42, username: "alice" },
+								chat: { id: 10001 },
+								document: {
+									file_id: "doc-too-big",
+									file_name: "huge.zip",
+									mime_type: "application/zip",
+									file_size: 15 * 1024 * 1024,
+								},
+							},
+						},
+						{
+							update_id: 903,
+							callback_query: {
+								id: "cb-hr-1",
+								from: { id: 42, username: "alice" },
+								data: hrShortCallbackData,
+								message: { message_id: 77, chat: { id: 10001 } },
+							},
+						},
+					];
+					return new Response(JSON.stringify({ ok: true, result: updates }), { status: 200 });
+				}
+				return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
+			}
+			return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+		});
+
+		// Validate file_path traversal safety helper
+		expect(isSafeTelegramFilePath("photos/pic_1.png")).toBe(true);
+		expect(isSafeTelegramFilePath("../etc/passwd")).toBe(false);
+		expect(isSafeTelegramFilePath("https://evil.example/a")).toBe(false);
+		expect(isSafeTelegramFilePath("/abs/path")).toBe(false);
+
+		const adapter = new TelegramChannelAdapter(
+			{
+				id: "tg-f22",
+				name: "Telegram F22",
+				kind: "telegram",
+				enabled: true,
+				botToken: "555:TOK",
+				allowedChatIds: ["10001"],
+			},
+			{
+				fetchImpl,
+				maxMediaBytes: 10 * 1024 * 1024,
+				callbacks: {
+					onMessage: msg => {
+						inboundMessages.push(msg);
+						if (msg.attachments && msg.attachments.length > 0) {
+							photoReceived.resolve();
+						}
+					},
+					onAction: action => {
+						inboundActions.push(action);
+						hrActionReceived.resolve();
+						return { ok: true, message: "Marked done" };
+					},
+				},
+			},
+		);
+		cleanups.push(() => adapter.stop());
+
+		// Send human_request first so the shortKey map is populated with a long UUID requestId
+		const longReqId = "human-request-01234567-89ab-4cde-8f01-23456789abcd-very-long-id";
+		const hrSend = await adapter.sendHumanRequest({
+			requestId: longReqId,
+			botId: "bot-1",
+			botName: "Chief",
+			title: "Approve DNS Cutover",
+			prompt: "Please confirm the DNS TTL has propagated before we switch.",
+			url: "https://host.example/hr/1",
+		});
+		expect(hrSend.ok).toBe(true);
+		const hrReq = requests.find(r => r.url.endsWith("/sendMessage"));
+		const markup = hrReq?.json.reply_markup as { inline_keyboard: Array<Array<{ callback_data: string }>> };
+		const doneBtnData = markup.inline_keyboard[0]?.[0]?.callback_data ?? "";
+		expect(doneBtnData.startsWith("hr:")).toBe(true);
+		expect(Buffer.byteLength(doneBtnData, "utf8")).toBeLessThanOrEqual(64);
+		expect(formatHumanRequestCallbackData("abcd1234ef", "done").length).toBeLessThanOrEqual(24);
+		hrShortCallbackData = doneBtnData;
+
+		await adapter.start();
+		await photoReceived.promise;
+		await hrActionReceived.promise;
+		await Bun.sleep(20);
+		await adapter.stop();
+
+		// setMyCommands was registered on start()
+		const cmdReq = requests.find(r => r.url.endsWith("/setMyCommands"));
+		expect(cmdReq).toBeDefined();
+		expect((cmdReq?.json.commands as unknown[] | undefined)?.length).toBe(TELEGRAM_BOT_COMMANDS.length);
+
+		// Photo was downloaded cleanly into InboundChannelAttachment
+		const photoMsg = inboundMessages.find(m => (m.attachments?.length ?? 0) > 0);
+		expect(photoMsg?.text).toBe("Check this screenshot");
+		expect(photoMsg?.attachments?.[0]?.kind).toBe("image");
+		expect(photoMsg?.attachments?.[0]?.size).toBe(smallPngBytes.byteLength);
+
+		// Oversized 15 MiB document never called getFile for doc-too-big and sent a proactive notice
+		expect(requests.some(r => r.url.endsWith("/getFile") && r.json.file_id === "doc-too-big")).toBe(false);
+		expect(
+			requests.some(
+				r =>
+					r.url.endsWith("/sendMessage") &&
+					typeof r.json.text === "string" &&
+					r.json.text.includes("too large") &&
+					r.json.text.includes("huge.zip"),
+			),
+		).toBe(true);
+
+		// human_request callback resolved full long UUID and cleared inline keyboard markup
+		expect(inboundActions).toHaveLength(1);
+		expect(inboundActions[0]?.action).toBe("human_request_done");
+		expect(inboundActions[0]?.targetId).toBe(longReqId);
+		expect(requests.some(r => r.url.endsWith("/editMessageReplyMarkup") && r.json.message_id === 77)).toBe(true);
+	});
+
+	test("Webhook sendHumanRequest formats all 4 providers and ChannelManager enforces routing filters & 50-entry deliveryHistory ring buffer (F-23)", async () => {
+		const { fetchImpl, requests } = createMockFetch(
+			() => new Response(JSON.stringify({ code: 0, ok: true }), { status: 200 }),
+		);
+		const hrPayload: OutboundHumanRequestPayload = {
+			requestId: "hr-42",
+			botId: "bot-ops",
+			botName: "Ops Bot",
+			groupId: "grp-inc",
+			title: "Manual DB Vacuum",
+			prompt: "Confirm maintenance window is open.",
+			url: "https://console.example/hr/42",
+		};
+
+		// 1) All 4 webhook providers format sendHumanRequest with deep-link URL
+		for (const kind of ["feishu", "discord", "slack", "webhook"] as const) {
+			requests.length = 0;
+			const adapter = new WebhookChannelAdapter(
+				{
+					id: `wh-${kind}`,
+					name: `Hook ${kind}`,
+					kind,
+					enabled: true,
+					webhookUrl: `https://hooks.example.com/${kind}`,
+				},
+				{ fetchImpl },
+			);
+			const res = await adapter.sendHumanRequest(hrPayload);
+			expect(res.ok).toBe(true);
+			expect(requests).toHaveLength(1);
+			expect(requests[0]?.body).toContain("Manual DB Vacuum");
+			expect(requests[0]?.body).toContain("https://console.example/hr/42");
+		}
+
+		// 2) ChannelManager routing filters (botIds, groupIds, eventTypes, minTier) + deliveryHistory ring buffer capped at 50
+		requests.length = 0;
+		const manager = new ChannelManager({ fetchImpl, dedupWindowMs: 0 });
+		cleanups.push(() => manager.dispose());
+
+		await manager.configure([
+			{
+				id: "ch-ops-urgent",
+				name: "Ops Urgent",
+				kind: "webhook",
+				enabled: true,
+				webhookUrl: "https://hooks.example.com/ops",
+				botIds: ["bot-ops"],
+				groupIds: ["grp-inc"],
+				eventTypes: ["briefing", "human_request"],
+				minTier: "urgent",
+			},
+			{
+				id: "ch-all",
+				name: "All Events",
+				kind: "webhook",
+				enabled: true,
+				webhookUrl: "https://hooks.example.com/all",
+			},
+		]);
+
+		// Digest briefing from bot-ops is filtered out on ch-ops-urgent (below minTier: urgent)
+		const digestRes = await manager.dispatchBriefing(
+			makeBriefing({ briefingId: "bf-1", botId: "bot-ops", groupId: "grp-inc", tier: "digest" }),
+		);
+		expect(digestRes.map(r => r.channelId)).toEqual(["ch-all"]);
+
+		// Approval from bot-ops is filtered out on ch-ops-urgent (eventTypes excludes approval)
+		const approvalRes = await manager.dispatchApproval(
+			makeApproval({ approvalId: "ap-1", botId: "bot-ops", groupId: "grp-inc" }),
+		);
+		expect(approvalRes.map(r => r.channelId)).toEqual(["ch-all"]);
+
+		// Human request from wrong botId is filtered out on ch-ops-urgent
+		const wrongBotHr = await manager.dispatchHumanRequest({
+			...hrPayload,
+			requestId: "hr-other",
+			botId: "bot-sales",
+		});
+		expect(wrongBotHr.map(r => r.channelId)).toEqual(["ch-all"]);
+
+		// Matching human request delivers to BOTH channels
+		const matchedHr = await manager.dispatchHumanRequest(hrPayload);
+		expect(matchedHr.map(r => r.channelId).sort()).toEqual(["ch-all", "ch-ops-urgent"]);
+
+		// dispatchText still works on ch-ops-urgent even though eventTypes excludes "text"
+		const textRes = await manager.dispatchText("Direct reply", { channelId: "ch-ops-urgent" });
+		expect(textRes).toHaveLength(1);
+		expect(textRes[0]?.ok).toBe(true);
+
+		// Emit 60 urgent briefings to verify deliveryHistory ring buffer caps at 50 entries and records botId/groupId/summary
+		for (let i = 0; i < 60; i += 1) {
+			await manager.dispatchBriefing(
+				makeBriefing({
+					briefingId: `bf-ring-${i}`,
+					botId: "bot-ops",
+					groupId: "grp-inc",
+					tier: "urgent",
+					title: `Alert #${i}`,
+				}),
+				{ channelId: "ch-ops-urgent" },
+			);
+		}
+		const opsStatus = manager.status().find(s => s.id === "ch-ops-urgent");
+		expect(opsStatus?.deliveryHistory).toHaveLength(50);
+		expect(opsStatus?.deliveryHistory?.at(-1)?.summary).toBe("Alert #59");
+		expect(opsStatus?.deliveryHistory?.at(-1)?.botId).toBe("bot-ops");
+		expect(opsStatus?.deliveryHistory?.at(-1)?.groupId).toBe("grp-inc");
+		expect(opsStatus?.deliveryHistory?.[0]?.summary).toBe("Alert #10");
+	});
+
+	test("ChannelManager scrubs secrets from deliveryHistory summary/error and status().lastError (RT3-07)", async () => {
+		const leakedKey = "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890";
+		const leakedBearer = "Bearer ghp_1234567890abcdefghijklmnopqrstuvwx";
+		const { fetchImpl } = createMockFetch(
+			() => new Response(`upstream rejected token ${leakedBearer} for key ${leakedKey}`, { status: 400 }),
+		);
+		const manager = new ChannelManager({ fetchImpl, dedupWindowMs: 0 });
+		cleanups.push(() => manager.dispose());
+
+		await manager.configure([
+			{
+				id: "wh-redact",
+				name: "Redact Hook",
+				kind: "webhook",
+				enabled: true,
+				webhookUrl: "https://hooks.example.com/redact",
+			},
+		]);
+
+		await manager.dispatchText(`Deploy failed using ${leakedKey} and ${leakedBearer}`, { channelId: "wh-redact" });
+		const snap = manager.status().find(s => s.id === "wh-redact");
+		expect(snap).toBeDefined();
+		expect(snap?.lastError).toBeDefined();
+		expect(snap?.lastError).not.toContain(leakedKey);
+		expect(snap?.lastError).not.toContain("ghp_1234567890");
+
+		const record = snap?.deliveryHistory?.[0];
+		expect(record).toBeDefined();
+		expect(record?.ok).toBe(false);
+		expect(record?.summary).toBeDefined();
+		expect(record?.summary).not.toContain(leakedKey);
+		expect(record?.summary).not.toContain("ghp_1234567890");
+		expect(record?.error).toBeDefined();
+		expect(record?.error).not.toContain(leakedKey);
+		expect(record?.error).not.toContain("ghp_1234567890");
 	});
 });

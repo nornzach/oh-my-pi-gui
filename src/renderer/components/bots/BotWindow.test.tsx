@@ -1299,23 +1299,26 @@ describe("BotWindow", () => {
 		expect(header?.querySelector('button[aria-label="Computer"]')).toBeNull();
 		expect(header?.querySelector('button[aria-label="Workspace"]')).toBeNull();
 
-		// Opening the drawer on local mode shows Settings, Routines, Activity — and NO Computer/Workspace tab.
+		// Opening the drawer on local mode exposes Settings, Routines, Activity, Autonomy, Memory, Brain, and Workspace (F-01 / F-02 / F-03).
 		await click(header?.querySelector("button[data-bot-drawer-toggle]") ?? null);
 		let drawer = document.querySelector("aside[data-bot-inspector-drawer]");
 		expect(drawer?.querySelector('button[aria-label="Settings"]')).not.toBeNull();
 		expect(drawer?.querySelector('button[aria-label="Routines"]')).not.toBeNull();
 		expect(drawer?.querySelector('button[aria-label="Activity"]')).not.toBeNull();
+		expect(drawer?.querySelector('button[aria-label="Memory"]')).not.toBeNull();
+		expect(drawer?.querySelector('button[aria-label="Brain"]')).not.toBeNull();
+		expect(drawer?.querySelector('button[aria-label="Workspace"]')).not.toBeNull();
 		expect(drawer?.querySelector('button[aria-label="Computer"]')).toBeNull();
-		expect(drawer?.querySelector('button[aria-label="Workspace"]')).toBeNull();
 
-		// Switching to remote Native Host also hides Computer.
+		// Switching to remote Native Host keeps Workspace (non-Docker label) and hides Docker-only "Computer".
 		await act(async () => {
 			useBotHostStore.setState({ hostMode: "remote", hostBackend: "native", hostCapabilities: ["native-host"] });
 		});
 		drawer = document.querySelector("aside[data-bot-inspector-drawer]");
+		expect(drawer?.querySelector('button[aria-label="Workspace"]')).not.toBeNull();
 		expect(drawer?.querySelector('button[aria-label="Computer"]')).toBeNull();
 
-		// Switching to Docker host exposes Computer inside the drawer (never in the main header).
+		// Switching to Docker host labels the tab Computer inside the drawer (never in the main header).
 		await act(async () => {
 			useBotHostStore.setState({ hostMode: "local-docker", hostBackend: "docker", hostCapabilities: [] });
 		});
@@ -1807,25 +1810,25 @@ describe("BotWindow", () => {
 		expect(loadDeferredApprovals).toHaveBeenCalledTimes(1);
 		expect(loadHumanRequests).toHaveBeenCalledTimes(1);
 
-		// Header stays ultra-minimal with a single Settings icon toggle — no segmented Computer/Routines/Activity bar or legacy executive drawers!
+		// Header stays ultra-minimal with a single Settings icon toggle — all inspector tabs live inside the right drawer!
 		expect(document.querySelectorAll("header .omp-segmented button")).toHaveLength(0);
 		expect(document.querySelector("header button[data-bot-drawer-toggle]")).not.toBeNull();
 		expect(button("Pulse Briefings")).toBeNull();
 		expect(button("Needs You")).toBeNull();
-		expect(button("Brain")).toBeNull();
-		expect(button("Memory")).toBeNull();
 		await click(document.querySelector("header button[data-bot-drawer-toggle]"));
 		const drawerTabButtons = [
 			...document.querySelectorAll<HTMLButtonElement>(
 				"aside[data-bot-inspector-drawer] [data-bot-drawer-tabs] button",
 			),
 		];
-		expect(drawerTabButtons).toHaveLength(4);
+		expect(drawerTabButtons).toHaveLength(7);
 		expect(button("Settings")).not.toBeNull();
 		expect(button("Routines")).not.toBeNull();
 		expect(button("Activity")).not.toBeNull();
 		expect(button("Autonomy")).not.toBeNull();
-		expect(button("Workspace")).toBeNull();
+		expect(button("Memory")).not.toBeNull();
+		expect(button("Brain")).not.toBeNull();
+		expect(button("Workspace")).not.toBeNull();
 		expect(button("Computer")).toBeNull();
 
 		// Proactive briefing, pending deferred approval, and pending human request render natively inline inside the chat stream.

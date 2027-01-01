@@ -9,8 +9,10 @@ import {
 	GitBranch,
 	HelpCircle,
 	Loader2,
+	Lock,
 	Network,
 	PanelRightOpen,
+	RotateCcw,
 	ShieldAlert,
 	Square,
 	X,
@@ -19,7 +21,13 @@ import {
 import { type FormEvent, type KeyboardEvent, memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { partitionApprovalOptions } from "../../../shared/approval-prompt";
-import type { BotApproval, BotDelegation, BotDelegationDisplayMode, BotProfile } from "../../../shared/bot-protocol";
+import type {
+	BotApproval,
+	BotDelegation,
+	BotDelegationDisplayMode,
+	BotProfile,
+	BotResourceLockWaitInfo,
+} from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
@@ -71,6 +79,30 @@ function LiveToolBadge({ botId }: { botId: string }) {
 	return (
 		<span className="max-w-[160px] truncate rounded-full bg-(--omp-accent-dim) px-1.5 py-px text-omp-xxs text-(--omp-accent)">
 			{phrase}
+		</span>
+	);
+}
+
+function LiveLockBadge({ botId }: { botId: string }) {
+	const t = useT();
+	const lock = useBotHostStore(s => {
+		const run = s.runs.find(
+			r => r.botId === botId && (r.state === "running" || r.state === "queued") && Boolean(r.waitingOnResource),
+		);
+		return run?.waitingOnResource ?? null;
+	});
+	if (!lock) return null;
+	const label = t(lock.kind === "browser" ? "bots.lock.waitingBrowser" : "bots.lock.waitingWorkspace", {
+		holder: lock.holderBotName,
+	});
+	return (
+		<span
+			data-resource-lock-wait={lock.kind}
+			title={lock.target ? `${label} (${lock.target})` : label}
+			className="inline-flex max-w-[190px] items-center gap-1 truncate rounded-full border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-1.5 py-px text-omp-xxs font-medium text-(--omp-warning)"
+		>
+			<Lock size={9} className="shrink-0" />
+			<span className="truncate">{label}</span>
 		</span>
 	);
 }
@@ -154,6 +186,7 @@ export interface DelegationChainCardProps {
 	onAnswerDelegation?: (workRef: string, answer: string) => void | { ok: boolean; error?: string } | Promise<unknown>;
 	onCancelDelegation?: (workRef: string) => void | Promise<unknown>;
 	onCancelDelegations?: (workRefs: string[]) => void | Promise<unknown>;
+	onRetryDelegation?: (workRef: string) => void | Promise<unknown>;
 	onSelectBot?: (botId: string) => void;
 	onInspectTeammate?: (botId: string) => void;
 }
@@ -367,12 +400,14 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 	onAnswerDelegation,
 	onCancelDelegation,
 	onCancelDelegations,
+	onRetryDelegation,
 	onSelectBot,
 	onInspectTeammate,
 }: DelegationChainCardProps) {
 	const t = useT();
 	const storeCancelDelegation = useBotHostStore(s => s.cancelDelegation);
 	const storeCancelDelegations = useBotHostStore(s => s.cancelDelegations);
+	const storeRetryDelegation = useBotHostStore(s => s.retryDelegation);
 	const liveWorkRefs = useMemo(
 		() => delegations.filter(d => isDelegationLive(d.state)).map(d => d.workRef),
 		[delegations],
@@ -384,6 +419,8 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 	const stoppingAllRef = useRef(false);
 	const [cancellingRefs, setCancellingRefs] = useState<Record<string, boolean>>({});
 	const cancellingRefsRef = useRef<Set<string>>(new Set());
+	const [retryingRefs, setRetryingRefs] = useState<Record<string, boolean>>({});
+	const retryingRefsRef = useRef<Set<string>>(new Set());
 	const mountedRef = useRef(true);
 	const prevAttentionRef = useRef(hasLive || hasWaiting);
 
@@ -441,6 +478,27 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 				cancellingRefsRef.current.delete(workRef);
 				if (mountedRef.current) {
 					setCancellingRefs(prev => {
+						if (!(workRef in prev)) return prev;
+						const next = { ...prev };
+						delete next[workRef];
+						return next;
+					});
+				}
+			});
+	};
+
+	const handleRetryOne = (workRef: string) => {
+		if (retryingRefsRef.current.has(workRef)) return;
+		retryingRefsRef.current.add(workRef);
+		setRetryingRefs(prev => ({ ...prev, [workRef]: true }));
+		const retryFn = onRetryDelegation ?? storeRetryDelegation;
+		void Promise.resolve()
+			.then(() => retryFn(workRef))
+			.catch(() => undefined)
+			.finally(() => {
+				retryingRefsRef.current.delete(workRef);
+				if (mountedRef.current) {
+					setRetryingRefs(prev => {
 						if (!(workRef in prev)) return prev;
 						const next = { ...prev };
 						delete next[workRef];
@@ -595,6 +653,7 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 									</button>
 								)}
 								{delegation.state === "running" && <LiveToolBadge botId={delegation.toBotId} />}
+								{live && <LiveLockBadge botId={delegation.toBotId} />}
 							</div>
 							<div className="flex shrink-0 items-center gap-1.5 text-omp-xxs">
 								{live && (
@@ -608,6 +667,26 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 									>
 										<Square size={8} className="fill-current" />
 										<span>{t("bots.delegation.cancel")}</span>
+									</button>
+								)}
+								{(delegation.state === "failed" || delegation.state === "cancelled") && !isSuperseded && (
+									<button
+										type="button"
+										disabled={Boolean(retryingRefs[delegation.workRef])}
+										data-bot-delegation-retry={delegation.workRef}
+										onClick={() => handleRetryOne(delegation.workRef)}
+										title={t("bots.delegation.retry")}
+										className="inline-flex items-center gap-0.5 rounded-md border border-(--omp-accent)/35 bg-(--omp-accent-dim)/60 px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-accent) transition-colors hover:bg-(--omp-accent-dim) disabled:cursor-not-allowed disabled:opacity-45"
+									>
+										<RotateCcw
+											size={9}
+											className={cx(Boolean(retryingRefs[delegation.workRef]) && "animate-spin")}
+										/>
+										<span>
+											{retryingRefs[delegation.workRef]
+												? t("bots.delegation.retrying")
+												: t("bots.delegation.retry")}
+										</span>
 									</button>
 								)}
 								{isSuperseded && replacement ? (
@@ -768,6 +847,20 @@ export const BotTeamTopologyGraph = memo(function BotTeamTopologyGraph({
 
 	const recentDelegations = useMemo(() => delegations.slice(0, 40), [delegations]);
 	const botsById = useMemo(() => new Map(bots.map(b => [b.id, b])), [bots]);
+	const lockedRuns = useBotHostStore(
+		useShallow(s =>
+			s.runs.filter(r => (r.state === "running" || r.state === "queued") && Boolean(r.waitingOnResource)),
+		),
+	);
+	const lockByBotId = useMemo(() => {
+		const map = new Map<string, BotResourceLockWaitInfo>();
+		for (const run of lockedRuns) {
+			if (run.waitingOnResource && !map.has(run.botId)) {
+				map.set(run.botId, run.waitingOnResource);
+			}
+		}
+		return map;
+	}, [lockedRuns]);
 	const fallbackNameById = useMemo(() => {
 		const map = new Map<string, string>();
 		for (const d of recentDelegations) {
@@ -891,6 +984,21 @@ export const BotTeamTopologyGraph = memo(function BotTeamTopologyGraph({
 
 		return { width, height, pillHalfW, positions, edges, edgeKeySet, liveNodes };
 	}, [recentDelegations, botsById]);
+
+	const lockedGraphBots = useMemo(() => {
+		if (!graph) return [];
+		const items: Array<{ botId: string; botName: string; lock: BotResourceLockWaitInfo }> = [];
+		for (const botId of graph.positions.keys()) {
+			const lock = lockByBotId.get(botId);
+			if (!lock) continue;
+			items.push({
+				botId,
+				botName: botsById.get(botId)?.name ?? fallbackNameById.get(botId) ?? botId,
+				lock,
+			});
+		}
+		return items;
+	}, [graph, lockByBotId, botsById, fallbackNameById]);
 
 	if (!graph) return null;
 
@@ -1052,6 +1160,12 @@ export const BotTeamTopologyGraph = memo(function BotTeamTopologyGraph({
 						const name = bot?.name ?? fallbackNameById.get(id) ?? id;
 						const displayLabel = truncateDisplayWidth(name, 11);
 						const live = graph.liveNodes.has(id);
+						const nodeLock = lockByBotId.get(id) ?? null;
+						const nodeLockLabel = nodeLock
+							? t(nodeLock.kind === "browser" ? "bots.lock.waitingBrowser" : "bots.lock.waitingWorkspace", {
+									holder: nodeLock.holderBotName,
+								})
+							: null;
 						const isSelected = effectiveSelectedBotId === id;
 						return (
 							<g
@@ -1059,7 +1173,8 @@ export const BotTeamTopologyGraph = memo(function BotTeamTopologyGraph({
 								role="button"
 								tabIndex={0}
 								aria-pressed={isSelected}
-								aria-label={name}
+								aria-label={nodeLockLabel ? `${name} · ${nodeLockLabel}` : name}
+								data-topology-node-lock={nodeLock?.kind ?? undefined}
 								transform={`translate(${pos.x}, ${pos.y})`}
 								onClick={() => setSelectedBotId(prev => (prev === id ? null : id))}
 								onDoubleClick={() => {
@@ -1068,7 +1183,7 @@ export const BotTeamTopologyGraph = memo(function BotTeamTopologyGraph({
 								onKeyDown={event => handleNodeKeyDown(event, id)}
 								className="group cursor-pointer focus:outline-none"
 							>
-								<title>{name}</title>
+								<title>{nodeLockLabel ? `${name} · ${nodeLockLabel}` : name}</title>
 								<rect
 									x="-51"
 									y="-17"
@@ -1088,7 +1203,7 @@ export const BotTeamTopologyGraph = memo(function BotTeamTopologyGraph({
 										height="34"
 										rx="17"
 										fill="none"
-										stroke="var(--omp-accent)"
+										stroke={nodeLock ? "var(--omp-warning)" : "var(--omp-accent)"}
 										strokeWidth="1.5"
 										className="omp-bot-svg-halo-live"
 									/>
@@ -1100,8 +1215,14 @@ export const BotTeamTopologyGraph = memo(function BotTeamTopologyGraph({
 									height="28"
 									rx="14"
 									fill="var(--omp-bg-elevated)"
-									stroke={isSelected || live ? "var(--omp-accent)" : "var(--omp-border)"}
-									strokeWidth={isSelected ? 1.8 : 1.1}
+									stroke={
+										nodeLock
+											? "var(--omp-warning)"
+											: isSelected || live
+												? "var(--omp-accent)"
+												: "var(--omp-border)"
+									}
+									strokeWidth={isSelected || nodeLock ? 1.8 : 1.1}
 								/>
 								<circle cx="-34" cy="0" r="5" fill={bot?.avatarColor || "var(--omp-accent)"} />
 								<text
@@ -1114,11 +1235,46 @@ export const BotTeamTopologyGraph = memo(function BotTeamTopologyGraph({
 								>
 									{displayLabel}
 								</text>
+								{nodeLock && (
+									<g transform="translate(42, -11)">
+										<circle r="6" fill="var(--omp-warning)" />
+										<rect x="-2.6" y="-0.6" width="5.2" height="3.8" rx="0.8" fill="var(--omp-bg-primary)" />
+										<path
+											d="M -1.5 -0.6 V -2.1 A 1.5 1.5 0 0 1 1.5 -2.1 V -0.6"
+											fill="none"
+											stroke="var(--omp-bg-primary)"
+											strokeWidth="1.1"
+										/>
+									</g>
+								)}
 							</g>
 						);
 					})}
 				</svg>
 			</div>
+
+			{lockedGraphBots.length > 0 && (
+				<div className="mt-2 flex flex-wrap items-center gap-1.5">
+					{lockedGraphBots.map(({ botId, botName, lock }) => {
+						const label = t(lock.kind === "browser" ? "bots.lock.waitingBrowser" : "bots.lock.waitingWorkspace", {
+							holder: lock.holderBotName,
+						});
+						return (
+							<span
+								key={botId}
+								data-resource-lock-wait={lock.kind}
+								title={lock.target ? `${label} (${lock.target})` : label}
+								className="inline-flex max-w-full items-center gap-1 rounded-full border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-warning)"
+							>
+								<Lock size={10} className="shrink-0" />
+								<span className="truncate">
+									{botName}: {label}
+								</span>
+							</span>
+						);
+					})}
+				</div>
+			)}
 		</div>
 	);
 });

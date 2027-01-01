@@ -1012,4 +1012,649 @@ describe("CompanionBridgeClient Round-2 P1-2 handshake teardown & macOS wake col
 		expect(client.getStatus().connected).toBe(true);
 		expect(sockets).toHaveLength(2);
 	});
+
+	it("P0-10: separates pull/push watermarks, skips watermark advance on !online, preserves desktop push watermark on inbound sync_push, and prevents Step-2 echo", async () => {
+		const hubBrain = createInMemoryBrain();
+		const clientBrain = createInMemoryBrain();
+
+		const hubMemories: Array<{
+			id: string;
+			scope: "user";
+			scopeId: string;
+			kind: "fact";
+			content: string;
+			pinned: boolean;
+			author: string;
+			createdAt: number;
+			updatedAt: number;
+		}> = [
+			{
+				id: "hub-mem-1",
+				scope: "user",
+				scopeId: "default",
+				kind: "fact",
+				content: "Hub memory 1",
+				pinned: false,
+				author: "hub",
+				createdAt: 1000,
+				updatedAt: 2000,
+			},
+		];
+		const clientMemories: Array<{
+			id: string;
+			scope: "user";
+			scopeId: string;
+			kind: "fact";
+			content: string;
+			pinned: boolean;
+			author: string;
+			createdAt: number;
+			updatedAt: number;
+		}> = [
+			{
+				id: "client-mem-1",
+				scope: "user",
+				scopeId: "default",
+				kind: "fact",
+				content: "Client memory 1",
+				pinned: false,
+				author: "client",
+				createdAt: 1000,
+				updatedAt: 1500,
+			},
+		];
+
+		const hubWatermarks = new Map<string, { cursor: string; updatedAt: number }>();
+		const hubStore = {
+			...createMockHubStore(),
+			getWatermark: (k: string) => hubWatermarks.get(k) ?? null,
+			setWatermark: (k: string, cursor: string, updatedAt = Date.now()) => {
+				hubWatermarks.set(k, { cursor, updatedAt });
+			},
+			exportSyncDelta: (sinceIso?: string | number | null) => {
+				const sinceMs = typeof sinceIso === "string" ? Date.parse(sinceIso) || 0 : 0;
+				return {
+					exportedAt: new Date(5000).toISOString(),
+					sinceIso: typeof sinceIso === "string" ? sinceIso : null,
+					memories: hubMemories.filter(m => m.updatedAt > sinceMs),
+					openLoops: [],
+				};
+			},
+			applySyncDelta: (delta: { memories: typeof hubMemories }) => {
+				let inserted = 0;
+				for (const m of delta.memories) {
+					if (!hubMemories.some(existing => existing.id === m.id)) {
+						hubMemories.push(m);
+						inserted += 1;
+					}
+				}
+				return {
+					memoriesInserted: inserted,
+					memoriesUpdated: 0,
+					memoriesSkipped: 0,
+					openLoopsInserted: 0,
+					openLoopsUpdated: 0,
+					openLoopsSkipped: 0,
+				};
+			},
+		} as unknown as BotStore;
+
+		const clientWatermarks = new Map<string, { source: string; cursor: string; updatedAt: number }>();
+		const pushedPayloadsToClient: string[][] = [];
+		const clientStore: CompanionBridgeDeps["store"] = {
+			listOpenLoops: () => [],
+			getWatermark: (source: string) => clientWatermarks.get(source) ?? null,
+			setWatermark: (source: string, cursor: string, updatedAt = Date.now()) => {
+				const record: BotActivityWatermark = { source, cursor, updatedAt };
+				clientWatermarks.set(source, record);
+				return record;
+			},
+			exportSyncDelta: (sinceIso?: string | number | null) => {
+				const sinceMs = typeof sinceIso === "string" ? Date.parse(sinceIso) || 0 : 0;
+				return {
+					exportedAt: new Date(4000).toISOString(),
+					sinceIso: typeof sinceIso === "string" ? sinceIso : null,
+					memories: clientMemories.filter(m => m.updatedAt > sinceMs),
+					openLoops: [],
+				};
+			},
+			applySyncDelta: delta => {
+				pushedPayloadsToClient.push(delta.memories.map(m => m.id));
+				let inserted = 0;
+				for (const m of delta.memories) {
+					if (!clientMemories.some(existing => existing.id === m.id)) {
+						clientMemories.push({
+							id: m.id,
+							scope: "user",
+							scopeId: m.scopeId,
+							kind: "fact",
+							content: m.content,
+							pinned: m.pinned,
+							author: m.author,
+							createdAt: m.createdAt,
+							updatedAt: m.updatedAt,
+						});
+						inserted += 1;
+					}
+				}
+				return {
+					memoriesInserted: inserted,
+					memoriesUpdated: 0,
+					memoriesSkipped: 0,
+					openLoopsInserted: 0,
+					openLoopsUpdated: 0,
+					openLoopsSkipped: 0,
+				};
+			},
+		};
+
+		const hub = new CompanionMeshHub({ store: hubStore, brainFs: hubBrain.brainFs, now: () => new Date(6000) });
+		cleanups.push(() => hub.dispose());
+
+		const client = new CompanionBridgeClient({
+			nodeId: "node-p010",
+			hostname: "p010-mac.local",
+			platform: "darwin",
+			getCapabilities: () => ["local_memory"],
+			activityHub: createMockClientDeps().deps.activityHub,
+			brainFs: clientBrain.brainFs,
+			store: clientStore,
+			invokeLocalBot: async () => ({ runId: "r", botId: "b", botName: "B", reply: "ok" }),
+			webSocketFactory: () => {
+				const serverSock = createFakeHubSocket();
+				const clientSock = createFakeClientSocket({
+					autoOpen: true,
+					onSend: raw => {
+						void hub.handleMessage(serverSock, raw);
+					},
+				});
+				serverSock.send = (data: string) => {
+					serverSock.sent.push(data);
+					clientSock.emitMessage(data);
+				};
+				hub.attachSocket(serverSock);
+				return clientSock;
+			},
+		});
+		cleanups.push(() => client.disconnect());
+
+		expect((await client.connect({ remoteUrl: "https://hub.example", token: "tok" })).ok).toBe(true);
+
+		// 1) Hub bidirectional sync: pulls client-mem-1, pushes ONLY hub-mem-1 (does NOT echo client-mem-1 back!).
+		const report1 = await hub.syncAllOnlineNodes(hubStore, hubBrain.brainFs, { nodeId: "node-p010" });
+		expect(report1.ok).toBe(true);
+		expect(report1.memoriesPulled).toBe(1);
+		expect(report1.memoriesPushed).toBe(1);
+		expect(pushedPayloadsToClient).toEqual([["hub-mem-1"]]);
+		// Separate pull and push watermarks were persisted on Hub.
+		expect(hubWatermarks.has("companion_sync_pull:node-p010")).toBe(true);
+		expect(hubWatermarks.has("companion_sync_push:node-p010")).toBe(true);
+		// Inbound memory.sync_push on desktop MUST NOT overwrite desktop push watermark!
+		expect(clientWatermarks.has("companion_sync")).toBe(false);
+		expect(clientWatermarks.has("companion_sync:push")).toBe(false);
+
+		// 2) Add an older local desktop memory (ts 3000) and call client.syncNow() -> MUST still be pushed because push watermark wasn't clobbered!
+		clientMemories.push({
+			id: "client-mem-2",
+			scope: "user",
+			scopeId: "default",
+			kind: "fact",
+			content: "Unpushed desktop write",
+			pinned: false,
+			author: "client",
+			createdAt: 3000,
+			updatedAt: 3000,
+		});
+		const clientSync = await client.syncNow();
+		expect(clientSync.ok).toBe(true);
+		expect(hubMemories.some(m => m.id === "client-mem-2")).toBe(true);
+
+		// 3) Disconnect mid-sync on Hub: !pulled.online MUST mark detail.ok=false and NEVER advance pull watermark!
+		const prevPullCursor = hubWatermarks.get("companion_sync_pull:node-p010")?.cursor;
+		const flakySock = createFakeHubSocket();
+		await helloNode(hub, flakySock, { nodeId: "node-flaky", hostname: "flaky.local" });
+		const origSend = flakySock.send;
+		flakySock.send = (data: string) => {
+			origSend(data);
+			const f = parseCompanionBridgeFrame(data);
+			if (f?.type === "rpc_request" && f.method === "memory.sync_pull") {
+				hub.handleClose(flakySock);
+			}
+		};
+		const failedReport = await hub.syncAllOnlineNodes(hubStore, hubBrain.brainFs, { nodeId: "node-flaky" });
+		expect(failedReport.ok).toBe(false);
+		expect(failedReport.errors.length).toBeGreaterThan(0);
+		expect(hubWatermarks.get("companion_sync_pull:node-flaky")).toBeUndefined();
+		expect(hubWatermarks.get("companion_sync_push:node-flaky")).toBeUndefined();
+		expect(hubWatermarks.get("companion_sync_pull:node-p010")?.cursor).toBe(prevPullCursor);
+	});
+
+	it("P1-40, P2-23, P2-24: retries REPLACED on read-only callNode, caps brain sync at ~8 MiB, rejects pre-hello frames, and detaches prior nodeId on second hello", async () => {
+		const hubBrain = createInMemoryBrain();
+		const hub = new CompanionMeshHub({ store: createMockHubStore(), brainFs: hubBrain.brainFs });
+		cleanups.push(() => hub.dispose());
+
+		// P2-24a: Reject rpc_request and ignore snapshot_push BEFORE hello
+		const unauthedSock = createFakeHubSocket();
+		hub.attachSocket(unauthedSock);
+		await hub.handleMessage(
+			unauthedSock,
+			serializeCompanionBridgeFrame({
+				type: "snapshot_push",
+				nodeId: "spoofed-node",
+				snapshot: {
+					capturedAt: new Date().toISOString(),
+					digestSummary: "spoof",
+					recentProjects: [],
+					activeLoopsCount: 0,
+				},
+			}),
+		);
+		expect(hub.getCachedSnapshot("spoofed-node")).toBeNull();
+
+		await hub.handleMessage(
+			unauthedSock,
+			serializeCompanionBridgeFrame({
+				type: "rpc_request",
+				id: "pre-hello-1",
+				method: "brain.pull",
+				params: {},
+			}),
+		);
+		const preHelloReply = unauthedSock.sent.map(parseCompanionBridgeFrame).find(f => f?.type === "rpc_response");
+		expect(preHelloReply?.type === "rpc_response" && !preHelloReply.ok && preHelloReply.code).toBe("UNAUTHORIZED");
+
+		// P2-24b: Second hello with a DIFFERENT nodeId on the same socket detaches the prior nodeId (no zombie online node).
+		const morphSock = createFakeHubSocket();
+		await helloNode(hub, morphSock, { nodeId: "node-alpha", hostname: "alpha.local" });
+		expect(hub.listDescriptors().find(n => n.nodeId === "node-alpha")?.online).toBe(true);
+		await hub.handleMessage(
+			morphSock,
+			serializeCompanionBridgeFrame({
+				type: "hello",
+				protocolVersion: COMPANION_BRIDGE_PROTOCOL_VERSION,
+				node: {
+					nodeId: "node-beta",
+					hostname: "beta.local",
+					platform: "darwin",
+					capabilities: ["omp_sessions", "local_bot", "local_memory"],
+				},
+			}),
+		);
+		expect(hub.listDescriptors().find(n => n.nodeId === "node-alpha")?.online).toBe(false);
+		expect(hub.listDescriptors().find(n => n.nodeId === "node-beta")?.online).toBe(true);
+
+		// P1-40: callNode catches REPLACED -> retries once on replacement socket for read-only methods, and falls back cleanly for mutating methods.
+		const sockOld = createFakeHubSocket();
+		await helloNode(hub, sockOld, { nodeId: "node-replace", hostname: "replace.local" });
+		const sockNew = createFakeHubSocket();
+		sockNew.send = (data: string) => {
+			sockNew.sent.push(data);
+			const f = parseCompanionBridgeFrame(data);
+			if (f?.type === "rpc_request" && f.method === "snapshot.fetch") {
+				void hub.handleMessage(
+					sockNew,
+					serializeCompanionBridgeFrame({
+						type: "rpc_response",
+						id: f.id,
+						ok: true,
+						result: {
+							capturedAt: "2026-01-01T00:00:00.000Z",
+							digestSummary: "retried on new socket",
+							recentProjects: [],
+							activeLoopsCount: 0,
+						},
+					}),
+				);
+			}
+		};
+		const origOldSend = sockOld.send;
+		sockOld.send = (data: string) => {
+			origOldSend(data);
+			const f = parseCompanionBridgeFrame(data);
+			if (f?.type === "rpc_request") {
+				// Trigger reconnect on sockNew mid-RPC -> rejects sockOld with REPLACED!
+				void helloNode(hub, sockNew, { nodeId: "node-replace", hostname: "replace.local" });
+			}
+		};
+
+		const readRes = await hub.callNode("snapshot.fetch", {}, { preferredNodeId: "node-replace", strictNodeId: true });
+		expect(readRes.online).toBe(true);
+		if (readRes.online) {
+			expect(readRes.result.digestSummary).toBe("retried on new socket");
+		}
+
+		// Mutating method replaced mid-flight returns graceful offline fallback instead of throwing REPLACED.
+		const sockMut = createFakeHubSocket();
+		await helloNode(hub, sockMut, { nodeId: "node-mut", hostname: "mut.local" });
+		const sockMut2 = createFakeHubSocket();
+		sockMut.send = (data: string) => {
+			sockMut.sent.push(data);
+			const f = parseCompanionBridgeFrame(data);
+			if (f?.type === "rpc_request") {
+				void helloNode(hub, sockMut2, { nodeId: "node-mut", hostname: "mut.local" });
+			}
+		};
+		const mutRes = await hub.callNode(
+			"bot.invoke",
+			{ prompt: "run" },
+			{ preferredNodeId: "node-mut", strictNodeId: true },
+		);
+		expect(mutRes.online).toBe(false);
+		expect(mutRes.offline).toBe(true);
+
+		// P2-23: Cumulative ~8 MiB brain sync budget prevents exceeding 16 MiB WS frame cap.
+		const bigChunk = "a".repeat(240 * 1024);
+		for (let i = 0; i < 40; i += 1) {
+			await hubBrain.brainFs.writeFile(`daily/2026-01-${String(i + 1).padStart(2, "0")}.md`, bigChunk, {
+				actor: "test",
+			});
+		}
+		const brainPullSock = createFakeHubSocket();
+		await helloNode(hub, brainPullSock, { nodeId: "node-budget", hostname: "budget.local" });
+		await hub.handleMessage(
+			brainPullSock,
+			serializeCompanionBridgeFrame({
+				type: "rpc_request",
+				id: "bp-1",
+				method: "brain.pull",
+				params: {},
+			}),
+		);
+		const bpRaw = brainPullSock.sent.find(raw => raw.includes('"bp-1"'));
+		expect(bpRaw).toBeDefined();
+		expect(Buffer.byteLength(bpRaw!, "utf8")).toBeLessThanOrEqual(9 * 1024 * 1024);
+		const bpFrame = parseCompanionBridgeFrame(bpRaw!);
+		expect(bpFrame?.type === "rpc_response" && bpFrame.ok).toBe(true);
+		if (bpFrame?.type === "rpc_response" && bpFrame.ok) {
+			const pulledCount = Object.keys((bpFrame.result as { files: Record<string, string> }).files).length;
+			expect(pulledCount).toBeGreaterThan(25);
+			expect(pulledCount).toBeLessThan(40);
+		}
+	});
+});
+
+describe("Wave-3 F-24 Bidirectional Mesh, Hop/Cycle Guard, CaMeL Taint & Base-SHA 3-Way Brain Conflict Detection", () => {
+	it("detects concurrent 3-way brain edits via Base-SHA, preserves .conflict.<peer>-<ts>.md copies losslessly, and never touches SOUL.md/ADVISOR.md", async () => {
+		const hubStore = createMockHubStore();
+		const hubBrain = createInMemoryBrain({
+			"SOUL.md": { content: "# Hub SOUL", updatedAt: 1_000 },
+			"ADVISOR.md": { content: "# Hub ADVISOR", updatedAt: 1_000 },
+			"USER.md": { content: "# Shared Baseline v1\n", updatedAt: 1_000 },
+		});
+		const hub = new CompanionMeshHub({
+			store: hubStore,
+			brainFs: hubBrain.brainFs,
+			hostNodeId: "remote-vps",
+			now: () => new Date("2027-01-01T12:00:00.000Z"),
+		});
+		cleanups.push(() => hub.dispose());
+
+		let hubSocket!: FakeHubSocket;
+		let clientSocket!: FakeClientSocket;
+		const { deps, brain: clientBrain } = createMockClientDeps({
+			nodeId: "mac-pro",
+			hostname: "MacBook-Pro",
+			webSocketFactory: () => {
+				clientSocket = createFakeClientSocket({
+					autoOpen: true,
+					onSend: raw => {
+						queueMicrotask(() => {
+							void hub.handleMessage(hubSocket, raw);
+						});
+					},
+				});
+				hubSocket = {
+					readyState: 1,
+					sent: [],
+					closedWith: [],
+					throwOnSend: false,
+					send(data: string) {
+						this.sent.push(data);
+						queueMicrotask(() => {
+							clientSocket.emitMessage(data);
+						});
+					},
+					close(code?: number, reason?: string) {
+						this.closedWith.push({ code, reason });
+						this.readyState = 3;
+						queueMicrotask(() => {
+							clientSocket.emitClose(code, reason);
+						});
+					},
+				};
+				hub.attachSocket(hubSocket);
+				return clientSocket;
+			},
+		});
+		clientBrain.files.set("SOUL.md", { content: "# Local SOUL", updatedAt: 1_000 });
+		clientBrain.files.set("ADVISOR.md", { content: "# Local ADVISOR", updatedAt: 1_000 });
+		clientBrain.files.set("USER.md", { content: "# Shared Baseline v1\n", updatedAt: 1_000 });
+
+		const client = new CompanionBridgeClient(deps);
+		cleanups.push(() => client.disconnect());
+		expect((await client.connect({ remoteUrl: "https://host.example", token: "tok" })).ok).toBe(true);
+
+		// 1) Initial clean sync establishes Base-SHA baseline with 0 conflicts
+		const initial = await hub.syncAllOnlineNodes(hubStore, hubBrain.brainFs, { nodeId: "mac-pro" });
+		expect(initial.ok).toBe(true);
+		expect(initial.conflicts).toBeUndefined();
+
+		// 2) Single-side edit fast-forwards cleanly without creating any .conflict.*.md copy
+		clientBrain.files.set("USER.md", { content: "# Baseline v2 from Mac\n", updatedAt: 2_000 });
+		const ff = await hub.syncAllOnlineNodes(hubStore, hubBrain.brainFs, { nodeId: "mac-pro" });
+		expect(ff.ok).toBe(true);
+		expect(ff.conflicts).toBeUndefined();
+		expect(hubBrain.files.get("USER.md")?.content).toBe("# Baseline v2 from Mac\n");
+
+		// 3) Concurrent edits on BOTH Hub and Desktop since v2 -> 3-way conflict!
+		// Hub edit is newer (5_000), Desktop edit is older (4_000); SOUL.md/ADVISOR.md also modified and must remain untouched.
+		hubBrain.files.set("USER.md", { content: "# Hub Newer Edit v3\n", updatedAt: 5_000 });
+		clientBrain.files.set("USER.md", { content: "# Mac Concurrent Edit v3\n", updatedAt: 4_000 });
+		clientBrain.files.set("SOUL.md", { content: "# Mac Modified SOUL", updatedAt: 9_000 });
+
+		const conflictReport = await hub.syncAllOnlineNodes(hubStore, hubBrain.brainFs, { nodeId: "mac-pro" });
+		expect(conflictReport.ok).toBe(true);
+		expect(conflictReport.conflicts).toHaveLength(1);
+		const conflict = conflictReport.conflicts![0]!;
+		expect(conflict.path).toBe("USER.md");
+		expect(conflict.conflictPath).toMatch(/^USER\.conflict\.macbook-pro-20270101-120000\.md$/);
+
+		// Winning Hub edit is preserved at USER.md on BOTH Hub and Desktop, and losing Mac edit is preserved in conflictPath on BOTH!
+		expect(hubBrain.files.get("USER.md")?.content).toBe("# Hub Newer Edit v3\n");
+		expect(hubBrain.files.get(conflict.conflictPath)?.content).toBe("# Mac Concurrent Edit v3\n");
+		expect(clientBrain.files.get("USER.md")?.content).toBe("# Hub Newer Edit v3\n");
+		expect(clientBrain.files.get(conflict.conflictPath)?.content).toBe("# Mac Concurrent Edit v3\n");
+
+		// SOUL.md & ADVISOR.md were strictly excluded from sync and conflict copies
+		expect(hubBrain.files.get("SOUL.md")?.content).toBe("# Hub SOUL");
+		expect(clientBrain.files.get("SOUL.md")?.content).toBe("# Mac Modified SOUL");
+		expect([...hubBrain.files.keys()].some(k => k.toLowerCase().includes("soul.conflict"))).toBe(false);
+
+		// 4) Subsequent sync is clean (no recursive .conflict.*.conflict.*.md files)
+		const followUp = await hub.syncAllOnlineNodes(hubStore, hubBrain.brainFs, { nodeId: "mac-pro" });
+		expect(followUp.ok).toBe(true);
+		expect(followUp.conflicts).toBeUndefined();
+		expect([...hubBrain.files.keys()].filter(k => k.includes(".conflict."))).toHaveLength(1);
+	});
+
+	it("supports bidirectional Local -> Remote bot.invoke/bot.cancel with hopCount/visitedNodes CYCLE_DETECTED guard & CaMeL taint propagation", async () => {
+		const remoteInvocations: Array<{
+			prompt: string;
+			hopCount?: number;
+			maxHops?: number;
+			visitedNodes?: string[];
+			tainted?: boolean;
+			taintLevel?: string;
+		}> = [];
+		const cancelledRemoteKeys: string[] = [];
+
+		const hub = new CompanionMeshHub({
+			hostNodeId: "remote-hub-1",
+			invokeRemoteBot: async params => {
+				remoteInvocations.push({
+					prompt: params.prompt,
+					hopCount: params.hopCount,
+					maxHops: params.maxHops,
+					visitedNodes: params.visitedNodes,
+					tainted: params.tainted,
+					taintLevel: params.taintLevel,
+				});
+				return {
+					reply: `remote-ack:${params.prompt}`,
+					botId: "remote-chief",
+					trustZone: params.botName === "quarantined-bot" ? "quarantined" : "privileged",
+				};
+			},
+			cancelRemoteBotInvoke: invokeKey => {
+				cancelledRemoteKeys.push(invokeKey);
+				return true;
+			},
+		});
+		cleanups.push(() => hub.dispose());
+
+		const localInvocations: Array<{
+			prompt: string;
+			hopCount?: number;
+			visitedNodes?: string[];
+			tainted?: boolean;
+		}> = [];
+
+		let hubSocket!: FakeHubSocket;
+		let clientSocket!: FakeClientSocket;
+		const { deps } = createMockClientDeps({
+			nodeId: "desktop-node-1",
+			hostname: "Desktop-One",
+			invokeLocalBot: async params => {
+				localInvocations.push({
+					prompt: params.prompt,
+					hopCount: params.hopCount,
+					visitedNodes: params.visitedNodes,
+					tainted: params.tainted,
+				});
+				return { reply: `local-ack:${params.prompt}`, botId: "local-chief", trustZone: "quarantined" };
+			},
+			webSocketFactory: () => {
+				clientSocket = createFakeClientSocket({
+					autoOpen: true,
+					onSend: raw => {
+						queueMicrotask(() => {
+							void hub.handleMessage(hubSocket, raw);
+						});
+					},
+				});
+				hubSocket = {
+					readyState: 1,
+					sent: [],
+					closedWith: [],
+					throwOnSend: false,
+					send(data: string) {
+						this.sent.push(data);
+						queueMicrotask(() => {
+							clientSocket.emitMessage(data);
+						});
+					},
+					close(code?: number, reason?: string) {
+						this.closedWith.push({ code, reason });
+						this.readyState = 3;
+						queueMicrotask(() => {
+							clientSocket.emitClose(code, reason);
+						});
+					},
+				};
+				hub.attachSocket(hubSocket);
+				return clientSocket;
+			},
+		});
+
+		const client = new CompanionBridgeClient(deps);
+		cleanups.push(() => client.disconnect());
+		expect((await client.connect({ remoteUrl: "https://host.example", token: "tok" })).ok).toBe(true);
+
+		// 1) Local -> Remote bot.invoke succeeds and stamps hopCount + visitedNodes + propagates CaMeL taint
+		const res1 = await client.invokeRemoteBot({
+			prompt: "deploy staging",
+			taintLevel: "external_untrusted",
+		});
+		expect(res1.reply).toBe("remote-ack:deploy staging");
+		expect(res1.tainted).toBe(true);
+		expect(remoteInvocations[0]).toEqual({
+			prompt: "deploy staging",
+			hopCount: 1,
+			maxHops: 2,
+			visitedNodes: ["desktop-node-1", "remote-hub-1"],
+			tainted: true,
+			taintLevel: "external_untrusted",
+		});
+
+		// Quarantined remote bot also marks result.tainted = true even for untainted caller
+		const resQuarantined = await client.invokeRemoteBot({
+			botName: "quarantined-bot",
+			prompt: "read external email",
+		});
+		expect(resQuarantined.tainted).toBe(true);
+		expect(resQuarantined.trustZone).toBe("quarantined");
+
+		// 2) Local -> Remote bot.cancel succeeds
+		expect(await client.cancelRemoteBotInvoke("inv-key-99")).toBe(true);
+		expect(cancelledRemoteKeys).toEqual(["inv-key-99"]);
+
+		// 3) Cycle guard blocks bounce-back via visitedNodes on BOTH Remote -> Local and Local -> Remote
+		await expect(
+			hub.callNode(
+				"bot.invoke",
+				{
+					prompt: "bounce back to desktop",
+					hopCount: 1,
+					maxHops: 2,
+					visitedNodes: ["desktop-node-1", "remote-hub-1"],
+				},
+				{ preferredNodeId: "desktop-node-1", strictNodeId: true },
+			),
+		).rejects.toMatchObject({ code: "CYCLE_DETECTED" });
+
+		await expect(
+			client.invokeRemoteBot({
+				prompt: "bounce back to hub",
+				hopCount: 1,
+				maxHops: 2,
+				visitedNodes: ["remote-hub-1", "desktop-node-1"],
+			}),
+		).rejects.toMatchObject({ code: "CYCLE_DETECTED" });
+
+		// 4) Hop limit blocks when hopCount >= maxHops on BOTH directions
+		await expect(
+			client.invokeRemoteBot({
+				prompt: "too many hops",
+				hopCount: 2,
+				maxHops: 2,
+			}),
+		).rejects.toMatchObject({ code: "CYCLE_DETECTED" });
+
+		await expect(
+			hub.callNode(
+				"bot.invoke",
+				{
+					prompt: "too many hops hub->local",
+					hopCount: 2,
+					maxHops: 2,
+				},
+				{ preferredNodeId: "desktop-node-1", strictNodeId: true },
+			),
+		).rejects.toMatchObject({ code: "CYCLE_DETECTED" });
+
+		// 5) Remote -> Local invoke succeeds within hop limit and propagates quarantined taint
+		const hubToLocal = await hub.callNode(
+			"bot.invoke",
+			{ prompt: "check local git" },
+			{ preferredNodeId: "desktop-node-1", strictNodeId: true },
+		);
+		expect(hubToLocal.online).toBe(true);
+		if (hubToLocal.online) {
+			expect(hubToLocal.result.reply).toBe("local-ack:check local git");
+			expect(hubToLocal.result.tainted).toBe(true);
+		}
+		expect(localInvocations[0]?.hopCount).toBe(1);
+		expect(localInvocations[0]?.visitedNodes).toEqual(["remote-hub-1", "desktop-node-1"]);
+	});
 });

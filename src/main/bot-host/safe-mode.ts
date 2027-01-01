@@ -477,7 +477,8 @@ export class BotHostSafeModeServer {
 		if (needImmutableFallback && !hasNonEmptyWal()) {
 			let immDb: Database | null = null;
 			try {
-				immDb = new Database(`file:${encodeURI(this.#dbPath)}?mode=ro&immutable=1`, { readonly: true });
+				const encodedPath = encodeURI(this.#dbPath).replaceAll("#", "%23").replaceAll("?", "%3F");
+				immDb = new Database(`file:${encodedPath}?mode=ro&immutable=1`, { readonly: true });
 				return queryAuth(immDb).match;
 			} catch {
 				return null;

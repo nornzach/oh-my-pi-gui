@@ -131,4 +131,12 @@ describe("bot-message-preview", () => {
 		).toBe(true);
 		expect(isScheduledTaskHarnessPrompt("Please inspect the scheduled run output for me.")).toBe(false);
 	});
+
+	it("hides unified silent sentinels including NO_OP and markdown/punctuation wrappers (P1-68)", () => {
+		for (const content of ["[HEARTBEAT_OK]", "[NOOP]", "[NO_OP]", "[PASS]", "`[HEARTBEAT_OK]`", "**[NO_OP]**!"]) {
+			expect(isHiddenBotStubMessage({ role: "assistant", content }), content).toBe(true);
+			expect(summarizeBotMessagePreview({ role: "assistant", content }), content).toBeNull();
+		}
+		expect(isHiddenBotStubMessage({ role: "assistant", content: "[NO_OP] real update" })).toBe(false);
+	});
 });

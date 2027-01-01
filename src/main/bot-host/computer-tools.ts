@@ -99,6 +99,17 @@ const X11_KEY_ALIASES: Record<string, string> = {
 	f12: "F12",
 };
 const SAFE_BG_LOG_RE = /^\/tmp\/omp-bg-[0-9a-f]{8}\.log$/;
+const SAFE_BG_EXIT_RE = /^\/tmp\/omp-bg-[0-9a-f]{8}\.exit$/;
+const MAX_BROWSER_LOG_BYTES = 5 * 1024 * 1024;
+const KEEP_BROWSER_LOG_BYTES = 1024 * 1024;
+const STALE_BG_FILE_AGE_MINUTES = 60;
+const pendingComputerToolCleanups = new Set<Promise<void>>();
+
+export async function waitForAllComputerToolCleanups(timeoutMs = 3_000): Promise<void> {
+	if (pendingComputerToolCleanups.size === 0) return;
+	const snapshot = [...pendingComputerToolCleanups];
+	await Promise.race([Promise.allSettled(snapshot), Bun.sleep(Math.max(50, timeoutMs))]);
+}
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const PNG_IEND = [0x49, 0x45, 0x4e, 0x44];
 
@@ -126,6 +137,7 @@ interface BackgroundProcessRecord {
 	botId: string;
 	pid: number;
 	logFile: string;
+	exitFile: string;
 	command: string;
 	startedAt: number;
 }
@@ -335,6 +347,19 @@ export function workspaceBgHostToolDefinitions(): HostToolDefinition[] {
 				required: ["processId"],
 			},
 		},
+		{
+			name: "workspace_exec_stop",
+			label: "Stop background command",
+			description: "Terminate a running background command and clean up its process group and log files.",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					processId: { type: "string" },
+				},
+				required: ["processId"],
+			},
+		},
 	];
 }
 
@@ -466,6 +491,7 @@ export class ComputerToolExecutor {
 	readonly #hostMode: ComputerHostMode;
 	readonly #bgProcesses = new Map<string, BackgroundProcessRecord>();
 	readonly #cleanupGeneration = new Map<string, number>();
+	readonly #sweptBots = new Set<string>();
 
 	constructor(
 		runner: ComputerCommandRunner,
@@ -489,10 +515,14 @@ export class ComputerToolExecutor {
 		return COMPUTER_TOOL_NAMES.has(toolName);
 	}
 
-	#killBgProcess(botId: string, pid: number, logFile: string): void {
-		const rmClause = SAFE_BG_LOG_RE.test(logFile) ? `; rm -f '${logFile}' 2>/dev/null || true` : "";
+	#killBgProcess(botId: string, pid: number, logFile: string, exitFile?: string): Promise<void> {
+		const filesToRemove = [
+			...(SAFE_BG_LOG_RE.test(logFile) ? [`'${logFile}'`] : []),
+			...(exitFile && SAFE_BG_EXIT_RE.test(exitFile) ? [`'${exitFile}'`] : []),
+		];
+		const rmClause = filesToRemove.length > 0 ? `; rm -f ${filesToRemove.join(" ")} 2>/dev/null || true` : "";
 		// Terminate the entire background process group (and direct PID fallback) so grandchildren never leak.
-		void this.#runner
+		const killPromise = this.#runner
 			.command(
 				botId,
 				[
@@ -505,16 +535,79 @@ export class ComputerToolExecutor {
 				undefined,
 				{ timeoutMs: 5_000 },
 			)
+			.then(() => undefined)
 			.catch(() => undefined);
+		pendingComputerToolCleanups.add(killPromise);
+		void killPromise.finally(() => {
+			pendingComputerToolCleanups.delete(killPromise);
+		});
+		return killPromise;
 	}
 
-	cleanupBot(botId: string): void {
+	/**
+	 * Rotate `/tmp/omp-browser.log` when > 5 MiB and remove stale `/tmp/omp-bg-*`
+	 * files orphaned across restarts so the 512 MiB `/tmp` tmpfs never fills (P4-13).
+	 */
+	sweepStaleTmpFiles(botId: string, options?: { removeAllBgFiles?: boolean }): Promise<void> {
+		if (this.#hostMode === "native-darwin") {
+			return Promise.resolve();
+		}
+		const bgCleanupClause = options?.removeAllBgFiles
+			? "rm -f /tmp/omp-bg-*.log /tmp/omp-bg-*.exit 2>/dev/null || true"
+			: `find /tmp -maxdepth 1 \\( -name "omp-bg-*.log" -o -name "omp-bg-*.exit" \\) -mmin +${STALE_BG_FILE_AGE_MINUTES} -delete 2>/dev/null || true`;
+		const browserRotateClause = `if [ -f /tmp/omp-browser.log ]; then sz=$(wc -c < /tmp/omp-browser.log 2>/dev/null || echo 0); if [ "$sz" -gt ${MAX_BROWSER_LOG_BYTES} ]; then tail -c ${KEEP_BROWSER_LOG_BYTES} /tmp/omp-browser.log > /tmp/omp-browser.log.tmp 2>/dev/null && mv /tmp/omp-browser.log.tmp /tmp/omp-browser.log 2>/dev/null || : > /tmp/omp-browser.log; fi; fi`;
+		const sweepPromise = this.#runner
+			.command(botId, ["sh", "-c", `${bgCleanupClause}; ${browserRotateClause}`], undefined, { timeoutMs: 5_000 })
+			.then(() => undefined)
+			.catch(() => undefined);
+		pendingComputerToolCleanups.add(sweepPromise);
+		void sweepPromise.finally(() => {
+			pendingComputerToolCleanups.delete(sweepPromise);
+		});
+		return sweepPromise;
+	}
+
+	cleanupBot(botId: string): Promise<void> {
 		this.#cleanupGeneration.set(botId, (this.#cleanupGeneration.get(botId) ?? 0) + 1);
+		const tasks: Array<Promise<void>> = [];
 		for (const [id, rec] of this.#bgProcesses) {
 			if (rec.botId !== botId) continue;
 			this.#bgProcesses.delete(id);
-			this.#killBgProcess(botId, rec.pid, rec.logFile);
+			tasks.push(this.#killBgProcess(botId, rec.pid, rec.logFile, rec.exitFile));
 		}
+		tasks.push(this.sweepStaleTmpFiles(botId, { removeAllBgFiles: true }));
+		return Promise.allSettled(tasks).then(() => undefined);
+	}
+
+	async stopBgProcess(
+		botId: string,
+		processId: string,
+	): Promise<{ stopped: boolean; processId: string; pid?: number; output?: string }> {
+		const cleanId = processId.trim();
+		if (!cleanId) throw new Error("processId is required.");
+		const record = this.#bgProcesses.get(cleanId);
+		if (!record || record.botId !== botId) {
+			throw new Error(`Background process '${cleanId}' not found.`);
+		}
+		this.#bgProcesses.delete(cleanId);
+		let tailOutput = "";
+		if (SAFE_BG_LOG_RE.test(record.logFile)) {
+			const logRes = await this.#runner
+				.command(botId, ["sh", "-c", 'tail -c 8000 "$1" 2>/dev/null || true', "sh", record.logFile], undefined, {
+					timeoutMs: 5_000,
+				})
+				.catch(() => null);
+			if (logRes?.exitCode === 0) {
+				tailOutput = logRes.stdout.slice(0, MAX_OUTPUT_CHARS);
+			}
+		}
+		await this.#killBgProcess(botId, record.pid, record.logFile, record.exitFile);
+		return {
+			stopped: true,
+			processId: cleanId,
+			pid: record.pid,
+			...(tailOutput ? { output: tailOutput } : {}),
+		};
 	}
 
 	async execute(botId: string, toolName: string, args: Record<string, unknown>): Promise<HostToolExecutionResult> {
@@ -557,6 +650,12 @@ export class ComputerToolExecutor {
 				case "computer_exec_status":
 				case "workspace_exec_status":
 					return await this.#execStatus(botId, args);
+				case "computer_exec_stop":
+				case "workspace_exec_stop": {
+					const processId = typeof args.processId === "string" ? args.processId.trim() : "";
+					const result = await this.stopBgProcess(botId, processId);
+					return { content: [{ type: "text", text: JSON.stringify(result) }] };
+				}
 				default:
 					return { isError: true, content: [{ type: "text", text: `Unknown computer tool: ${toolName}` }] };
 			}
@@ -906,7 +1005,7 @@ export class ComputerToolExecutor {
 		const res = await this.#runner.command(botId, [
 			"sh",
 			"-c",
-			'browser="$(command -v chromium || command -v chromium-browser || command -v google-chrome || true)"; [ -n "$browser" ] || { echo "Chromium browser not found." >&2; exit 1; }; DISPLAY=:99 nohup "$browser" --no-sandbox --disable-dev-shm-usage --user-data-dir=/data/browser-profile "$1" >/tmp/omp-browser.log 2>&1 &',
+			`if [ -f /tmp/omp-browser.log ]; then sz=$(wc -c < /tmp/omp-browser.log 2>/dev/null || echo 0); if [ "$sz" -gt ${MAX_BROWSER_LOG_BYTES} ]; then tail -c ${KEEP_BROWSER_LOG_BYTES} /tmp/omp-browser.log > /tmp/omp-browser.log.tmp 2>/dev/null && mv /tmp/omp-browser.log.tmp /tmp/omp-browser.log 2>/dev/null || : > /tmp/omp-browser.log; fi; fi; browser="$(command -v chromium || command -v chromium-browser || command -v google-chrome || true)"; [ -n "$browser" ] || { echo "Chromium browser not found." >&2; exit 1; }; DISPLAY=:99 nohup "$browser" --no-sandbox --disable-dev-shm-usage --disk-cache-size=134217728 --media-cache-size=67108864 --user-data-dir=/data/browser-profile "$1" >>/tmp/omp-browser.log 2>&1 &`,
 			"sh",
 			parsed.toString(),
 		]);
@@ -944,6 +1043,11 @@ export class ComputerToolExecutor {
 
 		const cleanupGen = this.#cleanupGeneration.get(botId) ?? 0;
 
+		if (!this.#sweptBots.has(botId)) {
+			this.#sweptBots.add(botId);
+			await this.sweepStaleTmpFiles(botId);
+		}
+
 		// Prune exited background jobs for this bot before enforcing the cap.
 		for (const rec of [...this.#bgProcesses.values()]) {
 			if (rec.botId !== botId) continue;
@@ -951,10 +1055,11 @@ export class ComputerToolExecutor {
 				.command(botId, [
 					"sh",
 					"-c",
-					'if kill -0 "$1" 2>/dev/null; then exit 0; else rm -f "$2" 2>/dev/null || true; exit 1; fi',
+					'if kill -0 "$1" 2>/dev/null; then exit 0; else rm -f "$2" "$3" 2>/dev/null || true; exit 1; fi',
 					"sh",
 					String(rec.pid),
 					rec.logFile,
+					rec.exitFile,
 				])
 				.catch(() => ({ exitCode: 1 }));
 			if (probe.exitCode !== 0) this.#bgProcesses.delete(rec.id);
@@ -965,23 +1070,33 @@ export class ComputerToolExecutor {
 		}
 		const processId = `bg-${randomUUID().slice(0, 8)}`;
 		const logFile = `/tmp/omp-${processId}.log`;
+		const exitFile = `/tmp/omp-${processId}.exit`;
 		// Launch in a dedicated process group / session (setsid on Linux, python3 start_new_session on macOS,
-		// nohup fallback) so cleanupBot can kill the full process tree via `-pid`.
+		// nohup fallback) and record the command's exit code to `.exit` so `#execStatus` returns real `exitCode`
+		// and `cleanupBot`/`stopBgProcess` can kill the full process tree via `-pid`.
 		const bgLaunchScript = [
 			"umask 077 &&",
-			'if command -v setsid >/dev/null 2>&1; then setsid sh -lc "$1" >"$2" 2>&1 </dev/null & echo $!;',
-			'elif command -v python3 >/dev/null 2>&1; then python3 -c \'import subprocess, sys; f=open(sys.argv[2], "wb"); p=subprocess.Popen(["sh", "-lc", sys.argv[1]], stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True); print(p.pid)\' "$1" "$2";',
-			'else nohup sh -lc "$1" >"$2" 2>&1 </dev/null & echo $!; fi',
+			'if command -v setsid >/dev/null 2>&1; then setsid sh -c \'sh -lc "$1"; ec=$?; printf "%s\\n" "$ec" > "$2"; exit "$ec"\' _ "$1" "$3" >"$2" 2>&1 </dev/null & echo $!;',
+			'elif command -v python3 >/dev/null 2>&1; then python3 -c \'import subprocess, sys; f=open(sys.argv[2], "wb"); p=subprocess.Popen(["sh", "-c", "sh -lc \\"$1\\"; ec=$?; printf \\"%s\\\\n\\" \\"$ec\\" > \\"$2\\"; exit \\"$ec\\"", "_", sys.argv[1], sys.argv[3]], stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True); print(p.pid)\' "$1" "$2" "$3";',
+			'else nohup sh -c \'sh -lc "$1"; ec=$?; printf "%s\\n" "$ec" > "$2"; exit "$ec"\' _ "$1" "$3" >"$2" 2>&1 </dev/null & echo $!; fi',
 		].join(" ");
-		const res = await this.#runner.command(botId, ["sh", "-c", bgLaunchScript, "sh", command, logFile]);
+		const res = await this.#runner.command(botId, ["sh", "-c", bgLaunchScript, "sh", command, logFile, exitFile]);
 		if (res.exitCode !== 0) throw new Error(res.stderr.trim() || "Failed to start background process.");
 		const pid = Number.parseInt(res.stdout.trim(), 10);
 		if (!Number.isInteger(pid) || pid <= 0) throw new Error("Could not read background process PID.");
 		if ((this.#cleanupGeneration.get(botId) ?? 0) !== cleanupGen) {
-			this.#killBgProcess(botId, pid, logFile);
+			void this.#killBgProcess(botId, pid, logFile, exitFile);
 			throw new Error("Bot was stopped while starting background process.");
 		}
-		this.#bgProcesses.set(processId, { id: processId, botId, pid, logFile, command, startedAt: Date.now() });
+		this.#bgProcesses.set(processId, {
+			id: processId,
+			botId,
+			pid,
+			logFile,
+			exitFile,
+			command,
+			startedAt: Date.now(),
+		});
 		return {
 			content: [
 				{
@@ -1002,20 +1117,30 @@ export class ComputerToolExecutor {
 		const res = await this.#runner.command(botId, [
 			"sh",
 			"-c",
-			'if kill -0 "$1" 2>/dev/null; then echo RUNNING; tail -c 8000 "$2" 2>/dev/null || true; else echo EXITED; tail -c 8000 "$2" 2>/dev/null || true; rm -f "$2" 2>/dev/null || true; fi',
+			'if kill -0 "$1" 2>/dev/null; then echo RUNNING; tail -c 8000 "$2" 2>/dev/null || true; else ec=""; [ -f "$3" ] && ec="$(tr -dc "0-9" < "$3" 2>/dev/null || true)"; if [ -n "$ec" ]; then echo "EXITED $ec"; else echo EXITED; fi; tail -c 8000 "$2" 2>/dev/null || true; rm -f "$2" "$3" 2>/dev/null || true; fi',
 			"sh",
 			String(record.pid),
 			record.logFile,
+			record.exitFile,
 		]);
 		if (res.exitCode !== 0) {
 			throw new Error(res.stderr.trim() || "Failed to inspect background process status.");
 		}
 		const [statusLine, ...rest] = res.stdout.split("\n");
-		const trimmedStatus = statusLine?.trim();
-		if (trimmedStatus !== "RUNNING" && trimmedStatus !== "EXITED") {
+		const trimmedStatus = statusLine?.trim() ?? "";
+		let running: boolean;
+		let exitCode: number | null = null;
+		if (trimmedStatus === "RUNNING") {
+			running = true;
+		} else if (trimmedStatus === "EXITED" || trimmedStatus.startsWith("EXITED ")) {
+			running = false;
+			const rawCode = trimmedStatus.slice("EXITED".length).trim();
+			if (/^\d+$/.test(rawCode)) {
+				exitCode = Number.parseInt(rawCode, 10);
+			}
+		} else {
 			throw new Error("Unexpected background process status response.");
 		}
-		const running = trimmedStatus === "RUNNING";
 		if (!running) this.#bgProcesses.delete(processId);
 		return {
 			content: [
@@ -1025,6 +1150,7 @@ export class ComputerToolExecutor {
 						processId,
 						pid: record.pid,
 						running,
+						...(running ? {} : { exitCode }),
 						output: rest.join("\n").slice(0, MAX_OUTPUT_CHARS),
 					}),
 				},

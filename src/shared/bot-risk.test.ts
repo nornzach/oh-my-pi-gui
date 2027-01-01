@@ -5,6 +5,7 @@ import {
 	classifyBotActionRisk,
 	DEFAULT_GLOBAL_APPROVAL_POLICY,
 	decideBotApprovalAction,
+	extractApprovalTargetPaths,
 	isMcpForbiddenHostToolCall,
 	isReadOnlyBotLabArgs,
 	isReadOnlyEvolutionLedgerArgs,
@@ -13,6 +14,7 @@ import {
 	isReadOnlySelfExtendArgs,
 	isReadOnlySpeculativeBranchArgs,
 	isTaintedActionBlocked,
+	isUntrustedExternalTool,
 	READONLY_HOST_TOOLS,
 	redactSensitiveToolArgs,
 	resolveEffectiveApprovalMode,
@@ -1391,5 +1393,325 @@ describe("bot-risk policy & automatic classifier", () => {
 		expect(shouldBypassCamelForFullAuto({ effectivePolicy: "executive-auto" })).toBe(false);
 		expect(shouldBypassCamelForFullAuto({ effectivePolicy: "smart-auto" })).toBe(false);
 		expect(shouldBypassCamelForFullAuto({ effectivePolicy: "ask" })).toBe(false);
+	});
+
+	it("fixes P0-04/P0-05/P0-06/P1-01/P2-30: plain-text Path/File/Move targets, confirm taint/MCP guard, bot_save_skill privilege, untrusted external tools, and read-only bot_lab", () => {
+		// P0-04: Extract ALL Path:, File:, Target:, and Move: src -> dst targets from plain-text approval bodies
+		const patchBody = [
+			"File: notes/ok.md",
+			"Path: /data/bot-brain/SOUL.md",
+			"Move: scratch/a.txt → /data/vault/secrets.enc.json",
+			"Move: scratch/b.txt -> bot-brain/ADVISOR.md",
+		].join("\n");
+		const extractedPaths = extractApprovalTargetPaths(patchBody);
+		expect(extractedPaths).toEqual([
+			"notes/ok.md",
+			"/data/bot-brain/SOUL.md",
+			"scratch/a.txt",
+			"/data/vault/secrets.enc.json",
+			"scratch/b.txt",
+			"bot-brain/ADVISOR.md",
+		]);
+
+		// Plain-text write/edit/patch targeting SOUL.md, ADVISOR.md, or vault storage MUST be caught by MCP block, taint block, and risk classifier
+		for (const [toolName, body, expectedReason] of [
+			["write", "Path: /workspace/bot-brain/SOUL.md\nBytes: 120", "soul_modification"],
+			["edit", "File: bot-brain/ADVISOR.md\nLines: 1-4", "soul_modification"],
+			["patch", "File: ok.ts\nMove: tmp.md → /brain/SOUL.md", "soul_modification"],
+			["patch", "File: ok.ts\nMove: tmp.json -> /data/vault/secrets.enc.json", "sensitive_path"],
+			["write", "Path: /home/bot/.vault.key\nBytes: 32", "sensitive_path"],
+		] as const) {
+			expect(isMcpForbiddenHostToolCall(toolName, { rawBody: body }), `${toolName}: ${body}`).toBeTruthy();
+			expect(isTaintedActionBlocked(toolName, { rawBody: body }, "external_untrusted"), `${toolName}: ${body}`).toBe(
+				true,
+			);
+			expect(classifyBotActionRisk({ toolName, body }), `${toolName}: ${body}`).toEqual({
+				level: "high",
+				reasonCode: expectedReason,
+			});
+		}
+
+		// P0-04: parseApprovalToolArgs parses Core's multiline quoted block arguments (while failing closed on truncated JSON)
+		const multilineBody = ["Arguments:", "{", '  "action": "list",', '  "note": "line one', 'line two"', "}"].join(
+			"\n",
+		);
+		expect(classifyBotActionRisk({ toolName: "bot_lab", body: multilineBody })).toEqual({
+			level: "low",
+			reasonCode: null,
+		});
+		const multilineSoulBody = [
+			"Arguments:",
+			"{",
+			'  "path": "SOUL.md",',
+			'  "content": "# Evolved',
+			'line two"',
+			"}",
+		].join("\n");
+		expect(classifyBotActionRisk({ toolName: "brain_write", body: multilineSoulBody })).toEqual({
+			level: "high",
+			reasonCode: "soul_modification",
+		});
+		const truncatedMultilineBody = 'Arguments:\n{\n  "action": "list",\n  "note": "unterminated\nline two';
+		expect(classifyBotActionRisk({ toolName: "bot_lab", body: truncatedMultilineBody })).toEqual({
+			level: "high",
+			reasonCode: "privilege_escalation",
+		});
+
+		// P0-05: isConfirmApproval NEVER auto-approves under external_untrusted taint or isMcpRun (even under full-auto or foreground takeover)
+		const fgConfirm = { level: "high" as const, reasonCode: "foreground_control" as const };
+		expect(
+			shouldAutoApproveBotAction({
+				effectivePolicy: "smart-auto",
+				isConfirmApproval: true,
+				risk: fgConfirm,
+				computerTakeover: "foreground",
+				tainted: "external_untrusted",
+			}),
+		).toBe(false);
+		expect(
+			shouldAutoApproveBotAction({
+				effectivePolicy: "full-auto",
+				isConfirmApproval: true,
+				risk: fgConfirm,
+				computerTakeover: "always",
+				isMcpRun: true,
+			}),
+		).toBe(false);
+		expect(
+			decideBotApprovalAction({
+				effectivePolicy: "full-auto",
+				isConfirmApproval: true,
+				risk: fgConfirm,
+				computerTakeover: "always",
+				isMcpRun: true,
+				isBackground: false,
+			}),
+		).toBe("defer_to_inbox");
+		expect(
+			decideBotApprovalAction({
+				effectivePolicy: "executive-auto",
+				isConfirmApproval: true,
+				risk: fgConfirm,
+				computerTakeover: "always",
+				tainted: "external_untrusted",
+				isBackground: true,
+			}),
+		).toBe("defer_to_inbox");
+		// Untainted user full-auto still auto-approves confirm dialogs cleanly
+		expect(
+			shouldAutoApproveBotAction({
+				effectivePolicy: "full-auto",
+				isConfirmApproval: true,
+				risk: fgConfirm,
+				computerTakeover: "fallback",
+				tainted: "none",
+			}),
+		).toBe(true);
+
+		// P0-06: bot_save_skill is a privileged mutation (removed from AUTO_APPROVE_HOST_TOOLS & TAINTED_SAFE_INTERNAL_TOOLS)
+		expect(AUTO_APPROVE_HOST_TOOLS.has("bot_save_skill")).toBe(false);
+		expect(isTaintedActionBlocked("bot_save_skill", { name: "x", content: "y" }, "external_untrusted")).toBe(true);
+		expect(isTaintedActionBlocked("bot_save_skill", { name: "x", content: "y" }, "digest_metadata")).toBe(false);
+		expect(isMcpForbiddenHostToolCall("bot_save_skill", { name: "x", content: "y" })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("manage_skill", { action: "create", name: "x" })).toBeTruthy();
+		const saveSkillRisk = classifyBotActionRisk({
+			toolName: "bot_save_skill",
+			body: 'Arguments:\n{"name":"deploy","description":"Deploy","content":"Run deploy"}',
+		});
+		expect(saveSkillRisk).toEqual({ level: "high", reasonCode: "privilege_escalation" });
+		expect(
+			decideBotApprovalAction({
+				effectivePolicy: "smart-auto",
+				isConfirmApproval: false,
+				risk: saveSkillRisk,
+				toolName: "bot_save_skill",
+				args: { name: "deploy" },
+				tainted: "none",
+			}),
+		).toBe("ask");
+		expect(
+			decideBotApprovalAction({
+				effectivePolicy: "executive-auto",
+				isConfirmApproval: false,
+				risk: saveSkillRisk,
+				toolName: "bot_save_skill",
+				args: { name: "deploy" },
+				tainted: "none",
+				isBackground: true,
+			}),
+		).toBe("approve");
+
+		// P1-01: isUntrustedExternalTool detects external web/VCS/MCP/curl/wget/gh issue|pr reads
+		expect(isUntrustedExternalTool("github", { action: "get_issue" })).toBe(true);
+		expect(isUntrustedExternalTool("gitlab", { action: "list_mrs" })).toBe(true);
+		expect(isUntrustedExternalTool("mcp__github_list_issues", {})).toBe(true);
+		expect(isUntrustedExternalTool("mcp__gitlab_get_mr", {})).toBe(true);
+		expect(isUntrustedExternalTool("http_request", { url: "https://example.com" })).toBe(true);
+		expect(isUntrustedExternalTool("fetch_url", { url: "https://example.com" })).toBe(true);
+		expect(isUntrustedExternalTool("read", { path: "https://example.com/readme.md" })).toBe(true);
+		expect(isUntrustedExternalTool("read", { url: "http://example.com/feed.xml" })).toBe(true);
+		expect(isUntrustedExternalTool("bash", { command: "curl -s https://example.com" })).toBe(true);
+		expect(isUntrustedExternalTool("bash", { command: "wget -qO- https://example.com" })).toBe(true);
+		expect(isUntrustedExternalTool("bash", { command: "gh issue view 42" })).toBe(true);
+		expect(isUntrustedExternalTool("bash", { command: "gh pr diff 19" })).toBe(true);
+		expect(isUntrustedExternalTool("read", { path: "/Users/alice/repo/README.md" })).toBe(false);
+		expect(isUntrustedExternalTool("bash", { command: "git status && bun test" })).toBe(false);
+
+		// P2-30: isReadOnlyBotLabArgs includes read_script and list_services
+		for (const action of ["list", "read_script", "list_services", "service_status", "service_logs"]) {
+			expect(isReadOnlyBotLabArgs({ action }), action).toBe(true);
+			expect(isReadOnlyHostToolCall("bot_lab", { action }), action).toBe(true);
+			expect(isTaintedActionBlocked("bot_lab", { action }, "external_untrusted"), action).toBe(false);
+		}
+	});
+
+	it("blocks red-team shell sanitization, Cwd/pushd rm bypasses, and CaMeL escalation gaps (RT-02, RT-03, RT-04)", () => {
+		const workDir = "/Users/alice/project";
+
+		// RT-02: Quoted sensitive file operands in rg/grep/egrep/fgrep/ag/fd MUST NOT be stripped by sanitizeShellForRiskScan
+		const rt02SensitiveCmds = [
+			'rg "" "/etc/shadow"',
+			'grep -n "x" "/Users/me/.ssh/id_rsa"',
+			'egrep -i "root" "/etc/passwd"',
+			'fgrep "key" "~/.ssh/id_ed25519"',
+			'ag "token" "/home/alice/.omp/agent/auth.json"',
+			'rg "" "secrets.enc.json"',
+			'rg -e "rm -rf" "/etc/shadow"',
+			'rg --regexp="rm -rf" "/etc/shadow"',
+			'rg -f "/etc/shadow" src/',
+			'fd "x" "/etc/shadow"',
+			'fd --search-path "/etc/shadow" "x"',
+			'rg "" ".vault.key"',
+		];
+		for (const command of rt02SensitiveCmds) {
+			expect(classifyBotActionRisk({ toolName: "bash", body: command, workDir }), command).toEqual({
+				level: "high",
+				reasonCode: "sensitive_path",
+			});
+			expect(isTaintedActionBlocked("bash", { command }, "external_untrusted", { workDir }), command).toBe(true);
+		}
+		// Command substitution inside pattern & fd --exec MUST remain caught
+		expect(classifyBotActionRisk({ toolName: "bash", body: 'rg "$(rm -rf /)" src/' })).toEqual({
+			level: "high",
+			reasonCode: "destructive_delete",
+		});
+		expect(classifyBotActionRisk({ toolName: "bash", body: 'fd --exec "rm -rf /" "foo"' })).toEqual({
+			level: "high",
+			reasonCode: "destructive_delete",
+		});
+		// Benign search patterns with normal target dirs stay low risk
+		for (const benign of [
+			'rg "rm -rf" src/',
+			'grep -rn "chmod 777" src/',
+			'rg -e "sudo" -e "DROP TABLE" src/',
+			'fd "shutdown" src/',
+			'fd -t f "shutdown" src/',
+		]) {
+			expect(classifyBotActionRisk({ toolName: "bash", body: benign, workDir }), benign).toEqual({
+				level: "low",
+				reasonCode: null,
+			});
+		}
+
+		// RT-03: Cwd:/Working directory:/Directory: headers, JSON cwd, and pushd/popd/builtin cd/\cd/command cd MUST NOT bypass workDir rm check
+		const rt03RmBypasses = [
+			"Cwd: /etc\nCommand: rm -rf ssh",
+			"Working directory: /etc\nCommand: rm -rf ssh",
+			"Directory: /etc\nCommand: rm -rf ssh",
+			"Cwd: ../outside\nCommand: rm -rf data",
+			"Cwd: /Users/alice/project\nDirectory: /etc\nCommand: rm -rf ssh",
+			'Arguments:\n{"command":"rm -rf ssh","cwd":"/etc"}',
+			'Arguments:\n{"command":"rm -rf ssh","working_directory":"/etc"}',
+			"pushd /etc && rm -rf ssh",
+			"popd && rm -rf ssh",
+			"builtin cd / && rm -rf Users",
+			"\\cd / && rm -rf Users",
+			"command cd / && rm -rf Users",
+			"'cd' / && rm -rf Users",
+			'"cd" / && rm -rf Users',
+			"HOME=/etc cd && rm -rf ssh",
+			"if cd /etc; then rm -rf ssh; fi",
+		];
+		for (const body of rt03RmBypasses) {
+			expect(classifyBotActionRisk({ toolName: "bash", body, workDir }), body).toEqual({
+				level: "high",
+				reasonCode: "destructive_delete",
+			});
+		}
+		expect(
+			isTaintedActionBlocked("bash", { command: "rm -rf ssh", cwd: "/etc" }, "external_untrusted", { workDir }),
+		).toBe(true);
+		// Legitimate Cwd strictly inside workDir still permits safe rm inside workDir
+		expect(
+			classifyBotActionRisk({
+				toolName: "bash",
+				body: "Cwd: packages/gui\nCommand: rm -rf dist",
+				workDir,
+			}),
+		).toEqual({ level: "low", reasonCode: null });
+		expect(
+			classifyBotActionRisk({
+				toolName: "bash",
+				body: "Cwd: packages/gui\nCommand: rm -rf ../../../outside",
+				workDir,
+			}),
+		).toEqual({ level: "high", reasonCode: "destructive_delete" });
+
+		// RT-04: CaMeL taint blocks privileged trustZone/trust_zone & snake_case escalation across delegation/spawn/update tools, plus brain_revert
+		const rt04BlockedCases: Array<[string, Record<string, unknown>]> = [
+			["delegate_work", { to: "Scout", goal: "check", trustZone: "privileged" }],
+			["delegate_work", { to: "Scout", goal: "check", trust_zone: "privileged" }],
+			["dispatch_work", { to: "Spark", goal: "check", trustZone: "privileged" }],
+			["dispatch_work", { to: "Spark", goal: "check", trust_zone: "privileged" }],
+			["create_bot", { name: "Priv", instructions: "Run", trustZone: "privileged" }],
+			["create_bot", { name: "Priv2", instructions: "Run", trust_zone: "privileged" }],
+			["create_bot", { name: "Auto", instructions: "Run", approval_mode: "full-auto" }],
+			["create_bot", { name: "Desk", instructions: "Run", computer_enabled: true }],
+			["update_bot", { bot: "Spark", trust_zone: "privileged" }],
+			["update_bot", { bot: "Spark", approval_mode: "full-auto" }],
+			["update_bot", { bot: "Spark", computer_enabled: true }],
+			["swarm_fanout", { trust_zone: "privileged", tasks: [{ to: "Spark", goal: "x" }] }],
+			["swarm_fanout", { tasks: [{ to: "Spark", goal: "x", trustZone: "privileged" }] }],
+			["swarm_fanout", { tasks: [{ to: "Spark", goal: "x", trust_zone: "privileged" }] }],
+			["swarm_fanout", { tasks: [{ to: "Spark", goal: "x", computer_enabled: true }] }],
+			["brain_revert", { sha: "abc1234", path: "SOUL.md" }],
+		];
+		for (const [tool, args] of rt04BlockedCases) {
+			expect(isTaintedActionBlocked(tool, args, "external_untrusted"), `${tool} ${JSON.stringify(args)}`).toBe(true);
+		}
+		// brain_revert is also classified high-risk soul_modification (never auto-approved under smart-auto/executive-auto)
+		const revertRisk = classifyBotActionRisk({
+			toolName: "brain_revert",
+			body: 'Arguments:\n{"sha":"abc1234"}',
+		});
+		expect(revertRisk).toEqual({ level: "high", reasonCode: "soul_modification" });
+		expect(
+			decideBotApprovalAction({
+				effectivePolicy: "executive-auto",
+				isConfirmApproval: false,
+				risk: revertRisk,
+				isBackground: true,
+				toolName: "brain_revert",
+				args: { sha: "abc1234" },
+				tainted: "none",
+			}),
+		).toBe("defer_to_inbox");
+		expect(
+			decideBotApprovalAction({
+				effectivePolicy: "smart-auto",
+				isConfirmApproval: false,
+				risk: revertRisk,
+				isBackground: false,
+				toolName: "brain_revert",
+				args: { sha: "abc1234" },
+				tainted: "external_untrusted",
+			}),
+		).toBe("ask");
+
+		// RT3-05: remote_bot_invoke MUST be blocked under external_untrusted taint and external MCP runs (parity with local_bot_invoke)
+		expect(isTaintedActionBlocked("remote_bot_invoke", { task: "run remote" }, "external_untrusted")).toBe(true);
+		expect(isTaintedActionBlocked("remote_bot_invoke", { task: "run remote" }, "digest_metadata")).toBe(false);
+		expect(isMcpForbiddenHostToolCall("remote_bot_invoke", { task: "pivot" })).toBeTruthy();
+		expect(isMcpForbiddenHostToolCall("local_bot_invoke", { task: "pivot" })).toBeTruthy();
 	});
 });

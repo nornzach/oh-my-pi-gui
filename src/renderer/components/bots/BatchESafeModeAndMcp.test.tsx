@@ -437,10 +437,10 @@ describe("Batch E (M9 Safe Mode & M10 MCP External Access)", () => {
 			"true",
 		);
 
-		// Fill out Create Token Grant form (including maxConcurrent) and submit
+		// Fill out Create Token Grant form (including multi-bot checkbox & maxConcurrent) and submit
 		await act(async () => {
 			setReactControlValue(document.querySelector<HTMLInputElement>("[data-mcp-grant-name]"), "Orca Agent");
-			setReactControlValue(document.querySelector<HTMLSelectElement>("[data-mcp-bot-scope]"), CHIEF.id);
+			toggleReactCheckbox(document.querySelector<HTMLInputElement>(`[data-mcp-bot-option="${CHIEF.id}"]`), true);
 			toggleReactCheckbox(document.querySelector<HTMLInputElement>('[data-mcp-action="memory_read"]'), true);
 			setReactControlValue(document.querySelector<HTMLInputElement>("[data-mcp-rate-limit]"), "45");
 			setReactControlValue(document.querySelector<HTMLInputElement>("[data-mcp-max-concurrent]"), "4");
@@ -980,8 +980,18 @@ describe("Batch E (M9 Safe Mode & M10 MCP External Access)", () => {
 		expect(document.querySelector('[data-vault-secret="GITHUB_LOGIN"]')?.textContent).toContain("2FA");
 		expect(document.querySelector('[data-vault-secret="GITHUB_LOGIN"]')?.textContent).toContain("https://github.com");
 
+		// Clicking delete opens a confirmation dialog first (F-18) — does NOT immediately delete on 1 click.
 		await act(async () => {
 			document.querySelector<HTMLButtonElement>('[data-vault-delete="GITHUB_LOGIN"]')?.click();
+		});
+		expect(deleteVaultSecret).not.toHaveBeenCalled();
+		const confirmDeleteBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')).find(
+			btn => btn.textContent?.trim() === "Delete",
+		);
+		expect(confirmDeleteBtn).toBeDefined();
+		await act(async () => {
+			confirmDeleteBtn?.click();
+			await Promise.resolve();
 		});
 		expect(deleteVaultSecret).toHaveBeenCalledWith("GITHUB_LOGIN");
 		expect(document.querySelector('[data-vault-secret="GITHUB_LOGIN"]')).toBeNull();

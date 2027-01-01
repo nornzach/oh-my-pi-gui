@@ -310,6 +310,76 @@ function SystemThemeWatcher() {
 	return null;
 }
 
+export interface BotOpenTargetStoreHandle {
+	restoreConnection: () => Promise<unknown>;
+	loadSavedRemoteHosts: () => Promise<unknown>;
+	selectHostTarget: (hostKey: string, target: BotOpenTarget) => Promise<unknown>;
+	setActiveTarget: (target: BotOpenTarget) => void;
+}
+
+export interface BotOpenTargetBridge {
+	onOpenTarget?: (cb: (target: BotOpenTarget) => void) => (() => void) | undefined;
+	consumePendingOpenTarget?: () => Promise<BotOpenTarget | null>;
+}
+
+export function connectBotOpenTargets(options: {
+	bridge?: BotOpenTargetBridge;
+	openBots: () => void;
+	getStore: () => Promise<BotOpenTargetStoreHandle>;
+}): () => void {
+	let cancelled = false;
+	let openTargetSeq = 0;
+	const applyOpenTarget = (target: BotOpenTarget) => {
+		const seq = ++openTargetSeq;
+		const navTarget: BotOpenTarget = {
+			kind: target.kind,
+			id: target.id,
+			...(target.drawer ? { drawer: target.drawer } : {}),
+		};
+		options.openBots();
+		void options
+			.getStore()
+			.then(async store => {
+				if (cancelled || seq !== openTargetSeq) return;
+				if (target.hostMode) {
+					await store.restoreConnection();
+					if (cancelled || seq !== openTargetSeq) return;
+					if (target.hostMode === "local") {
+						await store.selectHostTarget("local", navTarget);
+					} else if (target.hostMode === "local-docker") {
+						await store.selectHostTarget("local-docker", navTarget);
+					} else if (target.hostMode === "remote" && target.hostId) {
+						await store.loadSavedRemoteHosts();
+						if (cancelled || seq !== openTargetSeq) return;
+						await store.selectHostTarget(`remote:${target.hostId}`, navTarget);
+					} else {
+						store.setActiveTarget(navTarget);
+					}
+					if (!cancelled && seq === openTargetSeq && navTarget.drawer) {
+						store.setActiveTarget(navTarget);
+					}
+					return;
+				}
+				store.setActiveTarget(navTarget);
+				await store.restoreConnection();
+			})
+			.catch(() => undefined);
+	};
+	const unsubscribeOpen = options.bridge?.onOpenTarget?.(applyOpenTarget);
+	void options.bridge
+		?.consumePendingOpenTarget?.()
+		.then(pending => {
+			if (!cancelled && pending && openTargetSeq === 0) {
+				applyOpenTarget(pending);
+			}
+		})
+		.catch(() => undefined);
+	return () => {
+		cancelled = true;
+		unsubscribeOpen?.();
+	};
+}
+
 /**
  * Shell: Sidebar | (TitleBar / ChatStream / InputArea) | PanelContainer,
  * with command palette, extension dialogs, and the model picker overlaid.
@@ -345,37 +415,10 @@ export function App() {
 		} else {
 			timeoutId = window.setTimeout(bootBots, 1200);
 		}
-		let openTargetSeq = 0;
-		const unsubscribeOpen = window.omp?.bots?.onOpenTarget?.(target => {
-			const seq = ++openTargetSeq;
-			const navTarget: BotOpenTarget = {
-				kind: target.kind,
-				id: target.id,
-				...(target.drawer ? { drawer: target.drawer } : {}),
-			};
-			useUiStore.getState().openBots();
-			void loadBotHostModule()
-				.then(async mod => {
-					if (cancelled || seq !== openTargetSeq) return;
-					const store = mod.useBotHostStore.getState();
-					if (target.hostMode) {
-						await store.restoreConnection();
-						if (cancelled || seq !== openTargetSeq) return;
-						if (target.hostMode === "local") {
-							await store.selectHostTarget("local", navTarget);
-						} else if (target.hostMode === "remote" && target.hostId) {
-							await store.loadSavedRemoteHosts();
-							if (cancelled || seq !== openTargetSeq) return;
-							await store.selectHostTarget(`remote:${target.hostId}`, navTarget);
-						} else {
-							store.setActiveTarget(navTarget);
-						}
-						return;
-					}
-					store.setActiveTarget(navTarget);
-					await store.restoreConnection();
-				})
-				.catch(() => undefined);
+		const disposeOpenTargets = connectBotOpenTargets({
+			bridge: window.omp?.bots,
+			openBots: () => useUiStore.getState().openBots(),
+			getStore: () => loadBotHostModule().then(mod => mod.useBotHostStore.getState()),
 		});
 		return () => {
 			cancelled = true;
@@ -383,7 +426,7 @@ export function App() {
 				window.cancelIdleCallback(idleId);
 			}
 			if (timeoutId !== undefined) window.clearTimeout(timeoutId);
-			unsubscribeOpen?.();
+			disposeOpenTargets();
 		};
 	}, []);
 	const sidebarVisible = useUiStore(s => s.sidebarVisible);
@@ -1317,6 +1360,10 @@ export function App() {
 				} else if (action === "new-session") {
 					await newSessionNow();
 				} else if (action === "export-html") {
+					if (useUiStore.getState().botsOpen) {
+						window.dispatchEvent(new CustomEvent("omp:bots-export", { detail: { format: "html" } }));
+						return;
+					}
 					useUiStore.getState().openExportSession();
 				} else if (action === "handoff") {
 					openHandoffDialog();

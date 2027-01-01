@@ -34,34 +34,58 @@ import type {
 	BotContainerStats,
 	BotContextUsageSnapshot,
 	BotDeferredApproval,
+	BotDeleteFileOptions,
+	BotDoctorHealAction,
+	BotDoctorHealResult,
+	BotDoctorReport,
 	BotEvent,
 	BotExecutiveSettings,
+	BotExternalVaultProviderConfig,
+	BotExternalVaultProviderId,
+	BotExternalVaultProviderStatus,
 	BotFileEntry,
 	BotFileWatch,
+	BotFileWatchTestResult,
 	BotGroup,
 	BotGroupMessage,
 	BotGroupSession,
 	BotHumanRequest,
 	BotHumanRequestStatus,
+	BotLabServiceAction,
 	BotLogEntry,
+	BotManageExtensionResult,
+	BotManageLabServiceOptions,
+	BotManageLabServiceResult,
+	BotMcpGrantCallLog,
 	BotMcpGrantPublic,
 	BotMcpServerStatus,
+	BotMemoryFilter,
 	BotMemoryItem,
-	BotMemoryScope,
 	BotMessage,
 	BotMessageSearchHit,
 	BotMigrationBundle,
 	BotMigrationExportOptions,
+	BotMigrationImportOptions,
+	BotMigrationResult,
 	BotOpenLoop,
 	BotProfile,
+	BotRetryDelegationResult,
 	BotRoutine,
 	BotRoutineProposal,
 	BotRun,
 	BotSecretMetaInput,
+	BotSelfExtensionAction,
 	BotSkillItem,
+	BotSpeculativeDiffResult,
+	BotTerminalEvent,
+	BotTerminalOpenOptions,
+	BotTerminalOpenResult,
 	BotThread,
 	BotUsageRunRecord,
+	BotVaultEntry,
 	BotVaultSecretMeta,
+	BotVaultSecretMetaPatch,
+	BotWakeAgentWaitResult,
 	BotWorkspaceSettings,
 	CompanionBridgeStatus,
 	CompanionNodeInfo,
@@ -80,13 +104,16 @@ import type {
 	RemoteDeployResult,
 	RemotePreflightReport,
 	SavedRemoteHost,
+	StartGroupSessionInput,
 	UpdateBotFileWatchInput,
 	UpdateBotInput,
+	UpdateBotMcpGrantInput,
 	UpdateBotMemoryInput,
 	UpdateGroupInput,
 	UpdateRoutineInput,
 	UpdateSavedRemoteHostPatch,
 } from "./bot-protocol";
+import type { CompanionBrainConflict } from "./companion-bridge-protocol";
 import {
 	type ActivityDigest,
 	type BotHostCredential,
@@ -103,7 +130,10 @@ export type BotIpcCommandKey = Extract<
 	`BOTS_${string}` | `BOT_HOST_${string}` | `SCREEN_ASK_${string}` | "PREFS_SCREEN_ASK_SHORTCUT_STATUS"
 >;
 
-export type BotIpcEventKey = Extract<keyof typeof IPC_EVENTS, `BOT_${string}` | `SCREEN_ASK_${string}`>;
+export type BotIpcEventKey = Extract<
+	keyof typeof IPC_EVENTS,
+	`BOT_${string}` | `BOTS_${string}` | `SCREEN_ASK_${string}`
+>;
 
 export interface BotIpcCommandSpec {
 	readonly channel: string;
@@ -196,11 +226,29 @@ export const BOT_IPC_COMMANDS = {
 	BOTS_LOCAL_CREATE_BOT: { channel: IPC_COMMANDS.BOTS_LOCAL_CREATE_BOT, namespace: "bots", method: "createBot" },
 	BOTS_LOCAL_UPDATE_BOT: { channel: IPC_COMMANDS.BOTS_LOCAL_UPDATE_BOT, namespace: "bots", method: "updateBot" },
 	BOTS_LOCAL_DELETE_BOT: { channel: IPC_COMMANDS.BOTS_LOCAL_DELETE_BOT, namespace: "bots", method: "deleteBot" },
+	BOTS_LOCAL_STOP_BOT: { channel: IPC_COMMANDS.BOTS_LOCAL_STOP_BOT, namespace: "bots", method: "stopBot" },
+	BOTS_LOCAL_START_BOT: { channel: IPC_COMMANDS.BOTS_LOCAL_START_BOT, namespace: "bots", method: "startBot" },
+	BOTS_LOCAL_CLONE_BOT: { channel: IPC_COMMANDS.BOTS_LOCAL_CLONE_BOT, namespace: "bots", method: "cloneBot" },
+	BOTS_LOCAL_STOP_ALL_BOTS: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_STOP_ALL_BOTS,
+		namespace: "bots",
+		method: "stopAllBots",
+	},
+	BOTS_LOCAL_BULK_RETIRE_BOTS: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_BULK_RETIRE_BOTS,
+		namespace: "bots",
+		method: "bulkRetireBots",
+	},
 	BOTS_LOCAL_SEND_MESSAGE: { channel: IPC_COMMANDS.BOTS_LOCAL_SEND_MESSAGE, namespace: "bots", method: "sendMessage" },
 	BOTS_LOCAL_LOAD_MESSAGES: {
 		channel: IPC_COMMANDS.BOTS_LOCAL_LOAD_MESSAGES,
 		namespace: "bots",
 		method: "loadMessages",
+	},
+	BOTS_LOCAL_DELETE_MESSAGE: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_DELETE_MESSAGE,
+		namespace: "bots",
+		method: "deleteMessage",
 	},
 	BOTS_LOCAL_RESET_SESSION: {
 		channel: IPC_COMMANDS.BOTS_LOCAL_RESET_SESSION,
@@ -298,7 +346,30 @@ export const BOT_IPC_COMMANDS = {
 		method: "readFileBytes",
 	},
 	BOTS_LOCAL_WRITE_FILE: { channel: IPC_COMMANDS.BOTS_LOCAL_WRITE_FILE, namespace: "bots", method: "writeFile" },
+	BOTS_LOCAL_DELETE_FILE: { channel: IPC_COMMANDS.BOTS_LOCAL_DELETE_FILE, namespace: "bots", method: "deleteFile" },
+	BOTS_LOCAL_MKDIR: { channel: IPC_COMMANDS.BOTS_LOCAL_MKDIR, namespace: "bots", method: "mkdir" },
+	BOTS_LOCAL_RENAME_FILE: { channel: IPC_COMMANDS.BOTS_LOCAL_RENAME_FILE, namespace: "bots", method: "renameFile" },
 	BOTS_LOCAL_RUN_TERMINAL: { channel: IPC_COMMANDS.BOTS_LOCAL_RUN_TERMINAL, namespace: "bots", method: "runTerminal" },
+	BOTS_LOCAL_TERMINAL_OPEN: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_TERMINAL_OPEN,
+		namespace: "bots",
+		method: "openTerminal",
+	},
+	BOTS_LOCAL_TERMINAL_WRITE: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_TERMINAL_WRITE,
+		namespace: "bots",
+		method: "writeTerminal",
+	},
+	BOTS_LOCAL_TERMINAL_RESIZE: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_TERMINAL_RESIZE,
+		namespace: "bots",
+		method: "resizeTerminal",
+	},
+	BOTS_LOCAL_TERMINAL_CLOSE: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_TERMINAL_CLOSE,
+		namespace: "bots",
+		method: "closeTerminal",
+	},
 	BOTS_LOCAL_CREATE_GROUP: { channel: IPC_COMMANDS.BOTS_LOCAL_CREATE_GROUP, namespace: "bots", method: "createGroup" },
 	BOTS_LOCAL_UPDATE_GROUP: { channel: IPC_COMMANDS.BOTS_LOCAL_UPDATE_GROUP, namespace: "bots", method: "updateGroup" },
 	BOTS_LOCAL_TRANSFER_GROUP_OWNER: {
@@ -308,12 +379,32 @@ export const BOT_IPC_COMMANDS = {
 	},
 	BOTS_LOCAL_LIST_WAITS: { channel: IPC_COMMANDS.BOTS_LOCAL_LIST_WAITS, namespace: "bots", method: "listWaits" },
 	BOTS_LOCAL_CLOSE_WAIT: { channel: IPC_COMMANDS.BOTS_LOCAL_CLOSE_WAIT, namespace: "bots", method: "closeWait" },
+	BOTS_LOCAL_WAKE_AGENT_WAIT: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_WAKE_AGENT_WAIT,
+		namespace: "bots",
+		method: "wakeAgentWait",
+	},
+	BOTS_LOCAL_EXTEND_AGENT_WAIT: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_EXTEND_AGENT_WAIT,
+		namespace: "bots",
+		method: "extendAgentWait",
+	},
 	BOTS_LOCAL_MCP_STATUS: { channel: IPC_COMMANDS.BOTS_LOCAL_MCP_STATUS, namespace: "bots", method: "getMcpStatus" },
 	BOTS_LOCAL_MCP_TOGGLE: { channel: IPC_COMMANDS.BOTS_LOCAL_MCP_TOGGLE, namespace: "bots", method: "setMcpEnabled" },
 	BOTS_LOCAL_MCP_CREATE_GRANT: {
 		channel: IPC_COMMANDS.BOTS_LOCAL_MCP_CREATE_GRANT,
 		namespace: "bots",
 		method: "createMcpGrant",
+	},
+	BOTS_LOCAL_MCP_UPDATE_GRANT: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_MCP_UPDATE_GRANT,
+		namespace: "bots",
+		method: "updateMcpGrant",
+	},
+	BOTS_LOCAL_MCP_GRANT_LOGS: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_MCP_GRANT_LOGS,
+		namespace: "bots",
+		method: "listMcpGrantLogs",
 	},
 	BOTS_LOCAL_MCP_REVOKE_GRANT: {
 		channel: IPC_COMMANDS.BOTS_LOCAL_MCP_REVOKE_GRANT,
@@ -336,10 +427,35 @@ export const BOT_IPC_COMMANDS = {
 		namespace: "bots",
 		method: "loadGroupMessages",
 	},
+	BOTS_LOCAL_CLEAR_GROUP_MESSAGES: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_CLEAR_GROUP_MESSAGES,
+		namespace: "bots",
+		method: "clearGroupMessages",
+	},
 	BOTS_LOCAL_LIST_GROUP_SESSIONS: {
 		channel: IPC_COMMANDS.BOTS_LOCAL_LIST_GROUP_SESSIONS,
 		namespace: "bots",
 		method: "listGroupSessions",
+	},
+	BOTS_LOCAL_START_GROUP_SESSION: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_START_GROUP_SESSION,
+		namespace: "bots",
+		method: "startGroupSession",
+	},
+	BOTS_LOCAL_PAUSE_GROUP_SESSION: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_PAUSE_GROUP_SESSION,
+		namespace: "bots",
+		method: "pauseGroupSession",
+	},
+	BOTS_LOCAL_RESUME_GROUP_SESSION: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_RESUME_GROUP_SESSION,
+		namespace: "bots",
+		method: "resumeGroupSession",
+	},
+	BOTS_LOCAL_EXTEND_GROUP_SESSION: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_EXTEND_GROUP_SESSION,
+		namespace: "bots",
+		method: "extendGroupSession",
 	},
 	BOTS_LOCAL_CANCEL_GROUP_SESSION: {
 		channel: IPC_COMMANDS.BOTS_LOCAL_CANCEL_GROUP_SESSION,
@@ -382,6 +498,11 @@ export const BOT_IPC_COMMANDS = {
 		namespace: "bots",
 		method: "updateFileWatch",
 	},
+	BOTS_LOCAL_WATCHES_TEST: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_WATCHES_TEST,
+		namespace: "bots",
+		method: "testFileWatch",
+	},
 	BOTS_LOCAL_WATCHES_DELETE: {
 		channel: IPC_COMMANDS.BOTS_LOCAL_WATCHES_DELETE,
 		namespace: "bots",
@@ -423,6 +544,11 @@ export const BOT_IPC_COMMANDS = {
 		namespace: "bots",
 		method: "cancelDelegation",
 	},
+	BOTS_LOCAL_RETRY_DELEGATION: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_RETRY_DELEGATION,
+		namespace: "bots",
+		method: "retryDelegation",
+	},
 	BOTS_LOCAL_SEARCH_MESSAGES: {
 		channel: IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES,
 		namespace: "bots",
@@ -432,6 +558,11 @@ export const BOT_IPC_COMMANDS = {
 		channel: IPC_COMMANDS.BOTS_LOCAL_EXPORT_MIGRATION,
 		namespace: "bots",
 		method: "exportMigrationBundle",
+	},
+	BOTS_LOCAL_IMPORT_MIGRATION: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_IMPORT_MIGRATION,
+		namespace: "bots",
+		method: "importMigrationBundle",
 	},
 	BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED: {
 		channel: IPC_COMMANDS.BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED,
@@ -452,6 +583,11 @@ export const BOT_IPC_COMMANDS = {
 		channel: IPC_COMMANDS.BOTS_LOCAL_MARK_BRIEFING_READ,
 		namespace: "bots",
 		method: "markBriefingRead",
+	},
+	BOTS_LOCAL_MARK_ALL_BRIEFINGS_READ: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_MARK_ALL_BRIEFINGS_READ,
+		namespace: "bots",
+		method: "markAllBriefingsRead",
 	},
 	BOTS_LOCAL_RATE_BRIEFING: {
 		channel: IPC_COMMANDS.BOTS_LOCAL_RATE_BRIEFING,
@@ -482,6 +618,11 @@ export const BOT_IPC_COMMANDS = {
 		channel: IPC_COMMANDS.BOTS_LOCAL_DISCARD_SPECULATIVE_BRANCH,
 		namespace: "bots",
 		method: "discardSpeculativeBranch",
+	},
+	BOTS_LOCAL_BRIEFING_SPECULATIVE_DIFF: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_BRIEFING_SPECULATIVE_DIFF,
+		namespace: "bots",
+		method: "getBriefingSpeculativeDiff",
 	},
 	BOTS_LOCAL_LIST_OPEN_LOOPS: {
 		channel: IPC_COMMANDS.BOTS_LOCAL_LIST_OPEN_LOOPS,
@@ -538,10 +679,45 @@ export const BOT_IPC_COMMANDS = {
 		namespace: "bots",
 		method: "setVaultSecret",
 	},
+	BOTS_LOCAL_VAULT_UPDATE_META: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_VAULT_UPDATE_META,
+		namespace: "bots",
+		method: "updateVaultSecretMeta",
+	},
 	BOTS_LOCAL_DELETE_VAULT_SECRET: {
 		channel: IPC_COMMANDS.BOTS_LOCAL_DELETE_VAULT_SECRET,
 		namespace: "bots",
 		method: "deleteVaultSecret",
+	},
+	BOTS_LOCAL_GET_VAULT_PROVIDERS: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_GET_VAULT_PROVIDERS,
+		namespace: "bots",
+		method: "getExternalVaultProviders",
+	},
+	BOTS_LOCAL_SET_VAULT_PROVIDER: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_SET_VAULT_PROVIDER,
+		namespace: "bots",
+		method: "setExternalVaultProvider",
+	},
+	BOTS_LOCAL_RUN_DOCTOR: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_RUN_DOCTOR,
+		namespace: "bots",
+		method: "runDoctor",
+	},
+	BOTS_LOCAL_DOCTOR_HEAL: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_DOCTOR_HEAL,
+		namespace: "bots",
+		method: "runDoctorHeal",
+	},
+	BOTS_LOCAL_MANAGE_EXTENSION: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_MANAGE_EXTENSION,
+		namespace: "bots",
+		method: "manageSelfExtension",
+	},
+	BOTS_LOCAL_MANAGE_LAB_SERVICE: {
+		channel: IPC_COMMANDS.BOTS_LOCAL_MANAGE_LAB_SERVICE,
+		namespace: "bots",
+		method: "manageBotLabService",
 	},
 	BOTS_LOCAL_LIST_BRAIN_FILES: {
 		channel: IPC_COMMANDS.BOTS_LOCAL_LIST_BRAIN_FILES,
@@ -633,6 +809,11 @@ export const BOT_IPC_COMMANDS = {
 		namespace: "bots",
 		method: "triggerBackgroundTrack",
 	},
+	BOTS_CONSUME_PENDING_OPEN_TARGET: {
+		channel: IPC_COMMANDS.BOTS_CONSUME_PENDING_OPEN_TARGET,
+		namespace: "bots",
+		method: "consumePendingOpenTarget",
+	},
 
 	// Docker & Remote Deployment
 	BOTS_DOCKER_STATUS: { channel: IPC_COMMANDS.BOTS_DOCKER_STATUS, namespace: "bots", method: "dockerStatus" },
@@ -649,6 +830,11 @@ export const BOT_IPC_COMMANDS = {
 
 export const BOT_IPC_EVENTS = {
 	BOT_EVENT: { channel: IPC_EVENTS.BOT_EVENT, namespace: "bots", method: "onEvent" },
+	BOTS_LOCAL_TERMINAL_EVENT: {
+		channel: IPC_EVENTS.BOTS_LOCAL_TERMINAL_EVENT,
+		namespace: "bots",
+		method: "onTerminalEvent",
+	},
 	BOT_OPEN_TARGET: { channel: IPC_EVENTS.BOT_OPEN_TARGET, namespace: "bots", method: "onOpenTarget" },
 	BOT_DEPLOY_PROGRESS: { channel: IPC_EVENTS.BOT_DEPLOY_PROGRESS, namespace: "bots", method: "onDeployProgress" },
 	SCREEN_ASK_CAPTURE_READY: {
@@ -732,6 +918,19 @@ export interface BotIpcInvokeContract {
 	BOTS_LOCAL_CREATE_BOT: { args: [input: CreateBotInput]; result: BotProfile };
 	BOTS_LOCAL_UPDATE_BOT: { args: [botId: string, patch: UpdateBotInput]; result: BotProfile };
 	BOTS_LOCAL_DELETE_BOT: { args: [botId: string]; result: void };
+	BOTS_LOCAL_STOP_BOT: { args: [botId: string]; result: BotProfile };
+	BOTS_LOCAL_START_BOT: { args: [botId: string]; result: BotProfile };
+	BOTS_LOCAL_CLONE_BOT: { args: [botId: string, name?: string]; result: BotProfile };
+	BOTS_LOCAL_STOP_ALL_BOTS: { args: []; result: { ok: boolean; stoppedBotIds: string[]; cancelledRunCount: number } };
+	BOTS_LOCAL_BULK_RETIRE_BOTS: {
+		args: [botIds: string[]];
+		result: {
+			ok: boolean;
+			retiredBotIds: string[];
+			skippedBotIds: string[];
+			errors?: Array<{ botId: string; error: string }>;
+		};
+	};
 	BOTS_LOCAL_SEND_MESSAGE: {
 		args: [
 			botId: string,
@@ -745,6 +944,10 @@ export interface BotIpcInvokeContract {
 	BOTS_LOCAL_LOAD_MESSAGES: {
 		args: [botId: string, options?: { limit?: number; beforeCreatedAt?: number; threadId?: string | null }];
 		result: BotMessage[];
+	};
+	BOTS_LOCAL_DELETE_MESSAGE: {
+		args: [botId: string, messageId: string, threadId?: string | null];
+		result: { ok: boolean; deleted: boolean };
 	};
 	BOTS_LOCAL_RESET_SESSION: { args: [botId: string]; result: void };
 	BOTS_LOCAL_COMPACT_CONTEXT: {
@@ -813,10 +1016,23 @@ export interface BotIpcInvokeContract {
 		args: [botId: string, path: string, content: string | Uint8Array | ArrayBuffer];
 		result: void;
 	};
+	BOTS_LOCAL_DELETE_FILE: {
+		args: [botId: string, path: string, options?: BotDeleteFileOptions];
+		result: { ok: boolean };
+	};
+	BOTS_LOCAL_MKDIR: { args: [botId: string, path: string]; result: { ok: boolean } };
+	BOTS_LOCAL_RENAME_FILE: { args: [botId: string, fromPath: string, toPath: string]; result: { ok: boolean } };
 	BOTS_LOCAL_RUN_TERMINAL: {
 		args: [botId: string, command: string];
 		result: { stdout: string; stderr: string; exitCode: number };
 	};
+	BOTS_LOCAL_TERMINAL_OPEN: {
+		args: [botId: string, options: BotTerminalOpenOptions];
+		result: BotTerminalOpenResult;
+	};
+	BOTS_LOCAL_TERMINAL_WRITE: { args: [sessionId: string, data: string]; result: { ok: boolean } };
+	BOTS_LOCAL_TERMINAL_RESIZE: { args: [sessionId: string, cols: number, rows: number]; result: { ok: boolean } };
+	BOTS_LOCAL_TERMINAL_CLOSE: { args: [sessionId: string]; result: { ok: boolean } };
 	BOTS_LOCAL_CREATE_GROUP: { args: [input: CreateGroupInput]; result: BotGroup };
 	BOTS_LOCAL_UPDATE_GROUP: { args: [groupId: string, patch: UpdateGroupInput]; result: BotGroup };
 	BOTS_LOCAL_TRANSFER_GROUP_OWNER: {
@@ -825,9 +1041,16 @@ export interface BotIpcInvokeContract {
 	};
 	BOTS_LOCAL_LIST_WAITS: { args: [botId?: string, includeClosed?: boolean]; result: BotAgentWait[] };
 	BOTS_LOCAL_CLOSE_WAIT: { args: [waitId: string, note?: string]; result: BotAgentWait | null };
+	BOTS_LOCAL_WAKE_AGENT_WAIT: { args: [waitId: string, note?: string]; result: BotWakeAgentWaitResult };
+	BOTS_LOCAL_EXTEND_AGENT_WAIT: { args: [waitId: string, hours: number]; result: BotAgentWait | null };
 	BOTS_LOCAL_MCP_STATUS: { args: []; result: BotMcpServerStatus };
 	BOTS_LOCAL_MCP_TOGGLE: { args: [enabled: boolean, port?: number]; result: BotMcpServerStatus };
 	BOTS_LOCAL_MCP_CREATE_GRANT: { args: [input: CreateBotMcpGrantInput]; result: CreateBotMcpGrantResult };
+	BOTS_LOCAL_MCP_UPDATE_GRANT: {
+		args: [grantId: string, patch: UpdateBotMcpGrantInput];
+		result: BotMcpGrantPublic | null;
+	};
+	BOTS_LOCAL_MCP_GRANT_LOGS: { args: [grantId: string, limit?: number]; result: BotMcpGrantCallLog[] };
 	BOTS_LOCAL_MCP_REVOKE_GRANT: { args: [grantId: string]; result: BotMcpGrantPublic | null };
 	BOTS_LOCAL_MCP_DELETE_GRANT: { args: [grantId: string]; result: { ok: boolean } };
 	BOTS_LOCAL_DELETE_GROUP: { args: [groupId: string]; result: void };
@@ -839,9 +1062,23 @@ export interface BotIpcInvokeContract {
 		args: [groupId: string, options?: { limit?: number; beforeCreatedAt?: number }];
 		result: BotGroupMessage[];
 	};
+	BOTS_LOCAL_CLEAR_GROUP_MESSAGES: { args: [groupId: string]; result: { ok: boolean; clearedCount: number } };
 	BOTS_LOCAL_LIST_GROUP_SESSIONS: {
 		args: [options?: { groupId?: string; limit?: number }];
 		result: BotGroupSession[];
+	};
+	BOTS_LOCAL_START_GROUP_SESSION: {
+		args: [groupId: string, input: StartGroupSessionInput];
+		result: BotGroupSession;
+	};
+	BOTS_LOCAL_PAUSE_GROUP_SESSION: { args: [groupId: string, sessionId: string]; result: BotGroupSession | null };
+	BOTS_LOCAL_RESUME_GROUP_SESSION: {
+		args: [groupId: string, sessionId: string, guidance?: string];
+		result: BotGroupSession | null;
+	};
+	BOTS_LOCAL_EXTEND_GROUP_SESSION: {
+		args: [groupId: string, sessionId: string, extraRounds?: number];
+		result: BotGroupSession | null;
 	};
 	BOTS_LOCAL_CANCEL_GROUP_SESSION: { args: [sessionId: string]; result: BotGroupSession | null };
 	BOTS_LOCAL_ARCHIVE_GROUP: { args: [groupId: string, archived: boolean]; result: BotGroup };
@@ -850,7 +1087,7 @@ export interface BotIpcInvokeContract {
 	BOTS_LOCAL_GET_STATS: { args: [botId: string]; result: BotContainerStats };
 	BOTS_LOCAL_LIST_LOGS: { args: [botId?: string, limit?: number]; result: BotLogEntry[] };
 	BOTS_LOCAL_MEMORY_LIST: {
-		args: [filter?: { scope?: BotMemoryScope; scopeId?: string; query?: string; limit?: number }];
+		args: [filter?: BotMemoryFilter];
 		result: BotMemoryItem[];
 	};
 	BOTS_LOCAL_MEMORY_ADD: { args: [input: CreateBotMemoryInput]; result: BotMemoryItem };
@@ -859,6 +1096,7 @@ export interface BotIpcInvokeContract {
 	BOTS_LOCAL_WATCHES_LIST: { args: [botId?: string]; result: BotFileWatch[] };
 	BOTS_LOCAL_WATCHES_CREATE: { args: [input: CreateBotFileWatchInput]; result: BotFileWatch };
 	BOTS_LOCAL_WATCHES_UPDATE: { args: [id: string, patch: UpdateBotFileWatchInput]; result: BotFileWatch | null };
+	BOTS_LOCAL_WATCHES_TEST: { args: [id: string]; result: BotFileWatchTestResult };
 	BOTS_LOCAL_WATCHES_DELETE: { args: [id: string]; result: { ok: boolean } };
 	BOTS_LOCAL_CONNECTORS_SEARCH: {
 		args: [
@@ -883,12 +1121,18 @@ export interface BotIpcInvokeContract {
 	};
 	BOTS_LOCAL_ANSWER_DELEGATION: { args: [workRef: string, answer: string]; result: { ok: boolean; error?: string } };
 	BOTS_LOCAL_CANCEL_DELEGATION: BotCancelDelegationIpcContract;
+	BOTS_LOCAL_RETRY_DELEGATION: { args: [workRef: string]; result: BotRetryDelegationResult };
 	BOTS_LOCAL_SEARCH_MESSAGES: { args: [query: string, limit?: number]; result: BotMessageSearchHit[] };
 	BOTS_LOCAL_EXPORT_MIGRATION: { args: [options?: BotMigrationExportOptions]; result: BotMigrationBundle };
+	BOTS_LOCAL_IMPORT_MIGRATION: {
+		args: [bundle: BotMigrationBundle, options?: BotMigrationImportOptions];
+		result: BotMigrationResult;
+	};
 	BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED: { args: []; result: LocalModelAuthSeedSnapshot };
 	BOTS_LOCAL_REFRESH_MODELS: { args: []; result: { refreshed: number; deferred: number } };
 	BOTS_LOCAL_LIST_BRIEFINGS: { args: [options?: { botId?: string; limit?: number }]; result: BotBriefing[] };
 	BOTS_LOCAL_MARK_BRIEFING_READ: { args: [id: string]; result: BotBriefing | null };
+	BOTS_LOCAL_MARK_ALL_BRIEFINGS_READ: { args: [botId?: string]; result: { ok: boolean; count: number } };
 	BOTS_LOCAL_RATE_BRIEFING: { args: [id: string, rating: -1 | 0 | 1]; result: BotBriefing | null };
 	BOTS_LOCAL_RECORD_BRIEFING_SIGNAL: {
 		args: [id: string, signal: "replied" | "dismissed"];
@@ -920,6 +1164,10 @@ export interface BotIpcInvokeContract {
 			output?: string;
 			error?: string;
 		};
+	};
+	BOTS_LOCAL_BRIEFING_SPECULATIVE_DIFF: {
+		args: [briefingId: string];
+		result: BotSpeculativeDiffResult;
 	};
 	BOTS_LOCAL_LIST_OPEN_LOOPS: {
 		args: [options?: { botId?: string; status?: string | readonly string[] }];
@@ -985,9 +1233,28 @@ export interface BotIpcInvokeContract {
 		args: [keyName: string, value: string, meta?: BotSecretMetaInput];
 		result: { ok: boolean; secret?: BotVaultSecretMeta; error?: string };
 	};
+	BOTS_LOCAL_VAULT_UPDATE_META: {
+		args: [keyName: string, meta: BotVaultSecretMetaPatch];
+		result: BotVaultEntry;
+	};
 	BOTS_LOCAL_DELETE_VAULT_SECRET: {
 		args: [keyName: string];
 		result: { ok: boolean; deleted?: boolean; error?: string };
+	};
+	BOTS_LOCAL_GET_VAULT_PROVIDERS: { args: []; result: BotExternalVaultProviderStatus[] };
+	BOTS_LOCAL_SET_VAULT_PROVIDER: {
+		args: [id: BotExternalVaultProviderId, config: BotExternalVaultProviderConfig];
+		result: BotExternalVaultProviderStatus;
+	};
+	BOTS_LOCAL_RUN_DOCTOR: { args: []; result: BotDoctorReport };
+	BOTS_LOCAL_DOCTOR_HEAL: { args: [action: BotDoctorHealAction]; result: BotDoctorHealResult };
+	BOTS_LOCAL_MANAGE_EXTENSION: {
+		args: [slug: string, action: BotSelfExtensionAction, options?: { kind?: "extension" | "mcp" }];
+		result: BotManageExtensionResult;
+	};
+	BOTS_LOCAL_MANAGE_LAB_SERVICE: {
+		args: [name: string, action: BotLabServiceAction, options?: BotManageLabServiceOptions];
+		result: BotManageLabServiceResult;
 	};
 	BOTS_LOCAL_LIST_BRAIN_FILES: { args: []; result: BotBrainFileEntry[] };
 	BOTS_LOCAL_READ_BRAIN_FILE: {
@@ -1035,7 +1302,7 @@ export interface BotIpcInvokeContract {
 	};
 	BOTS_LOCAL_TEST_MESSAGING_CHANNEL: {
 		args: [config: MessagingChannelConfig];
-		result: { ok: boolean; error?: string; latencyMs?: number };
+		result: { ok: boolean; error?: string; latencyMs?: number; message?: string };
 	};
 	BOTS_LOCAL_GET_CHANNEL_STATUSES: { args: []; result: ChannelStatusSnapshot[] };
 	BOTS_LOCAL_LIST_COMPANION_NODES: { args: []; result: CompanionNodeInfo[] };
@@ -1060,12 +1327,17 @@ export interface BotIpcInvokeContract {
 			syncedAt?: string | null;
 			memoriesSynced?: number;
 			openLoopsSynced?: number;
+			conflicts?: CompanionBrainConflict[];
 			error?: string;
 		};
 	};
 	BOTS_LOCAL_TRIGGER_BACKGROUND_TRACK: {
 		args: [botId: string, track: "heartbeat" | "sleep_dream" | "proactive_exec" | "weekly_evolution"];
 		result: { ok: boolean; runId?: string; error?: string };
+	};
+	BOTS_CONSUME_PENDING_OPEN_TARGET: {
+		args: [];
+		result: BotOpenTarget | null;
 	};
 
 	// Docker & Remote Deployment
@@ -1079,6 +1351,7 @@ export interface BotIpcInvokeContract {
 
 export interface BotIpcEventPayloadMap {
 	BOT_EVENT: BotEvent;
+	BOTS_LOCAL_TERMINAL_EVENT: BotTerminalEvent;
 	BOT_OPEN_TARGET: BotOpenTarget;
 	BOT_DEPLOY_PROGRESS: RemoteDeployProgress;
 	SCREEN_ASK_CAPTURE_READY: { token: string };

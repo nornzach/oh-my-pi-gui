@@ -6,6 +6,7 @@ import {
 	ChevronRight,
 	Clock3,
 	GitBranch,
+	Lock,
 	RotateCcw,
 	ShieldAlert,
 	ShieldCheck,
@@ -23,6 +24,8 @@ import type {
 	BotLogEntry,
 	BotMessage,
 	BotProfile,
+	BotResourceLockWaitInfo,
+	BotRoutine,
 	BotRun,
 	BotToolStep,
 } from "../../../shared/bot-protocol";
@@ -51,6 +54,7 @@ export interface BotActivityPanelProps {
 export type ActivityFilter = "all" | "runs" | "delegations" | "audit" | "logs";
 const ACTIVITY_FILTER_KEYS: readonly ActivityFilter[] = ["all", "runs", "delegations", "audit", "logs"];
 const EMPTY_RUNS: BotRun[] = [];
+const EMPTY_ROUTINES: BotRoutine[] = [];
 const EMPTY_DELEGATIONS: BotDelegation[] = [];
 const EMPTY_AUDIT: BotAuditEntry[] = [];
 const EMPTY_APPROVALS: BotApproval[] = [];
@@ -68,13 +72,138 @@ function formatCompactTokens(tokens: number): string {
 }
 
 function formatRunUsageLabel(run: BotRun): string | null {
-	const totalTokens = (run.inputTokens ?? 0) + (run.outputTokens ?? 0);
+	const totalTokens =
+		(run.inputTokens ?? 0) + (run.outputTokens ?? 0) + (run.cacheReadTokens ?? 0) + (run.cacheWriteTokens ?? 0);
 	const cost = run.costUsd ?? 0;
 	if (totalTokens <= 0 && cost <= 0) return null;
 	const parts: string[] = [];
 	if (cost > 0) parts.push(`$${cost < 0.01 ? cost.toFixed(4) : cost.toFixed(3)}`);
 	if (totalTokens > 0) parts.push(`${formatCompactTokens(totalTokens)} tok`);
 	return parts.join(" · ");
+}
+
+interface RunTokenMetrics {
+	inputTokens: number;
+	cacheReadTokens: number;
+	cacheWriteTokens: number;
+	outputTokens: number;
+	totalTokens: number;
+	promptInputTokens: number;
+	turns: number;
+	cacheHitPct: number | null;
+	lowCacheHitWarning: boolean;
+}
+
+function computeRunTokenMetrics(run: BotRun): RunTokenMetrics {
+	const inputTokens = Math.max(0, run.inputTokens ?? 0);
+	const cacheReadTokens = Math.max(0, run.cacheReadTokens ?? 0);
+	const cacheWriteTokens = Math.max(0, run.cacheWriteTokens ?? 0);
+	const outputTokens = Math.max(0, run.outputTokens ?? 0);
+	const totalTokens = inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens;
+	const promptInputTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
+	const turns = Math.max(0, run.turns ?? 0);
+	const hasCacheSignal = cacheReadTokens > 0 || cacheWriteTokens > 0 || turns >= 2;
+	const cacheHitPct =
+		promptInputTokens > 0 && hasCacheSignal ? Math.round((cacheReadTokens / promptInputTokens) * 100) : null;
+	const lowCacheHitWarning = turns >= 2 && cacheHitPct !== null && cacheHitPct < 30;
+	return {
+		inputTokens,
+		cacheReadTokens,
+		cacheWriteTokens,
+		outputTokens,
+		totalTokens,
+		promptInputTokens,
+		turns,
+		cacheHitPct,
+		lowCacheHitWarning,
+	};
+}
+
+interface RunWaterfallRow {
+	id: string;
+	kind: "llm" | "tool";
+	label: string;
+	state?: BotToolStep["state"];
+	startMs: number;
+	endMs: number;
+	durationMs: number;
+	leftPct: number;
+	widthPct: number;
+}
+
+const MIN_LLM_GAP_MS = 25;
+
+function buildRunWaterfallRows(
+	run: BotRun,
+	steps: readonly BotToolStep[],
+	liveNow: number,
+	llmGapLabel: string,
+): { totalSpanMs: number; rows: RunWaterfallRow[] } {
+	if (steps.length === 0) return { totalSpanMs: 0, rows: [] };
+	const sorted = [...steps].sort((a, b) => a.startedAt - b.startedAt);
+	const firstStepStart = sorted[0]?.startedAt ?? liveNow;
+	const originMs = run.startedAt != null ? Math.min(run.startedAt, firstStepStart) : firstStepStart;
+	let maxStepEnd = originMs;
+	for (const step of sorted) {
+		const candidateEnd =
+			step.endedAt ?? (step.state === "running" ? Math.max(liveNow, step.startedAt) : step.startedAt);
+		if (candidateEnd > maxStepEnd) maxStepEnd = candidateEnd;
+	}
+	const endMs = Math.max(
+		maxStepEnd,
+		run.endedAt ?? (run.state === "running" ? Math.max(liveNow, originMs) : maxStepEnd),
+	);
+	const totalSpanMs = Math.max(1, endMs - originMs);
+	const rawRows: Array<Omit<RunWaterfallRow, "leftPct" | "widthPct">> = [];
+	let cursor = originMs;
+	let gapIndex = 0;
+
+	for (const step of sorted) {
+		const stepStart = Math.max(originMs, step.startedAt);
+		const stepEnd = Math.max(
+			stepStart,
+			step.endedAt ?? (step.state === "running" ? Math.max(liveNow, stepStart) : stepStart),
+		);
+		if (stepStart - cursor >= MIN_LLM_GAP_MS) {
+			rawRows.push({
+				id: `llm-${gapIndex++}`,
+				kind: "llm",
+				label: llmGapLabel,
+				startMs: cursor,
+				endMs: stepStart,
+				durationMs: stepStart - cursor,
+			});
+		}
+		rawRows.push({
+			id: step.id,
+			kind: "tool",
+			label: step.toolName,
+			state: step.state,
+			startMs: stepStart,
+			endMs: stepEnd,
+			durationMs: Math.max(0, stepEnd - stepStart),
+		});
+		cursor = Math.max(cursor, stepEnd);
+	}
+
+	if (endMs - cursor >= MIN_LLM_GAP_MS) {
+		rawRows.push({
+			id: `llm-${gapIndex++}`,
+			kind: "llm",
+			label: llmGapLabel,
+			startMs: cursor,
+			endMs,
+			durationMs: endMs - cursor,
+		});
+	}
+
+	const rows: RunWaterfallRow[] = rawRows.map(row => {
+		const leftPct = Math.max(0, Math.min(100, ((row.startMs - originMs) / totalSpanMs) * 100));
+		const rawWidthPct = (row.durationMs / totalSpanMs) * 100;
+		const widthPct = Math.max(2, Math.min(100 - leftPct, rawWidthPct));
+		return { ...row, leftPct, widthPct };
+	});
+	return { totalSpanMs, rows };
 }
 
 function formatApprovalCountdown(ms: number): string {
@@ -139,6 +268,7 @@ export function BotActivityPanel({
 	const connectionState = useBotHostStore(s => (workspaceActive ? s.connectionState : "disconnected"));
 	const isRemoteDisconnected = hostMode !== "local" && !connected && connectionState !== "connected";
 	const runs = useBotHostStore(s => (needsRuns ? s.runs : EMPTY_RUNS));
+	const routines = useBotHostStore(s => (needsRuns ? s.routines : EMPTY_ROUTINES));
 	const delegations = useBotHostStore(s => (needsDelegations ? s.delegations : EMPTY_DELEGATIONS));
 	const audit = useBotHostStore(s => (needsAudit ? s.audit : EMPTY_AUDIT));
 	const approvals = useBotHostStore(s => (needsAudit ? s.approvals : EMPTY_APPROVALS));
@@ -152,6 +282,7 @@ export function BotActivityPanel({
 	const threadMessagesById = useBotHostStore(s => (needsRuns ? s.threadMessages : EMPTY_MESSAGES_MAP));
 	const groupMessagesById = useBotHostStore(s => (needsRuns ? s.groupMessages : EMPTY_GROUP_MESSAGES_MAP));
 	const cancelRun = useBotHostStore(s => s.cancelRun);
+	const retryDelegation = useBotHostStore(s => s.retryDelegation);
 	const resolveApproval = useBotHostStore(s => s.resolveApproval);
 	const requestJumpToRun = useBotHostStore(s => s.requestJumpToRun);
 	const setActiveTarget = useBotHostStore(s => s.setActiveTarget);
@@ -201,6 +332,16 @@ export function BotActivityPanel({
 		for (const bot of bots) map.set(bot.id, bot.name);
 		return map;
 	}, [bots]);
+
+	const lockWaitByBot = useMemo(() => {
+		const map = new Map<string, BotResourceLockWaitInfo>();
+		for (const run of runs) {
+			if ((run.state === "running" || run.state === "queued") && run.waitingOnResource && !map.has(run.botId)) {
+				map.set(run.botId, run.waitingOnResource);
+			}
+		}
+		return map;
+	}, [runs]);
 
 	const memberSet = useMemo(
 		() => (groupId && groupMemberIds ? new Set(groupMemberIds) : null),
@@ -369,9 +510,13 @@ export function BotActivityPanel({
 		return null;
 	};
 
+	const routineIds = useMemo(() => new Set(routines.map(r => r.id)), [routines]);
+
 	const canRetryRun = (run: BotRun): boolean => {
 		if (run.state !== "failed") return false;
-		if (run.routineId) return true;
+		if (run.routineId) {
+			return !run.routineId.startsWith("track:") && routineIds.has(run.routineId);
+		}
 		return findRetrySourceMessage(run) !== null;
 	};
 
@@ -584,6 +729,21 @@ export function BotActivityPanel({
 												const isExpanded = Boolean(expandedDelegations[item.id]);
 												const bodyText = item.result || item.goal;
 												const canJumpBot = botNames.has(item.toBotId);
+												const isLiveDelegation =
+													item.state === "running" || item.state === "queued" || item.state === "waiting";
+												const delegationLock = isLiveDelegation
+													? (lockWaitByBot.get(item.toBotId) ?? null)
+													: null;
+												const delegationLockLabel = delegationLock
+													? t(
+															delegationLock.kind === "browser"
+																? "bots.lock.waitingBrowser"
+																: "bots.lock.waitingWorkspace",
+															{ holder: delegationLock.holderBotName },
+														)
+													: null;
+												const canRetryDelegation = item.state === "failed" || item.state === "cancelled";
+												const isRetryingDelegation = Boolean(busyIds[`retry-del:${item.workRef}`]);
 												return (
 													<div key={item.id} className="omp-bot-surface-subtle p-2.5 text-omp-xs">
 														<div className="flex items-center justify-between gap-2">
@@ -602,19 +762,48 @@ export function BotActivityPanel({
 																	)}
 																</span>
 															</div>
-															<span
-																className={cx(
-																	"rounded-full px-2 py-0.5 text-omp-xxs font-medium",
-																	delegationBadgeTone(item.state),
+															<div className="flex shrink-0 items-center gap-1.5">
+																{canRetryDelegation && (
+																	<button
+																		type="button"
+																		data-activity-delegation-retry={item.workRef}
+																		disabled={isRetryingDelegation || isRemoteDisconnected}
+																		title={t("bots.delegation.retry")}
+																		onClick={() =>
+																			void runBusyAction(`retry-del:${item.workRef}`, async () => {
+																				const res = await retryDelegation(item.workRef);
+																				if (!res.ok) {
+																					throw new Error(res.error || t("bots.error.generic"));
+																				}
+																			})
+																		}
+																		className="inline-flex items-center gap-1 rounded-md border border-(--omp-accent)/35 bg-(--omp-accent-dim)/60 px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-accent) hover:bg-(--omp-accent-dim) disabled:cursor-not-allowed disabled:opacity-45"
+																	>
+																		<RotateCcw
+																			size={10}
+																			className={cx(isRetryingDelegation && "animate-spin")}
+																		/>
+																		<span>
+																			{isRetryingDelegation
+																				? t("bots.delegation.retrying")
+																				: t("bots.delegation.retry")}
+																		</span>
+																	</button>
 																)}
-															>
-																{t(`bots.delegation.${item.state}` as Parameters<typeof t>[0])}
-															</span>
+																<span
+																	className={cx(
+																		"rounded-full px-2 py-0.5 text-omp-xxs font-medium",
+																		delegationBadgeTone(item.state),
+																	)}
+																>
+																	{t(`bots.delegation.${item.state}` as Parameters<typeof t>[0])}
+																</span>
+															</div>
 														</div>
 														<div className="mt-1 flex items-center justify-between gap-2 text-omp-xxs text-(--omp-text-secondary)">
 															<span className="truncate">
-																{botNames.get(item.fromBotId) ?? item.fromBotId} →{" "}
-																{botNames.get(item.toBotId) ?? item.toBotId}
+																{botNames.get(item.fromBotId) ?? item.fromBotName ?? item.fromBotId} →{" "}
+																{botNames.get(item.toBotId) ?? item.toBotName ?? item.toBotId}
 															</span>
 															{canJumpBot && item.toBotId !== botId && (
 																<button
@@ -630,6 +819,22 @@ export function BotActivityPanel({
 																</button>
 															)}
 														</div>
+														{delegationLock && delegationLockLabel && (
+															<div className="mt-1">
+																<span
+																	data-resource-lock-wait={delegationLock.kind}
+																	title={
+																		delegationLock.target
+																			? `${delegationLockLabel} (${delegationLock.target})`
+																			: delegationLockLabel
+																	}
+																	className="inline-flex max-w-full items-center gap-1 rounded-full border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-warning)"
+																>
+																	<Lock size={10} className="shrink-0" />
+																	<span className="truncate">{delegationLockLabel}</span>
+																</span>
+															</div>
+														)}
 														{bodyText && (
 															<button
 																type="button"
@@ -670,8 +875,14 @@ export function BotActivityPanel({
 										{filteredRuns.slice(0, 30).map(run => {
 											const steps = toolSteps[run.id] ?? [];
 											const hasSteps = steps.length > 0;
-											const canExpand = hasSteps || Boolean(run.error);
+											const metrics = computeRunTokenMetrics(run);
+											const hasTokenDiagnostics = metrics.totalTokens > 0;
+											const canExpand = hasSteps || hasTokenDiagnostics || Boolean(run.error);
 											const expanded = Boolean(expandedRuns[run.id]);
+											const waterfall =
+												expanded && hasSteps
+													? buildRunWaterfallRows(run, steps, liveNow, t("bots.activity.llmGap"))
+													: null;
 											const duration =
 												run.startedAt != null && run.endedAt != null && run.endedAt >= run.startedAt
 													? formatRunDuration(run.endedAt - run.startedAt)
@@ -679,13 +890,27 @@ export function BotActivityPanel({
 														? formatRunDuration(liveNow - run.startedAt)
 														: null;
 											const isActive = run.state === "running" || run.state === "queued";
+											const runLock = isActive ? (run.waitingOnResource ?? null) : null;
+											const runLockLabel = runLock
+												? t(
+														runLock.kind === "browser"
+															? "bots.lock.waitingBrowser"
+															: "bots.lock.waitingWorkspace",
+														{ holder: runLock.holderBotName },
+													)
+												: null;
 											const showRetry = canRetryRun(run);
 											const isBusy = Boolean(busyIds[`cancel:${run.id}`] || busyIds[`retry:${run.id}`]);
 											return (
-												<div key={run.id} className="omp-bot-surface-subtle overflow-hidden text-omp-xs">
+												<div
+													key={run.id}
+													data-activity-run={run.id}
+													className="omp-bot-surface-subtle overflow-hidden text-omp-xs"
+												>
 													<div className="flex items-start justify-between gap-1.5 px-2.5 py-2">
 														<button
 															type="button"
+															data-activity-run-toggle={run.id}
 															disabled={!canExpand}
 															aria-expanded={canExpand ? expanded : undefined}
 															onClick={() => {
@@ -727,6 +952,11 @@ export function BotActivityPanel({
 																			{t("bots.activity.duration", { time: duration })}
 																		</span>
 																	)}
+																	{metrics.turns > 0 && (
+																		<span className="tabular-nums text-(--omp-muted)">
+																			{t("bots.activity.turnsCount", { count: metrics.turns })}
+																		</span>
+																	)}
 																	{hasSteps && (
 																		<span className="tabular-nums text-(--omp-text-secondary)">
 																			{t("bots.activity.stepsCount", { count: steps.length })}
@@ -737,7 +967,53 @@ export function BotActivityPanel({
 																			{formatRunUsageLabel(run)}
 																		</span>
 																	)}
+																	{metrics.cacheHitPct !== null && (
+																		<span
+																			data-run-cache-hit={run.id}
+																			data-run-cache-warning={
+																				metrics.lowCacheHitWarning ? "low" : undefined
+																			}
+																			title={
+																				metrics.lowCacheHitWarning
+																					? t("bots.activity.cacheHitLowHint", {
+																							percent: metrics.cacheHitPct,
+																							turns: metrics.turns,
+																						})
+																					: t("bots.activity.cacheHit", {
+																							percent: metrics.cacheHitPct,
+																						})
+																			}
+																			className={cx(
+																				"inline-flex items-center rounded-full px-1.5 py-px font-mono text-omp-xxs font-medium tabular-nums",
+																				metrics.lowCacheHitWarning
+																					? "bg-(--omp-warning-dim) text-(--omp-warning)"
+																					: metrics.cacheHitPct >= 50
+																						? "bg-(--omp-success-dim) text-(--omp-success)"
+																						: "bg-(--omp-selected-bg) text-(--omp-text-secondary)",
+																			)}
+																		>
+																			{t("bots.activity.cacheHit", {
+																				percent: metrics.cacheHitPct,
+																			})}
+																		</span>
+																	)}
 																</div>
+																{runLock && runLockLabel && (
+																	<div className="mt-1">
+																		<span
+																			data-resource-lock-wait={runLock.kind}
+																			title={
+																				runLock.target
+																					? `${runLockLabel} (${runLock.target})`
+																					: runLockLabel
+																			}
+																			className="inline-flex max-w-full items-center gap-1 rounded-full border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-warning)"
+																		>
+																			<Lock size={10} className="shrink-0" />
+																			<span className="truncate">{runLockLabel}</span>
+																		</span>
+																	</div>
+																)}
 																{run.error && !expanded && (
 																	<div className="mt-0.5 truncate text-omp-xxs text-(--omp-error)">
 																		{run.error}
@@ -801,10 +1077,176 @@ export function BotActivityPanel({
 														</div>
 													</div>
 													{canExpand && expanded && (
-														<div className="flex flex-col gap-1.5 border-t border-(--omp-border-muted) px-2.5 py-2">
+														<div className="flex flex-col gap-2 border-t border-(--omp-border-muted) px-2.5 py-2">
 															{run.error && (
 																<div className="rounded-md bg-(--omp-error-dim) px-2 py-1.5 text-omp-xxs whitespace-pre-wrap break-words text-(--omp-error)">
 																	{run.error}
+																</div>
+															)}
+															{hasTokenDiagnostics && (
+																<div
+																	data-run-token-breakdown={run.id}
+																	className="flex flex-col gap-1.5 rounded-md border border-(--omp-border-muted)/70 px-2 py-1.5 text-omp-xxs"
+																>
+																	<div className="flex flex-wrap items-center justify-between gap-1.5">
+																		<span className="font-medium text-(--omp-text-secondary)">
+																			{t("bots.activity.tokenBreakdown")}
+																		</span>
+																		{metrics.cacheHitPct !== null && (
+																			<span
+																				className={cx(
+																					"font-mono font-medium tabular-nums",
+																					metrics.lowCacheHitWarning
+																						? "text-(--omp-warning)"
+																						: "text-(--omp-success)",
+																				)}
+																			>
+																				{t("bots.activity.cacheHit", {
+																					percent: metrics.cacheHitPct,
+																				})}
+																			</span>
+																		)}
+																	</div>
+																	<div
+																		data-run-token-bar={run.id}
+																		className="flex h-2 w-full overflow-hidden rounded-full bg-(--omp-selected-bg)"
+																	>
+																		{metrics.cacheReadTokens > 0 && (
+																			<div
+																				data-token-segment="cache-read"
+																				style={{
+																					width: `${(metrics.cacheReadTokens / metrics.totalTokens) * 100}%`,
+																				}}
+																				className="h-full bg-(--omp-success)"
+																			/>
+																		)}
+																		{metrics.cacheWriteTokens > 0 && (
+																			<div
+																				data-token-segment="cache-write"
+																				style={{
+																					width: `${(metrics.cacheWriteTokens / metrics.totalTokens) * 100}%`,
+																				}}
+																				className="h-full bg-(--omp-warning)"
+																			/>
+																		)}
+																		{metrics.inputTokens > 0 && (
+																			<div
+																				data-token-segment="input"
+																				style={{
+																					width: `${(metrics.inputTokens / metrics.totalTokens) * 100}%`,
+																				}}
+																				className="h-full bg-(--omp-accent)"
+																			/>
+																		)}
+																		{metrics.outputTokens > 0 && (
+																			<div
+																				data-token-segment="output"
+																				style={{
+																					width: `${(metrics.outputTokens / metrics.totalTokens) * 100}%`,
+																				}}
+																				className="h-full bg-(--omp-text-secondary)"
+																			/>
+																		)}
+																	</div>
+																	<div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-(--omp-muted) tabular-nums">
+																		<span className="inline-flex items-center gap-1">
+																			<span className="h-1.5 w-1.5 rounded-full bg-(--omp-accent)" />
+																			{t("bots.activity.tokensInput", {
+																				count: formatCompactTokens(metrics.inputTokens),
+																			})}
+																		</span>
+																		<span className="inline-flex items-center gap-1">
+																			<span className="h-1.5 w-1.5 rounded-full bg-(--omp-success)" />
+																			{t("bots.activity.tokensCacheRead", {
+																				count: formatCompactTokens(metrics.cacheReadTokens),
+																			})}
+																		</span>
+																		<span className="inline-flex items-center gap-1">
+																			<span className="h-1.5 w-1.5 rounded-full bg-(--omp-warning)" />
+																			{t("bots.activity.tokensCacheWrite", {
+																				count: formatCompactTokens(metrics.cacheWriteTokens),
+																			})}
+																		</span>
+																		<span className="inline-flex items-center gap-1">
+																			<span className="h-1.5 w-1.5 rounded-full bg-(--omp-text-secondary)" />
+																			{t("bots.activity.tokensOutput", {
+																				count: formatCompactTokens(metrics.outputTokens),
+																			})}
+																		</span>
+																	</div>
+																	{metrics.lowCacheHitWarning && metrics.cacheHitPct !== null && (
+																		<div
+																			data-run-cache-warning-banner={run.id}
+																			className="rounded bg-(--omp-warning-dim) px-1.5 py-0.5 text-(--omp-warning)"
+																		>
+																			{t("bots.activity.cacheHitLowHint", {
+																				percent: metrics.cacheHitPct,
+																				turns: metrics.turns,
+																			})}
+																		</div>
+																	)}
+																</div>
+															)}
+															{waterfall && waterfall.rows.length > 0 && (
+																<div
+																	data-run-waterfall={run.id}
+																	className="flex flex-col gap-1 rounded-md border border-(--omp-border-muted)/70 px-2 py-1.5 text-omp-xxs"
+																>
+																	<div className="flex items-center justify-between gap-2">
+																		<span className="font-medium text-(--omp-text-secondary)">
+																			{t("bots.activity.waterfallTitle")}
+																		</span>
+																		<span className="font-mono text-(--omp-dim) tabular-nums">
+																			{formatRunDuration(waterfall.totalSpanMs)}
+																		</span>
+																	</div>
+																	<div className="flex flex-col gap-1">
+																		{waterfall.rows.map(row => (
+																			<div
+																				key={row.id}
+																				data-waterfall-row={row.kind}
+																				data-waterfall-tool={
+																					row.kind === "tool" ? row.label : undefined
+																				}
+																				className="flex items-center gap-2"
+																			>
+																				<span
+																					title={row.label}
+																					className={cx(
+																						"w-24 shrink-0 truncate font-mono",
+																						row.kind === "llm"
+																							? "text-(--omp-muted)"
+																							: row.state === "failed"
+																								? "text-(--omp-error)"
+																								: "text-(--omp-text-secondary)",
+																					)}
+																				>
+																					{row.label}
+																				</span>
+																				<div className="relative h-2.5 flex-1 overflow-hidden rounded-sm bg-(--omp-selected-bg)/70">
+																					<div
+																						style={{
+																							left: `${row.leftPct}%`,
+																							width: `${row.widthPct}%`,
+																						}}
+																						className={cx(
+																							"absolute top-0 bottom-0 rounded-sm",
+																							row.kind === "llm"
+																								? "bg-(--omp-dim)/70"
+																								: row.state === "failed"
+																									? "bg-(--omp-error)"
+																									: row.state === "running"
+																										? "animate-pulse bg-(--omp-accent)"
+																										: "bg-(--omp-success)",
+																						)}
+																					/>
+																				</div>
+																				<span className="w-12 shrink-0 text-right font-mono text-(--omp-muted) tabular-nums">
+																					{formatRunDuration(row.durationMs)}
+																				</span>
+																			</div>
+																		))}
+																	</div>
 																</div>
 															)}
 															{hasSteps && <ToolRunGroup steps={steps} embedded />}

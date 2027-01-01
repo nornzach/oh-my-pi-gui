@@ -33,6 +33,8 @@ const ACTIVE_HOST_KEY_STORAGE_KEY = "omp.botHost.activeHostKey";
 const MODE_PREFERENCE_KEY = "omp.bots.preferredMode";
 const MAX_REMOTE_HOSTS_PROBE = 12;
 const MAX_PENDING_STREAM_EVENTS = 500;
+const WS_CLIENT_PING_INTERVAL_MS = 20_000;
+const REMOTE_POST_TIMEOUT_MS = 30_000;
 
 interface SavedDraft {
 	captureToken?: string;
@@ -813,6 +815,8 @@ export function ScreenAskOverlay() {
 
 				const wsUrl = `${base.replace(/^http/i, "ws")}/api/events?ticket=${encodeURIComponent(ticket)}`;
 				const ws = new WebSocket(wsUrl);
+				const postAbortController = new AbortController();
+				let pingTimer: number | null = null;
 				let remoteRunId: string | null = null;
 				const pendingEvents: BotEvent[] = [];
 				const deltaState = { awaitingPostMessageDelta: false };
@@ -823,9 +827,17 @@ export function ScreenAskOverlay() {
 					resolve: resolveWsOpen,
 					reject: rejectWsOpen,
 				} = Promise.withResolvers<void>();
+				const clearPingTimer = () => {
+					if (pingTimer !== null) {
+						window.clearInterval(pingTimer);
+						pingTimer = null;
+					}
+				};
 				const openTimer = setTimeout(() => {
 					if (!opened) {
 						settled = true;
+						clearPingTimer();
+						postAbortController.abort();
 						try {
 							ws.close();
 						} catch {
@@ -838,6 +850,8 @@ export function ScreenAskOverlay() {
 				const cleanupWs = () => {
 					settled = true;
 					clearTimeout(openTimer);
+					clearPingTimer();
+					postAbortController.abort();
 					if (streamCleanupRef.current === cleanupWs) {
 						streamCleanupRef.current = null;
 					}
@@ -852,10 +866,20 @@ export function ScreenAskOverlay() {
 				ws.onopen = () => {
 					opened = true;
 					clearTimeout(openTimer);
+					clearPingTimer();
+					pingTimer = window.setInterval(() => {
+						if (settled || submitGen !== sessionGenRef.current || ws.readyState !== WebSocket.OPEN) return;
+						try {
+							ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+						} catch {
+							// ignore send errors on closing socket
+						}
+					}, WS_CLIENT_PING_INTERVAL_MS);
 					resolveWsOpen();
 				};
 				ws.onerror = () => {
 					clearTimeout(openTimer);
+					clearPingTimer();
 					if (!opened) {
 						settled = true;
 						rejectWsOpen(new Error(t("bots.error.notConnected")));
@@ -872,6 +896,7 @@ export function ScreenAskOverlay() {
 				};
 				ws.onclose = closeEvent => {
 					clearTimeout(openTimer);
+					clearPingTimer();
 					if (!opened) {
 						settled = true;
 						rejectWsOpen(new Error(closeEvent.reason || t("bots.error.notConnected")));
@@ -891,7 +916,27 @@ export function ScreenAskOverlay() {
 				ws.onmessage = msgEvent => {
 					if (settled || submitGen !== sessionGenRef.current) return;
 					try {
-						const parsed = JSON.parse(String(msgEvent.data)) as { event?: BotEvent };
+						const parsed = JSON.parse(String(msgEvent.data)) as {
+							type?: string;
+							ts?: number;
+							event?: BotEvent;
+						};
+						if (parsed?.type === "ping") {
+							if (ws.readyState === WebSocket.OPEN) {
+								try {
+									ws.send(
+										JSON.stringify({
+											type: "pong",
+											ts: typeof parsed.ts === "number" ? parsed.ts : Date.now(),
+										}),
+									);
+								} catch {
+									// ignore send errors on closing socket
+								}
+							}
+							return;
+						}
+						if (parsed?.type === "pong") return;
 						const ev = parsed.event ?? (parsed as unknown as BotEvent);
 						if (!ev || typeof ev.type !== "string") return;
 						if (remoteRunId === null) {
@@ -913,17 +958,29 @@ export function ScreenAskOverlay() {
 					return;
 				}
 
-				const res = await fetch(`${base}/api/bots/${encodeURIComponent(targetBotId)}/messages`, {
-					method: "POST",
-					headers: {
-						Authorization: `Bearer ${cred.token}`,
-						"Content-Type": "application/json",
-					},
-					body: JSON.stringify({
-						content: questionText,
-						attachments: [attachment],
-					}),
-				});
+				const timeoutSignal = AbortSignal.timeout(REMOTE_POST_TIMEOUT_MS);
+				const postSignal =
+					typeof AbortSignal.any === "function"
+						? AbortSignal.any([postAbortController.signal, timeoutSignal])
+						: timeoutSignal;
+				let res: Response;
+				try {
+					res = await fetch(`${base}/api/bots/${encodeURIComponent(targetBotId)}/messages`, {
+						method: "POST",
+						headers: {
+							Authorization: `Bearer ${cred.token}`,
+							"Content-Type": "application/json",
+						},
+						signal: postSignal,
+						body: JSON.stringify({
+							content: questionText,
+							attachments: [attachment],
+						}),
+					});
+				} catch (postErr) {
+					cleanupWs();
+					throw postErr;
+				}
 				if (submitGen !== sessionGenRef.current) {
 					cleanupWs();
 					return;

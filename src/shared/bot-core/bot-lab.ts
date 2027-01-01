@@ -1,6 +1,6 @@
 import * as childProcess from "node:child_process";
 import * as crypto from "node:crypto";
-import type * as nodeFs from "node:fs";
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -175,6 +175,28 @@ function isEnoent(err: unknown): boolean {
 	return Boolean(err && typeof err === "object" && "code" in err && (err as { code?: unknown }).code === "ENOENT");
 }
 
+function isSymlinkOpenError(err: unknown): boolean {
+	if (!err || typeof err !== "object" || !("code" in err)) return false;
+	const code = (err as { code?: unknown }).code;
+	return code === "ELOOP" || code === "EMLINK";
+}
+
+async function writeFileNoFollow(absPath: string, content: string): Promise<void> {
+	const noFollow = typeof nodeFs.constants.O_NOFOLLOW === "number" ? nodeFs.constants.O_NOFOLLOW : 0;
+	const flags = nodeFs.constants.O_WRONLY | nodeFs.constants.O_CREAT | nodeFs.constants.O_TRUNC | noFollow;
+	const handle = await fs.open(absPath, flags, 0o666);
+	try {
+		const buf = Buffer.from(content, "utf8");
+		let offset = 0;
+		while (offset < buf.length) {
+			const { bytesWritten } = await handle.write(buf, offset, buf.length - offset, offset);
+			offset += bytesWritten;
+		}
+	} finally {
+		await handle.close();
+	}
+}
+
 function normalizeLabRelPath(rawPath: string): string {
 	if (typeof rawPath !== "string" || !rawPath.trim()) {
 		throw new Error("BotLab path is required.");
@@ -254,6 +276,46 @@ export function parseNodeSupportsStripTypes(versionOutput: string): boolean {
 	return major > 22 || (major === 22 && minor >= 6);
 }
 
+const WINDOWS_BATCH_EXT_RE = /\.(?:cmd|bat)$/i;
+// `cmd.exe /d /s /c` treats `"` as a quote toggle (NOT `\"` escaping) and expands `%VAR%`/`!VAR!`,
+// while batch shims forwarding `%*` can re-evaluate `&|<>^`. Reject unsafe arguments outright.
+const WINDOWS_BATCH_UNSAFE_ARG_RE = /["\r\n\0%!&|<>^]/;
+
+function quoteWindowsCmdToken(token: string): string {
+	if (WINDOWS_BATCH_UNSAFE_ARG_RE.test(token)) {
+		throw new Error(
+			"Unsafe quote, control character, or cmd.exe metacharacter in Windows .cmd/.bat argument; use a native .exe binary instead.",
+		);
+	}
+	// Double trailing backslashes so Windows CRT argv parsing cannot treat `\"` as an escaped closing quote.
+	const safe = token.replace(/(\\+)$/, "$1$1");
+	return `"${safe}"`;
+}
+
+/**
+ * Safely wraps Windows `.cmd`/`.bat` invocations through `cmd.exe /d /s /c` with
+ * `windowsVerbatimArguments: true` so Node 20.12+/Electron 34+ never throw `EINVAL`
+ * (CVE-2024-27980) while rejecting BatBadBut quote/metacharacter injection (`"`, `%`, `!`, `&`, `|`, `<`, `>`, `^`).
+ * Non-Windows platforms and non-batch executables are returned unchanged.
+ */
+export function resolveWindowsBatchSpawn(
+	command: string,
+	args: readonly string[],
+	options?: { platform?: NodeJS.Platform; comspec?: string },
+): { command: string; args: string[]; windowsVerbatimArguments?: boolean } {
+	const platform = options?.platform ?? process.platform;
+	if (platform !== "win32" || !WINDOWS_BATCH_EXT_RE.test(command)) {
+		return { command, args: [...args] };
+	}
+	const comspec = options?.comspec?.trim() || process.env.COMSPEC?.trim() || "cmd.exe";
+	const cmdLine = [command, ...args].map(quoteWindowsCmdToken).join(" ");
+	return {
+		command: comspec,
+		args: ["/d", "/s", "/c", `"${cmdLine}"`],
+		windowsVerbatimArguments: true,
+	};
+}
+
 /**
  * Checks whether a `node` binary supports `--experimental-strip-types` (Node >= 22.6).
  * Results are cached per resolved binary path on successful version probe; spawn/timeout errors are never cached.
@@ -263,12 +325,14 @@ export async function nodeSupportsStripTypes(nodeBin: string): Promise<boolean> 
 	if (cached !== undefined) {
 		return cached;
 	}
+	const invocation = resolveWindowsBatchSpawn(nodeBin, ["-v"]);
 	const { promise, resolve } = Promise.withResolvers<boolean>();
 	childProcess.execFile(
-		nodeBin,
-		["-v"],
+		invocation.command,
+		invocation.args,
 		{
 			windowsHide: true,
+			...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
 			timeout: NODE_VERSION_TIMEOUT_MS,
 			maxBuffer: 64 * 1024,
 		},
@@ -304,13 +368,21 @@ export async function findExecutableOnPath(binName: string): Promise<string | nu
 		return cached;
 	}
 	const dirs = getExecutableProbeDirs();
-	const extensions =
+	const rawExtensions =
 		process.platform === "win32"
 			? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
 					.split(";")
 					.filter(Boolean)
 					.map(ext => ext.toLowerCase())
 			: [""];
+	// Prefer native `.exe`/`.com` executables ahead of `.cmd`/`.bat` shims in each directory.
+	const extensions =
+		process.platform === "win32"
+			? [
+					...rawExtensions.filter(ext => ext === ".exe" || ext === ".com"),
+					...rawExtensions.filter(ext => ext !== ".exe" && ext !== ".com"),
+				]
+			: rawExtensions;
 
 	for (const dir of dirs) {
 		for (const ext of extensions) {
@@ -338,11 +410,13 @@ export async function resolveScriptRunner(
 		checkNodeVersion?: (nodeBin: string) => Promise<boolean>;
 		isElectronRuntime?: boolean;
 		currentNodeVersion?: string;
+		platform?: NodeJS.Platform;
 	},
 ): Promise<ResolvedRunner> {
 	const probe = options?.findExecutable ?? findExecutableOnPath;
 	const isBun = options?.isBunRuntime ?? "Bun" in globalThis;
 	const checkNode = options?.checkNodeVersion ?? nodeSupportsStripTypes;
+	const platform = options?.platform ?? process.platform;
 	const ext = path.extname(absPath).toLowerCase();
 	if (ext === ".ts" || ext === ".mts" || ext === ".cts" || ext === ".js" || ext === ".mjs" || ext === ".cjs") {
 		const isTs = TS_SCRIPT_EXTS.has(ext);
@@ -395,6 +469,14 @@ export async function resolveScriptRunner(
 		if (bash) return { command: bash, prefixArgs: [absPath] };
 		return { command: "sh", prefixArgs: [absPath] };
 	}
+	if (ext === ".ps1") {
+		const pwsh = await probe("pwsh");
+		const shellCmd = pwsh ?? (platform === "win32" ? ((await probe("powershell")) ?? "powershell.exe") : "pwsh");
+		return {
+			command: shellCmd,
+			prefixArgs: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", absPath],
+		};
+	}
 	return { command: absPath, prefixArgs: [] };
 }
 
@@ -402,16 +484,16 @@ function killProcessTree(child: childProcess.ChildProcess, signal: NodeJS.Signal
 	const pid = child.pid;
 	if (!pid) return;
 	if (process.platform === "win32") {
-		if (signal === "SIGKILL") {
-			childProcess.execFile("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true }, () => {
-				// best-effort process tree kill
-			});
-		}
-		try {
-			child.kill(signal);
-		} catch {
-			// already exited
-		}
+		// Always tear down the entire Windows process tree on BOTH SIGTERM and SIGKILL so
+		// wrapper termination never resolves early and leaves orphaned grandchildren behind.
+		childProcess.execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, err => {
+			if (!err) return;
+			try {
+				child.kill(signal);
+			} catch {
+				// already exited
+			}
+		});
 		return;
 	}
 	try {
@@ -539,6 +621,7 @@ export class BotLab {
 	readonly #services = new Map<string, ManagedServiceRuntime>();
 	readonly #serviceLocks = new Map<string, Promise<void>>();
 	readonly #inFlightSpawns = new Set<Promise<void>>();
+	readonly #activeScriptChildren = new Set<childProcess.ChildProcess>();
 	#vaultRedactionCache: { needles: InjectedSecretNeedle[]; expiresAt: number } | null = null;
 	#vaultRedactionRefreshPromise: Promise<InjectedSecretNeedle[]> | null = null;
 	#vaultRedactionCacheEpoch = 0;
@@ -626,6 +709,23 @@ export class BotLab {
 			throw new Error(`Path escapes BotLab root: "${relPath}".`);
 		}
 
+		// Component-by-component lstat rejects BOTH dangling symlinks and in-jail symlinks.
+		let current = this.#labRoot;
+		for (const segment of normalized.split("/")) {
+			current = path.join(current, segment);
+			try {
+				const stat = await fs.lstat(current);
+				if (stat.isSymbolicLink()) {
+					throw new Error(`Symlink escapes or is rejected in BotLab root: "${relPath}".`);
+				}
+			} catch (err) {
+				if (isEnoent(err)) {
+					break;
+				}
+				throw err;
+			}
+		}
+
 		try {
 			const realRoot = await fs.realpath(this.#labRoot);
 			const realRootWithSep = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
@@ -673,6 +773,38 @@ export class BotLab {
 			const rootWithSep = this.#labRoot.endsWith(path.sep) ? this.#labRoot : `${this.#labRoot}${path.sep}`;
 			const realRootWithSep = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
 
+			const lexicallyInside =
+				absCwd === this.#labRoot ||
+				absCwd.startsWith(rootWithSep) ||
+				absCwd === realRoot ||
+				absCwd.startsWith(realRootWithSep);
+			if (!lexicallyInside) {
+				throw new Error(`External cwd rejected (outside BotLab root): "${rawCwd}".`);
+			}
+
+			const matchedRealPrefix = absCwd === realRoot || absCwd.startsWith(realRootWithSep);
+			const baseRoot = matchedRealPrefix ? realRoot : this.#labRoot;
+			const relFromRoot = path.relative(baseRoot, absCwd).replace(/\\/g, "/");
+			if (relFromRoot) {
+				const segments = relFromRoot.split("/").filter(Boolean);
+				if (segments.some(seg => seg.toLowerCase() === ".git")) {
+					throw new Error("Access to .git metadata is prohibited.");
+				}
+				let current = baseRoot;
+				for (const segment of segments) {
+					current = path.join(current, segment);
+					try {
+						const stat = await fs.lstat(current);
+						if (stat.isSymbolicLink()) {
+							throw new Error(`External cwd rejected (symlink not allowed inside BotLab root): "${rawCwd}".`);
+						}
+					} catch (err) {
+						if (isEnoent(err)) break;
+						throw err;
+					}
+				}
+			}
+
 			let probe = absCwd;
 			let matchedRealRoot = false;
 			while (true) {
@@ -695,25 +827,8 @@ export class BotLab {
 				}
 			}
 
-			const lexicallyInside =
-				absCwd === this.#labRoot ||
-				absCwd.startsWith(rootWithSep) ||
-				absCwd === realRoot ||
-				absCwd.startsWith(realRootWithSep);
-			if (!matchedRealRoot || !lexicallyInside) {
+			if (!matchedRealRoot) {
 				throw new Error(`External cwd rejected (outside BotLab root): "${rawCwd}".`);
-			}
-
-			const relFromRoot = absCwd.startsWith(realRootWithSep)
-				? path.relative(realRoot, absCwd)
-				: path.relative(this.#labRoot, absCwd);
-			if (
-				relFromRoot
-					.replace(/\\/g, "/")
-					.split("/")
-					.some(seg => seg.toLowerCase() === ".git")
-			) {
-				throw new Error("Access to .git metadata is prohibited.");
 			}
 			return absCwd;
 		}
@@ -1140,23 +1255,32 @@ export class BotLab {
 
 	async writeScript(relPath: string, content: string, meta?: BotLabWriteScriptMeta): Promise<BotLabWriteScriptResult> {
 		await this.ensureInitialized();
-		const { normalized, absPath } = await this.#resolveSafePath(relPath);
+		const { normalized } = await this.#resolveSafePath(relPath);
 		assertAllowedMutationPath(normalized);
 
 		return this.#enqueue(async () => {
-			await fs.mkdir(path.dirname(absPath), { recursive: true });
-			await fs.writeFile(absPath, content, "utf8");
-			const shouldExec = meta?.executable === true || path.extname(absPath).toLowerCase() === ".sh";
+			const verified = await this.#resolveSafePath(relPath);
+			assertAllowedMutationPath(verified.normalized);
+			await fs.mkdir(path.dirname(verified.absPath), { recursive: true });
+			try {
+				await writeFileNoFollow(verified.absPath, content);
+			} catch (err) {
+				if (isSymlinkOpenError(err)) {
+					throw new Error(`Symlink escapes or is rejected in BotLab root: "${relPath}".`);
+				}
+				throw err;
+			}
+			const shouldExec = meta?.executable === true || path.extname(verified.absPath).toLowerCase() === ".sh";
 			if (shouldExec && process.platform !== "win32") {
 				try {
-					await fs.chmod(absPath, 0o755);
+					await fs.chmod(verified.absPath, 0o755);
 				} catch {
 					// ignore non-POSIX fs chmod error
 				}
 			}
 			const manifest = await this.#readManifest();
-			const existing = manifest.items[normalized];
-			manifest.items[normalized] = {
+			const existing = manifest.items[verified.normalized];
+			manifest.items[verified.normalized] = {
 				description:
 					meta?.description !== undefined
 						? redactBotSecrets(meta.description.replace(/\s+/g, " ").trim()).slice(0, 240)
@@ -1164,10 +1288,10 @@ export class BotLab {
 				updatedAt: Date.now(),
 			};
 			await this.#writeManifest(manifest);
-			await this.#commitBestEffort([normalized, MANIFEST_FILENAME], `lab: write ${normalized}`);
+			await this.#commitBestEffort([verified.normalized, MANIFEST_FILENAME], `lab: write ${verified.normalized}`);
 			return {
-				relPath: normalized,
-				absPath,
+				relPath: verified.normalized,
+				absPath: verified.absPath,
 				bytes: Buffer.byteLength(content, "utf8"),
 			};
 		});
@@ -1221,6 +1345,9 @@ export class BotLab {
 	}
 
 	async runScript(relPath: string, options?: BotLabRunScriptOptions): Promise<BotLabRunScriptResult> {
+		if (this.#disposed) {
+			throw new Error("BotLab has been disposed.");
+		}
 		await this.ensureInitialized();
 		const { normalized, absPath } = await this.#resolveSafePath(relPath);
 		if (normalized === MANIFEST_FILENAME || normalized === SERVICES_STATE_FILENAME || normalized === ".gitignore") {
@@ -1252,7 +1379,11 @@ export class BotLab {
 		const cwd = await this.#resolveCwd(options?.cwd);
 		const runner = await resolveScriptRunner(absPath);
 		const { env } = await this.#buildSubprocessEnv(options?.envKeys, runner.extraEnv);
+		if (this.#disposed) {
+			throw new Error("BotLab has been disposed.");
+		}
 		const spawnArgs = [...runner.prefixArgs, ...(options?.args ?? [])];
+		const invocation = resolveWindowsBatchSpawn(runner.command, spawnArgs);
 
 		const startedAt = Date.now();
 		const { promise, resolve } = Promise.withResolvers<{
@@ -1262,13 +1393,15 @@ export class BotLab {
 			timedOut: boolean;
 		}>();
 
-		const child = childProcess.spawn(runner.command, spawnArgs, {
+		const child = childProcess.spawn(invocation.command, invocation.args, {
 			cwd,
 			env,
 			windowsHide: true,
+			...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
 			detached: process.platform !== "win32",
 			stdio: ["ignore", "pipe", "pipe"],
 		});
+		this.#activeScriptChildren.add(child);
 
 		const maxBytes = this.#maxScriptOutputBytes;
 		const stdoutChunks: Buffer[] = [];
@@ -1307,6 +1440,7 @@ export class BotLab {
 		});
 
 		const finish = (exitCode: number | null, extraError?: string): void => {
+			this.#activeScriptChildren.delete(child);
 			if (settled) return;
 			settled = true;
 			clearTimeout(timeoutHandle);
@@ -1446,13 +1580,15 @@ export class BotLab {
 			}
 			const syncNeedles = buildInjectedSecretNeedles(injectedSecrets);
 			const spawnArgs = [...runner.prefixArgs, ...state.args];
+			const invocation = resolveWindowsBatchSpawn(runner.command, spawnArgs);
 
 			let child: childProcess.ChildProcess;
 			try {
-				child = childProcess.spawn(runner.command, spawnArgs, {
+				child = childProcess.spawn(invocation.command, invocation.args, {
 					cwd: state.cwd,
 					env,
 					windowsHide: true,
+					...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
 					detached: process.platform !== "win32",
 					stdio: ["ignore", "pipe", "pipe"],
 				});
@@ -1829,11 +1965,21 @@ export class BotLab {
 	async disposeAndWait(): Promise<void> {
 		this.#disposed = true;
 		const names = [...this.#services.keys()];
-		await Promise.all(names.map(name => this.#stopServiceInternal(name, { persistRemoval: false })));
-		if (this.#inFlightSpawns.size > 0 || this.#serviceLocks.size > 0) {
+		const activeScripts = [...this.#activeScriptChildren];
+		this.#activeScriptChildren.clear();
+		await Promise.all([
+			...names.map(name => this.#stopServiceInternal(name, { persistRemoval: false })),
+			...activeScripts.map(child => terminateChildCleanly(child)),
+		]);
+		if (this.#inFlightSpawns.size > 0 || this.#serviceLocks.size > 0 || this.#activeScriptChildren.size > 0) {
 			await Promise.allSettled([...this.#inFlightSpawns, ...this.#serviceLocks.values()]);
 			const remainingNames = [...this.#services.keys()];
-			await Promise.all(remainingNames.map(name => this.#stopServiceInternal(name, { persistRemoval: false })));
+			const remainingScripts = [...this.#activeScriptChildren];
+			this.#activeScriptChildren.clear();
+			await Promise.all([
+				...remainingNames.map(name => this.#stopServiceInternal(name, { persistRemoval: false })),
+				...remainingScripts.map(child => terminateChildCleanly(child)),
+			]);
 		}
 	}
 

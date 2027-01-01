@@ -1062,6 +1062,8 @@ export class SidecarManager extends EventEmitter {
 	}
 
 	kill(): void {
+		// Invalidate any in-flight async env resolution from start() so it cannot spawn after kill().
+		this.#startSeq += 1;
 		this.#clearReadyTimer();
 		if (this.#restartTimer) {
 			clearTimeout(this.#restartTimer);

@@ -487,3 +487,191 @@ describe("BotHostServer reconnect resilience, heartbeat, replay ring, and catch-
 		expect(liveEvt.seq).toBe(2501);
 	});
 });
+
+describe("BotHostServer audit wave regressions", () => {
+	test("F-08, P1-22, P1-34, P1-65, P1-72, P2-16: pairing refresh, Memory V2 CRUD, invalid timezone 400, routine delete wait.updated, internal routine target_bot_id, and MCP grant cancel hook", async () => {
+		const store = new BotStore(":memory:");
+		const events = new BotEventBus();
+		const chief = store.ensureChiefBot();
+		const specialist = store.createBot({ name: "Specialist" });
+
+		const listRoutinesCalls: Array<{ token: string; targetBotRef?: string }> = [];
+		const cancelledGrants: Array<{ grantId: string; reason: string }> = [];
+
+		const runtime = {
+			events,
+			addMemory: (input: Parameters<BotStore["addMemoryItem"]>[0]) => store.addMemoryItem(input).item,
+			updateMemory: (id: string, patch: Parameters<BotStore["updateMemoryItem"]>[1]) =>
+				store.updateMemoryItem(id, patch),
+			updateExecutiveSettings: async (patch: Parameters<BotStore["updateExecutiveSettings"]>[0]) =>
+				store.updateExecutiveSettings(patch),
+			hasRoutineToken: (token: string) => token === "rtok-123",
+			listRoutinesForToken: (token: string, targetBotRef?: string) => {
+				listRoutinesCalls.push({ token, targetBotRef });
+				return { bot: specialist, routines: store.listRoutines(specialist.id) };
+			},
+			cancelRunsForMcpGrant: async (grantId: string, reason: string) => {
+				cancelledGrants.push({ grantId, reason });
+				return 1;
+			},
+		} as unknown as BotRuntime;
+
+		const host = new BotHostServer(store, runtime);
+		const server = host.start(0);
+		cleanups.push(() => {
+			host.stop();
+			store.close();
+		});
+		const baseUrl = `http://127.0.0.1:${server.port}`;
+		const authHeaders = {
+			authorization: `Bearer ${host.pairing.token}`,
+			"content-type": "application/json",
+		};
+
+		// F-08: GET /api/pairing rotates immediately after POST /api/pair consumes the current code
+		const p1Res = await fetch(`${baseUrl}/api/pairing`, { headers: authHeaders });
+		expect(p1Res.status).toBe(200);
+		const p1 = (await p1Res.json()) as { pairingCode: string };
+		expect(p1.pairingCode).toBeTruthy();
+
+		const pairRes = await fetch(`${baseUrl}/api/pair`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ code: p1.pairingCode, label: "Audit Client" }),
+		});
+		expect(pairRes.status).toBe(200);
+
+		const p2Res = await fetch(`${baseUrl}/api/pairing`, { headers: authHeaders });
+		expect(p2Res.status).toBe(200);
+		const p2 = (await p2Res.json()) as { pairingCode: string };
+		expect(p2.pairingCode).toBeTruthy();
+		expect(p2.pairingCode).not.toBe(p1.pairingCode);
+
+		// P2-16: POST /api/memory and PATCH /api/memory/:id forward Memory V2 fields
+		const createMemRes = await fetch(`${baseUrl}/api/memory`, {
+			method: "POST",
+			headers: authHeaders,
+			body: JSON.stringify({
+				scope: "bot",
+				scopeId: chief.id,
+				kind: "fact",
+				content: "Initial deploy freeze rule",
+				sourceKind: "chat",
+				sourceRef: "ticket:42",
+				trustLevel: "trusted_user",
+				confidence: 0.9,
+				keywords: ["deploy", "freeze"],
+				links: ["mem-other"],
+				validFrom: "2026-01-01T00:00:00.000Z",
+			}),
+		});
+		expect(createMemRes.status).toBe(201);
+		const { item: createdMem } = (await createMemRes.json()) as {
+			item: {
+				id: string;
+				sourceKind?: string;
+				sourceRef?: string | null;
+				trustLevel?: string;
+				confidence?: number;
+				keywords?: string[];
+				links?: string[];
+				validFrom?: string | null;
+			};
+		};
+		expect(createdMem.sourceKind).toBe("chat");
+		expect(createdMem.sourceRef).toBe("ticket:42");
+		expect(createdMem.trustLevel).toBe("trusted_user");
+		expect(createdMem.confidence).toBeCloseTo(0.9, 2);
+		expect(createdMem.keywords).toEqual(["deploy", "freeze"]);
+		expect(createdMem.links).toEqual(["mem-other"]);
+		expect(createdMem.validFrom).toBe("2026-01-01T00:00:00.000Z");
+
+		const patchMemRes = await fetch(`${baseUrl}/api/memory/${createdMem.id}`, {
+			method: "PATCH",
+			headers: authHeaders,
+			body: JSON.stringify({
+				confidence: 0.75,
+				trustLevel: "untrusted_external",
+				keywords: ["deploy", "updated"],
+				invalidatedAt: "2026-06-01T00:00:00.000Z",
+			}),
+		});
+		expect(patchMemRes.status).toBe(200);
+		const { item: patchedMem } = (await patchMemRes.json()) as {
+			item: {
+				confidence?: number;
+				trustLevel?: string;
+				keywords?: string[];
+				invalidatedAt?: string | null;
+			};
+		};
+		expect(patchedMem.confidence).toBeCloseTo(0.75, 2);
+		expect(patchedMem.trustLevel).toBe("untrusted_external");
+		expect(patchedMem.keywords).toEqual(["deploy", "updated"]);
+		expect(patchedMem.invalidatedAt).toBe("2026-06-01T00:00:00.000Z");
+
+		// P1-72: PUT /api/executive-settings returns HTTP 400 on invalid IANA timezone
+		const badTzRes = await fetch(`${baseUrl}/api/executive-settings`, {
+			method: "PUT",
+			headers: authHeaders,
+			body: JSON.stringify({ quietHours: { timezone: "UTC+8" } }),
+		});
+		expect(badTzRes.status).toBe(400);
+
+		// P1-22: DELETE /api/routines/:id closes linked agent_waits and emits wait.updated
+		const routine = store.createRoutine(
+			{
+				botId: chief.id,
+				name: "Poll PR",
+				prompt: "Check PR status",
+				schedule: { kind: "interval", everyMs: 600_000, anchor: Date.now() },
+			},
+			Date.now() + 600_000,
+		);
+		const linkedWait = store.createAgentWait({
+			botId: chief.id,
+			requestSummary: "Wait for PR merge",
+			note: "check merge",
+			wakeSource: "routine",
+			routineId: routine.id,
+			expiresAt: Date.now() + 3_600_000,
+		});
+		const waitEvents: Array<{ id: string; status: string }> = [];
+		const unsub = events.subscribe(evt => {
+			if (evt.type === "wait.updated") {
+				waitEvents.push({ id: evt.wait.id, status: evt.wait.status });
+			}
+		});
+		cleanups.push(unsub);
+		const delRoutineRes = await fetch(`${baseUrl}/api/routines/${routine.id}`, {
+			method: "DELETE",
+			headers: authHeaders,
+		});
+		expect(delRoutineRes.status).toBe(200);
+		expect(waitEvents).toContainEqual({ id: linkedWait.id, status: "closed" });
+
+		// P1-65: /internal/routine-requests action="list" forwards target_bot_id
+		const listReqRes = await fetch(`${baseUrl}/internal/routine-requests`, {
+			method: "POST",
+			headers: { "content-type": "application/json", authorization: "Bearer rtok-123" },
+			body: JSON.stringify({ action: "list", target_bot_id: specialist.id }),
+		});
+		expect(listReqRes.status).toBe(200);
+		expect(listRoutinesCalls).toEqual([{ token: "rtok-123", targetBotRef: specialist.id }]);
+
+		// P1-34: Revoking and deleting MCP grants triggers cancelRunsForMcpGrant
+		const g1 = store.createMcpGrant({ name: "G1", allowedActions: ["chat"], allowedBotIds: ["*"] }).grant;
+		const g2 = store.createMcpGrant({ name: "G2", allowedActions: ["chat"], allowedBotIds: ["*"] }).grant;
+		const revokeRes = await fetch(`${baseUrl}/api/mcp/grants/${g1.id}/revoke`, {
+			method: "POST",
+			headers: authHeaders,
+		});
+		expect(revokeRes.status).toBe(200);
+		const deleteGrantRes = await fetch(`${baseUrl}/api/mcp/grants/${g2.id}`, {
+			method: "DELETE",
+			headers: authHeaders,
+		});
+		expect(deleteGrantRes.status).toBe(200);
+		expect(cancelledGrants.map(c => c.grantId)).toEqual([g1.id, g2.id]);
+	});
+});

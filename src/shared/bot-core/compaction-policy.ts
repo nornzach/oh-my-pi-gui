@@ -41,7 +41,7 @@ const OPENAI_MODEL_RE = /(?:^|[/:_-])(?:gpt|o1|o3|o4|codex)(?:$|[-_./:\d])/i;
  * Resolves Provider/Model Prompt Cache TTL pre-compaction windows (M12):
  * - Anthropic (`claude` / `anthropic/`):
  *   - `extendedCache === true` -> 1-hour tier `[50m, 59m]`
- *   - standard 5-minute cache -> `[4m, 5.5m]`
+ *   - standard 5-minute cache -> `[3.5m, 4.85m]` (fires strictly before the 5m TTL cliff)
  * - OpenAI / Codex (`openai/` / `gpt` / `o1` / `o3` / `o4` / `codex`): `[4.5m, 9.5m]`
  * - Gemini (`google/` / `gemini`): `[4.5m, 55m]` (implicit/context cache TTL ~60m)
  * - Default fallback: `[4.5m, 9.5m]` (fits safely before 10-minute idle eviction)
@@ -65,8 +65,8 @@ export function resolveProviderCacheTtlWindow(
 			};
 		}
 		return {
-			minIdleMs: 4 * 60_000,
-			maxIdleMs: 5.5 * 60_000,
+			minIdleMs: 3.5 * 60_000,
+			maxIdleMs: 4.85 * 60_000,
 			tier: "anthropic-5m",
 		};
 	}

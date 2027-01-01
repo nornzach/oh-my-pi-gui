@@ -4,6 +4,7 @@
  */
 
 import type { ActivitySourceHealth } from "./bot-protocol";
+import type { BotTaintLevel } from "./bot-risk";
 
 export const COMPANION_BRIDGE_PROTOCOL_VERSION = 1 as const;
 
@@ -112,6 +113,16 @@ export type CompanionBotInvokeParams = {
 	groupId?: string | null;
 	/** True when invoked from a silent background run (T1-T4 / scheduled routine) so the local bot stays silent. */
 	silentBackground?: boolean;
+	/** Caller's active CaMeL taint level so cross-machine calls preserve untrusted provenance. */
+	taintLevel?: BotTaintLevel;
+	/** Legacy boolean mirror of external untrusted taint for callers that track a boolean flag. */
+	tainted?: boolean;
+	/** Current cross-machine hop count (0 on originating host; F-24 cycle/hop guard). */
+	hopCount?: number;
+	/** Maximum allowed cross-machine hops (default 2; F-24 cycle/hop guard). */
+	maxHops?: number;
+	/** Node/host IDs already traversed in this invoke chain (F-24 cycle guard). */
+	visitedNodes?: string[];
 };
 
 export type CompanionBotInvokeResult = {
@@ -154,6 +165,43 @@ export type CompanionMemorySyncPushResult = {
 	conflicts: number;
 };
 
+export interface CompanionBrainConflict {
+	path: string;
+	conflictPath: string;
+	nodeId?: string;
+}
+
+export interface CompanionNodeSyncDetail {
+	nodeId: string;
+	hostname: string;
+	memoriesPulled: number;
+	memoriesPushed: number;
+	openLoopsPulled: number;
+	openLoopsPushed: number;
+	brainFilesPulled: number;
+	brainFilesPushed: number;
+	conflicts?: CompanionBrainConflict[];
+	error?: string;
+}
+
+export interface CompanionSyncReport {
+	ok: boolean;
+	syncedAt: string;
+	syncedNodes: CompanionNodeSyncDetail[];
+	offlineNodes: string[];
+	memoriesPulled: number;
+	memoriesPushed: number;
+	memoriesSynced: number;
+	openLoopsPulled: number;
+	openLoopsPushed: number;
+	openLoopsSynced: number;
+	brainFilesMerged: number;
+	conflicts?: CompanionBrainConflict[];
+	message: string;
+	error?: string;
+	errors: Array<{ nodeId: string; error: string }>;
+}
+
 export type CompanionBrainPullParams = {
 	sinceSha?: string;
 };
@@ -161,16 +209,19 @@ export type CompanionBrainPullParams = {
 export type CompanionBrainPullResult = {
 	files: Record<string, string>;
 	headSha?: string | null;
+	fileShas?: Record<string, string>;
 };
 
 export type CompanionBrainPushParams = {
 	files: Record<string, string>;
 	commitMessage: string;
+	baseShas?: Record<string, string>;
 };
 
 export type CompanionBrainPushResult = {
 	applied: boolean;
 	headSha?: string | null;
+	conflicts?: CompanionBrainConflict[];
 };
 
 export type CompanionSnapshotFetchParams = Record<string, never>;

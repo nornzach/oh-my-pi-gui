@@ -43,7 +43,7 @@ import {
 	markGpuShutdownInProgress,
 	scheduleGpuHealthyCleanup,
 } from "./gpu-fallback";
-import { getMainLanguage } from "./i18n";
+import { getMainLanguage, type MainLanguage } from "./i18n";
 import { firstUsableCwd } from "./initial-cwd";
 import { registerIpcHandlers } from "./ipc";
 import { LocalDockerManager } from "./local-bot/docker-manager";
@@ -828,6 +828,89 @@ if (gotLock) {
 			return conversationIndexPromise;
 		};
 
+		const HEADLESS_BOT_NOTIFY_COPY: Record<
+			MainLanguage,
+			{
+				botFallback: string;
+				approvalRequired: string;
+				approvalFallback: string;
+				deferredApproval: string;
+				deferredFallback: string;
+				needsHelp: string;
+				runFailed: string;
+				runFailedFallback: string;
+				runFailedBody: string;
+				roundtableConcluded: string;
+				schemaPausedTitle: string;
+			}
+		> = {
+			en: {
+				botFallback: "Bot",
+				approvalRequired: "Approval required",
+				approvalFallback: "Bot approval required",
+				deferredApproval: "Needs your approval",
+				deferredFallback: "Deferred approval waiting",
+				needsHelp: "Needs your help",
+				runFailed: "Run failed",
+				runFailedFallback: "Bot run failed",
+				runFailedBody: "Run failed.",
+				roundtableConcluded: "Roundtable concluded",
+				schemaPausedTitle: "Local Bots paused · Upgrade required",
+			},
+			zh: {
+				botFallback: "Bot",
+				approvalRequired: "需要审批",
+				approvalFallback: "Bot 需要审批",
+				deferredApproval: "等待你的审批",
+				deferredFallback: "有待处理的审批请求",
+				needsHelp: "需要你协助",
+				runFailed: "运行失败",
+				runFailedFallback: "Bot 运行失败",
+				runFailedBody: "运行失败。",
+				roundtableConcluded: "圆桌讨论已结束",
+				schemaPausedTitle: "本地 Bot 已暂停 · 需要升级",
+			},
+			ko: {
+				botFallback: "봇",
+				approvalRequired: "승인 필요",
+				approvalFallback: "봇 승인 필요",
+				deferredApproval: "승인 대기 중",
+				deferredFallback: "대기 중인 승인 요청",
+				needsHelp: "도움이 필요합니다",
+				runFailed: "실행 실패",
+				runFailedFallback: "봇 실행 실패",
+				runFailedBody: "실행에 실패했습니다.",
+				roundtableConcluded: "원탁 토론 종료",
+				schemaPausedTitle: "로컬 봇 일시 중지 · 업그레이드 필요",
+			},
+			ru: {
+				botFallback: "Бот",
+				approvalRequired: "Требуется подтверждение",
+				approvalFallback: "Требуется подтверждение бота",
+				deferredApproval: "Ожидает подтверждения",
+				deferredFallback: "Отложенное подтверждение ожидает решения",
+				needsHelp: "Нужна ваша помощь",
+				runFailed: "Ошибка запуска",
+				runFailedFallback: "Ошибка запуска бота",
+				runFailedBody: "Выполнение завершилось ошибкой.",
+				roundtableConcluded: "Обсуждение завершено",
+				schemaPausedTitle: "Локальные боты приостановлены · Требуется обновление",
+			},
+			th: {
+				botFallback: "บอท",
+				approvalRequired: "ต้องอนุมัติ",
+				approvalFallback: "บอทต้องการการอนุมัติ",
+				deferredApproval: "รอการอนุมัติจากคุณ",
+				deferredFallback: "มีคำขออนุมัติรออยู่",
+				needsHelp: "ต้องการความช่วยเหลือจากคุณ",
+				runFailed: "การทำงานล้มเหลว",
+				runFailedFallback: "การทำงานของบอทล้มเหลว",
+				runFailedBody: "การทำงานล้มเหลว",
+				roundtableConcluded: "การประชุมโต๊ะกลมสิ้นสุดแล้ว",
+				schemaPausedTitle: "หยุดบอทในเครื่องชั่วคราว · ต้องอัปเกรด",
+			},
+		};
+
 		const notifiedConcludedSessionIds = new Set<string>();
 		const deliverBotEvent = (event: BotEvent): void => {
 			const windows = windowManager
@@ -840,29 +923,34 @@ if (gotLock) {
 			if (screenAskWin && !screenAskWin.isDestroyed() && !screenAskWin.webContents.isDestroyed()) {
 				screenAskWin.webContents.send(IPC_EVENTS.BOT_EVENT, event);
 			}
-			// When running headless (macOS Dock or close-to-tray with no live windows),
-			// surface critical bot events through native OS notifications so approvals,
-			// failures, and replies are not silently dropped (#20).
-			if (windows.length === 0 && Notification.isSupported()) {
+			// When running headless (macOS Dock or close-to-tray with no visible main windows),
+			// surface critical bot events through localized native OS notifications so approvals,
+			// failures, and replies are not silently dropped (#20, W2-17).
+			const hasVisibleWindow = windows.some(win => isWindowShown(win));
+			if (!hasVisibleWindow && Notification.isSupported()) {
+				const copy = HEADLESS_BOT_NOTIFY_COPY[getMainLanguage()] ?? HEADLESS_BOT_NOTIFY_COPY.en;
 				let title: string | null = null;
 				let body = "";
 				let route: BotOpenTarget | null = null;
 				if (event.type === "approval.requested") {
+					if (event.approval.groupId && localBotStore?.getGroup(event.approval.groupId)?.archived) {
+						return;
+					}
 					const bot = localBotStore?.getBot(event.approval.botId);
-					title = bot ? `${bot.name} · Approval required` : "Bot approval required";
+					title = bot ? `${bot.name} · ${copy.approvalRequired}` : copy.approvalFallback;
 					body = event.approval.title || event.approval.body;
 					route = event.approval.groupId
 						? { kind: "group", id: event.approval.groupId }
 						: { kind: "bot", id: event.approval.botId };
 				} else if (event.type === "approval.deferred") {
 					const bot = localBotStore?.getBot(event.deferred.botId);
-					title = bot ? `${bot.name} · Needs your approval` : "Deferred approval waiting";
+					title = bot ? `${bot.name} · ${copy.deferredApproval}` : copy.deferredFallback;
 					body = event.deferred.title || event.deferred.actionSummary;
 					route = { kind: "bot", id: event.deferred.botId };
 				} else if (event.type === "human_request.created") {
 					const bot = localBotStore?.getBot(event.request.botId);
-					const botName = bot?.name ?? "Bot";
-					title = `${botName} 需要你协助`;
+					const botName = bot?.name ?? copy.botFallback;
+					title = `${botName} · ${copy.needsHelp}`;
 					body = event.request.title;
 					route = { kind: "bot", id: event.request.botId };
 				} else if (
@@ -874,9 +962,12 @@ if (gotLock) {
 					body = event.briefing.summary.slice(0, 180);
 					route = { kind: "bot", id: event.briefing.botId };
 				} else if (event.type === "run.updated" && event.run.state === "failed") {
+					if (event.run.groupId && localBotStore?.getGroup(event.run.groupId)?.archived) {
+						return;
+					}
 					const bot = localBotStore?.getBot(event.run.botId);
-					title = bot ? `${bot.name} · Run failed` : "Bot run failed";
-					body = event.run.error || "Run failed.";
+					title = bot ? `${bot.name} · ${copy.runFailed}` : copy.runFailedFallback;
+					body = event.run.error || copy.runFailedBody;
 					route = event.run.groupId
 						? { kind: "group", id: event.run.groupId }
 						: { kind: "bot", id: event.run.botId };
@@ -884,7 +975,7 @@ if (gotLock) {
 					const bot = localBotStore?.getBot(event.message.botId);
 					const preview = (event.message.content || event.message.viewCard?.title || "").trim();
 					if (preview) {
-						title = bot?.name ?? "Bot";
+						title = bot?.name ?? copy.botFallback;
 						body = preview.slice(0, 180);
 						route = { kind: "bot", id: event.message.botId };
 					}
@@ -894,8 +985,9 @@ if (gotLock) {
 						Boolean(event.message.sessionId && notifiedConcludedSessionIds.has(event.message.sessionId));
 					if (!isMidSessionGroupMessage(event.message) && !alreadyNotifiedSynthesis) {
 						const group = localBotStore?.getGroup(event.message.groupId);
+						if (group?.archived) return;
 						const senderBot = event.message.senderBotId ? localBotStore?.getBot(event.message.senderBotId) : null;
-						const senderLabel = senderBot?.name ?? event.message.companionLabel?.trim() ?? "Bot";
+						const senderLabel = senderBot?.name ?? event.message.companionLabel?.trim() ?? copy.botFallback;
 						const preview = (event.message.content || event.message.viewCard?.title || "").trim();
 						if (preview) {
 							title = group ? `${group.name} · ${senderLabel}` : senderLabel;
@@ -909,13 +1001,15 @@ if (gotLock) {
 					!event.session.syncWithOrigin &&
 					!notifiedConcludedSessionIds.has(event.session.id)
 				) {
+					const group = localBotStore?.getGroup(event.session.groupId);
+					if (group?.archived) return;
 					notifiedConcludedSessionIds.add(event.session.id);
 					if (notifiedConcludedSessionIds.size > 200) {
 						const oldest = notifiedConcludedSessionIds.values().next().value;
 						if (oldest) notifiedConcludedSessionIds.delete(oldest);
 					}
 					const botById = new Map((localBotStore?.listBots() ?? []).map(bot => [bot.id, bot]));
-					title = `${event.session.groupName} · Roundtable concluded`;
+					title = `${event.session.groupName} · ${copy.roundtableConcluded}`;
 					body = formatConcludedSessionSummary(event.session, botById);
 					route = { kind: "group", id: event.session.groupId };
 				}
@@ -929,20 +1023,10 @@ if (gotLock) {
 							freshlySpawned = true;
 						}
 						if (!win || win.isDestroyed()) return;
-						if (win.isMinimized()) win.restore();
-						win.show();
-						win.focus();
+						windowManager.revealWindow(win);
 						if (route && !win.webContents.isDestroyed()) {
-							const targetRoute = route;
-							if (freshlySpawned && win.webContents.isLoading()) {
-								win.webContents.once("did-finish-load", () => {
-									if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
-										win.webContents.send(IPC_EVENTS.BOT_OPEN_TARGET, targetRoute);
-									}
-								});
-							} else {
-								win.webContents.send(IPC_EVENTS.BOT_OPEN_TARGET, targetRoute);
-							}
+							const targetRoute: BotOpenTarget = { ...route, hostMode: "local" };
+							windowManager.openBotTarget(win, targetRoute, { freshlySpawned });
 						}
 					});
 					notification.show();
@@ -1227,8 +1311,9 @@ if (gotLock) {
 						if (!localBotSchemaNotified && Notification.isSupported()) {
 							localBotSchemaNotified = true;
 							try {
+								const copy = HEADLESS_BOT_NOTIFY_COPY[getMainLanguage()] ?? HEADLESS_BOT_NOTIFY_COPY.en;
 								const notification = new Notification({
-									title: "Local Bots paused · Upgrade required",
+									title: copy.schemaPausedTitle,
 									body: `Database schema v${error.dbSchemaVersion} is newer than this build supports (v${error.supportedSchemaVersion}). Your data was left untouched—upgrade omp to resume.`,
 								});
 								notification.show();
@@ -1238,6 +1323,11 @@ if (gotLock) {
 						}
 					} else {
 						writeRuntimeLog({ source: "local-bots", ...errorMessage(error) });
+						// Allow retrying initialization on transient failures (e.g. temporary SQLite lock)
+						// instead of permanently caching Promise.resolve(null) for the rest of the session.
+						if (!mainTeardownDone) {
+							botsReadyPromise = null;
+						}
 					}
 					botEventCoalescer?.dispose();
 					botEventCoalescer = null;
@@ -1304,6 +1394,8 @@ if (gotLock) {
 			remoteDeployer: null,
 			getRemoteDeployer: () => remoteDeployer,
 			ensurePrivateProxyBypass: ensureSessionBypassesPrivateNetworks,
+			queuePendingBotOpenTarget: target => windowManager.queuePendingBotOpenTarget(target),
+			consumePendingOpenTarget: () => windowManager.consumePendingBotOpenTarget(),
 		});
 
 		// /record: renderer getDisplayMedia resolves to the window that asked, so a

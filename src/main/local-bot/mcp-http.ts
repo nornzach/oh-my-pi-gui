@@ -7,6 +7,9 @@ const LOOPBACK_HOST_HEADER_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i
 const WAIT_WEBHOOK_PATH_RE = /^\/hooks\/wait\/([a-zA-Z0-9_-]{16,128})$/;
 const DEFAULT_MCP_PORT = 18791;
 const MAX_MCP_BODY_BYTES = 1024 * 1024; // 1 MiB
+const MAX_WAIT_WEBHOOK_BODY_BYTES = 32 * 1024; // 32 KiB (parity with bot-host/server.ts)
+const WAIT_WEBHOOK_TOKEN_RATE_LIMIT_PER_MIN = 20;
+const WAIT_WEBHOOK_IP_RATE_LIMIT_PER_MIN = 60;
 
 export type LocalWaitWebhookHandler = (
 	token: string,
@@ -28,12 +31,27 @@ export type LocalBotMcpHttpServerOptions = (
 export interface LocalBotMcpHttpStatus {
 	running: boolean;
 	port: number | null;
+	requestedPort: number | null;
+	portFallback: boolean;
 	endpointUrl: string | null;
+	diagnostic?: string | null;
+	portConflictWarning?: string | null;
+}
+
+export interface LocalBotMcpStartResult {
+	port: number;
+	requestedPort: number;
+	portFallback: boolean;
+	endpointUrl: string;
+	diagnostic?: string;
+	portConflictWarning?: string;
 }
 
 class BodyTooLargeError extends Error {
-	constructor() {
-		super("Request body exceeds 1 MiB limit.");
+	constructor(maxBytes: number = MAX_MCP_BODY_BYTES) {
+		const label =
+			maxBytes >= 1024 * 1024 ? `${Math.round(maxBytes / (1024 * 1024))} MiB` : `${Math.round(maxBytes / 1024)} KiB`;
+		super(`Request body exceeds ${label} limit.`);
 		this.name = "BodyTooLargeError";
 	}
 }
@@ -55,13 +73,13 @@ function writeJson(
 	res.end(serialized);
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<string> {
+async function readJsonBody(req: IncomingMessage, maxBytes = MAX_MCP_BODY_BYTES): Promise<string> {
 	const rawContentLength = req.headers["content-length"];
 	if (typeof rawContentLength === "string") {
 		const declared = Number.parseInt(rawContentLength, 10);
-		if (Number.isFinite(declared) && declared > MAX_MCP_BODY_BYTES) {
+		if (Number.isFinite(declared) && declared > maxBytes) {
 			req.resume();
-			throw new BodyTooLargeError();
+			throw new BodyTooLargeError(maxBytes);
 		}
 	}
 
@@ -80,9 +98,9 @@ async function readJsonBody(req: IncomingMessage): Promise<string> {
 		if (settled) return;
 		const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
 		totalBytes += buf.length;
-		if (totalBytes > MAX_MCP_BODY_BYTES) {
+		if (totalBytes > maxBytes) {
 			req.pause();
-			fail(new BodyTooLargeError());
+			fail(new BodyTooLargeError(maxBytes));
 			return;
 		}
 		chunks.push(buf);
@@ -115,8 +133,12 @@ async function readJsonBody(req: IncomingMessage): Promise<string> {
 export class LocalBotMcpHttpServer {
 	readonly #core: BotMcpServerCore;
 	readonly #onWaitWebhook: LocalWaitWebhookHandler | null;
+	readonly #waitHookRateWindows = new Map<string, number[]>();
 	#server: Server | null = null;
 	#port: number | null = null;
+	#requestedPort: number | null = null;
+	#portFallback = false;
+	#diagnostic: string | null = null;
 	#endpointUrl: string | null = null;
 
 	constructor(options: LocalBotMcpHttpServerOptions) {
@@ -129,11 +151,15 @@ export class LocalBotMcpHttpServer {
 		return {
 			running,
 			port: running ? this.#port : null,
+			requestedPort: running ? this.#requestedPort : null,
+			portFallback: running ? this.#portFallback : false,
 			endpointUrl: running ? this.#endpointUrl : null,
+			diagnostic: running ? this.#diagnostic : null,
+			portConflictWarning: running ? this.#diagnostic : null,
 		};
 	}
 
-	async start(port?: number): Promise<{ port: number; endpointUrl: string }> {
+	async start(port?: number): Promise<LocalBotMcpStartResult> {
 		const requestedPort =
 			port === 0
 				? 0
@@ -142,14 +168,22 @@ export class LocalBotMcpHttpServer {
 					: DEFAULT_MCP_PORT;
 
 		if (this.#server !== null && this.#port !== null && this.#endpointUrl !== null) {
-			if (port === undefined || this.#port === requestedPort) {
-				return { port: this.#port, endpointUrl: this.#endpointUrl };
+			if (port === undefined || (this.#port === requestedPort && !this.#portFallback)) {
+				return {
+					port: this.#port,
+					requestedPort: this.#requestedPort ?? this.#port,
+					portFallback: this.#portFallback,
+					endpointUrl: this.#endpointUrl,
+					...(this.#diagnostic ? { diagnostic: this.#diagnostic, portConflictWarning: this.#diagnostic } : {}),
+				};
 			}
 			await this.stop();
 		}
 
 		let boundServer: Server;
 		let boundPort: number;
+		let portFallback = false;
+		let diagnostic: string | null = null;
 		try {
 			const result = await this.#bindLoopback(requestedPort);
 			boundServer = result.server;
@@ -160,6 +194,8 @@ export class LocalBotMcpHttpServer {
 				const fallback = await this.#bindLoopback(0);
 				boundServer = fallback.server;
 				boundPort = fallback.port;
+				portFallback = true;
+				diagnostic = `Port ${requestedPort} is already in use; bound Local MCP server to fallback port ${boundPort}.`;
 			} else {
 				throw error;
 			}
@@ -167,14 +203,30 @@ export class LocalBotMcpHttpServer {
 
 		this.#server = boundServer;
 		this.#port = boundPort;
+		this.#requestedPort = requestedPort === 0 ? boundPort : requestedPort;
+		this.#portFallback = portFallback;
+		this.#diagnostic = diagnostic;
 		this.#endpointUrl = `http://${LOOPBACK_HOST}:${boundPort}/mcp`;
-		return { port: boundPort, endpointUrl: this.#endpointUrl };
+		return {
+			port: boundPort,
+			requestedPort: this.#requestedPort,
+			portFallback,
+			endpointUrl: this.#endpointUrl,
+			...(diagnostic ? { diagnostic, portConflictWarning: diagnostic } : {}),
+		};
+	}
+
+	async reconfigurePort(port: number): Promise<LocalBotMcpStartResult> {
+		return await this.start(port);
 	}
 
 	async stop(): Promise<void> {
 		const server = this.#server;
 		this.#server = null;
 		this.#port = null;
+		this.#requestedPort = null;
+		this.#portFallback = false;
+		this.#diagnostic = null;
 		this.#endpointUrl = null;
 		if (!server) return;
 
@@ -223,6 +275,24 @@ export class LocalBotMcpHttpServer {
 		return promise;
 	}
 
+	#checkWaitHookRateLimit(key: string, limit: number, now: number): boolean {
+		if (this.#waitHookRateWindows.size > 1_000) {
+			for (const [k, stamps] of this.#waitHookRateWindows) {
+				const live = stamps.filter(ts => now - ts < 60_000);
+				if (live.length === 0) this.#waitHookRateWindows.delete(k);
+				else this.#waitHookRateWindows.set(k, live);
+			}
+		}
+		const hits = (this.#waitHookRateWindows.get(key) ?? []).filter(ts => now - ts < 60_000);
+		if (hits.length >= limit) {
+			this.#waitHookRateWindows.set(key, hits);
+			return false;
+		}
+		hits.push(now);
+		this.#waitHookRateWindows.set(key, hits);
+		return true;
+	}
+
 	async #handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
 		try {
 			const rawHost = typeof req.headers.host === "string" ? req.headers.host.trim() : "";
@@ -259,9 +329,19 @@ export class LocalBotMcpHttpServer {
 					writeJson(res, 405, { error: "Method not allowed. Use POST /hooks/wait/:token." }, { Allow: "POST" });
 					return;
 				}
+				const waitToken = waitHookMatch[1]!;
+				const now = Date.now();
+				const remoteIp = req.socket?.remoteAddress?.trim() || LOOPBACK_HOST;
+				if (
+					!this.#checkWaitHookRateLimit(`ip:${remoteIp}`, WAIT_WEBHOOK_IP_RATE_LIMIT_PER_MIN, now) ||
+					!this.#checkWaitHookRateLimit(`tok:${waitToken}`, WAIT_WEBHOOK_TOKEN_RATE_LIMIT_PER_MIN, now)
+				) {
+					writeJson(res, 429, { error: "Wait webhook rate limit exceeded." });
+					return;
+				}
 				let rawBody: string;
 				try {
-					rawBody = await readJsonBody(req);
+					rawBody = await readJsonBody(req, MAX_WAIT_WEBHOOK_BODY_BYTES);
 				} catch (err) {
 					if (err instanceof BodyTooLargeError) {
 						writeJson(res, 413, { error: err.message });
@@ -286,7 +366,6 @@ export class LocalBotMcpHttpServer {
 						parsedBody = trimmed;
 					}
 				}
-				const waitToken = waitHookMatch[1]!;
 				const waitRes = await this.#onWaitWebhook(waitToken, parsedBody);
 				writeJson(res, waitRes.status, waitRes.body);
 				return;

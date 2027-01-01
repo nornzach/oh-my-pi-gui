@@ -1,5 +1,5 @@
 import * as childProcess from "node:child_process";
-import type * as nodeFs from "node:fs";
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { BotBrainCommit, BotBrainFileEntry, BotOpenLoop, BotTrustZone } from "../bot-protocol";
@@ -14,7 +14,7 @@ const GIT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_CONTEXT_CHARS = 16_000;
 const MAX_PROMPT_MODULE_FILES = 12;
 const MAX_PROMPT_MODULES_TOTAL_BYTES = 16 * 1024;
-const CORE_BRAIN_PROMPT_FILES = new Set(["soul.md", "user.md", "memory.md", "sleep_precompute.md"]);
+const CORE_BRAIN_PROMPT_FILES = new Set(["soul.md", "user.md", "memory.md"]);
 
 export interface BotBrainPromptModule {
 	name: string;
@@ -23,9 +23,10 @@ export interface BotBrainPromptModule {
 }
 
 /**
- * Returns true if `relPath` is a core brain prompt file (`SOUL.md`, `USER.md`, `MEMORY.md`,
- * `SLEEP_PRECOMPUTE.md`, or any self-authored `prompts/*.md` module) whose modification should
- * mark running bot sidecars for a clean prompt refresh.
+ * Returns true if `relPath` is a Layer-1 core brain prompt file (`SOUL.md`, `USER.md`, `MEMORY.md`,
+ * or any self-authored `prompts/*.md` module) whose modification should mark running bot sidecars
+ * for a clean prompt refresh. `SLEEP_PRECOMPUTE.md` is intentionally excluded so overnight precompute
+ * writes do not churn the warm KV prompt cache prefix on every turn.
  */
 export function isCoreBrainPromptFile(relPath: string): boolean {
 	if (typeof relPath !== "string" || !relPath.trim()) return false;
@@ -186,6 +187,40 @@ interface GitExecResult {
 
 function isEnoent(err: unknown): boolean {
 	return Boolean(err && typeof err === "object" && "code" in err && (err as { code?: unknown }).code === "ENOENT");
+}
+
+function isSymlinkOpenError(err: unknown): boolean {
+	if (!err || typeof err !== "object" || !("code" in err)) return false;
+	const code = (err as { code?: unknown }).code;
+	return code === "ELOOP" || code === "EMLINK";
+}
+
+async function writeFileNoFollow(absPath: string, content: string): Promise<void> {
+	const noFollow = typeof nodeFs.constants.O_NOFOLLOW === "number" ? nodeFs.constants.O_NOFOLLOW : 0;
+	const flags = nodeFs.constants.O_WRONLY | nodeFs.constants.O_CREAT | nodeFs.constants.O_TRUNC | noFollow;
+	const handle = await fs.open(absPath, flags, 0o666);
+	try {
+		const buf = Buffer.from(content, "utf8");
+		let offset = 0;
+		while (offset < buf.length) {
+			const { bytesWritten } = await handle.write(buf, offset, buf.length - offset, offset);
+			offset += bytesWritten;
+		}
+	} finally {
+		await handle.close();
+	}
+}
+
+async function readFileNoFollow(absPath: string): Promise<string> {
+	const noFollow = typeof nodeFs.constants.O_NOFOLLOW === "number" ? nodeFs.constants.O_NOFOLLOW : 0;
+	const flags = nodeFs.constants.O_RDONLY | noFollow;
+	const handle = await fs.open(absPath, flags);
+	try {
+		const buf = await handle.readFile();
+		return buf.toString("utf8");
+	} finally {
+		await handle.close();
+	}
 }
 
 function sanitizeActor(actor: string): string {
@@ -364,20 +399,46 @@ export class BotBrainFs {
 			throw new Error(`Path escapes brain root: "${relPath}".`);
 		}
 
-		// Verify realpath of root and any existing ancestor/target to block symlink escapes.
+		// Component-by-component lstat rejects BOTH dangling symlinks and in-jail symlinks
+		// (e.g. `out.md -> /outside/pwned` or `notes.md -> SOUL.md`) before any read/write.
+		let current = this.#rootDir;
+		for (const segment of normalized.split("/")) {
+			current = path.join(current, segment);
+			try {
+				const stat = await fs.lstat(current);
+				if (stat.isSymbolicLink()) {
+					throw new Error(`Symlink escapes or is rejected in brain root: "${relPath}".`);
+				}
+			} catch (err) {
+				if (isEnoent(err)) {
+					break;
+				}
+				throw err;
+			}
+		}
+
+		// Defense-in-depth: verify realpath of root and any existing ancestor/target and derive canonical relative path.
+		let canonicalNormalized = normalized;
 		try {
 			const realRoot = await fs.realpath(this.#rootDir);
 			const realRootWithSep = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
 			let probe = absPath;
+			const missingTail: string[] = [];
 			while (probe !== this.#rootDir && probe !== path.dirname(probe)) {
 				try {
 					const realProbe = await fs.realpath(probe);
 					if (realProbe !== realRoot && !realProbe.startsWith(realRootWithSep)) {
 						throw new Error(`Symlink escapes brain root: "${relPath}".`);
 					}
+					const relFromReal = path.relative(realRoot, realProbe).replace(/\\/g, "/");
+					const parts = [...(relFromReal ? [relFromReal] : []), ...missingTail.reverse()];
+					if (parts.length > 0) {
+						canonicalNormalized = normalizeBrainRelPath(parts.join("/"));
+					}
 					break;
 				} catch (err) {
 					if (isEnoent(err)) {
+						missingTail.push(path.basename(probe));
 						probe = path.dirname(probe);
 						continue;
 					}
@@ -388,7 +449,7 @@ export class BotBrainFs {
 			if (!isEnoent(err)) throw err;
 		}
 
-		return { normalized, absPath };
+		return { normalized: canonicalNormalized, absPath };
 	}
 
 	async #ensureGitRepo(): Promise<void> {
@@ -491,13 +552,13 @@ export class BotBrainFs {
 	async #seedFileIfMissing(relPath: string, defaultContent: string): Promise<boolean> {
 		const { absPath } = await this.#resolveSafePath(relPath);
 		try {
-			await fs.access(absPath);
+			await fs.lstat(absPath);
 			return false;
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 		}
 		await fs.mkdir(path.dirname(absPath), { recursive: true });
-		await fs.writeFile(absPath, defaultContent, "utf8");
+		await writeFileNoFollow(absPath, defaultContent);
 		return true;
 	}
 
@@ -567,7 +628,7 @@ export class BotBrainFs {
 						path: rel,
 						size: stat.size,
 						updatedAt: Math.round(stat.mtimeMs),
-						...(isSoulPath(rel) ? { protected: true } : {}),
+						...(isSoulPath(rel) || isAdvisorPath(rel) ? { protected: true } : {}),
 					});
 				}
 			}
@@ -580,24 +641,30 @@ export class BotBrainFs {
 	async readFile(relPath: string): Promise<string | null> {
 		const { absPath } = await this.#resolveSafePath(relPath);
 		try {
-			return await fs.readFile(absPath, "utf8");
+			return await readFileNoFollow(absPath);
 		} catch (err) {
 			if (isEnoent(err)) return null;
+			if (isSymlinkOpenError(err)) {
+				throw new Error(`Symlink escapes or is rejected in brain root: "${relPath}".`);
+			}
 			throw err;
 		}
 	}
 
 	async writeFile(relPath: string, content: string, options: BrainWriteOptions): Promise<BrainWriteResult> {
-		const { normalized, absPath } = await this.#resolveSafePath(relPath);
+		const { normalized } = await this.#resolveSafePath(relPath);
 		const callerTrustZone = options.callerTrustZone ?? "privileged";
 		const soulFile = isSoulPath(normalized);
 		const advisorFile = isAdvisorPath(normalized);
+		const protectedConstitution = soulFile || advisorFile;
 
 		if (callerTrustZone === "quarantined") {
 			throw new Error(
 				soulFile
 					? "Quarantined bots cannot modify SOUL.md."
-					: `Quarantined bots cannot write brain file "${normalized}".`,
+					: advisorFile
+						? "Quarantined bots cannot modify ADVISOR.md."
+						: `Quarantined bots cannot write brain file "${normalized}".`,
 			);
 		}
 
@@ -610,8 +677,9 @@ export class BotBrainFs {
 
 		const protectedSoul = options.protectedSoulWrite ?? true;
 		const allowSoul = options.allowProtectedSoul === true || options.allowSoulEdit === true;
-		if (soulFile && protectedSoul && !allowSoul) {
-			throw new Error("SOUL.md is protected; trusted authorization (allowProtectedSoul) is required.");
+		if (protectedConstitution && protectedSoul && !allowSoul) {
+			const label = advisorFile ? "ADVISOR.md" : "SOUL.md";
+			throw new Error(`${label} is protected; trusted authorization (allowProtectedSoul) is required.`);
 		}
 
 		const safeContent = redactBotSecrets(content);
@@ -631,14 +699,26 @@ export class BotBrainFs {
 				await this.#ensureGitRepo();
 				this.#initialized = true;
 			}
-			await fs.mkdir(path.dirname(absPath), { recursive: true });
-			await fs.writeFile(absPath, safeContent, "utf8");
+			const verified = await this.#resolveSafePath(relPath);
+			if ((isSoulPath(verified.normalized) || isAdvisorPath(verified.normalized)) && protectedSoul && !allowSoul) {
+				const label = isAdvisorPath(verified.normalized) ? "ADVISOR.md" : "SOUL.md";
+				throw new Error(`${label} is protected; trusted authorization (allowProtectedSoul) is required.`);
+			}
+			await fs.mkdir(path.dirname(verified.absPath), { recursive: true });
+			try {
+				await writeFileNoFollow(verified.absPath, safeContent);
+			} catch (err) {
+				if (isSymlinkOpenError(err)) {
+					throw new Error(`Symlink escapes or is rejected in brain root: "${relPath}".`);
+				}
+				throw err;
+			}
 
 			const actor = sanitizeActor(options.actor);
-			const commitMsg = options.commitMessage?.trim() || `brain(${actor}): update ${normalized}`;
-			const commitSha = await this.#commitPaths([normalized], commitMsg);
+			const commitMsg = options.commitMessage?.trim() || `brain(${actor}): update ${verified.normalized}`;
+			const commitSha = await this.#commitPaths([verified.normalized], commitMsg);
 			return {
-				path: normalized,
+				path: verified.normalized,
 				bytes: Buffer.byteLength(safeContent, "utf8"),
 				commitSha,
 				warnings,
@@ -719,7 +799,7 @@ export class BotBrainFs {
 			throw new Error("Daily log entry cannot be empty.");
 		}
 		const relPath = `daily/${dateStr}.md`;
-		const { absPath } = await this.#resolveSafePath(relPath);
+		await this.#resolveSafePath(relPath);
 
 		return this.#enqueue(async () => {
 			if (!this.#initialized) {
@@ -727,17 +807,21 @@ export class BotBrainFs {
 				await this.#ensureGitRepo();
 				this.#initialized = true;
 			}
+			const { absPath } = await this.#resolveSafePath(relPath);
 			let existing = "";
 			try {
-				existing = await fs.readFile(absPath, "utf8");
+				existing = await readFileNoFollow(absPath);
 			} catch (err) {
+				if (isSymlinkOpenError(err)) {
+					throw new Error(`Symlink escapes or is rejected in brain root: "${relPath}".`);
+				}
 				if (!isEnoent(err)) throw err;
 			}
 			const nextContent = existing
 				? `${existing.trimEnd()}\n\n${cleanEntry}\n`
 				: `# Daily Log — ${dateStr}\n\n${cleanEntry}\n`;
 			await fs.mkdir(path.dirname(absPath), { recursive: true });
-			await fs.writeFile(absPath, nextContent, "utf8");
+			await writeFileNoFollow(absPath, nextContent);
 			const actor = sanitizeActor(options?.actor ?? "daily");
 			const msg = options?.commitMessage?.trim() || `brain(${actor}): append ${dateStr} log`;
 			const commitSha = await this.#commitPaths([relPath], msg);
@@ -750,7 +834,7 @@ export class BotBrainFs {
 		options?: { actor?: string },
 	): Promise<{ path: string; commitSha: string | null; changed: boolean }> {
 		const relPath = "OPEN_LOOPS.md";
-		const { absPath } = await this.#resolveSafePath(relPath);
+		await this.#resolveSafePath(relPath);
 		const rendered = redactBotSecrets(formatOpenLoopsMarkdown(loops));
 
 		return this.#enqueue(async () => {
@@ -759,16 +843,20 @@ export class BotBrainFs {
 				await this.#ensureGitRepo();
 				this.#initialized = true;
 			}
+			const { absPath } = await this.#resolveSafePath(relPath);
 			let existing: string | null = null;
 			try {
-				existing = await fs.readFile(absPath, "utf8");
+				existing = await readFileNoFollow(absPath);
 			} catch (err) {
+				if (isSymlinkOpenError(err)) {
+					throw new Error(`Symlink escapes or is rejected in brain root: "${relPath}".`);
+				}
 				if (!isEnoent(err)) throw err;
 			}
 			if (existing === rendered) {
 				return { path: relPath, commitSha: null, changed: false };
 			}
-			await fs.writeFile(absPath, rendered, "utf8");
+			await writeFileNoFollow(absPath, rendered);
 			const actor = sanitizeActor(options?.actor ?? "loops");
 			const activeCount = loops.filter(loop => loop.status === "active").length;
 			const commitSha = await this.#commitPaths(
@@ -939,7 +1027,7 @@ export class BotBrainFs {
 
 	async buildCoreContextBlock(maxChars = DEFAULT_MAX_CONTEXT_CHARS): Promise<string> {
 		const budget = Math.max(500, Number.isFinite(maxChars) ? Math.floor(maxChars) : DEFAULT_MAX_CONTEXT_CHARS);
-		const coreFiles = ["SOUL.md", "USER.md", "MEMORY.md", "SLEEP_PRECOMPUTE.md"] as const;
+		const coreFiles = ["SOUL.md", "USER.md", "MEMORY.md"] as const;
 		const [contents, promptModules] = await Promise.all([
 			Promise.all(coreFiles.map(file => this.readFile(file))),
 			this.listPromptModules(),

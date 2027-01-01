@@ -26,6 +26,8 @@ describe("BotRunUsageAccumulator", () => {
 			costUsd: 0.018,
 			turns: 2,
 		});
+		// P2-13: totalTokens includes cacheReadTokens + cacheWriteTokens
+		expect(acc.totalTokens).toBe(3550);
 	});
 
 	it("falls back to get_session_stats delta when message_end omits usage", () => {
@@ -44,11 +46,23 @@ describe("BotRunUsageAccumulator", () => {
 			costUsd: 0.035,
 			turns: 1,
 		});
+		expect(acc.totalTokens).toBe(550);
 	});
 
-	it("detects heartbeat noop markers", () => {
-		expect(isHeartbeatNoopReply("[HEARTBEAT_OK]")).toBe(true);
-		expect(isHeartbeatNoopReply("  [pass]  ")).toBe(true);
+	it("detects unified heartbeat noop markers with markdown/punctuation wrappers (P1-68)", () => {
+		for (const silent of [
+			"[HEARTBEAT_OK]",
+			"[NOOP]",
+			"[NO_OP]",
+			"  [pass]  ",
+			"`[HEARTBEAT_OK]`",
+			"**[NO_OP]**!",
+			"[HEARTBEAT_OK].",
+			"> [NOOP]。",
+		]) {
+			expect(isHeartbeatNoopReply(silent), silent).toBe(true);
+		}
 		expect(isHeartbeatNoopReply("Alert: disk full")).toBe(false);
+		expect(isHeartbeatNoopReply("[HEARTBEAT_OK] but one warning found")).toBe(false);
 	});
 });

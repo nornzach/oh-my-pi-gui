@@ -47,4 +47,22 @@ describe("parseGroupMentions", () => {
 		expect(parseGroupMentions("通知@所有人开会", members)).toEqual({ everyone: true, memberIds: allIds });
 		expect(parseGroupMentions("info@all.example.com", members)).toEqual({ everyone: false, memberIds: [] });
 	});
+
+	it("triggers all duplicate-named members on @Name while preserving member order (P1-58)", () => {
+		const dupMembers = [
+			{ id: "scout-1", name: "Scout" },
+			{ id: "chief", name: "Chief" },
+			{ id: "scout-2", name: "  scout " },
+			{ id: "scout-pro", name: "Scout Pro" },
+		];
+		expect(parseGroupMentions("@Scout please report status", dupMembers)).toEqual({
+			everyone: false,
+			memberIds: ["scout-1", "scout-2"],
+		});
+		// Longest match (@Scout Pro) does not falsely trigger @Scout
+		expect(parseGroupMentions("@Scout Pro please report status", dupMembers)).toEqual({
+			everyone: false,
+			memberIds: ["scout-pro"],
+		});
+	});
 });

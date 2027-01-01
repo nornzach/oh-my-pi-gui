@@ -237,4 +237,93 @@ describe("Local Bot Migration Export", () => {
 		});
 		expect(bundle.routines[0]?.sourceRoutineId).toBe(routine.id);
 	});
+
+	it("exports trustZone, quietHours, autonomyTrack, routine metadata, excludes archived mission groups, and packs >100B UTF-8 filenames via PAX safe-tar (P1-29, P1-30)", async () => {
+		const tmpDir = await makeTempDir("omp-mig-p1-29-");
+		const wsRoot = path.join(tmpDir, "workspaces");
+		const store = new LocalBotStore(path.join(tmpDir, "local-bots.db"));
+		cleanups.push(() => store.close());
+
+		const chief = store.ensureChiefBot(wsRoot);
+		const research = store.createBot({
+			name: "Researcher",
+			trustZone: "quarantined",
+			autonomyTrack: "executive",
+			quietHours: { enabled: true, startHour: 22, endHour: 8, timezone: "Asia/Shanghai" },
+		});
+
+		const activeGroup = store.createGroup({
+			name: "Ops Standup",
+			memberIds: [chief.id, research.id],
+			adminBotId: chief.id,
+			mode: "admin",
+			kind: "persistent",
+		});
+		const archivedMission = store.createGroup({
+			name: "Finished Mission",
+			memberIds: [chief.id, research.id],
+			adminBotId: chief.id,
+			mode: "admin",
+			kind: "mission",
+			archived: true,
+		});
+		expect(archivedMission.archived).toBe(true);
+
+		store.createRoutine(
+			{
+				botId: research.id,
+				ownerBotId: chief.id,
+				targetGroupId: activeGroup.id,
+				name: "Standup Check",
+				prompt: "Post standup summary",
+				schedule: { kind: "interval", everyMs: 3_600_000, anchor: Date.now() },
+				enabled: true,
+				precheckArgv: ["git", "status", "--porcelain"],
+				track: "proactive_exec",
+			},
+			Date.now() + 60_000,
+		);
+
+		// Create a workspace file with a >100-byte multi-byte UTF-8 filename (previously silently dropped by custom ustar).
+		const researchWs = path.join(wsRoot, research.id);
+		const longChineseName = `深度调研报告_${"人工智能底座兼容性与稳定性测试方案".repeat(4)}.md`;
+		expect(Buffer.byteLength(longChineseName, "utf8")).toBeGreaterThan(100);
+		await fs.mkdir(researchWs, { recursive: true });
+		await fs.writeFile(path.join(researchWs, longChineseName), "# 报告内容\n", "utf8");
+
+		const bundle = await buildLocalMigrationBundle(store, bot => bot.workDir || path.join(wsRoot, bot.id), {
+			includeWorkspaces: true,
+			includeAgentSeed: false,
+			managedWorkRoot: wsRoot,
+		});
+
+		const exportedResearch = bundle.bots.find(b => b.sourceBotId === research.id);
+		expect(exportedResearch?.trustZone).toBe("quarantined");
+		expect(exportedResearch?.autonomyTrack).toBe("executive");
+		expect(exportedResearch?.quietHours).toEqual({
+			enabled: true,
+			startHour: 22,
+			endHour: 8,
+			timezone: "Asia/Shanghai",
+		});
+
+		// Archived mission group MUST be excluded; persistent group preserves kind & ownerBotId.
+		expect(bundle.groups.map(g => g.sourceGroupId)).toEqual([activeGroup.id]);
+		expect(bundle.groups[0]?.kind).toBe("persistent");
+		expect(bundle.groups[0]?.ownerSourceBotId).toBe(chief.id);
+		expect(bundle.groups[0]?.ownerBotId).toBe(chief.id);
+
+		const exportedRoutine = bundle.routines.find(r => r.name === "Standup Check");
+		expect(exportedRoutine?.precheckArgv).toEqual(["git", "status", "--porcelain"]);
+		expect(exportedRoutine?.track).toBe("proactive_exec");
+		expect(exportedRoutine?.ownerBotId).toBe(chief.id);
+		expect(exportedRoutine?.targetGroupId).toBe(activeGroup.id);
+
+		// Verify PAX safe-tar preserved the >100B UTF-8 filename without skipping.
+		const wsArchive = bundle.workspaceArchives?.[research.id];
+		expect(wsArchive).toBeTruthy();
+		const tarText = gunzipSync(Buffer.from(wsArchive!, "base64")).toString("utf8");
+		expect(tarText).toContain(longChineseName);
+		expect(tarText).toContain("# 报告内容");
+	});
 });

@@ -21,6 +21,7 @@ import {
 	COMPANION_BRIDGE_PROTOCOL_VERSION,
 	type CompanionBotInvokeParams,
 	type CompanionBotInvokeResult,
+	type CompanionBrainConflict,
 	type CompanionBrainPullResult,
 	type CompanionBrainPushParams,
 	type CompanionBridgeFrame,
@@ -44,6 +45,12 @@ const DEFAULT_RECONNECT_DELAYS_MS: readonly number[] = [2_000, 5_000, 15_000, 30
 const VALID_HUB_SOURCES: ReadonlySet<string> = new Set(ALL_ACTIVITY_SOURCES);
 const MAX_SYNC_BRAIN_FILES = 100;
 const MAX_SYNC_BRAIN_FILE_BYTES = 256 * 1024;
+const MAX_SYNC_BRAIN_TOTAL_BYTES = 8 * 1024 * 1024;
+const MAX_BASE_SHA_ENTRIES = 500;
+const DEFAULT_MAX_INVOKE_HOPS = 2;
+const HARD_MAX_INVOKE_HOPS = 4;
+const CONFLICT_FILE_RE = /\.conflict\.[^/]+\.md$/i;
+const SYNC_DELTA_PAGE_LIMIT = 2_000;
 const MAX_WS_HEADER_BYTES = 32 * 1024;
 const MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -190,6 +197,97 @@ export function isAllowedSyncBrainPath(relPath: string): boolean {
 		return base.endsWith(".md") && base.length > 3;
 	}
 	return topDir === "daily" || topDir === "skills" || topDir === "reflections";
+}
+
+function sha256Hex(content: string): string {
+	return crypto.createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+function isConflictBrainPath(relPath: string): boolean {
+	return CONFLICT_FILE_RE.test(normalizeBrainSyncPath(relPath));
+}
+
+function sanitizePeerSlug(raw: string): string {
+	const cleaned = raw
+		.trim()
+		.toLowerCase()
+		.replace(/[^a-z0-9_-]+/g, "-")
+		.replace(/^-+|-+$/g, "")
+		.slice(0, 24);
+	return cleaned || "peer";
+}
+
+function formatConflictStamp(now: Date): string {
+	const pad = (n: number) => String(n).padStart(2, "0");
+	return `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}-${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
+}
+
+function buildConflictCopyPath(relPath: string, peerLabel: string, now: Date): string {
+	const normalized = normalizeBrainSyncPath(relPath);
+	const slug = sanitizePeerSlug(peerLabel);
+	const stamp = formatConflictStamp(now);
+	if (normalized.toLowerCase().endsWith(".md")) {
+		return `${normalized.slice(0, -3)}.conflict.${slug}-${stamp}.md`;
+	}
+	return `${normalized}.conflict.${slug}-${stamp}.md`;
+}
+
+function parseBaseShaMap(raw: string | null | undefined): Record<string, string> {
+	if (!raw || typeof raw !== "string") return {};
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+		const out: Record<string, string> = {};
+		for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+			if (typeof v === "string" && v.trim()) {
+				const normalized = normalizeBrainSyncPath(k);
+				if (normalized) out[normalized] = v.trim();
+			}
+		}
+		return out;
+	} catch {
+		return {};
+	}
+}
+
+function serializeBaseShaMap(map: Record<string, string>): string {
+	const entries = Object.entries(map).slice(-MAX_BASE_SHA_ENTRIES);
+	return JSON.stringify(Object.fromEntries(entries));
+}
+
+function parseIncomingBaseShas(raw: unknown): Record<string, string> {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+	const out: Record<string, string> = {};
+	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+		if (typeof v === "string" && v.trim()) {
+			const normalized = normalizeBrainSyncPath(k);
+			if (normalized) out[normalized] = v.trim();
+		}
+	}
+	return out;
+}
+
+function normalizeHopCount(raw: unknown): number {
+	return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 0;
+}
+
+function normalizeMaxHops(raw: unknown): number {
+	if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 1) {
+		return DEFAULT_MAX_INVOKE_HOPS;
+	}
+	return Math.min(HARD_MAX_INVOKE_HOPS, Math.floor(raw));
+}
+
+function normalizeVisitedNodes(raw: unknown): string[] {
+	if (!Array.isArray(raw)) return [];
+	const out: string[] = [];
+	for (const item of raw) {
+		if (typeof item === "string") {
+			const trimmed = item.trim();
+			if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+		}
+	}
+	return out;
 }
 
 function filterValidHubSources(raw: unknown): ActivitySourceId[] | undefined {
@@ -859,6 +957,9 @@ export class CompanionBridgeClient {
 	readonly #reconnectDelaysMs: readonly number[];
 	readonly #socketFactory: CompanionSocketFactory;
 	readonly #watermarkKey: string;
+	readonly #pullWatermarkKey: string;
+	readonly #pushWatermarkKey: string;
+	readonly #brainBaseShaKey: string;
 
 	#socket: CompanionSocketLike | null = null;
 	#peer: CompanionRpcPeer | null = null;
@@ -890,7 +991,14 @@ export class CompanionBridgeClient {
 				: DEFAULT_RECONNECT_DELAYS_MS;
 		this.#socketFactory = deps.webSocketFactory ?? defaultWebSocketFactory;
 		this.#watermarkKey = deps.watermarkKey?.trim() || "companion_sync";
-		this.#lastSyncAt = deps.store.getWatermark(this.#watermarkKey)?.cursor ?? null;
+		this.#pullWatermarkKey = `${this.#watermarkKey}:pull`;
+		this.#pushWatermarkKey = `${this.#watermarkKey}:push`;
+		this.#brainBaseShaKey = `${this.#watermarkKey}:brain_base_sha`;
+		this.#lastSyncAt =
+			deps.store.getWatermark(this.#pushWatermarkKey)?.cursor ??
+			deps.store.getWatermark(this.#pullWatermarkKey)?.cursor ??
+			deps.store.getWatermark(this.#watermarkKey)?.cursor ??
+			null;
 	}
 
 	getStatus(): CompanionBridgeStatus {
@@ -1020,6 +1128,56 @@ export class CompanionBridgeClient {
 		this.#emitStatus();
 	}
 
+	/**
+	 * Invoke a bot on the connected remote `bot-host` (F-24 bidirectional mesh),
+	 * enforcing hop/cycle limits and CaMeL taint propagation before hitting the wire.
+	 */
+	async invokeRemoteBot(params: CompanionBotInvokeParams, timeoutMs?: number): Promise<CompanionBotInvokeResult> {
+		if (typeof params.prompt !== "string" || !params.prompt.trim()) {
+			throw new CompanionRpcError("prompt is required for bot.invoke.", "INVALID_PARAMS");
+		}
+		if (!this.#connected || !this.#peer) {
+			throw new CompanionRpcError("Companion bridge is not connected.", "NOT_CONNECTED");
+		}
+		const hopCount = normalizeHopCount(params.hopCount);
+		const maxHops = normalizeMaxHops(params.maxHops);
+		const visitedNodes = normalizeVisitedNodes(params.visitedNodes);
+		if (hopCount >= maxHops) {
+			throw new CompanionRpcError(
+				`Companion bot.invoke hop limit reached (${hopCount}/${maxHops}).`,
+				"CYCLE_DETECTED",
+			);
+		}
+		const nextVisited = visitedNodes.includes(this.#deps.nodeId)
+			? visitedNodes
+			: [...visitedNodes, this.#deps.nodeId];
+		const callerTainted = params.tainted === true || params.taintLevel === "external_untrusted";
+		const outboundParams: CompanionBotInvokeParams = {
+			...params,
+			hopCount,
+			maxHops,
+			visitedNodes: nextVisited,
+			...(callerTainted ? { tainted: true, taintLevel: "external_untrusted" as const } : {}),
+		};
+		const result = await this.#peer.call("bot.invoke", outboundParams, timeoutMs ?? params.timeoutMs);
+		const resultTainted = callerTainted || result.tainted === true || result.trustZone === "quarantined";
+		return resultTainted ? { ...result, tainted: true } : result;
+	}
+
+	/** Cancel an in-flight Local -> Remote `bot.invoke` call by correlation `invokeKey`. */
+	async cancelRemoteBotInvoke(invokeKey: string): Promise<boolean> {
+		const trimmed = invokeKey.trim();
+		if (!trimmed || !this.#connected || !this.#peer) {
+			return false;
+		}
+		try {
+			const res = await this.#peer.call("bot.cancel", { invokeKey: trimmed });
+			return Boolean(res.cancelled);
+		} catch {
+			return false;
+		}
+	}
+
 	async syncNow(): Promise<{
 		ok: boolean;
 		applied?: number;
@@ -1027,6 +1185,7 @@ export class CompanionBridgeClient {
 		memoriesSynced?: number;
 		openLoopsSynced?: number;
 		brainFilesSynced?: number;
+		conflicts?: CompanionBrainConflict[];
 		error?: string;
 	}> {
 		if (!this.#connected || !this.#peer) {
@@ -1034,19 +1193,52 @@ export class CompanionBridgeClient {
 		}
 		const peer = this.#peer;
 		try {
-			const since = this.#lastSyncAt ?? undefined;
+			const pullSince =
+				this.#deps.store.getWatermark(this.#pullWatermarkKey)?.cursor ??
+				this.#deps.store.getWatermark(this.#watermarkKey)?.cursor ??
+				undefined;
+			const pushSince =
+				this.#deps.store.getWatermark(this.#pushWatermarkKey)?.cursor ??
+				this.#deps.store.getWatermark(this.#watermarkKey)?.cursor ??
+				undefined;
 			let totalApplied = 0;
 			let memoriesSynced = 0;
 			let openLoopsSynced = 0;
 			let brainFilesSynced = 0;
+			const brainConflicts: CompanionBrainConflict[] = [];
 
 			// 1. Pull remote memory & open-loop delta and apply locally (with optional chiefBotId remapping).
-			const pulled = await peer.call("memory.sync_pull", since ? { since } : {});
+			const pulled = await peer.call("memory.sync_pull", pullSince ? { since: pullSince } : {});
+			const pulledMemories = Array.isArray(pulled.memories) ? (pulled.memories as BotMemoryItem[]) : [];
+			const pulledOpenLoops = Array.isArray(pulled.openLoops) ? (pulled.openLoops as BotOpenLoop[]) : [];
+			const pulledMemoryUpdatedAt = new Map<string, number>();
+			const pulledOpenLoopUpdatedAt = new Map<string, number>();
+			let maxPulledMs = 0;
+			for (const item of pulledMemories) {
+				if (item?.id) pulledMemoryUpdatedAt.set(item.id, item.updatedAt ?? 0);
+				if (
+					typeof item?.updatedAt === "number" &&
+					Number.isFinite(item.updatedAt) &&
+					item.updatedAt > maxPulledMs
+				) {
+					maxPulledMs = item.updatedAt;
+				}
+			}
+			for (const loop of pulledOpenLoops) {
+				if (loop?.id) pulledOpenLoopUpdatedAt.set(loop.id, loop.updatedAt ?? 0);
+				if (
+					typeof loop?.updatedAt === "number" &&
+					Number.isFinite(loop.updatedAt) &&
+					loop.updatedAt > maxPulledMs
+				) {
+					maxPulledMs = loop.updatedAt;
+				}
+			}
 			const pullApplied = this.#applySyncDelta({
 				exportedAt: pulled.serverTime || new Date().toISOString(),
-				sinceIso: since ?? null,
-				memories: Array.isArray(pulled.memories) ? (pulled.memories as BotMemoryItem[]) : [],
-				openLoops: Array.isArray(pulled.openLoops) ? (pulled.openLoops as BotOpenLoop[]) : [],
+				sinceIso: pullSince ?? null,
+				memories: pulledMemories,
+				openLoops: pulledOpenLoops,
 			});
 			memoriesSynced += pullApplied.memoriesInserted + pullApplied.memoriesUpdated;
 			openLoopsSynced += pullApplied.openLoopsInserted + pullApplied.openLoopsUpdated;
@@ -1056,27 +1248,70 @@ export class CompanionBridgeClient {
 				pullApplied.openLoopsInserted +
 				pullApplied.openLoopsUpdated;
 
-			// 2. Export local delta and push to remote (with optional chiefBotId remapping).
-			const localDelta = this.#exportSyncDelta(since ?? null);
-			if (localDelta.memories.length > 0 || localDelta.openLoops.length > 0) {
+			const serverTimeMs = Date.parse(pulled.serverTime || "");
+			const validServerMs = Number.isFinite(serverTimeMs) ? serverTimeMs : 0;
+			const pullHitCap =
+				pulledMemories.length >= SYNC_DELTA_PAGE_LIMIT || pulledOpenLoops.length >= SYNC_DELTA_PAGE_LIMIT;
+			const nextPullMs =
+				pullHitCap && maxPulledMs > 0
+					? Math.max(0, maxPulledMs - 1)
+					: Math.max(validServerMs, maxPulledMs) || Date.now();
+			this.#deps.store.setWatermark(this.#pullWatermarkKey, new Date(nextPullMs).toISOString());
+
+			// 2. Export local delta and push to remote (excluding Step-1 pulled echoes).
+			const localDelta = this.#exportSyncDelta(pushSince ?? null);
+			const memoriesToPush = localDelta.memories.filter(item => {
+				const pulledAt = pulledMemoryUpdatedAt.get(item.id);
+				return pulledAt === undefined || item.updatedAt > pulledAt;
+			});
+			const openLoopsToPush = localDelta.openLoops.filter(loop => {
+				const pulledAt = pulledOpenLoopUpdatedAt.get(loop.id);
+				return pulledAt === undefined || loop.updatedAt > pulledAt;
+			});
+			if (memoriesToPush.length > 0 || openLoopsToPush.length > 0) {
 				const pushed = await peer.call("memory.sync_push", {
-					memories: localDelta.memories,
-					openLoops: localDelta.openLoops,
+					memories: memoriesToPush,
+					openLoops: openLoopsToPush,
 					deletedIds: [],
 				});
-				memoriesSynced += localDelta.memories.length;
-				openLoopsSynced += localDelta.openLoops.length;
+				memoriesSynced += memoriesToPush.length;
+				openLoopsSynced += openLoopsToPush.length;
 				totalApplied += pushed.applied;
 			}
+			let maxPushedMs = 0;
+			for (const item of localDelta.memories) {
+				if (typeof item.updatedAt === "number" && Number.isFinite(item.updatedAt) && item.updatedAt > maxPushedMs) {
+					maxPushedMs = item.updatedAt;
+				}
+			}
+			for (const loop of localDelta.openLoops) {
+				if (typeof loop.updatedAt === "number" && Number.isFinite(loop.updatedAt) && loop.updatedAt > maxPushedMs) {
+					maxPushedMs = loop.updatedAt;
+				}
+			}
+			const exportedMs = Date.parse(localDelta.exportedAt || "");
+			const validExportedMs = Number.isFinite(exportedMs) ? exportedMs : 0;
+			const pushHitCap =
+				localDelta.memories.length >= SYNC_DELTA_PAGE_LIMIT || localDelta.openLoops.length >= SYNC_DELTA_PAGE_LIMIT;
+			const nextPushMs =
+				pushHitCap && maxPushedMs > 0
+					? Math.max(0, maxPushedMs - 1)
+					: Math.max(validExportedMs, maxPushedMs) || Date.now();
+			this.#deps.store.setWatermark(this.#pushWatermarkKey, new Date(nextPushMs).toISOString());
 
-			// 3. Bidirectional non-SOUL brain sync (conflict-safe by mtimeMs; strictly excludes SOUL.md).
+			// 3. Bidirectional non-SOUL brain sync (3-way Base-SHA conflict detection + lossless .conflict.<peer>-<ts>.md copies; strictly excludes SOUL.md & ADVISOR.md).
 			try {
+				const baseShas = parseBaseShaMap(this.#deps.store.getWatermark(this.#brainBaseShaKey)?.cursor);
+				let baseShasDirty = false;
 				const localSnapshot = await this.#collectNonSoulBrainFiles();
 				let remoteFiles: Record<string, string> | null = null;
 				let remoteMtimes: Record<string, number> = {};
+				let remoteShas: Record<string, string> = {};
 				const pulledOverLocal = new Set<string>();
+				const resolvedPushBaseShas: Record<string, string> = {};
+				const syncNowDate = new Date();
 
-				// 3a. Pull remote brain files and apply only when local is missing or remote is newer.
+				// 3a. Pull remote brain files and resolve cleanly via 3-way Base-SHA (preserving conflict copies).
 				try {
 					const remoteBrain = await peer.call("brain.pull", {});
 					if (remoteBrain.files && typeof remoteBrain.files === "object") {
@@ -1091,22 +1326,88 @@ export class CompanionBridgeClient {
 						for (const [rawKey, rawTs] of Object.entries(rawMtimes)) {
 							remoteMtimes[normalizeBrainSyncPath(rawKey)] = rawTs;
 						}
+						remoteShas = parseIncomingBaseShas(remoteBrain.fileShas);
+						const updatedPaths: string[] = [];
+
 						for (const [relPath, content] of Object.entries(remoteFiles)) {
 							if (!isAllowedSyncBrainPath(relPath)) continue;
 							const localContent = localSnapshot.files[relPath];
-							if (localContent === content) continue;
+							const localSha = localContent !== undefined ? sha256Hex(localContent) : null;
+							const remoteSha = remoteShas[relPath] ?? sha256Hex(content);
+							if (localSha !== null && localSha === remoteSha) {
+								if (baseShas[relPath] !== localSha) {
+									baseShas[relPath] = localSha;
+									baseShasDirty = true;
+								}
+								continue;
+							}
 							const localMtime = localSnapshot.mtimes[relPath];
 							const remoteMtime = remoteMtimes[relPath];
-							// Conflict-safe: overwrite existing local file only when remote mtimeMs > local mtimeMs
-							// (or when legacy remote omits mtimes).
-							if (
+							const baseSha = baseShas[relPath];
+
+							if (localContent !== undefined && localSha !== null && baseSha !== undefined) {
+								if (remoteSha === baseSha) {
+									// Only local changed since baseline; leave for push phase.
+									continue;
+								}
+								if (localSha !== baseSha && !isConflictBrainPath(relPath)) {
+									const remoteWins =
+										remoteMtime === undefined || localMtime === undefined ? true : remoteMtime >= localMtime;
+									if (remoteWins) {
+										const conflictPath = buildConflictCopyPath(relPath, this.#hostname, syncNowDate);
+										await this.#deps.brainFs
+											.writeFile(conflictPath, localContent, {
+												actor: "companion-sync",
+												commitMessage: `brain(sync): preserve conflict copy ${conflictPath}`,
+												callerTrustZone: "privileged",
+												allowProtectedSoul: false,
+											})
+											.catch(() => null);
+										const written = await this.#deps.brainFs
+											.writeFile(relPath, content, {
+												actor: "companion-sync",
+												commitMessage: `brain(sync): merge ${relPath} from remote`,
+												callerTrustZone: "privileged",
+												allowProtectedSoul: false,
+											})
+											.catch(() => null);
+										if (written) {
+											pulledOverLocal.add(relPath);
+											brainFilesSynced += 1;
+											updatedPaths.push(conflictPath, relPath);
+											baseShas[relPath] = remoteSha;
+											baseShas[conflictPath] = localSha;
+											baseShasDirty = true;
+											brainConflicts.push({ path: relPath, conflictPath, nodeId: this.#deps.nodeId });
+										}
+									} else {
+										const conflictPath = buildConflictCopyPath(relPath, "remote", syncNowDate);
+										await this.#deps.brainFs
+											.writeFile(conflictPath, content, {
+												actor: "companion-sync",
+												commitMessage: `brain(sync): preserve conflict copy ${conflictPath}`,
+												callerTrustZone: "privileged",
+												allowProtectedSoul: false,
+											})
+											.catch(() => null);
+										baseShas[conflictPath] = remoteSha;
+										baseShasDirty = true;
+										resolvedPushBaseShas[relPath] = remoteSha;
+										updatedPaths.push(conflictPath);
+										brainConflicts.push({ path: relPath, conflictPath, nodeId: this.#deps.nodeId });
+									}
+									continue;
+								}
+							} else if (
 								localContent !== undefined &&
 								localMtime !== undefined &&
 								remoteMtime !== undefined &&
 								remoteMtime <= localMtime
 							) {
+								// First-sync LWW guard: keep newer local file.
 								continue;
 							}
+
 							const written = await this.#deps.brainFs
 								.writeFile(relPath, content, {
 									actor: "companion-sync",
@@ -1118,11 +1419,14 @@ export class CompanionBridgeClient {
 							if (written) {
 								pulledOverLocal.add(relPath);
 								brainFilesSynced += 1;
+								updatedPaths.push(relPath);
+								baseShas[relPath] = remoteSha;
+								baseShasDirty = true;
 							}
 						}
-						if (pulledOverLocal.size > 0) {
+						if (updatedPaths.length > 0) {
 							try {
-								this.#deps.onBrainUpdated?.([...pulledOverLocal]);
+								this.#deps.onBrainUpdated?.(updatedPaths);
 							} catch {
 								// Callback errors must never disrupt companion sync
 							}
@@ -1132,15 +1436,26 @@ export class CompanionBridgeClient {
 					// Best-effort remote brain pull.
 				}
 
-				// 3b. Push local non-SOUL brain files that are missing or newer than remote.
+				// 3b. Push local non-SOUL brain files (re-collect if conflicts added new .conflict.*.md copies).
+				const pushSnapshot = brainConflicts.length > 0 ? await this.#collectNonSoulBrainFiles() : localSnapshot;
 				const filesToPush: Record<string, string> = {};
 				const mtimesToPush: Record<string, number> = {};
-				for (const [relPath, content] of Object.entries(localSnapshot.files)) {
+				const baseShasToPush: Record<string, string> = {};
+				for (const [relPath, content] of Object.entries(pushSnapshot.files)) {
 					if (!isAllowedSyncBrainPath(relPath) || pulledOverLocal.has(relPath)) continue;
-					if (remoteFiles && remoteFiles[relPath] === content) continue;
-					const localMtime = localSnapshot.mtimes[relPath];
+					const localSha = sha256Hex(content);
+					if (remoteFiles && remoteFiles[relPath] === content) {
+						if (baseShas[relPath] !== localSha) {
+							baseShas[relPath] = localSha;
+							baseShasDirty = true;
+						}
+						continue;
+					}
+					const localMtime = pushSnapshot.mtimes[relPath];
 					const remoteMtime = remoteMtimes[relPath];
+					const pushBase = resolvedPushBaseShas[relPath] ?? baseShas[relPath];
 					if (
+						pushBase === undefined &&
 						remoteFiles &&
 						relPath in remoteFiles &&
 						localMtime !== undefined &&
@@ -1151,6 +1466,7 @@ export class CompanionBridgeClient {
 					}
 					filesToPush[relPath] = content;
 					if (localMtime !== undefined) mtimesToPush[relPath] = localMtime;
+					if (pushBase) baseShasToPush[relPath] = pushBase;
 				}
 
 				if (Object.keys(filesToPush).length > 0) {
@@ -1158,11 +1474,22 @@ export class CompanionBridgeClient {
 						files: filesToPush,
 						commitMessage: `brain(companion-sync): merge from ${this.#hostname}`,
 						...(Object.keys(mtimesToPush).length > 0 ? { mtimes: mtimesToPush } : {}),
+						...(Object.keys(baseShasToPush).length > 0 ? { baseShas: baseShasToPush } : {}),
 					};
 					const pushedBrain = await peer.call("brain.push", pushParams).catch(() => null);
+					if (Array.isArray(pushedBrain?.conflicts) && pushedBrain.conflicts.length > 0) {
+						brainConflicts.push(...pushedBrain.conflicts);
+					}
 					if (pushedBrain?.applied) {
 						brainFilesSynced += Object.keys(filesToPush).length;
+						for (const [relPath, content] of Object.entries(filesToPush)) {
+							baseShas[relPath] = sha256Hex(content);
+							baseShasDirty = true;
+						}
 					}
+				}
+				if (baseShasDirty) {
+					this.#deps.store.setWatermark(this.#brainBaseShaKey, serializeBaseShaMap(baseShas));
 				}
 			} catch {
 				// Best-effort brain merge.
@@ -1173,7 +1500,6 @@ export class CompanionBridgeClient {
 
 			const nowIso = new Date().toISOString();
 			this.#lastSyncAt = nowIso;
-			this.#deps.store.setWatermark(this.#watermarkKey, nowIso);
 			this.#emitStatus();
 			return {
 				ok: true,
@@ -1182,6 +1508,7 @@ export class CompanionBridgeClient {
 				memoriesSynced,
 				openLoopsSynced,
 				brainFilesSynced,
+				...(brainConflicts.length > 0 ? { conflicts: brainConflicts } : {}),
 			};
 		} catch (err) {
 			const message = extractErrorText(err);
@@ -1236,11 +1563,20 @@ export class CompanionBridgeClient {
 				if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
 				return a.path.localeCompare(b.path);
 			});
+		let totalSerializedBytes = 0;
 		for (const entry of eligible) {
 			if (Object.keys(files).length >= MAX_SYNC_BRAIN_FILES) break;
 			const relPath = normalizeBrainSyncPath(entry.path);
 			const content = await this.#deps.brainFs.readFile(relPath).catch(() => null);
 			if (content !== null) {
+				const estimatedBytes =
+					Buffer.byteLength(JSON.stringify(relPath), "utf8") +
+					Buffer.byteLength(JSON.stringify(content), "utf8") +
+					256;
+				if (totalSerializedBytes + estimatedBytes > MAX_SYNC_BRAIN_TOTAL_BYTES) {
+					continue;
+				}
+				totalSerializedBytes += estimatedBytes;
 				files[relPath] = content;
 				if (Number.isFinite(entry.updatedAt) && entry.updatedAt > 0) {
 					mtimes[relPath] = entry.updatedAt;
@@ -1519,7 +1855,32 @@ export class CompanionBridgeClient {
 			if (typeof params.prompt !== "string" || !params.prompt.trim()) {
 				throw new CompanionRpcError("prompt is required for bot.invoke.", "INVALID_PARAMS");
 			}
-			return await this.#deps.invokeLocalBot(params);
+			const hopCount = normalizeHopCount(params.hopCount);
+			const maxHops = normalizeMaxHops(params.maxHops);
+			const visitedNodes = normalizeVisitedNodes(params.visitedNodes);
+			if (hopCount >= maxHops) {
+				throw new CompanionRpcError(
+					`Companion bot.invoke hop limit reached (${hopCount}/${maxHops}).`,
+					"CYCLE_DETECTED",
+				);
+			}
+			if (visitedNodes.includes(this.#deps.nodeId)) {
+				throw new CompanionRpcError(
+					`Companion bot.invoke cycle detected: node "${this.#deps.nodeId}" was already visited.`,
+					"CYCLE_DETECTED",
+				);
+			}
+			const callerTainted = params.tainted === true || params.taintLevel === "external_untrusted";
+			const forwardedParams: CompanionBotInvokeParams = {
+				...params,
+				hopCount: hopCount + 1,
+				maxHops,
+				visitedNodes: [...visitedNodes, this.#deps.nodeId],
+				...(callerTainted ? { tainted: true, taintLevel: "external_untrusted" as const } : {}),
+			};
+			const result = await this.#deps.invokeLocalBot(forwardedParams);
+			const resultTainted = callerTainted || result.tainted === true || result.trustZone === "quarantined";
+			return resultTainted ? { ...result, tainted: true } : result;
 		});
 
 		peer.registerHandler("bot.cancel", async params => {
@@ -1546,9 +1907,9 @@ export class CompanionBridgeClient {
 				memories: Array.isArray(params.memories) ? (params.memories as BotMemoryItem[]) : [],
 				openLoops: Array.isArray(params.openLoops) ? (params.openLoops as BotOpenLoop[]) : [],
 			});
-			const nowIso = new Date().toISOString();
-			this.#lastSyncAt = nowIso;
-			this.#deps.store.setWatermark(this.#watermarkKey, nowIso);
+			// Never overwrite the desktop push watermark on inbound sync_push: local unpushed writes
+			// created before this inbound push must still be exported on the next outbound push.
+			this.#lastSyncAt = new Date().toISOString();
 			this.#emitStatus();
 			return {
 				applied:
@@ -1563,8 +1924,13 @@ export class CompanionBridgeClient {
 		peer.registerHandler("brain.pull", async () => {
 			const { files, mtimes } = await this.#collectNonSoulBrainFiles();
 			const commits = await this.#deps.brainFs.listCommits(1).catch(() => []);
+			const fileShas: Record<string, string> = {};
+			for (const [relPath, content] of Object.entries(files)) {
+				fileShas[relPath] = sha256Hex(content);
+			}
 			const result: CompanionBrainPullResult & { mtimes: Record<string, number> } = {
 				files,
+				fileShas,
 				mtimes,
 				headSha: commits[0]?.sha ?? null,
 			};
@@ -1577,24 +1943,78 @@ export class CompanionBridgeClient {
 					? params.commitMessage.trim()
 					: "brain(companion-sync): merge remote updates";
 			const remoteMtimes = extractFileMtimes(params);
+			const incomingBaseShas = parseIncomingBaseShas(params.baseShas);
+			const storedBaseShas = parseBaseShaMap(this.#deps.store.getWatermark(this.#brainBaseShaKey)?.cursor);
 			const localEntries = await this.#deps.brainFs.listFiles().catch(() => []);
 			const localMtimeByPath = new Map(
 				localEntries.map(entry => [normalizeBrainSyncPath(entry.path), entry.updatedAt]),
 			);
+			const now = new Date();
 			let applied = false;
 			let headSha: string | null = null;
 			const writtenPaths: string[] = [];
+			const conflicts: CompanionBrainConflict[] = [];
+			let baseShasDirty = false;
 			if (params.files && typeof params.files === "object") {
 				for (const [rawRelPath, content] of Object.entries(params.files)) {
 					if (typeof content !== "string" || !isAllowedSyncBrainPath(rawRelPath)) continue;
 					const relPath = normalizeBrainSyncPath(rawRelPath);
-					const localMtime = localMtimeByPath.get(relPath);
-					const remoteMtime = remoteMtimes[relPath] ?? remoteMtimes[rawRelPath];
-					if (localMtime !== undefined && remoteMtime !== undefined && remoteMtime <= localMtime) {
+					const incomingSha = sha256Hex(content);
+					const current = await this.#deps.brainFs.readFile(relPath).catch(() => null);
+					const localSha = current !== null ? sha256Hex(current) : null;
+					if (localSha !== null && localSha === incomingSha) {
+						if (storedBaseShas[relPath] !== incomingSha) {
+							storedBaseShas[relPath] = incomingSha;
+							baseShasDirty = true;
+						}
 						continue;
 					}
-					const current = await this.#deps.brainFs.readFile(relPath).catch(() => null);
-					if (current === content) continue;
+					const localMtime = localMtimeByPath.get(relPath);
+					const remoteMtime = remoteMtimes[relPath] ?? remoteMtimes[rawRelPath];
+					const baseSha = incomingBaseShas[relPath] ?? storedBaseShas[relPath];
+
+					if (current !== null && localSha !== null && baseSha !== undefined) {
+						if (incomingSha === baseSha) {
+							// Incoming matches baseline while local has newer edits; keep local.
+							continue;
+						}
+						if (localSha !== baseSha && !isConflictBrainPath(relPath)) {
+							const incomingWins =
+								remoteMtime === undefined || localMtime === undefined ? true : remoteMtime >= localMtime;
+							const peerLabel = incomingWins ? this.#hostname : "remote";
+							const conflictPath = buildConflictCopyPath(relPath, peerLabel, now);
+							const losingContent = incomingWins ? current : content;
+							const conflictRes = await this.#deps.brainFs.writeFile(conflictPath, losingContent, {
+								actor: "companion-sync",
+								commitMessage: `brain(sync): preserve conflict copy ${conflictPath}`,
+								callerTrustZone: "privileged",
+								allowProtectedSoul: false,
+							});
+							writtenPaths.push(conflictPath);
+							if (conflictRes.commitSha) headSha = conflictRes.commitSha;
+							if (incomingWins) {
+								const result = await this.#deps.brainFs.writeFile(relPath, content, {
+									actor: "companion-sync",
+									commitMessage,
+									callerTrustZone: "privileged",
+									allowProtectedSoul: false,
+								});
+								writtenPaths.push(relPath);
+								if (result.commitSha) headSha = result.commitSha;
+								storedBaseShas[relPath] = incomingSha;
+							} else {
+								storedBaseShas[relPath] = localSha;
+							}
+							storedBaseShas[conflictPath] = sha256Hex(losingContent);
+							baseShasDirty = true;
+							applied = true;
+							conflicts.push({ path: relPath, conflictPath, nodeId: this.#deps.nodeId });
+							continue;
+						}
+					} else if (localMtime !== undefined && remoteMtime !== undefined && remoteMtime <= localMtime) {
+						continue;
+					}
+
 					const result = await this.#deps.brainFs.writeFile(relPath, content, {
 						actor: "companion-sync",
 						commitMessage,
@@ -1603,8 +2023,13 @@ export class CompanionBridgeClient {
 					});
 					applied = true;
 					writtenPaths.push(relPath);
+					storedBaseShas[relPath] = incomingSha;
+					baseShasDirty = true;
 					if (result.commitSha) headSha = result.commitSha;
 				}
+			}
+			if (baseShasDirty) {
+				this.#deps.store.setWatermark(this.#brainBaseShaKey, serializeBaseShaMap(storedBaseShas));
 			}
 			if (applied && writtenPaths.length > 0) {
 				try {
@@ -1613,7 +2038,7 @@ export class CompanionBridgeClient {
 					// Callback errors must never disrupt companion sync
 				}
 			}
-			return { applied, headSha };
+			return { applied, headSha, ...(conflicts.length > 0 ? { conflicts } : {}) };
 		});
 
 		peer.registerHandler("snapshot.fetch", async () => {

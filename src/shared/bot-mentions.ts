@@ -59,9 +59,17 @@ export function parseGroupMentions(
 		return { everyone: true, memberIds: members.map(m => m.id) };
 	}
 
-	const sorted = [...members]
-		.map(member => ({ id: member.id, token: `@${member.name.trim().toLowerCase()}` }))
-		.filter(item => item.token.length > 1)
+	const tokenGroups = new Map<string, string[]>();
+	for (const member of members) {
+		const token = `@${member.name.trim().toLowerCase()}`;
+		if (token.length <= 1) continue;
+		const ids = tokenGroups.get(token);
+		if (ids) ids.push(member.id);
+		else tokenGroups.set(token, [member.id]);
+	}
+
+	const sorted = [...tokenGroups.entries()]
+		.map(([token, ids]) => ({ token, ids }))
 		.sort((a, b) => b.token.length - a.token.length);
 
 	const claimedSpans: Array<[number, number]> = [];
@@ -80,7 +88,7 @@ export function parseGroupMentions(
 			const after = lower[end] ?? "";
 			if (!overlapsClaimed(idx, end) && isValidBeforeAt(before) && isValidAfterMention(after, endsWithAsciiWord)) {
 				claimedSpans.push([idx, end]);
-				matchedIds.add(item.id);
+				for (const id of item.ids) matchedIds.add(id);
 				fromIndex = end;
 				continue;
 			}

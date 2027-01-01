@@ -145,7 +145,7 @@ describe("BotMcpServerCore (M10 scoped grants, idempotency, rate limits & revoca
 		});
 		expect((conflict.body!.error as { message: string }).message).toContain("request_conflict");
 
-		// 4) Disallowed botId rejected
+		// 4) Disallowed botId rejected BEFORE consuming rate limit or poisoning idempotency
 		const wrongBot = await core.handleRequest({
 			authorizationHeader: auth,
 			body: {
@@ -157,10 +157,14 @@ describe("BotMcpServerCore (M10 scoped grants, idempotency, rate limits & revoca
 		});
 		expect((wrongBot.body!.error as { message: string }).message).toContain("not authorized");
 
-		// 5) Rate limit trips after 3 non-replayed calls
+		// 5) Rate limit trips after 3 non-replayed valid calls (call1 + 2 list_bots = 3)
 		await core.handleRequest({
 			authorizationHeader: auth,
 			body: { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "list_bots", arguments: {} } },
+		});
+		await core.handleRequest({
+			authorizationHeader: auth,
+			body: { jsonrpc: "2.0", id: 70, method: "tools/call", params: { name: "list_bots", arguments: {} } },
 		});
 		const rateLimited = await core.handleRequest({
 			authorizationHeader: auth,
@@ -349,5 +353,105 @@ describe("BotMcpServerCore (M10 scoped grants, idempotency, rate limits & revoca
 		expect(err.code).toBe(-32003);
 		expect(err.message).toMatch(/revoked during execution/i);
 		expect(idem.get(`${grant.id}:ask_bot:req-mid-revoke`)?.status).toBe("outcome_unknown");
+	});
+
+	it("returns completed idempotency replays even when rate limit & daily budget are exhausted, and rejects invalid/unauthorized args before reserving idempotency or rate quota (P1-41)", async () => {
+		const rawToken = "omp_mcp_p1_41_token_12345";
+		let dailySpend = 0;
+		const grant: BotMcpGrant = {
+			id: "grant-p1-41",
+			name: "P1-41 Guard",
+			tokenHash: hashMcpGrantToken(rawToken),
+			allowedActions: ["chat", "read_status"],
+			allowedBotIds: ["bot-chief"],
+			rateLimitPerHour: 1,
+			maxConcurrent: 1,
+			dailyBudgetUsd: 1.0,
+			revokedAt: null,
+			createdAt: 1000,
+			lastUsedAt: null,
+		};
+		const { adapter, idem } = createMemoryAdapter(grant, { getDailySpendUsd: () => dailySpend });
+		const askBotSpy = vi.fn().mockResolvedValue({ runId: "run-ok-1" });
+		const core = new BotMcpServerCore({
+			store: adapter,
+			handlers: {
+				listBots: () => [{ id: "bot-chief" }],
+				askBot: askBotSpy,
+				getRunStatus: () => ({}),
+				searchBotMemory: () => [],
+				readGroupSummary: () => [],
+				listRoutines: () => [],
+				triggerRoutine: async () => ({}),
+			},
+		});
+		const auth = `Bearer ${rawToken}`;
+
+		// 1) Invalid args & disallowed botId MUST NOT poison requestId or consume rate limit.
+		const missingMsg = await core.handleRequest({
+			authorizationHeader: auth,
+			body: {
+				jsonrpc: "2.0",
+				id: 1,
+				method: "tools/call",
+				params: { name: "ask_bot", arguments: { botId: "bot-chief", message: "", requestId: "req-clean" } },
+			},
+		});
+		expect((missingMsg.body!.error as { code: number }).code).toBe(-32602);
+		expect(idem.has(`${grant.id}:ask_bot:req-clean`)).toBe(false);
+
+		const badScope = await core.handleRequest({
+			authorizationHeader: auth,
+			body: {
+				jsonrpc: "2.0",
+				id: 2,
+				method: "tools/call",
+				params: { name: "ask_bot", arguments: { botId: "bot-forbidden", message: "hi", requestId: "req-clean" } },
+			},
+		});
+		expect((badScope.body!.error as { code: number }).code).toBe(-32003);
+		expect(idem.has(`${grant.id}:ask_bot:req-clean`)).toBe(false);
+
+		// 2) Valid request with the same requestId succeeds cleanly (rate limit slot was NOT burned above).
+		const okRes = await core.handleRequest({
+			authorizationHeader: auth,
+			body: {
+				jsonrpc: "2.0",
+				id: 3,
+				method: "tools/call",
+				params: { name: "ask_bot", arguments: { botId: "bot-chief", message: "Status?", requestId: "req-clean" } },
+			},
+		});
+		expect((okRes.body!.result as { content: Array<{ text: string }> }).content[0]?.text).toContain("run-ok-1");
+		expect(askBotSpy).toHaveBeenCalledTimes(1);
+
+		// 3) Exhaust BOTH rate limit (already 1/1) AND daily budget ($2 >= $1):
+		// a new request is rejected, while replaying the completed req-clean STILL succeeds!
+		dailySpend = 2.0;
+		const freshBlocked = await core.handleRequest({
+			authorizationHeader: auth,
+			body: {
+				jsonrpc: "2.0",
+				id: 4,
+				method: "tools/call",
+				params: { name: "ask_bot", arguments: { botId: "bot-chief", message: "New?", requestId: "req-new" } },
+			},
+		});
+		expect((freshBlocked.body!.error as { code: number }).code).toBe(-32029);
+
+		const replayAfterExhausted = await core.handleRequest({
+			authorizationHeader: auth,
+			body: {
+				jsonrpc: "2.0",
+				id: 5,
+				method: "tools/call",
+				params: { name: "ask_bot", arguments: { botId: "bot-chief", message: "Status?", requestId: "req-clean" } },
+			},
+		});
+		expect((replayAfterExhausted.body!.result as { replayed?: boolean }).replayed).toBe(true);
+		expect((replayAfterExhausted.body!.result as { content: Array<{ text: string }> }).content[0]?.text).toContain(
+			"run-ok-1",
+		);
+		expect(askBotSpy).toHaveBeenCalledTimes(1);
 	});
 });

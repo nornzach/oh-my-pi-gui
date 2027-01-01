@@ -56,6 +56,8 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 	const [role, setRole] = useState("");
 	const [instructions, setInstructions] = useState("");
 	const [model, setModel] = useState("");
+	const [thinkingLevel, setThinkingLevel] = useState("");
+	const [workDir, setWorkDir] = useState("");
 	const [avatarShape, setAvatarShape] = useState<string>(AVATAR_PRESETS[0]?.id ?? "squircle");
 	const [avatarColor, setAvatarColor] = useState<string>(AVATAR_COLORS[0] ?? "#4F7DF3");
 	const [previewHovered, setPreviewHovered] = useState(false);
@@ -86,6 +88,8 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 			setRole("");
 			setInstructions("");
 			setModel("");
+			setThinkingLevel("");
+			setWorkDir("");
 			setAvatarShape(AVATAR_PRESETS[0]?.id ?? "squircle");
 			setAvatarColor(AVATAR_COLORS[0] ?? "#4F7DF3");
 			setPreviewHovered(false);
@@ -139,6 +143,7 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 		setError(null);
 		try {
 			const chosenModel = model.trim();
+			const trimmedWorkDir = workDir.trim();
 			const [quotaCpus, quotaMem] = containerQuota.split("-").map(Number);
 			const payload: CreateBotPayload = {
 				name: trimmedName,
@@ -148,6 +153,8 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 				role: role.trim() || undefined,
 				instructions: instructions.trim(),
 				model: chosenModel,
+				...(thinkingLevel ? { thinkingLevel } : {}),
+				...(trimmedWorkDir ? { workDir: trimmedWorkDir } : {}),
 				approvalMode,
 				trustZone,
 				actMode: "auto",
@@ -345,44 +352,67 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 					</div>
 				</div>
 
-				<div className="flex flex-col gap-1 text-omp-xs">
-					<label htmlFor={`${fieldId}-model`} className="font-medium text-(--omp-text-secondary)">
-						{t("bots.model")}
-					</label>
-					<ModelValueSelect
-						id={`${fieldId}-model`}
-						kind="model"
-						value={model}
-						onCommit={setModel}
-						placeholder={t("bots.modelDefault")}
-						candidates={isRemoteHost ? remoteCandidates : undefined}
-						candidatesLoading={isRemoteHost ? modelsLoading : undefined}
-						candidatesError={isRemoteHost ? remoteModelsError : undefined}
-						refreshingCandidates={isRemoteHost ? remoteModelsLoading : false}
-						onRefreshCandidates={
-							isRemoteHost && !hostDisconnected
-								? () => void loadRemoteModels(undefined, { refresh: true })
-								: undefined
-						}
-						onRetryCandidates={isRemoteHost && !hostDisconnected ? () => void loadRemoteModels() : undefined}
-						allowCustom
-						triggerClassName="h-8 py-1 text-omp-xs"
-					/>
-					{isRemoteHost && remoteModelsError && !modelsLoading && (
-						<div role="alert" className="flex items-center justify-between gap-2 text-omp-xxs text-(--omp-error)">
-							<span className="min-w-0 truncate" title={remoteModelsError}>
-								{remoteModelsError}
-							</span>
-							<button
-								type="button"
-								disabled={hostDisconnected}
-								onClick={() => void loadRemoteModels()}
-								className="shrink-0 font-medium text-(--omp-accent) hover:underline disabled:opacity-50"
+				<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+					<div className="flex flex-col gap-1 text-omp-xs">
+						<label htmlFor={`${fieldId}-model`} className="font-medium text-(--omp-text-secondary)">
+							{t("bots.model")}
+						</label>
+						<ModelValueSelect
+							id={`${fieldId}-model`}
+							kind="model"
+							value={model}
+							onCommit={setModel}
+							placeholder={t("bots.modelDefault")}
+							candidates={isRemoteHost ? remoteCandidates : undefined}
+							candidatesLoading={isRemoteHost ? modelsLoading : undefined}
+							candidatesError={isRemoteHost ? remoteModelsError : undefined}
+							refreshingCandidates={isRemoteHost ? remoteModelsLoading : false}
+							onRefreshCandidates={
+								isRemoteHost && !hostDisconnected
+									? () => void loadRemoteModels(undefined, { refresh: true })
+									: undefined
+							}
+							onRetryCandidates={isRemoteHost && !hostDisconnected ? () => void loadRemoteModels() : undefined}
+							allowCustom
+							triggerClassName="h-8 py-1 text-omp-xs"
+						/>
+						{isRemoteHost && remoteModelsError && !modelsLoading && (
+							<div
+								role="alert"
+								className="flex items-center justify-between gap-2 text-omp-xxs text-(--omp-error)"
 							>
-								{t("bots.retry")}
-							</button>
-						</div>
-					)}
+								<span className="min-w-0 truncate" title={remoteModelsError}>
+									{remoteModelsError}
+								</span>
+								<button
+									type="button"
+									disabled={hostDisconnected}
+									onClick={() => void loadRemoteModels()}
+									className="shrink-0 font-medium text-(--omp-accent) hover:underline disabled:opacity-50"
+								>
+									{t("bots.retry")}
+								</button>
+							</div>
+						)}
+					</div>
+					<label className="flex flex-col gap-1 text-omp-xs">
+						<span className="font-medium text-(--omp-text-secondary)">{t("bots.settings.thinkingLevel")}</span>
+						<select
+							data-bot-create-thinking-level=""
+							value={thinkingLevel}
+							onChange={event => setThinkingLevel(event.target.value)}
+							className="h-8 w-full min-w-0 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none"
+						>
+							<option value="">{t("bots.settings.thinkingLevel.inherit")}</option>
+							<option value="auto">{t("bots.settings.thinkingLevel.auto")}</option>
+							<option value="off">{t("bots.settings.thinkingLevel.off")}</option>
+							<option value="minimal">{t("bots.settings.thinkingLevel.minimal")}</option>
+							<option value="low">{t("bots.settings.thinkingLevel.low")}</option>
+							<option value="medium">{t("bots.settings.thinkingLevel.medium")}</option>
+							<option value="high">{t("bots.settings.thinkingLevel.high")}</option>
+							<option value="xhigh">{t("bots.settings.thinkingLevel.xhigh")}</option>
+						</select>
+					</label>
 				</div>
 
 				<div className="flex flex-col gap-1 text-omp-xs">
@@ -413,6 +443,21 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 					</summary>
 
 					<div className="flex flex-col gap-2.5 p-3">
+						<div className="flex flex-col gap-1 text-omp-xxs">
+							<label htmlFor={`${fieldId}-workdir`} className="text-(--omp-muted)">
+								{t("bots.settings.workDir")}
+							</label>
+							<Input
+								id={`${fieldId}-workdir`}
+								data-bot-create-workdir=""
+								compact
+								value={workDir}
+								onChange={event => setWorkDir(event.target.value)}
+								placeholder={t("bots.settings.workDirPlaceholder")}
+								className="font-mono"
+							/>
+						</div>
+
 						<label className="flex flex-col gap-1 text-omp-xxs">
 							<span className="text-(--omp-muted)">{t("bots.approvalMode")}</span>
 							<select

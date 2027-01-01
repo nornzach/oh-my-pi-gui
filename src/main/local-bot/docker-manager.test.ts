@@ -34,14 +34,11 @@ describe("LocalDockerManager (SB-P2-5)", () => {
 			if (args[0] === "image" && args[1] === "inspect") return { stdout: "[]\n", stderr: "" };
 			if (args[0] === "context") return { stdout: "unix:///var/run/docker.sock\n", stderr: "" };
 			if (args[0] === "network" && args[1] === "inspect") return { stdout: "[]\n", stderr: "" };
-			if (args[0] === "ps") {
-				const fmt = args[args.length - 1] ?? "";
-				if (!running) return { stdout: "", stderr: "" };
-				if (fmt.includes("{{.ID}}")) return { stdout: "cid-host-1\trunning\n", stderr: "" };
-				return { stdout: "running\n", stderr: "" };
+			if (args[0] === "compose" && args.includes("ps")) {
+				return { stdout: running ? "cid-host-1\n" : "", stderr: "" };
 			}
 			if (args[0] === "inspect") {
-				return { stdout: "cid-host-1|2026-01-01T00:00:00Z\n", stderr: "" };
+				return { stdout: `${running ? "true" : "false"}|cid-host-1|2026-01-01T00:00:00Z\n`, stderr: "" };
 			}
 			if (args[0] === "compose" && args.includes("up")) {
 				running = true;
@@ -94,14 +91,11 @@ describe("LocalDockerManager (SB-P2-5)", () => {
 			if (args[0] === "image" && args[1] === "inspect") return { stdout: "[]\n", stderr: "" };
 			if (args[0] === "context") return { stdout: "unix:///var/run/docker.sock\n", stderr: "" };
 			if (args[0] === "network" && args[1] === "inspect") return { stdout: "[]\n", stderr: "" };
-			if (args[0] === "ps") {
-				const fmt = args[args.length - 1] ?? "";
-				if (!running) return { stdout: "", stderr: "" };
-				if (fmt.includes("{{.ID}}")) return { stdout: "cid-new-2\trunning\n", stderr: "" };
-				return { stdout: "running\n", stderr: "" };
+			if (args[0] === "compose" && args.includes("ps")) {
+				return { stdout: running ? "cid-new-2\n" : "", stderr: "" };
 			}
 			if (args[0] === "inspect") {
-				return { stdout: "cid-new-2|2026-01-02T00:00:00Z\n", stderr: "" };
+				return { stdout: `${running ? "true" : "false"}|cid-new-2|2026-01-02T00:00:00Z\n`, stderr: "" };
 			}
 			if (args[0] === "compose" && args.includes("up")) {
 				running = true;
@@ -145,13 +139,11 @@ describe("LocalDockerManager (SB-P2-5)", () => {
 			if (args[0] === "image" && args[1] === "inspect") return { stdout: "[]\n", stderr: "" };
 			if (args[0] === "context") return { stdout: "unix:///var/run/docker.sock\n", stderr: "" };
 			if (args[0] === "network" && args[1] === "inspect") return { stdout: "[]\n", stderr: "" };
-			if (args[0] === "ps") {
-				const fmt = args[args.length - 1] ?? "";
-				if (!running) return { stdout: "", stderr: "" };
-				if (fmt.includes("{{.ID}}")) return { stdout: "cid-3\trunning\n", stderr: "" };
-				return { stdout: "running\n", stderr: "" };
+			if (args[0] === "compose" && args.includes("ps")) {
+				return { stdout: running ? "cid-3\n" : "", stderr: "" };
 			}
-			if (args[0] === "inspect") return { stdout: "cid-3|2026-01-03T00:00:00Z\n", stderr: "" };
+			if (args[0] === "inspect")
+				return { stdout: `${running ? "true" : "false"}|cid-3|2026-01-03T00:00:00Z\n`, stderr: "" };
 			if (args[0] === "compose" && args.includes("up")) {
 				upCount += 1;
 				await upGate.promise;
@@ -196,5 +188,76 @@ describe("LocalDockerManager (SB-P2-5)", () => {
 		// stop() surfaces failure when container stays running.
 		failDown = true;
 		await expect(manager.stop()).rejects.toThrow(/docker daemon busy/);
+	});
+
+	it("always merges internal Docker/loopback NO_PROXY entries and scopes ps to the omp compose file (P0-16, P1-32)", async () => {
+		const userDataDir = await makeTempDir("omp-ldm-noproxy-");
+		const composeDir = await makeTempDir("omp-ldm-noproxy-compose-");
+		const composePath = path.join(composeDir, "compose.yml");
+		await fs.writeFile(composePath, "services:\n  host: {}\n", "utf8");
+
+		const calls: Array<{ args: readonly string[]; env?: NodeJS.ProcessEnv }> = [];
+		let running = false;
+		const execCommand: DockerExecCommand = async (_file, args, opts) => {
+			calls.push({ args, env: opts.env });
+			if (args[0] === "info") return { stdout: "ok\n", stderr: "" };
+			if (args[0] === "image" && args[1] === "inspect") return { stdout: "[]\n", stderr: "" };
+			if (args[0] === "context") return { stdout: "unix:///var/run/docker.sock\n", stderr: "" };
+			if (args[0] === "network" && args[1] === "inspect") return { stdout: "[]\n", stderr: "" };
+			// If global `docker ps --filter label=com.docker.compose.service=host` were ever called, fail loudly!
+			if (args[0] === "ps") {
+				throw new Error("Global docker ps must not be used (P1-32)");
+			}
+			if (args[0] === "compose" && args.includes("ps")) {
+				expect(args).toContain(composePath);
+				return { stdout: running ? "cid-omp-host\n" : "", stderr: "" };
+			}
+			if (args[0] === "inspect") {
+				return { stdout: `${running ? "true" : "false"}|cid-omp-host|2026-01-04T00:00:00Z\n`, stderr: "" };
+			}
+			if (args[0] === "compose" && args.includes("up")) {
+				running = true;
+				return { stdout: "", stderr: "" };
+			}
+			if (args[0] === "compose" && args.includes("logs")) {
+				return { stdout: "[bot-host] ready; pairing code PROXY42\n", stderr: "" };
+			}
+			return { stdout: "", stderr: "" };
+		};
+
+		const manager = new LocalDockerManager(userDataDir, composePath, {
+			execCommand,
+			getProxyEnv: async () => ({
+				HTTP_PROXY: "http://127.0.0.1:7890",
+				NO_PROXY: "corp.internal",
+			}),
+		});
+
+		const before = await manager.getStatus();
+		expect(before.running).toBe(false);
+
+		const started = await manager.start();
+		expect(started.running).toBe(true);
+		expect(started.pairingCode).toBe("PROXY42");
+
+		const overrideYaml = await fs.readFile(path.join(userDataDir, "local-bot-docker-override.yml"), "utf8");
+		for (const requiredHost of [
+			"corp.internal",
+			"127.0.0.1",
+			"localhost",
+			"::1",
+			"omp-bot-host-supervisor",
+			"supervisor",
+			"host",
+		]) {
+			expect(overrideYaml).toContain(requiredHost);
+		}
+		expect(overrideYaml).toContain("NO_PROXY:");
+		expect(overrideYaml).toContain("no_proxy:");
+
+		// Ensure exited container reported by `compose ps -q` does not read as running.
+		const upCall = calls.find(c => c.args[0] === "compose" && c.args.includes("up"));
+		expect(upCall?.env?.NO_PROXY).toContain("omp-bot-host-supervisor");
+		expect(upCall?.env?.no_proxy).toContain("omp-bot-host-supervisor");
 	});
 });

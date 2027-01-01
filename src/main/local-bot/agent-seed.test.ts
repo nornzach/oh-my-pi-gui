@@ -7,9 +7,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
 	buildLocalModelAuthSeed,
 	collectLocalAgentSeedFiles,
+	collectLocalAgentSeedFilesDetailed,
 	ensureAgentDbSchemaVersion,
 	exportPrunedAuthDb,
 	exportPrunedAuthDbDetailed,
+	materializeLocalAgentSeedDir,
 	packSeedTarGz,
 	sanitizePortableConfigYaml,
 	sanitizePortableMcpJson,
@@ -464,5 +466,52 @@ describe("agent-seed", () => {
 		expect(validEmptySnap.customProviders).toEqual([]);
 		expect(validEmptySnap.authJsonProviders).toEqual([]);
 		expect(validEmptySnap.credentialProviders).toEqual([]);
+	});
+
+	it("reads models.yaml (and merges with models.yml) and cleans stale entries in materializeLocalAgentSeedDir (P1-31)", async () => {
+		const yamlOnlyDir = await fs.mkdtemp(path.join(tmpdir(), "omp-seed-yaml-only-"));
+		tempDirs.push(yamlOnlyDir);
+		await fs.writeFile(
+			path.join(yamlOnlyDir, "models.yaml"),
+			"providers:\n  yaml-prov:\n    baseUrl: https://yaml.example/v1\n",
+			"utf8",
+		);
+		const yamlOnlyRes = await collectLocalAgentSeedFilesDetailed(yamlOnlyDir);
+		const yamlEntry = yamlOnlyRes.files.find(f => f.name === "models.yml");
+		expect(yamlEntry).toBeDefined();
+		expect(yamlEntry!.content.toString("utf8")).toContain("yaml-prov");
+
+		// When both models.yml and models.yaml exist, providers from both are preserved (models.yml wins on conflict).
+		const bothDir = await fs.mkdtemp(path.join(tmpdir(), "omp-seed-both-yaml-"));
+		tempDirs.push(bothDir);
+		await fs.writeFile(
+			path.join(bothDir, "models.yml"),
+			"providers:\n  yml-prov:\n    baseUrl: https://yml.example/v1\n",
+			"utf8",
+		);
+		await fs.writeFile(
+			path.join(bothDir, "models.yaml"),
+			"providers:\n  yaml-extra:\n    baseUrl: https://extra.example/v1\n",
+			"utf8",
+		);
+		const bothRes = await collectLocalAgentSeedFilesDetailed(bothDir);
+		const mergedText = bothRes.files.find(f => f.name === "models.yml")?.content.toString("utf8") ?? "";
+		expect(mergedText).toContain("yml-prov");
+		expect(mergedText).toContain("yaml-extra");
+
+		// materializeLocalAgentSeedDir removes stale files and stale skill directories while preserving targetDir inode.
+		const targetDir = await fs.mkdtemp(path.join(tmpdir(), "omp-seed-mat-"));
+		tempDirs.push(targetDir);
+		const beforeInode = (await fs.stat(targetDir)).ino;
+		await fs.writeFile(path.join(targetDir, "stale-file.txt"), "old", "utf8");
+		await fs.mkdir(path.join(targetDir, "skills", "removed-skill"), { recursive: true });
+		await fs.writeFile(path.join(targetDir, "skills", "removed-skill", "SKILL.md"), "old skill", "utf8");
+
+		const materialized = await materializeLocalAgentSeedDir(targetDir, yamlOnlyDir);
+		expect(materialized).toBe(true);
+		expect((await fs.stat(targetDir)).ino).toBe(beforeInode);
+		expect(await fs.readFile(path.join(targetDir, "models.yml"), "utf8")).toContain("yaml-prov");
+		await expect(fs.stat(path.join(targetDir, "stale-file.txt"))).rejects.toThrow();
+		await expect(fs.stat(path.join(targetDir, "skills", "removed-skill"))).rejects.toThrow();
 	});
 });

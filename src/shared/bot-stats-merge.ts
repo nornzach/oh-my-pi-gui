@@ -725,7 +725,6 @@ export function mergeCostsData(
 		const existing = pointMap.get(key);
 		if (existing) {
 			existing.cost += cost;
-			existing.costInput += cost;
 			existing.requests += reqs;
 		} else {
 			pointMap.set(key, {
@@ -733,7 +732,7 @@ export function mergeCostsData(
 				model,
 				provider,
 				cost,
-				costInput: cost,
+				costInput: 0,
 				costOutput: 0,
 				costCacheRead: 0,
 				costCacheWrite: 0,

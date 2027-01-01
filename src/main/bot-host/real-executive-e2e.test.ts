@@ -1310,12 +1310,20 @@ process.on("SIGTERM", () => { clearInterval(timer); process.exit(0); });
 			}),
 		).rejects.toThrow(/taint/i);
 
+		await expect(
+			brain.writeFile("ADVISOR.md", "# Unauthorized Shadow Advisor\nMissing allowProtectedSoul.\n", {
+				actor: "chief",
+				commitMessage: "brain(chief): unauthorized shadow advisor update",
+			}),
+		).rejects.toThrow(/protected|allowProtectedSoul/i);
+
 		const tuned = await brain.writeFile(
 			"ADVISOR.md",
 			"# Tuned Shadow Advisor\nPrefer ultra-concise architectural boundary checks.\n",
 			{
 				actor: "chief",
 				commitMessage: "brain(chief): tune shadow advisor constitution",
+				allowProtectedSoul: true,
 			},
 		);
 		expect(tuned.commitSha).toBeTruthy();

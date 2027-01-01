@@ -409,8 +409,19 @@ export function localizeDefaultChiefPreview(
 	return defaultChiefWelcomeMessage(lang, scope).replace(/\*\*/g, "");
 }
 
+/**
+ * Looks up a built-in role preset by ID without silently falling back to `"chief"`.
+ * Returns `undefined` when `id` is empty, nullish, or not a recognized preset ID.
+ */
+export function findPresetById(id: string | null | undefined): BotRolePreset | undefined {
+	if (typeof id !== "string") return undefined;
+	const normalized = id.trim().toLowerCase();
+	if (!normalized) return undefined;
+	return BOT_ROLE_PRESETS.find(p => p.id === normalized);
+}
+
 export function getPresetById(id: BotPresetId): BotRolePreset {
-	return BOT_ROLE_PRESETS.find(p => p.id === id) ?? BOT_ROLE_PRESETS[0]!;
+	return findPresetById(id) ?? BOT_ROLE_PRESETS[0]!;
 }
 
 export function defaultChiefInstructions(lang?: string): string {

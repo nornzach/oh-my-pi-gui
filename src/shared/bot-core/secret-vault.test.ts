@@ -7,6 +7,7 @@ import {
 	computeSecretMaskedHint,
 	formatExternalVaultKeyName,
 	isValidVaultKeyName,
+	isVaultScopePermittedForBot,
 	redactPreservingVaultPlaceholders,
 	type VaultCredentialProvider,
 } from "./secret-vault";
@@ -316,5 +317,118 @@ describe("BotSecretVault (encrypted at-rest secret vault)", () => {
 		await expect(vault.resolveSecretForOrigin(extKey, "https://github.com/login", "password")).rejects.toThrow(
 			/not registered/i,
 		);
+	});
+
+	it("enforces botId scope filtering (P1-04), supports metadata-only updateSecretMeta (F-18), preserves/re-encrypts TOTP across backends and redacts TOTP + plus-form variants (P2-31)", async () => {
+		const dir = await makeTempVaultDir();
+		const vault = new BotSecretVault(dir);
+
+		// P1-04: Scope helper & filtering on listSecrets, listLoginsForOrigin, resolveLoginSecretForOrigin, getSecretValues
+		expect(isVaultScopePermittedForBot("global", "bot-a")).toBe(true);
+		expect(isVaultScopePermittedForBot("*", "bot-a")).toBe(true);
+		expect(isVaultScopePermittedForBot("bot-a", "bot-a")).toBe(true);
+		expect(isVaultScopePermittedForBot("bot:bot-a", "bot-a")).toBe(true);
+		expect(isVaultScopePermittedForBot("bot-b", "bot-a")).toBe(false);
+		expect(isVaultScopePermittedForBot("bot:bot-b", "bot-a")).toBe(false);
+
+		await vault.setSecret("GLOBAL_LOGIN", "global-pass-with spaces!", {
+			kind: "login",
+			username: "global@example.com",
+			allowedOrigins: ["https://app.example.com"],
+			scope: "global",
+			totpSecret: "JBSW Y3DP EHPK 3PXP",
+		});
+		await vault.setSecret("BOT_A_LOGIN", "bota-only-password-99", {
+			kind: "login",
+			username: "a@example.com",
+			allowedOrigins: ["https://app.example.com"],
+			scope: "bot-a",
+		});
+		await vault.setSecret("BOT_B_SECRET", "botb-only-token-88", {
+			kind: "api_key",
+			scope: "bot:bot-b",
+		});
+
+		expect((await vault.listSecrets({ botId: "bot-a" })).map(s => s.keyName)).toEqual([
+			"BOT_A_LOGIN",
+			"GLOBAL_LOGIN",
+		]);
+		expect((await vault.listSecrets({ botId: "bot-b" })).map(s => s.keyName)).toEqual([
+			"BOT_B_SECRET",
+			"GLOBAL_LOGIN",
+		]);
+		expect(
+			(await vault.listLoginsForOrigin("https://app.example.com", { botId: "bot-b" })).map(l => l.keyName),
+		).toEqual(["GLOBAL_LOGIN"]);
+		await expect(
+			vault.resolveLoginSecretForOrigin("BOT_A_LOGIN", "https://app.example.com", "password", { botId: "bot-b" }),
+		).rejects.toThrow(/scope/i);
+		expect(await vault.getSecretValues(undefined, { botId: "bot-a" })).toEqual({
+			BOT_A_LOGIN: "bota-only-password-99",
+			GLOBAL_LOGIN: "global-pass-with spaces!",
+		});
+
+		// F-18: updateSecretMeta updates description, username, origins, scope, and TOTP without requiring plaintext password re-entry
+		const updatedMeta = await vault.updateSecretMeta("BOT_A_LOGIN", {
+			description: "Updated Bot A Login",
+			username: "a-new@example.com",
+			allowedOrigins: ["https://app.example.com", "https://admin.example.com"],
+			scope: "global",
+			totpSecret: "MFRGGZDFMZTWQ2LK",
+		});
+		expect(updatedMeta.description).toBe("Updated Bot A Login");
+		expect(updatedMeta.username).toBe("a-new@example.com");
+		expect(updatedMeta.scope).toBe("global");
+		expect(updatedMeta.hasTotp).toBe(true);
+		expect(updatedMeta.allowedOrigins).toEqual(["https://app.example.com", "https://admin.example.com"]);
+		// Password value itself stayed completely intact
+		expect(
+			(
+				await vault.resolveLoginSecretForOrigin("BOT_A_LOGIN", "https://admin.example.com", "password", {
+					botId: "bot-b",
+				})
+			).value,
+		).toBe("bota-only-password-99");
+		expect(
+			(await vault.resolveLoginSecretForOrigin("BOT_A_LOGIN", "https://admin.example.com", "totp")).value,
+		).toMatch(/^\d{6}$/);
+
+		// Clearing TOTP via totpSecret: null works cleanly
+		const clearedMeta = await vault.updateSecretMeta("BOT_A_LOGIN", { totpSecret: null });
+		expect(Boolean(clearedMeta.hasTotp)).toBe(false);
+
+		// P2-31: redactSecrets redacts decrypted TOTP seeds (raw + spaceless) AND +-form-encoded space variants
+		const plusEncoded = encodeURIComponent("global-pass-with spaces!").replace(/%20/g, "+");
+		const leakLog = [
+			`form=password=${plusEncoded}`,
+			"totp_raw=JBSW Y3DP EHPK 3PXP",
+			"totp_compact=JBSWY3DPEHPK3PXP",
+		].join("\n");
+		const redacted = await vault.redactSecrets(leakLog);
+		expect(redacted).toContain("form=password=[VAULT:GLOBAL_LOGIN]");
+		expect(redacted).toContain("totp_raw=[VAULT:GLOBAL_LOGIN]");
+		expect(redacted).toContain("totp_compact=[VAULT:GLOBAL_LOGIN]");
+		expect(redacted).not.toContain("global-pass-with");
+		expect(redacted).not.toContain("JBSWY3DPEHPK3PXP");
+
+		// P2-31: Switching backend (aes-256-gcm -> custom) during setSecret preserves & re-encrypts totpCiphertext
+		const xorMask = 0x3c;
+		const customVault = new BotSecretVault(dir, {
+			encryptBytes: buf => Buffer.from(buf.map(b => b ^ xorMask)),
+			decryptBytes: buf => Buffer.from(buf.map(b => b ^ xorMask)),
+		});
+		const rotatedMeta = await customVault.setSecret("GLOBAL_LOGIN", "rotated-custom-pass-2026");
+		expect(rotatedMeta.hasTotp).toBe(true);
+		const totpAfterSwitch = await customVault.resolveLoginSecretForOrigin(
+			"GLOBAL_LOGIN",
+			"https://app.example.com",
+			"totp",
+		);
+		expect(totpAfterSwitch.value).toMatch(/^\d{6}$/);
+		const rawStoreAfterSwitch = JSON.parse(await fs.readFile(path.join(dir, "secrets.enc.json"), "utf8")) as {
+			entries: Record<string, { backend: string; totpBackend?: string }>;
+		};
+		expect(rawStoreAfterSwitch.entries.GLOBAL_LOGIN?.backend).toBe("custom");
+		expect(rawStoreAfterSwitch.entries.GLOBAL_LOGIN?.totpBackend).toBe("custom");
 	});
 });

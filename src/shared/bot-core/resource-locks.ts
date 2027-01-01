@@ -31,8 +31,10 @@ export function normalizeResourceTarget(kind: BotResourceLockKind, rawTarget: st
 	}
 	if (!trimmed) return "/";
 	let normalized = trimmed.replaceAll("\\", "/").replace(/\/+/g, "/");
-	// Normalize Windows drive letter casing (e.g. C:/Repo -> c:/Repo)
-	if (/^[A-Za-z]:\//.test(normalized)) {
+	// Normalize bare Windows drive roots (`C:` -> `c:/`) and drive-letter casing (`C:/Repo` -> `c:/Repo`).
+	if (/^[A-Za-z]:$/.test(normalized)) {
+		normalized = `${normalized[0]!.toLowerCase()}:/`;
+	} else if (/^[A-Za-z]:\//.test(normalized)) {
 		normalized = `${normalized[0]!.toLowerCase()}${normalized.slice(1)}`;
 	}
 	// Resolve `.` and `..` segments cleanly
@@ -57,10 +59,17 @@ export function normalizeResourceTarget(kind: BotResourceLockKind, rawTarget: st
 	return `${prefix}${parts.join("/")}`;
 }
 
+function isNonEscapingRelativePath(normPath: string): boolean {
+	if (!normPath || normPath === ".") return false;
+	if (normPath.startsWith("/") || /^[a-z]:\//.test(normPath)) return false;
+	return normPath !== ".." && !normPath.startsWith("../");
+}
+
 /**
  * Returns true when two normalized lock targets conflict:
  * - `"workspace"`: identical path OR ancestor/descendant directory overlap
- *   (`/repo` conflicts with `/repo/packages/gui`, but NOT with `/repo-other`).
+ *   (`/repo` conflicts with `/repo/packages/gui`, `.` conflicts with `./sub`,
+ *   `C:` conflicts with `c:/repo`, but `/repo` does NOT conflict with `/repo-other`).
  * - `"browser"`: identical browser profile key.
  */
 export function resourceTargetsOverlap(kind: BotResourceLockKind, rawA: string, rawB: string): boolean {
@@ -68,6 +77,9 @@ export function resourceTargetsOverlap(kind: BotResourceLockKind, rawA: string, 
 	const b = normalizeResourceTarget(kind, rawB);
 	if (a === b) return true;
 	if (kind !== "workspace") return false;
+	if ((a === "." && isNonEscapingRelativePath(b)) || (b === "." && isNonEscapingRelativePath(a))) {
+		return true;
+	}
 	const aWithSlash = a.endsWith("/") ? a : `${a}/`;
 	const bWithSlash = b.endsWith("/") ? b : `${b}/`;
 	return a.startsWith(bWithSlash) || b.startsWith(aWithSlash);

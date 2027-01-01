@@ -239,34 +239,28 @@ export class ConnectorOAuthTracker<TTransport> {
 		const cleanBotId = botId.trim();
 		const cleanConnectorId = connectorId?.trim() || undefined;
 		const cleanRequestId = requestId?.trim() || undefined;
-		const matched: Array<PendingOAuthInput<TTransport>> = [];
-		for (const [key, entry] of [...this.#pending.entries()]) {
+		const matched: Array<{ key: string; entry: PendingOAuthInput<TTransport> }> = [];
+		for (const [key, entry] of this.#pending.entries()) {
 			const matches = cleanRequestId
 				? entry.requestId === cleanRequestId && (!cleanBotId || entry.botId === cleanBotId)
 				: entry.botId === cleanBotId &&
 					(!cleanConnectorId || !entry.connectorId || sameConnectorId(entry.connectorId, cleanConnectorId));
 			if (!matches) continue;
-			this.#pending.delete(key);
-			matched.push(entry);
+			matched.push({ key, entry });
 		}
 
 		const transportsToCancel = new Set<TTransport>();
 		let resolvedBotId = cleanBotId;
 		let resolvedConnectorId = cleanConnectorId;
-		for (const entry of matched) {
+		for (const { entry } of matched) {
 			transportsToCancel.add(entry.transport);
 			if (!resolvedBotId && entry.botId) resolvedBotId = entry.botId;
 			if (!resolvedConnectorId && entry.connectorId) resolvedConnectorId = entry.connectorId;
-			this.#sendCancelUi(entry.transport, entry.requestId);
-			if (entry.openUrlRequestId) {
-				this.#recentOpenUrls.delete(oauthEntryKey(entry.botId, entry.openUrlRequestId));
-				this.#sendCancelUi(entry.transport, entry.openUrlRequestId);
-			}
-			this.#emitResolved(entry, true);
 		}
 
+		const matchedOpenUrls: Array<{ key: string; entry: RecentOpenUrl<TTransport> }> = [];
 		if (!cleanRequestId || matched.length === 0) {
-			for (const [key, openEntry] of [...this.#recentOpenUrls.entries()]) {
+			for (const [key, openEntry] of this.#recentOpenUrls.entries()) {
 				if (resolvedBotId && openEntry.botId !== resolvedBotId) continue;
 				if (cleanRequestId && openEntry.requestId !== cleanRequestId) continue;
 				if (
@@ -276,11 +270,10 @@ export class ConnectorOAuthTracker<TTransport> {
 				) {
 					continue;
 				}
-				this.#recentOpenUrls.delete(key);
+				matchedOpenUrls.push({ key, entry: openEntry });
 				transportsToCancel.add(openEntry.transport);
 				if (!resolvedBotId && openEntry.botId) resolvedBotId = openEntry.botId;
 				if (!resolvedConnectorId && openEntry.connectorId) resolvedConnectorId = openEntry.connectorId;
-				this.#sendCancelUi(openEntry.transport, openEntry.requestId);
 			}
 		}
 
@@ -288,13 +281,28 @@ export class ConnectorOAuthTracker<TTransport> {
 			resolvedConnectorId = this.#activeReauth.get(resolvedBotId);
 		}
 
-		let cancelReauthError: string | undefined;
 		if (resolvedConnectorId && resolvedBotId) {
 			try {
 				await this.#adapters.cancelReauth(resolvedBotId, resolvedConnectorId, transportsToCancel);
 			} catch (err) {
-				cancelReauthError = err instanceof Error ? err.message : String(err);
+				const cancelReauthError = err instanceof Error ? err.message : String(err);
+				return { ok: false, error: cancelReauthError };
 			}
+		}
+
+		for (const { key, entry } of matched) {
+			this.#pending.delete(key);
+			this.#sendCancelUi(entry.transport, entry.requestId);
+			if (entry.openUrlRequestId) {
+				this.#recentOpenUrls.delete(oauthEntryKey(entry.botId, entry.openUrlRequestId));
+				this.#sendCancelUi(entry.transport, entry.openUrlRequestId);
+			}
+			this.#emitResolved(entry, true);
+		}
+
+		for (const { key, entry: openEntry } of matchedOpenUrls) {
+			this.#recentOpenUrls.delete(key);
+			this.#sendCancelUi(openEntry.transport, openEntry.requestId);
 		}
 
 		if (matched.length === 0) {
@@ -306,7 +314,7 @@ export class ConnectorOAuthTracker<TTransport> {
 				cancelled: true,
 			});
 		}
-		return cancelReauthError ? { ok: false, error: cancelReauthError } : { ok: true };
+		return { ok: true };
 	}
 
 	/** Cancel pending inputs bound to a connector after a `cancel_reauth` mutation. */

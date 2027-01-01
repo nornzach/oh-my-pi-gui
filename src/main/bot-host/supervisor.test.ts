@@ -4,17 +4,21 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { gzipSync } from "node:zlib";
+import type { Subprocess } from "bun";
 import type { BotProfile } from "./protocol";
 import { buildSafeTarGz, parseSafeTarGz } from "./safe-tar";
 import {
+	buildContainerProxyEnvArgs,
+	buildContainerRunArgs,
 	ensureContainerImage,
+	provisionBotGatewayAuth,
 	resolveBotDnsArgs,
 	type SupervisorDependencies,
 	sanitizeSeedMcpJson,
 	startSupervisor,
 	validateContainerFilePath,
 } from "./supervisor";
-import { SupervisorClient } from "./supervisor-client";
+import { BOT_EVENT_FILTER_TYPES, SupervisorClient } from "./supervisor-client";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 
@@ -1066,5 +1070,625 @@ describe("Supervisor HTTP/WS integration", () => {
 		});
 		// Fails at WebSocket upgrade (500), NOT 400 Invalid routine callback token.
 		expect(probeRes.status).toBe(500);
+	});
+
+	test("buildContainerProxyEnvArgs always merges internal Docker/loopback hosts into NO_PROXY and no_proxy (P0-16)", () => {
+		const args = buildContainerProxyEnvArgs({
+			HTTP_PROXY: "http://proxy.corp:8080",
+			NO_PROXY: "corp.internal,localhost",
+			no_proxy: "10.0.0.0/8",
+		});
+		const noProxyUpper = args[args.indexOf("-e") >= 0 ? args.findIndex(v => v.startsWith("NO_PROXY=")) : -1] ?? "";
+		const noProxyLower = args[args.findIndex(v => v.startsWith("no_proxy="))] ?? "";
+		expect(args).toContain("HTTP_PROXY=http://proxy.corp:8080");
+		for (const required of [
+			"corp.internal",
+			"10.0.0.0/8",
+			"127.0.0.1",
+			"localhost",
+			"::1",
+			"omp-bot-host-supervisor",
+			"supervisor",
+			"host",
+		]) {
+			expect(noProxyUpper).toContain(required);
+			expect(noProxyLower).toContain(required);
+		}
+		// Deduplicates localhost
+		expect(
+			noProxyUpper
+				.slice("NO_PROXY=".length)
+				.split(",")
+				.filter(item => item === "localhost"),
+		).toHaveLength(1);
+	});
+
+	test("provisionBotGatewayAuth smart-merges providers.gateway with existing models.yml/models.yaml atomically (P1-27)", async () => {
+		const botId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gateway-auth-"));
+		cleanups.push(() => fs.rm(tmpDir, { recursive: true, force: true }));
+		const clientsFile = path.join(tmpDir, "clients.json");
+		const prevUrl = process.env.OMP_BOT_AUTH_GATEWAY_URL;
+		const prevClients = process.env.OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE;
+		process.env.OMP_BOT_AUTH_GATEWAY_URL = "http://127.0.0.1:43123";
+		process.env.OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE = clientsFile;
+		cleanups.push(() => {
+			if (prevUrl === undefined) delete process.env.OMP_BOT_AUTH_GATEWAY_URL;
+			else process.env.OMP_BOT_AUTH_GATEWAY_URL = prevUrl;
+			if (prevClients === undefined) delete process.env.OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE;
+			else process.env.OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE = prevClients;
+		});
+
+		const containerFiles = new Map<string, string>([
+			[
+				"/data/.omp/agent/models.yml",
+				"providers:\n  custom-local:\n    baseUrl: https://custom.local/v1\n    models:\n      - id: m1\n",
+			],
+			[
+				"/data/.omp/agent/models.yaml",
+				"providers:\n  legacy-yaml:\n    baseUrl: https://legacy.local/v1\n    models:\n      - id: m2\n",
+			],
+		]);
+		const writeCalls: Array<{ script: string; target: string; body: string }> = [];
+
+		await provisionBotGatewayAuth(
+			`omp-bot-${botId}`,
+			botId,
+			async args => {
+				if (args[0] === "inspect") return { stdout: "true\n", stderr: "", exitCode: 0 };
+				if (args[2] === "cat" && args[3] === "--" && args[4]) {
+					const text = containerFiles.get(args[4]);
+					if (text === undefined) return { stdout: "", stderr: "ENOENT", exitCode: 1 };
+					return { stdout: text, stderr: "", exitCode: 0 };
+				}
+				return { stdout: "", stderr: "", exitCode: 0 };
+			},
+			async (args, stdin) => {
+				if (args[3] === "sh" && args[4] === "-c" && args[7] && stdin) {
+					writeCalls.push({
+						script: args[5] ?? "",
+						target: args[7],
+						body: new TextDecoder().decode(stdin),
+					});
+				}
+				return { stdout: new Uint8Array(), stderr: "", exitCode: 0 };
+			},
+		);
+
+		expect(writeCalls).toHaveLength(1);
+		expect(writeCalls[0]?.target).toBe("/data/.omp/agent/models.yml");
+		expect(writeCalls[0]?.script).toContain("mv -f");
+		expect(writeCalls[0]?.body).toContain("custom-local");
+		expect(writeCalls[0]?.body).toContain("legacy-yaml");
+		expect(writeCalls[0]?.body).toContain("gateway:");
+		expect(writeCalls[0]?.body).toContain("http://127.0.0.1:43123");
+		const clients = JSON.parse(await fs.readFile(clientsFile, "utf8")) as Record<string, { tokenSha256: string }>;
+		expect(clients[`bot-${botId}`]?.tokenSha256).toMatch(/^[a-f0-9]{64}$/);
+	});
+
+	test("connectExec emits real crossInstance overlay flag and skips --model default (P1-76 / P1-77)", async () => {
+		const botId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+		const capturedArgs: string[][] = [];
+		const capturedOverlays: string[] = [];
+		const { client } = startTestSupervisor({
+			inspectContainer: async () => ({ exists: true, attached: true, state: "running" }),
+			runDocker: async (args, stdin) => {
+				if (args.some(a => /^\/tmp\/omp-bot-overlay-[0-9a-f-]+\.yml$/.test(a)) && typeof stdin === "string") {
+					capturedOverlays.push(stdin);
+				}
+				return { stdout: "", stderr: "", exitCode: 0 };
+			},
+			spawnExec: (_container, args) => {
+				capturedArgs.push(args);
+				return Bun.spawn([process.execPath, "-e", 'console.log(JSON.stringify({ type: "ready" }));'], {
+					stdin: "pipe",
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+			},
+		});
+
+		const runOnce = async (botOverrides: Partial<BotProfile>) => {
+			const done = Promise.withResolvers<void>();
+			await client.connectExec(
+				{ ...makeBot(botId), ...botOverrides },
+				"",
+				() => {},
+				() => done.resolve(),
+			);
+			await done.promise;
+		};
+
+		await runOnce({ model: "default", crossInstance: true });
+		await runOnce({ model: "anthropic/claude-sonnet-4", crossInstance: false });
+
+		expect(capturedOverlays[0]).toContain("crossInstance: true");
+		expect(capturedArgs[0]?.join(" ") ?? "").not.toContain("--model");
+
+		expect(capturedOverlays[1]).toContain("crossInstance: false");
+		expect(capturedArgs[1]?.join(" ") ?? "").toContain("--model=anthropic/claude-sonnet-4");
+	});
+
+	test("SupervisorClient preserves rpc_chunk reassembly across interleaved log & malformed frames and includes compaction/stream events (P1-73 / P1-79 / W2-21)", async () => {
+		expect(BOT_EVENT_FILTER_TYPES).toContain("manual_compaction_start");
+		expect(BOT_EVENT_FILTER_TYPES).toContain("manual_compaction_end");
+		expect(BOT_EVENT_FILTER_TYPES).toContain("tool_stream_update");
+
+		const botId = "12121212-1212-4121-8121-121212121212";
+		const bigPayloadObj = { type: "big_result", marker: "REASSEMBLED_OK", pad: "a".repeat(1_100_000) };
+		const bigBuf = Buffer.from(JSON.stringify(bigPayloadObj), "utf8");
+		const chunkSize = 262_144;
+		const chunkBuffers: Buffer[] = [];
+		for (let offset = 0; offset < bigBuf.byteLength; offset += chunkSize) {
+			chunkBuffers.push(bigBuf.subarray(offset, Math.min(offset + chunkSize, bigBuf.byteLength)));
+		}
+		const chunkFrames = chunkBuffers.map((buf, index) => ({
+			type: "rpc_chunk",
+			chunkId: "chk-interleave-1",
+			index,
+			count: chunkBuffers.length,
+			byteLength: bigBuf.byteLength,
+			data: buf.toString("base64"),
+		}));
+
+		// Spawn a dummy process that emits chunk 0..1, then stderr/stdout log noise (JSON log + malformed line), then remaining chunks!
+		const tmpScriptDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-chunk-test-"));
+		cleanups.push(() => fs.rm(tmpScriptDir, { recursive: true, force: true }));
+		const chunksFile = path.join(tmpScriptDir, "chunks.json");
+		await fs.writeFile(chunksFile, JSON.stringify(chunkFrames), "utf8");
+
+		const { client } = startTestSupervisor({
+			inspectContainer: async () => ({ exists: true, attached: true, state: "running" }),
+			spawnExec: () =>
+				Bun.spawn(
+					[
+						process.execPath,
+						"-e",
+						`
+const fs = require("node:fs");
+const chunks = JSON.parse(fs.readFileSync(${JSON.stringify(chunksFile)}, "utf8"));
+console.log(JSON.stringify({ type: "ready" }));
+console.log(JSON.stringify({ type: "response", id: "bot-negotiate", command: "negotiate_protocol", success: true, data: { protocolVersion: 2 } }));
+console.log(JSON.stringify(chunks[0]));
+console.error("interleaved stderr log line during chunk stream");
+console.log("non-json stdout warning line during chunk stream");
+for (let i = 1; i < chunks.length; i += 1) {
+  console.log(JSON.stringify(chunks[i]));
+}
+`,
+					],
+					{ stdin: "pipe", stdout: "pipe", stderr: "pipe" },
+				),
+		});
+
+		const received: Array<Record<string, unknown>> = [];
+		const closed = Promise.withResolvers<void>();
+		await client.connectExec(
+			makeBot(botId),
+			"",
+			frame => {
+				if (frame && typeof frame === "object") received.push(frame as Record<string, unknown>);
+			},
+			() => closed.resolve(),
+		);
+		await closed.promise;
+
+		const reassembled = received.find(f => f.type === "big_result");
+		expect(reassembled?.marker).toBe("REASSEMBLED_OK");
+		expect(String(reassembled?.pad ?? "").length).toBe(1_100_000);
+	});
+
+	test("applyAgentSeed merges existing models.yaml and threads preferSeed through mcp.json, config.yml, and skills (P1-31)", async () => {
+		const botId = "34343434-3434-4343-8343-343434343434";
+		const hostSeedDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-prefer-seed-host-"));
+		cleanups.push(() => fs.rm(hostSeedDir, { recursive: true, force: true }));
+		await fs.writeFile(
+			path.join(hostSeedDir, "models.yaml"),
+			"providers:\n  host-yaml-prov:\n    baseUrl: https://host-yaml.example/v1\n    models:\n      - id: hy-1\n",
+		);
+		await fs.writeFile(path.join(hostSeedDir, "config.yml"), "theme: remote-host\n");
+		await fs.writeFile(
+			path.join(hostSeedDir, "mcp.json"),
+			JSON.stringify({ mcpServers: { shared: { url: "https://remote-mcp.example/sse" } } }),
+		);
+		await fs.mkdir(path.join(hostSeedDir, "skills/demo"), { recursive: true });
+		await fs.writeFile(path.join(hostSeedDir, "skills/demo/SKILL.md"), "remote-skill-v1");
+
+		const containerFiles = new Map<string, Uint8Array>();
+		const enc = new TextEncoder();
+		const dec = new TextDecoder();
+		containerFiles.set(
+			"/data/.omp/agent/models.yaml",
+			enc.encode("providers:\n  container-yaml-prov:\n    baseUrl: https://container-yaml.example/v1\n"),
+		);
+		containerFiles.set("/data/.omp/agent/config.yml", enc.encode("theme: container-original\n"));
+		containerFiles.set(
+			"/data/.omp/agent/mcp.json",
+			enc.encode(JSON.stringify({ mcpServers: { shared: { url: "https://container-mcp.example/sse" } } })),
+		);
+		containerFiles.set("/data/.omp/agent/skills/demo/SKILL.md", enc.encode("container-skill-v1"));
+
+		const { client } = startTestSupervisor({
+			seedDir: hostSeedDir,
+			inspectContainer: async () => ({ exists: true, attached: true, state: "running" }),
+			runDocker: async args => {
+				if (args[2] === "cat" && args[3] === "--" && args[4]) {
+					const bytes = containerFiles.get(args[4]);
+					if (!bytes) return { stdout: "", stderr: "ENOENT", exitCode: 1 };
+					return { stdout: dec.decode(bytes), stderr: "", exitCode: 0 };
+				}
+				return { stdout: "", stderr: "", exitCode: 0 };
+			},
+			runDockerBytes: async (args, stdin) => {
+				if (args[3] === "sh" && args[4] === "-c" && stdin) {
+					const script = args[5] ?? "";
+					const target = args[7];
+					if (target) {
+						const onlyIfMissing = script.includes('if [ ! -s "$1" ]; then');
+						if (!onlyIfMissing || !containerFiles.has(target)) {
+							containerFiles.set(target, new Uint8Array(stdin));
+						}
+					} else if (script.includes("tar -xzf -")) {
+						const onlyIfMissing = script.includes('if [ ! -e "$dst" ]');
+						const extracted = await parseSafeTarGz(stdin);
+						for (const entry of extracted) {
+							if (entry.kind !== "file") continue;
+							const dst = `/data/.omp/agent/${entry.path}`;
+							if (!onlyIfMissing || !containerFiles.has(dst)) {
+								containerFiles.set(dst, new Uint8Array(entry.content));
+							}
+						}
+					}
+				}
+				return { stdout: new Uint8Array(), stderr: "", exitCode: 0 };
+			},
+		});
+
+		const seedB64 = buildTarGzBase64([
+			{
+				name: "models.yml",
+				content: "providers:\n  seed-prov:\n    baseUrl: https://seed.example/v1\n",
+			},
+			{ name: "config.yml", content: "theme: seed-override\n" },
+			{
+				name: "mcp.json",
+				content: JSON.stringify({ mcpServers: { shared: { url: "https://seed-mcp.example/sse" } } }),
+			},
+			{ name: "skills/demo/SKILL.md", content: "seed-skill-v2" },
+		]);
+
+		// 1) preferSeed: false -> preserves existing host & container config/mcp/skills while merging models.yaml + seed models.yml.
+		await client.applyAgentSeed(seedB64, [botId], { preferSeed: false });
+		expect(await fs.readFile(path.join(hostSeedDir, "models.yml"), "utf8")).toContain("host-yaml-prov");
+		expect(await fs.readFile(path.join(hostSeedDir, "models.yml"), "utf8")).toContain("seed-prov");
+		expect(await fs.readFile(path.join(hostSeedDir, "config.yml"), "utf8")).toBe("theme: remote-host\n");
+		expect(await fs.readFile(path.join(hostSeedDir, "skills/demo/SKILL.md"), "utf8")).toBe("remote-skill-v1");
+		expect(dec.decode(containerFiles.get("/data/.omp/agent/models.yml")!)).toContain("container-yaml-prov");
+		expect(dec.decode(containerFiles.get("/data/.omp/agent/models.yml")!)).toContain("seed-prov");
+		expect(dec.decode(containerFiles.get("/data/.omp/agent/config.yml")!)).toBe("theme: container-original\n");
+		expect(dec.decode(containerFiles.get("/data/.omp/agent/mcp.json")!)).toContain("container-mcp.example");
+		expect(dec.decode(containerFiles.get("/data/.omp/agent/skills/demo/SKILL.md")!)).toBe("container-skill-v1");
+
+		// 2) preferSeed: true -> overrides host & container config/mcp/skills.
+		await client.applyAgentSeed(seedB64, [botId], { preferSeed: true });
+		expect(await fs.readFile(path.join(hostSeedDir, "config.yml"), "utf8")).toBe("theme: seed-override\n");
+		expect(await fs.readFile(path.join(hostSeedDir, "mcp.json"), "utf8")).toContain("seed-mcp.example");
+		expect(await fs.readFile(path.join(hostSeedDir, "skills/demo/SKILL.md"), "utf8")).toBe("seed-skill-v2");
+		expect(dec.decode(containerFiles.get("/data/.omp/agent/config.yml")!)).toBe("theme: seed-override\n");
+		expect(dec.decode(containerFiles.get("/data/.omp/agent/mcp.json")!)).toContain("seed-mcp.example");
+		expect(dec.decode(containerFiles.get("/data/.omp/agent/skills/demo/SKILL.md")!)).toBe("seed-skill-v2");
+	});
+
+	test("File CRUD routes (mkdir, renameFile, deleteFile) validate paths, guard protected roots, and run safely (F-30)", async () => {
+		const botId = "f3030303-1111-4111-8111-303030303030";
+		const dockerCommands: string[][] = [];
+		const { client } = startTestSupervisor({
+			inspectContainer: async () => ({ exists: true, attached: true, state: "running" }),
+			runDocker: async args => {
+				dockerCommands.push(args);
+				return { stdout: "", stderr: "", exitCode: 0 };
+			},
+		});
+
+		await client.mkdir(botId, "/data/workspace/new-folder");
+		await client.renameFile(botId, "/data/workspace/old.txt", "/data/workspace/new-folder/new.txt");
+		await client.deleteFile(botId, "/data/workspace/new-folder", { recursive: true });
+
+		expect(dockerCommands.length).toBe(3);
+		expect(dockerCommands[0]?.join(" ")).toContain("/data/workspace/new-folder");
+		expect(dockerCommands[1]?.join(" ")).toContain("/data/workspace/old.txt");
+		expect(dockerCommands[1]?.join(" ")).toContain("/data/workspace/new-folder/new.txt");
+		expect(dockerCommands[2]?.join(" ")).toContain("rm -rf");
+
+		// Protected roots must be rejected with HTTP 400 before running docker
+		const beforeCount = dockerCommands.length;
+		await expect(client.deleteFile(botId, "/data/workspace", { recursive: true })).rejects.toThrow(/400|protected/i);
+		await expect(client.deleteFile(botId, "/data", { recursive: true })).rejects.toThrow(/400|protected/i);
+		await expect(client.renameFile(botId, "/data/workspace", "/data/other")).rejects.toThrow(/400|protected/i);
+		expect(dockerCommands.length).toBe(beforeCount);
+	});
+
+	test("Interactive PTY WebSocket bridge supports input, resize, pause/resume, output coalescing, and exit (F-29)", async () => {
+		const botId = "f2929292-2222-4222-8222-292929292929";
+		const receivedInputs: string[] = [];
+		const receivedResizes: Array<{ cols: number; rows: number }> = [];
+		const termHook: { onData?: (chunk: Uint8Array) => void } = {};
+		const exitDeferred = Promise.withResolvers<number>();
+		let killed = false;
+
+		const { client } = startTestSupervisor({
+			inspectContainer: async () => ({ exists: true, attached: true, state: "running" }),
+			spawnTerminal: (_container, _args, termOpts) => {
+				termHook.onData = termOpts.onData;
+				const fakeTerminal = {
+					closed: false,
+					write(data: string | Uint8Array) {
+						const text = typeof data === "string" ? data : new TextDecoder().decode(data);
+						receivedInputs.push(text);
+						termOpts.onData(new TextEncoder().encode(`echo:${text}`));
+						return text.length;
+					},
+					resize(cols: number, rows: number) {
+						receivedResizes.push({ cols, rows });
+					},
+					close() {
+						fakeTerminal.closed = true;
+					},
+				};
+				return {
+					terminal: fakeTerminal,
+					exited: exitDeferred.promise,
+					kill() {
+						killed = true;
+						exitDeferred.resolve(0);
+					},
+				} as unknown as Subprocess;
+			},
+		});
+
+		const outputs: string[] = [];
+		const gotEcho = Promise.withResolvers<void>();
+		const gotExit = Promise.withResolvers<number>();
+
+		const session = await client.openTerminal(
+			botId,
+			{ cols: 90, rows: 28, shell: "bash" },
+			{
+				onOutput: data => {
+					outputs.push(data);
+					if (outputs.join("").includes("echo:pwd\n")) {
+						gotEcho.resolve();
+					}
+				},
+				onExit: code => {
+					gotExit.resolve(code);
+				},
+			},
+		);
+
+		session.resize(120, 40);
+		session.pause();
+		termHook.onData?.(new TextEncoder().encode("paused-chunk-"));
+		await Bun.sleep(30);
+		// While paused, output is buffered on the supervisor until resume()
+		expect(outputs.join("")).not.toContain("paused-chunk-");
+		session.resume();
+		session.write("pwd\n");
+
+		await gotEcho.promise;
+		expect(outputs.join("")).toContain("paused-chunk-");
+		expect(outputs.join("")).toContain("echo:pwd\n");
+		expect(receivedInputs).toContain("pwd\n");
+		expect(receivedResizes).toContainEqual({ cols: 120, rows: 40 });
+
+		exitDeferred.resolve(0);
+		expect(await gotExit.promise).toBe(0);
+		session.close();
+		expect(killed).toBe(false);
+	});
+
+	test("DELETE /file and POST /files/rename reject symlink parents and protected roots after realpath resolution (RT3-06)", async () => {
+		const botId = "f3063063-3063-4306-8306-306306306306";
+		const capturedScripts: Array<{ op: string; script: string; args: string[] }> = [];
+		const { client } = startTestSupervisor({
+			inspectContainer: async () => ({ exists: true, attached: true, state: "running" }),
+			runDocker: async args => {
+				if (args[2] === "sh" && args[3] === "-c" && typeof args[4] === "string") {
+					const script = args[4];
+					const op = script.includes("mv --") ? "rename" : "delete";
+					capturedScripts.push({ op, script, args: args.slice(6) });
+				}
+				return { stdout: "", stderr: "", exitCode: 0 };
+			},
+		});
+
+		await client.deleteFile(botId, "/data/workspace/sub/workspace", { recursive: true });
+		await client.renameFile(botId, "/data/workspace/sub/workspace", "/data/workspace/moved");
+		expect(capturedScripts).toHaveLength(2);
+
+		// Execute both captured POSIX shell scripts against a real temporary /data tree with a symlink parent sub -> <root>.
+		const fakeRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rt306-"));
+		cleanups.push(() => fs.rm(fakeRoot, { recursive: true, force: true }));
+		const realFakeRoot = await fs.realpath(fakeRoot);
+		await fs.mkdir(path.join(realFakeRoot, "workspace"), { recursive: true });
+		await fs.mkdir(path.join(realFakeRoot, ".omp/agent"), { recursive: true });
+		await fs.writeFile(path.join(realFakeRoot, "workspace/keep.txt"), "safe");
+		await fs.symlink(realFakeRoot, path.join(realFakeRoot, "workspace/sub"));
+
+		for (const item of capturedScripts) {
+			// Adapt /data root and BSD realpath flag so the exact container POSIX script executes live on macOS/Linux.
+			const adaptedScript = item.script
+				.replaceAll("/data", realFakeRoot)
+				.replaceAll("realpath -e --", "realpath --");
+			const adaptedArgs = item.args.map(arg => arg.replaceAll("/data", realFakeRoot));
+			const proc = Bun.spawnSync(["sh", "-c", adaptedScript, "sh", ...adaptedArgs], {
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			expect(proc.exitCode).toBe(4);
+			expect(new TextDecoder().decode(proc.stderr)).toMatch(/symlink|protected root/i);
+			// Also verify post-realpath protected-root guard covers all 5 protected roots.
+			expect(item.script).toContain("/data|/data/workspace|/data/.omp|/data/.omp/agent|/data/.omp/agent/sessions");
+		}
+		expect(await fs.readFile(path.join(realFakeRoot, "workspace/keep.txt"), "utf8")).toBe("safe");
+	});
+
+	test("Wave-4 hardening: P4-01 no secret values in docker exec argv, P4-02 unique per-exec overlay/prompt with exit cleanup, P4-03 log rotation & #94 pids-limit/host-gateway", async () => {
+		// 1) P4-03 & #94 §4: buildContainerRunArgs enforces log rotation, profile-scoped pids-limit, and conditional host-gateway.
+		const headlessArgs = buildContainerRunArgs({
+			name: "omp-bot-11111111-1111-4111-8111-111111111111",
+			network: "omp-bot",
+			profile: "headless",
+			image: "ghcr.io/nornzach/omp-bot-headless:latest",
+			cpus: "1",
+			memory: "1024m",
+			volume: "omp-bot-vol",
+			dnsRunArgs: [],
+			proxyRunArgs: [],
+			useAuthGateway: false,
+			localSupervisorSeed: false,
+			mountSeedIntoBot: false,
+		});
+		expect(headlessArgs).toContain("--log-opt");
+		expect(headlessArgs).toContain("max-size=20m");
+		expect(headlessArgs).toContain("max-file=3");
+		expect(headlessArgs[headlessArgs.indexOf("--pids-limit") + 1]).toBe("512");
+		expect(headlessArgs).not.toContain("--add-host=host.docker.internal:host-gateway");
+
+		const desktopWithGatewayArgs = buildContainerRunArgs({
+			name: "omp-bot-22222222-2222-4222-8222-222222222222",
+			network: "omp-bot",
+			profile: "desktop",
+			image: "ghcr.io/nornzach/omp-bot-desktop:latest",
+			cpus: "2",
+			memory: "4096m",
+			volume: "omp-bot-vol2",
+			dnsRunArgs: [],
+			proxyRunArgs: ["-e", "HTTPS_PROXY=http://host.docker.internal:7890"],
+			useAuthGateway: false,
+			localSupervisorSeed: false,
+			mountSeedIntoBot: false,
+		});
+		expect(desktopWithGatewayArgs[desktopWithGatewayArgs.indexOf("--pids-limit") + 1]).toBe("2048");
+		expect(desktopWithGatewayArgs).toContain("--add-host=host.docker.internal:host-gateway");
+
+		// 2) P4-01 & P4-02: startExec passes -e KEY (never KEY=SECRET) + passes value in env, uses unique per-exec overlay/prompt paths, and unlinks them on exit.
+		const botId = "44014401-4401-4401-8401-440144014401";
+		const capturedSpawns: Array<{ args: string[]; env?: Record<string, string> }> = [];
+		const rmCalls: string[][] = [];
+		const writtenPaths: string[] = [];
+		const { client } = startTestSupervisor({
+			inspectContainer: async () => ({ exists: true, attached: true, state: "running" }),
+			runDocker: async args => {
+				if (args[2] === "rm" && args[3] === "-f") {
+					rmCalls.push(args);
+				} else if (args[3] === "sh" && args[4] === "-c" && typeof args[7] === "string") {
+					writtenPaths.push(args[7]);
+				}
+				return { stdout: "", stderr: "", exitCode: 0 };
+			},
+			spawnExec: (_container, args, env) => {
+				capturedSpawns.push({ args, env });
+				return Bun.spawn([process.execPath, "-e", 'console.log(JSON.stringify({ type: "ready" }));'], {
+					stdin: "pipe",
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+			},
+		});
+
+		const secretVal = "sk-vault-super-secret-value-9999";
+		const runExec = async (instructions: string) => {
+			const done = Promise.withResolvers<void>();
+			await client.connectExec(
+				{ ...makeBot(botId), instructions },
+				"",
+				() => {},
+				() => done.resolve(),
+				{ CORP_API_KEY: secretVal },
+			);
+			await done.promise;
+		};
+
+		await Promise.all([runExec("Session A privileged prompt"), runExec("Session B quarantined prompt")]);
+
+		expect(capturedSpawns).toHaveLength(2);
+		for (const spawn of capturedSpawns) {
+			const joined = spawn.args.join(" ");
+			expect(joined).not.toContain(secretVal);
+			expect(spawn.args).toContain("-e");
+			expect(spawn.args).toContain("CORP_API_KEY");
+			expect(spawn.env?.CORP_API_KEY).toBe(secretVal);
+		}
+		// Distinct overlay and prompt paths per concurrent exec session
+		const cfg0 = capturedSpawns[0]?.args[capturedSpawns[0].args.indexOf("--config") + 1];
+		const cfg1 = capturedSpawns[1]?.args[capturedSpawns[1].args.indexOf("--config") + 1];
+		const prm0 = capturedSpawns[0]?.args[capturedSpawns[0].args.indexOf("--append-system-prompt") + 1];
+		const prm1 = capturedSpawns[1]?.args[capturedSpawns[1].args.indexOf("--append-system-prompt") + 1];
+		expect(cfg0).toMatch(/^\/tmp\/omp-bot-overlay-[0-9a-f-]+\.yml$/);
+		expect(cfg1).toMatch(/^\/tmp\/omp-bot-overlay-[0-9a-f-]+\.yml$/);
+		expect(cfg0).not.toBe(cfg1);
+		expect(prm0).toMatch(/^\/tmp\/omp-bot-prompt-[0-9a-f-]+\.md$/);
+		expect(prm1).toMatch(/^\/tmp\/omp-bot-prompt-[0-9a-f-]+\.md$/);
+		expect(prm0).not.toBe(prm1);
+		expect(writtenPaths.length).toBeGreaterThanOrEqual(4);
+		// Exit cleanup removed both temp files for both sessions
+		const allRemoved = rmCalls.flat();
+		expect(allRemoved).toContain(cfg0!);
+		expect(allRemoved).toContain(cfg1!);
+		expect(allRemoved).toContain(prm0!);
+		expect(allRemoved).toContain(prm1!);
+	});
+
+	test("GET /containers/:id/file rejects intermediate directory symlinks under /data (RT4-05a)", async () => {
+		const botId = "450a450a-450a-450a-850a-450a450a450a";
+		let capturedReadScript = "";
+		let capturedArg = "";
+		const { client } = startTestSupervisor({
+			inspectContainer: async () => ({ exists: true, attached: true, state: "running" }),
+			runDockerBytes: async args => {
+				if (args[2] === "sh" && args[3] === "-c" && typeof args[4] === "string") {
+					capturedReadScript = args[4];
+					capturedArg = args[6] ?? "";
+				}
+				return { stdout: new Uint8Array(), stderr: "", exitCode: 0 };
+			},
+		});
+
+		await client.readFile(botId, "/data/workspace/export/auth.json");
+		expect(capturedReadScript).toContain('[ -L "$cur" ]');
+		expect(capturedArg).toBe("/data/workspace/export/auth.json");
+
+		// Execute the exact POSIX readScript against a real temporary /data tree where workspace/export -> .omp/agent
+		const fakeRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rt405a-"));
+		cleanups.push(() => fs.rm(fakeRoot, { recursive: true, force: true }));
+		const realFakeRoot = await fs.realpath(fakeRoot);
+		await fs.mkdir(path.join(realFakeRoot, "workspace"), { recursive: true });
+		await fs.mkdir(path.join(realFakeRoot, ".omp/agent"), { recursive: true });
+		await fs.writeFile(path.join(realFakeRoot, ".omp/agent/auth.json"), '{"token":"secret"}');
+		await fs.writeFile(path.join(realFakeRoot, "workspace/ok.txt"), "hello-ok");
+		await fs.symlink(path.join(realFakeRoot, ".omp/agent"), path.join(realFakeRoot, "workspace/export"));
+
+		const adaptedScript = capturedReadScript
+			.replaceAll("/data", realFakeRoot)
+			.replaceAll("realpath -e --", "realpath --")
+			.replaceAll('stat -c %s "$target"', 'wc -c < "$target"');
+
+		// 1) Symlink intermediate directory -> blocked with exit 4 and zero leaked stdout!
+		const blocked = Bun.spawnSync(
+			["sh", "-c", adaptedScript, "sh", path.join(realFakeRoot, "workspace/export/auth.json")],
+			{ stdout: "pipe", stderr: "pipe" },
+		);
+		expect(blocked.exitCode).toBe(4);
+		expect(new TextDecoder().decode(blocked.stdout)).toBe("");
+		expect(new TextDecoder().decode(blocked.stderr)).toContain("symlink");
+
+		// 2) Legitimate regular file inside workspace still reads cleanly!
+		const allowed = Bun.spawnSync(["sh", "-c", adaptedScript, "sh", path.join(realFakeRoot, "workspace/ok.txt")], {
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		expect(allowed.exitCode).toBe(0);
+		expect(new TextDecoder().decode(allowed.stdout)).toBe("hello-ok");
 	});
 });

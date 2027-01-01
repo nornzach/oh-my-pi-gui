@@ -24,6 +24,8 @@ import type {
 	BotConnectorActionResult,
 	BotConnectorItem,
 	BotConnectorOAuthPrompt,
+	BotHostMode,
+	RemoteHostBackend,
 } from "../../../shared/bot-protocol";
 import { isMcpAuthRequired, isMcpNoOAuthError, mergeAuthoritativeConnectorItem } from "../../../shared/connector-utils";
 import { cx } from "../../lib/format";
@@ -38,9 +40,30 @@ const CONNECTOR_TEST_TOOLS_LIMIT = 8;
 const TRUSTED_CATALOGS_PREF = "pluginCatalogsTrusted";
 
 const trustedCatalogsMemory = new Set<string>();
+const discoveredToolNamesByKey = new Map<string, string[]>();
+
+type BotConnectorItemWithTools = BotConnectorItem & { toolNames?: string[] };
+
+export type ConnectorScopeKind = "per-bot-container" | "shared-on-host";
+
+export function resolveConnectorScope(
+	hostMode: BotHostMode,
+	hostBackend: RemoteHostBackend | "local" | null | undefined,
+	hostCapabilities: readonly string[],
+): ConnectorScopeKind {
+	const isNativeRemote =
+		hostMode === "remote" && (hostBackend === "native" || hostCapabilities.includes("native-host"));
+	const isDockerHost = hostMode === "local-docker" || (hostMode === "remote" && !isNativeRemote);
+	return isDockerHost ? "per-bot-container" : "shared-on-host";
+}
+
+function connectorToolsCacheKey(botId: string | undefined, itemId: string): string {
+	return `${botId ?? ""}:${itemId}`;
+}
 
 export function resetTrustedCatalogCacheForTests(): void {
 	trustedCatalogsMemory.clear();
+	discoveredToolNamesByKey.clear();
 }
 
 async function readTrustedCatalogs(): Promise<Set<string>> {
@@ -419,6 +442,9 @@ export function parseConnectorItems(data: Record<string, unknown>): BotConnector
 					: undefined,
 			target: typeof rec.target === "string" ? rec.target : undefined,
 			toolCount: typeof rec.toolCount === "number" ? rec.toolCount : undefined,
+			...(Array.isArray(rec.toolNames)
+				? { toolNames: rec.toolNames.filter((v): v is string => typeof v === "string" && v.length > 0) }
+				: {}),
 			scope: rec.scope === "user" || rec.scope === "project" ? rec.scope : undefined,
 			proposedMcp:
 				rec.proposedMcp && typeof rec.proposedMcp === "object" && !Array.isArray(rec.proposedMcp)
@@ -454,6 +480,10 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 	const [confirmRemoveMcpOpen, setConfirmRemoveMcpOpen] = useState(false);
 	const [confirmTrustOpen, setConfirmTrustOpen] = useState(false);
 	const [showProposedConfig, setShowProposedConfig] = useState(false);
+	const [toolsExpanded, setToolsExpanded] = useState(false);
+	const [discoveredToolNames, setDiscoveredToolNames] = useState<string[] | undefined>(() =>
+		discoveredToolNamesByKey.get(connectorToolsCacheKey(botId, initialItem.id)),
+	);
 
 	const incomingKey = useMemo(() => connectorSyncKey(initialItem), [initialItem]);
 	const lastSyncedKeyRef = useRef<string>(incomingKey);
@@ -478,16 +508,19 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 		setConfirmRemoveMcpOpen(false);
 		setConfirmTrustOpen(false);
 		setShowProposedConfig(false);
+		setToolsExpanded(false);
+		setDiscoveredToolNames(discoveredToolNamesByKey.get(connectorToolsCacheKey(botId, initialItem.id)));
 		setBusyAction(null);
 		busyRef.current = false;
 		checkingTrustRef.current = false;
-	}, [botId]);
+	}, [botId, initialItem.id]);
 
 	useEffect(() => {
 		if (incomingKey === lastSyncedKeyRef.current) return;
 		lastSyncedKeyRef.current = incomingKey;
 		setLocalItem(initialItem);
-	}, [incomingKey, initialItem]);
+		setDiscoveredToolNames(discoveredToolNamesByKey.get(connectorToolsCacheKey(botId, initialItem.id)));
+	}, [incomingKey, initialItem, botId]);
 
 	// Reconcile against live store snapshot so historical chat cards stay up-to-date
 	// and cleared diagnostic fields never resurrect from stale initial snapshots.
@@ -551,6 +584,14 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 			}
 			const nextItem = deriveConnectorItemAfterAction(item, actionPayload, res) ?? item;
 			setLocalItem(nextItem);
+			if (isMcp && Array.isArray(res.toolNames) && res.toolNames.length > 0) {
+				discoveredToolNamesByKey.set(connectorToolsCacheKey(actionBotId, item.id), res.toolNames);
+				setDiscoveredToolNames(res.toolNames);
+			} else if (isMcp && action === "disconnect") {
+				discoveredToolNamesByKey.delete(connectorToolsCacheKey(actionBotId, item.id));
+				setDiscoveredToolNames(undefined);
+				setToolsExpanded(false);
+			}
 			// Do not show a misleading green "Connected" banner when a connect/enable/reconnect
 			// ended still disconnected with auth/env/error diagnostics — let those diagnostics stay visible.
 			const isUnsettledConnect =
@@ -676,6 +717,15 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 					: t("bots.connectors.available");
 
 	const showTargetLine = isMcp && Boolean(item.target) && item.target !== item.description;
+	const itemToolNames = (item as BotConnectorItemWithTools).toolNames;
+	const persistentToolNames: string[] =
+		!isMcp || isRemovedInStore
+			? []
+			: Array.isArray(itemToolNames) && itemToolNames.length > 0
+				? itemToolNames
+				: Array.isArray(discoveredToolNames) && discoveredToolNames.length > 0
+					? discoveredToolNames
+					: [];
 
 	return (
 		<div
@@ -992,6 +1042,37 @@ export const BotConnectorRow = memo(function BotConnectorRow({
 				</div>
 			)}
 
+			{/* Expandable persistent MCP tool list (F-27) */}
+			{persistentToolNames.length > 0 && (
+				<div className="flex flex-col gap-1">
+					<button
+						type="button"
+						aria-expanded={toolsExpanded}
+						data-bot-connector-tools-toggle={item.id}
+						onClick={() => setToolsExpanded(prev => !prev)}
+						className="inline-flex w-fit items-center gap-1 text-omp-xxs font-medium text-(--omp-muted) hover:text-(--omp-text)"
+					>
+						{toolsExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+						<span>{t("bots.connectors.toolsToggle", { count: persistentToolNames.length })}</span>
+					</button>
+					{toolsExpanded && (
+						<div
+							data-bot-connector-tools-list={item.id}
+							className="flex max-h-32 flex-wrap items-center gap-1 overflow-y-auto rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) p-2"
+						>
+							{persistentToolNames.map(toolName => (
+								<code
+									key={toolName}
+									className="rounded bg-(--omp-code-bg)/70 px-1.5 py-px font-mono text-omp-xxs text-(--omp-text-secondary)"
+								>
+									{toolName}
+								</code>
+							))}
+						</div>
+					)}
+				</div>
+			)}
+
 			{/* Built-in capability notice (e.g. native Exa / browser covers this MCP) */}
 			{isBuiltinSkipped && item.builtinReason && !feedback && busyAction !== "test" && busyAction !== "reauth" && (
 				<div
@@ -1194,7 +1275,11 @@ export function BotConnectorCard({
 	const refreshingRef = useRef(false);
 	const mountedRef = useRef(true);
 	const prevBotIdRef = useRef(botId);
+	const hostMode = useBotHostStore(s => s.hostMode);
+	const hostBackend = useBotHostStore(s => s.hostBackend);
+	const hostCapabilities = useBotHostStore(s => s.hostCapabilities);
 	const pendingOAuth = useBotHostStore(s => s.pendingOAuth);
+	const connectorScope = resolveConnectorScope(hostMode, hostBackend, hostCapabilities);
 
 	useEffect(() => {
 		mountedRef.current = true;
@@ -1247,7 +1332,14 @@ export function BotConnectorCard({
 					</span>
 				</div>
 				<div className="flex shrink-0 items-center gap-1.5">
-					<span className="text-omp-xxs text-(--omp-dim)">{t("bots.connectors.sharedBadge")}</span>
+					<span
+						data-connector-scope={connectorScope}
+						className="rounded-full bg-(--omp-badge-bg) px-1.5 py-0.5 text-omp-xxs text-(--omp-dim)"
+					>
+						{connectorScope === "per-bot-container"
+							? t("bots.connectors.scopePerBotContainer")
+							: t("bots.connectors.scopeSharedOnHost")}
+					</span>
 					<button
 						type="button"
 						disabled={refreshing}

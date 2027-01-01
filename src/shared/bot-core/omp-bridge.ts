@@ -34,6 +34,7 @@ import type {
 	RpcPluginsResult,
 	RpcResponse,
 } from "../rpc-types";
+import { redactBotSecrets } from "./secrets";
 
 /** Core official plugin catalogs seeded only when explicitly requested via `allowSeed: true`. */
 const AUTO_SEED_CATALOGS: readonly { source: string; name: string }[] = [
@@ -109,6 +110,8 @@ export interface OmpBridgeDeps {
 	searchSessionContent?: (query: string, paths: string[]) => Promise<string[]>;
 	sessionsDir?: string;
 	seededCatalogsState?: { done: boolean };
+	/** Optional additional secret redactor (e.g. Vault secret redaction) layered on top of `redactBotSecrets`. */
+	redactText?: (text: string) => string;
 }
 
 export interface ConnectorSearchCardData {
@@ -1699,6 +1702,11 @@ export class OmpEcosystemBridge {
 		}
 	}
 
+	#scrubSessionText(text: string): string {
+		const base = redactBotSecrets(text);
+		return this.#deps.redactText ? this.#deps.redactText(base) : base;
+	}
+
 	async querySessions(
 		action: "list" | "search" | "read",
 		params?: { query?: string; cwd?: string; sessionPath?: string; limit?: number },
@@ -1715,17 +1723,23 @@ export class OmpEcosystemBridge {
 				: all;
 			return {
 				total: filtered.length,
-				sessions: filtered.slice(0, limit).map(s => ({
-					id: s.id,
-					path: s.path,
-					title: s.title || s.firstMessage?.slice(0, 80) || path.basename(s.path),
-					cwd: s.cwd,
-					model: s.model,
-					kind: s.kind ?? "agent",
-					messageCount: s.messageCount,
-					modified: s.modified,
-					firstMessage: s.firstMessage?.slice(0, 160),
-				})),
+				sessions: filtered.slice(0, limit).map(s => {
+					const cleanFirst = s.firstMessage ? this.#scrubSessionText(s.firstMessage) : undefined;
+					const cleanTitle = s.title
+						? this.#scrubSessionText(s.title)
+						: cleanFirst?.slice(0, 80) || path.basename(s.path);
+					return {
+						id: s.id,
+						path: s.path,
+						title: cleanTitle,
+						cwd: s.cwd,
+						model: s.model,
+						kind: s.kind ?? "agent",
+						messageCount: s.messageCount,
+						modified: s.modified,
+						firstMessage: cleanFirst?.slice(0, 160),
+					};
+				}),
 			};
 		}
 
@@ -1738,7 +1752,14 @@ export class OmpEcosystemBridge {
 					return {
 						query,
 						indexed: res.indexed,
-						results: res.results.slice(0, limit),
+						results: res.results.slice(0, limit).map(item => ({
+							...item,
+							title: typeof item.title === "string" ? this.#scrubSessionText(item.title) : item.title,
+							hits: item.hits.map(hit => ({
+								...hit,
+								snippet: this.#scrubSessionText(hit.snippet),
+							})),
+						})),
 					};
 				}
 			}
@@ -1753,9 +1774,13 @@ export class OmpEcosystemBridge {
 					query,
 					results: matchedPaths.slice(0, limit).map(p => {
 						const info = byPath.get(p);
+						const cleanFirst = info?.firstMessage ? this.#scrubSessionText(info.firstMessage) : undefined;
+						const cleanTitle = info?.title
+							? this.#scrubSessionText(info.title)
+							: cleanFirst?.slice(0, 80) || path.basename(p);
 						return {
 							sessionPath: p,
-							title: info?.title || info?.firstMessage?.slice(0, 80) || path.basename(p),
+							title: cleanTitle,
 							cwd: info?.cwd,
 							modified: info?.modified,
 						};
@@ -1806,9 +1831,10 @@ export class OmpEcosystemBridge {
 					if (role !== "user" && role !== "assistant") continue;
 					const body = extractMessageText(msg.content);
 					if (!body) continue;
+					const scrubbed = this.#scrubSessionText(body);
 					turns.push({
 						role,
-						text: body.length > MAX_TURN_CHARS ? `${body.slice(0, MAX_TURN_CHARS)}…` : body,
+						text: scrubbed.length > MAX_TURN_CHARS ? `${scrubbed.slice(0, MAX_TURN_CHARS)}…` : scrubbed,
 						timestamp:
 							typeof entry.timestamp === "string" || typeof entry.timestamp === "number"
 								? entry.timestamp

@@ -21,7 +21,40 @@ import {
 	shell,
 } from "electron";
 import { BOT_IPC_CONTRACT, type BotIpcCommandKey, type BotIpcHandlerSignature } from "../shared/bot-ipc-contract";
-import type { BotVaultSecretKind } from "../shared/bot-protocol";
+import type {
+	BotAgentWait,
+	BotDeleteFileOptions,
+	BotDoctorHealAction,
+	BotDoctorHealResult,
+	BotDoctorReport,
+	BotExternalVaultProviderConfig,
+	BotExternalVaultProviderId,
+	BotExternalVaultProviderStatus,
+	BotFileWatchTestResult,
+	BotGroupSession,
+	BotLabServiceAction,
+	BotManageExtensionResult,
+	BotManageLabServiceOptions,
+	BotManageLabServiceResult,
+	BotMcpGrantCallLog,
+	BotMcpGrantPublic,
+	BotMigrationBundle,
+	BotMigrationImportOptions,
+	BotMigrationResult,
+	BotProfile,
+	BotRetryDelegationResult,
+	BotSelfExtensionAction,
+	BotSpeculativeDiffResult,
+	BotTerminalEvent,
+	BotTerminalOpenOptions,
+	BotTerminalOpenResult,
+	BotVaultEntry,
+	BotVaultSecretKind,
+	BotVaultSecretMetaPatch,
+	BotWakeAgentWaitResult,
+	StartGroupSessionInput,
+	UpdateBotMcpGrantInput,
+} from "../shared/bot-protocol";
 import { CONFIG_EDITOR_PREF, readConfigEditor } from "../shared/config-editor";
 import { KEYMAP_DISABLED_PREF, KEYMAP_OVERRIDES_PREF } from "../shared/hotkeys";
 import type {
@@ -260,7 +293,75 @@ export interface IpcDeps {
 	remoteDeployer?: SshBotDeployer | null;
 	getRemoteDeployer?: () => SshBotDeployer | null;
 	ensurePrivateProxyBypass?: () => Promise<void>;
+	/** Optional queue callback so cold-started windows never drop BOT_OPEN_TARGET (W2-14 / W2-15). */
+	queuePendingBotOpenTarget?: (target: BotOpenTarget) => void;
+	/** Optional one-shot consumer invoked by the renderer on mount (`BOTS_CONSUME_PENDING_OPEN_TARGET`). */
+	consumePendingOpenTarget?: () => BotOpenTarget | null;
 }
+
+interface Wave2LocalBotRuntimeCapabilities {
+	updateSecretMeta(keyName: string, meta: BotVaultSecretMetaPatch): Promise<BotVaultEntry>;
+	getSpeculativeDiff(briefingId: string): Promise<BotSpeculativeDiffResult>;
+	wakeAgentWait(waitId: string, note?: string): Promise<BotWakeAgentWaitResult>;
+	extendAgentWait(waitId: string, hours: number): Promise<BotAgentWait | null>;
+	manageSelfExtension(
+		slug: string,
+		action: BotSelfExtensionAction,
+		options?: { kind?: "extension" | "mcp" },
+	): Promise<BotManageExtensionResult>;
+	manageBotLabService(
+		name: string,
+		action: BotLabServiceAction,
+		options?: BotManageLabServiceOptions,
+	): Promise<BotManageLabServiceResult>;
+	// Wave 3 runtime capabilities (F-13, F-15, F-16, F-17, F-19, F-20, F-21, F-25, F-29, F-30, F-32)
+	onTerminalEvent(listener: (event: BotTerminalEvent) => void): () => void;
+	openTerminal(botId: string, options: BotTerminalOpenOptions): Promise<BotTerminalOpenResult>;
+	writeTerminal(sessionId: string, data: string): Promise<{ ok: boolean }>;
+	resizeTerminal(sessionId: string, cols: number, rows: number): Promise<{ ok: boolean }>;
+	closeTerminal(sessionId: string): Promise<{ ok: boolean }>;
+	deleteFile(botId: string, relPath: string, options?: BotDeleteFileOptions): Promise<{ ok: boolean }>;
+	mkdir(botId: string, relPath: string): Promise<{ ok: boolean }>;
+	renameFile(botId: string, fromPath: string, toPath: string): Promise<{ ok: boolean }>;
+	startGroupSession(groupId: string, input: StartGroupSessionInput): Promise<BotGroupSession>;
+	pauseGroupSession(groupId: string, sessionId: string): Promise<BotGroupSession | null>;
+	resumeGroupSession(groupId: string, sessionId: string, guidance?: string): Promise<BotGroupSession | null>;
+	extendGroupSession(groupId: string, sessionId: string, extraRounds?: number): Promise<BotGroupSession | null>;
+	stopBot(botId: string): Promise<BotProfile>;
+	startBot(botId: string): Promise<BotProfile>;
+	retryDelegation(workRef: string): Promise<BotRetryDelegationResult>;
+	testFileWatch(id: string): Promise<BotFileWatchTestResult>;
+	updateMcpGrant(grantId: string, patch: UpdateBotMcpGrantInput): Promise<BotMcpGrantPublic | null>;
+	listMcpGrantLogs(grantId: string, limit?: number): Promise<BotMcpGrantCallLog[]>;
+	deleteMessage(
+		botId: string,
+		messageId: string,
+		threadId?: string | null,
+	): Promise<{ ok: boolean; deleted: boolean }>;
+	clearGroupMessages(groupId: string): Promise<{ ok: boolean; clearedCount: number }>;
+	cloneBot(botId: string, name?: string): Promise<BotProfile>;
+	stopAllBots(): Promise<{ ok: boolean; stoppedBotIds: string[]; cancelledRunCount: number }>;
+	bulkRetireBots(botIds: string[]): Promise<{
+		ok: boolean;
+		retiredBotIds: string[];
+		skippedBotIds: string[];
+		errors?: Array<{ botId: string; error: string }>;
+	}>;
+	importMigrationBundle(bundle: BotMigrationBundle, options?: BotMigrationImportOptions): Promise<BotMigrationResult>;
+	markAllBriefingsRead(botId?: string): Promise<{ ok: boolean; count: number }>;
+	// Wave 4 runtime capabilities (Health Doctor + External Vault Providers)
+	getExternalVaultProviders(): Promise<BotExternalVaultProviderStatus[]>;
+	setExternalVaultProvider(
+		id: BotExternalVaultProviderId,
+		config: BotExternalVaultProviderConfig,
+	): Promise<BotExternalVaultProviderStatus>;
+	runDoctor(): Promise<BotDoctorReport>;
+	runDoctorHeal(action: BotDoctorHealAction): Promise<BotDoctorHealResult>;
+}
+
+interface Wave2LocalBotRuntime
+	extends Pick<LocalBotRuntime, "getBootstrap">,
+		Partial<Wave2LocalBotRuntimeCapabilities> {}
 
 /**
  * Resolve the sidecar that owns the calling window. Routing derives from
@@ -654,6 +755,25 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	);
 
 	let resolvedLocalBots: LocalBotRuntime | null = deps.localBots ?? null;
+	let fallbackPendingBotOpenTarget: BotOpenTarget | null = null;
+	let terminalEventUnsub: (() => void) | null = null;
+	let terminalEventBoundRuntime: LocalBotRuntime | null = null;
+	const ensureTerminalEventForwarded = (runtime: LocalBotRuntime): void => {
+		if (terminalEventBoundRuntime === runtime) return;
+		terminalEventUnsub?.();
+		terminalEventUnsub = null;
+		terminalEventBoundRuntime = runtime;
+		const wave3Runtime: Wave2LocalBotRuntime = runtime;
+		if (typeof wave3Runtime.onTerminalEvent === "function") {
+			terminalEventUnsub = wave3Runtime.onTerminalEvent(payload => {
+				for (const win of windowManager.getAllWindows()) {
+					if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+						win.webContents.send(IPC_EVENTS.BOTS_LOCAL_TERMINAL_EVENT, payload);
+					}
+				}
+			});
+		}
+	};
 	const requireLocalBots = async (): Promise<LocalBotRuntime> => {
 		const runtime = deps.ensureBotsReady
 			? await deps.ensureBotsReady()
@@ -663,6 +783,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			throw new Error(reason || "Local bot runtime is unavailable.");
 		}
 		resolvedLocalBots = runtime;
+		ensureTerminalEventForwarded(runtime);
 		return runtime;
 	};
 	const notifyModelsConfigChanged = (payload: Omit<ModelsConfigChangedPayload, "at">): void => {
@@ -972,10 +1093,66 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		BOTS_LOCAL_CREATE_BOT: async (_event, input) => (await requireLocalBots()).createBot(input),
 		BOTS_LOCAL_UPDATE_BOT: async (_event, botId, patch) => (await requireLocalBots()).updateBot(botId, patch),
 		BOTS_LOCAL_DELETE_BOT: async (_event, botId) => (await requireLocalBots()).deleteBot(botId),
+		BOTS_LOCAL_STOP_BOT: async (_event, botId) => {
+			if (typeof botId !== "string" || !botId.trim()) throw new Error("Bot id is required.");
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.stopBot !== "function") {
+				throw new Error("Local bot runtime does not support stopping bots.");
+			}
+			return runtime.stopBot(botId.trim());
+		},
+		BOTS_LOCAL_START_BOT: async (_event, botId) => {
+			if (typeof botId !== "string" || !botId.trim()) throw new Error("Bot id is required.");
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.startBot !== "function") {
+				throw new Error("Local bot runtime does not support starting bots.");
+			}
+			return runtime.startBot(botId.trim());
+		},
+		BOTS_LOCAL_CLONE_BOT: async (_event, botId, name) => {
+			if (typeof botId !== "string" || !botId.trim()) throw new Error("Bot id is required.");
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.cloneBot !== "function") {
+				throw new Error("Local bot runtime does not support cloning bots.");
+			}
+			return runtime.cloneBot(botId.trim(), typeof name === "string" && name.trim() ? name.trim() : undefined);
+		},
+		BOTS_LOCAL_STOP_ALL_BOTS: async () => {
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.stopAllBots !== "function") {
+				throw new Error("Local bot runtime does not support stopping all bots.");
+			}
+			return runtime.stopAllBots();
+		},
+		BOTS_LOCAL_BULK_RETIRE_BOTS: async (_event, botIds) => {
+			if (!Array.isArray(botIds)) throw new Error("botIds array is required.");
+			const cleanIds = botIds
+				.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+				.map(id => id.trim());
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.bulkRetireBots !== "function") {
+				throw new Error("Local bot runtime does not support bulk retiring bots.");
+			}
+			return runtime.bulkRetireBots(cleanIds);
+		},
 		BOTS_LOCAL_SEND_MESSAGE: async (_event, botId, content, attachments, clientMessageId, threadId) =>
 			(await requireLocalBots()).sendMessage(botId, content, attachments, clientMessageId, threadId),
 		BOTS_LOCAL_LOAD_MESSAGES: async (_event, botId, options) =>
 			(await requireLocalBots()).listMessages(botId, options?.limit, options?.beforeCreatedAt, options?.threadId),
+		BOTS_LOCAL_DELETE_MESSAGE: async (_event, botId, messageId, threadId) => {
+			if (typeof botId !== "string" || !botId.trim() || typeof messageId !== "string" || !messageId.trim()) {
+				return { ok: false, deleted: false };
+			}
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.deleteMessage !== "function") {
+				throw new Error("Local bot runtime does not support deleting messages.");
+			}
+			return runtime.deleteMessage(
+				botId.trim(),
+				messageId.trim(),
+				threadId === null || typeof threadId === "string" ? threadId : undefined,
+			);
+		},
 		BOTS_LOCAL_RESET_SESSION: async (_event, botId) => (await requireLocalBots()).resetSession(botId),
 		BOTS_LOCAL_COMPACT_CONTEXT: async (_event, botId, customInstructions) =>
 			(await requireLocalBots()).compactBotContext(botId, customInstructions),
@@ -1022,7 +1199,104 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			(await requireLocalBots()).readFileBytes(botId, relPath),
 		BOTS_LOCAL_WRITE_FILE: async (_event, botId, relPath, content) =>
 			(await requireLocalBots()).writeFile(botId, relPath, content),
+		BOTS_LOCAL_DELETE_FILE: async (_event, botId, relPath, options) => {
+			if (typeof botId !== "string" || !botId.trim() || typeof relPath !== "string" || !relPath.trim()) {
+				throw new Error("Bot id and file path are required.");
+			}
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.deleteFile !== "function") {
+				throw new Error("Local bot runtime does not support deleting workspace files.");
+			}
+			const safeOpts: BotDeleteFileOptions | undefined =
+				options && typeof options === "object" && !Array.isArray(options)
+					? { ...(typeof options.recursive === "boolean" ? { recursive: options.recursive } : {}) }
+					: undefined;
+			return runtime.deleteFile(botId.trim(), relPath, safeOpts);
+		},
+		BOTS_LOCAL_MKDIR: async (_event, botId, relPath) => {
+			if (typeof botId !== "string" || !botId.trim() || typeof relPath !== "string" || !relPath.trim()) {
+				throw new Error("Bot id and directory path are required.");
+			}
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.mkdir !== "function") {
+				throw new Error("Local bot runtime does not support creating directories.");
+			}
+			return runtime.mkdir(botId.trim(), relPath);
+		},
+		BOTS_LOCAL_RENAME_FILE: async (_event, botId, fromPath, toPath) => {
+			if (
+				typeof botId !== "string" ||
+				!botId.trim() ||
+				typeof fromPath !== "string" ||
+				!fromPath.trim() ||
+				typeof toPath !== "string" ||
+				!toPath.trim()
+			) {
+				throw new Error("Bot id, fromPath, and toPath are required.");
+			}
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.renameFile !== "function") {
+				throw new Error("Local bot runtime does not support renaming workspace files.");
+			}
+			return runtime.renameFile(botId.trim(), fromPath, toPath);
+		},
 		BOTS_LOCAL_RUN_TERMINAL: async (_event, botId, command) => (await requireLocalBots()).runTerminal(botId, command),
+		BOTS_LOCAL_TERMINAL_OPEN: async (_event, botId, options) => {
+			if (typeof botId !== "string" || !botId.trim()) throw new Error("Bot id is required.");
+			const cols =
+				typeof options?.cols === "number" && Number.isFinite(options.cols)
+					? Math.max(20, Math.min(500, Math.floor(options.cols)))
+					: 80;
+			const rows =
+				typeof options?.rows === "number" && Number.isFinite(options.rows)
+					? Math.max(5, Math.min(200, Math.floor(options.rows)))
+					: 24;
+			const shell = typeof options?.shell === "string" && options.shell.trim() ? options.shell.trim() : undefined;
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.openTerminal !== "function") {
+				throw new Error("Local bot runtime does not support interactive PTY terminals.");
+			}
+			return runtime.openTerminal(botId.trim(), { cols, rows, ...(shell ? { shell } : {}) });
+		},
+		BOTS_LOCAL_TERMINAL_WRITE: async (_event, sessionId, data) => {
+			if (typeof sessionId !== "string" || !sessionId.trim() || typeof data !== "string") {
+				return { ok: false };
+			}
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.writeTerminal !== "function") {
+				throw new Error("Local bot runtime does not support interactive PTY terminals.");
+			}
+			return runtime.writeTerminal(sessionId.trim(), data);
+		},
+		BOTS_LOCAL_TERMINAL_RESIZE: async (_event, sessionId, cols, rows) => {
+			if (
+				typeof sessionId !== "string" ||
+				!sessionId.trim() ||
+				typeof cols !== "number" ||
+				!Number.isFinite(cols) ||
+				typeof rows !== "number" ||
+				!Number.isFinite(rows)
+			) {
+				return { ok: false };
+			}
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.resizeTerminal !== "function") {
+				throw new Error("Local bot runtime does not support interactive PTY terminals.");
+			}
+			return runtime.resizeTerminal(
+				sessionId.trim(),
+				Math.max(20, Math.min(500, Math.floor(cols))),
+				Math.max(5, Math.min(200, Math.floor(rows))),
+			);
+		},
+		BOTS_LOCAL_TERMINAL_CLOSE: async (_event, sessionId) => {
+			if (typeof sessionId !== "string" || !sessionId.trim()) return { ok: false };
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.closeTerminal !== "function") {
+				throw new Error("Local bot runtime does not support interactive PTY terminals.");
+			}
+			return runtime.closeTerminal(sessionId.trim());
+		},
 		BOTS_LOCAL_CREATE_GROUP: async (_event, input) => (await requireLocalBots()).createGroup(input),
 		BOTS_LOCAL_UPDATE_GROUP: async (_event, groupId, patch) => (await requireLocalBots()).updateGroup(groupId, patch),
 		BOTS_LOCAL_TRANSFER_GROUP_OWNER: async (_event, groupId, ownerBotId, reason) =>
@@ -1030,10 +1304,56 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		BOTS_LOCAL_LIST_WAITS: async (_event, botId, includeClosed) =>
 			(await requireLocalBots()).listAgentWaits(botId, includeClosed),
 		BOTS_LOCAL_CLOSE_WAIT: async (_event, waitId, note) => (await requireLocalBots()).closeAgentWait(waitId, note),
+		BOTS_LOCAL_WAKE_AGENT_WAIT: async (_event, waitId, note) => {
+			if (typeof waitId !== "string" || !waitId.trim()) {
+				return { ok: false, error: "Wait id is required." };
+			}
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.wakeAgentWait !== "function") {
+				return { ok: false, error: "Local bot runtime does not support waking waits." };
+			}
+			return runtime.wakeAgentWait(waitId.trim(), typeof note === "string" ? note : undefined);
+		},
+		BOTS_LOCAL_EXTEND_AGENT_WAIT: async (_event, waitId, hours) => {
+			if (typeof waitId !== "string" || !waitId.trim()) {
+				throw new Error("Wait id is required.");
+			}
+			if (typeof hours !== "number" || !Number.isFinite(hours) || hours <= 0) {
+				throw new Error("Extend hours must be a positive number.");
+			}
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.extendAgentWait !== "function") {
+				throw new Error("Local bot runtime does not support extending waits.");
+			}
+			return runtime.extendAgentWait(waitId.trim(), hours);
+		},
 		BOTS_LOCAL_MCP_STATUS: async () => (await requireLocalBots()).getMcpStatus(),
 		BOTS_LOCAL_MCP_TOGGLE: async (_event, enabled, port) =>
 			(await requireLocalBots()).setMcpEnabled(Boolean(enabled), port),
 		BOTS_LOCAL_MCP_CREATE_GRANT: async (_event, input) => (await requireLocalBots()).createMcpGrant(input),
+		BOTS_LOCAL_MCP_UPDATE_GRANT: async (_event, grantId, patch) => {
+			if (typeof grantId !== "string" || !grantId.trim()) throw new Error("Grant id is required.");
+			if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+				throw new Error("MCP grant patch object is required.");
+			}
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.updateMcpGrant !== "function") {
+				throw new Error("Local bot runtime does not support updating MCP grants.");
+			}
+			return runtime.updateMcpGrant(grantId.trim(), patch);
+		},
+		BOTS_LOCAL_MCP_GRANT_LOGS: async (_event, grantId, limit) => {
+			if (typeof grantId !== "string" || !grantId.trim()) return [];
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.listMcpGrantLogs !== "function") {
+				return [];
+			}
+			const safeLimit =
+				typeof limit === "number" && Number.isFinite(limit) && limit > 0
+					? Math.min(500, Math.floor(limit))
+					: undefined;
+			return runtime.listMcpGrantLogs(grantId.trim(), safeLimit);
+		},
 		BOTS_LOCAL_MCP_REVOKE_GRANT: async (_event, grantId) => (await requireLocalBots()).revokeMcpGrant(grantId),
 		BOTS_LOCAL_MCP_DELETE_GRANT: async (_event, grantId) => (await requireLocalBots()).deleteMcpGrant(grantId),
 		BOTS_LOCAL_DELETE_GROUP: async (_event, groupId) => (await requireLocalBots()).deleteGroup(groupId),
@@ -1041,7 +1361,71 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			(await requireLocalBots()).sendGroupMessage(groupId, content, attachments, clientMessageId),
 		BOTS_LOCAL_LOAD_GROUP_MESSAGES: async (_event, groupId, options) =>
 			(await requireLocalBots()).listGroupMessages(groupId, options?.limit, options?.beforeCreatedAt),
+		BOTS_LOCAL_CLEAR_GROUP_MESSAGES: async (_event, groupId) => {
+			if (typeof groupId !== "string" || !groupId.trim()) throw new Error("Group id is required.");
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.clearGroupMessages !== "function") {
+				throw new Error("Local bot runtime does not support clearing group history.");
+			}
+			return runtime.clearGroupMessages(groupId.trim());
+		},
 		BOTS_LOCAL_LIST_GROUP_SESSIONS: async (_event, options) => (await requireLocalBots()).listGroupSessions(options),
+		BOTS_LOCAL_START_GROUP_SESSION: async (_event, groupId, input) => {
+			if (typeof groupId !== "string" || !groupId.trim()) throw new Error("Group id is required.");
+			if (!input || typeof input !== "object" || typeof input.topic !== "string" || !input.topic.trim()) {
+				throw new Error("Group session topic is required.");
+			}
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.startGroupSession !== "function") {
+				throw new Error("Local bot runtime does not support starting war-room sessions.");
+			}
+			return runtime.startGroupSession(groupId.trim(), {
+				topic: input.topic.trim(),
+				...(typeof input.openingMessage === "string" ? { openingMessage: input.openingMessage } : {}),
+				...(Array.isArray(input.participantIds)
+					? { participantIds: input.participantIds.filter((id): id is string => typeof id === "string") }
+					: {}),
+				...(typeof input.maxRounds === "number" && Number.isFinite(input.maxRounds)
+					? { maxRounds: Math.floor(input.maxRounds) }
+					: {}),
+			});
+		},
+		BOTS_LOCAL_PAUSE_GROUP_SESSION: async (_event, groupId, sessionId) => {
+			if (typeof groupId !== "string" || !groupId.trim() || typeof sessionId !== "string" || !sessionId.trim()) {
+				return null;
+			}
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.pauseGroupSession !== "function") {
+				throw new Error("Local bot runtime does not support pausing war-room sessions.");
+			}
+			return runtime.pauseGroupSession(groupId.trim(), sessionId.trim());
+		},
+		BOTS_LOCAL_RESUME_GROUP_SESSION: async (_event, groupId, sessionId, guidance) => {
+			if (typeof groupId !== "string" || !groupId.trim() || typeof sessionId !== "string" || !sessionId.trim()) {
+				return null;
+			}
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.resumeGroupSession !== "function") {
+				throw new Error("Local bot runtime does not support resuming war-room sessions.");
+			}
+			return runtime.resumeGroupSession(
+				groupId.trim(),
+				sessionId.trim(),
+				typeof guidance === "string" ? guidance : undefined,
+			);
+		},
+		BOTS_LOCAL_EXTEND_GROUP_SESSION: async (_event, groupId, sessionId, extraRounds) => {
+			if (typeof groupId !== "string" || !groupId.trim() || typeof sessionId !== "string" || !sessionId.trim()) {
+				return null;
+			}
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.extendGroupSession !== "function") {
+				throw new Error("Local bot runtime does not support extending war-room sessions.");
+			}
+			const safeExtra =
+				typeof extraRounds === "number" && Number.isFinite(extraRounds) ? Math.floor(extraRounds) : undefined;
+			return runtime.extendGroupSession(groupId.trim(), sessionId.trim(), safeExtra);
+		},
 		BOTS_LOCAL_CANCEL_GROUP_SESSION: async (_event, sessionId) =>
 			(await requireLocalBots()).cancelGroupSession(sessionId),
 		BOTS_LOCAL_ARCHIVE_GROUP: async (_event, groupId, archived) =>
@@ -1059,6 +1443,16 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		BOTS_LOCAL_WATCHES_LIST: async (_event, botId) => (await requireLocalBots()).listFileWatches(botId),
 		BOTS_LOCAL_WATCHES_CREATE: async (_event, input) => (await requireLocalBots()).createFileWatch(input),
 		BOTS_LOCAL_WATCHES_UPDATE: async (_event, id, patch) => (await requireLocalBots()).updateFileWatch(id, patch),
+		BOTS_LOCAL_WATCHES_TEST: async (_event, id) => {
+			if (typeof id !== "string" || !id.trim()) {
+				return { ok: false, watchId: "", error: "File watch id is required." };
+			}
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.testFileWatch !== "function") {
+				return { ok: false, watchId: id.trim(), error: "Local bot runtime does not support testing file watches." };
+			}
+			return runtime.testFileWatch(id.trim());
+		},
 		BOTS_LOCAL_WATCHES_DELETE: async (_event, id) => (await requireLocalBots()).deleteFileWatch(id),
 		BOTS_LOCAL_CONNECTORS_SEARCH: async (_event, query, options) =>
 			(await requireLocalBots()).searchConnectors(query, options),
@@ -1075,9 +1469,31 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			(await requireLocalBots()).answerDelegation(workRef, answer),
 		BOTS_LOCAL_CANCEL_DELEGATION: async (_event, workRef, reason) =>
 			(await requireLocalBots()).cancelDelegationByWorkRef(workRef, reason),
+		BOTS_LOCAL_RETRY_DELEGATION: async (_event, workRef) => {
+			if (typeof workRef !== "string" || !workRef.trim()) {
+				return { ok: false, workRef: "", previousWorkRef: "", error: "Delegation workRef is required." };
+			}
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.retryDelegation !== "function") {
+				return {
+					ok: false,
+					workRef: "",
+					previousWorkRef: workRef.trim(),
+					error: "Local bot runtime does not support retrying delegations.",
+				};
+			}
+			return runtime.retryDelegation(workRef.trim());
+		},
 		BOTS_LOCAL_SEARCH_MESSAGES: async (_event, query, limit) =>
 			(await requireLocalBots()).searchMessages(query, limit),
 		BOTS_LOCAL_EXPORT_MIGRATION: async (_event, options) => (await requireLocalBots()).exportMigrationBundle(options),
+		BOTS_LOCAL_IMPORT_MIGRATION: async (_event, bundle, options) => {
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.importMigrationBundle !== "function") {
+				throw new Error("Local bot runtime does not support importing migration bundles.");
+			}
+			return runtime.importMigrationBundle(bundle, options);
+		},
 		BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED: async () => await buildLocalModelAuthSeed(agentDir()),
 		BOTS_LOCAL_REFRESH_MODELS: async () => {
 			const liveLocalBots = deps.getLocalBots?.() ?? resolvedLocalBots;
@@ -1086,6 +1502,13 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		},
 		BOTS_LOCAL_LIST_BRIEFINGS: async (_event, options) => (await requireLocalBots()).listBriefings(options),
 		BOTS_LOCAL_MARK_BRIEFING_READ: async (_event, id) => (await requireLocalBots()).markBriefingRead(id),
+		BOTS_LOCAL_MARK_ALL_BRIEFINGS_READ: async (_event, botId) => {
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.markAllBriefingsRead !== "function") {
+				throw new Error("Local bot runtime does not support marking all briefings read.");
+			}
+			return runtime.markAllBriefingsRead(typeof botId === "string" && botId.trim() ? botId.trim() : undefined);
+		},
 		BOTS_LOCAL_RATE_BRIEFING: async (_event, id, rating) => (await requireLocalBots()).rateBriefing(id, rating),
 		BOTS_LOCAL_RECORD_BRIEFING_SIGNAL: async (_event, id, signal) => {
 			if (typeof id !== "string" || !id.trim()) return null;
@@ -1100,6 +1523,16 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		BOTS_LOCAL_MERGE_SPECULATIVE_BRANCH: async (_event, id) => (await requireLocalBots()).mergeSpeculativeBranch(id),
 		BOTS_LOCAL_DISCARD_SPECULATIVE_BRANCH: async (_event, id) =>
 			(await requireLocalBots()).discardSpeculativeBranch(id),
+		BOTS_LOCAL_BRIEFING_SPECULATIVE_DIFF: async (_event, briefingId) => {
+			if (typeof briefingId !== "string" || !briefingId.trim()) {
+				throw new Error("Briefing id is required.");
+			}
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.getSpeculativeDiff !== "function") {
+				throw new Error("Local bot runtime does not support speculative diff inspection.");
+			}
+			return runtime.getSpeculativeDiff(briefingId.trim());
+		},
 		BOTS_LOCAL_LIST_OPEN_LOOPS: async (_event, options) => (await requireLocalBots()).listOpenLoops(options),
 		BOTS_LOCAL_CREATE_OPEN_LOOP: async (_event, input) => (await requireLocalBots()).createOpenLoop(input),
 		BOTS_LOCAL_UPDATE_OPEN_LOOP: async (_event, id, patch) => (await requireLocalBots()).updateOpenLoop(id, patch),
@@ -1186,11 +1619,155 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 					: undefined;
 			return (await requireLocalBots()).setVaultSecret(keyName.trim(), value, safeMeta);
 		},
+		BOTS_LOCAL_VAULT_UPDATE_META: async (_event, keyName, meta) => {
+			if (typeof keyName !== "string" || !keyName.trim()) {
+				throw new Error("Secret key name is required.");
+			}
+			if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
+				throw new Error("Vault metadata patch is required.");
+			}
+			const safeKind: BotVaultSecretKind | undefined =
+				meta.kind === "api_key" || meta.kind === "login" || meta.kind === "totp" || meta.kind === "env"
+					? meta.kind
+					: undefined;
+			const resolvedLabel =
+				typeof meta.label === "string"
+					? meta.label
+					: typeof meta.description === "string"
+						? meta.description
+						: undefined;
+			const safeMeta: BotVaultSecretMetaPatch = {
+				...(resolvedLabel !== undefined ? { label: resolvedLabel, description: resolvedLabel } : {}),
+				...(typeof meta.scope === "string" ? { scope: meta.scope } : {}),
+				...(safeKind ? { kind: safeKind } : {}),
+				...(meta.username === null || typeof meta.username === "string" ? { username: meta.username } : {}),
+				...(Array.isArray(meta.allowedOrigins)
+					? { allowedOrigins: meta.allowedOrigins.filter((item): item is string => typeof item === "string") }
+					: {}),
+				...(meta.totpSecret === null || typeof meta.totpSecret === "string" ? { totpSecret: meta.totpSecret } : {}),
+			};
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.updateSecretMeta !== "function") {
+				throw new Error("Local bot runtime does not support updating vault secret metadata.");
+			}
+			return runtime.updateSecretMeta(keyName.trim(), safeMeta);
+		},
 		BOTS_LOCAL_DELETE_VAULT_SECRET: async (_event, keyName) => {
 			if (typeof keyName !== "string" || !keyName.trim()) {
 				return { ok: false, error: "Secret key name is required." };
 			}
 			return (await requireLocalBots()).deleteVaultSecret(keyName.trim());
+		},
+		BOTS_LOCAL_GET_VAULT_PROVIDERS: async () => {
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.getExternalVaultProviders !== "function") {
+				return [];
+			}
+			return runtime.getExternalVaultProviders();
+		},
+		BOTS_LOCAL_SET_VAULT_PROVIDER: async (_event, id, config) => {
+			if (id !== "1password" && id !== "bitwarden") {
+				throw new Error(`Unsupported external vault provider: "${String(id)}".`);
+			}
+			if (!config || typeof config !== "object" || Array.isArray(config)) {
+				throw new Error("External vault provider config object is required.");
+			}
+			const safeConfig: BotExternalVaultProviderConfig = {
+				enabled: Boolean(config.enabled),
+				...(config.binaryPath === null || typeof config.binaryPath === "string"
+					? { binaryPath: config.binaryPath }
+					: {}),
+				...(config.vault === null || typeof config.vault === "string" ? { vault: config.vault } : {}),
+				...(config.sessionToken === null || typeof config.sessionToken === "string"
+					? { sessionToken: config.sessionToken }
+					: {}),
+				...(config.serviceAccountToken === null || typeof config.serviceAccountToken === "string"
+					? { serviceAccountToken: config.serviceAccountToken }
+					: {}),
+				...(typeof config.timeoutMs === "number" && Number.isFinite(config.timeoutMs) && config.timeoutMs > 0
+					? { timeoutMs: Math.max(500, Math.min(30_000, Math.floor(config.timeoutMs))) }
+					: {}),
+			};
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.setExternalVaultProvider !== "function") {
+				throw new Error("Local bot runtime does not support external vault providers.");
+			}
+			return runtime.setExternalVaultProvider(id, safeConfig);
+		},
+		BOTS_LOCAL_RUN_DOCTOR: async () => {
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.runDoctor !== "function") {
+				throw new Error("Local bot runtime does not support Health Doctor diagnostics.");
+			}
+			return runtime.runDoctor();
+		},
+		BOTS_LOCAL_DOCTOR_HEAL: async (_event, action) => {
+			if (
+				action !== "wal_checkpoint" &&
+				action !== "prune_old_data" &&
+				action !== "sweep_orphan_files" &&
+				action !== "clear_stale_locks"
+			) {
+				return {
+					ok: false,
+					action,
+					message: `Unsupported doctor heal action: "${String(action)}".`,
+					error: "invalid_action",
+				};
+			}
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.runDoctorHeal !== "function") {
+				return {
+					ok: false,
+					action,
+					message: "Local bot runtime does not support Health Doctor self-heal.",
+					error: "unsupported",
+				};
+			}
+			return runtime.runDoctorHeal(action);
+		},
+		BOTS_LOCAL_MANAGE_EXTENSION: async (_event, slug, action, options) => {
+			if (typeof slug !== "string" || !slug.trim()) {
+				return { ok: false, error: "Extension slug is required." };
+			}
+			if (action !== "enable" && action !== "disable" && action !== "rollback" && action !== "remove") {
+				return { ok: false, error: `Unsupported extension action: "${String(action)}".` };
+			}
+			const safeOptions =
+				options && typeof options === "object" && !Array.isArray(options)
+					? {
+							...(options.kind === "extension" || options.kind === "mcp" ? { kind: options.kind } : {}),
+						}
+					: undefined;
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.manageSelfExtension !== "function") {
+				return { ok: false, error: "Local bot runtime does not support managing extensions." };
+			}
+			return runtime.manageSelfExtension(slug.trim(), action, safeOptions);
+		},
+		BOTS_LOCAL_MANAGE_LAB_SERVICE: async (_event, name, action, options) => {
+			if (typeof name !== "string" || !name.trim()) {
+				return { ok: false, error: "Lab service name is required." };
+			}
+			if (action !== "stop" && action !== "restart" && action !== "logs") {
+				return { ok: false, error: `Unsupported lab service action: "${String(action)}".` };
+			}
+			const safeOptions: BotManageLabServiceOptions | undefined =
+				options && typeof options === "object" && !Array.isArray(options)
+					? {
+							...(typeof options.botId === "string" && options.botId.trim()
+								? { botId: options.botId.trim() }
+								: {}),
+							...(typeof options.lines === "number" && Number.isFinite(options.lines) && options.lines > 0
+								? { lines: Math.floor(options.lines) }
+								: {}),
+						}
+					: undefined;
+			const runtime: Wave2LocalBotRuntime = await requireLocalBots();
+			if (typeof runtime.manageBotLabService !== "function") {
+				return { ok: false, error: "Local bot runtime does not support managing BotLab services." };
+			}
+			return runtime.manageBotLabService(name.trim(), action, safeOptions);
 		},
 		BOTS_LOCAL_LIST_BRAIN_FILES: async () => (await requireLocalBots()).listBrainFiles(),
 		BOTS_LOCAL_READ_BRAIN_FILE: async (_event, relPath) => (await requireLocalBots()).readBrainFile(relPath),
@@ -1217,6 +1794,13 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		BOTS_LOCAL_SYNC_COMPANION_NOW: async () => (await requireLocalBots()).syncCompanionNow(),
 		BOTS_LOCAL_TRIGGER_BACKGROUND_TRACK: async (_event, botId, track) =>
 			(await requireLocalBots()).triggerBackgroundTrack(botId, track),
+		BOTS_CONSUME_PENDING_OPEN_TARGET: () => {
+			const fromDeps = deps.consumePendingOpenTarget?.() ?? null;
+			if (fromDeps) return fromDeps;
+			const local = fallbackPendingBotOpenTarget;
+			fallbackPendingBotOpenTarget = null;
+			return local;
+		},
 
 		// Docker & Remote Deployment
 		BOTS_DOCKER_STATUS: async () => {
@@ -1359,12 +1943,36 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		bindBotHandler("BOTS_LOCAL_DELETE_BOT", IPC_COMMANDS.BOTS_LOCAL_DELETE_BOT),
 	);
 	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_STOP_BOT,
+		bindBotHandler("BOTS_LOCAL_STOP_BOT", IPC_COMMANDS.BOTS_LOCAL_STOP_BOT),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_START_BOT,
+		bindBotHandler("BOTS_LOCAL_START_BOT", IPC_COMMANDS.BOTS_LOCAL_START_BOT),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_CLONE_BOT,
+		bindBotHandler("BOTS_LOCAL_CLONE_BOT", IPC_COMMANDS.BOTS_LOCAL_CLONE_BOT),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_STOP_ALL_BOTS,
+		bindBotHandler("BOTS_LOCAL_STOP_ALL_BOTS", IPC_COMMANDS.BOTS_LOCAL_STOP_ALL_BOTS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_BULK_RETIRE_BOTS,
+		bindBotHandler("BOTS_LOCAL_BULK_RETIRE_BOTS", IPC_COMMANDS.BOTS_LOCAL_BULK_RETIRE_BOTS),
+	);
+	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_SEND_MESSAGE,
 		bindBotHandler("BOTS_LOCAL_SEND_MESSAGE", IPC_COMMANDS.BOTS_LOCAL_SEND_MESSAGE),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_LOAD_MESSAGES,
 		bindBotHandler("BOTS_LOCAL_LOAD_MESSAGES", IPC_COMMANDS.BOTS_LOCAL_LOAD_MESSAGES),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_DELETE_MESSAGE,
+		bindBotHandler("BOTS_LOCAL_DELETE_MESSAGE", IPC_COMMANDS.BOTS_LOCAL_DELETE_MESSAGE),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_RESET_SESSION,
@@ -1479,8 +2087,33 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		bindBotHandler("BOTS_LOCAL_WRITE_FILE", IPC_COMMANDS.BOTS_LOCAL_WRITE_FILE),
 	);
 	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_DELETE_FILE,
+		bindBotHandler("BOTS_LOCAL_DELETE_FILE", IPC_COMMANDS.BOTS_LOCAL_DELETE_FILE),
+	);
+	ipcMain.handle(IPC_COMMANDS.BOTS_LOCAL_MKDIR, bindBotHandler("BOTS_LOCAL_MKDIR", IPC_COMMANDS.BOTS_LOCAL_MKDIR));
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_RENAME_FILE,
+		bindBotHandler("BOTS_LOCAL_RENAME_FILE", IPC_COMMANDS.BOTS_LOCAL_RENAME_FILE),
+	);
+	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_RUN_TERMINAL,
 		bindBotHandler("BOTS_LOCAL_RUN_TERMINAL", IPC_COMMANDS.BOTS_LOCAL_RUN_TERMINAL),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_TERMINAL_OPEN,
+		bindBotHandler("BOTS_LOCAL_TERMINAL_OPEN", IPC_COMMANDS.BOTS_LOCAL_TERMINAL_OPEN),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_TERMINAL_WRITE,
+		bindBotHandler("BOTS_LOCAL_TERMINAL_WRITE", IPC_COMMANDS.BOTS_LOCAL_TERMINAL_WRITE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_TERMINAL_RESIZE,
+		bindBotHandler("BOTS_LOCAL_TERMINAL_RESIZE", IPC_COMMANDS.BOTS_LOCAL_TERMINAL_RESIZE),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_TERMINAL_CLOSE,
+		bindBotHandler("BOTS_LOCAL_TERMINAL_CLOSE", IPC_COMMANDS.BOTS_LOCAL_TERMINAL_CLOSE),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_CREATE_GROUP,
@@ -1503,6 +2136,14 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		bindBotHandler("BOTS_LOCAL_CLOSE_WAIT", IPC_COMMANDS.BOTS_LOCAL_CLOSE_WAIT),
 	);
 	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_WAKE_AGENT_WAIT,
+		bindBotHandler("BOTS_LOCAL_WAKE_AGENT_WAIT", IPC_COMMANDS.BOTS_LOCAL_WAKE_AGENT_WAIT),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_EXTEND_AGENT_WAIT,
+		bindBotHandler("BOTS_LOCAL_EXTEND_AGENT_WAIT", IPC_COMMANDS.BOTS_LOCAL_EXTEND_AGENT_WAIT),
+	);
+	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_MCP_STATUS,
 		bindBotHandler("BOTS_LOCAL_MCP_STATUS", IPC_COMMANDS.BOTS_LOCAL_MCP_STATUS),
 	);
@@ -1513,6 +2154,14 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_MCP_CREATE_GRANT,
 		bindBotHandler("BOTS_LOCAL_MCP_CREATE_GRANT", IPC_COMMANDS.BOTS_LOCAL_MCP_CREATE_GRANT),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_MCP_UPDATE_GRANT,
+		bindBotHandler("BOTS_LOCAL_MCP_UPDATE_GRANT", IPC_COMMANDS.BOTS_LOCAL_MCP_UPDATE_GRANT),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_MCP_GRANT_LOGS,
+		bindBotHandler("BOTS_LOCAL_MCP_GRANT_LOGS", IPC_COMMANDS.BOTS_LOCAL_MCP_GRANT_LOGS),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_MCP_REVOKE_GRANT,
@@ -1535,8 +2184,28 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		bindBotHandler("BOTS_LOCAL_LOAD_GROUP_MESSAGES", IPC_COMMANDS.BOTS_LOCAL_LOAD_GROUP_MESSAGES),
 	);
 	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_CLEAR_GROUP_MESSAGES,
+		bindBotHandler("BOTS_LOCAL_CLEAR_GROUP_MESSAGES", IPC_COMMANDS.BOTS_LOCAL_CLEAR_GROUP_MESSAGES),
+	);
+	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_LIST_GROUP_SESSIONS,
 		bindBotHandler("BOTS_LOCAL_LIST_GROUP_SESSIONS", IPC_COMMANDS.BOTS_LOCAL_LIST_GROUP_SESSIONS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_START_GROUP_SESSION,
+		bindBotHandler("BOTS_LOCAL_START_GROUP_SESSION", IPC_COMMANDS.BOTS_LOCAL_START_GROUP_SESSION),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_PAUSE_GROUP_SESSION,
+		bindBotHandler("BOTS_LOCAL_PAUSE_GROUP_SESSION", IPC_COMMANDS.BOTS_LOCAL_PAUSE_GROUP_SESSION),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_RESUME_GROUP_SESSION,
+		bindBotHandler("BOTS_LOCAL_RESUME_GROUP_SESSION", IPC_COMMANDS.BOTS_LOCAL_RESUME_GROUP_SESSION),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_EXTEND_GROUP_SESSION,
+		bindBotHandler("BOTS_LOCAL_EXTEND_GROUP_SESSION", IPC_COMMANDS.BOTS_LOCAL_EXTEND_GROUP_SESSION),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_CANCEL_GROUP_SESSION,
@@ -1591,6 +2260,10 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		bindBotHandler("BOTS_LOCAL_WATCHES_UPDATE", IPC_COMMANDS.BOTS_LOCAL_WATCHES_UPDATE),
 	);
 	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_WATCHES_TEST,
+		bindBotHandler("BOTS_LOCAL_WATCHES_TEST", IPC_COMMANDS.BOTS_LOCAL_WATCHES_TEST),
+	);
+	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_WATCHES_DELETE,
 		bindBotHandler("BOTS_LOCAL_WATCHES_DELETE", IPC_COMMANDS.BOTS_LOCAL_WATCHES_DELETE),
 	);
@@ -1627,12 +2300,20 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		bindBotHandler("BOTS_LOCAL_CANCEL_DELEGATION", IPC_COMMANDS.BOTS_LOCAL_CANCEL_DELEGATION),
 	);
 	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_RETRY_DELEGATION,
+		bindBotHandler("BOTS_LOCAL_RETRY_DELEGATION", IPC_COMMANDS.BOTS_LOCAL_RETRY_DELEGATION),
+	);
+	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES,
 		bindBotHandler("BOTS_LOCAL_SEARCH_MESSAGES", IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_EXPORT_MIGRATION,
 		bindBotHandler("BOTS_LOCAL_EXPORT_MIGRATION", IPC_COMMANDS.BOTS_LOCAL_EXPORT_MIGRATION),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_IMPORT_MIGRATION,
+		bindBotHandler("BOTS_LOCAL_IMPORT_MIGRATION", IPC_COMMANDS.BOTS_LOCAL_IMPORT_MIGRATION),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED,
@@ -1649,6 +2330,10 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_MARK_BRIEFING_READ,
 		bindBotHandler("BOTS_LOCAL_MARK_BRIEFING_READ", IPC_COMMANDS.BOTS_LOCAL_MARK_BRIEFING_READ),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_MARK_ALL_BRIEFINGS_READ,
+		bindBotHandler("BOTS_LOCAL_MARK_ALL_BRIEFINGS_READ", IPC_COMMANDS.BOTS_LOCAL_MARK_ALL_BRIEFINGS_READ),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_RATE_BRIEFING,
@@ -1673,6 +2358,10 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_DISCARD_SPECULATIVE_BRANCH,
 		bindBotHandler("BOTS_LOCAL_DISCARD_SPECULATIVE_BRANCH", IPC_COMMANDS.BOTS_LOCAL_DISCARD_SPECULATIVE_BRANCH),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_BRIEFING_SPECULATIVE_DIFF,
+		bindBotHandler("BOTS_LOCAL_BRIEFING_SPECULATIVE_DIFF", IPC_COMMANDS.BOTS_LOCAL_BRIEFING_SPECULATIVE_DIFF),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_LIST_OPEN_LOOPS,
@@ -1719,8 +2408,36 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		bindBotHandler("BOTS_LOCAL_SET_VAULT_SECRET", IPC_COMMANDS.BOTS_LOCAL_SET_VAULT_SECRET),
 	);
 	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_VAULT_UPDATE_META,
+		bindBotHandler("BOTS_LOCAL_VAULT_UPDATE_META", IPC_COMMANDS.BOTS_LOCAL_VAULT_UPDATE_META),
+	);
+	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_DELETE_VAULT_SECRET,
 		bindBotHandler("BOTS_LOCAL_DELETE_VAULT_SECRET", IPC_COMMANDS.BOTS_LOCAL_DELETE_VAULT_SECRET),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_GET_VAULT_PROVIDERS,
+		bindBotHandler("BOTS_LOCAL_GET_VAULT_PROVIDERS", IPC_COMMANDS.BOTS_LOCAL_GET_VAULT_PROVIDERS),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_SET_VAULT_PROVIDER,
+		bindBotHandler("BOTS_LOCAL_SET_VAULT_PROVIDER", IPC_COMMANDS.BOTS_LOCAL_SET_VAULT_PROVIDER),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_RUN_DOCTOR,
+		bindBotHandler("BOTS_LOCAL_RUN_DOCTOR", IPC_COMMANDS.BOTS_LOCAL_RUN_DOCTOR),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_DOCTOR_HEAL,
+		bindBotHandler("BOTS_LOCAL_DOCTOR_HEAL", IPC_COMMANDS.BOTS_LOCAL_DOCTOR_HEAL),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_MANAGE_EXTENSION,
+		bindBotHandler("BOTS_LOCAL_MANAGE_EXTENSION", IPC_COMMANDS.BOTS_LOCAL_MANAGE_EXTENSION),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_LOCAL_MANAGE_LAB_SERVICE,
+		bindBotHandler("BOTS_LOCAL_MANAGE_LAB_SERVICE", IPC_COMMANDS.BOTS_LOCAL_MANAGE_LAB_SERVICE),
 	);
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_LIST_BRAIN_FILES,
@@ -1793,6 +2510,10 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	ipcMain.handle(
 		IPC_COMMANDS.BOTS_LOCAL_TRIGGER_BACKGROUND_TRACK,
 		bindBotHandler("BOTS_LOCAL_TRIGGER_BACKGROUND_TRACK", IPC_COMMANDS.BOTS_LOCAL_TRIGGER_BACKGROUND_TRACK),
+	);
+	ipcMain.handle(
+		IPC_COMMANDS.BOTS_CONSUME_PENDING_OPEN_TARGET,
+		bindBotHandler("BOTS_CONSUME_PENDING_OPEN_TARGET", IPC_COMMANDS.BOTS_CONSUME_PENDING_OPEN_TARGET),
 	);
 
 	// Docker & Remote Deployment
@@ -3047,7 +3768,40 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 				body: typeof payload.body === "string" ? payload.body : "",
 			});
 			notification.on("click", () => {
-				const targetWin =
+				const rawRoute = payload.route;
+				let targetRoute: BotOpenTarget | null = null;
+				if (
+					rawRoute &&
+					(rawRoute.kind === "bot" || rawRoute.kind === "group") &&
+					typeof rawRoute.id === "string" &&
+					rawRoute.id.trim()
+				) {
+					const drawer =
+						rawRoute.drawer === "inbox" || rawRoute.drawer === "briefings" || rawRoute.drawer === "brain"
+							? rawRoute.drawer
+							: undefined;
+					const hostMode =
+						rawRoute.hostMode === "local" ||
+						rawRoute.hostMode === "local-docker" ||
+						rawRoute.hostMode === "remote"
+							? rawRoute.hostMode
+							: undefined;
+					const hostId =
+						rawRoute.hostId === null
+							? null
+							: typeof rawRoute.hostId === "string" && rawRoute.hostId.trim()
+								? rawRoute.hostId.trim()
+								: undefined;
+					targetRoute = {
+						kind: rawRoute.kind,
+						id: rawRoute.id.trim(),
+						...(drawer ? { drawer } : {}),
+						...(hostMode ? { hostMode } : {}),
+						...(hostId !== undefined ? { hostId } : {}),
+					};
+				}
+
+				let targetWin =
 					(senderWin &&
 					!senderWin.isDestroyed() &&
 					!isQuickLauncherWindow(senderWin) &&
@@ -3060,28 +3814,22 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 							!win.isDestroyed() && !isQuickLauncherWindow(win) && !isScreenAskWindow(win) && win.isFocusable(),
 					) ??
 					null;
+				const freshlySpawned = !targetWin || targetWin.isDestroyed();
+				if (freshlySpawned) {
+					targetWin = deps.spawnWindow();
+				}
 				if (!targetWin || targetWin.isDestroyed()) return;
 				if (targetWin.isMinimized()) targetWin.restore();
 				targetWin.show();
 				targetWin.focus();
-				if (
-					!targetWin.webContents.isDestroyed() &&
-					payload.route &&
-					(payload.route.kind === "bot" || payload.route.kind === "group") &&
-					typeof payload.route.id === "string" &&
-					payload.route.id
-				) {
-					const drawer =
-						payload.route.drawer === "inbox" ||
-						payload.route.drawer === "briefings" ||
-						payload.route.drawer === "brain"
-							? payload.route.drawer
-							: undefined;
-					const targetRoute: BotOpenTarget = {
-						kind: payload.route.kind,
-						id: payload.route.id,
-						...(drawer ? { drawer } : {}),
-					};
+				if (!targetRoute || targetWin.webContents.isDestroyed()) return;
+				if (freshlySpawned || targetWin.webContents.isLoading()) {
+					if (deps.queuePendingBotOpenTarget) {
+						deps.queuePendingBotOpenTarget(targetRoute);
+					} else {
+						fallbackPendingBotOpenTarget = targetRoute;
+					}
+				} else {
 					targetWin.webContents.send(IPC_EVENTS.BOT_OPEN_TARGET, targetRoute);
 				}
 			});

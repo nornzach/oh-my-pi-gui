@@ -43,7 +43,7 @@ const TRACK_DEFAULT_NAMES: Record<BotAutonomyTrackId, string> = {
 	weekly_evolution: "T4 Weekly Evolution",
 };
 
-const CIRCUIT_BREAKER_THRESHOLD = 3;
+export const CIRCUIT_BREAKER_THRESHOLD = 5;
 const MAX_RECENT_CALLS = 100;
 const MAX_OPEN_LOOPS_PREVIEW = 12;
 const MAX_THOUGHTS_PREVIEW = 12;
@@ -338,6 +338,8 @@ function buildTrackRunSummary(run: BotRun): BotAutonomyTrackRunSummary {
 		model: run.model ?? null,
 		inputTokens: run.inputTokens ?? 0,
 		outputTokens: run.outputTokens ?? 0,
+		cacheReadTokens: run.cacheReadTokens ?? 0,
+		cacheWriteTokens: run.cacheWriteTokens ?? 0,
 		costUsd: run.costUsd ?? 0,
 		turns: run.turns ?? 0,
 	};
@@ -400,18 +402,21 @@ export function buildAutonomySnapshot(input: BuildAutonomySnapshotInput): BotAut
 
 	// Build 4 Subconscious Tracks status
 	const tracks: BotAutonomyTrackStatus[] = AUTONOMY_TRACK_ORDER.map(track => {
-		const matchingRoutines = input.routines.filter(r => r.track === track);
-		const routine =
-			(filterBotId ? matchingRoutines.find(r => r.botId === filterBotId) : undefined) ??
-			(fallbackChief ? matchingRoutines.find(r => r.botId === fallbackChief.id) : undefined) ??
-			matchingRoutines[0] ??
-			null;
+		const matchingRoutines = input.routines.filter(
+			r => r.track === track && (!filterBotId || r.botId === filterBotId),
+		);
+		const routine = filterBotId
+			? (matchingRoutines[0] ?? null)
+			: ((fallbackChief ? matchingRoutines.find(r => r.botId === fallbackChief.id) : undefined) ??
+				matchingRoutines[0] ??
+				null);
 
 		const routineIdsForTrack = new Set(matchingRoutines.map(r => r.id));
 		if (routine) routineIdsForTrack.add(routine.id);
 
 		const trackRuns = input.runs
 			.filter(run => {
+				if (filterBotId && run.botId !== filterBotId) return false;
 				if (run.routineId && routineIdsForTrack.has(run.routineId)) return true;
 				if (run.routineId === `track:${track}`) return true;
 				if (trackByAuditRunId.get(run.id) === track) return true;
@@ -421,7 +426,9 @@ export function buildAutonomySnapshot(input: BuildAutonomySnapshotInput): BotAut
 
 		const activeRun = trackRuns.find(r => r.state === "running" || r.state === "queued") ?? null;
 		const lastRun = trackRuns[0] ?? null;
-		const resolvedBotId = routine?.botId ?? lastRun?.botId ?? fallbackChief?.id ?? null;
+		const resolvedBotId = filterBotId
+			? (routine?.botId ?? lastRun?.botId ?? filterBotId)
+			: (routine?.botId ?? lastRun?.botId ?? fallbackChief?.id ?? null);
 		const consecutiveFailures = routine?.consecutiveFailures ?? 0;
 
 		const explicitSteps = lastRun ? input.trackRunStepsByRunId?.[lastRun.id] : undefined;
@@ -437,7 +444,7 @@ export function buildAutonomySnapshot(input: BuildAutonomySnapshotInput): BotAut
 			botId: resolvedBotId,
 			botName: resolvedBotId ? (botNames.get(resolvedBotId) ?? null) : null,
 			name: routine?.name || TRACK_DEFAULT_NAMES[track],
-			enabled: routine ? routine.enabled : settings.enabled,
+			enabled: routine ? routine.enabled : filterBotId ? false : settings.enabled,
 			running: activeRun !== null,
 			activeRunId: activeRun?.id ?? null,
 			nextRunAt: routine?.nextRunAt ?? null,
@@ -503,7 +510,8 @@ export function buildAutonomySnapshot(input: BuildAutonomySnapshotInput): BotAut
 		const startedAt = run.startedAt ?? run.createdAt;
 		const endedAt = run.endedAt ?? null;
 		const durationMs = endedAt !== null && endedAt >= startedAt ? endedAt - startedAt : null;
-		const totalTokens = (run.inputTokens ?? 0) + (run.outputTokens ?? 0);
+		const totalTokens =
+			(run.inputTokens ?? 0) + (run.outputTokens ?? 0) + (run.cacheReadTokens ?? 0) + (run.cacheWriteTokens ?? 0);
 		const trackLabel =
 			routine?.track && routine.track !== "custom"
 				? routine.track

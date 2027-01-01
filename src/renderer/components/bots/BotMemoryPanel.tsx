@@ -1,6 +1,12 @@
-import { Brain, Check, Pencil, Pin, Plus, Search, Trash2, X } from "lucide-react";
-import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
-import type { BotMemoryItem, BotMemoryKind, BotMemoryScope } from "../../../shared/bot-protocol";
+import { Brain, Check, GitCommitHorizontal, History, Link2, Pencil, Pin, Plus, Search, Trash2, X } from "lucide-react";
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+	BotMemoryItem,
+	BotMemoryKind,
+	BotMemoryScope,
+	BotMemorySourceKind,
+	BotMemoryTrustLevel,
+} from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
@@ -16,6 +22,23 @@ export interface BotMemoryPanelProps {
 
 const KINDS: readonly BotMemoryKind[] = ["fact", "preference", "procedure", "decision", "note"];
 
+function formatMemorySourceLabel(sourceKind: BotMemorySourceKind): string {
+	switch (sourceKind) {
+		case "local_git":
+			return "git";
+		case "sleep_compute":
+			return "sleep";
+		default:
+			return sourceKind;
+	}
+}
+
+function formatTrustTone(trustLevel: BotMemoryTrustLevel): string {
+	if (trustLevel === "trusted_user") return "bg-(--omp-success-dim) text-(--omp-success)";
+	if (trustLevel === "untrusted_external") return "bg-(--omp-warning-dim) text-(--omp-warning)";
+	return "bg-(--omp-selected-bg) text-(--omp-text-secondary)";
+}
+
 export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 	const t = useT();
 	const workspaceActive = useBotWorkspaceActive();
@@ -29,6 +52,10 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 
 	const defaultScope: BotMemoryScope = botId ? "bot" : groupId ? "group" : "team";
 	const [scope, setScope] = useState<BotMemoryScope>(defaultScope);
+	const [kindFilter, setKindFilter] = useState<"all" | BotMemoryKind>("all");
+	const [includeInvalidated, setIncludeInvalidated] = useState(false);
+	const [highlightedId, setHighlightedId] = useState<string | null>(null);
+	const [pendingFocusId, setPendingFocusId] = useState<string | null>(null);
 	const [query, setQuery] = useState("");
 	const [items, setItems] = useState<BotMemoryItem[]>([]);
 	const [loading, setLoading] = useState(true);
@@ -39,6 +66,7 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 	const savingRef = useRef(false);
 	const deletingRef = useRef(false);
 	const busyItemIdsRef = useRef<Set<string>>(new Set());
+	const itemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
 	// New memory composer
 	const [draftContent, setDraftContent] = useState("");
@@ -83,7 +111,7 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 	}, [scopeKey]);
 
 	const memoryRev = useBotHostStore(
-		s => (scopeId ? s.memoryRevByScope[`${scope}:${scopeId}`] : undefined) ?? s.memoryRevByScope["*"] ?? 0,
+		s => (scopeId ? (s.memoryRevByScope[`${scope}:${scopeId}`] ?? 0) : 0) + (s.memoryRevByScope["*"] ?? 0),
 	);
 	const canQuery = hostMode === "local" || connected || connectionState === "connected";
 
@@ -100,6 +128,8 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 			const next = await listMemories({
 				scope,
 				scopeId,
+				...(kindFilter !== "all" ? { kind: kindFilter } : {}),
+				...(includeInvalidated ? { includeInvalidated: true } : {}),
 				...(query.trim() ? { query: query.trim() } : {}),
 				limit: 100,
 			});
@@ -111,7 +141,51 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 		} finally {
 			if (mountedRef.current && reqId === requestIdRef.current) setLoading(false);
 		}
-	}, [canQuery, listMemories, query, scope, scopeId]);
+	}, [canQuery, includeInvalidated, kindFilter, listMemories, query, scope, scopeId]);
+
+	const visibleItems = useMemo(
+		() => (kindFilter === "all" ? items : items.filter(item => item.kind === kindFilter)),
+		[items, kindFilter],
+	);
+	const itemsById = useMemo(() => new Map(items.map(item => [item.id, item])), [items]);
+
+	useEffect(() => {
+		if (!highlightedId) return;
+		const timer = window.setTimeout(() => setHighlightedId(null), 2400);
+		return () => window.clearTimeout(timer);
+	}, [highlightedId]);
+
+	useEffect(() => {
+		if (!pendingFocusId || !visibleItems.some(item => item.id === pendingFocusId)) return;
+		const node = itemRefs.current.get(pendingFocusId);
+		if (node) {
+			node.scrollIntoView?.({ block: "center", behavior: "smooth" });
+			setHighlightedId(pendingFocusId);
+			setPendingFocusId(null);
+		}
+	}, [pendingFocusId, visibleItems]);
+
+	const handleNavigateMemoryRef = useCallback(
+		(targetId: string, enableHistory = false) => {
+			if (enableHistory && !includeInvalidated) {
+				setIncludeInvalidated(true);
+			}
+			if (kindFilter !== "all") {
+				const matched = itemsById.get(targetId);
+				if (!matched || matched.kind !== kindFilter) {
+					setKindFilter("all");
+				}
+			}
+			const existingNode = itemRefs.current.get(targetId);
+			if (existingNode) {
+				existingNode.scrollIntoView?.({ block: "center", behavior: "smooth" });
+				setHighlightedId(targetId);
+			} else {
+				setPendingFocusId(targetId);
+			}
+		},
+		[includeInvalidated, itemsById, kindFilter],
+	);
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: memoryRev triggers live reload when bot writes memory
 	useEffect(() => {
@@ -254,7 +328,24 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 					<Brain size={13} className="shrink-0 text-(--omp-accent)" />
 					<h3>{t("bots.memory.title")}</h3>
 				</div>
-				<span className="text-omp-xxs tabular-nums text-(--omp-muted)">{items.length}</span>
+				<div className="flex items-center gap-1.5">
+					<button
+						type="button"
+						data-memory-include-invalidated=""
+						aria-pressed={includeInvalidated}
+						onClick={() => setIncludeInvalidated(v => !v)}
+						className={cx(
+							"inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-omp-xxs transition-colors",
+							includeInvalidated
+								? "border-(--omp-accent) bg-(--omp-accent-dim) text-(--omp-accent)"
+								: "border-(--omp-border-muted) text-(--omp-muted) hover:text-(--omp-text)",
+						)}
+					>
+						<History size={10} className="shrink-0" />
+						<span>{t("bots.memory.includeHistory")}</span>
+					</button>
+					<span className="text-omp-xxs tabular-nums text-(--omp-muted)">{visibleItems.length}</span>
+				</div>
 			</div>
 
 			<div className="mt-2 flex flex-wrap items-center gap-1">
@@ -272,6 +363,40 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 						)}
 					>
 						{tab.label}
+					</button>
+				))}
+			</div>
+
+			<div className="mt-1.5 flex flex-wrap items-center gap-1" data-memory-kind-filters="">
+				<button
+					type="button"
+					data-memory-kind-filter="all"
+					aria-pressed={kindFilter === "all"}
+					onClick={() => setKindFilter("all")}
+					className={cx(
+						"rounded-md px-1.5 py-0.5 text-omp-xxs transition-colors",
+						kindFilter === "all"
+							? "bg-(--omp-selected-bg) font-medium text-(--omp-text)"
+							: "text-(--omp-dim) hover:text-(--omp-text)",
+					)}
+				>
+					{t("bots.memory.filterAllKinds")}
+				</button>
+				{KINDS.map(kind => (
+					<button
+						key={kind}
+						type="button"
+						data-memory-kind-filter={kind}
+						aria-pressed={kindFilter === kind}
+						onClick={() => setKindFilter(kind)}
+						className={cx(
+							"rounded-md px-1.5 py-0.5 text-omp-xxs transition-colors",
+							kindFilter === kind
+								? "bg-(--omp-selected-bg) font-medium text-(--omp-text)"
+								: "text-(--omp-dim) hover:text-(--omp-text)",
+						)}
+					>
+						{t(`bots.memory.kind.${kind}`)}
 					</button>
 				))}
 			</div>
@@ -348,18 +473,34 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 			</form>
 
 			<div className="mt-2.5 flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
-				{loading && items.length === 0 ? (
+				{loading && visibleItems.length === 0 ? (
 					<div className="py-3 text-center text-omp-xxs text-(--omp-muted)">{t("common.loading")}</div>
-				) : items.length === 0 ? (
+				) : visibleItems.length === 0 ? (
 					<div className="py-3 text-center text-omp-xxs text-(--omp-muted)">{t("bots.memory.empty")}</div>
 				) : (
-					items.map(item => {
+					visibleItems.map(item => {
 						const isEditing = editingId === item.id;
 						const isItemBusy = Boolean(busyItemIds[item.id]);
+						const isInvalidated = Boolean(item.invalidatedAt);
+						const isHighlighted = highlightedId === item.id;
+						const confidencePct =
+							typeof item.confidence === "number" && Number.isFinite(item.confidence)
+								? Math.round(Math.max(0, Math.min(1, item.confidence)) * 100)
+								: null;
 						return (
 							<div
 								key={item.id}
-								className="omp-bot-surface-subtle flex flex-col gap-1 rounded-lg px-2.5 py-1.5 text-omp-xxs"
+								ref={el => {
+									if (el) itemRefs.current.set(item.id, el);
+									else itemRefs.current.delete(item.id);
+								}}
+								data-memory-item={item.id}
+								data-memory-highlighted={isHighlighted ? "true" : undefined}
+								className={cx(
+									"omp-bot-surface-subtle flex flex-col gap-1 rounded-lg px-2.5 py-1.5 text-omp-xxs transition-shadow",
+									isInvalidated && "border-dashed opacity-70",
+									isHighlighted && "ring-2 ring-(--omp-accent)/70",
+								)}
 							>
 								{isEditing ? (
 									<div className="flex flex-col gap-1.5">
@@ -467,15 +608,91 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 												</button>
 											</div>
 										</div>
-										<div className="flex items-center gap-1.5 text-omp-xxs text-(--omp-muted)">
+										<div className="flex flex-wrap items-center gap-1.5 text-omp-xxs text-(--omp-muted)">
 											<span className="rounded bg-(--omp-input-bg) px-1.5 py-0.5">
 												{t(`bots.memory.kind.${item.kind}`)}
 											</span>
 											{item.pinned && (
 												<span className="font-medium text-(--omp-accent)">{t("bots.memory.pinned")}</span>
 											)}
+											{isInvalidated && (
+												<span
+													data-memory-invalidated={item.id}
+													title={item.invalidatedAt ?? undefined}
+													className="rounded bg-(--omp-warning-dim) px-1.5 py-0.5 font-medium text-(--omp-warning)"
+												>
+													{t("bots.memory.superseded")}
+												</span>
+											)}
+											{item.sourceKind && (
+												<span
+													data-memory-source-kind={item.sourceKind}
+													className="rounded bg-(--omp-selected-bg) px-1.5 py-0.5 font-mono text-(--omp-text-secondary)"
+												>
+													{formatMemorySourceLabel(item.sourceKind)}
+												</span>
+											)}
+											{item.trustLevel && (
+												<span
+													data-memory-trust-level={item.trustLevel}
+													className={cx(
+														"rounded px-1.5 py-0.5 font-medium",
+														formatTrustTone(item.trustLevel),
+													)}
+												>
+													{t(`bots.memory.trust.${item.trustLevel}`)}
+												</span>
+											)}
+											{confidencePct !== null && (
+												<span
+													data-memory-confidence={item.id}
+													className="rounded bg-(--omp-input-bg) px-1.5 py-0.5 tabular-nums text-(--omp-dim)"
+												>
+													{t("bots.memory.confidence", { pct: confidencePct })}
+												</span>
+											)}
 											<span className="truncate">{item.author}</span>
 										</div>
+										{(item.supersedesId || (item.links && item.links.length > 0)) && (
+											<div className="flex flex-wrap items-center gap-1 pt-0.5 text-omp-xxs">
+												{item.supersedesId && (
+													<button
+														type="button"
+														data-memory-supersedes={item.supersedesId}
+														onClick={() => {
+															if (item.supersedesId) handleNavigateMemoryRef(item.supersedesId, true);
+														}}
+														className="inline-flex items-center gap-1 rounded border border-(--omp-border-muted) px-1.5 py-0.5 text-(--omp-muted) transition-colors hover:border-(--omp-accent)/50 hover:text-(--omp-accent)"
+													>
+														<GitCommitHorizontal size={10} className="shrink-0" />
+														<span>
+															{t("bots.memory.supersedesLink", {
+																id: item.supersedesId.slice(0, 8),
+															})}
+														</span>
+													</button>
+												)}
+												{item.links?.map(linkId => {
+													const target = itemsById.get(linkId);
+													const label = target
+														? target.content.slice(0, 28) + (target.content.length > 28 ? "…" : "")
+														: `#${linkId.slice(0, 8)}`;
+													return (
+														<button
+															key={linkId}
+															type="button"
+															data-memory-link={linkId}
+															title={target?.content ?? linkId}
+															onClick={() => handleNavigateMemoryRef(linkId, false)}
+															className="inline-flex max-w-[180px] items-center gap-1 rounded bg-(--omp-accent-dim)/60 px-1.5 py-0.5 text-(--omp-accent) transition-colors hover:bg-(--omp-accent-dim)"
+														>
+															<Link2 size={10} className="shrink-0" />
+															<span className="truncate">{label}</span>
+														</button>
+													);
+												})}
+											</div>
+										)}
 									</>
 								)}
 							</div>

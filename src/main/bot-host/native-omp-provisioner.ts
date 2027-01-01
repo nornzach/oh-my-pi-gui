@@ -426,9 +426,13 @@ export async function ensureNativeForkOmpBinary(
 				: await defaultDownloadBinaryWithDetail(url, tmpBin);
 			if (outcome.ok) {
 				const actualSha = await sha256OfFile(tmpBin).catch(() => "");
-				const digestOk = !expectedSha || (actualSha !== "" && actualSha === expectedSha);
+				const digestOk = Boolean(expectedSha) && actualSha !== "" && actualSha === expectedSha;
 				if (!digestOk) {
-					diagnostics.push(`${assetName} SHA-256 verification failed`);
+					diagnostics.push(
+						expectedSha
+							? `${assetName} SHA-256 verification failed`
+							: `${assetName} SHA-256 digest unavailable; refusing unverified binary`,
+					);
 				} else if (await probe(tmpBin)) {
 					await fs.rename(tmpBin, managedBin);
 					if (actualSha) {

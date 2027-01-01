@@ -22,13 +22,13 @@ function makeUsage(
 describe("BotCompactionPolicy (M12 provider-aware cache-expiry pre-compaction + circuit breaker)", () => {
 	it("resolves accurate prompt cache TTL tiers across Anthropic 5m/1h, OpenAI/Codex, Gemini, and default fallback", () => {
 		expect(resolveProviderCacheTtlWindow("anthropic/claude-sonnet-4")).toEqual({
-			minIdleMs: 4 * 60_000,
-			maxIdleMs: 5.5 * 60_000,
+			minIdleMs: 3.5 * 60_000,
+			maxIdleMs: 4.85 * 60_000,
 			tier: "anthropic-5m",
 		});
 		expect(resolveProviderCacheTtlWindow("claude-opus-4-1m", false)).toEqual({
-			minIdleMs: 4 * 60_000,
-			maxIdleMs: 5.5 * 60_000,
+			minIdleMs: 3.5 * 60_000,
+			maxIdleMs: 4.85 * 60_000,
 			tier: "anthropic-5m",
 		});
 		expect(resolveProviderCacheTtlWindow("anthropic/claude-sonnet-4", true)).toEqual({
@@ -82,13 +82,13 @@ describe("BotCompactionPolicy (M12 provider-aware cache-expiry pre-compaction + 
 		const policy = new BotCompactionPolicy();
 		const t0 = 1_000_000;
 
-		// 1) Anthropic 5m tier: [4m, 5.5m]
+		// 1) Anthropic 5m tier: [3.5m, 4.85m] (Wave 4 P4-07: fires strictly before 5m TTL cliff)
 		policy.recordActivity("b1", t0, "claude-sonnet-4");
 		expect(
 			policy.shouldTriggerAutoCompaction({
 				botId: "b1",
 				usage: makeUsage(75, 150_000),
-				now: t0 + 3.5 * 60_000,
+				now: t0 + 3.0 * 60_000,
 				isBusy: false,
 			}),
 		).toMatchObject({ trigger: false, reason: "too-fresh", tier: "anthropic-5m" });
@@ -97,7 +97,7 @@ describe("BotCompactionPolicy (M12 provider-aware cache-expiry pre-compaction + 
 			policy.shouldTriggerAutoCompaction({
 				botId: "b1",
 				usage: makeUsage(75, 150_000),
-				now: t0 + 5 * 60_000,
+				now: t0 + 4.2 * 60_000,
 				isBusy: false,
 			}),
 		).toMatchObject({ trigger: true, reason: "cache-expiry-precompact", tier: "anthropic-5m" });
@@ -106,7 +106,7 @@ describe("BotCompactionPolicy (M12 provider-aware cache-expiry pre-compaction + 
 			policy.shouldTriggerAutoCompaction({
 				botId: "b1",
 				usage: makeUsage(75, 150_000),
-				now: t0 + 6 * 60_000,
+				now: t0 + 5.0 * 60_000,
 				isBusy: false,
 			}),
 		).toMatchObject({ trigger: false, reason: "cache-already-expired", tier: "anthropic-5m" });

@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { NewerDatabaseSchemaError } from "../../shared/bot-db-version";
 import { createRemoteCdpSecretInjector, type RemoteCdpBrowserSecretInjector } from "./cdp-secret-injector";
+import { waitForAllComputerToolCleanups } from "./computer-tools";
 import { ensureNativeForkOmpBinary } from "./native-omp-provisioner";
 import { NativeHostSupervisor } from "./native-supervisor";
 import type { RemoteHostBackend } from "./protocol";
@@ -116,6 +117,7 @@ if (role === "supervisor") {
 		let scheduler: RoutineScheduler | null = null;
 		let server: BotHostServer | null = null;
 		let runtime: BotRuntime | null = null;
+		let nativeSupervisorRef: NativeHostSupervisor | null = null;
 		let cdpSecretInjector: RemoteCdpBrowserSecretInjector | null = null;
 		try {
 			store = new BotStore(dbPath);
@@ -142,6 +144,7 @@ if (role === "supervisor") {
 							getBotWorkDir: botId => activeStore.getBot(botId)?.workDir ?? null,
 						})
 					: null;
+			nativeSupervisorRef = nativeSupervisor;
 			const supervisor: BotHostSupervisor =
 				nativeSupervisor ??
 				new SupervisorClient(
@@ -184,20 +187,8 @@ if (role === "supervisor") {
 			server = new BotHostServer(activeStore, activeRuntime);
 			const botsToDrain = activeRuntime.reconcileState();
 			void activeRuntime.ensureBrainReady().catch(() => undefined);
-			server.start(port, hostname);
-			scheduler.start();
-
-			const healthyTimer = setTimeout(() => {
-				crashTracker.markHealthy();
-			}, 15_000);
-			healthyTimer.unref?.();
-
-			console.log(
-				`[bot-host] ready (${hostBackend}/${process.platform} on ${hostname}:${port}); pairing code ${server.pairing.code}`,
-			);
-			void activeRuntime.reconcileComputers(botsToDrain).catch(error => {
-				console.error("[bot-host] background container reconcile failed:", error);
-			});
+			// Arm the Native omp ready gate BEFORE starting HTTP, scheduler, or draining recovered runs
+			// so startup routines and queued runs wait for sidecar provisioning instead of spawning an old binary.
 			if (nativeSupervisor) {
 				const nativeHostDir = process.env.OMP_BOT_HOST_DIR?.trim() || path.dirname(nativeDataDir);
 				const explicitBin = Boolean(process.env.OMP_BOT_BIN?.trim());
@@ -226,6 +217,20 @@ if (role === "supervisor") {
 					});
 				activeRuntime.setOmpReadyGate(ompReadyPromise);
 			}
+			server.start(port, hostname);
+			scheduler.start();
+
+			const healthyTimer = setTimeout(() => {
+				crashTracker.markHealthy();
+			}, 15_000);
+			healthyTimer.unref?.();
+
+			console.log(
+				`[bot-host] ready (${hostBackend}/${process.platform} on ${hostname}:${port}); pairing code ${server.pairing.code}`,
+			);
+			void activeRuntime.reconcileComputers(botsToDrain).catch(error => {
+				console.error("[bot-host] background container reconcile failed:", error);
+			});
 
 			let shuttingDown = false;
 			const activeScheduler = scheduler;
@@ -240,11 +245,15 @@ if (role === "supervisor") {
 					activeCdpInjector.dispose();
 					await Promise.race([
 						Promise.resolve()
-							.then(() => activeRuntime.dispose())
+							.then(async () => {
+								await activeRuntime.dispose();
+								await waitForAllComputerToolCleanups(2_500);
+								await nativeSupervisor?.dispose();
+							})
 							.catch(error => {
 								console.error("[bot-host] runtime dispose failed:", error);
 							}),
-						Bun.sleep(4_000),
+						Bun.sleep(6_000),
 					]);
 				} finally {
 					try {
@@ -278,7 +287,10 @@ if (role === "supervisor") {
 				// ignore partial cleanup error
 			}
 			try {
-				runtime?.dispose();
+				void Promise.resolve(runtime?.dispose())
+					.then(() => waitForAllComputerToolCleanups(1_500))
+					.then(() => nativeSupervisorRef?.dispose())
+					.catch(() => undefined);
 			} catch {
 				// ignore partial cleanup error
 			}

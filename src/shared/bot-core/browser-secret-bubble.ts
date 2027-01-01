@@ -277,6 +277,50 @@ export function generateTotpCode(base32Secret: string, nowMs = Date.now(), stepS
  * `Page.startScreencast`, `Page.captureSnapshot`, `Network.*`, `Fetch.*`, `DOM.*`,
  * `DOMSnapshot.*`, `Accessibility.*`, `Storage.*`, `Debugger.*`) is BLOCKED!
  */
+/**
+ * Returns true when navigating from `currentUrl` to `targetUrl` is a same-document
+ * hash/fragment change (same origin, pathname, and search) which does NOT reload the DOM
+ * and could otherwise be abused to spoof SPA navigation release while secrets remain live.
+ */
+export function isSameDocumentHashNavigation(currentUrl: string, targetUrl: string): boolean {
+	if (!currentUrl || !targetUrl) return false;
+	let cur: URL;
+	let next: URL;
+	try {
+		cur = new URL(currentUrl);
+		next = new URL(targetUrl, currentUrl);
+	} catch {
+		return false;
+	}
+	if (cur.origin !== next.origin || cur.pathname !== next.pathname || cur.search !== next.search) {
+		return false;
+	}
+	return next.hash !== cur.hash || targetUrl.includes("#");
+}
+
+/**
+ * Validates a `Page.navigate` target URL while secret protection mode is active:
+ * - Allows only `http:`, `https:`, or `about:blank` (blocks `javascript:`, `data:`, `file:`, `blob:`, etc.).
+ * - Blocks same-document hash-only navigations against `currentUrl`.
+ */
+export function isAllowedProtectedPageNavigateUrl(currentUrl: string, targetUrl: string): boolean {
+	const trimmed = targetUrl.trim();
+	if (!trimmed) return false;
+	let parsed: URL;
+	try {
+		parsed = new URL(trimmed);
+	} catch {
+		return false;
+	}
+	if (parsed.protocol !== "http:" && parsed.protocol !== "https:" && parsed.href !== "about:blank") {
+		return false;
+	}
+	if (currentUrl && isSameDocumentHashNavigation(currentUrl, trimmed)) {
+		return false;
+	}
+	return true;
+}
+
 const ALLOWED_PROTECTED_CDP_METHODS = new Set([
 	"Input.dispatchMouseEvent",
 	"Input.dispatchKeyEvent",
@@ -337,6 +381,10 @@ export class BrowserSecretProtectionBubble {
 		return this.#active.has(pageId);
 	}
 
+	hasAnyProtected(): boolean {
+		return this.#active.size > 0;
+	}
+
 	isRetainingRedaction(pageId: number): boolean {
 		return this.#active.has(pageId) || (this.#retained.get(pageId)?.length ?? 0) > 0;
 	}
@@ -368,9 +416,16 @@ export class BrowserSecretProtectionBubble {
 		});
 	}
 
-	isBlockedCdpMethod(pageId: number, method: string): boolean {
+	isBlockedCdpMethod(pageId: number, method: string, params?: Record<string, unknown>, currentUrl?: string): boolean {
 		if (!this.#active.has(pageId)) return false;
-		return !ALLOWED_PROTECTED_CDP_METHODS.has(method);
+		if (!ALLOWED_PROTECTED_CDP_METHODS.has(method)) return true;
+		if (method === "Page.navigate" && params !== undefined) {
+			const rawUrl = typeof params.url === "string" ? params.url.trim() : "";
+			if (!isAllowedProtectedPageNavigateUrl(currentUrl ?? "", rawUrl)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**

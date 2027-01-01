@@ -7,6 +7,7 @@ import {
 	ChevronUp,
 	Code2,
 	ExternalLink,
+	FileDiff,
 	GitBranch,
 	GitMerge,
 	HelpCircle,
@@ -30,6 +31,7 @@ import type {
 	BotHumanRequest,
 	BotHumanRequestKind,
 	BotProfile,
+	BotSpeculativeDiffResult,
 } from "../../../shared/bot-protocol";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -38,7 +40,7 @@ import { MarkdownRenderer } from "../../lib/markdown";
 import { useMinuteTick } from "../../lib/now-tick";
 import { toBlockquote } from "../../lib/quote-selection";
 import { useBotHostStore } from "../../stores/bot-host";
-import { Button } from "../common";
+import { Button, Modal, Spinner } from "../common";
 import { BotAvatar } from "./avatar/BotAvatar";
 import { BotCardActions, BotChatCard } from "./BotChatCard";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
@@ -133,6 +135,118 @@ function isTitleDistinctFromBody(title: string, body: string): boolean {
 	return !normalizedFirstLine.toLowerCase().startsWith(trimmedTitle.toLowerCase());
 }
 
+function SpeculativeDiffModal({
+	open,
+	onClose,
+	branchName,
+	loading,
+	error,
+	result,
+	onRetry,
+}: {
+	open: boolean;
+	onClose: () => void;
+	branchName: string;
+	loading: boolean;
+	error: string | null;
+	result: BotSpeculativeDiffResult | null;
+	onRetry: () => void;
+}) {
+	const t = useT();
+	return (
+		<Modal open={open} onClose={onClose} title={t("bots.briefings.speculativeDiffTitle")} size="lg">
+			<div data-speculative-diff-modal="" className="flex flex-col gap-3 text-omp-xs">
+				<div className="flex flex-wrap items-center justify-between gap-2">
+					<div
+						data-speculative-diff-branch=""
+						className="inline-flex min-w-0 items-center gap-1.5 rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-1 font-mono text-omp-xxs font-medium text-(--omp-text)"
+					>
+						<GitBranch size={12} className="shrink-0 text-(--omp-accent)" />
+						<span className="truncate">{result?.branch || branchName}</span>
+						{result?.baseBranch && <span className="shrink-0 text-(--omp-muted)">← {result.baseBranch}</span>}
+					</div>
+					{error && (
+						<Button type="button" size="sm" variant="secondary" onClick={onRetry}>
+							{t("common.retry")}
+						</Button>
+					)}
+				</div>
+
+				{loading ? (
+					<div className="flex items-center justify-center gap-2 py-8 text-(--omp-muted)">
+						<Spinner size="sm" />
+						<span>{t("common.loading")}</span>
+					</div>
+				) : error ? (
+					<BotActionError message={error} />
+				) : result ? (
+					<>
+						{result.truncated && (
+							<div
+								data-speculative-diff-truncated=""
+								className="flex items-center gap-1.5 rounded-lg border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-2.5 py-1.5 text-omp-xxs text-(--omp-warning)"
+							>
+								<AlertTriangle size={12} className="shrink-0" />
+								<span>{t("bots.briefings.speculativeDiffTruncated")}</span>
+							</div>
+						)}
+
+						{result.commits.length > 0 && (
+							<div className="flex flex-col gap-1">
+								<div className="text-omp-xxs font-semibold text-(--omp-text-secondary)">
+									{t("bots.briefings.speculativeDiffCommits", { count: result.commits.length })}
+								</div>
+								<ul
+									data-speculative-diff-commits=""
+									className="max-h-32 space-y-0.5 overflow-auto rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-2 font-mono text-omp-xxs text-(--omp-text)"
+								>
+									{result.commits.map((line, idx) => (
+										<li key={`${idx}-${line}`} className="break-all">
+											{line}
+										</li>
+									))}
+								</ul>
+							</div>
+						)}
+
+						{result.stat.trim() && (
+							<div className="flex flex-col gap-1">
+								<div className="text-omp-xxs font-semibold text-(--omp-text-secondary)">
+									{t("bots.briefings.speculativeDiffStat")}
+								</div>
+								<pre
+									data-speculative-diff-stat=""
+									className="max-h-36 overflow-auto rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-2 font-mono text-omp-xxs leading-relaxed whitespace-pre-wrap break-all text-(--omp-text-secondary)"
+								>
+									{result.stat}
+								</pre>
+							</div>
+						)}
+
+						<div className="flex flex-col gap-1">
+							<div className="text-omp-xxs font-semibold text-(--omp-text-secondary)">
+								{t("bots.briefings.speculativeDiffPatch")}
+							</div>
+							{result.diff.trim() ? (
+								<pre
+									data-speculative-diff-patch=""
+									className="max-h-96 overflow-auto rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-2 font-mono text-omp-xxs leading-relaxed whitespace-pre text-(--omp-text)"
+								>
+									{result.diff}
+								</pre>
+							) : (
+								<div className="rounded-lg border border-dashed border-(--omp-border-muted) px-3 py-4 text-center text-omp-xxs text-(--omp-muted)">
+									{t("bots.briefings.speculativeDiffEmpty")}
+								</div>
+							)}
+						</div>
+					</>
+				) : null}
+			</div>
+		</Modal>
+	);
+}
+
 export const BotInlineBriefingMessage = memo(function BotInlineBriefingMessage({
 	briefing,
 	bot,
@@ -155,6 +269,7 @@ export const BotInlineBriefingMessage = memo(function BotInlineBriefingMessage({
 	const generateBriefingAudio = useBotHostStore(s => s.generateBriefingAudio);
 	const mergeSpeculativeBranch = useBotHostStore(s => s.mergeSpeculativeBranch);
 	const discardSpeculativeBranch = useBotHostStore(s => s.discardSpeculativeBranch);
+	const getBriefingSpeculativeDiff = useBotHostStore(s => s.getBriefingSpeculativeDiff);
 
 	const canQuery = hostMode === "local" || connected || connectionState === "connected";
 
@@ -165,6 +280,10 @@ export const BotInlineBriefingMessage = memo(function BotInlineBriefingMessage({
 	const [curateBusy, setCurateBusy] = useState(false);
 	const [optimisticCurated, setOptimisticCurated] = useState<boolean | null>(null);
 	const [branchBusy, setBranchBusy] = useState<"merge" | "discard" | null>(null);
+	const [diffOpen, setDiffOpen] = useState(false);
+	const [diffLoading, setDiffLoading] = useState(false);
+	const [diffError, setDiffError] = useState<string | null>(null);
+	const [diffResult, setDiffResult] = useState<BotSpeculativeDiffResult | null>(null);
 	const [actionError, setActionError] = useState<string | null>(null);
 
 	const mountedRef = useRef(true);
@@ -172,6 +291,7 @@ export const BotInlineBriefingMessage = memo(function BotInlineBriefingMessage({
 	const ratingBusyRef = useRef(false);
 	const curateBusyRef = useRef(false);
 	const branchBusyRef = useRef(false);
+	const diffReqIdRef = useRef(0);
 
 	useEffect(() => {
 		mountedRef.current = true;
@@ -184,6 +304,15 @@ export const BotInlineBriefingMessage = memo(function BotInlineBriefingMessage({
 	useEffect(() => {
 		setOptimisticCurated(null);
 	}, [briefing.id, briefing.curatedFollowup]);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset diff modal state if briefing or branch changes
+	useEffect(() => {
+		diffReqIdRef.current += 1;
+		setDiffOpen(false);
+		setDiffLoading(false);
+		setDiffError(null);
+		setDiffResult(null);
+	}, [briefing.id, briefing.speculativeBranch]);
 
 	const timeLabels = useMemo(() => ({ yesterday: t("bots.yesterday"), justNow: t("bots.justNow") }), [t]);
 	const bodyContent = useMemo(
@@ -295,6 +424,29 @@ export const BotInlineBriefingMessage = memo(function BotInlineBriefingMessage({
 			branchBusyRef.current = false;
 			if (mountedRef.current) setBranchBusy(null);
 		}
+	};
+
+	const loadSpeculativeDiff = useCallback(async () => {
+		if (!canQuery || typeof getBriefingSpeculativeDiff !== "function") return;
+		const reqId = ++diffReqIdRef.current;
+		setDiffLoading(true);
+		setDiffError(null);
+		try {
+			const res = await getBriefingSpeculativeDiff(briefing.id);
+			if (!mountedRef.current || diffReqIdRef.current !== reqId) return;
+			setDiffResult(res);
+		} catch (err) {
+			if (!mountedRef.current || diffReqIdRef.current !== reqId) return;
+			setDiffError(botErrorMessage(err));
+		} finally {
+			if (mountedRef.current && diffReqIdRef.current === reqId) setDiffLoading(false);
+		}
+	}, [briefing.id, canQuery, getBriefingSpeculativeDiff]);
+
+	const handleInspectDiff = () => {
+		triggerMarkRead();
+		setDiffOpen(true);
+		void loadSpeculativeDiff();
 	};
 
 	const handleReplyQuote = () => {
@@ -447,6 +599,17 @@ export const BotInlineBriefingMessage = memo(function BotInlineBriefingMessage({
 							<Button
 								type="button"
 								size="sm"
+								variant="secondary"
+								data-briefing-inspect-diff={briefing.id}
+								disabled={!canQuery}
+								icon={<FileDiff size={12} />}
+								onClick={handleInspectDiff}
+							>
+								{t("bots.inlineBriefing.inspectDiff")}
+							</Button>
+							<Button
+								type="button"
+								size="sm"
 								variant="ghost"
 								data-briefing-discard={briefing.id}
 								loading={branchBusy === "discard"}
@@ -457,6 +620,17 @@ export const BotInlineBriefingMessage = memo(function BotInlineBriefingMessage({
 							</Button>
 						</div>
 					</div>
+				)}
+				{hasActiveBranch && briefing.speculativeBranch && (
+					<SpeculativeDiffModal
+						open={workspaceActive && diffOpen}
+						onClose={() => setDiffOpen(false)}
+						branchName={briefing.speculativeBranch}
+						loading={diffLoading}
+						error={diffError}
+						result={diffResult}
+						onRetry={() => void loadSpeculativeDiff()}
+					/>
 				)}
 
 				{/* Quiet resolved speculative prototype pill */}
@@ -610,12 +784,24 @@ export const BotInlineDeferredApprovalCard = memo(function BotInlineDeferredAppr
 	const connected = useBotHostStore(s => s.connected);
 	const connectionState = useBotHostStore(s => s.connectionState);
 	const resolveDeferredApproval = useBotHostStore(s => s.resolveDeferredApproval);
+	const getBriefingSpeculativeDiff = useBotHostStore(s => s.getBriefingSpeculativeDiff);
+	const matchedBriefingId = useBotHostStore(s => {
+		if (!item.speculativeBranch) return null;
+		const exact = s.briefings.find(b => b.speculativeBranch === item.speculativeBranch && b.botId === item.botId);
+		if (exact) return exact.id;
+		return s.briefings.find(b => b.speculativeBranch === item.speculativeBranch)?.id ?? null;
+	});
 
 	const canQuery = hostMode === "local" || connected || connectionState === "connected";
 
 	const [busyAction, setBusyAction] = useState<"approve" | "reject" | null>(null);
 	const [error, setError] = useState<string | null>(null);
+	const [diffOpen, setDiffOpen] = useState(false);
+	const [diffLoading, setDiffLoading] = useState(false);
+	const [diffError, setDiffError] = useState<string | null>(null);
+	const [diffResult, setDiffResult] = useState<BotSpeculativeDiffResult | null>(null);
 	const busyRef = useRef(false);
+	const diffReqIdRef = useRef(0);
 	const mountedRef = useRef(true);
 
 	useEffect(() => {
@@ -625,10 +811,39 @@ export const BotInlineDeferredApprovalCard = memo(function BotInlineDeferredAppr
 		};
 	}, []);
 
-	// biome-ignore lint/correctness/useExhaustiveDependencies: reset error if a different approval item replaces this card
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset error and diff modal if a different approval item replaces this card
 	useEffect(() => {
+		diffReqIdRef.current += 1;
 		setError(null);
-	}, [item.id, item.status]);
+		setDiffOpen(false);
+		setDiffLoading(false);
+		setDiffError(null);
+		setDiffResult(null);
+	}, [item.id, item.status, item.speculativeBranch]);
+
+	const diffTargetId = matchedBriefingId ?? item.id;
+
+	const loadDeferredDiff = useCallback(async () => {
+		if (!canQuery || !item.speculativeBranch || typeof getBriefingSpeculativeDiff !== "function") return;
+		const reqId = ++diffReqIdRef.current;
+		setDiffLoading(true);
+		setDiffError(null);
+		try {
+			const res = await getBriefingSpeculativeDiff(diffTargetId);
+			if (!mountedRef.current || diffReqIdRef.current !== reqId) return;
+			setDiffResult(res);
+		} catch (err) {
+			if (!mountedRef.current || diffReqIdRef.current !== reqId) return;
+			setDiffError(botErrorMessage(err));
+		} finally {
+			if (mountedRef.current && diffReqIdRef.current === reqId) setDiffLoading(false);
+		}
+	}, [canQuery, diffTargetId, getBriefingSpeculativeDiff, item.speculativeBranch]);
+
+	const handleInspectDeferredDiff = () => {
+		setDiffOpen(true);
+		void loadDeferredDiff();
+	};
 
 	const timeLabels = useMemo(() => ({ yesterday: t("bots.yesterday"), justNow: t("bots.justNow") }), [t]);
 
@@ -716,6 +931,19 @@ export const BotInlineDeferredApprovalCard = memo(function BotInlineDeferredAppr
 			}
 			actions={
 				<BotCardActions>
+					{item.speculativeBranch && (
+						<Button
+							type="button"
+							size="sm"
+							variant="secondary"
+							data-deferred-inspect-diff={item.id}
+							disabled={!canQuery}
+							icon={<FileDiff size={12} />}
+							onClick={handleInspectDeferredDiff}
+						>
+							{t("bots.inlineBriefing.inspectDiff")}
+						</Button>
+					)}
 					<Button
 						type="button"
 						size="sm"
@@ -762,6 +990,17 @@ export const BotInlineDeferredApprovalCard = memo(function BotInlineDeferredAppr
 			)}
 
 			{error && <BotActionError message={error} onDismiss={() => setError(null)} />}
+			{item.speculativeBranch && (
+				<SpeculativeDiffModal
+					open={workspaceActive && diffOpen}
+					onClose={() => setDiffOpen(false)}
+					branchName={item.speculativeBranch}
+					loading={diffLoading}
+					error={diffError}
+					result={diffResult}
+					onRetry={() => void loadDeferredDiff()}
+				/>
+			)}
 		</BotChatCard>
 	);
 });

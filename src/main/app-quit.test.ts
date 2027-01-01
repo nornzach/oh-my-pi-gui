@@ -122,4 +122,49 @@ describe("app-quit lifecycle guards", () => {
 		await new Promise(resolve => setImmediate(resolve));
 		expect(quitMock).toHaveBeenCalledTimes(1);
 	});
+
+	it("W2-17: checks runningTasks() before destroying the last window when closing will quit the app", async () => {
+		const { confirmCloseWindowWithRunningWork, installQuitGuard, isQuitting } = await import("./app-quit");
+		const teardown = vi.fn();
+		installQuitGuard(
+			() => [],
+			teardown,
+			() => 2,
+		);
+
+		const fakeWin = {
+			isDestroyed: () => false,
+			isMinimized: () => false,
+			isVisible: () => true,
+			restore: vi.fn(),
+			show: vi.fn(),
+			focus: vi.fn(),
+			webContents: { id: 22 },
+		};
+
+		// 1) Closing a secondary window (or macOS window) does NOT quit the app -> no prompt for background tasks.
+		expect(confirmCloseWindowWithRunningWork(fakeWin as never, { willQuitAppOnClose: false })).toBe(true);
+		expect(showMessageBoxSyncMock).not.toHaveBeenCalled();
+
+		// 2) Closing the last window on Windows/Linux (closeToTray: false) with active local bots/tasks
+		//    prompts BEFORE destroying the window; choosing "Keep working" keeps the window open!
+		showMessageBoxSyncMock.mockReturnValueOnce(1);
+		expect(confirmCloseWindowWithRunningWork(fakeWin as never, { willQuitAppOnClose: true })).toBe(false);
+		expect(showMessageBoxSyncMock).toHaveBeenCalledTimes(1);
+		expect(isQuitting()).toBe(false);
+		expect(quitMock).not.toHaveBeenCalled();
+
+		// 3) Choosing "Quit anyway" approves the quit latch, schedules app.quit(), and avoids a duplicate before-quit modal.
+		showMessageBoxSyncMock.mockReturnValueOnce(0);
+		expect(confirmCloseWindowWithRunningWork(fakeWin as never, { willQuitAppOnClose: true })).toBe(true);
+		expect(isQuitting()).toBe(true);
+		await new Promise(resolve => setImmediate(resolve));
+		expect(quitMock).toHaveBeenCalledTimes(1);
+
+		const preventDefault = vi.fn();
+		emitApp("before-quit", { preventDefault });
+		expect(preventDefault).not.toHaveBeenCalled();
+		expect(showMessageBoxMock).not.toHaveBeenCalled();
+		expect(teardown).toHaveBeenCalledTimes(1);
+	});
 });

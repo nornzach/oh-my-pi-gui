@@ -673,13 +673,59 @@ export async function collectLocalAgentSeedFilesDetailed(
 		);
 	}
 
-	try {
-		const rawModels = await fs.readFile(path.join(agentDir, "models.yml"));
-		if (rawModels.byteLength > 0 && rawModels.byteLength <= MAX_MODELS_YML_BYTES) {
-			files.push({ name: "models.yml", content: rawModels });
+	const loadedModels: Array<{ filename: "models.yml" | "models.yaml"; content: Buffer }> = [];
+	for (const filename of ["models.yml", "models.yaml"] as const) {
+		try {
+			const rawModels = await fs.readFile(path.join(agentDir, filename));
+			if (rawModels.byteLength > 0 && rawModels.byteLength <= MAX_MODELS_YML_BYTES) {
+				loadedModels.push({ filename, content: rawModels });
+			}
+		} catch {
+			// models.yml / models.yaml are optional
 		}
-	} catch {
-		// models.yml is optional
+	}
+	if (loadedModels.length === 1) {
+		files.push({ name: "models.yml", content: loadedModels[0]!.content });
+	} else if (loadedModels.length === 2) {
+		// Merge models.yaml underneath models.yml so custom providers in either file are preserved.
+		let mergedContent = loadedModels[0]!.content;
+		try {
+			const primaryDoc = parseYaml(loadedModels[0]!.content.toString("utf8")) as unknown;
+			const secondaryDoc = parseYaml(loadedModels[1]!.content.toString("utf8")) as unknown;
+			if (
+				primaryDoc &&
+				typeof primaryDoc === "object" &&
+				!Array.isArray(primaryDoc) &&
+				secondaryDoc &&
+				typeof secondaryDoc === "object" &&
+				!Array.isArray(secondaryDoc)
+			) {
+				const primaryRec = primaryDoc as Record<string, unknown>;
+				const secondaryRec = secondaryDoc as Record<string, unknown>;
+				const primaryProviders =
+					primaryRec.providers && typeof primaryRec.providers === "object" && !Array.isArray(primaryRec.providers)
+						? (primaryRec.providers as Record<string, unknown>)
+						: {};
+				const secondaryProviders =
+					secondaryRec.providers &&
+					typeof secondaryRec.providers === "object" &&
+					!Array.isArray(secondaryRec.providers)
+						? (secondaryRec.providers as Record<string, unknown>)
+						: {};
+				const mergedDoc = {
+					...secondaryRec,
+					...primaryRec,
+					providers: { ...secondaryProviders, ...primaryProviders },
+				};
+				const serialized = stringifyYaml(mergedDoc);
+				if (Buffer.byteLength(serialized, "utf8") <= MAX_MODELS_YML_BYTES) {
+					mergedContent = Buffer.from(serialized, "utf8");
+				}
+			}
+		} catch {
+			// Keep models.yml verbatim on YAML parse failure
+		}
+		files.push({ name: "models.yml", content: mergedContent });
 	}
 
 	try {
@@ -919,12 +965,56 @@ export async function buildLocalModelAuthSeed(agentDir = resolveAgentDir()): Pro
 	};
 }
 
+async function pruneStaleSeedEntries(
+	dir: string,
+	relPrefix: string,
+	expectedFiles: ReadonlySet<string>,
+	expectedDirs: ReadonlySet<string>,
+): Promise<void> {
+	let dirents: Array<{ name: string; isDirectory: () => boolean; isSymbolicLink: () => boolean }>;
+	try {
+		dirents = await fs.readdir(dir, { withFileTypes: true });
+	} catch {
+		return;
+	}
+	for (const dirent of dirents) {
+		if (dirent.name === "." || dirent.name === "..") continue;
+		const full = path.join(dir, dirent.name);
+		const rel = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+		if (dirent.isSymbolicLink()) {
+			await fs.rm(full, { force: true }).catch(() => undefined);
+			continue;
+		}
+		if (dirent.isDirectory()) {
+			if (!expectedDirs.has(rel)) {
+				await fs.rm(full, { recursive: true, force: true }).catch(() => undefined);
+			} else {
+				await pruneStaleSeedEntries(full, rel, expectedFiles, expectedDirs);
+			}
+		} else if (!expectedFiles.has(rel)) {
+			await fs.rm(full, { force: true }).catch(() => undefined);
+		}
+	}
+}
+
 export async function materializeLocalAgentSeedDir(
 	targetDir: string,
 	agentDir = resolveAgentDir(),
 	options?: LocalAgentSeedOptions,
 ): Promise<boolean> {
 	const files = await collectLocalAgentSeedFiles(agentDir, options);
+	const expectedFiles = new Set<string>();
+	const expectedDirs = new Set<string>();
+	for (const file of files) {
+		const parts = file.name.split("/").filter(Boolean);
+		if (parts.length === 0) continue;
+		expectedFiles.add(parts.join("/"));
+		for (let i = 1; i < parts.length; i += 1) {
+			expectedDirs.add(parts.slice(0, i).join("/"));
+		}
+	}
+	// Clean stale entries while preserving targetDir's directory inode (important for Docker bind mounts).
+	await pruneStaleSeedEntries(targetDir, "", expectedFiles, expectedDirs);
 	if (files.length === 0) return false;
 	await fs.mkdir(targetDir, { recursive: true, mode: 0o700 });
 	for (const file of files) {

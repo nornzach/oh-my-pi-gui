@@ -17,6 +17,12 @@ export interface BotWorkspaceSettings {
 	defaultApprovalMode: BotGlobalApprovalPolicy;
 	/** Warm-cache next-message Tab ghost prompt suggestions in Bot DM composer (default: true). */
 	promptSuggestionsEnabled?: boolean;
+	/** Optional host-wide daily USD spend cap across all bots (null/undefined = unlimited; F-26). */
+	dailySpendCapUsd?: number | null;
+	/** Optional host-wide monthly USD spend cap across all bots (null/undefined = unlimited; F-26). */
+	monthlySpendCapUsd?: number | null;
+	/** Percentage thresholds (1..100, e.g. [50, 80, 100]) emitting `budget.alert` events (F-26). */
+	budgetAlertThresholds?: number[];
 }
 
 export interface BotContextUsageSnapshot {
@@ -53,6 +59,8 @@ export interface BotProfile {
 	model: string;
 	/** Ordered backup models used automatically if the primary model fails/times out. */
 	fallbackModels?: string[];
+	/** Optional per-bot reasoning/thinking effort override ("off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"auto"; F-10). */
+	thinkingLevel?: string | null;
 	engine: BotEngine;
 	status: "provisioning" | "ready" | "stopped" | "error";
 	section?: string | null;
@@ -500,6 +508,15 @@ export interface BotMemoryItem {
 	updatedAt: number;
 }
 
+export interface BotMemoryFilter {
+	scope?: BotMemoryScope;
+	scopeId?: string;
+	kind?: BotMemoryKind;
+	query?: string;
+	includeInvalidated?: boolean;
+	limit?: number;
+}
+
 export interface CreateBotMemoryInput {
 	scope: BotMemoryScope;
 	scopeId: string;
@@ -697,6 +714,141 @@ export interface BotSecretMetaInput {
 	totpSecret?: string | null;
 }
 
+/** Backwards-compatible alias for `BotVaultSecretMeta` used by Wave-2 Vault metadata APIs (F-18). */
+export type BotVaultEntry = BotVaultSecretMeta;
+
+/** Partial metadata patch for `PATCH /api/vault/:keyName` and `BOTS_LOCAL_VAULT_UPDATE_META` (F-18). */
+export interface BotVaultSecretMetaPatch {
+	label?: string;
+	description?: string;
+	scope?: string;
+	kind?: BotVaultSecretKind;
+	username?: string | null;
+	allowedOrigins?: string[];
+	/** Optional Base32 TOTP seed; pass `null` to remove existing TOTP, omit to preserve. */
+	totpSecret?: string | null;
+}
+
+/** Structured diff preview returned by `GET /api/briefings/:id/speculative/diff` and `BOTS_LOCAL_BRIEFING_SPECULATIVE_DIFF` (F-06). */
+export interface BotSpeculativeDiffResult {
+	branch: string;
+	baseBranch?: string | null;
+	commits: string[];
+	stat: string;
+	diff: string;
+	truncated?: boolean;
+}
+
+/** Result returned by `POST /api/waits/:id/wake` and `BOTS_LOCAL_WAKE_AGENT_WAIT` (F-12). */
+export interface BotWakeAgentWaitResult {
+	ok: boolean;
+	wait?: BotAgentWait | null;
+	runId?: string | null;
+	error?: string;
+}
+
+export type BotSelfExtensionAction = "enable" | "disable" | "rollback" | "remove";
+
+/** Result returned by `POST /api/extensions/:slug/action` and `BOTS_LOCAL_MANAGE_EXTENSION` (F-07). */
+export interface BotManageExtensionResult {
+	ok: boolean;
+	message?: string;
+	error?: string;
+}
+
+export type BotLabServiceAction = "stop" | "restart" | "logs";
+
+export interface BotManageLabServiceOptions {
+	botId?: string;
+	lines?: number;
+}
+
+/** Result returned by `POST /api/lab/services/:name/action` and `BOTS_LOCAL_MANAGE_LAB_SERVICE` (F-07). */
+export interface BotManageLabServiceResult {
+	ok: boolean;
+	logs?: string;
+	message?: string;
+	error?: string;
+}
+
+export type BotExternalVaultProviderId = "1password" | "bitwarden";
+
+export interface BotExternalVaultProviderConfig {
+	enabled: boolean;
+	/** Optional CLI binary path override (defaults to `op` or `bw` on PATH). */
+	binaryPath?: string | null;
+	/** Optional vault filter (e.g. 1Password vault name/ID). */
+	vault?: string | null;
+	/** Optional Bitwarden session token (stored encrypted; never returned in status reads). */
+	sessionToken?: string | null;
+	/** Optional 1Password service account token (stored encrypted; never returned in status reads). */
+	serviceAccountToken?: string | null;
+	/** Optional CLI timeout in ms (default 5000ms). */
+	timeoutMs?: number;
+}
+
+export interface BotExternalVaultProviderStatus {
+	id: BotExternalVaultProviderId;
+	label: string;
+	enabled: boolean;
+	available: boolean;
+	configured: boolean;
+	binaryPath?: string | null;
+	vault?: string | null;
+	hasToken?: boolean;
+	lastCheckedAt?: number | null;
+	error?: string | null;
+}
+
+export type BotDoctorCheckStatus = "ok" | "warn" | "error";
+
+export type BotDoctorHealAction = "wal_checkpoint" | "prune_old_data" | "sweep_orphan_files" | "clear_stale_locks";
+
+export interface BotDoctorCheck {
+	id: string;
+	category: "database" | "disk" | "runtime" | "channels" | "extensions" | "network";
+	status: BotDoctorCheckStatus;
+	title: string;
+	detail: string;
+	metric?: string | null;
+	healAction?: BotDoctorHealAction | null;
+	healLabel?: string | null;
+}
+
+export interface BotDoctorReport {
+	ok: boolean;
+	status: BotDoctorCheckStatus;
+	checkedAt: number;
+	hostMode: BotHostMode;
+	hostBackend?: RemoteHostBackend | "local" | null;
+	checks: BotDoctorCheck[];
+	summary: {
+		ok: number;
+		warn: number;
+		error: number;
+	};
+}
+
+export interface BotDoctorHealResult {
+	ok: boolean;
+	action: BotDoctorHealAction;
+	message: string;
+	details?: Record<string, string | number | boolean | null>;
+	report?: BotDoctorReport;
+	error?: string;
+}
+
+export type BotOpenDrawer = "inbox" | "briefings" | "brain";
+
+/** Deep-link target used when opening Bots from OS notifications or Screen Ask (W2-14 / W2-15). */
+export interface BotOpenTarget {
+	kind: "bot" | "group";
+	id: string;
+	drawer?: BotOpenDrawer;
+	hostMode?: BotHostMode;
+	hostId?: string | null;
+}
+
 export interface BotManagedExtensionInfo {
 	slug: string;
 	kind: "extension" | "mcp";
@@ -809,17 +961,63 @@ export interface CompanionBridgeStatus {
 
 export type MessagingChannelKind = "telegram" | "feishu" | "discord" | "slack" | "webhook";
 
+export type ChannelDeliveryKind = "briefing" | "approval" | "human_request" | "text";
+
+export type ChannelEventFilterType = "briefing" | "approval" | "human_request";
+
+export interface ChannelDeliveryRecord {
+	id: string;
+	ts: number;
+	kind: ChannelDeliveryKind;
+	ok: boolean;
+	statusCode?: number;
+	error?: string;
+	suppressed?: "quiet_hours" | "dedup" | "disabled" | "filtered";
+	botId?: string | null;
+	groupId?: string | null;
+	summary?: string | null;
+}
+
+export type MessagingChannelMode = "webhook" | "socket" | "gateway" | "ws";
+
 export interface MessagingChannelConfig {
 	id: string;
 	kind: MessagingChannelKind;
 	name: string;
 	enabled: boolean;
+	/** Optional transport mode: outbound-only `"webhook"` (default) or zero-public-URL two-way `"socket"` (Slack), `"gateway"` (Discord), `"ws"` (Feishu/Lark). */
+	mode?: MessagingChannelMode;
+	botToken?: string | null;
 	botTokenConfigured?: boolean;
+	/** Slack Socket Mode app-level token (`xapp-...`, `connections:write`). */
+	appToken?: string | null;
+	appTokenConfigured?: boolean;
+	/** Feishu / Lark Open Platform App ID for WebSocket long connection (`mode: "ws"`). */
+	appId?: string | null;
+	/** Feishu / Lark Open Platform App Secret for WebSocket long connection (`mode: "ws"`). */
+	appSecret?: string | null;
+	appSecretConfigured?: boolean;
+	/** Feishu China (`"feishu"`, `open.feishu.cn`) vs Lark International (`"lark"`, `open.larksuite.com`). */
+	domain?: "feishu" | "lark";
 	chatId?: string | null;
 	webhookUrl?: string | null;
+	/** Allowed channel / chat IDs for inbound two-way commands (Slack / Discord / Feishu). */
+	allowedChannelIds?: string[];
+	/** Allowed user / sender IDs for inbound two-way commands and interactive button actions. */
+	allowedUserIds?: string[];
+	/** Optional Discord Gateway v10 intents bitmask override. */
+	intents?: number;
 	deliverTiers?: BotBriefingTier[];
 	allowApprovals?: boolean;
 	allowInboundCommands?: boolean;
+	/** Optional routing filter: only deliver outbound events originating from these bot IDs (F-23). */
+	botIds?: string[];
+	/** Optional routing filter: only deliver outbound events originating from these group IDs (F-23). */
+	groupIds?: string[];
+	/** Optional routing filter: restrict which outbound event types are delivered (F-23). */
+	eventTypes?: ChannelEventFilterType[];
+	/** Optional minimum briefing tier threshold ("digest" | "proactive" | "urgent") (F-23). */
+	minTier?: BotBriefingTier;
 	updatedAt: number;
 }
 
@@ -946,7 +1144,14 @@ export interface BotContainerStats {
 
 export type BotGroupKind = "persistent" | "mission";
 export type BotGroupMessageStance = "opening" | "input" | "critique" | "synthesis";
-export type BotGroupSessionStatus = "running" | "concluded" | "interrupted" | "cancelled" | "failed";
+export type BotGroupSessionStatus = "running" | "paused" | "concluded" | "interrupted" | "cancelled" | "failed";
+
+export interface StartGroupSessionInput {
+	topic: string;
+	openingMessage?: string;
+	participantIds?: string[];
+	maxRounds?: number;
+}
 
 export interface BotGroup {
 	id: string;
@@ -1044,6 +1249,14 @@ export interface BotCancelDelegationResult {
 	error?: string;
 }
 
+export interface BotRetryDelegationResult {
+	ok: boolean;
+	workRef: string;
+	previousWorkRef: string;
+	delegation?: BotDelegation | null;
+	error?: string;
+}
+
 export interface BotActiveCompanionCall {
 	callId: string;
 	fromHostKey?: string | null;
@@ -1099,6 +1312,7 @@ export interface BotMessageSearchHit {
 	targetId: string;
 	messageId: string;
 	runId: string | null;
+	threadId?: string | null;
 	senderName: string;
 	senderBotId: string | null;
 	snippet: string;
@@ -1111,6 +1325,38 @@ export interface BotFileEntry {
 	kind: "file" | "dir";
 	size: number;
 	updatedAt: number;
+}
+
+export interface BotDeleteFileOptions {
+	recursive?: boolean;
+}
+
+export interface BotTerminalOpenOptions {
+	cols: number;
+	rows: number;
+	shell?: string;
+}
+
+export interface BotTerminalOpenResult {
+	sessionId: string;
+	botId: string;
+	cols: number;
+	rows: number;
+	shell?: string | null;
+}
+
+export interface BotTerminalEvent {
+	sessionId: string;
+	botId: string;
+	type: "output" | "exit" | "error";
+	data?: string;
+	exitCode?: number | null;
+	error?: string;
+}
+
+export interface BotTerminalTicketResult {
+	ticket: string;
+	expiresAt: number;
 }
 
 export interface BotWebhook {
@@ -1139,6 +1385,21 @@ export interface UpdateBotWebhookInput {
 	promptTemplate?: string;
 	enabled?: boolean;
 	rateLimitPerMin?: number;
+}
+
+export interface BotWebhookTestResult {
+	ok: boolean;
+	webhookId: string;
+	runId?: string | null;
+	message?: string;
+	error?: string;
+}
+
+export interface BotWebhookRotateSecretResult {
+	ok: boolean;
+	webhook: BotWebhook;
+	/** Raw rotated signing secret returned ONCE on rotation. */
+	secret: string;
 }
 
 export interface BotFileWatch {
@@ -1172,6 +1433,15 @@ export interface UpdateBotFileWatchInput {
 	promptTemplate?: string;
 	enabled?: boolean;
 	cooldownSec?: number;
+}
+
+export interface BotFileWatchTestResult {
+	ok: boolean;
+	watchId: string;
+	matchedFiles?: string[];
+	runId?: string | null;
+	message?: string;
+	error?: string;
 }
 
 export interface LocalDockerStatus {
@@ -1252,6 +1522,7 @@ export type BotEvent =
 	| { type: "group.deleted"; groupId: string }
 	| { type: "group.message.created"; message: BotGroupMessage }
 	| { type: "group.message.updated"; message: BotGroupMessage }
+	| { type: "group.messages.cleared"; groupId: string; clearedCount?: number }
 	| { type: "group.delta"; groupId: string; botId: string; runId: string; delta: string; replace?: boolean }
 	| { type: "group.session.updated"; session: BotGroupSession }
 	| { type: "delegation.updated"; delegation: BotDelegation }
@@ -1316,6 +1587,18 @@ export type BotEvent =
 	| { type: "wait.deleted"; waitId: string; botId: string }
 	| { type: "queue.reordered"; botId: string; threadId?: string | null; runIds: string[] }
 	| {
+			type: "budget.alert";
+			scope: "workspace" | "bot";
+			period: "daily" | "monthly";
+			botId?: string | null;
+			botName?: string | null;
+			spentUsd: number;
+			capUsd: number;
+			thresholdPercent: number;
+			exceeded: boolean;
+			at: number;
+	  }
+	| {
 			type: "log";
 			botId: string;
 			level: "info" | "warn" | "error";
@@ -1335,6 +1618,8 @@ export interface CreateBotInput {
 	model?: string;
 	/** Ordered backup models used automatically if the primary model fails/times out. */
 	fallbackModels?: string[];
+	/** Optional per-bot reasoning/thinking effort override (F-10). */
+	thinkingLevel?: string | null;
 	engine?: BotEngine;
 	section?: string | null;
 	pinned?: boolean;
@@ -1368,6 +1653,7 @@ export type UpdateBotInput = Partial<
 		| "instructions"
 		| "model"
 		| "fallbackModels"
+		| "thinkingLevel"
 		| "section"
 		| "pinned"
 		| "approvalMode"
@@ -1613,6 +1899,12 @@ export interface BotMcpGrantPublic {
 	revokedAt: number | null;
 	createdAt: number;
 	lastUsedAt: number | null;
+	/** Live USD spent today under this grant (F-19). */
+	dailySpendUsd?: number;
+	/** Live call count in the trailing 60 minutes under this grant (F-19). */
+	callsLastHour?: number;
+	/** Live number of in-flight calls executing under this grant (F-19). */
+	activeInFlight?: number;
 }
 
 export interface CreateBotMcpGrantInput {
@@ -1622,6 +1914,28 @@ export interface CreateBotMcpGrantInput {
 	rateLimitPerHour?: number;
 	maxConcurrent?: number;
 	dailyBudgetUsd?: number | null;
+}
+
+export interface UpdateBotMcpGrantInput {
+	name?: string;
+	allowedBotIds?: string[];
+	allowedActions?: BotMcpGrantAction[];
+	rateLimitPerHour?: number;
+	maxConcurrent?: number;
+	dailyBudgetUsd?: number | null;
+}
+
+export interface BotMcpGrantCallLog {
+	id: string;
+	grantId: string;
+	botId?: string | null;
+	action: string;
+	toolName?: string | null;
+	ok: boolean;
+	costUsd?: number | null;
+	durationMs?: number | null;
+	error?: string | null;
+	createdAt: number;
 }
 
 export interface CreateBotMcpGrantResult {
@@ -1634,6 +1948,8 @@ export interface BotMcpServerStatus {
 	enabled: boolean;
 	endpointUrl: string | null;
 	port?: number | null;
+	requestedPort?: number | null;
+	portConflictWarning?: string | null;
 	grants: BotMcpGrantPublic[];
 }
 
@@ -1705,6 +2021,7 @@ export interface BotMigrationBotRecord {
 	instructions: string;
 	model: string;
 	fallbackModels?: string[];
+	thinkingLevel?: string | null;
 	section?: string | null;
 	pinned?: boolean;
 	approvalMode: BotApprovalMode;
@@ -1728,6 +2045,10 @@ export interface BotMigrationGroupRecord {
 	notice?: string;
 	memberSourceBotIds: string[];
 	adminSourceBotId?: string | null;
+	ownerSourceBotId?: string | null;
+	ownerBotId?: string | null;
+	kind?: BotGroupKind;
+	archived?: boolean;
 	mode: "admin" | "everyone";
 	section?: string | null;
 	pinned?: boolean;
@@ -1749,6 +2070,9 @@ export interface BotMigrationRoutineRecord {
 	misfirePolicy?: BotRoutineMisfirePolicy;
 	track?: BotRoutineTrack;
 	ownerBotId?: string;
+	ownerSourceBotId?: string | null;
+	targetGroupId?: string | null;
+	targetSourceGroupId?: string | null;
 }
 
 export interface BotMigrationMemoryRecord {
@@ -1890,6 +2214,8 @@ export interface BotAutonomyTrackRunSummary {
 	model: string | null;
 	inputTokens: number;
 	outputTokens: number;
+	cacheReadTokens?: number;
+	cacheWriteTokens?: number;
 	costUsd: number;
 	turns: number;
 }

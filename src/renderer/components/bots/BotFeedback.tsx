@@ -162,19 +162,20 @@ export function BotConnectionBanner({ onOpenSettings }: { onOpenSettings?: () =>
 	const clearError = useBotHostStore(state => state.clearError);
 	const isConnecting = connecting || connectionState === "connecting";
 	const reconnecting = connectionState === "reconnecting";
+	const [graceTick, setGraceTick] = useState(0);
 	const inSilentReconnectGrace =
 		reconnecting &&
 		hostBootstrapLoaded &&
 		!error &&
 		reconnectingSince !== null &&
 		Date.now() - reconnectingSince < RECONNECT_BANNER_GRACE_MS;
-	const [, setGraceTick] = useState(0);
 	useEffect(() => {
+		void graceTick;
 		if (!inSilentReconnectGrace || reconnectingSince === null) return;
 		const remaining = Math.max(50, RECONNECT_BANNER_GRACE_MS - (Date.now() - reconnectingSince));
 		const timer = setTimeout(() => setGraceTick(n => n + 1), remaining);
 		return () => clearTimeout(timer);
-	}, [inSilentReconnectGrace, reconnectingSince]);
+	}, [inSilentReconnectGrace, reconnectingSince, graceTick]);
 	if (hostSafeMode?.active) return null;
 	if (inSilentReconnectGrace) return null;
 	if (connected && !isConnecting && !reconnecting && !error) return null;

@@ -1,12 +1,13 @@
 import { Database } from "bun:sqlite";
-import { constants as fsConstants, realpathSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { constants as fsConstants, realpathSync, type Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as posixPath from "node:path/posix";
 import type { Subprocess } from "bun";
 import { isValidVaultKeyName } from "../../shared/bot-core/secret-vault";
-import { BOT_SIDECAR_RETRY_YAML } from "../../shared/bot-retry";
+import { BOT_SIDECAR_RETRY_YAML, isDefaultPrimaryModelKey } from "../../shared/bot-retry";
 import type { RpcChunkFrame } from "../../shared/rpc-types";
 import { ChunkReassembler } from "../rpc-bridge";
 import {
@@ -34,6 +35,9 @@ import {
 	type BotCommandOptions,
 	type BotCommandResult,
 	type BotHostSupervisor,
+	type BotTerminalCallbacks,
+	type BotTerminalOptions,
+	type BotTerminalSession,
 	type ExecSession,
 	MAX_FILE_BODY_BYTES,
 	normalizeCommandCallArgs,
@@ -46,6 +50,20 @@ export { ensureAgentDbSchemaVersion, mergeAgentDbCredentials, mergeModelsYamlStr
 
 const COMMAND_TIMEOUT_MS = 120_000;
 const MAX_COMMAND_OUTPUT_BYTES = 12 * 1024 * 1024;
+const TERMINAL_COALESCE_MS = 16;
+const TERMINAL_IMMEDIATE_FLUSH_CHARS = 32 * 1024;
+const MAX_TERMINAL_PAUSE_BUFFER_CHARS = 512 * 1024;
+const SAFE_SHELL_BASENAMES = new Set([
+	"sh",
+	"bash",
+	"zsh",
+	"fish",
+	"pwsh",
+	"powershell",
+	"powershell.exe",
+	"cmd",
+	"cmd.exe",
+]);
 const MAX_EXEC_EXTRA_ENV_ENTRIES = 64;
 const RESERVED_EXEC_ENV_KEYS = new Set([
 	"PATH",
@@ -76,6 +94,16 @@ const FORBIDDEN_WORKDIR_PREFIXES = [
 	"/sys",
 	"/dev",
 ];
+const FORBIDDEN_WINDOWS_WORKDIR_PREFIXES = [
+	"c:/windows",
+	"c:/program files",
+	"c:/program files (x86)",
+	"c:/programdata",
+	"c:/system volume information",
+];
+const WINDOWS_DRIVE_ROOT_RE = /^[a-z]:[/\\]?$/i;
+const WINDOWS_UNC_ROOT_RE = /^[/\\]{2}[^/\\]+[/\\][^/\\]+[/\\]?$/;
+const WINDOWS_ABS_RE = /^(?:[a-z]:[/\\]|[/\\]{2}[^/\\]+[/\\][^/\\]+)/i;
 
 export interface NativeHostSupervisorOptions {
 	dataDir: string;
@@ -111,24 +139,99 @@ function resolveRealPathOrNearestAncestor(targetPath: string): string {
 	}
 }
 
-export function validateNativeWorkDir(raw: string): string | null {
+const WINDOWS_DEVICE_PREFIX_RE = /^[/\\]{2}[?.][/\\]/;
+
+function buildDynamicWindowsForbiddenPrefixes(): string[] {
+	return [
+		...FORBIDDEN_WINDOWS_WORKDIR_PREFIXES,
+		...[
+			process.env.SystemRoot,
+			process.env.WINDIR,
+			process.env.ProgramFiles,
+			process.env["ProgramFiles(x86)"],
+			process.env.ProgramData,
+		]
+			.filter((val): val is string => typeof val === "string" && val.trim().length > 0)
+			.map(val => {
+				const trimmedVal = val.trim();
+				const resolvedVal = WINDOWS_ABS_RE.test(trimmedVal) ? path.win32.resolve(trimmedVal) : trimmedVal;
+				return resolvedVal.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+			}),
+	];
+}
+
+function isForbiddenWindowsWorkDir(
+	candidate: string,
+	dynamicWinPrefixes: readonly string[],
+	homeNorms: readonly string[],
+): boolean {
+	if (WINDOWS_DEVICE_PREFIX_RE.test(candidate)) return true;
+	if (
+		WINDOWS_DRIVE_ROOT_RE.test(candidate) ||
+		WINDOWS_UNC_ROOT_RE.test(candidate) ||
+		!WINDOWS_ABS_RE.test(candidate)
+	) {
+		return true;
+	}
+	const lowerNorm = candidate.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+	for (const forbidden of dynamicWinPrefixes) {
+		if (lowerNorm === forbidden || lowerNorm.startsWith(`${forbidden}/`)) return true;
+	}
+	for (const homeNorm of homeNorms) {
+		if (!homeNorm) continue;
+		if (lowerNorm === homeNorm) return true;
+		for (const sensitive of [".ssh", ".gnupg", ".aws", ".kube", ".docker"]) {
+			if (lowerNorm === `${homeNorm}/${sensitive}` || lowerNorm.startsWith(`${homeNorm}/${sensitive}/`)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+export function validateNativeWorkDir(raw: string, platform: NodeJS.Platform = process.platform): string | null {
 	let trimmed = raw.trim();
 	if (!trimmed || trimmed.includes("\0")) return null;
 	if (trimmed === "~") return null;
-	if (trimmed.startsWith("~/")) {
+	if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
 		trimmed = path.join(os.homedir(), trimmed.slice(2));
+	}
+	const isWinStyle = platform === "win32" || WINDOWS_ABS_RE.test(trimmed) || WINDOWS_DEVICE_PREFIX_RE.test(trimmed);
+	const dynamicWinPrefixes = isWinStyle ? buildDynamicWindowsForbiddenPrefixes() : [];
+	if (isWinStyle) {
+		if (WINDOWS_DEVICE_PREFIX_RE.test(trimmed) || !WINDOWS_ABS_RE.test(trimmed)) {
+			return null;
+		}
+		const winResolved = path.win32.resolve(trimmed);
+		const rawHomeNorm = os.homedir().replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+		if (isForbiddenWindowsWorkDir(winResolved, dynamicWinPrefixes, rawHomeNorm ? [rawHomeNorm] : [])) {
+			return null;
+		}
+		if (process.platform !== "win32") {
+			// When validating a Windows path on non-Windows hosts (e.g. unit tests), return the resolved Windows path.
+			return winResolved;
+		}
+		trimmed = winResolved;
 	}
 	if (!path.isAbsolute(trimmed)) return null;
 	const resolved = path.resolve(trimmed);
 	const canonical = resolveRealPathOrNearestAncestor(resolved);
-	const caseInsensitive = process.platform === "darwin" || process.platform === "win32";
-	const norm = (value: string) => (caseInsensitive ? value.toLowerCase() : value);
+	const caseInsensitive = platform === "darwin" || platform === "win32";
+	const norm = (value: string) => {
+		const unified = value.replaceAll("\\", "/").replace(/\/+$/, "") || "/";
+		return caseInsensitive ? unified.toLowerCase() : unified;
+	};
 	const homeResolved = path.resolve(os.homedir());
 	const homeCanonical = resolveRealPathOrNearestAncestor(homeResolved);
+	const winHomeNorms = isWinStyle
+		? [homeResolved, homeCanonical].map(h => h.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase())
+		: [];
 	const candidates = [resolved, canonical];
 	for (const candidate of candidates) {
 		const c = norm(candidate);
-		if (c === "/" || c === norm(homeResolved) || c === norm(homeCanonical)) return null;
+		if (c === "/" || WINDOWS_DRIVE_ROOT_RE.test(candidate) || WINDOWS_UNC_ROOT_RE.test(candidate)) return null;
+		if (isWinStyle && isForbiddenWindowsWorkDir(candidate, dynamicWinPrefixes, winHomeNorms)) return null;
+		if (c === norm(homeResolved) || c === norm(homeCanonical)) return null;
 		for (const forbidden of FORBIDDEN_WORKDIR_PREFIXES) {
 			const f = norm(forbidden);
 			if (c === f || c.startsWith(`${f}/`)) return null;
@@ -136,28 +239,37 @@ export function validateNativeWorkDir(raw: string): string | null {
 		for (const sensitive of [".ssh", ".gnupg", ".aws", ".kube", ".docker"]) {
 			for (const baseHome of [homeResolved, homeCanonical]) {
 				const sensPath = norm(path.join(baseHome, sensitive));
-				if (c === sensPath || c.startsWith(`${sensPath}${path.sep}`)) return null;
+				if (c === sensPath || c.startsWith(`${sensPath}/`)) return null;
 			}
 		}
 	}
 	return canonical;
 }
 
-function resolveDefaultOmpBin(explicit?: string, dataDir?: string): string {
+export function resolveDefaultOmpBin(
+	explicit?: string,
+	dataDir?: string,
+	platform: NodeJS.Platform = process.platform,
+): string {
 	const candidate = explicit?.trim() || process.env.OMP_BOT_BIN?.trim();
 	if (candidate) return candidate;
-	// Prefer a managed fork sidecar in <hostDir>/bin/omp over a generic PATH omp (which may be upstream npm).
+	// Prefer a managed fork sidecar in <hostDir>/bin/omp(.exe) over a generic PATH omp (which may be upstream npm).
 	const hostDir = process.env.OMP_BOT_HOST_DIR?.trim() || (dataDir ? path.dirname(path.resolve(dataDir)) : "");
+	const binNames = platform === "win32" ? ["omp.exe", "omp"] : ["omp", "omp.exe"];
 	if (hostDir) {
-		const managed = path.join(hostDir, "bin", "omp");
-		try {
-			if (Bun.file(managed).size > 0) return managed;
-		} catch {
-			// not provisioned yet
+		for (const binName of binNames) {
+			const managed = path.join(hostDir, "bin", binName);
+			try {
+				if (Bun.file(managed).size > 0) return managed;
+			} catch {
+				// not provisioned yet
+			}
 		}
 	}
-	const onPath = Bun.which("omp");
-	if (onPath) return onPath;
+	for (const binName of binNames) {
+		const onPath = Bun.which(binName);
+		if (onPath) return onPath;
+	}
 	const home = os.homedir();
 	const fallbacks = [
 		...(process.platform === "darwin"
@@ -276,7 +388,12 @@ async function readLinuxMemAvailableBytes(): Promise<number | null> {
 const SHELL_BOUNDARY_BEFORE = new Set([" ", "\t", "\n", "\r", "=", ":", "(", ";", "&", "|", "<", ">", "'", '"', "`"]);
 const SHELL_BOUNDARY_AFTER = new Set(["/", " ", "\t", "\n", "\r", ":", ")", ";", "&", "|", "<", ">", "'", '"', "`"]);
 
-function escapeForShellContext(value: string, quote: "none" | "single" | "double"): string {
+function escapeForShellContext(value: string, quote: "none" | "single" | "double", shell: "posix" | "cmd"): string {
+	if (shell === "cmd") {
+		const safe = value.replaceAll('"', '""');
+		if (quote === "double") return safe;
+		return /[\s&|<>^%()]/.test(safe) ? `"${safe}"` : safe;
+	}
 	if (quote === "single") {
 		return value.replaceAll("'", "'\\''");
 	}
@@ -288,13 +405,15 @@ function escapeForShellContext(value: string, quote: "none" | "single" | "double
 
 /**
  * Safely rewrite virtual container paths (`/data/.omp/agent/sessions`, `/data/.omp/agent`,
- * `/data/workspace`) inside POSIX shell script strings (`sh -c "<script>"`) while honoring
- * quote context so host paths containing spaces or shell metacharacters cannot inject syntax.
+ * `/data/workspace`) inside POSIX (`sh -c`) or Windows (`cmd.exe /c`) shell script strings
+ * while honoring quote context so host paths containing spaces or metacharacters cannot inject syntax.
  */
 export function rewriteVirtualPathsInShellScript(
 	script: string,
 	mappings: { sessionDir: string; agentDir: string; workspaceDir: string },
+	options?: { shell?: "posix" | "cmd" },
 ): { script: string; rewroteSessions: boolean } {
+	const shell = options?.shell ?? "posix";
 	if (!script.includes("/data/.omp/agent") && !script.includes("/data/workspace")) {
 		return { script, rewroteSessions: false };
 	}
@@ -409,7 +528,7 @@ export function rewriteVirtualPathsInShellScript(
 					const nextIdx = i + rule.prefix.length;
 					const nextChar = nextIdx < script.length ? script[nextIdx]! : null;
 					if (nextChar !== null && !SHELL_BOUNDARY_AFTER.has(nextChar)) continue;
-					out += escapeForShellContext(rule.target, currentFrame().quote);
+					out += escapeForShellContext(rule.target, currentFrame().quote, shell);
 					if (rule.isSessions) rewroteSessions = true;
 					i = nextIdx;
 					matched = true;
@@ -426,10 +545,7 @@ export function rewriteVirtualPathsInShellScript(
 	return { script: out, rewroteSessions };
 }
 
-function killProcessGroup(
-	proc: Subprocess<"pipe" | "ignore", "pipe", "pipe">,
-	signal: NodeJS.Signals = "SIGTERM",
-): void {
+function killProcessGroup(proc: Pick<Subprocess, "pid" | "kill">, signal: NodeJS.Signals = "SIGTERM"): void {
 	const pid = proc.pid;
 	if (process.platform !== "win32" && Number.isInteger(pid) && pid > 0) {
 		try {
@@ -444,6 +560,34 @@ function killProcessGroup(
 	} catch {
 		// ignore already exited child
 	}
+}
+
+function resolveNativeTerminalShell(requested: string | undefined, platform: NodeJS.Platform): string[] {
+	const clean = requested?.trim() ?? "";
+	if (clean && !/[\0\r\n;|&`$()<>]/.test(clean)) {
+		const base = path.basename(clean).toLowerCase();
+		if (SAFE_SHELL_BASENAMES.has(base)) {
+			if (path.isAbsolute(clean)) {
+				return base === "cmd.exe" || base === "cmd" ? [clean] : [clean, "-i"];
+			}
+			const resolved = Bun.which(clean);
+			if (resolved) {
+				return base === "cmd.exe" || base === "cmd" ? [resolved] : [resolved, "-i"];
+			}
+		}
+	}
+	if (platform === "win32") {
+		const ps = Bun.which("pwsh.exe") ?? Bun.which("powershell.exe");
+		if (ps) return [ps, "-NoLogo"];
+		return [process.env.COMSPEC?.trim() || "cmd.exe"];
+	}
+	const envShell = process.env.SHELL?.trim();
+	if (envShell && path.isAbsolute(envShell) && SAFE_SHELL_BASENAMES.has(path.basename(envShell).toLowerCase())) {
+		return [envShell, "-i"];
+	}
+	const bash = Bun.which("bash");
+	if (bash) return [bash, "-i"];
+	return ["/bin/sh", "-i"];
 }
 
 /**
@@ -475,12 +619,14 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 	readonly #getBotWorkDir?: (botId: string) => string | null;
 	readonly #botStates = new Map<string, NativeBotRecord>();
 	readonly #activeProcs = new Map<string, Set<Subprocess<"pipe" | "ignore", "pipe", "pipe">>>();
+	readonly #activeTerminals = new Map<string, Set<() => void>>();
+	readonly #sweptRuntimeBots = new Set<string>();
 
 	constructor(options: NativeHostSupervisorOptions) {
 		this.#dataDir = path.resolve(options.dataDir);
 		this.#explicitAgentDir = Boolean(options.agentDir?.trim());
 		this.#agentDir = path.resolve(options.agentDir ?? path.join(os.homedir(), ".omp", "agent"));
-		this.#ompBin = resolveDefaultOmpBin(options.ompBin, this.#dataDir);
+		this.#ompBin = resolveDefaultOmpBin(options.ompBin, this.#dataDir, options.platform ?? process.platform);
 		this.#platform = options.platform ?? process.platform;
 		this.#getBotWorkDir = options.getBotWorkDir;
 	}
@@ -634,6 +780,18 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 	}
 
 	#killBotProcesses(botId: string): void {
+		const terminals = this.#activeTerminals.get(botId);
+		if (terminals) {
+			for (const closeFn of [...terminals]) {
+				try {
+					closeFn();
+				} catch {
+					// ignore terminal teardown errors
+				}
+			}
+			terminals.clear();
+			this.#activeTerminals.delete(botId);
+		}
 		const procs = this.#activeProcs.get(botId);
 		if (!procs) return;
 		for (const proc of procs) {
@@ -789,20 +947,26 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			? path.dirname(path.resolve(this.#agentDir))
 			: path.join(os.homedir(), process.env.PI_CONFIG_DIR?.trim() || ".omp");
 
-		const specialNames = new Set(["agent.db", "models.yml", "auth.json", "config.yml", "mcp.json"]);
+		const specialNames = new Set(["agent.db", "models.yml", "models.yaml", "auth.json", "config.yml", "mcp.json"]);
 		const pluginEntries = entries.filter(e => e.path.startsWith("omp-plugins/"));
 		const directEntries = entries.filter(e => !specialNames.has(e.path) && !e.path.startsWith("omp-plugins/"));
-		const onlyIfMissingEntries = entries.filter(e => e.path === "config.yml");
+		const configEntries = entries.filter(e => e.path === "config.yml");
 		const agentDbEntry = entries.find(e => e.path === "agent.db" && e.kind === "file");
-		const modelsEntry = entries.find(e => e.path === "models.yml" && e.kind === "file");
+		const modelsEntry = entries.find(e => (e.path === "models.yml" || e.path === "models.yaml") && e.kind === "file");
 		const authEntry = entries.find(e => e.path === "auth.json" && e.kind === "file");
 		const mcpEntry = entries.find(e => e.path === "mcp.json" && e.kind === "file");
 
-		if (onlyIfMissingEntries.length > 0) {
-			await extractSafeTarEntries(onlyIfMissingEntries, this.#agentDir, { privateMode: true, onlyIfMissing: true });
+		if (configEntries.length > 0) {
+			await extractSafeTarEntries(configEntries, this.#agentDir, {
+				privateMode: true,
+				onlyIfMissing: !preferSeed,
+			});
 		}
 		if (directEntries.length > 0) {
-			await extractSafeTarEntries(directEntries, this.#agentDir, { privateMode: true });
+			await extractSafeTarEntries(directEntries, this.#agentDir, {
+				privateMode: true,
+				onlyIfMissing: !preferSeed,
+			});
 		}
 		if (agentDbEntry || removedCredentialProviders.length > 0) {
 			const dbPath = path.join(this.#agentDir, "agent.db");
@@ -835,7 +999,13 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		}
 		if (modelsEntry || removedProviders.length > 0) {
 			const modelsPath = path.join(this.#agentDir, "models.yml");
-			const existingModels = await fs.readFile(modelsPath, "utf8").catch(() => null);
+			const modelsYamlPath = path.join(this.#agentDir, "models.yaml");
+			const existingYml = await fs.readFile(modelsPath, "utf8").catch(() => null);
+			const existingYaml = await fs.readFile(modelsYamlPath, "utf8").catch(() => null);
+			const existingModels =
+				existingYml !== null && existingYaml !== null
+					? mergeModelsYamlStrings(existingYaml, existingYml, { preferSeed: true })
+					: (existingYml ?? existingYaml);
 			const seedModelsText = modelsEntry ? new TextDecoder().decode(modelsEntry.content) : "";
 			if (existingModels !== null || seedModelsText.trim()) {
 				const merged = mergeModelsYamlStrings(existingModels, seedModelsText, {
@@ -862,7 +1032,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			const existingMcp = await fs.readFile(mcpPath, "utf8").catch(() => null);
 			const merged = mergeMcpJsonStrings(existingMcp, new TextDecoder().decode(mcpEntry.content), {
 				includeSecrets: true,
-				preferSeed: true,
+				preferSeed,
 			});
 			await writePrivateFileNoFollow(mcpPath, merged);
 		}
@@ -929,11 +1099,15 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		let rewriteSessions = false;
 		const mappedArgs = args.map((arg, index) => {
 			if ((isPosixShellWrapper && index === 2) || (winCmdScriptIdx >= 0 && index === winCmdScriptIdx)) {
-				const rewritten = rewriteVirtualPathsInShellScript(arg, {
-					sessionDir,
-					agentDir: this.#agentDir,
-					workspaceDir,
-				});
+				const rewritten = rewriteVirtualPathsInShellScript(
+					arg,
+					{
+						sessionDir,
+						agentDir: this.#agentDir,
+						workspaceDir,
+					},
+					{ shell: winCmdScriptIdx >= 0 && index === winCmdScriptIdx ? "cmd" : "posix" },
+				);
 				if (rewritten.rewroteSessions) rewriteSessions = true;
 				return rewritten.script;
 			}
@@ -1133,6 +1307,279 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		}
 	}
 
+	async deleteFile(botId: string, filePath: string, options?: { recursive?: boolean }): Promise<void> {
+		await this.#ensureDirs(botId);
+		const { rootDir, fullPath } = this.#resolveVirtualPath(botId, filePath);
+		if (path.resolve(fullPath) === path.resolve(rootDir)) {
+			throw new RequestBodyError("Refusing to delete root directory.", 400);
+		}
+		const realParent = await this.#assertContainedRealPath(rootDir, path.dirname(fullPath));
+		const safeTarget = path.join(realParent, path.basename(fullPath));
+		let st: Stats;
+		try {
+			st = await fs.lstat(safeTarget);
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+				throw new RequestBodyError("File or directory not found.", 404);
+			}
+			throw err;
+		}
+		if (st.isSymbolicLink()) {
+			throw new RequestBodyError("Refusing to delete symlink.", 400);
+		}
+		if (st.isDirectory()) {
+			if (options?.recursive) {
+				await fs.rm(safeTarget, { recursive: true, force: false });
+			} else {
+				try {
+					await fs.rmdir(safeTarget);
+				} catch (err) {
+					const code = (err as NodeJS.ErrnoException).code;
+					if (code === "ENOTEMPTY" || code === "EEXIST") {
+						throw new RequestBodyError("Directory is not empty (pass recursive: true to delete).", 400);
+					}
+					throw err;
+				}
+			}
+			return;
+		}
+		await fs.unlink(safeTarget);
+	}
+
+	async mkdir(botId: string, dirPath: string): Promise<void> {
+		await this.#ensureDirs(botId);
+		const { rootDir, fullPath } = this.#resolveVirtualPath(botId, dirPath);
+		await this.#ensureContainedSubdir(rootDir, fullPath);
+	}
+
+	async renameFile(botId: string, fromPath: string, toPath: string): Promise<void> {
+		await this.#ensureDirs(botId);
+		const fromResolved = this.#resolveVirtualPath(botId, fromPath);
+		const toResolved = this.#resolveVirtualPath(botId, toPath);
+		if (fromResolved.namespace !== toResolved.namespace) {
+			throw new RequestBodyError("Cannot move entries across storage namespaces.", 400);
+		}
+		if (
+			path.resolve(fromResolved.fullPath) === path.resolve(fromResolved.rootDir) ||
+			path.resolve(toResolved.fullPath) === path.resolve(toResolved.rootDir)
+		) {
+			throw new RequestBodyError("Refusing to rename root directory.", 400);
+		}
+		const realFromParent = await this.#assertContainedRealPath(
+			fromResolved.rootDir,
+			path.dirname(fromResolved.fullPath),
+		);
+		const safeFrom = path.join(realFromParent, path.basename(fromResolved.fullPath));
+		let fromStat: Stats;
+		try {
+			fromStat = await fs.lstat(safeFrom);
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+				throw new RequestBodyError("Source path not found.", 404);
+			}
+			throw err;
+		}
+		if (fromStat.isSymbolicLink()) {
+			throw new RequestBodyError("Refusing to rename symlink.", 400);
+		}
+		const realToParent = await this.#ensureContainedSubdir(toResolved.rootDir, path.dirname(toResolved.fullPath));
+		const safeTo = path.join(realToParent, path.basename(toResolved.fullPath));
+		try {
+			const existingTo = await fs.lstat(safeTo);
+			if (existingTo.isSymbolicLink()) {
+				throw new RequestBodyError("Refusing to overwrite symlink.", 400);
+			}
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+		}
+		await fs.rename(safeFrom, safeTo);
+	}
+
+	async openTerminal(
+		botId: string,
+		options: BotTerminalOptions,
+		callbacks: BotTerminalCallbacks,
+	): Promise<BotTerminalSession> {
+		const { workspaceDir } = await this.#ensureDirs(botId);
+		const cols = Math.max(20, Math.min(400, Math.floor(options.cols ?? 80)));
+		const rows = Math.max(5, Math.min(200, Math.floor(options.rows ?? 24)));
+		const shellArgs = resolveNativeTerminalShell(options.shell, this.#platform);
+		const decoder = new TextDecoder("utf-8", { fatal: false });
+		let pendingOutput = "";
+		let flushTimer: NodeJS.Timeout | null = null;
+		let paused = false;
+		let closed = false;
+		let exitNotified = false;
+		let overflowNoted = false;
+
+		const flushNow = () => {
+			if (flushTimer !== null) {
+				clearTimeout(flushTimer);
+				flushTimer = null;
+			}
+			if (paused || closed || pendingOutput.length === 0) return;
+			const chunk = pendingOutput;
+			pendingOutput = "";
+			overflowNoted = false;
+			try {
+				callbacks.onOutput(chunk);
+			} catch {
+				// isolate callback errors
+			}
+		};
+
+		const scheduleFlush = () => {
+			if (paused || closed || flushTimer !== null) return;
+			if (pendingOutput.length >= TERMINAL_IMMEDIATE_FLUSH_CHARS) {
+				flushNow();
+				return;
+			}
+			flushTimer = setTimeout(() => {
+				flushTimer = null;
+				flushNow();
+			}, TERMINAL_COALESCE_MS);
+			flushTimer.unref?.();
+		};
+
+		const appendOutput = (text: string) => {
+			if (!text || closed) return;
+			if (pendingOutput.length + text.length > MAX_TERMINAL_PAUSE_BUFFER_CHARS) {
+				const notice = overflowNoted ? "" : "\r\n[output truncated due to backpressure]\r\n";
+				overflowNoted = true;
+				const combined = pendingOutput + text;
+				pendingOutput =
+					notice +
+					combined.slice(Math.max(0, combined.length - (MAX_TERMINAL_PAUSE_BUFFER_CHARS - notice.length)));
+			} else {
+				pendingOutput += text;
+			}
+			scheduleFlush();
+		};
+
+		const locale = process.env.LC_ALL || process.env.LANG || "C.UTF-8";
+		const child = Bun.spawn(shellArgs, {
+			cwd: workspaceDir,
+			detached: process.platform !== "win32",
+			env: {
+				...process.env,
+				TERM: "xterm-256color",
+				COLORTERM: "truecolor",
+				LANG: process.env.LANG || locale,
+				LC_ALL: locale,
+				OMP_BOT_ID: botId,
+				...(this.#explicitAgentDir
+					? { PI_CODING_AGENT_DIR: this.#agentDir, OMP_CODING_AGENT_DIR: this.#agentDir }
+					: {}),
+			},
+			terminal: {
+				cols,
+				rows,
+				name: "xterm-256color",
+				data(_term, data) {
+					appendOutput(decoder.decode(data, { stream: true }));
+				},
+			},
+		});
+
+		const cleanup = (notifyExit = false, exitCode = 0, killChild = true) => {
+			if (closed) return;
+			closed = true;
+			if (flushTimer !== null) {
+				clearTimeout(flushTimer);
+				flushTimer = null;
+			}
+			const tail = decoder.decode();
+			if (tail) pendingOutput += tail;
+			if (pendingOutput.length > 0 && notifyExit) {
+				const finalChunk = pendingOutput;
+				pendingOutput = "";
+				try {
+					callbacks.onOutput(finalChunk);
+				} catch {
+					// ignore
+				}
+			} else {
+				pendingOutput = "";
+			}
+			this.#activeTerminals.get(botId)?.delete(forceCloseSession);
+			try {
+				if (child.terminal && !child.terminal.closed) {
+					child.terminal.close();
+				}
+			} catch {
+				// ignore terminal close error
+			}
+			if (killChild) {
+				killProcessGroup(child, "SIGTERM");
+				const killer = setTimeout(() => {
+					killProcessGroup(child, "SIGKILL");
+				}, 1_000);
+				killer.unref?.();
+			}
+			if (notifyExit && !exitNotified) {
+				exitNotified = true;
+				try {
+					callbacks.onExit(exitCode);
+				} catch {
+					// ignore
+				}
+			}
+		};
+
+		const closeSession = () => {
+			cleanup(false, 0, true);
+		};
+
+		const forceCloseSession = () => {
+			cleanup(true, -1, true);
+		};
+
+		let termSet = this.#activeTerminals.get(botId);
+		if (!termSet) {
+			termSet = new Set();
+			this.#activeTerminals.set(botId, termSet);
+		}
+		termSet.add(forceCloseSession);
+
+		void child.exited.then(code => {
+			cleanup(true, code, false);
+		});
+
+		return {
+			write: data => {
+				if (closed || !child.terminal || child.terminal.closed) return;
+				try {
+					child.terminal.write(data);
+				} catch {
+					// terminal closing
+				}
+			},
+			resize: (nextCols, nextRows) => {
+				if (closed || !child.terminal || child.terminal.closed) return;
+				const c = Math.max(20, Math.min(400, Math.floor(nextCols)));
+				const r = Math.max(5, Math.min(200, Math.floor(nextRows)));
+				try {
+					child.terminal.resize(c, r);
+				} catch {
+					// terminal closing
+				}
+			},
+			pause: () => {
+				paused = true;
+				if (flushTimer !== null) {
+					clearTimeout(flushTimer);
+					flushTimer = null;
+				}
+			},
+			resume: () => {
+				if (!paused) return;
+				paused = false;
+				flushNow();
+			},
+			close: closeSession,
+		};
+	}
+
 	async syncSeed(_botId: string): Promise<{ ok: boolean }> {
 		return { ok: true };
 	}
@@ -1171,7 +1618,25 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 				? bot.computerTakeover
 				: "fallback";
 
-		const overlayPath = path.join(runtimeDir, "overlay.yml");
+		// Startup sweep (once per bot per supervisor lifetime): remove stale per-exec overlay/prompt files from crashes.
+		if (!this.#sweptRuntimeBots.has(bot.id)) {
+			this.#sweptRuntimeBots.add(bot.id);
+			try {
+				const staleEntries = await fs.readdir(runtimeDir);
+				for (const name of staleEntries) {
+					if (/^(?:overlay(?:-[0-9a-f-]+)?\.yml|prompt(?:-[0-9a-f-]+)?\.md)$/i.test(name)) {
+						await fs.unlink(path.join(runtimeDir, name)).catch(() => undefined);
+					}
+				}
+			} catch {
+				// ignore runtimeDir sweep failures
+			}
+		}
+
+		// Unique per-exec overlay & prompt paths (mode 0600) so concurrent primary / branch /
+		// quarantined sessions never clobber each other's config or system prompt (P4-02).
+		const execId = randomUUID();
+		const overlayPath = path.join(runtimeDir, `overlay-${execId}.yml`);
 		const overlayYaml = [
 			"act:",
 			`  enabled: ${actMode}`,
@@ -1179,17 +1644,23 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			`  enabled: ${computerEnabled}`,
 			`  takeover: ${computerTakeover}`,
 			"task:",
-			"  crossInstance: false",
+			`  crossInstance: ${bot.crossInstance === true}`,
 			BOT_SIDECAR_RETRY_YAML,
 			"",
 		].join("\n");
 		await fs.writeFile(overlayPath, overlayYaml, { encoding: "utf8", mode: 0o600 });
 
-		const promptPath = path.join(runtimeDir, "prompt.md");
+		const promptPath = path.join(runtimeDir, `prompt-${execId}.md`);
 		const instructions = bot.instructions?.trim() ? bot.instructions : null;
 		if (instructions) {
 			await fs.writeFile(promptPath, instructions, { encoding: "utf8", mode: 0o600 });
 		}
+		const cleanupExecFiles = () => {
+			void fs.unlink(overlayPath).catch(() => undefined);
+			if (instructions) {
+				void fs.unlink(promptPath).catch(() => undefined);
+			}
+		};
 
 		const args = [
 			this.#ompBin,
@@ -1204,7 +1675,8 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 			"--approval-mode",
 			approvalMode,
 		];
-		if (bot.model?.trim()) args.push(`--model=${bot.model.trim()}`);
+		const model = bot.model?.trim() || null;
+		if (model && !isDefaultPrimaryModelKey(model)) args.push(`--model=${model}`);
 		if (instructions) args.push("--append-system-prompt", promptPath);
 
 		const validatedExtraEnv: Record<string, string> = {};
@@ -1225,23 +1697,29 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 		}
 
 		const locale = process.env.LC_ALL || process.env.LANG || "C.UTF-8";
-		const child = Bun.spawn(args, {
-			cwd: workspaceDir,
-			stdin: "pipe",
-			stdout: "pipe",
-			stderr: "pipe",
-			detached: process.platform !== "win32",
-			env: {
-				...process.env,
-				...validatedExtraEnv,
-				LANG: process.env.LANG || locale,
-				LC_ALL: locale,
-				OMP_BOT_ID: bot.id,
-				...(this.#explicitAgentDir
-					? { PI_CODING_AGENT_DIR: this.#agentDir, OMP_CODING_AGENT_DIR: this.#agentDir }
-					: {}),
-			},
-		});
+		let child: Subprocess<"pipe", "pipe", "pipe">;
+		try {
+			child = Bun.spawn(args, {
+				cwd: workspaceDir,
+				stdin: "pipe",
+				stdout: "pipe",
+				stderr: "pipe",
+				detached: process.platform !== "win32",
+				env: {
+					...process.env,
+					...validatedExtraEnv,
+					LANG: process.env.LANG || locale,
+					LC_ALL: locale,
+					OMP_BOT_ID: bot.id,
+					...(this.#explicitAgentDir
+						? { PI_CODING_AGENT_DIR: this.#agentDir, OMP_CODING_AGENT_DIR: this.#agentDir }
+						: {}),
+				},
+			});
+		} catch (err) {
+			cleanupExecFiles();
+			throw err;
+		}
 		let procSet = this.#activeProcs.get(bot.id);
 		if (!procSet) {
 			procSet = new Set();
@@ -1307,7 +1785,11 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 				onMessage({ type: "log", level: "info", message: line });
 				return;
 			}
-			if (typeof frame === "object" && frame !== null && "type" in frame && frame.type === "rpc_chunk") {
+			const frameType =
+				typeof frame === "object" && frame !== null && !Array.isArray(frame)
+					? (frame as Record<string, unknown>).type
+					: undefined;
+			if (frameType === "rpc_chunk") {
 				try {
 					const assembled = reassembler.feed(frame as RpcChunkFrame);
 					if (assembled !== null) {
@@ -1318,7 +1800,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 				}
 				return;
 			}
-			reassembler.clear();
+			if (frameType !== "log" && reassembler.pending) reassembler.clear();
 			dispatchFrame(frame);
 		});
 
@@ -1329,6 +1811,7 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 
 		void child.exited.then(async code => {
 			this.#activeProcs.get(bot.id)?.delete(child);
+			cleanupExecFiles();
 			// Drain buffered stderr/stdout before closing so immediate startup crash logs are never dropped.
 			await Promise.race([Promise.allSettled([stderrDone, stdoutDone]), Bun.sleep(1_000)]);
 			if (closed) return;
@@ -1357,5 +1840,49 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 				killer.unref?.();
 			},
 		};
+	}
+
+	async dispose(): Promise<void> {
+		for (const terminals of this.#activeTerminals.values()) {
+			for (const closeFn of [...terminals]) {
+				try {
+					closeFn();
+				} catch {
+					// ignore
+				}
+			}
+			terminals.clear();
+		}
+		this.#activeTerminals.clear();
+		const procs: Array<Subprocess<"pipe" | "ignore", "pipe", "pipe">> = [];
+		for (const procSet of this.#activeProcs.values()) {
+			for (const child of procSet) {
+				procs.push(child);
+			}
+		}
+		this.#activeProcs.clear();
+		for (const [botId, rec] of this.#botStates.entries()) {
+			this.#botStates.set(botId, { ...rec, state: "stopped", startedAt: null });
+		}
+		if (procs.length === 0) return;
+
+		const remaining = new Set(procs);
+		const exitPromises = procs.map(child =>
+			child.exited
+				.catch(() => undefined)
+				.finally(() => {
+					remaining.delete(child);
+				}),
+		);
+		for (const child of procs) {
+			killProcessGroup(child, "SIGTERM");
+		}
+		await Promise.race([Promise.allSettled(exitPromises), Bun.sleep(1_500)]);
+		if (remaining.size > 0) {
+			for (const child of remaining) {
+				killProcessGroup(child, "SIGKILL");
+			}
+			await Promise.race([Promise.allSettled(exitPromises), Bun.sleep(500)]);
+		}
 	}
 }

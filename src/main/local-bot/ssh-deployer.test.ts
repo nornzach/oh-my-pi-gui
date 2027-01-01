@@ -1,4 +1,4 @@
-import type { ChildProcess } from "node:child_process";
+import { type ChildProcess, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs/promises";
@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { PassThrough } from "node:stream";
 import { gunzipSync } from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RemoteDeployProgress } from "../../shared/bot-protocol";
 import { buildSshDeployArgs, parseSshTarget, SshBotDeployer, validateRemoteDeployRequest } from "./ssh-deployer";
 
@@ -404,8 +404,7 @@ describe("SshBotDeployer", () => {
 			}),
 		).rejects.toThrow(/already in progress/i);
 
-		await new Promise(resolve => setTimeout(resolve, 10));
-		expect(children).toHaveLength(1);
+		await vi.waitFor(() => expect(children).toHaveLength(1));
 		const child1 = children[0]!;
 
 		// Cancel deploy #1 (DelayedCloseChild does not emit close immediately).
@@ -452,12 +451,10 @@ describe("SshBotDeployer", () => {
 		});
 
 		const first = deployer.preflight({ host: "198.51.100.30", username: "root" });
-		await new Promise(resolve => setTimeout(resolve, 10));
-		expect(spawned).toHaveLength(1);
+		await vi.waitFor(() => expect(spawned).toHaveLength(1));
 
 		const second = deployer.preflight({ host: "198.51.100.31", username: "root" });
-		await new Promise(resolve => setTimeout(resolve, 10));
-		expect(spawned).toHaveLength(2);
+		await vi.waitFor(() => expect(spawned).toHaveLength(2));
 		expect(spawned[0]!.killed).toBe(true);
 
 		spawned[1]!.stdout.write('OMP_BOT_PREFLIGHT_JSON={"ok":true,"summary":{},"checks":[]}\n');
@@ -708,5 +705,163 @@ describe("SshBotDeployer", () => {
 		});
 		expect(res5.pairingCode).toBe("FBK222");
 		expect(cmdsFallback).toHaveLength(3);
+	});
+
+	it("W2-13: normalizes CRLF installer scripts before piping to bash and blocks same-target overlapping deploys until cancelled child exits", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-ssh-crlf-"));
+		cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
+		const crlfScriptPath = path.join(dir, "install-bot-host.sh");
+		await fs.writeFile(crlfScriptPath, "#!/usr/bin/env bash\r\nset -euo pipefail\r\necho ok\r\n", "utf8");
+
+		let preflightStdin = "";
+		let deployStdin = "";
+		const deployer = new SshBotDeployer({
+			installerScriptPath: crlfScriptPath,
+			spawnProcess: (_cmd, args) => {
+				const child = new FakeChildProcess();
+				const isPreflight = (args.at(-1) ?? "").includes("--preflight-only");
+				const origWrite = child.stdin.write.bind(child.stdin);
+				child.stdin.write = ((chunk: unknown, ...rest: unknown[]) => {
+					const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+					if (isPreflight) preflightStdin += text;
+					else deployStdin += text;
+					return (origWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+				}) as typeof child.stdin.write;
+				queueMicrotask(() => {
+					if (isPreflight) {
+						child.stdout.write('OMP_BOT_PREFLIGHT_JSON={"ok":true,"summary":{},"checks":[]}\n');
+					} else {
+						child.stdout.write("OMP_BOT_HOST_URL=http://198.51.100.40:18780\nOMP_BOT_PAIRING_CODE=CRLF99\n");
+					}
+					child.stdout.end();
+					child.emit("close", 0, null);
+				});
+				return child as unknown as ChildProcess;
+			},
+		});
+
+		const pf = await deployer.preflight({ host: "198.51.100.40", username: "root" });
+		expect(pf.ok).toBe(true);
+		expect(preflightStdin).not.toContain("\r");
+		expect(preflightStdin).toContain("set -euo pipefail\n");
+
+		const res = await deployer.deploy({ host: "198.51.100.40", username: "root", syncAuth: false });
+		expect(res.pairingCode).toBe("CRLF99");
+		expect(deployStdin).not.toContain("\r");
+
+		// Cancel race on the SAME target host must block overlap until the killed SSH child closes.
+		class SlowCloseChild extends FakeChildProcess {
+			override kill(): boolean {
+				this.killed = true;
+				return true;
+			}
+		}
+		const sameHostChildren: SlowCloseChild[] = [];
+		const sameHostDeployer = new SshBotDeployer({
+			installerScriptPath: crlfScriptPath,
+			spawnProcess: () => {
+				const child = new SlowCloseChild();
+				sameHostChildren.push(child);
+				return child as unknown as ChildProcess;
+			},
+		});
+		const run1 = sameHostDeployer.deploy({ host: "198.51.100.41", username: "root", syncAuth: false });
+		await new Promise(resolve => setTimeout(resolve, 15));
+		sameHostDeployer.cancel();
+		expect(sameHostChildren[0]?.killed).toBe(true);
+
+		await expect(
+			sameHostDeployer.deploy({ host: "198.51.100.41", username: "root", syncAuth: false }),
+		).rejects.toThrow(/still shutting down/i);
+
+		sameHostChildren[0]!.emit("close", null, "SIGTERM");
+		await expect(run1).rejects.toThrow(/cancelled/i);
+
+		// Once the cancelled child closes, re-deploying to the same host succeeds cleanly.
+		const run2 = sameHostDeployer.deploy({ host: "198.51.100.41", username: "root", syncAuth: false });
+		await new Promise(resolve => setTimeout(resolve, 15));
+		sameHostChildren[1]!.stdout.write("OMP_BOT_HOST_URL=http://198.51.100.41:18780\nOMP_BOT_PAIRING_CODE=RETRY1\n");
+		sameHostChildren[1]!.stdout.end();
+		sameHostChildren[1]!.emit("close", 0, null);
+		expect((await run2).pairingCode).toBe("RETRY1");
+	});
+
+	it("P0-16, P1-26, P2-21: install-bot-host.sh & compose.yml enforce internal NO_PROXY, --noproxy '*' loopback probes, pre-overwrite CF_SAME_ORIGIN, and Native redeploy env preservation", async () => {
+		const composePath = path.resolve(import.meta.dirname, "../bot-host/compose.yml");
+		const installerPath = path.resolve(import.meta.dirname, "../../../scripts/install-bot-host.sh");
+		const [composeYaml, installerSh] = await Promise.all([
+			fs.readFile(composePath, "utf8"),
+			fs.readFile(installerPath, "utf8"),
+		]);
+
+		// P0-16: compose.yml passes NO_PROXY & no_proxy with internal hosts on both supervisor and host.
+		expect(composeYaml).toContain("127.0.0.1,localhost,::1,omp-bot-host-supervisor,supervisor,host");
+		expect(composeYaml.match(/NO_PROXY:/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
+		expect(composeYaml.match(/no_proxy:/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
+
+		// P0-16: every loopback /health curl probe in install-bot-host.sh passes --noproxy '*'.
+		const healthCurlLines = installerSh
+			.split("\n")
+			.filter(line => line.includes("curl ") && line.includes("/health"));
+		expect(healthCurlLines.length).toBeGreaterThanOrEqual(5);
+		for (const line of healthCurlLines) {
+			expect(line).toContain("--noproxy '*'");
+		}
+
+		// P1-26: PREV_WAS_NAMED_TUNNEL is captured BEFORE mutating .tunnel.env, and CF_SAME_ORIGIN BEFORE overwriting run-tunnel.sh.
+		const prevNamedIdx = installerSh.indexOf('PREV_WAS_NAMED_TUNNEL="0"');
+		const rmTunnelEnvIdx = installerSh.indexOf('rm -f "$INSTALL_DIR/.tunnel.env"');
+		expect(prevNamedIdx).toBeGreaterThan(-1);
+		expect(rmTunnelEnvIdx).toBeGreaterThan(prevNamedIdx);
+
+		const cfSameOriginIdx = installerSh.indexOf('CF_SAME_ORIGIN="0"');
+		const writeRunTunnelIdx = installerSh.indexOf('cat > "$INSTALL_DIR/run-tunnel.sh"');
+		expect(cfSameOriginIdx).toBeGreaterThan(-1);
+		expect(writeRunTunnelIdx).toBeGreaterThan(cfSameOriginIdx);
+
+		// P2-21: Native redeploy preserves proxy vars, OMP_BOT_TRUST_PROXY, OMP_BOT_RECOVERY_TOKEN, and prior port when --bind omitted.
+		expect(installerSh).toContain("BIND_ADDR_EXPLICIT");
+		expect(installerSh).toContain("OMP_BOT_TRUST_PROXY");
+		expect(installerSh).toContain("OMP_BOT_RECOVERY_TOKEN");
+		expect(installerSh).toContain("NATIVE_HTTP_PROXY");
+		expect(installerSh).toContain("merge_no_proxy");
+
+		// RT-09: read_env_file_var parses .env without sourcing/evaluating shell metacharacters.
+		if (process.platform !== "win32") {
+			const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rt09-env-"));
+			cleanups.push(() => fs.rm(tmpDir, { recursive: true, force: true }));
+			const envFile = path.join(tmpDir, ".env");
+			const canary1 = path.join(tmpDir, "pwned1");
+			const canary2 = path.join(tmpDir, "pwned2");
+			const canary3 = path.join(tmpDir, "pwned3");
+			await fs.writeFile(
+				envFile,
+				[
+					"# comment",
+					`HTTP_PROXY=http://u:p$(touch ${canary1})&x;touch ${canary2}@127.0.0.1:7890`,
+					`OMP_BOT_RECOVERY_TOKEN="tok\\"$(touch ${canary3})\\\\end"`,
+					"export OMP_BOT_PORT='9123'",
+					"OMP_BOT_BIND=127.0.0.1:9123\r",
+					"OMP_BOT_PORT_EXTRA=9999",
+				].join("\n"),
+				"utf8",
+			);
+			const fnMatch = /^read_env_file_var\(\) \{[\s\S]*?^\}/m.exec(installerSh);
+			expect(fnMatch?.[0]).toBeTruthy();
+			const runRead = (key: string) => {
+				const res = spawnSync("bash", ["-c", `${fnMatch![0]}\nread_env_file_var "$1" "$2"`, "_", envFile, key], {
+					encoding: "utf8",
+				});
+				expect(res.status).toBe(0);
+				return res.stdout;
+			};
+			expect(runRead("HTTP_PROXY")).toBe(`http://u:p$(touch ${canary1})&x;touch ${canary2}@127.0.0.1:7890`);
+			expect(runRead("OMP_BOT_RECOVERY_TOKEN")).toBe(`tok"$(touch ${canary3})\\end`);
+			expect(runRead("OMP_BOT_PORT")).toBe("9123");
+			expect(runRead("OMP_BOT_BIND")).toBe("127.0.0.1:9123");
+			for (const canary of [canary1, canary2, canary3]) {
+				await expect(fs.stat(canary)).rejects.toThrow();
+			}
+		}
 	});
 });

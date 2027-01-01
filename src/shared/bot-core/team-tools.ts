@@ -1,19 +1,20 @@
-import {
-	ACTIVITY_SOURCE_IDS,
-	type BotActMode,
-	type BotApprovalMode,
-	type BotAutonomyTrack,
-	type BotExecutionMode,
-	type BotGlobalApprovalPolicy,
-	type BotGroup,
-	type BotOpenLoop,
-	type BotProfile,
-	type BotRoutine,
-	type BotSpeculativeWorktreeConfig,
-	type BotTrustZone,
-	type CompanionNodeInfo,
-	type UpdateBotInput,
+import type {
+	BotActMode,
+	BotApprovalMode,
+	BotAutonomyTrack,
+	BotExecutionMode,
+	BotGlobalApprovalPolicy,
+	BotGroup,
+	BotOpenLoop,
+	BotProfile,
+	BotRoutine,
+	BotSpeculativeWorktreeConfig,
+	BotTrustZone,
+	CompanionNodeInfo,
+	RemoteHostBackend,
+	UpdateBotInput,
 } from "../bot-protocol";
+import { ACTIVITY_SOURCE_IDS } from "../bot-protocol";
 import { normalizeFallbackModels } from "../bot-retry";
 import {
 	DEFAULT_GLOBAL_APPROVAL_POLICY,
@@ -116,6 +117,7 @@ const QUARANTINED_STRIPPED_TOOLS = new Set<string>([
 	"vault_list_logins",
 	"browser_fill_secret",
 	"workspace_exec_bg",
+	"attach_file",
 ]);
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -791,14 +793,21 @@ export function parseBotConfigToolArgs(
 	};
 }
 
-const EPHEMERAL_DISCOVERABLE_TOOLS = new Set<string>([
-	"bot_routine",
-	"bot_save_skill",
-	"open_loop",
-	"inner_thought",
-	"deliver_briefing",
-	"brain_read",
-	"brain_write",
+/**
+ * Progressive Tool Disclosure (`P4-11` / Wave 4): low-frequency administration, vault,
+ * mesh, activity, lab, self-extension, and scheduling host tools are demoted to Core's
+ * `loadMode: "discoverable"` across Chief, standing specialists, AND ephemeral workers so
+ * their full JSON schemas stay out of the warm Layer-1 prompt prefix until discovered on demand.
+ */
+export const PROGRESSIVE_DISCOVERABLE_TOOLS = new Set<string>([
+	"bot_lab",
+	"self_extend",
+	"evolution_ledger",
+	"omp_plugins",
+	"omp_models",
+	"omp_usage",
+	"omp_sessions",
+	"omp_memory",
 	"brain_history",
 	"user_activity_digest",
 	"user_activity_read",
@@ -806,20 +815,47 @@ const EPHEMERAL_DISCOVERABLE_TOOLS = new Set<string>([
 	"local_activity_query",
 	"local_memory_sync",
 	"executive_telemetry",
-	"omp_plugins",
-	"omp_models",
-	"omp_usage",
-	"omp_memory",
-	"omp_sessions",
 	"configure_self",
-	"check_back",
+	"self_tune",
 	"transfer_ownership",
-	"reply_to_bot",
+	"create_group",
+	"manage_group",
+	"group_convene",
 	"await_event",
 	"list_waits",
 	"close_wait",
-	"evolution_ledger",
+	"vault_list_logins",
+	"browser_fill_secret",
+	"bot_routine",
+	"bot_save_skill",
+	"speculative_branch",
+	"request_human_help",
+	"remote_bot_invoke",
+	"local_bot_invoke",
 ]);
+
+const EPHEMERAL_DISCOVERABLE_TOOLS = new Set<string>([
+	...PROGRESSIVE_DISCOVERABLE_TOOLS,
+	"open_loop",
+	"inner_thought",
+	"deliver_briefing",
+	"brain_read",
+	"brain_write",
+	"check_back",
+	"reply_to_bot",
+]);
+
+const CHIEF_ONLY_BRAIN_FILE_BLOCK_RE =
+	/<brain-file\s+name="(?:SOUL\.md|ADVISOR\.md|prompts\/[^"]+)"\s*>[\s\S]*?<\/brain-file>\s*/gi;
+
+function scopeBrainContextForBot(rawBrainContext: string | undefined, isMain: boolean): string {
+	const trimmed = rawBrainContext?.trim() ?? "";
+	if (!trimmed) return "";
+	if (isMain) return trimmed;
+	const stripped = trimmed.replace(CHIEF_ONLY_BRAIN_FILE_BLOCK_RE, "").trim();
+	const unwrapped = stripped.replace(/^<brain-context>\s*<\/brain-context>$/i, "").trim();
+	return unwrapped;
+}
 
 /**
  * Layer 1 Universal Static Constitution — kept lean and strictly byte-identical across every bot
@@ -839,7 +875,9 @@ You are a focused, evidence-grounded AI teammate inside omp Bots — the chat co
 
 export interface BuildBotIdentityPromptOptions {
 	hostMode?: BotRuntimeMode;
-	/** Optional pre-rendered transparent brain context (`SOUL.md` / `USER.md` / `MEMORY.md` / `SLEEP_PRECOMPUTE.md`). */
+	/** Optional remote host backend ("docker" | "native") for accurate browser/desktop prompt gating. */
+	hostBackend?: RemoteHostBackend;
+	/** Optional pre-rendered transparent brain context (`SOUL.md` / `USER.md` / `MEMORY.md` / `prompts/*.md`). */
 	brainContext?: string;
 }
 
@@ -869,8 +907,9 @@ export function buildBotIdentityPrompt(
 		bot.instructions ? `\n# Role Instructions\n${bot.instructions}` : "",
 	].filter(Boolean);
 
-	if (options?.brainContext?.trim()) {
-		lines.push("", "## Transparent Brain Repository", options.brainContext.trim());
+	const scopedBrainContext = scopeBrainContextForBot(options?.brainContext, Boolean(bot.isMain));
+	if (scopedBrainContext) {
+		lines.push("", "## Transparent Brain Repository", scopedBrainContext);
 	}
 
 	if (bot.trustZone === "quarantined") {
@@ -907,15 +946,24 @@ export function buildBotIdentityPrompt(
 	}
 
 	const capabilityLines: string[] = [];
+	const isDockerHeadless =
+		hostMode === "remote" && (options?.hostBackend ?? "docker") === "docker" && bot.containerProfile === "headless";
 	if ((bot.actMode ?? "auto") !== "off") {
-		capabilityLines.push(
-			"- For reliable browser UI automation, prefer semantic `tab.act(intent)` and `tab.expect(condition)` via `eval` over brittle raw selectors or pixel clicks.",
-		);
-		if (bot.computerEnabled && (hostMode === "local" || bot.containerProfile !== "headless")) {
+		if (!isDockerHeadless) {
+			capabilityLines.push(
+				"- For reliable browser UI automation, prefer semantic `tab.act(intent)` and `tab.expect(condition)` via `eval` over brittle raw selectors or pixel clicks.",
+			);
+		}
+		const hasDesktopControl =
+			Boolean(bot.computerEnabled) &&
+			(hostMode === "local" || options?.hostBackend === "native" || bot.containerProfile !== "headless");
+		if (hasDesktopControl) {
 			capabilityLines.push(
 				hostMode === "local"
 					? `- Host desktop control is enabled (takeover policy: ${bot.computerTakeover ?? "fallback"}); use semantic \`win.act(intent)\` and \`win.expect(condition)\` via \`eval\` to interact with native desktop windows.`
-					: `- Desktop control is enabled (takeover policy: ${bot.computerTakeover ?? "fallback"}); use semantic \`win.act(intent)\` and \`win.expect(condition)\` via \`eval\` or the computer_* tools to interact with desktop windows.`,
+					: options?.hostBackend === "native"
+						? `- Native remote host desktop control is enabled (takeover policy: ${bot.computerTakeover ?? "fallback"}); use semantic \`win.act(intent)\` and \`win.expect(condition)\` via \`eval\` or the computer_* tools to interact with native desktop windows.`
+						: `- Desktop control is enabled (takeover policy: ${bot.computerTakeover ?? "fallback"}); use semantic \`win.act(intent)\` and \`win.expect(condition)\` via \`eval\` or the computer_* tools to interact with desktop windows.`,
 			);
 		}
 	}
@@ -1403,6 +1451,10 @@ export function botHostToolDefinitions(
 	isMain: boolean,
 	options?: {
 		hostMode?: BotRuntimeMode;
+		/** Optional remote host backend ("docker" | "native") used to hide headless-unavailable browser tools. */
+		hostBackend?: RemoteHostBackend;
+		/** Optional bot container profile ("desktop" | "headless") for Docker remote bots. */
+		containerProfile?: "desktop" | "headless";
 		includeRoutineTool?: boolean;
 		includeSkillTool?: boolean;
 		trustZone?: BotTrustZone;
@@ -1411,6 +1463,10 @@ export function botHostToolDefinitions(
 	},
 ): HostToolDefinition[] {
 	const hostMode: BotRuntimeMode = options?.hostMode ?? "local";
+	const isDockerHeadless =
+		hostMode === "remote" &&
+		(options?.hostBackend ?? "docker") === "docker" &&
+		options?.containerProfile === "headless";
 	const includeRoutineTool = options?.includeRoutineTool ?? true;
 	const includeSkillTool = options?.includeSkillTool ?? true;
 
@@ -1423,6 +1479,28 @@ export function botHostToolDefinitions(
 			description: "List available teammate bots (name, role, status, model, trustZone) and group chats.",
 			loadMode: "essential",
 			parameters: { type: "object", properties: {} },
+		},
+		{
+			name: "attach_file",
+			label: "Attach workspace file to reply",
+			description:
+				"Attach a generated file from your workspace or artifacts directory (e.g. .md, .csv, .svg, .pdf, .html, chart image, or report, up to 15 MiB) directly onto your assistant reply so the user can preview or download it inline.",
+			loadMode: "essential",
+			parameters: {
+				type: "object",
+				properties: {
+					path: {
+						type: "string",
+						description:
+							"Relative or workspace-scoped absolute path to the file inside your workspace or artifacts directory (symlinks and sensitive files are rejected).",
+					},
+					caption: {
+						type: "string",
+						description: "Optional short caption or display label shown alongside the attachment.",
+					},
+				},
+				required: ["path"],
+			},
 		},
 		{
 			name: "delegate_work",
@@ -1589,16 +1667,20 @@ export function botHostToolDefinitions(
 								},
 								avatarShape: { type: "string", enum: [...BOT_AVATAR_SHAPE_IDS] },
 								avatarColor: { type: "string" },
-								computerEnabled: {
-									type: "boolean",
-									description:
-										"Enable native desktop control on remote desktop-profile workers (subject to approval guard).",
-								},
-								containerProfile: {
-									type: "string",
-									enum: ["desktop", "headless"],
-									description: "Container profile for remote host workers ('desktop' or 'headless').",
-								},
+								...(hostMode === "remote"
+									? {
+											computerEnabled: {
+												type: "boolean",
+												description:
+													"Enable desktop control on remote desktop-profile workers (subject to approval guard).",
+											},
+											containerProfile: {
+												type: "string",
+												enum: ["desktop", "headless"],
+												description: "Container profile for remote host workers ('desktop' or 'headless').",
+											},
+										}
+									: {}),
 								goal: { type: "string", description: "Clear task instructions and deliverable." },
 								summary: {
 									type: "string",
@@ -1727,6 +1809,10 @@ export function botHostToolDefinitions(
 				type: "object",
 				properties: {
 					work_ref: { type: "string" },
+					reason: {
+						type: "string",
+						description: "Optional cancellation rationale recorded in delegation state and audit.",
+					},
 				},
 				required: ["work_ref"],
 			},
@@ -1868,6 +1954,11 @@ export function botHostToolDefinitions(
 					linked_loop_id: { type: "string" },
 					expires_in_hours: { type: "number", minimum: 1, maximum: 720 },
 					min_salience: { type: "number", minimum: 0, maximum: 1 },
+					status: {
+						type: "string",
+						enum: ["pending", "acted", "surfaced", "decayed", "all"],
+						description: "Optional status filter for action='list' (defaults to 'pending').",
+					},
 				},
 				required: ["action"],
 			},
@@ -2009,6 +2100,11 @@ export function botHostToolDefinitions(
 					source: { type: "string", enum: [...ACTIVITY_SOURCE_IDS] },
 					id: { type: "string", description: "Item identifier from user_activity_digest." },
 					max_chars: { type: "number", minimum: 200, maximum: 32000 },
+					node_id: {
+						type: "string",
+						description:
+							"Optional companion node deviceId from mesh_list_nodes when reading activity from a paired local machine.",
+					},
 				},
 				required: ["source", "id"],
 			},
@@ -2077,6 +2173,11 @@ export function botHostToolDefinitions(
 						minimum: 1,
 						maximum: 200,
 						description: "Maximum records to return.",
+					},
+					status: {
+						type: "string",
+						enum: ["pending", "acted", "surfaced", "decayed", "all"],
+						description: "Optional status filter when view='inner_thoughts'.",
 					},
 				},
 				required: ["view"],
@@ -2384,7 +2485,7 @@ export function botHostToolDefinitions(
 			name: "bot_lab",
 			label: "Manage persistent lab scripts & helper services",
 			description:
-				"Chief's and privileged specialists' persistent script, eval harness, dataset, and lightweight daemon service workshop (~/.omp/bot-lab/). Reference Vault secret names via env_keys so secrets inject at runtime without exposing raw values.",
+				"Chief's and privileged specialists' persistent script, eval harness, dataset, and lightweight daemon service workshop (~/.omp/bot-lab/). Supports list, read_script, write_script, run_script, delete_script, list_services, start_service, stop_service, restart_service, service_status, and service_logs. Write/delete paths MUST live under scripts/, services/, evals/, or datasets/. Reference Vault secret names via env_keys so secrets inject at runtime without exposing raw values.",
 			loadMode: "essential",
 			parameters: {
 				type: "object",
@@ -2393,9 +2494,11 @@ export function botHostToolDefinitions(
 						type: "string",
 						enum: [
 							"list",
+							"read_script",
 							"write_script",
 							"run_script",
 							"delete_script",
+							"list_services",
 							"start_service",
 							"stop_service",
 							"restart_service",
@@ -2403,7 +2506,11 @@ export function botHostToolDefinitions(
 							"service_logs",
 						],
 					},
-					path: { type: "string", description: "Relative script path inside ~/.omp/bot-lab/." },
+					path: {
+						type: "string",
+						description:
+							"Relative path inside ~/.omp/bot-lab/. For write_script/delete_script, MUST start with scripts/, services/, evals/, or datasets/ (e.g. 'scripts/check.ts', 'services/poller.ts', 'evals/suite.ts', 'datasets/items.json').",
+					},
 					content: { type: "string", description: "Script source code for action='write_script'." },
 					description: { type: "string", description: "Short summary of what the script or service does." },
 					args: {
@@ -2474,6 +2581,11 @@ export function botHostToolDefinitions(
 						type: "string",
 						description: "Optional concise context/status summary posted into the group for the new owner.",
 					},
+					wake: {
+						type: "boolean",
+						description:
+							"Whether to wake the new owner immediately after transferring ownership (defaults to true when handoff_summary is provided).",
+					},
 				},
 				required: ["to"],
 			},
@@ -2520,6 +2632,13 @@ export function botHostToolDefinitions(
 					routine_id: {
 						type: "string",
 						description: "Optional routine ID to link when wake_source='routine'.",
+					},
+					delay_minutes: {
+						type: "number",
+						minimum: 1,
+						maximum: 129600,
+						description:
+							"Optional delay in minutes before the check-back wakes this wait when wake_source='check_back'.",
 					},
 					expires_in_hours: {
 						type: "number",
@@ -2571,34 +2690,43 @@ export function botHostToolDefinitions(
 				required: ["origin"],
 			},
 		},
-		{
-			name: "browser_fill_secret",
-			label: "Inject vault secret into browser input",
-			description:
-				"Host-side zero-plaintext secret injection into a browser input element. Verifies origin eTLD+1 match and locks the tab inside a Secret Protection Bubble (blocking eval/screenshots) until login navigation completes.",
-			loadMode: "essential",
-			parameters: {
-				type: "object",
-				properties: {
-					page_id: {
-						type: "string",
+		...(!isDockerHeadless
+			? [
+					{
+						name: "browser_fill_secret",
+						label: "Inject vault secret into browser input",
 						description:
-							"Optional target browser page reference: e.g. 'PAGE1.42' from omp's browser tool, a CDP targetId string, a numeric built-in page ID like '42', or omitted / 'active' to use the active browser tab.",
+							"Host-side zero-plaintext secret injection into a browser input element. Verifies origin eTLD+1 match and locks the tab inside a Secret Protection Bubble (blocking eval/screenshots) until login navigation completes.",
+						loadMode: "essential" as const,
+						parameters: {
+							type: "object",
+							properties: {
+								page_id: {
+									type: "string",
+									description:
+										hostMode === "local"
+											? "Optional target built-in browser page reference: e.g. 'PAGE1.42' from omp's browser tool, a numeric page ID like '42', or omitted / 'active' for the active browser tab (raw CDP targetId strings are not supported in local mode)."
+											: "Optional target desktop Chromium page reference: e.g. 'PAGE1.42', a CDP targetId string, a numeric page index/ID like '1', or omitted / 'active' for the active browser tab.",
+								},
+								selector: {
+									type: "string",
+									description: "CSS selector of the input field (e.g. 'input[type=password]').",
+								},
+								vault_key: {
+									type: "string",
+									description: "Vault secret keyName returned by vault_list_logins.",
+								},
+								field: {
+									type: "string",
+									enum: ["password", "totp", "username"],
+									description: "Credential field to inject (default 'password').",
+								},
+							},
+							required: ["selector", "vault_key"],
+						},
 					},
-					selector: {
-						type: "string",
-						description: "CSS selector of the input field (e.g. 'input[type=password]').",
-					},
-					vault_key: { type: "string", description: "Vault secret keyName returned by vault_list_logins." },
-					field: {
-						type: "string",
-						enum: ["password", "totp", "username"],
-						description: "Credential field to inject (default 'password').",
-					},
-				},
-				required: ["selector", "vault_key"],
-			},
-		},
+				]
+			: []),
 		{
 			name: "create_bot",
 			label: "Create specialist bot",
@@ -2639,7 +2767,7 @@ export function botHostToolDefinitions(
 					},
 					approvalMode: {
 						type: "string",
-						enum: ["inherit", "smart-auto", "executive-auto", "ask", "workspace-auto"],
+						enum: ["inherit", "smart-auto", "executive-auto", "ask", "workspace-auto", "full-auto"],
 					},
 					...(hostMode === "remote"
 						? {
@@ -2677,6 +2805,29 @@ export function botHostToolDefinitions(
 					},
 					workDir: { type: "string", description: "Optional shared workspace directory for this group." },
 					adminBotId: { type: "string", description: "Optional admin bot name or ID (defaults to caller)." },
+					...(hostMode === "remote"
+						? {
+								companion_participants: {
+									type: "array",
+									description:
+										"Optional paired local companion machine bots (remote host Chief only) to add to the group (e.g. [{ bot_name: 'Chief' }] or [{ node_id: 'macbook-pro', bot_name: 'Prototyper' }]).",
+									items: {
+										type: "object",
+										properties: {
+											node_id: {
+												type: "string",
+												description: "Optional companion node deviceId from mesh_list_nodes.",
+											},
+											bot_name: {
+												type: "string",
+												description: "Optional local bot name or ID (defaults to local Chief).",
+											},
+											label: { type: "string", description: "Optional display label." },
+										},
+									},
+								},
+							}
+						: {}),
 				},
 				required: ["name", "members"],
 			},
@@ -2763,12 +2914,37 @@ export function botHostToolDefinitions(
 					name: { type: "string" },
 					notice: { type: "string" },
 					mode: { type: "string", enum: ["admin", "everyone"] },
+					archived: { type: "boolean", description: "Archive or unarchive the group when action='update'." },
+					adminBotId: { type: "string", description: "Optional admin bot name or ID when action='update'." },
 					workDir: { type: "string" },
 					members: {
 						type: "array",
 						items: { type: "string" },
 						description: "Member bot names or IDs for update / add_members / remove_members.",
 					},
+					...(hostMode === "remote"
+						? {
+								companion_participants: {
+									type: "array",
+									description:
+										"Optional paired local companion machine bots (remote host Chief only) for update / add_members / remove_members.",
+									items: {
+										type: "object",
+										properties: {
+											node_id: {
+												type: "string",
+												description: "Optional companion node deviceId from mesh_list_nodes.",
+											},
+											bot_name: {
+												type: "string",
+												description: "Optional local bot name or ID (defaults to local Chief).",
+											},
+											label: { type: "string", description: "Optional display label." },
+										},
+									},
+								},
+							}
+						: {}),
 					conclusion_summary: {
 						type: "string",
 						description: "Optional crisp conclusion summary when action='conclude' or 'archive'.",
@@ -2923,6 +3099,10 @@ export function botHostToolDefinitions(
 						properties: {
 							role: { type: "string" },
 							model: { type: "string" },
+							thinking_level: {
+								type: "string",
+								description: "Optional thinking effort override for this model role.",
+							},
 						},
 						required: ["role", "model"],
 					},
@@ -3073,6 +3253,10 @@ export function botHostToolDefinitions(
 						description:
 							"Self-contained continuation prompt automatically resumed once the user fulfills the request.",
 					},
+					urgent: {
+						type: "boolean",
+						description: "When true, bypass quiet hours for immediate external channel alerting.",
+					},
 				},
 				required: ["kind", "title", "reason"],
 			},
@@ -3126,24 +3310,60 @@ export function botHostToolDefinitions(
 				required: ["task"],
 			},
 		},
+		...(hostMode === "local"
+			? [
+					{
+						name: "remote_bot_invoke",
+						label: "Invoke bot on paired remote host",
+						description:
+							"Invoke a bot running on a paired remote Bot Host over the bidirectional Companion Mesh (e.g. for 24/7 cloud workflows, Docker sandboxes, or remote specialists). Loop-guarded via hopCount/visitedNodes and preserves CaMeL taint.",
+						loadMode: "essential" as const,
+						parameters: {
+							type: "object",
+							properties: {
+								remote_url: {
+									type: "string",
+									description:
+										"Optional target paired remote host URL (omit when a single remote host is connected).",
+								},
+								bot_name: {
+									type: "string",
+									description: "Optional remote bot name or ID (defaults to remote Chief).",
+								},
+								task: { type: "string", description: "Clear task instructions for the remote bot." },
+								execution_mode: EXECUTION_MODE_SCHEMA,
+								timeout_sec: { type: "number", minimum: 10, maximum: 1800 },
+							},
+							required: ["task"],
+						},
+					},
+				]
+			: []),
 	];
 
 	const workerOnly: HostToolDefinition[] = [
 		{
 			name: "post_to_group",
-			label: "Post progress update to team group",
+			label: "Post update to team group",
 			description:
-				"Post a concise passive progress or deliverable update into a collaboration group you belong to without waking teammates (trigger is always 'none' outside active group turns).",
+				"Post a concise progress or deliverable update into a collaboration group you belong to. Outside an active group turn, trigger must be 'none' (passive update); inside an active group turn, you may wake @mentioned or specified teammates.",
 			loadMode: "essential",
 			parameters: {
 				type: "object",
 				properties: {
 					group: { type: "string", description: "Group name or ID you belong to." },
 					content: { type: "string", description: "Concise status, finding, or deliverable summary." },
+					intent: { type: "string", enum: ["visible", "request"] },
 					trigger: {
 						type: "string",
-						enum: ["none"],
-						description: "Always 'none' for passive specialist updates (never recursively wakes teammates).",
+						enum: ["none", "mentions", "members", "all"],
+						description:
+							"Use 'none' for passive updates outside an active group turn; inside an active group turn you may also use 'mentions', 'members', or 'all'.",
+					},
+					wait: {
+						type: "boolean",
+						description:
+							"When true and trigger != 'none' inside an active group turn, wait for the triggered round of replies and return them.",
 					},
 				},
 				required: ["group", "content"],
@@ -3172,11 +3392,10 @@ export function botHostToolDefinitions(
 	];
 
 	const combined = isMain ? [...common, ...mainOnly] : [...common, ...workerOnly];
-	const tuned =
-		!isMain && options?.ephemeral === true
-			? combined.map(tool =>
-					EPHEMERAL_DISCOVERABLE_TOOLS.has(tool.name) ? { ...tool, loadMode: "discoverable" as const } : tool,
-				)
-			: combined;
+	const discoverableSet =
+		!isMain && options?.ephemeral === true ? EPHEMERAL_DISCOVERABLE_TOOLS : PROGRESSIVE_DISCOVERABLE_TOOLS;
+	const tuned = combined.map(tool =>
+		discoverableSet.has(tool.name) ? { ...tool, loadMode: "discoverable" as const } : tool,
+	);
 	return options?.trustZone ? filterToolsForTrustZone(tuned, options.trustZone) : tuned;
 }

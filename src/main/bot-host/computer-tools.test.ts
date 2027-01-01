@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { type ComputerCommandRunner, ComputerToolExecutor } from "./computer-tools";
+import { type ComputerCommandRunner, ComputerToolExecutor, waitForAllComputerToolCleanups } from "./computer-tools";
 
 function makeValidPngBase64(): string {
 	const bytes = new Uint8Array([
@@ -47,10 +47,12 @@ describe("ComputerToolExecutor", () => {
 		const runner: ComputerCommandRunner = {
 			command: async (_botId, args) => {
 				const joined = args.join(" ");
-				if (joined.includes("nohup sh -lc")) return { stdout: "4321\n", stderr: "", exitCode: 0 };
+				if (joined.includes("setsid") && joined.includes("nohup sh -c")) {
+					return { stdout: "4321\n", stderr: "", exitCode: 0 };
+				}
 				if (joined.includes("kill -0")) {
 					return {
-						stdout: `${bgRunning ? "RUNNING" : "EXITED"}\nserver listening on :3000\n`,
+						stdout: `${bgRunning ? "RUNNING" : "EXITED 0"}\nserver listening on :3000\n`,
 						stderr: "",
 						exitCode: 0,
 					};
@@ -398,5 +400,102 @@ describe("ComputerToolExecutor", () => {
 		expect(raceRes.content[0]?.text).toContain("stopped");
 		const killOrphan = calls.find(c => c[2]?.includes('kill -TERM -- "-$1"') && c.at(-1) === "5002");
 		expect(killOrphan).toBeDefined();
+	});
+
+	it("F-43 & P1-33: records real background exitCode via .exit file, supports stopBgProcess/workspace_exec_stop, and awaits cleanupBot kills", async () => {
+		const realRunner: ComputerCommandRunner = {
+			command: async (_botId, args) => {
+				const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
+				const [stdout, stderr, exitCode] = await Promise.all([
+					new Response(proc.stdout).text(),
+					new Response(proc.stderr).text(),
+					proc.exited,
+				]);
+				return { stdout, stderr, exitCode };
+			},
+		};
+		const executor = new ComputerToolExecutor(realRunner, () => false, { hostMode: "native-darwin" });
+
+		// 1) Background command exiting with non-zero status 42 records exitCode: 42 in #execStatus.
+		const start42 = await executor.execute("bot-real", "workspace_exec_bg", {
+			command: "echo fail-out; exit 42",
+		});
+		expect(start42.isError).toBeUndefined();
+		const { processId: pid42 } = JSON.parse(start42.content[0]?.text ?? "{}") as { processId: string };
+
+		let finalStatus: { running: boolean; exitCode?: number | null; output?: string } | null = null;
+		for (let i = 0; i < 40; i += 1) {
+			const res = await executor.execute("bot-real", "workspace_exec_status", { processId: pid42 });
+			const parsed = JSON.parse(res.content[0]?.text ?? "{}") as {
+				running: boolean;
+				exitCode?: number | null;
+				output?: string;
+			};
+			if (!parsed.running) {
+				finalStatus = parsed;
+				break;
+			}
+			await Bun.sleep(50);
+		}
+		expect(finalStatus).not.toBeNull();
+		expect(finalStatus?.running).toBe(false);
+		expect(finalStatus?.exitCode).toBe(42);
+		expect(finalStatus?.output).toContain("fail-out");
+
+		// 2) stopBgProcess / workspace_exec_stop terminates a long-running background job and frees its slot.
+		const startLong = await executor.execute("bot-real", "workspace_exec_bg", { command: "sleep 30" });
+		const { processId: longId } = JSON.parse(startLong.content[0]?.text ?? "{}") as { processId: string };
+		const stopRes = await executor.execute("bot-real", "workspace_exec_stop", { processId: longId });
+		expect(stopRes.isError).toBeUndefined();
+		expect(JSON.parse(stopRes.content[0]?.text ?? "{}")).toMatchObject({ stopped: true, processId: longId });
+		const afterStop = await executor.execute("bot-real", "workspace_exec_status", { processId: longId });
+		expect(afterStop.isError).toBe(true);
+
+		// 3) cleanupBot returns a Promise and waitForAllComputerToolCleanups drains cleanly.
+		const startCleanup = await executor.execute("bot-real", "workspace_exec_bg", { command: "sleep 30" });
+		expect(startCleanup.isError).toBeUndefined();
+		await executor.cleanupBot("bot-real");
+		await waitForAllComputerToolCleanups(1_000);
+	});
+
+	it("rotates /tmp/omp-browser.log > 5 MiB and sweeps dead /tmp/omp-bg-* files on cleanupBot & startup (P4-13)", async () => {
+		const commands: string[][] = [];
+		const executor = new ComputerToolExecutor(
+			{
+				command: async (_botId, args) => {
+					commands.push(args);
+					return { stdout: "12345\n", stderr: "", exitCode: 0 };
+				},
+			},
+			() => false,
+			{ hostMode: "container-linux" },
+		);
+
+		// 1) openUrl includes Chromium cache caps and /tmp/omp-browser.log 5 MiB rotation check
+		await executor.execute("bot-log", "computer_open_url", { url: "https://example.com" });
+		const openScript = commands[0]?.[2] ?? "";
+		expect(openScript).toContain("5242880");
+		expect(openScript).toContain("/tmp/omp-browser.log");
+		expect(openScript).toContain("--disk-cache-size=134217728");
+		expect(openScript).toContain("--media-cache-size=67108864");
+
+		// 2) First workspace_exec_bg triggers lazy stale /tmp/omp-bg-* age sweep
+		commands.length = 0;
+		await executor.execute("bot-log", "workspace_exec_bg", { command: "echo hi" });
+		expect(commands.some(c => (c[2] ?? "").includes("omp-bg-*.log") && (c[2] ?? "").includes("-mmin +60"))).toBe(
+			true,
+		);
+
+		// 3) cleanupBot runs removeAllBgFiles sweep & browser log rotation check
+		commands.length = 0;
+		await executor.cleanupBot("bot-log");
+		await waitForAllComputerToolCleanups(1_000);
+		expect(
+			commands.some(
+				c =>
+					(c[2] ?? "").includes("rm -f /tmp/omp-bg-*.log /tmp/omp-bg-*.exit") &&
+					(c[2] ?? "").includes("/tmp/omp-browser.log"),
+			),
+		).toBe(true);
 	});
 });

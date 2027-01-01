@@ -1178,4 +1178,39 @@ describe("SidecarManager warm spare", () => {
 			await fs.rm(tempDir, { recursive: true, force: true });
 		}
 	}, 10_000);
+
+	it("P2-19: kill() during async env resolution increments #startSeq so resolving env never spawns a ghost child", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-sidecar-kill-seq-"));
+		const markerFile = path.join(tempDir, "spawned.txt");
+		const binaryPath = path.join(tempDir, "marker-sidecar.ts");
+		await fs.writeFile(
+			binaryPath,
+			[
+				"#!/usr/bin/env bun",
+				'import * as fs from "node:fs";',
+				`fs.writeFileSync(${JSON.stringify(markerFile)}, "spawned");`,
+				"setInterval(() => {}, 1_000);",
+			].join("\n"),
+		);
+		await fs.chmod(binaryPath, 0o755);
+
+		const envGate = Promise.withResolvers<Record<string, string>>();
+		const sidecar = new SidecarManager({
+			binaryPath,
+			cwd: tempDir,
+			proxyEnv: () => envGate.promise,
+		});
+		try {
+			sidecar.start();
+			// Kill BEFORE async env resolution settles -> must invalidate the in-flight startSeq!
+			sidecar.kill();
+			envGate.resolve({ HTTP_PROXY: "http://127.0.0.1:7890" });
+			await new Promise(resolve => setTimeout(resolve, 250));
+			expect(sidecar.pid).toBeNull();
+			await expect(fs.stat(markerFile)).rejects.toThrow();
+		} finally {
+			sidecar.dispose();
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	}, 10_000);
 });

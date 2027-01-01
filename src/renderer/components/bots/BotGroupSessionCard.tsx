@@ -6,7 +6,10 @@ import {
 	ChevronRight,
 	Hand,
 	Laptop,
+	Pause,
 	PauseCircle,
+	Play,
+	Plus,
 	Square,
 	Users,
 	XCircle,
@@ -26,7 +29,10 @@ export interface BotGroupSessionCardProps {
 	groupMessages?: readonly BotGroupMessage[];
 	onOpenGroup: (groupId: string) => void;
 	onCancel?: (sessionId: string) => Promise<void> | void;
-	onExpand?: (groupId: string) => void;
+	onPause?: (groupId: string, sessionId: string) => Promise<void> | void;
+	onResume?: (groupId: string, sessionId: string) => Promise<void> | void;
+	onExtend?: (groupId: string, sessionId: string, extraRounds?: number) => Promise<void> | void;
+	onExpand?: (groupId: string, sessionId?: string) => void;
 }
 
 function formatDuration(startedAt: number, endedAt: number | null): string | null {
@@ -55,6 +61,7 @@ function StatusGlyph({ status }: { status: BotGroupSession["status"] }) {
 	switch (status) {
 		case "concluded":
 			return <CheckCircle2 size={13} className="shrink-0 text-(--omp-success)" />;
+		case "paused":
 		case "interrupted":
 			return <PauseCircle size={13} className="shrink-0 text-(--omp-warning)" />;
 		case "failed":
@@ -70,15 +77,20 @@ export const BotGroupSessionCard = memo(function BotGroupSessionCard({
 	groupMessages,
 	onOpenGroup,
 	onCancel,
+	onPause,
+	onResume,
+	onExtend,
 	onExpand,
 }: BotGroupSessionCardProps) {
 	const t = useT();
 	const isRunning = session.status === "running";
+	const isPaused = session.status === "paused";
+	const isLiveOrPaused = isRunning || isPaused;
 	const [expanded, setExpanded] = useState(false);
-	const [cancelling, setCancelling] = useState(false);
-	const cancellingRef = useRef(false);
+	const [actionBusy, setActionBusy] = useState<"cancel" | "pause" | "resume" | "extend" | null>(null);
+	const actionBusyRef = useRef(false);
 	const mountedRef = useRef(true);
-	const wasRunningRef = useRef(isRunning);
+	const wasActiveRef = useRef(isLiveOrPaused);
 	const [justSettled, setJustSettled] = useState(false);
 	const specialistFallback = t("bots.groupSession.specialistFallback");
 
@@ -90,13 +102,13 @@ export const BotGroupSessionCard = memo(function BotGroupSessionCard({
 	}, []);
 
 	useEffect(() => {
-		if (wasRunningRef.current && !isRunning) {
+		if (wasActiveRef.current && !isLiveOrPaused) {
 			setJustSettled(true);
-			cancellingRef.current = false;
-			setCancelling(false);
+			actionBusyRef.current = false;
+			setActionBusy(null);
 		}
-		wasRunningRef.current = isRunning;
-	}, [isRunning]);
+		wasActiveRef.current = isLiveOrPaused;
+	}, [isLiveOrPaused]);
 
 	useEffect(() => {
 		if (!justSettled) return;
@@ -201,31 +213,35 @@ export const BotGroupSessionCard = memo(function BotGroupSessionCard({
 	const extraParticipants = Math.max(0, session.participantIds.length - visibleParticipantIds.length);
 	const duration = formatDuration(session.startedAt, session.endedAt);
 
-	const handleCancel = async () => {
-		if (!onCancel || cancellingRef.current) return;
-		cancellingRef.current = true;
-		setCancelling(true);
+	const runSessionAction = async (
+		kind: "cancel" | "pause" | "resume" | "extend",
+		fn: (() => Promise<void> | void) | undefined,
+	) => {
+		if (!fn || actionBusyRef.current) return;
+		actionBusyRef.current = true;
+		setActionBusy(kind);
 		try {
-			await onCancel(session.id);
+			await fn();
 		} catch {
 			// Error surfaced by caller
 		} finally {
-			cancellingRef.current = false;
-			if (mountedRef.current) setCancelling(false);
+			actionBusyRef.current = false;
+			if (mountedRef.current) setActionBusy(null);
 		}
 	};
 
 	const handleToggleExpand = () => {
 		setExpanded(prev => {
 			const next = !prev;
-			if (next) onExpand?.(session.groupId);
+			if (next) onExpand?.(session.groupId, session.id);
 			return next;
 		});
 	};
 
-	if (isRunning) {
-		const tickerText =
-			activeSpeakerNames.length > 0
+	if (isLiveOrPaused) {
+		const tickerText = isPaused
+			? t("bots.groupSession.pausedStatus")
+			: activeSpeakerNames.length > 0
 				? t("bots.groupSession.speaking", { names: activeSpeakerNames.join(", ") })
 				: session.topic;
 		return (
@@ -234,7 +250,8 @@ export const BotGroupSessionCard = memo(function BotGroupSessionCard({
 				data-status={session.status}
 				className={cx(
 					"omp-bot-card flex flex-col gap-2 px-3 py-2.5 text-omp-xs",
-					session.humanIntervened && "omp-group-costeer-flash border-(--omp-accent)/40",
+					isPaused && "border-(--omp-warning)/40",
+					session.humanIntervened && !isPaused && "omp-group-costeer-flash border-(--omp-accent)/40",
 				)}
 			>
 				<div className="flex flex-wrap items-center justify-between gap-2">
@@ -292,7 +309,7 @@ export const BotGroupSessionCard = memo(function BotGroupSessionCard({
 						</span>
 					</div>
 
-					<div className="flex shrink-0 items-center gap-1.5">
+					<div className="flex shrink-0 flex-wrap items-center gap-1.5">
 						<button
 							type="button"
 							onClick={() => onOpenGroup(session.groupId)}
@@ -301,11 +318,47 @@ export const BotGroupSessionCard = memo(function BotGroupSessionCard({
 							<span>{t("bots.groupSession.openWarRoom")}</span>
 							<ArrowUpRight size={11} className="shrink-0" />
 						</button>
+						{isRunning && onPause && (
+							<button
+								type="button"
+								data-session-pause={session.id}
+								disabled={actionBusy !== null}
+								onClick={() => void runSessionAction("pause", () => onPause(session.groupId, session.id))}
+								className="omp-bot-row inline-flex items-center gap-1 rounded-lg border border-(--omp-border-muted) px-2 py-1 text-omp-xxs font-medium text-(--omp-text) hover:border-(--omp-warning)/45 hover:text-(--omp-warning) disabled:cursor-not-allowed disabled:opacity-45"
+							>
+								<Pause size={10} className="shrink-0" />
+								<span>{t("bots.groupSession.pause")}</span>
+							</button>
+						)}
+						{isPaused && onResume && (
+							<button
+								type="button"
+								data-session-resume={session.id}
+								disabled={actionBusy !== null}
+								onClick={() => void runSessionAction("resume", () => onResume(session.groupId, session.id))}
+								className="omp-bot-row inline-flex items-center gap-1 rounded-lg border border-(--omp-accent)/35 bg-(--omp-accent-dim) px-2 py-1 text-omp-xxs font-medium text-(--omp-accent) hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-45"
+							>
+								<Play size={10} className="shrink-0" />
+								<span>{t("bots.groupSession.resume")}</span>
+							</button>
+						)}
+						{onExtend && (
+							<button
+								type="button"
+								data-session-extend={session.id}
+								disabled={actionBusy !== null}
+								onClick={() => void runSessionAction("extend", () => onExtend(session.groupId, session.id, 1))}
+								className="omp-bot-row inline-flex items-center gap-0.5 rounded-lg border border-(--omp-border-muted) px-2 py-1 text-omp-xxs font-medium text-(--omp-text-secondary) hover:border-(--omp-accent)/45 hover:text-(--omp-accent) disabled:cursor-not-allowed disabled:opacity-45"
+							>
+								<Plus size={10} className="shrink-0" />
+								<span>{t("bots.groupSession.extendOneRound")}</span>
+							</button>
+						)}
 						{onCancel && (
 							<button
 								type="button"
-								disabled={cancelling}
-								onClick={() => void handleCancel()}
+								disabled={actionBusy !== null}
+								onClick={() => void runSessionAction("cancel", () => onCancel(session.id))}
 								aria-label={t("bots.stopRun")}
 								title={t("bots.stopRun")}
 								className="omp-bot-row inline-flex items-center gap-1 rounded-lg border border-(--omp-error)/30 bg-(--omp-error-dim) px-2 py-1 text-omp-xxs font-medium text-(--omp-error) hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-45"

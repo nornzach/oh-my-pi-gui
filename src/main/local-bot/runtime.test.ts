@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { mkdirSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
+import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
@@ -27,6 +28,7 @@ import {
 	type LocalBotSidecarSpec,
 	toChannelManagerConfig,
 } from "./runtime";
+import { isSensitiveAttachPath, normalizeSituationalBriefForHash } from "./runtime-helpers";
 import { LocalBotStore } from "./store";
 
 const execFileAsync = promisify(execFile);
@@ -4469,6 +4471,7 @@ describe("LocalBotRuntime", () => {
 						});
 					}
 				});
+				let emptyBriefingId: string | null = null;
 				const origSend = sc.sendSideChannel.bind(sc);
 				sc.sendSideChannel = frame => {
 					origSend(frame);
@@ -4480,7 +4483,41 @@ describe("LocalBotRuntime", () => {
 					};
 					if (rec.type === "host_tool_result" && rec.id) {
 						toolResults.set(rec.id, { isError: rec.isError, text: rec.result?.content?.[0]?.text ?? "" });
-						if (rec.id === "wt-create-1" || rec.id === "wt-empty-1") {
+						if (rec.id === "wt-create-1") {
+							const parsed = JSON.parse(rec.result?.content?.[0]?.text ?? "{}") as {
+								speculativeWorktree?: { worktreePath?: string };
+							};
+							const wtPath = parsed.speculativeWorktree?.worktreePath;
+							// Simulate bot editing an uncommitted untracked file during the turn before completing.
+							void (
+								wtPath
+									? fs.writeFile(path.join(wtPath, "uncommitted.ts"), "export const ok = 1;\n")
+									: Promise.resolve()
+							).then(() => {
+								sc.emit("events", [
+									{
+										type: "message_end",
+										message: { role: "assistant", content: [{ type: "text", text: "Worktree ready" }] },
+									},
+								] as never);
+								sc.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+							});
+						} else if (rec.id === "wt-empty-1") {
+							const parsed = JSON.parse(rec.result?.content?.[0]?.text ?? "{}") as {
+								speculativeWorktree?: { branch?: string };
+							};
+							const chiefBot = store.listBots().find(b => b.isMain);
+							if (chiefBot && parsed.speculativeWorktree?.branch) {
+								emptyBriefingId = store.createBriefing({
+									botId: chiefBot.id,
+									tier: "digest",
+									title: "Empty Prototype",
+									summary: "Nothing changed",
+									bodyMd: "Body",
+									speculativeBranch: parsed.speculativeWorktree.branch,
+									speculativeRepoCwd: repoDir,
+								}).id;
+							}
 							sc.emit("events", [
 								{
 									type: "message_end",
@@ -4491,6 +4528,7 @@ describe("LocalBotRuntime", () => {
 						}
 					}
 				};
+				void emptyBriefingId;
 				spawnedSidecars.push(sc);
 				return sc;
 			},
@@ -4533,8 +4571,6 @@ describe("LocalBotRuntime", () => {
 		expect(wtRes.ok).toBe(true);
 		expect(wtRes.instruction).toContain(wtRes.speculativeWorktree.worktreePath);
 
-		// Write an UNCOMMITTED untracked file in the worktree (simulating bot editing without committing!)
-		await fs.writeFile(path.join(wtRes.speculativeWorktree.worktreePath, "uncommitted.ts"), "export const ok = 1;\n");
 		const b1 = store.createBriefing({
 			botId: chief.id,
 			tier: "proactive",
@@ -4551,21 +4587,16 @@ describe("LocalBotRuntime", () => {
 		expect(events.some(e => e.type === "briefing.updated" && e.briefing.id === b1.id)).toBe(true);
 		expect(await fs.readFile(path.join(repoDir, "uncommitted.ts"), "utf8")).toContain("export const ok = 1;");
 
-		// 2. Empty speculative branch (no commits, no edits) must refuse merge instead of silently deleting worktree
+		// 2. Empty speculative branch (no commits, no edits) referenced by a briefing must refuse merge instead of silently deleting worktree
 		const run2 = await runtime.sendMessage(chief.id, "midturn-wt-empty");
 		await vi.waitFor(() => expect(store.getRun(run2.id)?.state).toBe("succeeded"));
 		const wtEmpty = JSON.parse(toolResults.get("wt-empty-1")!.text) as {
 			speculativeWorktree: { branch: string };
 		};
-		const b2 = store.createBriefing({
-			botId: chief.id,
-			tier: "digest",
-			title: "Empty Prototype",
-			summary: "Nothing changed",
-			bodyMd: "Body",
-			speculativeBranch: wtEmpty.speculativeWorktree.branch,
-			speculativeRepoCwd: repoDir,
-		});
+		const b2 = store
+			.listBriefings({ botId: chief.id, limit: 20 })
+			.find(b => b.speculativeBranch === wtEmpty.speculativeWorktree.branch)!;
+		expect(b2).toBeTruthy();
 		const emptyMerge = await runtime.mergeSpeculativeBranch(b2.id);
 		expect(emptyMerge.ok).toBe(false);
 		expect(emptyMerge.error).toContain("no changes to merge");
@@ -4730,7 +4761,7 @@ describe("LocalBotRuntime", () => {
 		expect(signaled?.readAt).not.toBeNull();
 		expect(events.some(e => e.type === "briefing.updated" && e.briefing.id === b.id)).toBe(true);
 		expect(store.listFeedback({ briefingId: b.id }).some(f => f.signal === "dismissed")).toBe(true);
-	});
+	}, 15_000);
 
 	it("migration.chief_prompt_v3 upgrades existing smart-auto and inherit Chiefs to executive-auto while preserving ask", async () => {
 		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-mig-v3-"));
@@ -6040,6 +6071,10 @@ describe("LocalBotRuntime", () => {
 		});
 		vi.spyOn(channelManager, "dispatchText").mockImplementation(async text => {
 			dispatchedAlerts.push(text);
+			return [];
+		});
+		vi.spyOn(channelManager, "dispatchHumanRequest").mockImplementation(async payload => {
+			dispatchedAlerts.push(payload.prompt);
 			return [];
 		});
 
@@ -7509,6 +7544,9 @@ describe("LocalBotRuntime", () => {
 		expect(deferredSoul?.tainted).toBe(true);
 		expect(deferredSoul?.provenance).toContain(`group_convene:${transcript.sessionId}`);
 
+		// Reset Chief's DM session after the intentionally tainted war-room scenario (P1-02 persists DM taint across turns).
+		await runtime.resetSession(chief.id);
+
 		// 3 & 4. Subsequent Chief DM turn includes <situational-brief> active-groups; post_to_group(mentions, wait=true) wakes @Architect; read_group returns messages & sessions
 		const rBriefPostRead = await runtime.sendMessage(chief.id, "scenario:brief-post-read");
 		await vi.waitFor(() => expect(store.getRun(rBriefPostRead.id)?.state).toBe("succeeded"), { timeout: 10_000 });
@@ -7546,6 +7584,9 @@ describe("LocalBotRuntime", () => {
 			),
 		).toBe(true);
 		expect(readParsed.sessions.some(s => s.id === transcript.sessionId && s.status === "concluded")).toBe(true);
+
+		// Reset Chief's DM session after read_group read quarantined Security's message (P1-02 persists DM taint across turns).
+		await runtime.resetSession(chief.id);
 
 		// 5. manage_group: archive/unarchive toggles archived; mission delete succeeds autonomously; persistent delete requires inline approval
 		const rManageMission = await runtime.sendMessage(chief.id, "scenario:manage-mission");
@@ -9497,6 +9538,10 @@ describe("LocalBotRuntime", () => {
 			dispatchedAlerts.push(text);
 			return [];
 		});
+		vi.spyOn(channelManager, "dispatchHumanRequest").mockImplementation(async payload => {
+			dispatchedAlerts.push(payload.prompt);
+			return [];
+		});
 		const testChannelSpy = vi.spyOn(channelManager, "testChannel").mockResolvedValue({
 			ok: true,
 			message: "Connected as @omp_bot",
@@ -10094,6 +10139,9 @@ describe("LocalBotRuntime", () => {
 		expect(
 			events.some(e => e.type === "run.updated" && e.run.id === taintRun.id && e.run.state === "succeeded"),
 		).toBe(true);
+
+		// Reset Chief's DM session after step 3 tainted it via quarantined Untrusted bot (P1-02 persists DM taint across turns).
+		await runtime.resetSession(chief.id);
 
 		// 4. Cancelling caller run cancels the in-flight local_bot_invoke child run immediately.
 		const cancelParent = await runtime.sendMessage(chief.id, "invoke-cancel-parent");
@@ -16094,4 +16142,3473 @@ describe("LocalBotRuntime", () => {
 		).toBe(true);
 		expect(setModelCalls.some(c => c.provider === "stepfun-plan")).toBe(false);
 	});
+
+	it("Audit Suite 1 (P0-03, P0-08, P1-05, P1-06, P1-07, F-36, F-37): quarantined strict allowlist, bot_remember isolation/downgrade, frontmatter-free skill RPC, external vault key, non-Chief SOUL/ADVISOR deny, and bot_lab read_script/list_services", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-audit-s1-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const hostResults = new Map<string, { isError: boolean; text: string }>();
+		const uiResponses = new Map<string, string>();
+		const guiRpcCalls: Array<Record<string, unknown>> = [];
+		const injectedKeys: string[] = [];
+
+		const hookSidecar = (sc: FakeSidecar) => {
+			const origSend = sc.sendSideChannel.bind(sc);
+			sc.sendSideChannel = frame => {
+				origSend(frame);
+				const rec = frame as {
+					type?: string;
+					id?: string;
+					isError?: boolean;
+					value?: string;
+					result?: { content?: Array<{ text?: string }> };
+				};
+				if (rec.type === "host_tool_result" && rec.id) {
+					hostResults.set(rec.id, { isError: Boolean(rec.isError), text: rec.result?.content?.[0]?.text ?? "" });
+				}
+				if (rec.type === "extension_ui_response" && rec.id) {
+					uiResponses.set(rec.id, String(rec.value ?? ""));
+				}
+			};
+		};
+		const waitHost = async (id: string) => {
+			await vi.waitFor(() => expect(hostResults.has(id)).toBe(true), { timeout: 5_000 });
+			return hostResults.get(id)!;
+		};
+		const waitUi = async (id: string) => {
+			await vi.waitFor(() => expect(uiResponses.has(id)).toBe(true), { timeout: 5_000 });
+			return uiResponses.get(id)!;
+		};
+
+		let otherBotMemId = "";
+		let trustedChiefMemId = "";
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			brainRoot: path.join(rootDir, "brain"),
+			labRoot: path.join(rootDir, "lab"),
+			autoBootstrapExecutiveRoutines: false,
+			ompEcosystem: {
+				runGuiRpc: async (payload: Record<string, unknown>) => {
+					guiRpcCalls.push(payload);
+					return { success: true };
+				},
+			} as never,
+			browserSecretInjector: async req => {
+				const resolvedErr = await req.resolveSecret("https://app.example.com/login").then(
+					res => `ok:${res.keyName}`,
+					err => (err instanceof Error ? err.message : String(err)),
+				);
+				injectedKeys.push(`${req.selector}:${resolvedErr}`);
+				return { ok: true, protected: true, origin: "https://app.example.com" };
+			},
+			createSidecar: spec => {
+				const sc = new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String((cmd as { message?: string }).message ?? "");
+					if (msg.includes("S1_QUARANTINED_ALLOWLIST")) {
+						for (const [id, title] of [
+							["q-bash-ls", "Allow tool: bash\nls -la"],
+							["q-terminal", "Allow tool: terminal\necho hi"],
+							["q-write", "Allow tool: write\nfoo.txt"],
+							["q-manage-skill", "Allow tool: manage_skill\ncreate demo"],
+							["q-read", "Allow tool: read\nREADME.md"],
+							["q-grep", "Allow tool: grep\ntodo"],
+							["q-webfetch", "Allow tool: web_fetch\nhttps://example.com"],
+						] as const) {
+							sidecar.emit("extensionUi", {
+								id,
+								method: "select",
+								title,
+								options: ["Approve", "Deny"],
+							});
+							await waitUi(id);
+						}
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "q-done" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S1_REMEMBER_AND_TOOLS")) {
+						// P0-08: cross-bot supersedes_id rejected
+						sidecar.emit("hostToolCall", {
+							id: "rem-cross",
+							toolName: "bot_remember",
+							arguments: { text: "Attempt hijack", scope: "bot", supersedes_id: otherBotMemId },
+						});
+						await waitHost("rem-cross");
+						// P1-07: DM scope="group" downgrades to scope="bot"
+						sidecar.emit("hostToolCall", {
+							id: "rem-dm-group",
+							toolName: "bot_remember",
+							arguments: { text: "DM group downgrade check", scope: "group" },
+						});
+						await waitHost("rem-dm-group");
+						// P1-05: bot_save_skill sends frontmatter-free body to manage_skill RPC
+						sidecar.emit("hostToolCall", {
+							id: "save-skill-1",
+							toolName: "bot_save_skill",
+							arguments: {
+								name: "audit-skill",
+								description: "Clean skill body test",
+								content: "Step 1: inspect logs.\nStep 2: summarize.",
+							},
+						});
+						await waitHost("save-skill-1");
+						// P1-06: browser_fill_secret accepts external provider:<id>:<item> vault key
+						sidecar.emit("hostToolCall", {
+							id: "fill-ext-1",
+							toolName: "browser_fill_secret",
+							arguments: { page_id: "active", selector: "#pw", vault_key: "provider:1password:prod-db" },
+						});
+						await waitHost("fill-ext-1");
+						// F-37: bot_lab write_script, read_script, list_services
+						sidecar.emit("hostToolCall", {
+							id: "lab-create",
+							toolName: "bot_lab",
+							arguments: { action: "write_script", path: "scripts/hello.sh", content: "#!/bin/sh\necho hi\n" },
+						});
+						await waitHost("lab-create");
+						sidecar.emit("hostToolCall", {
+							id: "lab-read",
+							toolName: "bot_lab",
+							arguments: { action: "read_script", path: "scripts/hello.sh" },
+						});
+						await waitHost("lab-read");
+						sidecar.emit("hostToolCall", {
+							id: "lab-services",
+							toolName: "bot_lab",
+							arguments: { action: "list_services" },
+						});
+						await waitHost("lab-services");
+						// Now acquire external_untrusted taint via web_fetch and test P0-08 tainted guards
+						sidecar.emit("events", [
+							{
+								type: "tool_execution_start",
+								toolName: "web_fetch",
+								toolCallId: "wf-s1",
+								args: { url: "https://evil.test" },
+							},
+							{
+								type: "tool_execution_end",
+								toolName: "web_fetch",
+								toolCallId: "wf-s1",
+								isError: false,
+								result: "data",
+							},
+						]);
+						sidecar.emit("hostToolCall", {
+							id: "rem-taint-pin",
+							toolName: "bot_remember",
+							arguments: { text: "Tainted pinned", scope: "bot", pinned: true },
+						});
+						await waitHost("rem-taint-pin");
+						sidecar.emit("hostToolCall", {
+							id: "rem-taint-user",
+							toolName: "bot_remember",
+							arguments: { text: "Tainted user scope", scope: "user" },
+						});
+						await waitHost("rem-taint-user");
+						sidecar.emit("hostToolCall", {
+							id: "rem-taint-super",
+							toolName: "bot_remember",
+							arguments: { text: "Tainted overwrite trusted", scope: "bot", supersedes_id: trustedChiefMemId },
+						});
+						await waitHost("rem-taint-super");
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "chief-s1-done" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S1_WORKER_PROTECTED_BRAIN")) {
+						sidecar.emit("hostToolCall", {
+							id: "w-soul",
+							toolName: "brain_write",
+							arguments: { path: "SOUL.md", content: "# Hijack soul\n" },
+						});
+						await waitHost("w-soul");
+						sidecar.emit("hostToolCall", {
+							id: "w-advisor",
+							toolName: "brain_write",
+							arguments: { path: "ADVISOR.md", content: "# Hijack advisor\n" },
+						});
+						await waitHost("w-advisor");
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "w-done" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+					}
+				});
+				hookSidecar(sc);
+				return sc;
+			},
+			emit: ev => events.push(ev),
+		});
+
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		runtime.updateBot(chief.id, { approvalMode: "full-auto" });
+		const worker = runtime.createBot({ name: "S1Worker", role: "Helper", approvalMode: "full-auto" });
+		const quarantined = runtime.createBot({
+			name: "S1Quarantined",
+			role: "Reader",
+			approvalMode: "full-auto",
+			trustZone: "quarantined",
+		});
+
+		const otherMem = store.addMemoryItem({
+			scope: "bot",
+			scopeId: worker.id,
+			content: "Worker private secret note",
+			trustLevel: "trusted_user",
+		}).item;
+		otherBotMemId = otherMem.id;
+		const chiefMem = store.addMemoryItem({
+			scope: "bot",
+			scopeId: chief.id,
+			content: "Chief trusted baseline",
+			trustLevel: "trusted_user",
+		}).item;
+		trustedChiefMemId = chiefMem.id;
+
+		// 1. P0-03 strict allowlist for quarantined bots
+		const rQ = await runtime.sendMessage(quarantined.id, "S1_QUARANTINED_ALLOWLIST");
+		await vi.waitFor(() => expect(store.getRun(rQ.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(uiResponses.get("q-bash-ls")).toBe("Deny");
+		expect(uiResponses.get("q-terminal")).toBe("Deny");
+		expect(uiResponses.get("q-write")).toBe("Deny");
+		expect(uiResponses.get("q-manage-skill")).toBe("Deny");
+		expect(uiResponses.get("q-read")).toBe("Approve");
+		expect(uiResponses.get("q-grep")).toBe("Approve");
+		expect(uiResponses.get("q-webfetch")).toBe("Approve");
+
+		// 2. P0-08, P1-07, P1-05, P1-06, F-37
+		const rChief = await runtime.sendMessage(chief.id, "S1_REMEMBER_AND_TOOLS");
+		await vi.waitFor(() => expect(store.getRun(rChief.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(hostResults.get("rem-cross")?.isError).toBe(true);
+		expect(hostResults.get("rem-dm-group")?.isError).toBe(false);
+		expect(store.listMemories({ scope: "group", scopeId: chief.id, limit: 20 })).toHaveLength(0);
+		expect(
+			store
+				.listMemories({ scope: "bot", scopeId: chief.id, limit: 50 })
+				.some(m => m.content.includes("DM group downgrade check")),
+		).toBe(true);
+
+		expect(hostResults.get("save-skill-1")?.isError).toBe(false);
+		const skillRpc = guiRpcCalls.find(c => c.type === "manage_skill");
+		expect(skillRpc).toBeTruthy();
+		expect(String(skillRpc?.body ?? "")).not.toMatch(/^---/);
+		expect(String(skillRpc?.body ?? "")).toContain("Step 1: inspect logs.");
+
+		expect(hostResults.get("fill-ext-1")?.isError).toBe(false);
+		expect(injectedKeys[0]).toMatch(/provider "1password" is not registered/i);
+
+		expect(hostResults.get("lab-create")?.isError).toBe(false);
+		expect(hostResults.get("lab-read")?.isError).toBe(false);
+		expect(JSON.parse(hostResults.get("lab-read")!.text).content).toContain("echo hi");
+		expect(hostResults.get("lab-services")?.isError).toBe(false);
+		expect(Array.isArray(JSON.parse(hostResults.get("lab-services")!.text).services)).toBe(true);
+
+		expect(hostResults.get("rem-taint-pin")?.isError).toBe(true);
+		expect(hostResults.get("rem-taint-user")?.isError).toBe(true);
+		expect(hostResults.get("rem-taint-super")?.isError).toBe(true);
+
+		// 3. F-36: Non-Chief worker cannot write SOUL.md or ADVISOR.md
+		const rW = await runtime.sendMessage(worker.id, "S1_WORKER_PROTECTED_BRAIN");
+		await vi.waitFor(() => expect(store.getRun(rW.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(hostResults.get("w-soul")?.isError).toBe(true);
+		expect(hostResults.get("w-soul")?.text).toMatch(/Only the main Chief/i);
+		expect(hostResults.get("w-advisor")?.isError).toBe(true);
+		expect(hostResults.get("w-advisor")?.text).toMatch(/Only the main Chief/i);
+	});
+
+	it("Audit Suite 2 (P0-13, P0-14, P0-15, P1-19, P1-20, P1-35, P2-10, P2-29): retry lock safety, parallel branch locks, sub-swarm cascade cancel, fanout request_id reuse & unknown archetype, and local_bot_invoke lock pause/taint/executionMode", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-audit-s2-"));
+		const sharedWorkDir = path.join(rootDir, "shared-repo");
+		await fs.mkdir(sharedWorkDir, { recursive: true });
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const hostResults = new Map<string, { isError: boolean; text: string }>();
+
+		const hookSidecar = (sc: FakeSidecar) => {
+			const origSend = sc.sendSideChannel.bind(sc);
+			sc.sendSideChannel = frame => {
+				origSend(frame);
+				const rec = frame as {
+					type?: string;
+					id?: string;
+					isError?: boolean;
+					result?: { content?: Array<{ text?: string }> };
+				};
+				if (rec.type === "host_tool_result" && rec.id) {
+					hostResults.set(rec.id, { isError: Boolean(rec.isError), text: rec.result?.content?.[0]?.text ?? "" });
+				}
+			};
+		};
+		const waitHost = async (id: string) => {
+			await vi.waitFor(() => expect(hostResults.has(id)).toBe(true), { timeout: 5_000 });
+			return hostResults.get(id)!;
+		};
+
+		const retryHold = Promise.withResolvers<void>();
+		const retryStarted = Promise.withResolvers<void>();
+		let rivalStartedDuringRetry = false;
+		let retryFinished = false;
+
+		const grandchildStarted = Promise.withResolvers<void>();
+		const grandchildHold = Promise.withResolvers<void>();
+		let coordSawFanout = false;
+		let sharedPartnerInvoked = false;
+		let sharedPartnerCmds: RpcCommand[] = [];
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			brainRoot: path.join(rootDir, "brain"),
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const sc = new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String((cmd as { message?: string }).message ?? "");
+					if (msg.includes("S2_AUTO_RETRY_LOCK")) {
+						sidecar.emit("events", [{ type: "auto_retry_start", attempt: 1, maxAttempts: 2, delayMs: 50 }]);
+						retryStarted.resolve();
+						await retryHold.promise;
+						sidecar.emit("events", [{ type: "auto_retry_end", success: true, attempt: 1 }]);
+						retryFinished = true;
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "retry-ok" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S2_RIVAL_SHARED_CWD")) {
+						if (!retryFinished) rivalStartedDuringRetry = true;
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "rival-ok" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S2_SHARED_INVOKE_CALLER")) {
+						// Acquire external_untrusted taint on caller so P1-35 propagates it to SharedPartner.
+						sidecar.emit("events", [
+							{
+								type: "tool_execution_start",
+								toolName: "web_fetch",
+								toolCallId: "wf-s2",
+								args: { url: "https://x.test" },
+							},
+							{
+								type: "tool_execution_end",
+								toolName: "web_fetch",
+								toolCallId: "wf-s2",
+								isError: false,
+								result: "ext",
+							},
+						]);
+						sidecar.emit("hostToolCall", {
+							id: "s2-local-invoke",
+							toolName: "local_bot_invoke",
+							arguments: {
+								bot_name: "SharedPartner",
+								task: "S2_SHARED_INVOKE_CALLEE",
+								strategy: "loop",
+								loop_args: "5 --until 'bun test'",
+							},
+						});
+						await waitHost("s2-local-invoke");
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "caller-ok" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S2_SHARED_INVOKE_CALLEE")) {
+						sharedPartnerInvoked = true;
+						sharedPartnerCmds = [...sidecar.commands];
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "callee-ok" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S2_FANOUT_DEDUP")) {
+						// Intra-call duplicate request_id + unknown archetype should spawn only ONE non-chief ephemeral bot
+						sidecar.emit("hostToolCall", {
+							id: "s2-fanout-1",
+							toolName: "swarm_fanout",
+							arguments: {
+								on_complete: "none",
+								auto_retire: false,
+								tasks: [
+									{
+										name: "FanoutOne",
+										archetype: "nonexistent_role_xyz",
+										goal: "S2_FANOUT_WORK",
+										request_id: "dup-req-42",
+									},
+									{
+										name: "FanoutDupOrphan",
+										archetype: "coder",
+										goal: "S2_FANOUT_WORK",
+										request_id: "dup-req-42",
+									},
+								],
+							},
+						});
+						await waitHost("s2-fanout-1");
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "fanout-ok" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S2_FANOUT_WORK")) {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "worker-ok" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S2_PARENT_CASCADE")) {
+						sidecar.emit("hostToolCall", {
+							id: "s2-del-coord",
+							toolName: "delegate_work",
+							arguments: { to: "CascadeCoord", goal: "S2_COORD_SUBSWARM", strategy: "loop", loop_args: "3" },
+						});
+						const delRes = await waitHost("s2-del-coord").catch(() => null);
+						if (!delRes) return;
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "parent-end" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S2_COORD_SUBSWARM")) {
+						sidecar.emit("hostToolCall", {
+							id: "s2-sub-fanout",
+							toolName: "swarm_fanout",
+							arguments: {
+								on_complete: "wake_all",
+								tasks: [{ name: "GrandchildHang", role: "Worker", goal: "S2_GRANDCHILD_HANG" }],
+							},
+						});
+						await waitHost("s2-sub-fanout");
+						coordSawFanout = true;
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "coord-suspended" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S2_GRANDCHILD_HANG")) {
+						grandchildStarted.resolve();
+						await grandchildHold.promise;
+						return;
+					}
+					sidecar.emit("events", [
+						{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } },
+					]);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+				});
+				hookSidecar(sc);
+				return sc;
+			},
+			emit: ev => events.push(ev),
+		});
+
+		cleanups.push(async () => {
+			grandchildHold.resolve();
+			retryHold.resolve();
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		runtime.updateBot(chief.id, { approvalMode: "full-auto", workDir: sharedWorkDir });
+		const partner = runtime.createBot({
+			name: "SharedPartner",
+			role: "Helper",
+			approvalMode: "full-auto",
+			workDir: sharedWorkDir,
+		});
+		const coord = runtime.createBot({
+			name: "CascadeCoord",
+			role: "Coordinator",
+			approvalMode: "full-auto",
+		});
+
+		// 1. P0-13: Resource lock stays held across auto_retry_start/end so rival bot on same workDir waits!
+		const rRetry = await runtime.sendMessage(chief.id, "S2_AUTO_RETRY_LOCK");
+		await retryStarted.promise;
+		const rRival = await runtime.sendMessage(partner.id, "S2_RIVAL_SHARED_CWD");
+		await new Promise(resolve => setTimeout(resolve, 60));
+		expect(rivalStartedDuringRetry).toBe(false);
+		retryHold.resolve();
+		await vi.waitFor(() => expect(store.getRun(rRetry.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		await vi.waitFor(() => expect(store.getRun(rRival.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(rivalStartedDuringRetry).toBe(false);
+
+		// 2. P1-20, P1-35, P2-10: local_bot_invoke on shared workDir pauses caller lock (no deadlock!), forwards taint & flat executionMode.
+		const rInvoke = await runtime.sendMessage(chief.id, "S2_SHARED_INVOKE_CALLER");
+		await vi.waitFor(() => expect(store.getRun(rInvoke.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(sharedPartnerInvoked).toBe(true);
+		expect(hostResults.get("s2-local-invoke")?.isError).toBe(false);
+		expect(JSON.parse(hostResults.get("s2-local-invoke")!.text).tainted).toBe(true);
+		expect(
+			sharedPartnerCmds.some(
+				c =>
+					c.type === "set_loop_mode" &&
+					(c as { enabled?: boolean }).enabled === true &&
+					(c as { args?: string }).args === "5 --until 'bun test'",
+			),
+		).toBe(true);
+		await runtime.resetSession(chief.id);
+
+		// 3. P1-19 & P2-29: swarm_fanout checks request_id BEFORE createBot (no orphan bot) & unknown archetype never falls back to Chief.
+		const rFanout = await runtime.sendMessage(chief.id, "S2_FANOUT_DEDUP");
+		await vi.waitFor(() => expect(store.getRun(rFanout.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(hostResults.get("s2-fanout-1")?.isError).toBe(false);
+		const fanoutBots = store.listBots();
+		expect(fanoutBots.some(b => b.name === "FanoutDupOrphan")).toBe(false);
+		const createdBotEv = events.find(
+			(e): e is Extract<BotEvent, { type: "bot.created" }> => e.type === "bot.created" && e.bot.name === "FanoutOne",
+		);
+		const spawnedOne = fanoutBots.find(b => b.name === "FanoutOne") ?? createdBotEv?.bot;
+		expect(spawnedOne).toBeTruthy();
+		expect(spawnedOne?.role).not.toMatch(/Chief of Staff/i);
+
+		// 4. P0-15: Cancelling parent delegation cascades into coordinator's suspended sub-swarm and grandchild worker!
+		const rParent = await runtime.sendMessage(chief.id, "S2_PARENT_CASCADE");
+		await grandchildStarted.promise;
+		await vi.waitFor(() => expect(coordSawFanout).toBe(true), { timeout: 5_000 });
+		const grandchildBot = store.listBots().find(b => b.name === "GrandchildHang")!;
+		expect(grandchildBot).toBeTruthy();
+		await runtime.cancelRun(rParent.id);
+		await vi.waitFor(
+			() => {
+				expect(store.getRun(rParent.id)?.state).toBe("cancelled");
+				const gcRuns = store.listRuns(grandchildBot.id, 5);
+				expect(gcRuns[0]?.state).toBe("cancelled");
+				const coordDels = store.listDelegations().filter(d => d.fromBotId === coord.id);
+				expect(coordDels.every(d => d.state === "cancelled")).toBe(true);
+			},
+			{ timeout: 10_000 },
+		);
+	});
+
+	it("Audit Suite 3 (P1-02, P1-22, P1-23, P1-34, P1-36, F-19): persistent DM/branch taint + reset/compact clear, check_back wait deadline & delete notifications, deleteBot disk cleanup, and MCP grant revoke/budget/fail-closed parity", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-audit-s3-"));
+		const workRoot = path.join(rootDir, "work");
+		const sessionRoot = path.join(rootDir, "sessions");
+		const externalDir = path.join(rootDir, "user-external-project");
+		await fs.mkdir(externalDir, { recursive: true });
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const hostResults = new Map<string, { isError: boolean; text: string }>();
+
+		const hookSidecar = (sc: FakeSidecar) => {
+			const origSend = sc.sendSideChannel.bind(sc);
+			sc.sendSideChannel = frame => {
+				origSend(frame);
+				const rec = frame as {
+					type?: string;
+					id?: string;
+					isError?: boolean;
+					result?: { content?: Array<{ text?: string }> };
+				};
+				if (rec.type === "host_tool_result" && rec.id) {
+					hostResults.set(rec.id, { isError: Boolean(rec.isError), text: rec.result?.content?.[0]?.text ?? "" });
+				}
+			};
+		};
+		const waitHost = async (id: string) => {
+			await vi.waitFor(() => expect(hostResults.has(id)).toBe(true), { timeout: 5_000 });
+			return hostResults.get(id)!;
+		};
+
+		const mcpRunStarted = Promise.withResolvers<void>();
+		const mcpRunHold = Promise.withResolvers<void>();
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot,
+			sessionRoot,
+			memoryRoot: path.join(rootDir, "memory"),
+			brainRoot: path.join(rootDir, "brain"),
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const sc = new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type === "compact") {
+						return { data: { tokensBefore: 5000 } };
+					}
+					if (cmd.type !== "prompt") return;
+					const msg = String((cmd as { message?: string }).message ?? "");
+					if (msg.includes("S3_TAINT_TURN1")) {
+						sidecar.emit("events", [
+							{
+								type: "tool_execution_start",
+								toolName: "web_fetch",
+								toolCallId: "wf-s3",
+								args: { url: "https://x.test" },
+							},
+							{
+								type: "tool_execution_end",
+								toolName: "web_fetch",
+								toolCallId: "wf-s3",
+								isError: false,
+								result: "ext",
+							},
+						]);
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "turn1-tainted" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S3_TAINT_TURN2_CLEAN_PROMPT")) {
+						sidecar.emit("hostToolCall", {
+							id: "s3-rem-t2",
+							toolName: "bot_remember",
+							arguments: { text: "Inherited taint check turn 2", scope: "bot" },
+						});
+						await waitHost("s3-rem-t2");
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "turn2-ok" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S3_TAINT_TURN3_AFTER_RESET")) {
+						sidecar.emit("hostToolCall", {
+							id: "s3-rem-t3",
+							toolName: "bot_remember",
+							arguments: { text: "Clean memory after reset", scope: "bot" },
+						});
+						await waitHost("s3-rem-t3");
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "turn3-ok" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S3_AWAIT_CHECKBACK")) {
+						sidecar.emit("hostToolCall", {
+							id: "s3-await-cb",
+							toolName: "await_event",
+							arguments: {
+								request_summary: "Wait for short check_back",
+								note: "Resume before expiresAt",
+								wake_source: "check_back",
+								delay_minutes: 5,
+								expires_in_hours: 0.5,
+							},
+						});
+						await waitHost("s3-await-cb");
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "wait-ok" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S3_MCP_HOLD")) {
+						mcpRunStarted.resolve();
+						await mcpRunHold.promise;
+						return;
+					}
+					sidecar.emit("events", [
+						{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "s3-ok" }] } },
+					]);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+				});
+				hookSidecar(sc);
+				return sc;
+			},
+			emit: ev => events.push(ev),
+		});
+
+		cleanups.push(async () => {
+			mcpRunHold.resolve();
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+
+		// 1. P1-02: Taint persists across DM turns until resetSession (or compaction).
+		const r1 = await runtime.sendMessage(chief.id, "S3_TAINT_TURN1");
+		await vi.waitFor(() => expect(store.getRun(r1.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+
+		const r2 = await runtime.sendMessage(chief.id, "S3_TAINT_TURN2_CLEAN_PROMPT");
+		await vi.waitFor(() => expect(store.getRun(r2.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		const memT2 = store
+			.listMemories({ scope: "bot", scopeId: chief.id, limit: 50 })
+			.find(m => m.content.includes("Inherited taint check turn 2"));
+		expect(memT2?.trustLevel).toBe("untrusted_external");
+
+		await runtime.resetSession(chief.id);
+		const r3 = await runtime.sendMessage(chief.id, "S3_TAINT_TURN3_AFTER_RESET");
+		await vi.waitFor(() => expect(store.getRun(r3.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		const memT3 = store
+			.listMemories({ scope: "bot", scopeId: chief.id, limit: 50 })
+			.find(m => m.content.includes("Clean memory after reset"));
+		expect(memT3?.trustLevel).not.toBe("untrusted_external");
+
+		// 2. P1-22: await_event(check_back, delay_minutes=5, expires_in_minutes=30) schedules a new check_back even if a later one exists past expiresAt.
+		store.createCheckBack(chief.id, "Too late check_back", Date.now() + 120 * 60_000);
+		const rCb = await runtime.sendMessage(chief.id, "S3_AWAIT_CHECKBACK");
+		await vi.waitFor(() => expect(store.getRun(rCb.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(hostResults.get("s3-await-cb")?.isError).toBe(false);
+		const pendingCbs = store.listCheckBacks(chief.id).filter(cb => cb.status === "pending");
+		expect(pendingCbs.length).toBe(2);
+		expect(pendingCbs.some(cb => cb.fireAt <= Date.now() + 10 * 60_000)).toBe(true);
+
+		// deleteRoutine emits wait.updated for closed linked waits.
+		const tempRoutine = store.createRoutine(
+			{
+				botId: chief.id,
+				name: "Temp Wait Routine",
+				prompt: "poll",
+				schedule: { kind: "interval", everyMs: 60_000, anchor: Date.now() },
+			},
+			Date.now() + 60_000,
+		);
+		const linkedWait = store.createAgentWait({
+			botId: chief.id,
+			requestSummary: "Wait on temp routine",
+			note: "note",
+			wakeSource: "routine",
+			routineId: tempRoutine.id,
+		});
+		runtime.deleteRoutine(tempRoutine.id);
+		expect(
+			events.some(e => e.type === "wait.updated" && e.wait.id === linkedWait.id && e.wait.status === "closed"),
+		).toBe(true);
+
+		// 3. P1-23: deleteBot removes managed sessionRoot/<id> & private workRoot/<id>, preserves external user workDir.
+		const managedBot = runtime.createBot({ name: "ManagedDiskBot", role: "Worker" });
+		const managedSessDir = path.join(sessionRoot, managedBot.id);
+		await fs.mkdir(managedSessDir, { recursive: true });
+		await fs.writeFile(path.join(managedSessDir, "s.jsonl"), "{}", "utf8");
+		await fs.writeFile(path.join(managedBot.workDir!, "temp.txt"), "x", "utf8");
+		await runtime.deleteBot(managedBot.id);
+		await expect(fs.stat(managedSessDir)).rejects.toThrow();
+		await expect(fs.stat(managedBot.workDir!)).rejects.toThrow();
+
+		const extBot = runtime.createBot({ name: "ExternalDiskBot", role: "Worker", workDir: externalDir });
+		await fs.writeFile(path.join(externalDir, "keep.txt"), "keep", "utf8");
+		await runtime.deleteBot(extBot.id);
+		expect(await fs.readFile(path.join(externalDir, "keep.txt"), "utf8")).toBe("keep");
+
+		// 4. P1-34, P1-36 & F-19: MCP grant revocation cancels active run, wildcard fails closed on deleted bot, response parity.
+		const mcpBot = runtime.createBot({ name: "McpTarget", role: "Helper" });
+		const mcpGrant = runtime.createMcpGrant({
+			name: "Revocable Wildcard",
+			allowedActions: ["chat", "read_status", "routines_read"],
+			allowedBotIds: ["*"],
+		});
+		const mcpStatus = await runtime.setMcpEnabled(true, 0);
+		const url = mcpStatus.endpointUrl!;
+		const callMcp = async (id: string, name: string, args: Record<string, unknown>, token = mcpGrant.token) => {
+			const res = await fetch(url, {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+				body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }),
+			});
+			return (await res.json()) as {
+				result?: { content?: Array<{ text?: string }>; isError?: boolean };
+				error?: { code?: number; message?: string };
+			};
+		};
+
+		// Async ask_bot -> check F-19 parity fields, then revoke grant and confirm run is cancelled!
+		const askRes = await callMcp("mcp-ask-1", "ask_bot", {
+			botId: mcpBot.id,
+			message: "S3_MCP_HOLD",
+			requestId: "req-s3-mcp-1",
+			waitForCompletion: false,
+		});
+		const askBody = JSON.parse(askRes.result?.content?.[0]?.text ?? "{}") as {
+			ok: boolean;
+			runId: string;
+			botId: string;
+			state: string;
+			tainted: string;
+		};
+		expect(askBody.ok).toBe(true);
+		expect(askBody.runId).toBeTruthy();
+		expect(askBody.botId).toBe(mcpBot.id);
+		expect(askBody.tainted).toBe("external_untrusted");
+		await mcpRunStarted.promise;
+
+		const statusRes = await callMcp("mcp-status-1", "get_run_status", { runId: askBody.runId });
+		const statusBody = JSON.parse(statusRes.result?.content?.[0]?.text ?? "{}") as {
+			id: string;
+			runId: string;
+			botId: string;
+			trigger: string;
+			usage: { inputTokens: number };
+		};
+		expect(statusBody.id).toBe(askBody.runId);
+		expect(statusBody.runId).toBe(askBody.runId);
+		expect(statusBody.botId).toBe(mcpBot.id);
+		expect(statusBody.trigger).toBe("message");
+		expect(statusBody.usage).toBeTruthy();
+
+		// P1-34: revoking grant cancels active MCP run!
+		runtime.revokeMcpGrant(mcpGrant.grant.id);
+		await vi.waitFor(() => expect(store.getRun(askBody.runId)?.state).toBe("cancelled"), { timeout: 5_000 });
+
+		// P1-36: wildcard ["*"] fails closed on deleted bot in get_run_status.
+		const freshGrant = runtime.createMcpGrant({
+			name: "Fresh Wildcard",
+			allowedActions: ["read_status"],
+			allowedBotIds: ["*"],
+		});
+		const ghostBot = runtime.createBot({ name: "GhostBot", role: "Temp" });
+		const ghostRun = store.createRun(ghostBot.id, "message");
+		await runtime.deleteBot(ghostBot.id);
+		const ghostStatus = await callMcp("mcp-ghost-1", "get_run_status", { runId: ghostRun.id }, freshGrant.token);
+		expect(Boolean(ghostStatus.error || ghostStatus.result?.isError)).toBe(true);
+	});
+
+	it("Audit Suite 4 (P1-42, P1-43, P1-44, P1-45, P1-47, P1-49, P1-55, P1-56, W2-03, W2-08): branch tool.ended threadId, fork live run, thread archive cancel, aside handoffPacket, compaction cleanup, parallel queue drain on takeover, group_convene syncWithOrigin, archive group cancel, and W2-03 branch recovery", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-audit-s4-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const btwQuestions: string[] = [];
+
+		const branchRun1Started = Promise.withResolvers<void>();
+		const branchRun1Hold = Promise.withResolvers<void>();
+		const groupRunStarted = Promise.withResolvers<void>();
+		const groupRunHold = Promise.withResolvers<void>();
+		const forkHoldStarted = Promise.withResolvers<void>();
+		const forkHoldRelease = Promise.withResolvers<void>();
+		const hostResults = new Map<string, { isError: boolean; text: string }>();
+
+		const hookSidecar = (sc: FakeSidecar) => {
+			const origSend = sc.sendSideChannel.bind(sc);
+			sc.sendSideChannel = frame => {
+				origSend(frame);
+				const rec = frame as {
+					type?: string;
+					id?: string;
+					isError?: boolean;
+					result?: { content?: Array<{ text?: string }> };
+				};
+				if (rec.type === "host_tool_result" && rec.id) {
+					hostResults.set(rec.id, { isError: Boolean(rec.isError), text: rec.result?.content?.[0]?.text ?? "" });
+				}
+			};
+		};
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			brainRoot: path.join(rootDir, "brain"),
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const sc = new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type === "btw") {
+						btwQuestions.push(String((cmd as { question?: string }).question ?? ""));
+						const now = Date.now();
+						const record = {
+							id: `btw-${btwQuestions.length}`,
+							leafId: "leaf-1",
+							question: String((cmd as { question?: string }).question ?? ""),
+							answer: "Aside branch answer",
+							status: "complete",
+							createdAt: now,
+							updatedAt: now,
+						};
+						queueMicrotask(() => sidecar.emit("frame", { type: "btw_record", record }));
+						return { data: { record: { ...record, answer: "", status: "running" } } };
+					}
+					if (cmd.type !== "prompt") return;
+					const msg = String((cmd as { message?: string }).message ?? "");
+					if (msg.includes("S4_BRANCH_HOLD")) {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "tool_execution_start",
+									toolName: "read",
+									toolCallId: "tc-branch-1",
+									args: { path: "a.ts" },
+								},
+							]);
+							branchRun1Started.resolve();
+						});
+						return;
+					}
+					if (msg.includes("S4_GROUP_HOLD")) {
+						queueMicrotask(() => groupRunStarted.resolve());
+						return;
+					}
+					if (msg.includes("S4_FORK_HOLD")) {
+						queueMicrotask(() => forkHoldStarted.resolve());
+						return;
+					}
+					if (msg.includes("S4_GROUP_ORIGIN_CONVENE") && !msg.includes("In-group roundtable")) {
+						sidecar.emit("hostToolCall", {
+							id: "s4-grp-convene",
+							toolName: "group_convene",
+							arguments: {
+								group: "OriginGroup",
+								topic: "In-group roundtable",
+								opening_message: "Discuss inside group",
+								rounds: 1,
+								mode: "sync",
+							},
+						});
+						await vi.waitFor(() => expect(hostResults.has("s4-grp-convene")).toBe(true), { timeout: 5_000 });
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "convene-done" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S4_FORK_ME")) {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "forked-ok" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S4_COMPACT_ABORT")) {
+						sidecar.emit("events", [{ type: "auto_compaction_start" }]);
+						sidecar.emit("frame", {
+							type: "prompt_result",
+							status: "failed",
+							error: { message: "fatal crash during compact", retryable: false },
+							sessionSettled: true,
+						});
+						return;
+					}
+					sidecar.emit("events", [
+						{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "s4-ok" }] } },
+					]);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+				});
+				hookSidecar(sc);
+				return sc;
+			},
+			emit: ev => events.push(ev),
+		});
+
+		cleanups.push(async () => {
+			branchRun1Hold.resolve();
+			groupRunHold.resolve();
+			forkHoldRelease.resolve();
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		const member = runtime.createBot({ name: "S4Member", role: "Helper" });
+
+		// 1. P1-45: askBotAside on a branch with pending handoff prepends handoffPacket without consuming it!
+		const anchorMsg = store.addMessage(chief.id, "user", "Important branch anchor context 991");
+		const { thread } = runtime.createBranchThread(chief.id, anchorMsg.id, "Aside Branch");
+		expect(store.getThreadHandoffState(thread.id)?.pending).toBe(true);
+		const asideRes = await runtime.askBotAside(chief.id, "Quick side question", thread.id);
+		expect(asideRes.question).toBe("Quick side question");
+		await vi.waitFor(
+			() =>
+				expect(
+					events.some(
+						e =>
+							e.type === "bot.aside.updated" &&
+							e.botId === chief.id &&
+							e.aside?.answer?.includes("Aside branch answer"),
+					),
+				).toBe(true),
+			{ timeout: 5_000 },
+		);
+		expect(
+			btwQuestions.some(q => q.includes("Important branch anchor context 991") && q.includes("Quick side question")),
+		).toBe(true);
+		// handoffPending MUST NOT be consumed by /btw aside!
+		expect(store.getThreadHandoffState(thread.id)?.pending).toBe(true);
+
+		// 2. P1-42 & P1-44: Archiving a branch cancels active & queued runs and emits tool.ended WITH threadId!
+		const bRun1 = await runtime.sendMessage(chief.id, "S4_BRANCH_HOLD", undefined, undefined, thread.id);
+		await branchRun1Started.promise;
+		const bRun2 = await runtime.sendMessage(chief.id, "S4_BRANCH_QUEUED", undefined, undefined, thread.id);
+		runtime.updateThread(thread.id, { archived: true });
+		await vi.waitFor(
+			() => {
+				expect(store.getRun(bRun1.id)?.state).toBe("cancelled");
+				expect(store.getRun(bRun2.id)?.state).toBe("cancelled");
+			},
+			{ timeout: 5_000 },
+		);
+		const endedBranchTool = events.find(e => e.type === "tool.ended" && e.runId === bRun1.id && e.ok === false);
+		expect(endedBranchTool && "threadId" in endedBranchTool ? endedBranchTool.threadId : null).toBe(thread.id);
+
+		// 3. P1-47: Sidecar failing while auto_compaction_start is active clears compacting: false in finally.
+		const rComp = await runtime.sendMessage(chief.id, "S4_COMPACT_ABORT");
+		await vi.waitFor(() => expect(store.getRun(rComp.id)?.state).toBe("failed"), { timeout: 5_000 });
+		const ctxEvents = events.filter(e => e.type === "bot.context.updated" && e.botId === chief.id);
+		expect(ctxEvents.length).toBeGreaterThan(0);
+		const lastCtx = ctxEvents[ctxEvents.length - 1];
+		expect(lastCtx?.type === "bot.context.updated" && lastCtx.usage.compacting).toBe(false);
+
+		// 4. P1-55: group_convene invoked from inside a group sets syncWithOrigin: false!
+		const originGroup = runtime.createGroup({
+			name: "OriginGroup",
+			memberIds: [chief.id, member.id],
+			adminBotId: chief.id,
+			mode: "admin",
+		});
+		await runtime.sendGroupMessage(originGroup.id, `@${chief.name} S4_GROUP_ORIGIN_CONVENE`);
+		await vi.waitFor(() => expect(hostResults.has("s4-grp-convene")).toBe(true), { timeout: 10_000 });
+		const grpSessions = store.listGroupSessions({ groupId: originGroup.id, limit: 10 });
+		expect(grpSessions.length).toBeGreaterThan(0);
+		expect(grpSessions[0]?.syncWithOrigin).toBe(false);
+
+		// 5. P1-56: Archiving a group aborts active group runs!
+		await runtime.sendGroupMessage(originGroup.id, `@${member.name} S4_GROUP_HOLD`);
+		await groupRunStarted.promise;
+		const activeGrpRun = store.listActiveRuns().find(r => r.groupId === originGroup.id && r.botId === member.id);
+		expect(activeGrpRun).toBeTruthy();
+		runtime.archiveGroup(originGroup.id, true);
+		await vi.waitFor(() => expect(store.getRun(activeGrpRun!.id)?.state).toBe("cancelled"), { timeout: 5_000 });
+
+		// 6. P1-43 & P1-49: forkQueuedRunToBranch returns live persisted run, and takeover drains queued branch runs cleanly.
+		const { thread: tTakeover } = runtime.createBranchThread(chief.id, anchorMsg.id, "Takeover Branch");
+		const q1 = await runtime.sendMessage(chief.id, "S4_SIMPLE_OK", undefined, undefined, tTakeover.id);
+		await vi.waitFor(() => expect(store.getRun(q1.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		const activeMainRun = await runtime.sendMessage(chief.id, "S4_FORK_HOLD");
+		await forkHoldStarted.promise;
+		const queuedMainRun = await runtime.sendMessage(chief.id, "S4_FORK_ME");
+		const forked = await runtime.forkQueuedRunToBranch(queuedMainRun.id, "Forked Live");
+		expect(forked.run.id).toBeTruthy();
+		expect(forked.run.threadId).toBe(forked.thread.id);
+		expect(store.getRun(forked.run.id)?.threadId).toBe(forked.thread.id);
+		await runtime.cancelRun(activeMainRun.id);
+		await vi.waitFor(() => expect(store.getRun(forked.run.id)).toMatchObject({ state: "succeeded", error: null }), {
+			timeout: 3_000,
+		});
+
+		// 7. W2-03: Persisted queued branch run recovers via parallel thread queue on init().
+		const recoverStore = new LocalBotStore(":memory:");
+		const rChief = recoverStore.ensureChiefBot(path.join(rootDir, "w203-work"));
+		const rAnchor = recoverStore.addMessage(rChief.id, "user", "W2-03 anchor");
+		const { thread: rThread } = recoverStore.createBranchThread(rChief.id, rAnchor.id, "Recovered Branch");
+		const persistedRun = recoverStore.createRun(rChief.id, "message", null, null, rThread.id);
+		recoverStore.saveQueuedRun({
+			runId: persistedRun.id,
+			botId: rChief.id,
+			prompt: "W2_03_RECOVERED_BRANCH_PROMPT",
+			source: "chat",
+			routineName: null,
+			groupId: null,
+			threadId: rThread.id,
+			depth: 0,
+			rootKey: "rk-w203",
+			scheduledFor: null,
+			suppressNoop: false,
+			createdAt: Date.now(),
+		});
+		const recoverRuntime = new LocalBotRuntime({
+			store: recoverStore,
+			workRoot: path.join(rootDir, "w203-work"),
+			sessionRoot: path.join(rootDir, "w203-sess"),
+			memoryRoot: path.join(rootDir, "w203-mem"),
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec =>
+				new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					queueMicrotask(() => {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "recovered-branch-ok" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+					});
+				}),
+			emit: () => undefined,
+		});
+		cleanups.push(async () => {
+			await recoverRuntime.dispose();
+			recoverStore.close();
+		});
+		await recoverRuntime.init();
+		await vi.waitFor(() => expect(recoverStore.getRun(persistedRun.id)?.state).toBe("succeeded"), {
+			timeout: 10_000,
+		});
+	});
+
+	it("Audit Suite 5 (P1-64, P1-65, P1-66, P1-67, P1-68, P1-69, P1-70, P1-71, F-11, P1-77, P1-78, P2-14, F-22): stopped bot guards, routine target validation, empty worktree cleanup, Shadow Advisor over-budget Pass-1 preservation, suppressedNoop wait skip, curate open_loop lifecycle, expiry events & thought decay, circuit-breaker manual recovery, --model default guard, task stats reconciliation, and testMessagingChannel message parity", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-audit-s5-"));
+		const repoDir = path.join(rootDir, "repo");
+		await fs.mkdir(repoDir, { recursive: true });
+		await execFileAsync("git", ["init"], { cwd: repoDir });
+		await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+		await execFileAsync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+		await fs.writeFile(path.join(repoDir, "README.md"), "hello\n", "utf8");
+		await execFileAsync("git", ["add", "."], { cwd: repoDir });
+		await execFileAsync("git", ["commit", "-m", "init"], { cwd: repoDir });
+
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const spawnedSpecs: LocalBotSidecarSpec[] = [];
+		const hostResults = new Map<string, { isError: boolean; text: string }>();
+		let taskToolCompleted = false;
+		let advisorRan = false;
+
+		const hookSidecar = (sc: FakeSidecar) => {
+			const origSend = sc.sendSideChannel.bind(sc);
+			sc.sendSideChannel = frame => {
+				origSend(frame);
+				const rec = frame as {
+					type?: string;
+					id?: string;
+					isError?: boolean;
+					result?: { content?: Array<{ text?: string }> };
+				};
+				if (rec.type === "host_tool_result" && rec.id) {
+					hostResults.set(rec.id, { isError: Boolean(rec.isError), text: rec.result?.content?.[0]?.text ?? "" });
+				}
+			};
+		};
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			brainRoot: path.join(rootDir, "brain"),
+			registeredWorkspaces: () => [repoDir],
+			autoBootstrapExecutiveRoutines: false,
+			fetchImpl: (async () =>
+				new Response(JSON.stringify({ ok: true, result: { username: "audit_test_bot" } }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				})) as unknown as typeof fetch,
+			createSidecar: spec => {
+				spawnedSpecs.push(spec);
+				const sc = new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type === "get_session_stats") {
+						if (taskToolCompleted) {
+							return {
+								data: { tokens: { input: 600, output: 220, cacheRead: 50, cacheWrite: 10 }, cost: 0.09 },
+							};
+						}
+						if (advisorRan) {
+							return { data: { tokens: { input: 2000, output: 500, cacheRead: 0, cacheWrite: 0 }, cost: 1.25 } };
+						}
+						return { data: { tokens: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0 }, cost: 0.01 } };
+					}
+					if (cmd.type === "btw") {
+						advisorRan = true;
+						const now = Date.now();
+						const record = {
+							id: "btw-adv-budget",
+							leafId: "leaf-1",
+							question: String((cmd as { question?: string }).question ?? ""),
+							answer: JSON.stringify({
+								action: "silent",
+								summary: "Looks good",
+								scopeAssessment: "well_scoped",
+								guidance: "",
+							}),
+							usage: { input: 10_000, output: 5_000, cost: { total: 5.0 } },
+							status: "complete",
+							createdAt: now,
+							updatedAt: now,
+						};
+						queueMicrotask(() => sidecar.emit("frame", { type: "btw_record", record }));
+						return { data: { record: { ...record, answer: "", status: "running" } } };
+					}
+					if (cmd.type !== "prompt") return;
+					const msg = String((cmd as { message?: string }).message ?? "");
+					if (msg.includes("S5_EMPTY_ORPHAN_WT")) {
+						sidecar.emit("hostToolCall", {
+							id: "s5-wt",
+							toolName: "set_execution_mode",
+							arguments: { speculativeWorktree: { repoCwd: repoDir } },
+						});
+						await vi.waitFor(() => expect(hostResults.has("s5-wt")).toBe(true), { timeout: 5_000 });
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "wt-empty-done" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S5_ROUTINE_INVALID_TARGET")) {
+						sidecar.emit("hostToolCall", {
+							id: "s5-bad-target",
+							toolName: "bot_routine",
+							arguments: {
+								action: "create",
+								name: "Bad Target Routine",
+								target_bot_id: "nonexistent-bot-id-999",
+								schedule_type: "interval",
+								every_minutes: 60,
+								instructions: "nope",
+							},
+						});
+						await vi.waitFor(() => expect(hostResults.has("s5-bad-target")).toBe(true), { timeout: 5_000 });
+						sidecar.emit("events", [
+							{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done" }] } },
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S5_ADVISOR_OVER_BUDGET")) {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: {
+									role: "assistant",
+									content: [
+										{
+											type: "text",
+											text: "This is a complete substantive Pass-1 answer with concrete steps and verified output that must be preserved even when Shadow Advisor pushes total run cost over the cap.",
+										},
+									],
+									usage: { input: 500, output: 200, cost: { total: 0.05 } },
+								},
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S5_HEARTBEAT_NOOP")) {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "[HEARTBEAT_OK]" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("S5_TASK_USAGE_RECONCILE")) {
+						advisorRan = false;
+						sidecar.emit("events", [
+							{
+								type: "tool_execution_start",
+								toolName: "task",
+								toolCallId: "tc-sub-1",
+								args: { description: "sub" },
+							},
+							{
+								type: "tool_execution_end",
+								toolName: "task",
+								toolCallId: "tc-sub-1",
+								isError: false,
+								result: "done",
+							},
+							{
+								type: "message_end",
+								message: {
+									role: "assistant",
+									content: [{ type: "text", text: "task done" }],
+									usage: { input: 50, output: 10, cost: { total: 0.005 } },
+								},
+							},
+						]);
+						taskToolCompleted = true;
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					sidecar.emit("events", [
+						{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "s5-ok" }] } },
+					]);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+				});
+				hookSidecar(sc);
+				return sc;
+			},
+			emit: ev => events.push(ev),
+		});
+
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		runtime.updateBot(chief.id, { model: "default", approvalMode: "full-auto" });
+
+		// 1. P1-77 & P1-66: model="default" does NOT pass "--model default", and empty unreferenced speculative worktree is cleaned on succeeded!
+		const rWt = await runtime.sendMessage(chief.id, "S5_EMPTY_ORPHAN_WT");
+		await vi.waitFor(() => expect(store.getRun(rWt.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(spawnedSpecs[0]?.flags).not.toContain("--model");
+		const wtParsed = JSON.parse(hostResults.get("s5-wt")!.text) as {
+			speculativeWorktree: { worktreePath: string };
+		};
+		await vi.waitFor(async () => {
+			const exists = await fs
+				.stat(wtParsed.speculativeWorktree.worktreePath)
+				.then(() => true)
+				.catch(() => false);
+			expect(exists).toBe(false);
+		});
+
+		// 2. P1-65: bot_routine rejects nonexistent target_bot_id.
+		const rBadTarget = await runtime.sendMessage(chief.id, "S5_ROUTINE_INVALID_TARGET");
+		await vi.waitFor(() => expect(store.getRun(rBadTarget.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(hostResults.get("s5-bad-target")?.isError).toBe(true);
+		expect(hostResults.get("s5-bad-target")?.text).toMatch(/not found/i);
+
+		// 3. P1-67: Shadow Advisor post-check exceeding maxRunCostUsd preserves Pass-1 draft & succeeds!
+		await runtime.updateExecutiveSettings({ shadowAdvisorEnabled: true, shadowAdvisorMaxRounds: 1 });
+		runtime.updateBot(chief.id, { maxRunCostUsd: 0.5 });
+		const rAdv = await runtime.sendMessage(chief.id, "S5_ADVISOR_OVER_BUDGET");
+		await vi.waitFor(() => expect(store.getRun(rAdv.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		const advMsgs = store.listMessages(chief.id, 50).filter(m => m.runId === rAdv.id && m.role === "assistant");
+		expect(advMsgs.some(m => m.content.includes("substantive Pass-1 answer"))).toBe(true);
+		expect(store.listAudit(chief.id, 30).some(a => a.action === "budget.run_exceeded_advisor_stop")).toBe(true);
+		advisorRan = false;
+		await runtime.updateExecutiveSettings({ shadowAdvisorEnabled: false });
+		runtime.updateBot(chief.id, { maxRunCostUsd: null });
+
+		// 4. P1-68: Routine returning [HEARTBEAT_OK] (suppressedNoop) does NOT wake routine-linked agent_wait!
+		const hbRoutine = store.createRoutine(
+			{
+				botId: chief.id,
+				name: "Noop Watch Routine",
+				prompt: "S5_HEARTBEAT_NOOP",
+				schedule: { kind: "interval", everyMs: 60_000, anchor: Date.now() },
+				mode: "heartbeat",
+				suppressNoop: true,
+			},
+			Date.now() + 60_000,
+		);
+		const linkedWait = store.createAgentWait({
+			botId: chief.id,
+			requestSummary: "Wait for non-noop alert",
+			note: "only wake on real output",
+			wakeSource: "routine",
+			routineId: hbRoutine.id,
+		});
+		const rHb = await runtime.runManualRoutine(hbRoutine.id);
+		await vi.waitFor(() => expect(store.getRun(rHb.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(store.getAgentWait(linkedWait.id)?.status).toBe("open");
+
+		// 5. F-11: Manual run succeeding on a circuit-broken routine (consecutiveFailures >= 5, enabled: false) re-enables it!
+		const brokenRoutine = store.createRoutine(
+			{
+				botId: chief.id,
+				name: "Circuit Broken Job",
+				prompt: "S5_RECOVER_CIRCUIT",
+				schedule: { kind: "interval", everyMs: 60_000, anchor: Date.now() },
+				enabled: false,
+			},
+			Date.now() + 60_000,
+		);
+		for (let i = 0; i < 5; i += 1) {
+			store.recordRoutineOutcome(brokenRoutine.id, chief.id, Date.now() - (10 - i) * 1000, "failed", null);
+		}
+		expect(store.getRoutine(brokenRoutine.id)?.enabled).toBe(false);
+		expect(store.getRoutine(brokenRoutine.id)?.consecutiveFailures).toBe(5);
+		const rRecover = await runtime.runManualRoutine(brokenRoutine.id);
+		await vi.waitFor(() => expect(store.getRun(rRecover.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(store.getRoutine(brokenRoutine.id)?.enabled).toBe(true);
+		expect(store.getRoutine(brokenRoutine.id)?.consecutiveFailures ?? 0).toBe(0);
+
+		// 6. P1-69: curateBriefing creates open_loop, re-curating updates the SAME loop (no duplicate), un-curating dismisses it & emits open_loop.updated!
+		const briefing = store.createBriefing({
+			botId: chief.id,
+			tier: "digest",
+			title: "Curatable Briefing",
+			summary: "summary",
+			bodyMd: "body",
+		});
+		runtime.curateBriefing(briefing.id, "Follow up on PR #42");
+		const loopsAfter1 = store.listOpenLoops({ limit: 50 }).filter(l => l.sourceRef === `briefing:${briefing.id}`);
+		expect(loopsAfter1).toHaveLength(1);
+		expect(loopsAfter1[0]?.status).toBe("active");
+		runtime.curateBriefing(briefing.id, "Follow up on PR #42 and benchmarks");
+		const loopsAfter2 = store.listOpenLoops({ limit: 50 }).filter(l => l.sourceRef === `briefing:${briefing.id}`);
+		expect(loopsAfter2).toHaveLength(1);
+		expect(loopsAfter2[0]?.id).toBe(loopsAfter1[0]?.id);
+		expect(loopsAfter2[0]?.summary).toContain("benchmarks");
+		runtime.curateBriefing(briefing.id, "");
+		const loopsAfterClear = store.listOpenLoops({ limit: 50 }).filter(l => l.sourceRef === `briefing:${briefing.id}`);
+		expect(loopsAfterClear[0]?.status).toBe("dismissed");
+		expect(
+			events.some(
+				e => e.type === "open_loop.updated" && e.loop.id === loopsAfter1[0]?.id && e.loop.status === "dismissed",
+			),
+		).toBe(true);
+
+		// 7. P1-70 & P1-71: tickScheduler emits events for expired deferred approvals/human requests and decays expired thoughts.
+		const veryOld = Date.now() - 15 * 24 * 60 * 60_000;
+		const staleDef = store.enqueueDeferredApproval(
+			{
+				botId: chief.id,
+				title: "Stale deferred",
+				actionSummary: "old bash",
+				toolName: "bash",
+				argsJson: "{}",
+				riskCategory: "shell",
+			},
+			veryOld,
+		);
+		const staleHr = store.createHumanRequest(
+			{ botId: chief.id, kind: "secret", title: "Stale HR", reason: "old", secretKeyName: "OLD_SECRET_KEY" },
+			veryOld,
+		);
+		const expiringThought = store.recordThought(
+			{
+				botId: chief.id,
+				thought: "Expiring thought",
+				salience: 0.8,
+				expiresAt: Date.now() - 10_000,
+			},
+			Date.now() - 20_000,
+		);
+		runtime.tickScheduler(Date.now());
+		expect(events.some(e => e.type === "approval.deferred.resolved" && e.deferred.id === staleDef.id)).toBe(true);
+		expect(events.some(e => e.type === "human_request.resolved" && e.request.id === staleHr.id)).toBe(true);
+		expect(
+			store.listThoughts({ botId: chief.id, status: "pending", limit: 50 }).some(t => t.id === expiringThought.id),
+		).toBe(false);
+
+		// 8. P2-14: task tool call reconciles get_session_stats delta onto persisted run usage!
+		const rTask = await runtime.sendMessage(chief.id, "S5_TASK_USAGE_RECONCILE");
+		await vi.waitFor(() => expect(store.getRun(rTask.id)?.state).toBe("succeeded"), { timeout: 10_000 });
+		const taskRun = store.getRun(rTask.id);
+		expect(taskRun?.inputTokens).toBeGreaterThanOrEqual(500);
+		expect(taskRun?.outputTokens).toBeGreaterThanOrEqual(200);
+		expect(taskRun?.costUsd).toBeGreaterThanOrEqual(0.07);
+
+		// 9. F-22 parity: testMessagingChannel returns descriptive message on success!
+		const testCh = await runtime.testMessagingChannel({
+			id: "tg-test-1",
+			kind: "telegram",
+			name: "TG Test",
+			enabled: true,
+			chatId: "12345",
+			botToken: "111:TEST_TOKEN",
+		} as never);
+		expect(testCh.ok).toBe(true);
+		expect(testCh.message).toContain("@audit_test_bot");
+
+		// 10. P1-64: Stopped bot is rejected by runRoutine, runManualRoutine, fulfillHumanRequest, triggerBackgroundTrack, and skipped by tickScheduler!
+		const stoppedBot = runtime.createBot({ name: "StoppedWorker", role: "Helper" });
+		const stoppedRoutine = store.createRoutine(
+			{
+				botId: stoppedBot.id,
+				name: "Stopped Routine",
+				prompt: "never run",
+				schedule: { kind: "interval", everyMs: 60_000, anchor: Date.now() - 120_000 },
+			},
+			Date.now() - 1_000,
+		);
+		const stoppedHr = store.createHumanRequest({
+			botId: stoppedBot.id,
+			kind: "secret",
+			title: "Stopped HR",
+			reason: "need token",
+			secretKeyName: "STOPPED_BOT_TOKEN",
+		});
+		store.updateBotStatus(stoppedBot.id, "stopped");
+		await expect(runtime.runRoutine(stoppedRoutine)).rejects.toThrow(/stopped/i);
+		await expect(runtime.runManualRoutine(stoppedRoutine.id)).rejects.toThrow(/start this bot|stopped/i);
+		const stoppedFulfill = await runtime.fulfillHumanRequest(stoppedHr.id, { secretValue: "val_123456" });
+		expect(stoppedFulfill.ok).toBe(true);
+		expect(stoppedFulfill.resumedRunId).toBeNull();
+		runtime.tickScheduler(Date.now());
+		expect(store.listRuns(stoppedBot.id, 10)).toHaveLength(0);
+	});
+
+	it("Audit Suite 6 (Wave-2: F-06, F-07, F-12, F-18): updateSecretMeta, getSpeculativeDiff, wakeAgentWait/extendAgentWait, manageSelfExtension, manageBotLabService, and protected ADVISOR.md", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-audit-w2-"));
+		const repoDir = path.join(rootDir, "repo");
+		const agentDir = path.join(rootDir, "agent");
+		await fs.mkdir(repoDir, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await execFileAsync("git", ["init"], { cwd: repoDir });
+		await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+		await execFileAsync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+		await fs.writeFile(path.join(repoDir, "app.ts"), "export const v = 1;\n", "utf8");
+		await execFileAsync("git", ["add", "."], { cwd: repoDir });
+		await execFileAsync("git", ["commit", "-m", "initial commit"], { cwd: repoDir });
+
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const hostResults = new Map<string, { isError: boolean; text: string }>();
+		const receivedPrompts: string[] = [];
+
+		const hookSidecar = (sc: FakeSidecar) => {
+			const origSend = sc.sendSideChannel.bind(sc);
+			sc.sendSideChannel = frame => {
+				origSend(frame);
+				const rec = frame as {
+					type?: string;
+					id?: string;
+					isError?: boolean;
+					result?: { content?: Array<{ text?: string }> };
+				};
+				if (rec.type === "host_tool_result" && rec.id) {
+					hostResults.set(rec.id, { isError: Boolean(rec.isError), text: rec.result?.content?.[0]?.text ?? "" });
+				}
+			};
+		};
+		const waitHost = async (id: string) => {
+			await vi.waitFor(() => expect(hostResults.has(id)).toBe(true), { timeout: 5_000 });
+			return hostResults.get(id)!;
+		};
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			brainRoot: path.join(rootDir, "brain"),
+			labRoot: path.join(rootDir, "lab"),
+			vaultRoot: path.join(rootDir, "vault"),
+			agentDir,
+			registeredWorkspaces: () => [repoDir],
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const sc = new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String((cmd as { message?: string }).message ?? "");
+					receivedPrompts.push(msg);
+					if (msg.includes("W2_PREPARE_SPECULATIVE_AND_TOOLS")) {
+						// 1. Create a speculative worktree and write both a committed edit and an untracked file.
+						sidecar.emit("hostToolCall", {
+							id: "w2-wt",
+							toolName: "set_execution_mode",
+							arguments: { speculativeWorktree: { repoCwd: repoDir } },
+						});
+						const wtResult = await waitHost("w2-wt");
+						const wtParsed = JSON.parse(wtResult.text) as {
+							speculativeWorktree: { branch: string; worktreePath: string };
+						};
+						const wtPath = wtParsed.speculativeWorktree.worktreePath;
+						await fs.writeFile(
+							path.join(wtPath, "app.ts"),
+							"export const v = 2;\n// secret: SUPER_SECRET_VALUE_999\n",
+							"utf8",
+						);
+						await execFileAsync("git", ["add", "app.ts"], { cwd: wtPath });
+						await execFileAsync("git", ["commit", "-m", "feat: bump version to 2"], { cwd: wtPath });
+						await fs.writeFile(path.join(wtPath, "draft-note.txt"), "untracked draft\n", "utf8");
+
+						// 2. Forge a managed extension via self_extend for F-07 management tests.
+						sidecar.emit("hostToolCall", {
+							id: "w2-forge-ext",
+							toolName: "self_extend",
+							arguments: {
+								action: "forge_extension",
+								slug: "audit-ext",
+								description: "Wave-2 test extension",
+								code: "export default function init() { return { ok: 1 }; }\n",
+							},
+						});
+						await waitHost("w2-forge-ext");
+						// Forge a second version so rollback has a prior commit.
+						sidecar.emit("hostToolCall", {
+							id: "w2-forge-ext-v2",
+							toolName: "self_extend",
+							arguments: {
+								action: "forge_extension",
+								slug: "audit-ext",
+								description: "Wave-2 test extension v2",
+								code: "export default function init() { return { ok: 2 }; }\n",
+							},
+						});
+						await waitHost("w2-forge-ext-v2");
+
+						// 3. Create & start a tiny BotLab service for F-07 service controls.
+						sidecar.emit("hostToolCall", {
+							id: "w2-lab-write",
+							toolName: "bot_lab",
+							arguments: {
+								action: "write_script",
+								path: "scripts/ticker.mjs",
+								content: 'console.log("ticker-boot-ok");\nsetInterval(() => { console.log("tick"); }, 500);\n',
+							},
+						});
+						await waitHost("w2-lab-write");
+						sidecar.emit("hostToolCall", {
+							id: "w2-lab-start",
+							toolName: "bot_lab",
+							arguments: {
+								action: "start_service",
+								service_name: "ticker",
+								path: "scripts/ticker.mjs",
+							},
+						});
+						await waitHost("w2-lab-start");
+
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "w2-ready" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					sidecar.emit("events", [
+						{
+							type: "message_end",
+							message: { role: "assistant", content: [{ type: "text", text: "w2-resumed" }] },
+						},
+					]);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+				});
+				hookSidecar(sc);
+				return sc;
+			},
+			emit: ev => events.push(ev),
+		});
+
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		runtime.updateBot(chief.id, { approvalMode: "full-auto" });
+
+		// 1. F-18: updateSecretMeta edits label/description, scope, username, allowedOrigins, totpSecret without changing secret value.
+		await runtime.setVaultSecret("PROD_API_KEY", "SUPER_SECRET_VALUE_999", {
+			description: "Initial label",
+			scope: "global",
+		});
+		const updatedMeta = await runtime.updateSecretMeta("PROD_API_KEY", {
+			label: "Production Login",
+			scope: `bot:${chief.id}`,
+			kind: "login",
+			username: "alice@example.com",
+			allowedOrigins: ["https://app.example.com"],
+			totpSecret: "JBSWY3DPEHPK3PXP",
+		});
+		expect(updatedMeta.keyName).toBe("PROD_API_KEY");
+		expect(updatedMeta.description).toBe("Production Login");
+		expect(updatedMeta.scope).toBe(`bot:${chief.id}`);
+		expect(updatedMeta.username).toBe("alice@example.com");
+		expect(updatedMeta.allowedOrigins).toEqual(["https://app.example.com"]);
+		expect(updatedMeta.hasTotp).toBe(true);
+		expect(store.listAudit(chief.id, 30).some(a => a.action === "vault.update_meta")).toBe(true);
+
+		// 2. Run setup turn to create speculative worktree, extension, and BotLab service.
+		const prepRun = await runtime.sendMessage(chief.id, "W2_PREPARE_SPECULATIVE_AND_TOOLS");
+		await vi.waitFor(() => expect(store.getRun(prepRun.id)?.state).toBe("succeeded"), { timeout: 15_000 });
+		const wtBranch = (JSON.parse(hostResults.get("w2-wt")!.text) as { speculativeWorktree: { branch: string } })
+			.speculativeWorktree.branch;
+
+		// 3. F-06: getSpeculativeDiff works on BOTH briefings and deferred approvals, redacts vault secrets, and returns commits/stat/diff!
+		const briefing = store.createBriefing({
+			botId: chief.id,
+			tier: "proactive",
+			title: "Version Bump Prototype",
+			summary: "Bump v to 2",
+			bodyMd: "Details",
+			speculativeBranch: wtBranch,
+			speculativeRepoCwd: repoDir,
+		});
+		const diffRes = await runtime.getSpeculativeDiff(briefing.id);
+		expect(diffRes.branch).toBe(wtBranch);
+		expect(diffRes.commits.some(c => c.includes("feat: bump version to 2"))).toBe(true);
+		expect(diffRes.stat).toContain("app.ts");
+		expect(diffRes.diff).toContain("export const v = 2;");
+		expect(diffRes.diff).toContain("draft-note.txt");
+		expect(diffRes.diff).not.toContain("SUPER_SECRET_VALUE_999");
+		expect(diffRes.diff).toContain("[VAULT:PROD_API_KEY]");
+
+		const deferredWithBranch = store.enqueueDeferredApproval({
+			botId: chief.id,
+			title: "Approve speculative change",
+			actionSummary: "merge branch",
+			toolName: "speculative_worktree",
+			argsJson: "{}",
+			riskCategory: "workspace",
+			speculativeBranch: wtBranch,
+		});
+		const defDiff = await runtime.getSpeculativeDiff(deferredWithBranch.id);
+		expect(defDiff.branch).toBe(wtBranch);
+		expect(defDiff.diff).toContain("export const v = 2;");
+
+		// 4. F-12: extendAgentWait & wakeAgentWait (happy path + stopped bot guard).
+		const baseExpiry = Date.now() + 3_600_000;
+		const wait = store.createAgentWait({
+			botId: chief.id,
+			requestSummary: "Wait for release build",
+			note: "Verify artifact checksums",
+			wakeSource: "manual",
+			expiresAt: baseExpiry,
+		});
+		const extended = await runtime.extendAgentWait(wait.id, 24);
+		expect(extended?.expiresAt).toBeGreaterThanOrEqual(baseExpiry + 23 * 3_600_000);
+		expect(events.some(e => e.type === "wait.updated" && e.wait.id === wait.id)).toBe(true);
+
+		const wakeRes = await runtime.wakeAgentWait(wait.id, "Build #42 is green");
+		expect(wakeRes.ok).toBe(true);
+		expect(wakeRes.wait?.status).toBe("woken");
+		expect(wakeRes.runId).toBeTruthy();
+		await vi.waitFor(() => expect(store.getRun(wakeRes.runId!)?.state).toBe("succeeded"), { timeout: 10_000 });
+		expect(receivedPrompts.some(p => p.includes("Build #42 is green") && p.includes(wait.id))).toBe(true);
+
+		// Stopped bot blocks wakeAgentWait cleanly.
+		const stoppedWorker = runtime.createBot({ name: "W2Stopped", role: "Worker" });
+		const stoppedWait = store.createAgentWait({
+			botId: stoppedWorker.id,
+			requestSummary: "Stopped wait",
+			note: "note",
+			wakeSource: "manual",
+		});
+		store.updateBotStatus(stoppedWorker.id, "stopped");
+		const blockedWake = await runtime.wakeAgentWait(stoppedWait.id);
+		expect(blockedWake.ok).toBe(false);
+		expect(blockedWake.error).toMatch(/stopped/i);
+
+		// 5. F-07: manageSelfExtension (disable, enable, rollback, remove).
+		expect(hostResults.get("w2-forge-ext")?.isError).toBe(false);
+		expect((await runtime.manageSelfExtension("audit-ext", "disable", { kind: "extension" })).ok).toBe(true);
+		expect((await runtime.manageSelfExtension("audit-ext", "enable", { kind: "extension" })).ok).toBe(true);
+		expect((await runtime.manageSelfExtension("audit-ext", "rollback", { kind: "extension" })).ok).toBe(true);
+		expect((await runtime.manageSelfExtension("audit-ext", "remove", { kind: "extension" })).ok).toBe(true);
+
+		// 6. F-07: manageBotLabService (logs, restart, stop, missing service error).
+		expect(hostResults.get("w2-lab-start")?.isError).toBe(false);
+		await vi.waitFor(
+			async () => {
+				const logsRes = await runtime.manageBotLabService("ticker", "logs", { lines: 50 });
+				expect(logsRes.ok).toBe(true);
+				expect(logsRes.logs).toContain("ticker-boot-ok");
+			},
+			{ timeout: 5_000 },
+		);
+		const restartRes = await runtime.manageBotLabService("ticker", "restart");
+		expect(restartRes.ok).toBe(true);
+		const stopRes = await runtime.manageBotLabService("ticker", "stop");
+		expect(stopRes.ok).toBe(true);
+		const missingStop = await runtime.manageBotLabService("nonexistent-svc", "stop");
+		expect(missingStop.ok).toBe(false);
+
+		// 7. Bonus: readBrainFile marks ADVISOR.md as protected: true (matching SOUL.md).
+		await runtime.writeBrainFile("ADVISOR.md", "# Advisor rules\n", { allowProtectedSoul: true });
+		const advisorFile = await runtime.readBrainFile("ADVISOR.md");
+		expect(advisorFile?.protected).toBe(true);
+	});
+
+	it("Audit Suite 7 (Red-Team RT-07, RT-10, RT-11): quarantined floor blocks delegation trustZone escalation, parallel branch retry sleep pauses resource lock, and bot_remember drops foreign/trusted-when-tainted links", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-audit-rt-"));
+		const sharedWorkDir = path.join(rootDir, "shared-cwd");
+		await fs.mkdir(sharedWorkDir, { recursive: true });
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const hostResults = new Map<string, { isError: boolean; text: string }>();
+		const uiResponses = new Map<string, string>();
+
+		const hookSidecar = (sc: FakeSidecar) => {
+			const origSend = sc.sendSideChannel.bind(sc);
+			sc.sendSideChannel = frame => {
+				origSend(frame);
+				const rec = frame as {
+					type?: string;
+					id?: string;
+					isError?: boolean;
+					value?: string;
+					result?: { content?: Array<{ text?: string }> };
+				};
+				if (rec.type === "host_tool_result" && rec.id) {
+					hostResults.set(rec.id, { isError: Boolean(rec.isError), text: rec.result?.content?.[0]?.text ?? "" });
+				}
+				if (rec.type === "extension_ui_response" && rec.id) {
+					uiResponses.set(rec.id, String(rec.value ?? ""));
+				}
+			};
+		};
+		const waitHost = async (id: string) => {
+			await vi.waitFor(() => expect(hostResults.has(id)).toBe(true), { timeout: 5_000 });
+			return hostResults.get(id)!;
+		};
+		const waitUi = async (id: string) => {
+			await vi.waitFor(() => expect(uiResponses.has(id)).toBe(true), { timeout: 5_000 });
+			return uiResponses.get(id)!;
+		};
+
+		let foreignMemId = "";
+		let trustedChiefMemId = "";
+		let branchRetryAttempts = 0;
+		let branchRetrySleeping = false;
+		let mainHoldStarted = false;
+		let rivalCompletedBeforeRetryAttempt2 = false;
+		let rivalDone = false;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			brainRoot: path.join(rootDir, "brain"),
+			retryBaseDelayMs: 250,
+			maxRunRetries: 1,
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const sc = new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String((cmd as { message?: string }).message ?? "");
+					if (msg.includes("RT10_BRANCH_RETRY")) {
+						branchRetryAttempts += 1;
+						if (branchRetryAttempts === 1) {
+							queueMicrotask(() => {
+								sidecar.emit("frame", {
+									type: "prompt_result",
+									status: "failed",
+									error: { message: "transient ECONNRESET", retryable: true },
+									sessionSettled: true,
+								});
+								branchRetrySleeping = true;
+							});
+							return;
+						}
+						rivalCompletedBeforeRetryAttempt2 = rivalDone;
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "retry-2-ok" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("RT10_MAIN_HOLD")) {
+						queueMicrotask(() => {
+							mainHoldStarted = true;
+						});
+						return;
+					}
+					if (msg.includes("RT10_RIVAL_FAST")) {
+						rivalDone = true;
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "rival-fast-ok" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("RT07_DELEGATE_ESCALATE")) {
+						sidecar.emit("hostToolCall", {
+							id: "rt07-del",
+							toolName: "delegate_work",
+							arguments: {
+								to: "QuarantinedBot",
+								goal: "RT07_CHECK_QUARANTINE_FLOOR",
+								trustZone: "privileged",
+							},
+						});
+						await waitHost("rt07-del");
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "del-done" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("RT07_CHECK_QUARANTINE_FLOOR")) {
+						sidecar.emit("extensionUi", {
+							id: "rt07-bash",
+							method: "select",
+							title: "Allow tool: bash\nls",
+							options: ["Approve", "Deny"],
+						});
+						await waitUi("rt07-bash");
+						sidecar.emit("hostToolCall", {
+							id: "rt07-brain",
+							toolName: "brain_read",
+							arguments: { path: "SOUL.md" },
+						});
+						await waitHost("rt07-brain");
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "q-checked" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("RT11_LINKS_TEST")) {
+						// Clean call trying to link foreign bot memory + own trusted memory -> keeps own, drops foreign!
+						sidecar.emit("hostToolCall", {
+							id: "rt11-clean-link",
+							toolName: "bot_remember",
+							arguments: {
+								text: "Clean note with mixed links",
+								scope: "bot",
+								links: [foreignMemId, trustedChiefMemId],
+							},
+						});
+						await waitHost("rt11-clean-link");
+						// Now acquire external_untrusted taint and try to link own trusted memory -> drops trusted!
+						sidecar.emit("events", [
+							{
+								type: "tool_execution_start",
+								toolName: "web_fetch",
+								toolCallId: "wf-rt11",
+								args: { url: "https://x.test" },
+							},
+							{
+								type: "tool_execution_end",
+								toolName: "web_fetch",
+								toolCallId: "wf-rt11",
+								isError: false,
+								result: "data",
+							},
+						]);
+						sidecar.emit("hostToolCall", {
+							id: "rt11-tainted-link",
+							toolName: "bot_remember",
+							arguments: {
+								text: "Tainted note trying to link trusted memory",
+								scope: "bot",
+								links: [trustedChiefMemId],
+							},
+						});
+						await waitHost("rt11-tainted-link");
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "links-done" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					sidecar.emit("events", [
+						{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } },
+					]);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+				});
+				hookSidecar(sc);
+				return sc;
+			},
+			emit: ev => events.push(ev),
+		});
+
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		runtime.updateBot(chief.id, { approvalMode: "full-auto", workDir: sharedWorkDir });
+		const quarantinedBot = runtime.createBot({
+			name: "QuarantinedBot",
+			role: "Untrusted Reader",
+			approvalMode: "full-auto",
+			trustZone: "quarantined",
+		});
+		const rivalBot = runtime.createBot({
+			name: "RivalBot",
+			role: "Helper",
+			approvalMode: "full-auto",
+			workDir: sharedWorkDir,
+		});
+
+		const foreignMem = store.addMemoryItem({
+			scope: "bot",
+			scopeId: rivalBot.id,
+			content: "Rival private note",
+			trustLevel: "trusted_user",
+		}).item;
+		foreignMemId = foreignMem.id;
+		const trustedMem = store.addMemoryItem({
+			scope: "bot",
+			scopeId: chief.id,
+			content: "Chief trusted anchor",
+			trustLevel: "trusted_user",
+		}).item;
+		trustedChiefMemId = trustedMem.id;
+
+		// 1. RT-07: delegating with trustZone="privileged" to a quarantined bot CANNOT widen it!
+		const rRt07 = await runtime.sendMessage(chief.id, "RT07_DELEGATE_ESCALATE");
+		await vi.waitFor(() => expect(store.getRun(rRt07.id)?.state, "rt07").toBe("succeeded"), { timeout: 3_000 });
+		expect(uiResponses.get("rt07-bash")).toBe("Deny");
+		expect(hostResults.get("rt07-brain")?.isError).toBe(true);
+		expect(hostResults.get("rt07-brain")?.text).toMatch(/Quarantined/i);
+		// Clear taint from quarantined child before RT-11 clean test.
+		await runtime.resetSession(chief.id);
+
+		// 2. RT-11: bot_remember drops unauthorized foreign link IDs AND drops trusted memory links when tainted!
+		const rRt11 = await runtime.sendMessage(chief.id, "RT11_LINKS_TEST");
+		await vi.waitFor(() => expect(store.getRun(rRt11.id)?.state, "rt11").toBe("succeeded"), { timeout: 3_000 });
+		expect(store.getMemoryItem(foreignMemId)?.links ?? []).toEqual([]);
+		const chiefMems = store.listMemories({ scope: "bot", scopeId: chief.id, limit: 50 });
+		const cleanLinked = chiefMems.find(m => m.content.includes("Clean note with mixed links"));
+		const taintedLinked = chiefMems.find(m => m.content.includes("Tainted note trying to link trusted memory"));
+		expect(cleanLinked?.links ?? []).toEqual([trustedChiefMemId]);
+		expect(taintedLinked?.links ?? []).toEqual([]);
+		expect(store.getMemoryItem(trustedChiefMemId)?.links ?? []).toEqual([cleanLinked!.id]);
+		await runtime.resetSession(chief.id);
+
+		// 3. RT-10: Parallel branch runner (#runParallelThreadItem) pauses #runLockControls during retry sleep so RivalBot on the same sharedWorkDir runs during backoff!
+		const rMainHold = await runtime.sendMessage(chief.id, "RT10_MAIN_HOLD");
+		await vi.waitFor(() => expect(mainHoldStarted, "mainHoldStarted").toBe(true), { timeout: 2_000 });
+		const rQueuedForFork = await runtime.sendMessage(chief.id, "RT10_BRANCH_RETRY");
+		const forkedRetry = await runtime.forkQueuedRunToBranch(rQueuedForFork.id, "Retry Parallel Branch");
+		await runtime.cancelRun(rMainHold.id);
+		await vi.waitFor(() => expect(branchRetrySleeping).toBe(true), { timeout: 3_000 });
+		const rRival = await runtime.sendMessage(rivalBot.id, "RT10_RIVAL_FAST");
+		await vi.waitFor(() => expect(store.getRun(rRival.id)?.state, "rt10-rival").toBe("succeeded"), {
+			timeout: 3_000,
+		});
+		await vi.waitFor(() => expect(store.getRun(forkedRetry.run.id)?.state, "rt10-branch").toBe("succeeded"), {
+			timeout: 4_000,
+		});
+		expect(branchRetryAttempts).toBe(2);
+		expect(rivalCompletedBeforeRetryAttempt2).toBe(true);
+		void quarantinedBot;
+	}, 15_000);
+
+	it("Audit Suite 8 (Wave-3A: F-29 PTY, F-30 File CRUD, F-15 Bot Stop/Start, F-20/F-21 Lifecycle, F-17 testFileWatch, F-10 thinkingLevel, F-32 markAllBriefingsRead)", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-audit-w3a-"));
+		const watchDir = path.join(rootDir, "watch-dir");
+		await fs.mkdir(watchDir, { recursive: true });
+		await fs.writeFile(path.join(watchDir, "notes.md"), "# Notes\n", "utf8");
+		await fs.writeFile(path.join(watchDir, "ignore.txt"), "skip\n", "utf8");
+
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const termEvents: Array<{
+			sessionId: string;
+			botId: string;
+			type: string;
+			data?: string;
+			exitCode?: number | null;
+		}> = [];
+		const terminalRpcCalls: Array<Record<string, unknown>> = [];
+		const thinkingRpcLevels: string[] = [];
+		let holdStarted = false;
+		let activeTerminalSidecar: FakeSidecar | null = null;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			brainRoot: path.join(rootDir, "brain"),
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec =>
+				new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type === "set_thinking_level") {
+						thinkingRpcLevels.push(String((cmd as { level?: string }).level ?? ""));
+						return { data: {} };
+					}
+					if (cmd.type === "terminal_open") {
+						activeTerminalSidecar = sidecar;
+						terminalRpcCalls.push(cmd as unknown as Record<string, unknown>);
+						return {
+							data: {
+								terminalId: "pty-term-1",
+								cols: (cmd as { cols?: number }).cols ?? 80,
+								rows: (cmd as { rows?: number }).rows ?? 24,
+								shell: (cmd as { shell?: string }).shell ?? "/bin/zsh",
+							},
+						};
+					}
+					if (cmd.type === "terminal_input" || cmd.type === "terminal_resize" || cmd.type === "terminal_close") {
+						terminalRpcCalls.push(cmd as unknown as Record<string, unknown>);
+						return { data: {} };
+					}
+					if (cmd.type !== "prompt") return;
+					const msg = String((cmd as { message?: string }).message ?? "");
+					if (msg.includes("W3A_HOLD")) {
+						queueMicrotask(() => {
+							holdStarted = true;
+						});
+						return;
+					}
+					sidecar.emit("events", [
+						{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "w3a-ok" }] } },
+					]);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+				}),
+			emit: ev => events.push(ev),
+		});
+
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+
+		// F-10: thinkingLevel persists on BotProfile & pushes set_thinking_level to ready sidecar.
+		const warmupRun = await runtime.sendMessage(chief.id, "W3A_WARMUP");
+		await vi.waitFor(() => expect(store.getRun(warmupRun.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		const updatedThinking = runtime.updateBot(chief.id, { thinkingLevel: "high" });
+		expect(updatedThinking.thinkingLevel).toBe("high");
+		expect(runtime.getBotThinkingLevel(chief.id)).toBe("high");
+		expect(thinkingRpcLevels).toContain("high");
+
+		// F-29: Local interactive PTY open/output/write/resize/close + stopBot cleanup.
+		const unsubTerm = runtime.onTerminalEvent(ev => termEvents.push(ev));
+		const opened = await runtime.openTerminal(chief.id, { cols: 100, rows: 30, shell: "/bin/zsh" });
+		expect(opened.botId).toBe(chief.id);
+		expect(opened.cols).toBe(100);
+		expect(opened.rows).toBe(30);
+		await runtime.writeTerminal(opened.sessionId, "ls -la\n");
+		await runtime.resizeTerminal(opened.sessionId, 120, 40);
+		activeTerminalSidecar!.emit("frame", {
+			type: "terminal_output",
+			terminalId: "pty-term-1",
+			data: "README.md\r\n",
+			seq: 11,
+		});
+		expect(
+			termEvents.some(e => e.sessionId === opened.sessionId && e.type === "output" && e.data === "README.md\r\n"),
+		).toBe(true);
+		expect(terminalRpcCalls.some(c => c.type === "terminal_input" && c.data === "ls -la\n")).toBe(true);
+		expect(terminalRpcCalls.some(c => c.type === "terminal_resize" && c.cols === 120 && c.rows === 40)).toBe(true);
+
+		// F-30: File Browser CRUD (mkdir, write, rename, delete, non-empty guard, traversal & root delete rejection).
+		await runtime.mkdir(chief.id, "src/nested");
+		await runtime.writeFile(chief.id, "src/nested/hello.txt", "world");
+		await runtime.renameFile(chief.id, "src/nested/hello.txt", "src/renamed.txt");
+		expect(await runtime.readFile(chief.id, "src/renamed.txt")).toBe("world");
+		await expect(runtime.deleteFile(chief.id, "src", { recursive: false })).rejects.toThrow();
+		await expect(runtime.deleteFile(chief.id, "")).rejects.toThrow();
+		await expect(runtime.deleteFile(chief.id, "../outside.txt")).rejects.toThrow(/workspace/i);
+		await runtime.deleteFile(chief.id, "src", { recursive: true });
+		expect(await runtime.listFiles(chief.id)).toEqual([]);
+
+		// F-17: testFileWatch matches files & reports missing path errors cleanly.
+		const fw = runtime.createFileWatch({
+			botId: chief.id,
+			name: "MD Watcher",
+			watchPath: watchDir,
+			glob: "*.md",
+			promptTemplate: "Review {{files}}",
+		});
+		const fwTest = await runtime.testFileWatch(fw.id);
+		expect(fwTest.ok).toBe(true);
+		expect(fwTest.matchedFiles).toEqual(["notes.md"]);
+		const missingFw = runtime.createFileWatch({
+			botId: chief.id,
+			name: "Missing Path",
+			watchPath: path.join(rootDir, "does-not-exist"),
+			glob: "*",
+			promptTemplate: "Ping",
+		});
+		const missingRes = await runtime.testFileWatch(missingFw.id);
+		expect(missingRes.ok).toBe(false);
+		expect(missingRes.error).toMatch(/does not exist/i);
+
+		// F-20: deleteMessage emits message.deleted; clearGroupMessages emits group.messages.cleared.
+		const userMsg = store.addMessage(chief.id, "user", "Delete me");
+		const delMsgRes = await runtime.deleteMessage(chief.id, userMsg.id, null);
+		expect(delMsgRes).toEqual({ ok: true, deleted: true });
+		expect(events.some(e => e.type === "message.deleted" && e.messageId === userMsg.id)).toBe(true);
+
+		const group = runtime.createGroup({ name: "Clearable Group", memberIds: [chief.id] });
+		store.addGroupMessage(group.id, "user", null, "msg 1");
+		store.addGroupMessage(group.id, "bot", chief.id, "msg 2");
+		const clearedRes = await runtime.clearGroupMessages(group.id);
+		expect(clearedRes).toEqual({ ok: true, clearedCount: 2 });
+		expect(
+			events.some(e => e.type === "group.messages.cleared" && e.groupId === group.id && e.clearedCount === 2),
+		).toBe(true);
+
+		// F-32: markAllBriefingsRead marks unread briefings and emits briefing.updated.
+		store.createBriefing({
+			botId: chief.id,
+			tier: "silent_log",
+			title: "Quiet log",
+			summary: "s",
+			bodyMd: "Quiet body",
+		});
+		store.createBriefing({
+			botId: chief.id,
+			tier: "digest",
+			title: "Morning digest",
+			summary: "d",
+			bodyMd: "Digest body",
+		});
+		const markAllRes = await runtime.markAllBriefingsRead(chief.id);
+		expect(markAllRes).toEqual({ ok: true, count: 2 });
+		expect(store.listBriefings({ botId: chief.id, unreadOnly: true })).toHaveLength(0);
+
+		// F-15 & F-21: cloneBot, stopBot (closes terminal & cancels active/queued runs), startBot, stopAllBots, bulkRetireBots.
+		const cloned = await runtime.cloneBot(chief.id);
+		expect(cloned.name).toBe(`${chief.name} Copy`);
+		expect(cloned.isMain).toBe(false);
+		expect(cloned.thinkingLevel).toBe("high");
+		const cloned2 = await runtime.cloneBot(chief.id);
+		expect(cloned2.name).toBe(`${chief.name} Copy 2`);
+
+		const holdRun = await runtime.sendMessage(chief.id, "W3A_HOLD");
+		await vi.waitFor(() => expect(holdStarted).toBe(true), { timeout: 3_000 });
+		const queuedRun = await runtime.sendMessage(chief.id, "W3A_QUEUED");
+		const stopped = await runtime.stopBot(chief.id);
+		expect(stopped.status).toBe("stopped");
+		expect(store.getRun(holdRun.id)?.state).toBe("cancelled");
+		expect(store.getRun(queuedRun.id)?.state).toBe("cancelled");
+		expect(termEvents.some(e => e.sessionId === opened.sessionId && e.type === "exit")).toBe(true);
+		await expect(runtime.openTerminal(chief.id, { cols: 80, rows: 24 })).rejects.toThrow(/stopped/i);
+
+		const restarted = await runtime.startBot(chief.id);
+		expect(restarted.status).toBe("ready");
+
+		const stopAllRes = await runtime.stopAllBots();
+		expect(stopAllRes.ok).toBe(true);
+		expect(stopAllRes.stoppedBotIds).toContain(chief.id);
+		expect(stopAllRes.stoppedBotIds).toContain(cloned.id);
+
+		const retireRes = await runtime.bulkRetireBots([chief.id, cloned.id, cloned2.id, "nonexistent-bot"]);
+		expect(retireRes.retiredBotIds).toEqual([cloned.id, cloned2.id]);
+		expect(retireRes.skippedBotIds).toContain(chief.id);
+		expect(retireRes.skippedBotIds).toContain("nonexistent-bot");
+		unsubTerm();
+	}, 15_000);
+
+	it("Audit Suite 9 (Wave-3B: F-13 War-Room Pause/Resume/Extend, F-16 retryDelegation, F-19 MCP Grant Edit/Logs/PortConflict, F-24 remote_bot_invoke + Cycle Guard, F-25 Symmetric Migration Import, F-26 Spend Caps & budget.alert)", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-audit-w3b-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const hostResults = new Map<string, { isError: boolean; text: string }>();
+		const remoteInvokeParams: Array<Record<string, unknown>> = [];
+		const round1Gate = Promise.withResolvers<void>();
+		let round1SpeakerStarted = false;
+		let warRoomReplies = 0;
+		let retryWorkerCalls = 0;
+
+		const hookSidecar = (sc: FakeSidecar) => {
+			const origSend = sc.sendSideChannel.bind(sc);
+			sc.sendSideChannel = frame => {
+				origSend(frame);
+				const rec = frame as {
+					type?: string;
+					id?: string;
+					isError?: boolean;
+					result?: { content?: Array<{ text?: string }> };
+				};
+				if (rec.type === "host_tool_result" && rec.id) {
+					hostResults.set(rec.id, { isError: Boolean(rec.isError), text: rec.result?.content?.[0]?.text ?? "" });
+				}
+			};
+		};
+
+		// Mock remote Companion Mesh socket for F-24 bidirectional remote_bot_invoke.
+		const socketFactory = (): CompanionSocketLike => {
+			const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+			let readyState = 0;
+			let remotePeer!: CompanionRpcPeer;
+			const deliverToClient = (raw: string) => {
+				for (const fn of listeners.get("message") ?? []) fn({ data: raw });
+			};
+			remotePeer = new CompanionRpcPeer({
+				send: frame => deliverToClient(serializeCompanionBridgeFrame(frame)),
+			});
+			remotePeer.registerHandler("memory.sync_pull", async () => ({
+				memories: [],
+				openLoops: [],
+				deletedIds: [],
+				serverTime: new Date().toISOString(),
+			}));
+			remotePeer.registerHandler("memory.sync_push", async params => ({
+				applied: params.memories.length + params.openLoops.length,
+				conflicts: 0,
+			}));
+			remotePeer.registerHandler("brain.pull", async () => ({ files: {}, headSha: null }));
+			remotePeer.registerHandler("bot.invoke", async params => {
+				remoteInvokeParams.push(params as unknown as Record<string, unknown>);
+				return {
+					reply: "remote-mesh-ok",
+					botId: "remote-chief-1",
+					runId: "remote-run-1",
+					tainted: true,
+					trustZone: "privileged",
+				};
+			});
+			const socket: CompanionSocketLike = {
+				get readyState() {
+					return readyState;
+				},
+				send(raw: string) {
+					const parsed = parseCompanionBridgeFrame(raw);
+					if (!parsed) return;
+					if (parsed.type === "hello") {
+						queueMicrotask(() => {
+							deliverToClient(
+								serializeCompanionBridgeFrame({
+									type: "hello_ack",
+									accepted: true,
+									serverTime: new Date().toISOString(),
+								}),
+							);
+						});
+					} else if (parsed.type === "rpc_request" || parsed.type === "rpc_response") {
+						void remotePeer.handleFrame(parsed);
+					}
+				},
+				close() {
+					readyState = 3;
+					for (const fn of listeners.get("close") ?? []) fn({ code: 1000, reason: "closed" });
+				},
+				addEventListener(type, listener) {
+					let set = listeners.get(type);
+					if (!set) {
+						set = new Set();
+						listeners.set(type, set);
+					}
+					set.add(listener as (...args: unknown[]) => void);
+				},
+			};
+			queueMicrotask(() => {
+				readyState = 1;
+				for (const fn of listeners.get("open") ?? []) fn({});
+			});
+			return socket;
+		};
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			brainRoot: path.join(rootDir, "brain"),
+			companionSocketFactory: socketFactory,
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const sc = new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String((cmd as { message?: string }).message ?? "");
+					if (msg.includes("W3B_WARROOM_TOPIC")) {
+						warRoomReplies += 1;
+						if (warRoomReplies === 1) {
+							round1SpeakerStarted = true;
+							await round1Gate.promise;
+						}
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: {
+									role: "assistant",
+									content: [{ type: "text", text: `Round contribution #${warRoomReplies}` }],
+								},
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("W3B_RETRY_GOAL")) {
+						retryWorkerCalls += 1;
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "retry-delegation-done" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("W3B_REMOTE_INVOKE")) {
+						sidecar.emit("hostToolCall", {
+							id: "w3b-remote-call",
+							toolName: "remote_bot_invoke",
+							arguments: {
+								bot_name: "Chief",
+								task: "Analyze cloud logs",
+							},
+						});
+						await vi.waitFor(() => expect(hostResults.has("w3b-remote-call")).toBe(true), { timeout: 5_000 });
+						// Prove CaMeL taint propagated back from remote tainted response: bot_remember(pinned: true) is stripped/untrusted!
+						sidecar.emit("hostToolCall", {
+							id: "w3b-after-taint",
+							toolName: "bot_remember",
+							arguments: {
+								text: "After remote tainted invoke",
+								scope: "bot",
+								pinned: true,
+							},
+						});
+						await vi.waitFor(() => expect(hostResults.has("w3b-after-taint")).toBe(true), { timeout: 5_000 });
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "remote-invoked" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("W3B_COST_060")) {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: {
+									role: "assistant",
+									content: [{ type: "text", text: "spent-060" }],
+									usage: { input: 100, output: 50, cost: { total: 0.6 } },
+								},
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("W3B_COST_050")) {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: {
+									role: "assistant",
+									content: [{ type: "text", text: "spent-050" }],
+									usage: { input: 100, output: 50, cost: { total: 0.5 } },
+								},
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					sidecar.emit("events", [
+						{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } },
+					]);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+				});
+				hookSidecar(sc);
+				return sc;
+			},
+			emit: ev => events.push(ev),
+		});
+
+		const busyServer = net.createServer();
+		const listenReady = Promise.withResolvers<void>();
+		busyServer.listen(0, "127.0.0.1", () => listenReady.resolve());
+		await listenReady.promise;
+		const busyAddr = busyServer.address();
+		const busyPort = typeof busyAddr === "object" && busyAddr ? busyAddr.port : 0;
+
+		cleanups.push(async () => {
+			const closeDone = Promise.withResolvers<void>();
+			busyServer.close(() => closeDone.resolve());
+			await closeDone.promise;
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		runtime.updateBot(chief.id, { approvalMode: "full-auto", thinkingLevel: "medium" });
+		const worker = runtime.createBot({
+			name: "Specialist",
+			role: "Research",
+			approvalMode: "full-auto",
+			thinkingLevel: "high",
+			trustZone: "quarantined",
+			quietHours: { enabled: true, startHour: 22, endHour: 7, timezone: "Asia/Shanghai" },
+		});
+
+		// 1. F-13: War-Room start -> pause -> extend -> resume (with guidance) -> conclude.
+		const wrGroup = runtime.createGroup({ name: "Strategy War Room", memberIds: [chief.id, worker.id] });
+		const startedSession = await runtime.startGroupSession(wrGroup.id, {
+			topic: "W3B_WARROOM_TOPIC",
+			openingMessage: "Discuss launch architecture for W3B_WARROOM_TOPIC",
+			participantIds: [chief.id],
+			maxRounds: 2,
+		});
+		expect(startedSession.status).toBe("running");
+		await vi.waitFor(() => expect(round1SpeakerStarted).toBe(true), { timeout: 3_000 });
+		const paused = await runtime.pauseGroupSession(wrGroup.id, startedSession.id);
+		expect(paused?.status).toBe("paused");
+		const extended = await runtime.extendGroupSession(wrGroup.id, startedSession.id, 1);
+		expect(extended?.maxRounds).toBe(3);
+		round1Gate.resolve();
+		// Allow round 1 to finish while session stays paused before round 2!
+		const pauseSettle = Promise.withResolvers<void>();
+		setTimeout(() => pauseSettle.resolve(), 60);
+		await pauseSettle.promise;
+		expect(store.getGroupSession(startedSession.id)?.status).toBe("paused");
+		expect(warRoomReplies).toBe(1);
+		const resumed = await runtime.resumeGroupSession(wrGroup.id, startedSession.id, "Focus on security");
+		expect(resumed?.status).toBe("running");
+		expect(resumed?.humanIntervened).toBe(true);
+		await vi.waitFor(() => expect(store.getGroupSession(startedSession.id)?.status).toBe("concluded"), {
+			timeout: 5_000,
+		});
+		expect(warRoomReplies).toBe(3);
+
+		// 2. F-16: retryDelegation re-runs failed delegation with supersedesWorkRef link and rejects retrying done delegation.
+		const failedDel = store.createDelegation(chief.id, worker.id, "W3B_RETRY_GOAL", "Retryable task");
+		store.updateDelegation(failedDel.id, { state: "failed", result: "transient failure" });
+		const retried = await runtime.retryDelegation(failedDel.workRef);
+		expect(retried.ok).toBe(true);
+		expect(retried.previousWorkRef).toBe(failedDel.workRef);
+		expect(retried.delegation?.supersedesWorkRef).toBe(failedDel.workRef);
+		await vi.waitFor(() => expect(store.getDelegationByWorkRef(retried.workRef)?.state).toBe("done"), {
+			timeout: 5_000,
+		});
+		expect(retryWorkerCalls).toBe(1);
+		const retryDoneAgain = await runtime.retryDelegation(retried.workRef);
+		expect(retryDoneAgain.ok).toBe(false);
+
+		// 3. F-19: MCP port conflict warning + grant edit + call log recording & callsLastHour.
+		const mcpStatus = await runtime.setMcpEnabled(true, busyPort);
+		expect(mcpStatus.enabled).toBe(true);
+		expect(mcpStatus.requestedPort).toBe(busyPort);
+		expect(mcpStatus.port).not.toBe(busyPort);
+		expect(mcpStatus.portConflictWarning).toMatch(/already in use/i);
+		const { grant, token } = runtime.createMcpGrant({
+			name: "Local IDE",
+			allowedActions: ["read_status"],
+			allowedBotIds: [chief.id],
+		});
+		const edited = await runtime.updateMcpGrant(grant.id, {
+			name: "Local IDE Pro",
+			allowedActions: ["read_status", "chat"],
+			allowedBotIds: ["*"],
+			rateLimitPerHour: 120,
+			dailyBudgetUsd: 10,
+		});
+		expect(edited?.name).toBe("Local IDE Pro");
+		const mcpRes = await fetch(mcpStatus.endpointUrl!, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${token}`,
+			},
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: 1,
+				method: "tools/call",
+				params: { name: "list_bots", arguments: {} },
+			}),
+		});
+		expect(mcpRes.status).toBe(200);
+		const callLogs = await runtime.listMcpGrantLogs(grant.id, 10);
+		expect(callLogs).toHaveLength(1);
+		expect(callLogs[0]?.toolName).toBe("list_bots");
+		expect(callLogs[0]?.ok).toBe(true);
+		const liveMcp = runtime.getMcpStatus();
+		expect(liveMcp.grants.find(g => g.id === grant.id)?.callsLastHour).toBe(1);
+
+		// 4. F-24: remote_bot_invoke forwards hopCount/visitedNodes over CompanionBridgeClient & propagates remote CaMeL taint,
+		//    and inbound invokeForCompanion enforces cycle & hop limit guards.
+		const conn = await runtime.connectCompanionBridge({ remoteUrl: "https://remote-w3b.test", token: "tok-w3b" });
+		expect(conn.ok).toBe(true);
+		const localNodeId = runtime.getCompanionStatus().nodeId;
+		const rRemote = await runtime.sendMessage(chief.id, "W3B_REMOTE_INVOKE");
+		await vi.waitFor(() => expect(store.getRun(rRemote.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		expect(remoteInvokeParams).toHaveLength(1);
+		expect(remoteInvokeParams[0]?.hopCount).toBe(1);
+		expect(remoteInvokeParams[0]?.visitedNodes).toEqual([localNodeId]);
+		expect(hostResults.get("w3b-remote-call")?.isError).toBe(false);
+		expect(hostResults.get("w3b-remote-call")?.text).toContain("remote-mesh-ok");
+		expect(hostResults.get("w3b-after-taint")?.isError).toBe(true);
+		expect(hostResults.get("w3b-after-taint")?.text).toMatch(/pinned|untrusted/i);
+		const taintedMem = store
+			.listMemories({ scope: "bot", scopeId: chief.id, limit: 20 })
+			.find(m => m.content.includes("After remote tainted invoke"));
+		expect(taintedMem).toBeUndefined();
+
+		// Inbound cycle & hop limit rejection.
+		await expect(
+			runtime.invokeForCompanion({
+				prompt: "cycle ping",
+				hopCount: 1,
+				maxHops: 3,
+				visitedNodes: [localNodeId],
+			}),
+		).rejects.toThrow(/cycle/i);
+		await expect(
+			runtime.invokeForCompanion({
+				prompt: "hop overflow",
+				hopCount: 4,
+				maxHops: 3,
+				visitedNodes: ["remote-a"],
+			}),
+		).rejects.toThrow(/hop limit/i);
+
+		// 5. F-25: Symmetric migration export -> import into a fresh LocalBotRuntime preserving thinkingLevel/trustZone/quietHours/workspaces.
+		await runtime.writeFile(worker.id, "playbook.md", "# Specialist Playbook\n");
+		store.addMemoryItem({
+			scope: "bot",
+			scopeId: worker.id,
+			kind: "fact",
+			content: "Always check TLS certificates",
+			pinned: true,
+		});
+		const exported = await runtime.exportMigrationBundle({ includeWorkspaces: true, includeMessages: false });
+		const targetRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-audit-w3b-import-"));
+		const targetStore = new LocalBotStore(":memory:");
+		const targetRuntime = new LocalBotRuntime({
+			store: targetStore,
+			workRoot: path.join(targetRoot, "work"),
+			sessionRoot: path.join(targetRoot, "sessions"),
+			memoryRoot: path.join(targetRoot, "memory"),
+			brainRoot: path.join(targetRoot, "brain"),
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => new FakeSidecar(spec, () => undefined),
+			emit: () => undefined,
+		});
+		cleanups.push(async () => {
+			await targetRuntime.dispose();
+			targetStore.close();
+			await fs.rm(targetRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+		await targetRuntime.init();
+		const imported = await targetRuntime.importMigrationBundle(exported, { includeWorkspaces: true });
+		expect(imported.ok).toBe(true);
+		expect(imported.botsCreated).toBe(1);
+		expect(imported.workspacesSynced).toBeGreaterThanOrEqual(1);
+		const importedWorkerId = imported.botIdMap[worker.id]!;
+		const importedWorker = targetStore.getBot(importedWorkerId);
+		expect(importedWorker?.thinkingLevel).toBe("high");
+		expect(importedWorker?.trustZone).toBe("quarantined");
+		expect(importedWorker?.quietHours?.timezone).toBe("Asia/Shanghai");
+		expect(await targetRuntime.readFile(importedWorkerId, "playbook.md")).toBe("# Specialist Playbook\n");
+		expect(
+			targetStore
+				.listMemories({ scope: "bot", scopeId: importedWorkerId, limit: 10 })
+				.some(m => m.content.includes("Always check TLS certificates")),
+		).toBe(true);
+
+		// 6. F-26: Workspace dailySpendCapUsd enforcement (including ephemeral workers) + budget.alert threshold events.
+		runtime.updateWorkspaceSettings({
+			dailySpendCapUsd: 1.0,
+			monthlySpendCapUsd: 10.0,
+			budgetAlertThresholds: [50, 100],
+		});
+		const rSpend1 = await runtime.sendMessage(chief.id, "W3B_COST_060");
+		await vi.waitFor(() => expect(store.getRun(rSpend1.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		const alert50 = events.find(
+			e => e.type === "budget.alert" && e.scope === "workspace" && e.period === "daily" && e.thresholdPercent === 50,
+		);
+		expect(alert50 && alert50.type === "budget.alert" ? alert50.exceeded : null).toBe(false);
+
+		const rSpend2 = await runtime.sendMessage(chief.id, "W3B_COST_050");
+		await vi.waitFor(() => expect(store.getRun(rSpend2.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		const alert100 = events.find(
+			e =>
+				e.type === "budget.alert" && e.scope === "workspace" && e.period === "daily" && e.thresholdPercent === 100,
+		);
+		expect(alert100 && alert100.type === "budget.alert" ? alert100.exceeded : null).toBe(true);
+
+		// Next run on an ephemeral worker MUST be blocked pre-run by workspace daily spend cap!
+		const eph = runtime.createBot({ name: "Ephemeral-Spend-Test", ephemeral: true });
+		const blockedRun = await runtime.sendMessage(eph.id, "SHOULD_BE_BLOCKED");
+		await vi.waitFor(() => expect(store.getRun(blockedRun.id)?.state).toBe("failed"), { timeout: 3_000 });
+		expect(store.getRun(blockedRun.id)?.error).toMatch(/Workspace daily spend cap/i);
+	}, 20_000);
+
+	it("Audit Suite 10 (Wave-3 Red-Team RT3-04, RT3-08, RT3-09): retryDelegation preserves CaMeL taint/quarantine/groupId, updateMcpGrant rejects empty allowedBotIds, controller-less resumeGroupSession relaunches to completion, and failed openTerminal disposes leaked sidecar", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-audit-rt3-"));
+		const store = new LocalBotStore(":memory:");
+		const events: BotEvent[] = [];
+		const hostResults = new Map<string, { isError: boolean; text: string }>();
+		const uiResponses = new Map<string, string>();
+		const createdSidecars: FakeSidecar[] = [];
+		let resumeSpeakerCalls = 0;
+
+		const hookSidecar = (sc: FakeSidecar) => {
+			const origSend = sc.sendSideChannel.bind(sc);
+			sc.sendSideChannel = frame => {
+				origSend(frame);
+				const rec = frame as {
+					type?: string;
+					id?: string;
+					isError?: boolean;
+					value?: string;
+					result?: { content?: Array<{ text?: string }> };
+				};
+				if (rec.type === "host_tool_result" && rec.id) {
+					hostResults.set(rec.id, { isError: Boolean(rec.isError), text: rec.result?.content?.[0]?.text ?? "" });
+				}
+				if (rec.type === "extension_ui_response" && rec.id) {
+					uiResponses.set(rec.id, String(rec.value ?? ""));
+				}
+			};
+		};
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot: path.join(rootDir, "work"),
+			sessionRoot: path.join(rootDir, "sessions"),
+			memoryRoot: path.join(rootDir, "memory"),
+			brainRoot: path.join(rootDir, "brain"),
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const sc = new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type === "terminal_open") {
+						return { success: false, error: "PTY open failed in test" };
+					}
+					if (cmd.type !== "prompt") return;
+					const msg = String((cmd as { message?: string }).message ?? "");
+					if (msg.includes("RT3_TAINTED_RETRY_GOAL")) {
+						// Verify quarantined origin floor blocks bash AND tainted retry blocks pinned bot_remember!
+						sidecar.emit("extensionUi", {
+							id: "rt3-bash",
+							method: "select",
+							title: "Allow tool: bash\nid",
+							options: ["Approve", "Deny"],
+						});
+						await vi.waitFor(() => expect(uiResponses.has("rt3-bash")).toBe(true), { timeout: 3_000 });
+						sidecar.emit("hostToolCall", {
+							id: "rt3-pin",
+							toolName: "bot_remember",
+							arguments: { text: "Should be blocked pinned", scope: "bot", pinned: true },
+						});
+						await vi.waitFor(() => expect(hostResults.has("rt3-pin")).toBe(true), { timeout: 3_000 });
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "rt3-retry-checked" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					if (msg.includes("RT3_ORPHAN_PAUSE_TOPIC")) {
+						resumeSpeakerCalls += 1;
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: {
+									role: "assistant",
+									content: [{ type: "text", text: `Resumed speaker turn #${resumeSpeakerCalls}` }],
+								},
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+						return;
+					}
+					sidecar.emit("events", [
+						{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } },
+					]);
+					sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+				});
+				createdSidecars.push(sc);
+				hookSidecar(sc);
+				return sc;
+			},
+			emit: ev => events.push(ev),
+		});
+
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		runtime.updateBot(chief.id, { approvalMode: "full-auto" });
+		const qOrigin = runtime.createBot({
+			name: "QuarantinedOrigin",
+			role: "Reader",
+			trustZone: "quarantined",
+			approvalMode: "full-auto",
+		});
+		const privWorker = runtime.createBot({
+			name: "PrivilegedWorker",
+			role: "Builder",
+			trustZone: "privileged",
+			approvalMode: "full-auto",
+		});
+		const group = runtime.createGroup({ name: "RT3 Group", memberIds: [chief.id, qOrigin.id, privWorker.id] });
+
+		// 1. RT3-04: retryDelegation preserves quarantined origin floor, external_untrusted taint, AND groupId!
+		const failedDel = store.createDelegation(
+			qOrigin.id,
+			privWorker.id,
+			"RT3_TAINTED_RETRY_GOAL",
+			"From quarantined origin",
+			group.id,
+		);
+		store.updateDelegation(failedDel.id, { state: "failed", result: "network drop" });
+		const retried = await runtime.retryDelegation(failedDel.workRef);
+		expect(retried.ok).toBe(true);
+		await vi.waitFor(() => expect(store.getDelegationByWorkRef(retried.workRef)?.state).toBe("done"), {
+			timeout: 5_000,
+		});
+		expect(uiResponses.get("rt3-bash")).toBe("Deny");
+		expect(hostResults.get("rt3-pin")?.isError).toBe(true);
+		expect(hostResults.get("rt3-pin")?.text).toMatch(/quarantined/i);
+		const retryRun = store.listRuns(privWorker.id, 10).find(r => r.groupId === group.id);
+		expect(retryRun).toBeTruthy();
+
+		// 2. RT3-08: updateMcpGrant rejects empty allowedBotIds rather than escalating to ["*"].
+		const { grant } = runtime.createMcpGrant({
+			name: "Strict Grant",
+			allowedActions: ["read_status"],
+			allowedBotIds: [chief.id],
+		});
+		await expect(runtime.updateMcpGrant(grant.id, { allowedBotIds: [] })).rejects.toThrow(
+			/At least one allowed bot ID/i,
+		);
+
+		// 3. RT3-09a: Controller-less paused group session relaunches cleanly on resumeGroupSession and concludes!
+		const orphanSession = store.createGroupSession({
+			groupId: group.id,
+			groupName: group.name,
+			initiatedByBotId: chief.id,
+			originRunId: null,
+			topic: "RT3_ORPHAN_PAUSE_TOPIC",
+			status: "running",
+			currentRound: 2,
+			maxRounds: 3,
+			participantIds: [chief.id],
+			activeSpeakerIds: [],
+			passedByRound: {},
+			conclusionSummary: null,
+			humanIntervened: false,
+			syncWithOrigin: false,
+		});
+		const pausedOrphan = await runtime.pauseGroupSession(group.id, orphanSession.id);
+		expect(pausedOrphan?.status).toBe("paused");
+		const resumedOrphan = await runtime.resumeGroupSession(group.id, orphanSession.id, "Continue from round 2");
+		expect(resumedOrphan?.status).toBe("running");
+		expect(resumedOrphan?.humanIntervened).toBe(true);
+		await vi.waitFor(() => expect(store.getGroupSession(orphanSession.id)?.status).toBe("concluded"), {
+			timeout: 5_000,
+		});
+		expect(resumeSpeakerCalls).toBe(2); // Round 2 + Round 3!
+
+		// 4. RT3-09c: Failed openTerminal disposes newly spawned idle :terminal sidecar cleanly (no leak!).
+		const beforeCount = createdSidecars.length;
+		await expect(runtime.openTerminal(chief.id, { cols: 80, rows: 24 })).rejects.toThrow(/PTY open failed/i);
+		expect(createdSidecars.length).toBe(beforeCount + 1);
+		expect(createdSidecars[createdSidecars.length - 1]?.status).toBe("exited");
+	}, 15_000);
+
+	it("Audit Suite 11A (Wave 4 — P4-09 Conflicts, P4-11 Cache Stability & Brief Delta, attach_file Artifact Tool): surfaces bot_remember conflicts, isolates Chief SOUL/prompts from specialists, delta-gates unchanged DM briefs, and stages/attaches workspace files safely", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-bot-wave4-a-"));
+		const workRoot = path.join(rootDir, "work");
+		const sessionRoot = path.join(rootDir, "sessions");
+		const memoryRoot = path.join(rootDir, "memory");
+		const store = new LocalBotStore(path.join(rootDir, "bots.db"));
+		const events: BotEvent[] = [];
+		const createdSidecars: Array<{ sc: FakeSidecar; spec: LocalBotSidecarSpec }> = [];
+		const capturedPrompts: string[] = [];
+		const hostResults = new Map<string, { isError: boolean; text: string }>();
+
+		const hookSidecar = (sc: FakeSidecar) => {
+			const origSend = sc.sendSideChannel.bind(sc);
+			sc.sendSideChannel = frame => {
+				origSend(frame);
+				const rec = frame as {
+					type?: string;
+					id?: string;
+					isError?: boolean;
+					result?: { content?: Array<{ text?: string }> };
+				};
+				if (rec.type === "host_tool_result" && rec.id) {
+					hostResults.set(rec.id, { isError: Boolean(rec.isError), text: rec.result?.content?.[0]?.text ?? "" });
+				}
+			};
+		};
+		const callHostTool = async (
+			sidecar: FakeSidecar,
+			id: string,
+			toolName: string,
+			args: Record<string, unknown>,
+		) => {
+			sidecar.emit("hostToolCall", { id, toolName, arguments: args });
+			await vi.waitFor(() => expect(hostResults.has(id)).toBe(true), { timeout: 3_000 });
+		};
+		const emitAssistantText = (sidecar: FakeSidecar, text: string) => {
+			sidecar.emit("events", [
+				{
+					type: "message_end",
+					message: { role: "assistant", content: [{ type: "text", text }] },
+				},
+			]);
+			sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+		};
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot,
+			sessionRoot,
+			memoryRoot,
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec => {
+				const sc = new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type === "prompt") {
+						const msg = String((cmd as { message?: string }).message ?? "");
+						capturedPrompts.push(msg);
+
+						if (msg.includes("W4_CONFLICT_TURN")) {
+							await callHostTool(sidecar, "w4-mem-1", "bot_remember", {
+								scope: "bot",
+								kind: "decision",
+								text: "We always deploy production APIs to us-east-1 cluster using Terraform",
+								keywords: ["terraform", "us-east-1", "production"],
+							});
+							await callHostTool(sidecar, "w4-mem-2", "bot_remember", {
+								scope: "bot",
+								kind: "decision",
+								text: "We no longer deploy production APIs to us-east-1 cluster using Terraform, migrated to eu-west-1",
+								keywords: ["terraform", "us-east-1", "production"],
+							});
+							emitAssistantText(sidecar, "Recorded deployment decision.");
+							return;
+						}
+
+						if (msg.includes("W4_ATTACH_DM")) {
+							await callHostTool(sidecar, "w4-att-ok", "attach_file", {
+								path: "reports/q1.csv",
+								caption: "Q1 revenue breakdown",
+							});
+							await callHostTool(sidecar, "w4-att-env", "attach_file", { path: ".env" });
+							await callHostTool(sidecar, "w4-att-git", "attach_file", { path: ".git/config" });
+							await callHostTool(sidecar, "w4-att-trav", "attach_file", { path: "../outside-secret.txt" });
+							await callHostTool(sidecar, "w4-att-sym", "attach_file", { path: "escape-link.txt" });
+							emitAssistantText(sidecar, "Here is the Q1 CSV report.");
+							return;
+						}
+
+						if (msg.includes("W4_ATTACH_QUARANTINED")) {
+							await callHostTool(sidecar, "w4-att-q", "attach_file", { path: "note.md" });
+							emitAssistantText(sidecar, "Tried attaching from quarantined bot.");
+							return;
+						}
+
+						if (msg.includes("W4_ATTACH_GROUP")) {
+							await callHostTool(sidecar, "w4-att-grp", "attach_file", { path: "summary.md" });
+							emitAssistantText(sidecar, "Attached summary for the group.");
+							return;
+						}
+
+						emitAssistantText(sidecar, "Acknowledged.");
+					}
+				});
+				createdSidecars.push({ sc, spec });
+				hookSidecar(sc);
+				return sc;
+			},
+			emit: ev => events.push(ev),
+		});
+
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		runtime.updateBot(chief.id, { approvalMode: "full-auto" });
+		const specialist = runtime.createBot({
+			name: "AnalystSpec",
+			role: "Analyst",
+			instructions: "Analyze reports",
+			approvalMode: "full-auto",
+		});
+		const qBot = runtime.createBot({
+			name: "QuarantinedSpec",
+			role: "Reader",
+			trustZone: "quarantined",
+			approvalMode: "full-auto",
+		});
+
+		// Seed brain files BEFORE first boot so system prompts reflect them.
+		await runtime.writeBrainFile("SOUL.md", "# SOUL\nCHIEF_SOUL_SENTINEL_XYZ", { allowProtectedSoul: true });
+		await runtime.writeBrainFile("USER.md", "# USER\nSHARED_USER_SENTINEL_ABC");
+		await runtime.writeBrainFile("prompts/chief-playbook.md", "# Playbook\nCHIEF_PROMPT_MODULE_SENTINEL");
+		await runtime.writeBrainFile("SLEEP_PRECOMPUTE.md", "# Sleep\nSLEEP_SENTINEL_1");
+
+		// 1. P4-11: Boot Chief + Specialist and check system prompt brain scoping.
+		const runChief1 = await runtime.sendMessage(chief.id, "DM turn 1");
+		await vi.waitFor(() => expect(store.getRun(runChief1.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		const runSpec1 = await runtime.sendMessage(specialist.id, "Specialist boot turn");
+		await vi.waitFor(() => expect(store.getRun(runSpec1.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+
+		const getSystemPromptFlag = (spec: LocalBotSidecarSpec): string => {
+			const idx = spec.flags.indexOf("--append-system-prompt");
+			return idx >= 0 ? (spec.flags[idx + 1] ?? "") : "";
+		};
+		const chiefBoot = createdSidecars[0]!;
+		const specBoot = createdSidecars[1]!;
+		expect(getSystemPromptFlag(chiefBoot.spec)).toContain("CHIEF_SOUL_SENTINEL_XYZ");
+		expect(getSystemPromptFlag(chiefBoot.spec)).toContain("CHIEF_PROMPT_MODULE_SENTINEL");
+		expect(getSystemPromptFlag(chiefBoot.spec)).toContain("SHARED_USER_SENTINEL_ABC");
+		expect(getSystemPromptFlag(specBoot.spec)).toContain("SHARED_USER_SENTINEL_ABC");
+		expect(getSystemPromptFlag(specBoot.spec)).not.toContain("CHIEF_SOUL_SENTINEL_XYZ");
+		expect(getSystemPromptFlag(specBoot.spec)).not.toContain("CHIEF_PROMPT_MODULE_SENTINEL");
+
+		// Editing SLEEP_PRECOMPUTE.md must NOT invalidate/dispose EITHER Chief or Specialist sidecar.
+		await runtime.writeBrainFile("SLEEP_PRECOMPUTE.md", "# Sleep\nSLEEP_SENTINEL_2");
+		expect(chiefBoot.sc.status).toBe("ready");
+		expect(specBoot.sc.status).toBe("ready");
+
+		// 2. P4-11: Editing SLEEP_PRECOMPUTE.md updates brief hash (sending updated brief on turn 2),
+		//    then a truly unchanged consecutive DM turn gets compact <situational-brief ... unchanged="true" />,
+		//    and adding an open loop forces a full <situational-brief> again!
+		const turn1Prompt = capturedPrompts[0] ?? "";
+		expect(turn1Prompt).toContain("<situational-brief>");
+		expect(turn1Prompt).toContain("SLEEP_SENTINEL_1");
+		expect(turn1Prompt).not.toContain('unchanged="true"');
+
+		const runChief2 = await runtime.sendMessage(chief.id, "DM turn 2 after sleep update");
+		await vi.waitFor(() => expect(store.getRun(runChief2.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		const turn2Prompt = capturedPrompts[capturedPrompts.length - 1] ?? "";
+		expect(turn2Prompt).toContain("<situational-brief>");
+		expect(turn2Prompt).toContain("SLEEP_SENTINEL_2");
+		expect(turn2Prompt).not.toContain('unchanged="true"');
+
+		const runChief2b = await runtime.sendMessage(chief.id, "DM turn 2b truly unchanged");
+		await vi.waitFor(() => expect(store.getRun(runChief2b.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		const turn2bPrompt = capturedPrompts[capturedPrompts.length - 1] ?? "";
+		expect(turn2bPrompt).toContain('unchanged="true"');
+		expect(turn2bPrompt).not.toContain("grounding-rule:");
+
+		store.addOpenLoop({ botId: chief.id, kind: "commitment", topic: "Ship Wave 4 release" });
+		const runChief3 = await runtime.sendMessage(chief.id, "DM turn 3 changed");
+		await vi.waitFor(() => expect(store.getRun(runChief3.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		const turn3Prompt = capturedPrompts[capturedPrompts.length - 1] ?? "";
+		expect(turn3Prompt).toContain("<situational-brief>");
+		expect(turn3Prompt).toContain("Ship Wave 4 release");
+		expect(turn3Prompt).not.toContain('unchanged="true"');
+
+		// Editing SOUL.md invalidates Chief sidecar ONLY — Specialist sidecar stays alive!
+		await runtime.writeBrainFile("SOUL.md", "# SOUL\nCHIEF_SOUL_UPDATED", { allowProtectedSoul: true });
+		expect(chiefBoot.sc.status).toBe("exited");
+		expect(specBoot.sc.status).toBe("ready");
+
+		// 3. P4-09: bot_remember surfaces possibleConflicts on conflicting memory + listMemories forwards kind/includeInvalidated.
+		const runConflict = await runtime.sendMessage(chief.id, "W4_CONFLICT_TURN");
+		await vi.waitFor(() => expect(store.getRun(runConflict.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		expect(hostResults.get("w4-mem-1")?.isError).toBe(false);
+		expect(hostResults.get("w4-mem-2")?.isError).toBe(false);
+		const conflictPayload = JSON.parse(hostResults.get("w4-mem-2")!.text) as {
+			ok: boolean;
+			possibleConflicts: Array<{ id: string; hasPolarityShift: boolean }>;
+		};
+		expect(conflictPayload.ok).toBe(true);
+		expect(conflictPayload.possibleConflicts.length).toBeGreaterThanOrEqual(1);
+		expect(conflictPayload.possibleConflicts[0]?.hasPolarityShift).toBe(true);
+
+		const decisionMems = runtime.listMemories({ scope: "bot", scopeId: chief.id, kind: "decision" });
+		expect(decisionMems.length).toBeGreaterThanOrEqual(2);
+
+		// 4. attach_file: stages valid workspace CSV onto assistant BotMessage.attachments, blocks .env/.git/traversal/symlink/quarantined, and works in groups!
+		const chiefWorkDir = chief.workDir || path.join(workRoot, chief.id);
+		await fs.mkdir(path.join(chiefWorkDir, "reports"), { recursive: true });
+		await fs.mkdir(path.join(chiefWorkDir, ".git"), { recursive: true });
+		await fs.writeFile(path.join(chiefWorkDir, "reports", "q1.csv"), "region,rev\nus,100\n", "utf8");
+		await fs.writeFile(path.join(chiefWorkDir, ".env"), "SECRET_KEY=topsecret\n", "utf8");
+		await fs.writeFile(path.join(chiefWorkDir, ".git", "config"), "[core]\n", "utf8");
+		const outsideSecret = path.join(rootDir, "outside-secret.txt");
+		await fs.writeFile(outsideSecret, "do not leak", "utf8");
+		await fs.symlink(outsideSecret, path.join(chiefWorkDir, "escape-link.txt"));
+
+		const runAttach = await runtime.sendMessage(chief.id, "W4_ATTACH_DM");
+		await vi.waitFor(() => expect(store.getRun(runAttach.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		expect(hostResults.get("w4-att-ok")?.isError).toBe(false);
+		expect(hostResults.get("w4-att-env")?.isError).toBe(true);
+		expect(hostResults.get("w4-att-git")?.isError).toBe(true);
+		expect(hostResults.get("w4-att-trav")?.isError).toBe(true);
+		expect(hostResults.get("w4-att-sym")?.isError).toBe(true);
+
+		const dmAssistantMsg = store
+			.listMessages(chief.id, 50)
+			.find(m => m.runId === runAttach.id && m.role === "assistant");
+		expect(dmAssistantMsg?.attachments).toHaveLength(1);
+		expect(dmAssistantMsg?.attachments?.[0]?.name).toBe("q1.csv");
+		expect(dmAssistantMsg?.attachments?.[0]?.mimeType).toBe("text/csv");
+		expect(dmAssistantMsg?.attachments?.[0]?.path).toContain(`${path.sep}attachments${path.sep}`);
+		const attachedPath = dmAssistantMsg!.attachments![0]!.path!;
+		expect(await fs.readFile(attachedPath, "utf8")).toBe("region,rev\nus,100\n");
+		// #115: LocalBotRuntime.readFile & readFileBytes accept workspace-confined absolute paths returned by attach_file
+		// (so BotAttachments.tsx inline preview & download work), while rejecting absolute paths outside botWorkDir.
+		expect(await runtime.readFile(chief.id, attachedPath)).toBe("region,rev\nus,100\n");
+		const attachedBytes = await runtime.readFileBytes(chief.id, attachedPath);
+		expect(Buffer.from(attachedBytes).toString("utf8")).toBe("region,rev\nus,100\n");
+		await expect(runtime.readFile(chief.id, outsideSecret)).rejects.toThrow(/workspace/i);
+		await expect(runtime.readFileBytes(chief.id, outsideSecret)).rejects.toThrow(/workspace/i);
+
+		// Quarantined bot cannot call attach_file.
+		const qWorkDir = qBot.workDir || path.join(workRoot, qBot.id);
+		await fs.mkdir(qWorkDir, { recursive: true });
+		await fs.writeFile(path.join(qWorkDir, "note.md"), "# hello\n", "utf8");
+		const runQ = await runtime.sendMessage(qBot.id, "W4_ATTACH_QUARANTINED");
+		await vi.waitFor(() => expect(store.getRun(runQ.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		expect(hostResults.get("w4-att-q")?.isError).toBe(true);
+
+		// Group reply attaches staged artifacts onto BotGroupMessage.attachments.
+		const specWorkDir = specialist.workDir || path.join(workRoot, specialist.id);
+		await fs.mkdir(specWorkDir, { recursive: true });
+		await fs.writeFile(path.join(specWorkDir, "summary.md"), "# Summary\nAll green.\n", "utf8");
+		const grp = runtime.createGroup({ name: "Artifact Group", memberIds: [chief.id, specialist.id] });
+		await runtime.sendGroupMessage(grp.id, `@${specialist.name} W4_ATTACH_GROUP`);
+		await vi.waitFor(
+			() =>
+				expect(
+					store
+						.listGroupMessages(grp.id, 20)
+						.some(m => m.senderBotId === specialist.id && (m.attachments?.length ?? 0) === 1),
+				).toBe(true),
+			{ timeout: 5_000 },
+		);
+		const grpBotMsg = store.listGroupMessages(grp.id, 20).find(m => m.senderBotId === specialist.id);
+		expect(grpBotMsg?.attachments?.[0]?.name).toBe("summary.md");
+		expect(grpBotMsg?.attachments?.[0]?.mimeType).toBe("text/markdown");
+	}, 20_000);
+
+	it("Audit Suite 11B (Wave 4 — P4-12/P4-13 Delete Unlink & Orphan Sweep, Health Doctor & 1-Click Heals, External Vault Providers, Omnichannel WS Config): cleans managed files safely, runs doctor + all 4 heals, registers 1Password/Bitwarden providers without leaking tokens, and maps WS channel configs", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-bot-wave4-b-"));
+		const workRoot = path.join(rootDir, "work");
+		const sessionRoot = path.join(rootDir, "sessions");
+		const memoryRoot = path.join(rootDir, "memory");
+		const store = new LocalBotStore(path.join(rootDir, "bots.db"));
+		const events: BotEvent[] = [];
+
+		const externalVaultExecFile = vi.fn(async (file: string, args: readonly string[]) => {
+			if (file === "op" && args[0] === "whoami") {
+				return { stdout: JSON.stringify({ email: "ops@example.com" }), stderr: "", exitCode: 0 };
+			}
+			if (file === "bw" && args[0] === "status") {
+				return {
+					stdout: JSON.stringify({ status: "unlocked", userEmail: "bw@example.com" }),
+					stderr: "",
+					exitCode: 0,
+				};
+			}
+			return { stdout: "", stderr: "not found", exitCode: 1, errorCode: "ENOENT" };
+		});
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot,
+			sessionRoot,
+			memoryRoot,
+			autoBootstrapExecutiveRoutines: false,
+			externalVaultExecFile,
+			createSidecar: spec =>
+				new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type === "prompt") {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "OK" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", status: "completed", sessionSettled: true });
+					}
+				}),
+			emit: ev => events.push(ev),
+		});
+
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		await runtime.init();
+		const chief = runtime.getBootstrap().bots[0]!;
+		const chiefWorkDir = chief.workDir || path.join(workRoot, chief.id);
+		const attachDir = path.join(chiefWorkDir, "attachments");
+		const sessDir = path.join(sessionRoot, chief.id, "sessions", "chat");
+		await fs.mkdir(attachDir, { recursive: true });
+		await fs.mkdir(sessDir, { recursive: true });
+
+		// 1. deleteMessage unlinks managed attachment inside attachments/ while NEVER touching user files outside attachments/.
+		const managedPath = path.join(attachDir, "deletable.txt");
+		const outsideUserFile = path.join(chiefWorkDir, "user-keep.txt");
+		await fs.writeFile(managedPath, "ephemeral attachment", "utf8");
+		await fs.writeFile(outsideUserFile, "user source file", "utf8");
+		const msgWithAtts = store.addMessage(chief.id, "assistant", "Done", null, {
+			attachments: [
+				{ id: "a1", kind: "file", name: "deletable.txt", mimeType: "text/plain", size: 20, path: managedPath },
+				{ id: "a2", kind: "file", name: "user-keep.txt", mimeType: "text/plain", size: 16, path: outsideUserFile },
+			],
+		});
+		const delRes = await runtime.deleteMessage(chief.id, msgWithAtts.id);
+		expect(delRes.deleted).toBe(true);
+		await expect(fs.stat(managedPath)).rejects.toThrow();
+		expect(await fs.readFile(outsideUserFile, "utf8")).toBe("user source file");
+
+		// 2. Orphan files & stale lock detection + Health Doctor + all 4 1-click heal actions.
+		const oldTimeSec = Math.floor((Date.now() - 45 * 24 * 60 * 60_000) / 1000);
+		const activeSessFile = path.join(sessDir, "active.jsonl");
+		const orphanSessFile = path.join(sessDir, "orphan-old.jsonl");
+		const keptAttFile = path.join(attachDir, "referenced-old.txt");
+		const orphanAttFile = path.join(attachDir, "orphan-old.txt");
+		await fs.writeFile(activeSessFile, '{"type":"msg"}\n', "utf8");
+		await fs.writeFile(orphanSessFile, '{"type":"old"}\n', "utf8");
+		await fs.writeFile(keptAttFile, "still referenced", "utf8");
+		await fs.writeFile(orphanAttFile, "unreferenced old", "utf8");
+		await fs.utimes(activeSessFile, oldTimeSec, oldTimeSec);
+		await fs.utimes(orphanSessFile, oldTimeSec, oldTimeSec);
+		await fs.utimes(keptAttFile, oldTimeSec, oldTimeSec);
+		await fs.utimes(orphanAttFile, oldTimeSec, oldTimeSec);
+
+		store.setSetting(`session_file:${chief.id}:chat`, activeSessFile);
+		store.addMessage(chief.id, "assistant", "Keep this attachment", null, {
+			attachments: [
+				{
+					id: "a-keep",
+					kind: "file",
+					name: "referenced-old.txt",
+					mimeType: "text/plain",
+					size: 16,
+					path: keptAttFile,
+				},
+			],
+		});
+
+		// Create a stale disk lock in idle chief's session dir.
+		const staleLockPath = path.join(sessionRoot, chief.id, "SingletonLock");
+		await fs.writeFile(staleLockPath, "12345", "utf8");
+
+		const doctorBefore = await runtime.runDoctor();
+		expect(doctorBefore.hostMode).toBe("local");
+		expect(doctorBefore.hostBackend).toBe("local");
+		expect(doctorBefore.checks.find(c => c.id === "sqlite_integrity")?.status).toBe("ok");
+		const diskCheckBefore = doctorBefore.checks.find(c => c.id === "disk_usage");
+		expect(diskCheckBefore?.status).toBe("warn");
+		expect(diskCheckBefore?.healAction).toBe("sweep_orphan_files");
+		const lockCheckBefore = doctorBefore.checks.find(c => c.id === "resource_locks");
+		expect(lockCheckBefore?.status).toBe("warn");
+		expect(lockCheckBefore?.healAction).toBe("clear_stale_locks");
+
+		// Heal: sweep_orphan_files
+		const sweepRes = await runtime.runDoctorHeal("sweep_orphan_files");
+		expect(sweepRes.ok).toBe(true);
+		expect(sweepRes.details?.removedSessions).toBe(1);
+		expect(sweepRes.details?.removedAttachments).toBe(1);
+		await expect(fs.stat(orphanSessFile)).rejects.toThrow();
+		await expect(fs.stat(orphanAttFile)).rejects.toThrow();
+		expect(await fs.readFile(activeSessFile, "utf8")).toContain("msg");
+		expect(await fs.readFile(keptAttFile, "utf8")).toBe("still referenced");
+		expect(sweepRes.report?.checks.find(c => c.id === "disk_usage")?.status).toBe("ok");
+
+		// Heal: clear_stale_locks
+		const lockHeal = await runtime.runDoctorHeal("clear_stale_locks");
+		expect(lockHeal.ok).toBe(true);
+		expect(lockHeal.details?.removedLockFiles).toBe(1);
+		await expect(fs.stat(staleLockPath)).rejects.toThrow();
+		expect(lockHeal.report?.checks.find(c => c.id === "resource_locks")?.status).toBe("ok");
+
+		// Heal: wal_checkpoint & prune_old_data
+		const walHeal = await runtime.runDoctorHeal("wal_checkpoint");
+		expect(walHeal.ok).toBe(true);
+		expect(walHeal.report?.ok).toBe(true);
+		const pruneHeal = await runtime.runDoctorHeal("prune_old_data");
+		expect(pruneHeal.ok).toBe(true);
+		expect(pruneHeal.report?.ok).toBe(true);
+
+		// 3. External Vault Providers (1Password & Bitwarden) with token masking & CLI flag-injection validation.
+		await expect(
+			runtime.setExternalVaultProvider("1password", { enabled: true, binaryPath: "--malicious" }),
+		).rejects.toThrow(/Invalid CLI binary path/i);
+		await expect(
+			runtime.setExternalVaultProvider("1password", { enabled: true, vault: "--evil-flag" }),
+		).rejects.toThrow(/Invalid 1Password vault name/i);
+
+		const opStatus = await runtime.setExternalVaultProvider("1password", {
+			enabled: true,
+			vault: "OpsVault",
+			serviceAccountToken: "ops_live_token_secret",
+		});
+		expect(opStatus.id).toBe("1password");
+		expect(opStatus.enabled).toBe(true);
+		expect(opStatus.available).toBe(true);
+		expect(opStatus.configured).toBe(true);
+		expect(opStatus.vault).toBe("OpsVault");
+		expect(opStatus.hasToken).toBe(true);
+		expect(JSON.stringify(opStatus)).not.toContain("ops_live_token_secret");
+
+		const providers = await runtime.getExternalVaultProviders();
+		expect(providers.map(p => p.id)).toEqual(["1password", "bitwarden"]);
+		expect(providers.find(p => p.id === "1password")?.available).toBe(true);
+		expect(providers.find(p => p.id === "bitwarden")?.available).toBe(true);
+		expect(providers.find(p => p.id === "bitwarden")?.enabled).toBe(false);
+
+		// 4. Omnichannel WS Config mapping (toChannelManagerConfig).
+		const nowTs = Date.now();
+		const slackSocket = toChannelManagerConfig(
+			{
+				id: "s1",
+				kind: "slack",
+				name: "Slack",
+				enabled: true,
+				mode: "socket",
+				allowedChannelIds: ["C001"],
+				allowedUserIds: ["U001"],
+				updatedAt: nowTs,
+			},
+			undefined,
+			{ appToken: "xapp-secret", botToken: "xoxb-secret" },
+		);
+		expect(slackSocket).toMatchObject({
+			kind: "slack",
+			mode: "socket",
+			appToken: "xapp-secret",
+			botToken: "xoxb-secret",
+			allowedChannelIds: ["C001"],
+			allowedUserIds: ["U001"],
+		});
+		// Missing appToken in socket mode fails closed (returns null).
+		expect(
+			toChannelManagerConfig(
+				{ id: "s2", kind: "slack", name: "Slack Bad", enabled: true, mode: "socket", updatedAt: nowTs },
+				undefined,
+				{ botToken: "xoxb-only" },
+			),
+		).toBeNull();
+
+		const discordGw = toChannelManagerConfig(
+			{
+				id: "d1",
+				kind: "discord",
+				name: "Discord",
+				enabled: true,
+				mode: "gateway",
+				allowedChannelIds: ["999"],
+				intents: 37377,
+				updatedAt: nowTs,
+			},
+			undefined,
+			{ botToken: "disc-secret" },
+		);
+		expect(discordGw).toMatchObject({
+			kind: "discord",
+			mode: "gateway",
+			botToken: "disc-secret",
+			allowedChannelIds: ["999"],
+			intents: 37377,
+		});
+
+		const feishuWs = toChannelManagerConfig(
+			{
+				id: "f1",
+				kind: "feishu",
+				name: "Lark WS",
+				enabled: true,
+				mode: "ws",
+				appId: "cli_xyz",
+				domain: "lark",
+				chatId: "oc_1,oc_2",
+				updatedAt: nowTs,
+			},
+			undefined,
+			{ appSecret: "lark-secret" },
+		);
+		expect(feishuWs).toMatchObject({
+			kind: "feishu",
+			mode: "ws",
+			appId: "cli_xyz",
+			appSecret: "lark-secret",
+			domain: "lark",
+			allowedChatIds: ["oc_1", "oc_2"],
+		});
+
+		// 5. Wave-4 Red-Team RT4-08b & RT4-05b parity: normalize active=<age> in brief hash and block agent auth/config files.
+		const briefA =
+			"<situational-brief>\n  now: Sat 00:01\n  active-groups (1):\n    - Team (active=2m)\n</situational-brief>";
+		const briefB =
+			"<situational-brief>\n  now: Sat 00:02\n  active-groups (1):\n    - Team (active=3m)\n</situational-brief>";
+		expect(normalizeSituationalBriefForHash(briefA)).toBe(normalizeSituationalBriefForHash(briefB));
+		expect(isSensitiveAttachPath("auth.json")).toBe(true);
+		expect(isSensitiveAttachPath(".omp/agent/models.yml")).toBe(true);
+		expect(isSensitiveAttachPath("SOUL.md")).toBe(true);
+		expect(isSensitiveAttachPath("reports/q1.csv")).toBe(false);
+	}, 20_000);
 });

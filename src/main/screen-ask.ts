@@ -424,14 +424,5 @@ export function openScreenAskTargetInMain(
 	}
 	if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
 	windowManager.revealWindow(win);
-	if (freshlySpawned && win.webContents.isLoading()) {
-		const targetWin = win;
-		targetWin.webContents.once("did-finish-load", () => {
-			if (!targetWin.isDestroyed() && !targetWin.webContents.isDestroyed()) {
-				targetWin.webContents.send(IPC_EVENTS.BOT_OPEN_TARGET, target);
-			}
-		});
-	} else {
-		win.webContents.send(IPC_EVENTS.BOT_OPEN_TARGET, target);
-	}
+	windowManager.openBotTarget(win, target, { freshlySpawned });
 }

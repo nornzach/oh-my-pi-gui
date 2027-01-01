@@ -1108,6 +1108,8 @@ describe("M10 Remote omp-bot MCP Server HTTP E2E & M11 Vault browser secret hand
 		expect(overBudgetJson.error.message).toMatch(/Daily budget limit/i);
 
 		// ---- P0-7: browser_fill_secret redacts exceptions from getPageOrigin & injectSecret ----
+		// Reset botA's persistent DM session after the untrusted MCP ask_bot turn (P1-02 taint persistence).
+		await runtime.resetSession(botA.id);
 		let originThrowRes: HostToolCallResult | null = null;
 		let injectThrowRes: HostToolCallResult | null = null;
 		getSession(botA.id).onPrompt = async (_prompt, session) => {

@@ -57,7 +57,8 @@ export class RfbReadOnlyFilter {
 	 */
 	onServerBytes(chunk: Uint8Array): void {
 		if (this.#closed || chunk.byteLength === 0) return;
-		if (this.#serverVersionSeen && (this.#rfbMinor >= 7 || this.#serverSecType33 !== null)) return;
+		const effectiveMinor = this.#negotiatedMinor ?? this.#rfbMinor;
+		if (this.#serverVersionSeen && (effectiveMinor >= 7 || this.#serverSecType33 !== null)) return;
 		// Only inspect the at-most 16 handshake bytes needed (12-byte version + 4-byte RFB 3.3 secType)
 		// so a large initial server burst never allocates megabytes.
 		const maxNeeded = (this.#serverVersionSeen ? 4 : RFB_VERSION_LEN + 4) - this.#serverBuf.byteLength;
@@ -93,7 +94,8 @@ export class RfbReadOnlyFilter {
 				}
 			}
 		}
-		if (this.#rfbMinor < 7 && this.#serverSecType33 === null) {
+		const postBannerMinor = this.#negotiatedMinor ?? this.#rfbMinor;
+		if (postBannerMinor < 7 && this.#serverSecType33 === null) {
 			if (combined.byteLength - offset < 4) {
 				this.#serverBuf = combined.slice(offset);
 				return;

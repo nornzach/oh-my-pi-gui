@@ -448,7 +448,13 @@ describe("Sweep Round 2 UI fixes (SF-P1-3, SF-P1-4, SF-P1-5, SF-P2-1, SF-P2-5, S
 	it("SF-P1-3, SF-P2-5, SF-P2-6: resets view card on failed answerViewCard, guards approval double-click + explicit denyLabel, and does not restore aborted draft after host switch", async () => {
 		const answerViewCard = vi.fn(async () => false);
 		const sendMessageDeferred = Promise.withResolvers<void>();
-		const sendMessage = vi.fn(() => sendMessageDeferred.promise);
+		let sendCallCount = 0;
+		const sendMessage = vi.fn(() => {
+			sendCallCount += 1;
+			// First call is ViewCard follow-up (fails -> must NOT lock ViewCard); second call is SF-P2-6 composer send.
+			if (sendCallCount === 1) return Promise.reject(new Error("Send failed"));
+			return sendMessageDeferred.promise;
+		});
 		const resolveDeferred = Promise.withResolvers<void>();
 		const resolveApproval = vi.fn(() => resolveDeferred.promise);
 
@@ -507,7 +513,7 @@ describe("Sweep Round 2 UI fixes (SF-P1-3, SF-P1-4, SF-P1-5, SF-P2-1, SF-P2-5, S
 
 		await mount(<BotChatPanel bot={BASE_BOT} />);
 
-		// SF-P1-3: Clicking option when answerViewCard returns false must NOT call sendMessage and MUST re-enable the option button.
+		// P1-46 / SF-P1-3: Clicking option sends follow-up BEFORE answerViewCard so send failure does NOT lock the card and re-enables the button.
 		const stagingBtn = Array.from(document.querySelectorAll("button")).find(
 			btn => btn.textContent?.trim() === "Staging",
 		) as HTMLButtonElement | undefined;
@@ -517,10 +523,11 @@ describe("Sweep Round 2 UI fixes (SF-P1-3, SF-P1-4, SF-P1-5, SF-P2-1, SF-P2-5, S
 			await Promise.resolve();
 			await Promise.resolve();
 		});
-		expect(answerViewCard).toHaveBeenCalledTimes(1);
-		expect(sendMessage).not.toHaveBeenCalled();
+		expect(sendMessage).toHaveBeenCalledTimes(1);
+		expect(answerViewCard).not.toHaveBeenCalled();
 		expect(stagingBtn?.disabled).toBe(false);
 		expect(document.body.textContent).not.toContain("Selected: Staging");
+		sendMessage.mockClear();
 
 		// SF-P2-5: Double-clicking Deny fires resolveApproval once with explicit denyLabel ("Deny") and disables while busy.
 		const denyBtn = Array.from(document.querySelectorAll("button")).find(btn => btn.textContent?.trim() === "Deny") as

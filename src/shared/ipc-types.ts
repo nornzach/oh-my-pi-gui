@@ -22,35 +22,62 @@ import type {
 	BotContainerStats,
 	BotContextUsageSnapshot,
 	BotDeferredApproval,
+	BotDeleteFileOptions,
+	BotDoctorHealAction,
+	BotDoctorHealResult,
+	BotDoctorReport,
 	BotEvent,
 	BotExecutiveSettings,
+	BotExternalVaultProviderConfig,
+	BotExternalVaultProviderId,
+	BotExternalVaultProviderStatus,
 	BotFileEntry,
 	BotFileWatch,
+	BotFileWatchTestResult,
 	BotGroup,
 	BotGroupMessage,
 	BotGroupSession,
 	BotHumanRequest,
 	BotHumanRequestStatus,
+	BotLabServiceAction,
 	BotLogEntry,
+	BotManageExtensionResult,
+	BotManageLabServiceOptions,
+	BotManageLabServiceResult,
+	BotMcpGrantCallLog,
 	BotMcpGrantPublic,
 	BotMcpServerStatus,
+	BotMemoryFilter,
 	BotMemoryItem,
-	BotMemoryScope,
 	BotMessage,
 	BotMessageSearchHit,
 	BotMigrationBundle,
 	BotMigrationExportOptions,
+	BotMigrationImportOptions,
+	BotMigrationResult,
+	BotOpenDrawer,
 	BotOpenLoop,
+	BotOpenTarget,
 	BotProfile,
+	BotRetryDelegationResult,
 	BotRoutine,
 	BotRoutineProposal,
 	BotRun,
 	BotSecretMetaInput,
+	BotSelfExtensionAction,
 	BotSkillItem,
+	BotSpeculativeDiffResult,
+	BotTerminalEvent,
+	BotTerminalOpenOptions,
+	BotTerminalOpenResult,
 	BotThread,
 	BotUsageRunRecord,
+	BotVaultEntry,
 	BotVaultSecretMeta,
+	BotVaultSecretMetaPatch,
+	BotWakeAgentWaitResult,
 	BotWorkspaceSettings,
+	ChannelDeliveryRecord,
 	CompanionNodeInfo,
 	CreateBotFileWatchInput,
 	CreateBotInput,
@@ -69,14 +96,17 @@ import type {
 	RemoteHostBackend,
 	RemotePreflightReport,
 	SavedRemoteHost,
+	StartGroupSessionInput,
 	UpdateBotFileWatchInput,
 	UpdateBotInput,
+	UpdateBotMcpGrantInput,
 	UpdateBotMemoryInput,
 	UpdateGroupInput,
 	UpdateRoutineInput,
 	UpdateSavedRemoteHostPatch,
 } from "./bot-protocol";
 import type { KeyEventLike } from "./chord";
+import type { CompanionBrainConflict } from "./companion-bridge-protocol";
 import type { DocumentPreviewResult } from "./document-preview";
 import type { Language } from "./languages";
 import type { LaunchProfile } from "./launch-profile";
@@ -234,6 +264,8 @@ export const IPC_EVENTS = {
 	BROWSER_KEY: "browser:key",
 	/** Local zero-Docker bot runtime live event stream. */
 	BOT_EVENT: "bots:event",
+	/** Local interactive PTY terminal output/exit/error events (F-29). */
+	BOTS_LOCAL_TERMINAL_EVENT: "bots:local-terminal-event",
 	/** Open the Bots window at a specific bot or group (notification click). */
 	BOT_OPEN_TARGET: "bots:open-target",
 	/** Live SSH remote Bot Host deployment progress updates. */
@@ -506,8 +538,14 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_CREATE_BOT: "bots:local-create-bot",
 	BOTS_LOCAL_UPDATE_BOT: "bots:local-update-bot",
 	BOTS_LOCAL_DELETE_BOT: "bots:local-delete-bot",
+	BOTS_LOCAL_STOP_BOT: "bots:local-stop-bot",
+	BOTS_LOCAL_START_BOT: "bots:local-start-bot",
+	BOTS_LOCAL_CLONE_BOT: "bots:local-clone-bot",
+	BOTS_LOCAL_STOP_ALL_BOTS: "bots:local-stop-all-bots",
+	BOTS_LOCAL_BULK_RETIRE_BOTS: "bots:local-bulk-retire-bots",
 	BOTS_LOCAL_SEND_MESSAGE: "bots:local-send-message",
 	BOTS_LOCAL_LOAD_MESSAGES: "bots:local-load-messages",
+	BOTS_LOCAL_DELETE_MESSAGE: "bots:local-delete-message",
 	BOTS_LOCAL_RESET_SESSION: "bots:local-reset-session",
 	BOTS_LOCAL_COMPACT_CONTEXT: "bots:local-compact-context",
 	BOTS_LOCAL_ASK_ASIDE: "bots:local-ask-aside",
@@ -536,21 +574,37 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_READ_FILE: "bots:local-read-file",
 	BOTS_LOCAL_READ_FILE_BYTES: "bots:local-read-file-bytes",
 	BOTS_LOCAL_WRITE_FILE: "bots:local-write-file",
+	BOTS_LOCAL_DELETE_FILE: "bots:local-delete-file",
+	BOTS_LOCAL_MKDIR: "bots:local-mkdir",
+	BOTS_LOCAL_RENAME_FILE: "bots:local-rename-file",
 	BOTS_LOCAL_RUN_TERMINAL: "bots:local-run-terminal",
+	BOTS_LOCAL_TERMINAL_OPEN: "bots:local-terminal-open",
+	BOTS_LOCAL_TERMINAL_WRITE: "bots:local-terminal-write",
+	BOTS_LOCAL_TERMINAL_RESIZE: "bots:local-terminal-resize",
+	BOTS_LOCAL_TERMINAL_CLOSE: "bots:local-terminal-close",
 	BOTS_LOCAL_CREATE_GROUP: "bots:local-create-group",
 	BOTS_LOCAL_UPDATE_GROUP: "bots:local-update-group",
 	BOTS_LOCAL_TRANSFER_GROUP_OWNER: "bots:local-transfer-group-owner",
 	BOTS_LOCAL_LIST_WAITS: "bots:local-list-waits",
 	BOTS_LOCAL_CLOSE_WAIT: "bots:local-close-wait",
+	BOTS_LOCAL_WAKE_AGENT_WAIT: "bots:local-wake-agent-wait",
+	BOTS_LOCAL_EXTEND_AGENT_WAIT: "bots:local-extend-agent-wait",
 	BOTS_LOCAL_MCP_STATUS: "bots:local-mcp-status",
 	BOTS_LOCAL_MCP_TOGGLE: "bots:local-mcp-toggle",
 	BOTS_LOCAL_MCP_CREATE_GRANT: "bots:local-mcp-create-grant",
+	BOTS_LOCAL_MCP_UPDATE_GRANT: "bots:local-mcp-update-grant",
+	BOTS_LOCAL_MCP_GRANT_LOGS: "bots:local-mcp-grant-logs",
 	BOTS_LOCAL_MCP_REVOKE_GRANT: "bots:local-mcp-revoke-grant",
 	BOTS_LOCAL_MCP_DELETE_GRANT: "bots:local-mcp-delete-grant",
 	BOTS_LOCAL_DELETE_GROUP: "bots:local-delete-group",
 	BOTS_LOCAL_SEND_GROUP_MESSAGE: "bots:local-send-group-message",
 	BOTS_LOCAL_LOAD_GROUP_MESSAGES: "bots:local-load-group-messages",
+	BOTS_LOCAL_CLEAR_GROUP_MESSAGES: "bots:local-clear-group-messages",
 	BOTS_LOCAL_LIST_GROUP_SESSIONS: "bots:local-list-group-sessions",
+	BOTS_LOCAL_START_GROUP_SESSION: "bots:local-start-group-session",
+	BOTS_LOCAL_PAUSE_GROUP_SESSION: "bots:local-pause-group-session",
+	BOTS_LOCAL_RESUME_GROUP_SESSION: "bots:local-resume-group-session",
+	BOTS_LOCAL_EXTEND_GROUP_SESSION: "bots:local-extend-group-session",
 	BOTS_LOCAL_CANCEL_GROUP_SESSION: "bots:local-cancel-group-session",
 	BOTS_LOCAL_ARCHIVE_GROUP: "bots:local-archive-group",
 	BOTS_LOCAL_MARK_READ: "bots:local-mark-read",
@@ -564,6 +618,7 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_WATCHES_LIST: "bots:local-watches-list",
 	BOTS_LOCAL_WATCHES_CREATE: "bots:local-watches-create",
 	BOTS_LOCAL_WATCHES_UPDATE: "bots:local-watches-update",
+	BOTS_LOCAL_WATCHES_TEST: "bots:local-watches-test",
 	BOTS_LOCAL_WATCHES_DELETE: "bots:local-watches-delete",
 	BOTS_LOCAL_CONNECTORS_SEARCH: "bots:local-connectors-search",
 	BOTS_LOCAL_CONNECTOR_ACTION: "bots:local-connector-action",
@@ -573,18 +628,22 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_ANSWER_VIEW_CARD: "bots:local-answer-view-card",
 	BOTS_LOCAL_ANSWER_DELEGATION: "bots:local-answer-delegation",
 	BOTS_LOCAL_CANCEL_DELEGATION: "bots:local-cancel-delegation",
+	BOTS_LOCAL_RETRY_DELEGATION: "bots:local-retry-delegation",
 	BOTS_LOCAL_SEARCH_MESSAGES: "bots:local-search-messages",
 	BOTS_LOCAL_EXPORT_MIGRATION: "bots:local-export-migration",
+	BOTS_LOCAL_IMPORT_MIGRATION: "bots:local-import-migration",
 	BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED: "bots:local-export-model-auth-seed",
 	BOTS_LOCAL_REFRESH_MODELS: "bots:local-refresh-models",
 	BOTS_LOCAL_LIST_BRIEFINGS: "bots:local-list-briefings",
 	BOTS_LOCAL_MARK_BRIEFING_READ: "bots:local-mark-briefing-read",
+	BOTS_LOCAL_MARK_ALL_BRIEFINGS_READ: "bots:local-mark-all-briefings-read",
 	BOTS_LOCAL_RATE_BRIEFING: "bots:local-rate-briefing",
 	BOTS_LOCAL_RECORD_BRIEFING_SIGNAL: "bots-local:record-briefing-signal",
 	BOTS_LOCAL_CURATE_BRIEFING: "bots:local-curate-briefing",
 	BOTS_LOCAL_GENERATE_BRIEFING_AUDIO: "bots:local-generate-briefing-audio",
 	BOTS_LOCAL_MERGE_SPECULATIVE_BRANCH: "bots:local-merge-speculative-branch",
 	BOTS_LOCAL_DISCARD_SPECULATIVE_BRANCH: "bots:local-discard-speculative-branch",
+	BOTS_LOCAL_BRIEFING_SPECULATIVE_DIFF: "bots:local-briefing-speculative-diff",
 	BOTS_LOCAL_LIST_OPEN_LOOPS: "bots:local-list-open-loops",
 	BOTS_LOCAL_CREATE_OPEN_LOOP: "bots:local-create-open-loop",
 	BOTS_LOCAL_UPDATE_OPEN_LOOP: "bots:local-update-open-loop",
@@ -596,7 +655,14 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_DECLINE_HUMAN_REQUEST: "bots-local:decline-human-request",
 	BOTS_LOCAL_LIST_VAULT_SECRETS: "bots-local:list-vault-secrets",
 	BOTS_LOCAL_SET_VAULT_SECRET: "bots-local:set-vault-secret",
+	BOTS_LOCAL_VAULT_UPDATE_META: "bots:local-vault-update-meta",
 	BOTS_LOCAL_DELETE_VAULT_SECRET: "bots-local:delete-vault-secret",
+	BOTS_LOCAL_GET_VAULT_PROVIDERS: "bots:local-get-vault-providers",
+	BOTS_LOCAL_SET_VAULT_PROVIDER: "bots:local-set-vault-provider",
+	BOTS_LOCAL_RUN_DOCTOR: "bots:local-run-doctor",
+	BOTS_LOCAL_DOCTOR_HEAL: "bots:local-doctor-heal",
+	BOTS_LOCAL_MANAGE_EXTENSION: "bots:local-manage-extension",
+	BOTS_LOCAL_MANAGE_LAB_SERVICE: "bots:local-manage-lab-service",
 	BOTS_LOCAL_LIST_BRAIN_FILES: "bots:local-list-brain-files",
 	BOTS_LOCAL_READ_BRAIN_FILE: "bots:local-read-brain-file",
 	BOTS_LOCAL_WRITE_BRAIN_FILE: "bots:local-write-brain-file",
@@ -615,6 +681,7 @@ export const IPC_COMMANDS = {
 	BOTS_LOCAL_CONNECT_COMPANION_BRIDGE: "bots:local-connect-companion-bridge",
 	BOTS_LOCAL_SYNC_COMPANION_NOW: "bots:local-sync-companion-now",
 	BOTS_LOCAL_TRIGGER_BACKGROUND_TRACK: "bots:local-trigger-background-track",
+	BOTS_CONSUME_PENDING_OPEN_TARGET: "bots:consume-pending-open-target",
 	BOTS_DOCKER_STATUS: "bots:docker-status",
 	BOTS_DOCKER_START: "bots:docker-start",
 	BOTS_DOCKER_STOP: "bots:docker-stop",
@@ -1085,15 +1152,7 @@ export interface IpcStatsUrlResult {
 	unavailable?: boolean;
 }
 
-export type BotOpenDrawer = "inbox" | "briefings" | "brain";
-
-export interface BotOpenTarget {
-	kind: "bot" | "group";
-	id: string;
-	drawer?: BotOpenDrawer;
-	hostMode?: "local" | "remote";
-	hostId?: string;
-}
+export type { BotOpenDrawer, BotOpenTarget };
 
 export interface IpcNotifyPayload {
 	title: string;
@@ -1890,6 +1949,8 @@ export interface ChannelStatusSnapshot {
 	running: boolean;
 	inQuietHours: boolean;
 	queuedBriefings: number;
+	queuedApprovals?: number;
+	deliveryHistory?: ChannelDeliveryRecord[];
 	lastError?: string;
 	lastSentAt?: string;
 }
@@ -1928,6 +1989,16 @@ export interface OmpApi {
 		createBot(input: CreateBotInput): Promise<BotProfile>;
 		updateBot(botId: string, patch: UpdateBotInput): Promise<BotProfile>;
 		deleteBot(botId: string): Promise<void>;
+		stopBot?(botId: string): Promise<BotProfile>;
+		startBot?(botId: string): Promise<BotProfile>;
+		cloneBot?(botId: string, name?: string): Promise<BotProfile>;
+		stopAllBots?(): Promise<{ ok: boolean; stoppedBotIds: string[]; cancelledRunCount: number }>;
+		bulkRetireBots?(botIds: string[]): Promise<{
+			ok: boolean;
+			retiredBotIds: string[];
+			skippedBotIds: string[];
+			errors?: Array<{ botId: string; error: string }>;
+		}>;
 		sendMessage(
 			botId: string,
 			content: string,
@@ -1939,6 +2010,11 @@ export interface OmpApi {
 			botId: string,
 			options?: { limit?: number; beforeCreatedAt?: number; threadId?: string | null },
 		): Promise<BotMessage[]>;
+		deleteMessage?(
+			botId: string,
+			messageId: string,
+			threadId?: string | null,
+		): Promise<{ ok: boolean; deleted: boolean }>;
 		resetSession(botId: string): Promise<void>;
 		compactContext?(botId: string, customInstructions?: string): Promise<BotContextUsageSnapshot | null>;
 		askAside?(botId: string, question: string, threadId?: string | null): Promise<BotAsideSnapshot>;
@@ -1978,15 +2054,26 @@ export interface OmpApi {
 		readFile(botId: string, path: string): Promise<string>;
 		readFileBytes?(botId: string, path: string): Promise<Uint8Array>;
 		writeFile(botId: string, path: string, content: string | Uint8Array | ArrayBuffer): Promise<void>;
+		deleteFile?(botId: string, path: string, options?: BotDeleteFileOptions): Promise<{ ok: boolean }>;
+		mkdir?(botId: string, path: string): Promise<{ ok: boolean }>;
+		renameFile?(botId: string, fromPath: string, toPath: string): Promise<{ ok: boolean }>;
 		runTerminal(botId: string, command: string): Promise<{ stdout: string; stderr: string; exitCode: number }>;
+		openTerminal?(botId: string, options: BotTerminalOpenOptions): Promise<BotTerminalOpenResult>;
+		writeTerminal?(sessionId: string, data: string): Promise<{ ok: boolean }>;
+		resizeTerminal?(sessionId: string, cols: number, rows: number): Promise<{ ok: boolean }>;
+		closeTerminal?(sessionId: string): Promise<{ ok: boolean }>;
 		createGroup(input: CreateGroupInput): Promise<BotGroup>;
 		updateGroup(groupId: string, patch: UpdateGroupInput): Promise<BotGroup>;
 		transferGroupOwner?(groupId: string, ownerBotId: string, reason?: string): Promise<BotGroup>;
 		listWaits?(botId?: string, includeClosed?: boolean): Promise<BotAgentWait[]>;
 		closeWait?(waitId: string, note?: string): Promise<BotAgentWait | null>;
+		wakeAgentWait?(waitId: string, note?: string): Promise<BotWakeAgentWaitResult>;
+		extendAgentWait?(waitId: string, hours: number): Promise<BotAgentWait | null>;
 		getMcpStatus?(): Promise<BotMcpServerStatus>;
 		setMcpEnabled?(enabled: boolean, port?: number): Promise<BotMcpServerStatus>;
 		createMcpGrant?(input: CreateBotMcpGrantInput): Promise<CreateBotMcpGrantResult>;
+		updateMcpGrant?(grantId: string, patch: UpdateBotMcpGrantInput): Promise<BotMcpGrantPublic | null>;
+		listMcpGrantLogs?(grantId: string, limit?: number): Promise<BotMcpGrantCallLog[]>;
 		revokeMcpGrant?(grantId: string): Promise<BotMcpGrantPublic | null>;
 		deleteMcpGrant?(grantId: string): Promise<{ ok: boolean }>;
 		deleteGroup(groupId: string): Promise<void>;
@@ -2000,27 +2087,29 @@ export interface OmpApi {
 			groupId: string,
 			options?: { limit?: number; beforeCreatedAt?: number },
 		): Promise<BotGroupMessage[]>;
+		clearGroupMessages?(groupId: string): Promise<{ ok: boolean; clearedCount: number }>;
 		listGroupSessions?(options?: { groupId?: string; limit?: number }): Promise<BotGroupSession[]>;
+		startGroupSession?(groupId: string, input: StartGroupSessionInput): Promise<BotGroupSession>;
+		pauseGroupSession?(groupId: string, sessionId: string): Promise<BotGroupSession | null>;
+		resumeGroupSession?(groupId: string, sessionId: string, guidance?: string): Promise<BotGroupSession | null>;
+		extendGroupSession?(groupId: string, sessionId: string, extraRounds?: number): Promise<BotGroupSession | null>;
 		cancelGroupSession?(sessionId: string): Promise<BotGroupSession | null>;
 		archiveGroup?(groupId: string, archived: boolean): Promise<BotGroup>;
 		markRead(targetKey: string, readAt?: number): Promise<void>;
 		getComputer?(botId: string): Promise<BotComputer>;
 		getStats?(botId: string): Promise<BotContainerStats>;
 		listLogs?(botId?: string, limit?: number): Promise<BotLogEntry[]>;
-		listMemories?(filter?: {
-			scope?: BotMemoryScope;
-			scopeId?: string;
-			query?: string;
-			limit?: number;
-		}): Promise<BotMemoryItem[]>;
+		listMemories?(filter?: BotMemoryFilter): Promise<BotMemoryItem[]>;
 		addMemory?(input: CreateBotMemoryInput): Promise<BotMemoryItem>;
 		updateMemory?(id: string, patch: UpdateBotMemoryInput): Promise<BotMemoryItem | null>;
 		deleteMemory?(id: string): Promise<{ ok: boolean }>;
 		listFileWatches?(botId?: string): Promise<BotFileWatch[]>;
 		createFileWatch?(input: CreateBotFileWatchInput): Promise<BotFileWatch>;
 		updateFileWatch?(id: string, patch: UpdateBotFileWatchInput): Promise<BotFileWatch | null>;
+		testFileWatch?(id: string): Promise<BotFileWatchTestResult>;
 		deleteFileWatch?(id: string): Promise<{ ok: boolean }>;
 		onOpenTarget?(callback: (target: BotOpenTarget) => void): () => void;
+		consumePendingOpenTarget?(): Promise<BotOpenTarget | null>;
 		searchConnectors(
 			query?: string,
 			options?: { refresh?: boolean; botId?: string; limit?: number; bootIfNeeded?: boolean; allowSeed?: boolean },
@@ -2041,12 +2130,18 @@ export interface OmpApi {
 		): Promise<{ ok: boolean }>;
 		answerDelegation?(workRef: string, answer: string): Promise<{ ok: boolean; error?: string }>;
 		cancelDelegation(workRef: string, reason?: string): Promise<BotCancelDelegationResult>;
+		retryDelegation?(workRef: string): Promise<BotRetryDelegationResult>;
 		searchMessages?(query: string, limit?: number): Promise<BotMessageSearchHit[]>;
 		exportMigrationBundle?(options?: BotMigrationExportOptions): Promise<BotMigrationBundle>;
+		importMigrationBundle?(
+			bundle: BotMigrationBundle,
+			options?: BotMigrationImportOptions,
+		): Promise<BotMigrationResult>;
 		exportModelAuthSeed?(): Promise<LocalModelAuthSeedSnapshot>;
 		refreshLocalModels?(): Promise<{ refreshed: number; deferred: number }>;
 		listBriefings(options?: { botId?: string; limit?: number }): Promise<BotBriefing[]>;
 		markBriefingRead(id: string): Promise<BotBriefing | null>;
+		markAllBriefingsRead?(botId?: string): Promise<{ ok: boolean; count: number }>;
 		rateBriefing(id: string, rating: -1 | 0 | 1): Promise<BotBriefing | null>;
 		recordBriefingSignal(id: string, signal: "replied" | "dismissed"): Promise<BotBriefing | null>;
 		curateBriefing(id: string, followup: string): Promise<BotBriefing | null>;
@@ -2073,6 +2168,7 @@ export interface OmpApi {
 			output?: string;
 			error?: string;
 		}>;
+		getBriefingSpeculativeDiff?(briefingId: string): Promise<BotSpeculativeDiffResult>;
 		listOpenLoops(options?: { botId?: string; status?: string | readonly string[] }): Promise<BotOpenLoop[]>;
 		createOpenLoop(input: {
 			botId: string;
@@ -2124,7 +2220,25 @@ export interface OmpApi {
 			value: string,
 			meta?: BotSecretMetaInput,
 		): Promise<{ ok: boolean; secret?: BotVaultSecretMeta; error?: string }>;
+		updateVaultSecretMeta?(keyName: string, meta: BotVaultSecretMetaPatch): Promise<BotVaultEntry>;
 		deleteVaultSecret(keyName: string): Promise<{ ok: boolean; deleted?: boolean; error?: string }>;
+		getExternalVaultProviders?(): Promise<BotExternalVaultProviderStatus[]>;
+		setExternalVaultProvider?(
+			id: BotExternalVaultProviderId,
+			config: BotExternalVaultProviderConfig,
+		): Promise<BotExternalVaultProviderStatus>;
+		runDoctor?(): Promise<BotDoctorReport>;
+		runDoctorHeal?(action: BotDoctorHealAction): Promise<BotDoctorHealResult>;
+		manageSelfExtension?(
+			slug: string,
+			action: BotSelfExtensionAction,
+			options?: { kind?: "extension" | "mcp" },
+		): Promise<BotManageExtensionResult>;
+		manageBotLabService?(
+			name: string,
+			action: BotLabServiceAction,
+			options?: BotManageLabServiceOptions,
+		): Promise<BotManageLabServiceResult>;
 		listBrainFiles(): Promise<BotBrainFileEntry[]>;
 		readBrainFile(relPath: string): Promise<{ path: string; content: string; protected?: boolean } | null>;
 		writeBrainFile(
@@ -2160,7 +2274,7 @@ export interface OmpApi {
 		}): Promise<ActivityDigest>;
 		testMessagingChannel(
 			config: MessagingChannelConfig,
-		): Promise<{ ok: boolean; error?: string; latencyMs?: number }>;
+		): Promise<{ ok: boolean; error?: string; latencyMs?: number; message?: string }>;
 		getChannelStatuses(): Promise<ChannelStatusSnapshot[]>;
 		listCompanionNodes(): Promise<CompanionNodeInfo[]>;
 		getCompanionStatus(): Promise<{
@@ -2194,6 +2308,7 @@ export interface OmpApi {
 			syncedAt?: string | null;
 			memoriesSynced?: number;
 			openLoopsSynced?: number;
+			conflicts?: CompanionBrainConflict[];
 			error?: string;
 		}>;
 		triggerBackgroundTrack(
@@ -2207,6 +2322,7 @@ export interface OmpApi {
 		deployRemote(request: RemoteDeployRequest): Promise<RemoteDeployResult>;
 		cancelRemoteDeploy(): Promise<void>;
 		onEvent(callback: (event: BotEvent) => void): () => void;
+		onTerminalEvent?(callback: (event: BotTerminalEvent) => void): () => void;
 		onDeployProgress(callback: (progress: RemoteDeployProgress) => void): () => void;
 	};
 	windowChrome: {

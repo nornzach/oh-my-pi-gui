@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { BOT_HOST_APP_VERSION } from "../../shared/bot-host-version";
 import type { BotMigrationBundle } from "../../shared/bot-protocol";
+import { COMPANION_BRIDGE_PROTOCOL_VERSION } from "../../shared/companion-bridge-protocol";
 import { packEntriesTarGz } from "../local-bot/migration-export";
 import { type ComputerCommandRunner, ComputerToolExecutor } from "./computer-tools";
 import { readBotHostBuildInfo } from "./host-build-info";
@@ -1466,6 +1467,19 @@ describe("Wave 1B Bot Audit Regressions (Model Sync, Stale Sessions, Deferred Ap
 			close: () => {},
 		};
 		runtime.companionHub.attachSocket(mockSocket);
+		await runtime.companionHub.handleMessage(
+			mockSocket,
+			JSON.stringify({
+				type: "hello",
+				protocolVersion: COMPANION_BRIDGE_PROTOCOL_VERSION,
+				node: {
+					nodeId: "node-brain-push-test",
+					hostname: "brain-push.local",
+					platform: "darwin",
+					capabilities: ["local_memory"],
+				},
+			}),
+		);
 		await runtime.companionHub.handleMessage(
 			mockSocket,
 			JSON.stringify({

@@ -327,7 +327,18 @@ describe("bot-stats-merge", () => {
 			expect(mergedCosts.costSeries).toHaveLength(1);
 			expect(mergedCosts.costSeries[0]?.timestamp).toBe(midnightNow);
 			expect(mergedCosts.costSeries[0]?.cost).toBeCloseTo(1.4, 6);
+			// P2-14: unsplit bot cost must NOT be falsely dumped into costInput!
+			expect(mergedCosts.costSeries[0]?.costInput).toBeCloseTo(0.5, 6);
+			expect(mergedCosts.costSeries[0]?.costOutput).toBeCloseTo(0.5, 6);
 		}
+		// Bot-only cost point leaves unsplit breakdown components at 0 while recording full cost.
+		const botOnlyCosts = mergeCostsData(null, [runToday], "24h", "local-bots", dayNow)!;
+		expect(botOnlyCosts.costSeries).toHaveLength(1);
+		expect(botOnlyCosts.costSeries[0]?.cost).toBeCloseTo(0.4, 6);
+		expect(botOnlyCosts.costSeries[0]?.costInput).toBe(0);
+		expect(botOnlyCosts.costSeries[0]?.costOutput).toBe(0);
+		expect(botOnlyCosts.costSeries[0]?.costCacheRead).toBe(0);
+		expect(botOnlyCosts.costSeries[0]?.costCacheWrite).toBe(0);
 	});
 
 	it("preserves exact avgDuration weighting in mergeFoldersData when bot runs have turns > 1", () => {

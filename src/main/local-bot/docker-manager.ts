@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { LocalDockerStatus } from "../../shared/bot-protocol";
+import { mergeNoProxy } from "../../shared/proxy";
 import { materializeLocalAgentSeedDir } from "./agent-seed";
 
 const execFileAsync = promisify(execFile);
@@ -45,6 +46,7 @@ const CONTAINER_PROXY_KEYS = [
 	"all_proxy",
 	"no_proxy",
 ] as const;
+const INTERNAL_DOCKER_NO_PROXY = "127.0.0.1,localhost,::1,omp-bot-host-supervisor,supervisor,host";
 
 interface PersistedDockerConfig {
 	token: string;
@@ -329,6 +331,9 @@ export class LocalDockerManager {
 			out[key] =
 				key === "NO_PROXY" || key === "no_proxy" ? value.trim() : rewriteLoopbackProxyForContainer(value.trim());
 		}
+		const mergedNoProxy = mergeNoProxy(out.NO_PROXY, out.no_proxy, INTERNAL_DOCKER_NO_PROXY);
+		out.NO_PROXY = mergedNoProxy;
+		out.no_proxy = mergedNoProxy;
 		return out;
 	}
 
@@ -342,38 +347,50 @@ export class LocalDockerManager {
 	}
 
 	async #isHostRunning(runtime: "docker" | "podman"): Promise<boolean> {
-		try {
-			const { stdout } = await this.#execCommand(
-				runtime,
-				["ps", "--filter", "label=com.docker.compose.service=host", "--format", "{{.State}}"],
-				{ timeout: 15_000, windowsHide: true },
-			);
-			return stdout.toLowerCase().includes("running");
-		} catch {
-			return false;
-		}
+		return Boolean(await this.#getHostContainerInstance(runtime));
 	}
 
 	async #getHostContainerInstance(runtime: "docker" | "podman"): Promise<string | null> {
+		if (!existsSync(this.#composePath)) return null;
 		try {
-			const { stdout } = await this.#execCommand(
-				runtime,
-				["ps", "--filter", "label=com.docker.compose.service=host", "--format", "{{.ID}}\t{{.State}}"],
-				{ timeout: 15_000, windowsHide: true },
-			);
-			const line = stdout
-				.split("\n")
-				.map(item => item.trim())
-				.find(Boolean);
-			if (!line) return null;
-			const [id, state] = line.split("\t");
-			if (!id || !state?.toLowerCase().includes("running")) return null;
-			const inspected = await this.#execCommand(runtime, ["inspect", "-f", "{{.Id}}|{{.State.StartedAt}}", id], {
+			const overridePath = path.join(this.#userDataDir, "local-bot-docker-override.yml");
+			const args = [
+				"compose",
+				"-f",
+				this.#composePath,
+				...(existsSync(overridePath) ? ["-f", overridePath] : []),
+				"ps",
+				"-q",
+				"host",
+			];
+			const { stdout } = await this.#execCommand(runtime, args, {
+				cwd: path.dirname(this.#composePath),
+				env: { ...process.env, SUPERVISOR_TOKEN: "read" },
 				timeout: 15_000,
 				windowsHide: true,
 			});
-			const stamp = inspected.stdout.trim();
-			return stamp || id;
+			const id = stdout
+				.split(/\r?\n/)
+				.map(item => item.trim())
+				.find(Boolean);
+			if (!id) return null;
+			const inspected = await this.#execCommand(
+				runtime,
+				["inspect", "-f", "{{.State.Running}}|{{.Id}}|{{.State.StartedAt}}", id],
+				{
+					timeout: 15_000,
+					windowsHide: true,
+				},
+			);
+			const raw = inspected.stdout.trim();
+			if (raw.toLowerCase().startsWith("true|")) {
+				return raw.slice("true|".length) || id;
+			}
+			if (raw.toLowerCase().startsWith("false|")) {
+				return null;
+			}
+			// Fallback if mock/daemon returned Id|StartedAt without boolean prefix
+			return raw || id;
 		} catch {
 			return null;
 		}

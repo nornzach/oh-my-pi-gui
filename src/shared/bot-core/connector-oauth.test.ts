@@ -243,11 +243,28 @@ describe("ConnectorOAuthTracker", () => {
 		gate.resolve({ ok: false });
 		await pendingRun;
 
-		// cancelReauth adapter throw is caught and still emits oauth.resolved.
+		// P1-08: When cancelReauth throws, cancel() returns { ok: false, error }, MUST NOT emit oauth.resolved,
+		// and preserves the pending entry so a retry can succeed cleanly.
+		tracker.handleExtensionUi("bot-a", transport, {
+			type: "extension_ui_request",
+			id: "input-retry-cancel",
+			method: "input",
+			title: "OAuth Notion",
+		});
 		cancelReauth.mockRejectedValueOnce(new Error("host unreachable"));
-		const errRes = await tracker.cancel("bot-a", "notion", "missing-req");
+		const errRes = await tracker.cancel("bot-a", "notion", "input-retry-cancel");
 		expect(errRes).toEqual({ ok: false, error: "host unreachable" });
-		expect(events.some(e => e.type === "oauth.resolved" && e.requestId === "missing-req")).toBe(true);
+		expect(events.some(e => e.type === "oauth.resolved" && e.requestId === "input-retry-cancel")).toBe(false);
+		expect(tracker.hasActiveForBot("bot-a")).toBe(true);
+
+		// Subsequent retry succeeds and THEN emits oauth.resolved and sends cancelled UI response.
+		const retryRes = await tracker.cancel("bot-a", "notion", "input-retry-cancel");
+		expect(retryRes).toEqual({ ok: true });
+		expect(events.some(e => e.type === "oauth.resolved" && e.requestId === "input-retry-cancel")).toBe(true);
+		expect(responses).toContainEqual({
+			transport,
+			response: { id: "input-retry-cancel", cancelled: true },
+		});
 	});
 
 	it("prefers real external provider url over localhost launchUrl for remote OAuth compatibility", () => {

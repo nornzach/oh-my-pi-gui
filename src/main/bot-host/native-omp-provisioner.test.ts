@@ -194,4 +194,29 @@ describe("native-omp-provisioner", () => {
 		expect(requestedUrls[1]).toContain("omp-darwin-amd64");
 		expect(resFail.diagnostic).toContain("omp-darwin-amd64");
 	});
+
+	test("P1-25: fails closed and never executes tmpBin when expectedSha fails to fetch", async () => {
+		const hostDir = await makeTempDir("omp-host-prov-failclosed-");
+		let probedTmp = false;
+		const res = await ensureNativeForkOmpBinary({
+			currentBin: "",
+			hostDir,
+			platform: "linux",
+			arch: "x64",
+			extractFromDocker: async () => false,
+			fetchExpectedSha256: async () => null,
+			download: async (_url, dest) => {
+				await fs.writeFile(dest, "unverified-binary-payload", { mode: 0o755 });
+				return true;
+			},
+			probe: async bin => {
+				if (bin.includes("omp.tmp")) probedTmp = true;
+				return true;
+			},
+		});
+		expect(probedTmp).toBe(false);
+		expect(res.source).not.toBe("github-release");
+		expect(res.diagnostic).toContain("SHA-256 digest unavailable");
+		await expect(fs.stat(path.join(hostDir, "bin", "omp"))).rejects.toThrow();
+	});
 });

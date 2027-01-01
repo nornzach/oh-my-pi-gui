@@ -600,15 +600,20 @@ describe("team-tools 4-layer prompts, host tools, presets & CaMeL filtering", ()
 		expect(getProps("speculative_branch").properties.action?.enum).toEqual(["list", "diff", "merge", "discard"]);
 		expect(getProps("bot_lab").properties.action?.enum).toEqual([
 			"list",
+			"read_script",
 			"write_script",
 			"run_script",
 			"delete_script",
+			"list_services",
 			"start_service",
 			"stop_service",
 			"restart_service",
 			"service_status",
 			"service_logs",
 		]);
+		expect((getProps("bot_lab").properties.path as { description?: string } | undefined)?.description).toMatch(
+			/scripts\/.*services\/.*evals\/.*datasets\//,
+		);
 		expect(getProps("bot_lab").properties.timeout_sec?.maximum).toBe(120);
 		expect(getProps("bot_lab").properties.lines?.maximum).toBe(200);
 		expect(getProps("self_extend").properties.action?.enum).toEqual([
@@ -675,14 +680,37 @@ describe("team-tools 4-layer prompts, host tools, presets & CaMeL filtering", ()
 		expect(swarmParams.properties.timeout_sec).toMatchObject({ type: "number", minimum: 15, maximum: 7200 });
 		const taskItemProps = swarmParams.properties.tasks.items.properties;
 		expect(taskItemProps.timeout_sec).toMatchObject({ type: "number", minimum: 15, maximum: 7200 });
-		expect(taskItemProps.computerEnabled).toMatchObject({ type: "boolean" });
-		expect(taskItemProps.containerProfile).toMatchObject({ type: "string", enum: ["desktop", "headless"] });
+		// F-42: computerEnabled & containerProfile are omitted in local mode and exposed in remote mode.
+		expect(taskItemProps.computerEnabled).toBeUndefined();
+		expect(taskItemProps.containerProfile).toBeUndefined();
 		expect(taskItemProps.approvalMode?.enum).toContain("full-auto");
+
+		const remoteChiefTools = botHostToolDefinitions(true, { hostMode: "remote" });
+		const remoteSwarmItemProps = (
+			remoteChiefTools.find(t => t.name === "swarm_fanout")!.parameters as {
+				properties: {
+					tasks: {
+						items: {
+							properties: Record<string, { type?: string; enum?: string[] }>;
+						};
+					};
+				};
+			}
+		).properties.tasks.items.properties;
+		expect(remoteSwarmItemProps.computerEnabled).toMatchObject({ type: "boolean" });
+		expect(remoteSwarmItemProps.containerProfile).toMatchObject({ type: "string", enum: ["desktop", "headless"] });
 
 		// Ephemeral workers demote rarely-used executive/admin tools to Core "discoverable" mode while keeping core swarm tools "essential".
 		const ephemeralTools = botHostToolDefinitions(false, { ephemeral: true });
 		const ephemeralByName = new Map(ephemeralTools.map(t => [t.name, t]));
-		for (const discoverableTool of ["omp_plugins", "bot_routine", "open_loop", "deliver_briefing", "brain_write"]) {
+		for (const discoverableTool of [
+			"omp_plugins",
+			"bot_routine",
+			"open_loop",
+			"deliver_briefing",
+			"brain_write",
+			"manage_group",
+		]) {
 			expect(ephemeralByName.get(discoverableTool)?.loadMode, `${discoverableTool} should be discoverable`).toBe(
 				"discoverable",
 			);
@@ -692,12 +720,12 @@ describe("team-tools 4-layer prompts, host tools, presets & CaMeL filtering", ()
 			"dispatch_work",
 			"delegate_work",
 			"wait_work",
-			"manage_group",
 			"read_group",
 			"post_to_group",
 			"ask_back",
 			"bot_recall",
 			"bot_remember",
+			"attach_file",
 		]) {
 			expect(ephemeralByName.get(essentialTool)?.loadMode, `${essentialTool} should stay essential`).toBe(
 				"essential",
@@ -994,5 +1022,197 @@ You are not a passive Q&A utility or a template-filling report generator. You ar
 			expect(quarantinedNames).not.toContain("vault_list_logins");
 			expect(quarantinedNames).not.toContain("browser_fill_secret");
 		}
+	});
+
+	it("syncs F-37/F-39/F-40/F-41/F-42 tool schemas and backend-aware identity prompts", () => {
+		const chiefLocal = botHostToolDefinitions(true, { hostMode: "local" });
+		const workerLocal = botHostToolDefinitions(false, { hostMode: "local" });
+		const remoteDockerHeadless = botHostToolDefinitions(true, {
+			hostMode: "remote",
+			hostBackend: "docker",
+			containerProfile: "headless",
+		});
+		const remoteDockerDesktop = botHostToolDefinitions(true, {
+			hostMode: "remote",
+			hostBackend: "docker",
+			containerProfile: "desktop",
+		});
+
+		const propsOf = (tools: typeof chiefLocal, name: string) =>
+			(
+				tools.find(t => t.name === name)?.parameters as
+					| {
+							properties?: Record<
+								string,
+								{ type?: string; enum?: string[]; description?: string; properties?: Record<string, unknown> }
+							>;
+					  }
+					| undefined
+			)?.properties ?? {};
+
+		// F-39: await_event exposes delay_minutes
+		expect(propsOf(chiefLocal, "await_event").delay_minutes?.type).toBe("number");
+
+		// F-40: Docker Headless omits browser_fill_secret; Docker Desktop keeps it with CDP targetId page_id docs; Local documents PAGE1.<id>
+		expect(remoteDockerHeadless.some(t => t.name === "browser_fill_secret")).toBe(false);
+		expect(remoteDockerDesktop.some(t => t.name === "browser_fill_secret")).toBe(true);
+		expect(propsOf(chiefLocal, "browser_fill_secret").page_id?.description).toContain("PAGE1");
+		expect(propsOf(remoteDockerDesktop, "browser_fill_secret").page_id?.description).toMatch(/CDP target ID|active/i);
+
+		// F-40: buildBotIdentityPrompt gates tab.act off for Docker Headless and renders Native Remote desktop copy accurately
+		const headlessPrompt = buildBotIdentityPrompt(
+			makeBot({ computerEnabled: false, containerProfile: "headless" }),
+			"",
+			null,
+			{ hostMode: "remote", hostBackend: "docker" },
+		);
+		expect(headlessPrompt).not.toContain("tab.act");
+		expect(headlessPrompt).not.toContain("win.act");
+
+		const dockerDesktopPrompt = buildBotIdentityPrompt(
+			makeBot({ computerEnabled: true, containerProfile: "desktop" }),
+			"",
+			null,
+			{ hostMode: "remote", hostBackend: "docker" },
+		);
+		expect(dockerDesktopPrompt).toContain("tab.act");
+		expect(dockerDesktopPrompt).toContain("Desktop control is enabled");
+
+		const nativeDesktopPrompt = buildBotIdentityPrompt(makeBot({ computerEnabled: true }), "", null, {
+			hostMode: "remote",
+			hostBackend: "native",
+		});
+		expect(nativeDesktopPrompt).toContain("Native remote host desktop control is enabled");
+		expect(nativeDesktopPrompt).not.toContain("isolated virtual X11 desktop (Xvfb)");
+
+		// F-41: create_bot exposes full-auto approvalMode & archetype enum
+		expect(propsOf(chiefLocal, "create_bot").approvalMode?.enum).toContain("full-auto");
+		expect(propsOf(chiefLocal, "create_bot").archetype?.enum).toEqual(
+			expect.arrayContaining(["researcher", "prototyper", "code_watcher", "archivist"]),
+		);
+
+		// F-42: Missing schema params aligned across group/delegation/executive tools
+		expect(propsOf(chiefLocal, "create_group").companion_participants).toBeUndefined();
+		expect(propsOf(remoteDockerDesktop, "create_group").companion_participants?.type).toBe("array");
+		expect(propsOf(chiefLocal, "manage_group").archived?.type).toBe("boolean");
+		expect(propsOf(chiefLocal, "manage_group").adminBotId?.type).toBe("string");
+		expect(propsOf(chiefLocal, "manage_group").companion_participants).toBeUndefined();
+		expect(propsOf(remoteDockerDesktop, "manage_group").companion_participants?.type).toBe("array");
+		expect(propsOf(workerLocal, "post_to_group").intent?.type).toBe("string");
+		expect(propsOf(workerLocal, "post_to_group").trigger?.enum).toEqual(["none", "mentions", "members", "all"]);
+		expect(propsOf(workerLocal, "post_to_group").wait?.type).toBe("boolean");
+		expect(propsOf(chiefLocal, "transfer_ownership").wake?.type).toBe("boolean");
+		expect(propsOf(chiefLocal, "inner_thought").status?.type).toBe("string");
+		expect(propsOf(chiefLocal, "executive_telemetry").status?.type).toBe("string");
+		expect(propsOf(chiefLocal, "request_human_help").urgent?.type).toBe("boolean");
+		expect(propsOf(chiefLocal, "user_activity_read").node_id?.type).toBe("string");
+		expect(propsOf(chiefLocal, "cancel_work").reason?.type).toBe("string");
+		expect(propsOf(chiefLocal, "self_tune").model_role?.properties?.thinking_level).toBeDefined();
+
+		// F-24 (Wave 3): remote_bot_invoke is exposed for Local main bots and omitted on Remote hosts
+		expect(chiefLocal.some(t => t.name === "remote_bot_invoke")).toBe(true);
+		expect(remoteDockerDesktop.some(t => t.name === "remote_bot_invoke")).toBe(false);
+		expect(workerLocal.some(t => t.name === "remote_bot_invoke")).toBe(false);
+		const remoteInvokeProps = propsOf(chiefLocal, "remote_bot_invoke");
+		expect(remoteInvokeProps.remote_url?.type).toBe("string");
+		expect(remoteInvokeProps.bot_name?.type).toBe("string");
+		expect(remoteInvokeProps.task?.type).toBe("string");
+		expect(remoteInvokeProps.timeout_sec?.type).toBe("number");
+
+		// Wave 4 (P4-11 + attach_file): Progressive tool disclosure on Chief & standing specialists
+		const chiefByName = new Map(chiefLocal.map(t => [t.name, t]));
+		const workerByName = new Map(workerLocal.map(t => [t.name, t]));
+		for (const toolName of [
+			"bot_lab",
+			"self_extend",
+			"evolution_ledger",
+			"omp_plugins",
+			"omp_models",
+			"omp_usage",
+			"omp_sessions",
+			"omp_memory",
+			"brain_history",
+			"user_activity_digest",
+			"user_activity_read",
+			"mesh_list_nodes",
+			"local_activity_query",
+			"local_memory_sync",
+			"executive_telemetry",
+			"configure_self",
+			"self_tune",
+			"transfer_ownership",
+			"create_group",
+			"manage_group",
+			"group_convene",
+			"await_event",
+			"list_waits",
+			"close_wait",
+			"vault_list_logins",
+			"browser_fill_secret",
+			"bot_routine",
+			"bot_save_skill",
+			"speculative_branch",
+			"request_human_help",
+			"remote_bot_invoke",
+			"local_bot_invoke",
+		]) {
+			const chiefTool = chiefByName.get(toolName);
+			expect(chiefTool?.loadMode, `Chief ${toolName} should be discoverable`).toBe("discoverable");
+			const workerTool = workerByName.get(toolName);
+			if (workerTool) {
+				expect(workerTool.loadMode, `Specialist ${toolName} should be discoverable`).toBe("discoverable");
+			}
+		}
+
+		// Core daily/swarm/memory tools + attach_file stay essential on Chief & standing specialists
+		for (const essentialName of [
+			"list_bots",
+			"delegate_work",
+			"dispatch_work",
+			"swarm_fanout",
+			"wait_work",
+			"bot_recall",
+			"bot_remember",
+			"attach_file",
+			"post_to_group",
+			"read_group",
+		]) {
+			expect(chiefByName.get(essentialName)?.loadMode, `Chief ${essentialName} should stay essential`).toBe(
+				"essential",
+			);
+		}
+
+		// attach_file schema validation & CaMeL quarantined stripping
+		expect(propsOf(chiefLocal, "attach_file").path?.type).toBe("string");
+		expect(propsOf(chiefLocal, "attach_file").caption?.type).toBe("string");
+		const quarantinedTools = botHostToolDefinitions(false, { trustZone: "quarantined" });
+		expect(quarantinedTools.some(t => t.name === "attach_file")).toBe(false);
+
+		// Wave 4 (P4-11): Non-main specialists never receive Chief's SOUL.md / prompts/*.md in brainContext
+		const fullBrainContext = [
+			"<brain-context>",
+			'<brain-file name="SOUL.md">Chief secret voice</brain-file>',
+			'<brain-file name="USER.md">User prefers concise answers</brain-file>',
+			'<brain-file name="prompts/*.md">Chief custom prompt module</brain-file>',
+			"</brain-context>",
+		].join("\n");
+		const specialistPromptWithSharedBrain = buildBotIdentityPrompt(
+			makeBot({ id: "spec-1", name: "Builder", isMain: false }),
+			"",
+			null,
+			{ brainContext: fullBrainContext },
+		);
+		expect(specialistPromptWithSharedBrain).toContain("User prefers concise answers");
+		expect(specialistPromptWithSharedBrain).not.toContain("Chief secret voice");
+		expect(specialistPromptWithSharedBrain).not.toContain("Chief custom prompt module");
+
+		// When brainContext has ONLY Chief-only files, omit Transparent Brain Repository header completely for specialists
+		const specialistPromptOnlySoul = buildBotIdentityPrompt(
+			makeBot({ id: "spec-2", name: "Builder", isMain: false }),
+			"",
+			null,
+			{ brainContext: '<brain-context>\n<brain-file name="SOUL.md">Chief only</brain-file>\n</brain-context>' },
+		);
+		expect(specialistPromptOnlySoul).not.toContain("## Transparent Brain Repository");
 	});
 });

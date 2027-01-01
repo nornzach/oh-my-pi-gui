@@ -1,11 +1,8 @@
 import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { promisify } from "node:util";
-import { gzip, gzipSync } from "node:zlib";
 
-const gzipAsync = promisify(gzip);
-
+import { MAX_MIGRATION_ARCHIVE_BASE64_BYTES } from "../../shared/bot-core/migration-bundle";
 import type {
 	BotMigrationBotRecord,
 	BotMigrationBundle,
@@ -16,6 +13,7 @@ import type {
 	BotMigrationRoutineRecord,
 	BotProfile,
 } from "../../shared/bot-protocol";
+import { buildSafeTarGz, buildSafeTarGzAsync, normalizeSafeTarPath, type SafeTarEntry } from "../bot-host/safe-tar";
 import { buildLocalAgentSeedDetailed } from "./agent-seed";
 import type { LocalBotStore } from "./store";
 
@@ -24,7 +22,7 @@ const DEFAULT_MAX_WORKSPACE_FILES = 1_000;
 const MAX_SINGLE_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_TOTAL_ARCHIVE_BASE64_BYTES = 32 * 1024 * 1024;
 /** Stay well below server MAX_MIGRATION_BODY_BYTES (50 MiB) after JSON metadata overhead. */
-const MAX_TOTAL_BUNDLE_BASE64_BYTES = 44 * 1024 * 1024;
+const MAX_TOTAL_BUNDLE_BASE64_BYTES = MAX_MIGRATION_ARCHIVE_BASE64_BYTES;
 
 const EXCLUDED_DIRS = new Set([
 	"node_modules",
@@ -74,75 +72,27 @@ interface TarEntry {
 	mode?: number;
 }
 
-function writeTarOctal(buf: Buffer, offset: number, length: number, value: number): void {
-	const octal = Math.max(0, Math.floor(value)).toString(8);
-	const padded = octal.padStart(length - 1, "0").slice(-(length - 1));
-	buf.write(padded, offset, length - 1, "ascii");
-	buf[offset + length - 1] = 0;
-}
-
-function splitUstarName(relPath: string): { name: string; prefix: string } | null {
-	const clean = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
-	if (!clean || clean.includes("\0")) return null;
-	const segments = clean.split("/");
-	if (segments.some(seg => !seg || seg === "." || seg === "..")) return null;
-	if (Buffer.byteLength(clean, "utf8") <= 100) {
-		return { name: clean, prefix: "" };
-	}
-	// Scan all '/' split positions for any valid ustar prefix (<=155B) + name (<=100B).
-	for (let idx = clean.indexOf("/"); idx !== -1; idx = clean.indexOf("/", idx + 1)) {
-		const prefix = clean.slice(0, idx);
-		const name = clean.slice(idx + 1);
-		if (Buffer.byteLength(prefix, "utf8") <= 155 && Buffer.byteLength(name, "utf8") <= 100) {
-			return { name, prefix };
-		}
-	}
-	return null;
-}
-
-function buildEntriesTarBuffer(entries: readonly TarEntry[]): Buffer {
-	const chunks: Buffer[] = [];
+function toSafeTarEntries(entries: readonly TarEntry[]): SafeTarEntry[] {
+	const safe: SafeTarEntry[] = [];
 	for (const entry of entries) {
-		const split = splitUstarName(entry.relPath);
-		if (!split) continue;
-		const header = Buffer.alloc(512, 0);
-		header.write(split.name, 0, 100, "utf8");
-		writeTarOctal(header, 100, 8, entry.mode ?? 0o644);
-		writeTarOctal(header, 108, 8, 0);
-		writeTarOctal(header, 116, 8, 0);
-		writeTarOctal(header, 124, 12, entry.content.byteLength);
-		writeTarOctal(header, 136, 12, entry.mtimeSec);
-		header.fill(0x20, 148, 156);
-		header[156] = 0x30;
-		header.write("ustar\0", 257, 6, "ascii");
-		header.write("00", 263, 2, "ascii");
-		if (split.prefix) {
-			header.write(split.prefix, 345, 155, "utf8");
-		}
-		let checksum = 0;
-		for (let i = 0; i < 512; i += 1) {
-			checksum += header[i]!;
-		}
-		writeTarOctal(header, 148, 7, checksum);
-		header[155] = 0x20;
-
-		chunks.push(header);
-		chunks.push(entry.content);
-		const rem = entry.content.byteLength % 512;
-		if (rem !== 0) {
-			chunks.push(Buffer.alloc(512 - rem, 0));
-		}
+		const normalized = normalizeSafeTarPath(entry.relPath);
+		if (!normalized) continue;
+		safe.push({
+			path: normalized,
+			kind: "file",
+			mode: entry.mode ?? 0o644,
+			content: new Uint8Array(entry.content.buffer, entry.content.byteOffset, entry.content.byteLength),
+		});
 	}
-	chunks.push(Buffer.alloc(1024, 0));
-	return Buffer.concat(chunks);
+	return safe;
 }
 
 export function packEntriesTarGz(entries: readonly TarEntry[]): Buffer {
-	return gzipSync(buildEntriesTarBuffer(entries), { level: 6 });
+	return Buffer.from(buildSafeTarGz(toSafeTarEntries(entries)));
 }
 
 export async function packEntriesTarGzAsync(entries: readonly TarEntry[]): Promise<Buffer> {
-	return await gzipAsync(buildEntriesTarBuffer(entries), { level: 6 });
+	return Buffer.from(await buildSafeTarGzAsync(toSafeTarEntries(entries)));
 }
 
 export async function packWorkspaceDirTarGzBase64(
@@ -199,7 +149,7 @@ export async function packWorkspaceDirTarGzBase64(
 				skippedCount += 1;
 				continue;
 			}
-			if (!splitUstarName(relPath)) {
+			if (!normalizeSafeTarPath(relPath)) {
 				skippedCount += 1;
 				continue;
 			}
@@ -292,7 +242,7 @@ export async function buildLocalMigrationBundle(
 			const wsDir = getWorkspaceDir(b);
 			const includeSourceWs =
 				!options?.managedWorkRoot || (await isInsideManagedRoot(wsDir, options.managedWorkRoot));
-			const record: BotMigrationBotRecord & { fallbackModels?: string[] } = {
+			const record: BotMigrationBotRecord = {
 				sourceBotId: b.id,
 				...(includeSourceWs ? { sourceWorkspaceDir: path.resolve(wsDir) } : {}),
 				name: b.name,
@@ -303,6 +253,7 @@ export async function buildLocalMigrationBundle(
 				instructions: b.instructions,
 				model: b.model,
 				...(b.fallbackModels && b.fallbackModels.length > 0 ? { fallbackModels: [...b.fallbackModels] } : {}),
+				...(b.thinkingLevel !== undefined ? { thinkingLevel: b.thinkingLevel } : {}),
 				isMain: b.isMain,
 				approvalMode: b.approvalMode ?? "inherit",
 				...(b.actMode ? { actMode: b.actMode } : {}),
@@ -312,6 +263,9 @@ export async function buildLocalMigrationBundle(
 				...(b.approvalTimeoutSec !== undefined ? { approvalTimeoutSec: b.approvalTimeoutSec } : {}),
 				...(b.dailyBudgetUsd !== undefined ? { dailyBudgetUsd: b.dailyBudgetUsd } : {}),
 				...(b.maxRunCostUsd !== undefined ? { maxRunCostUsd: b.maxRunCostUsd } : {}),
+				...(b.trustZone ? { trustZone: b.trustZone } : {}),
+				...(b.quietHours ? { quietHours: { ...b.quietHours } } : {}),
+				...(b.autonomyTrack ? { autonomyTrack: b.autonomyTrack } : {}),
 				...(b.section !== undefined ? { section: b.section } : {}),
 				...(b.pinned !== undefined ? { pinned: b.pinned } : {}),
 				...(b.parentBotId ? { parentBotId: b.parentBotId } : {}),
@@ -321,36 +275,56 @@ export async function buildLocalMigrationBundle(
 		}),
 	);
 
-	const selectedGroups = store.listGroups().filter(g => g.memberIds.some(memberId => selectedBotIds.has(memberId)));
+	// Exclude archived ephemeral mission groups so migration never resurrects completed war rooms.
+	const selectedGroups = store
+		.listGroups()
+		.filter(g => !(g.kind === "mission" && g.archived) && g.memberIds.some(memberId => selectedBotIds.has(memberId)));
 	const selectedGroupIds = new Set(selectedGroups.map(g => g.id));
-	const groups: BotMigrationGroupRecord[] = selectedGroups.map(g => ({
-		sourceGroupId: g.id,
-		name: g.name,
-		memberSourceBotIds: g.memberIds.filter(id => selectedBotIds.has(id)),
-		notice: g.notice,
-		mode: g.mode,
-		adminSourceBotId: g.adminBotId && selectedBotIds.has(g.adminBotId) ? g.adminBotId : null,
-		...(g.section !== undefined ? { section: g.section } : {}),
-		...(g.pinned !== undefined ? { pinned: g.pinned } : {}),
-	}));
+	const groups: BotMigrationGroupRecord[] = selectedGroups.map(g => {
+		const ownerSourceBotId = g.ownerBotId && selectedBotIds.has(g.ownerBotId) ? g.ownerBotId : null;
+		return {
+			sourceGroupId: g.id,
+			name: g.name,
+			memberSourceBotIds: g.memberIds.filter(id => selectedBotIds.has(id)),
+			notice: g.notice,
+			mode: g.mode,
+			adminSourceBotId: g.adminBotId && selectedBotIds.has(g.adminBotId) ? g.adminBotId : null,
+			...(ownerSourceBotId ? { ownerSourceBotId, ownerBotId: ownerSourceBotId } : {}),
+			...(g.kind ? { kind: g.kind } : {}),
+			...(g.archived ? { archived: true } : {}),
+			...(g.section !== undefined ? { section: g.section } : {}),
+			...(g.pinned !== undefined ? { pinned: g.pinned } : {}),
+		};
+	});
 
 	const routines: BotMigrationRoutineRecord[] = store
 		.listRoutines()
 		.filter(r => selectedBotIds.has(r.botId))
-		.map(r => ({
-			sourceRoutineId: r.id,
-			sourceBotId: r.botId,
-			name: r.name,
-			prompt: r.prompt,
-			schedule: r.schedule,
-			enabled: r.enabled,
-			...(r.mode ? { mode: r.mode } : {}),
-			...(r.precheckCommand !== undefined ? { precheckCommand: r.precheckCommand } : {}),
-			...(r.model !== undefined ? { model: r.model } : {}),
-			...(r.gateModel !== undefined ? { gateModel: r.gateModel } : {}),
-			...(r.suppressNoop !== undefined ? { suppressNoop: r.suppressNoop } : {}),
-			...(r.misfirePolicy ? { misfirePolicy: r.misfirePolicy } : {}),
-		}));
+		.map(r => {
+			const ownerSourceBotId = r.ownerBotId && selectedBotIds.has(r.ownerBotId) ? r.ownerBotId : undefined;
+			const targetSourceGroupId =
+				r.targetGroupId && selectedGroupIds.has(r.targetGroupId) ? r.targetGroupId : undefined;
+			return {
+				sourceRoutineId: r.id,
+				sourceBotId: r.botId,
+				name: r.name,
+				prompt: r.prompt,
+				schedule: r.schedule,
+				enabled: r.enabled,
+				...(r.mode ? { mode: r.mode } : {}),
+				...(r.precheckCommand !== undefined ? { precheckCommand: r.precheckCommand } : {}),
+				...(r.precheckArgv !== undefined
+					? { precheckArgv: r.precheckArgv ? [...r.precheckArgv] : r.precheckArgv }
+					: {}),
+				...(r.model !== undefined ? { model: r.model } : {}),
+				...(r.gateModel !== undefined ? { gateModel: r.gateModel } : {}),
+				...(r.suppressNoop !== undefined ? { suppressNoop: r.suppressNoop } : {}),
+				...(r.misfirePolicy ? { misfirePolicy: r.misfirePolicy } : {}),
+				...(r.track !== undefined ? { track: r.track } : {}),
+				...(ownerSourceBotId ? { ownerBotId: ownerSourceBotId, ownerSourceBotId } : {}),
+				...(targetSourceGroupId ? { targetGroupId: targetSourceGroupId, targetSourceGroupId } : {}),
+			};
+		});
 
 	const memories: BotMigrationMemoryRecord[] = store
 		.listMemories({ limit: 5000 })

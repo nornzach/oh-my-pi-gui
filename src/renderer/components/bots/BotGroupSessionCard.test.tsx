@@ -532,7 +532,7 @@ describe("useBotHostStore group roundtable smart anti-spam notifications", () =>
 				"Consensus reached on signed CRDT envelopes.",
 				expect.objectContaining({
 					dedupeKey: "group-session:sess-async-1",
-					route: { kind: "group", id: warGroup.id },
+					route: expect.objectContaining({ kind: "group", id: warGroup.id, hostMode: "local" }),
 				}),
 			);
 			expect(useBotHostStore.getState().unreadCounts[`group:${warGroup.id}`]).toBe(1);
@@ -670,7 +670,7 @@ describe("useBotHostStore group roundtable smart anti-spam notifications", () =>
 					"Third standalone reply at 4.9s",
 					expect.objectContaining({
 						dedupeKey: "group-msg:gm-normal-3",
-						route: { kind: "group", id: warGroup.id },
+						route: expect.objectContaining({ kind: "group", id: warGroup.id, hostMode: "local" }),
 					}),
 				);
 			} finally {

@@ -321,6 +321,55 @@ export class BotMcpServerCore {
 			return jsonRpcError(id, -32003, `Grant does not permit action "${toolMeta.action}".`);
 		}
 
+		// Persistent idempotency replay check BEFORE rate-limit/budget/concurrency checks
+		// so completed replays always succeed even when limits are currently saturated.
+		let requestId: string | null = null;
+		let argsHash: string | null = null;
+		if (toolMeta.mutating) {
+			const rawReqId = typeof args.requestId === "string" ? args.requestId.trim() : "";
+			if (!rawReqId) {
+				return jsonRpcError(id, -32602, `Mutating tool "${toolName}" requires a non-empty requestId.`);
+			}
+			requestId = rawReqId.slice(0, 128);
+			argsHash = stableArgsHash(args);
+			const existing = this.#store.getIdempotency(grant.id, toolName, requestId);
+			if (existing) {
+				if (existing.argsHash !== argsHash) {
+					return jsonRpcError(
+						id,
+						-32009,
+						"request_conflict: requestId was already used with different arguments.",
+					);
+				}
+				if (existing.status === "completed" && existing.resultJson !== null) {
+					return jsonRpcResult(id, {
+						content: [{ type: "text", text: existing.resultJson }],
+						replayed: true,
+					});
+				}
+				if (existing.status === "in_flight") {
+					return jsonRpcError(id, -32009, "Request with this requestId is already in flight.");
+				}
+				return jsonRpcError(
+					id,
+					-32010,
+					"outcome_unknown: prior execution was interrupted; issue a new requestId after verifying state.",
+				);
+			}
+		}
+
+		// Validate tool arguments & bot scope BEFORE consuming rate limit, budget, or idempotency slots.
+		const validationError = this.#validateToolArgs(grant, toolName, args);
+		if (validationError) {
+			return jsonRpcError(id, validationError.code, validationError.message);
+		}
+
+		// Pre-execution revocation double-check BEFORE reserving idempotency or rate quota.
+		const freshBefore = this.#store.getGrantById(grant.id);
+		if (!freshBefore || freshBefore.revokedAt !== null) {
+			return jsonRpcError(id, -32003, "MCP grant was revoked.");
+		}
+
 		// Sliding-window hourly rate limit check
 		const hourAgo = now - 60 * 60_000;
 		const bucket = (this.#rateBuckets.get(grant.id) ?? []).filter(ts => ts > hourAgo);
@@ -354,39 +403,7 @@ export class BotMcpServerCore {
 			return jsonRpcError(id, -32029, "Max concurrent requests exceeded for this MCP grant.");
 		}
 
-		// Persistent idempotency enforcement for mutating tools
-		let requestId: string | null = null;
-		if (toolMeta.mutating) {
-			const rawReqId = typeof args.requestId === "string" ? args.requestId.trim() : "";
-			if (!rawReqId) {
-				return jsonRpcError(id, -32602, `Mutating tool "${toolName}" requires a non-empty requestId.`);
-			}
-			requestId = rawReqId.slice(0, 128);
-			const argsHash = stableArgsHash(args);
-			const existing = this.#store.getIdempotency(grant.id, toolName, requestId);
-			if (existing) {
-				if (existing.argsHash !== argsHash) {
-					return jsonRpcError(
-						id,
-						-32009,
-						"request_conflict: requestId was already used with different arguments.",
-					);
-				}
-				if (existing.status === "completed" && existing.resultJson !== null) {
-					return jsonRpcResult(id, {
-						content: [{ type: "text", text: existing.resultJson }],
-						replayed: true,
-					});
-				}
-				if (existing.status === "in_flight") {
-					return jsonRpcError(id, -32009, "Request with this requestId is already in flight.");
-				}
-				return jsonRpcError(
-					id,
-					-32010,
-					"outcome_unknown: prior execution was interrupted; issue a new requestId after verifying state.",
-				);
-			}
+		if (toolMeta.mutating && requestId && argsHash) {
 			const inserted = this.#store.insertIdempotencyInFlight({
 				grantId: grant.id,
 				toolName,
@@ -405,13 +422,6 @@ export class BotMcpServerCore {
 		this.#rateBuckets.set(grant.id, bucket);
 		this.#inFlightByGrant.set(grant.id, curInFlight + 1);
 		try {
-			// Pre-execution revocation double-check
-			const freshBefore = this.#store.getGrantById(grant.id);
-			if (!freshBefore || freshBefore.revokedAt !== null) {
-				if (requestId) this.#store.markIdempotencyUnknown(grant.id, toolName, requestId);
-				return jsonRpcError(id, -32003, "MCP grant was revoked.");
-			}
-
 			const payload = await this.#dispatchTool(grant, toolName, args, requestId);
 
 			// Post-execution revocation double-check
@@ -437,6 +447,57 @@ export class BotMcpServerCore {
 			const remaining = (this.#inFlightByGrant.get(grant.id) ?? 1) - 1;
 			if (remaining <= 0) this.#inFlightByGrant.delete(grant.id);
 			else this.#inFlightByGrant.set(grant.id, remaining);
+		}
+	}
+
+	#validateToolArgs(
+		grant: BotMcpGrant,
+		toolName: string,
+		args: Record<string, unknown>,
+	): { code: number; message: string } | null {
+		switch (toolName) {
+			case "list_bots":
+			case "read_group_summary":
+				return null;
+			case "ask_bot": {
+				const botId = typeof args.botId === "string" ? args.botId.trim() : "";
+				const message = typeof args.message === "string" ? args.message.trim() : "";
+				if (!botId || !message) {
+					return { code: -32602, message: "botId and message are required." };
+				}
+				if (!isBotAllowed(grant, botId)) {
+					return { code: -32003, message: `Grant is not authorized to access bot "${botId}".` };
+				}
+				return null;
+			}
+			case "get_run_status": {
+				const runId = typeof args.runId === "string" ? args.runId.trim() : "";
+				if (!runId) return { code: -32602, message: "runId is required." };
+				return null;
+			}
+			case "search_bot_memory": {
+				const query = typeof args.query === "string" ? args.query.trim() : "";
+				if (!query) return { code: -32602, message: "query is required." };
+				const botId = typeof args.botId === "string" && args.botId.trim() ? args.botId.trim() : undefined;
+				if (botId && !isBotAllowed(grant, botId)) {
+					return { code: -32003, message: `Grant is not authorized to read memory for bot "${botId}".` };
+				}
+				return null;
+			}
+			case "list_routines": {
+				const botId = typeof args.botId === "string" && args.botId.trim() ? args.botId.trim() : undefined;
+				if (botId && !isBotAllowed(grant, botId)) {
+					return { code: -32003, message: `Grant is not authorized to list routines for bot "${botId}".` };
+				}
+				return null;
+			}
+			case "trigger_routine": {
+				const routineId = typeof args.routineId === "string" ? args.routineId.trim() : "";
+				if (!routineId) return { code: -32602, message: "routineId is required." };
+				return null;
+			}
+			default:
+				return { code: -32602, message: `Unsupported tool "${toolName}".` };
 		}
 	}
 

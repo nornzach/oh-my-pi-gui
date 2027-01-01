@@ -333,53 +333,72 @@ export const BotViewCardRenderer = memo(function BotViewCardRenderer({
 		);
 	}
 
-	const description = asString(data.description);
-	const confirmLabel = asString(data.confirmLabel).trim() || t("bots.viewCard.confirm");
-	const confirmValue = asString(data.confirmValue).trim() || confirmLabel;
-	const cancelLabel = asString(data.cancelLabel).trim() || t("common.cancel");
-	const cancelValue = asString(data.cancelValue).trim() || cancelLabel;
-	const confirmSelected =
-		!isDismissed && settledAnswer !== null && (settledAnswer === confirmLabel || settledAnswer === confirmValue);
-	const cancelSelected =
-		settledAnswer !== null &&
-		(settledAnswer === cancelLabel || settledAnswer === cancelValue || (isDismissed && !confirmSelected));
-	const displayConfirmAnswer = confirmSelected ? confirmLabel : cancelSelected ? cancelLabel : settledAnswer;
+	if (card.kind === "confirm") {
+		const description = asString(data.description);
+		const confirmLabel = asString(data.confirmLabel).trim() || t("bots.viewCard.confirm");
+		const confirmValue = asString(data.confirmValue).trim() || confirmLabel;
+		const cancelLabel = asString(data.cancelLabel).trim() || t("common.cancel");
+		const cancelValue = asString(data.cancelValue).trim() || cancelLabel;
+		const confirmSelected =
+			!isDismissed && settledAnswer !== null && (settledAnswer === confirmLabel || settledAnswer === confirmValue);
+		const cancelSelected =
+			settledAnswer !== null &&
+			(settledAnswer === cancelLabel || settledAnswer === cancelValue || (isDismissed && !confirmSelected));
+		const displayConfirmAnswer = confirmSelected ? confirmLabel : cancelSelected ? cancelLabel : settledAnswer;
 
-	return (
-		<div className="omp-bot-card mt-2 p-3">
-			{card.title && <div className="text-omp-xs font-semibold text-(--omp-text)">{card.title}</div>}
-			{description && <div className="mt-0.5 text-omp-xs text-(--omp-text-secondary)">{description}</div>}
-			<div className="mt-2.5 flex flex-wrap items-center gap-2">
-				<Button
-					type="button"
-					variant="primary"
-					size="sm"
-					disabled={isSettled}
-					onClick={() => handleChoice(confirmValue, confirmLabel)}
-				>
-					{confirmSelected && <Check size={12} className="mr-1" />}
-					{confirmLabel}
-				</Button>
-				<Button
-					type="button"
-					variant="secondary"
-					size="sm"
-					disabled={isSettled}
-					onClick={() => handleChoice(cancelValue, cancelLabel, true)}
-				>
-					{cancelSelected && <Check size={12} className="mr-1" />}
-					{cancelLabel}
-				</Button>
+		return (
+			<div className="omp-bot-card mt-2 p-3">
+				{card.title && <div className="text-omp-xs font-semibold text-(--omp-text)">{card.title}</div>}
+				{description && <div className="mt-0.5 text-omp-xs text-(--omp-text-secondary)">{description}</div>}
+				<div className="mt-2.5 flex flex-wrap items-center gap-2">
+					<Button
+						type="button"
+						variant="primary"
+						size="sm"
+						disabled={isSettled}
+						onClick={() => handleChoice(confirmValue, confirmLabel)}
+					>
+						{confirmSelected && <Check size={12} className="mr-1" />}
+						{confirmLabel}
+					</Button>
+					<Button
+						type="button"
+						variant="secondary"
+						size="sm"
+						disabled={isSettled}
+						onClick={() => handleChoice(cancelValue, cancelLabel, true)}
+					>
+						{cancelSelected && <Check size={12} className="mr-1" />}
+						{cancelLabel}
+					</Button>
+				</div>
+				{displayConfirmAnswer && (
+					<div
+						className={cx(
+							"mt-2 inline-flex items-center gap-1 text-omp-xxs font-medium",
+							isDismissed ? "text-(--omp-muted)" : "text-(--omp-success)",
+						)}
+					>
+						<CheckCircle2 size={12} />
+						{t("bots.viewCard.answered", { value: displayConfirmAnswer })}
+					</div>
+				)}
 			</div>
-			{displayConfirmAnswer && (
-				<div
-					className={cx(
-						"mt-2 inline-flex items-center gap-1 text-omp-xxs font-medium",
-						isDismissed ? "text-(--omp-muted)" : "text-(--omp-success)",
-					)}
-				>
-					<CheckCircle2 size={12} />
-					{t("bots.viewCard.answered", { value: displayConfirmAnswer })}
+		);
+	}
+
+	const fallbackDescription = asString(data.description) || asString(data.body);
+	return (
+		<div className="omp-bot-card mt-2 p-3" data-view-card-unsupported={String(card.kind)}>
+			<div className="flex items-center justify-between gap-2">
+				{card.title && <div className="text-omp-xs font-semibold text-(--omp-text)">{card.title}</div>}
+				<span className="rounded bg-(--omp-selected-bg) px-1.5 py-0.5 text-omp-xxs text-(--omp-muted)">
+					{t("bots.viewCard.unsupportedKind", { kind: String(card.kind) })}
+				</span>
+			</div>
+			{fallbackDescription && (
+				<div className="mt-1 whitespace-pre-wrap text-omp-xs text-(--omp-text-secondary)">
+					{fallbackDescription}
 				</div>
 			)}
 		</div>

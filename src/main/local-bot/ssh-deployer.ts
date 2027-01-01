@@ -432,6 +432,10 @@ function summarizeDeployError(
 	return `…${joined.slice(-(MAX_DEPLOY_ERROR_CHARS - 1)).trimStart()}`;
 }
 
+function normalizeShellLineEndings(script: string): string {
+	return script.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
+
 function terminateChildWithEscalation(child: ChildProcess): NodeJS.Timeout {
 	try {
 		child.kill("SIGTERM");
@@ -458,6 +462,7 @@ export class SshBotDeployer {
 	readonly #onProgress: ((progress: RemoteDeployProgress) => void) | undefined;
 	#activeChild: ChildProcess | null = null;
 	#activePreflightChild: ChildProcess | null = null;
+	readonly #drainingByTarget = new Map<string, Set<ChildProcess>>();
 	#deploying = false;
 	#deploySeq = 0;
 	#activeCancelRun: (() => void) | null = null;
@@ -487,7 +492,7 @@ export class SshBotDeployer {
 		if (!existsSync(this.#installerScriptPath)) {
 			throw new Error(`Remote installer script not found at ${this.#installerScriptPath}.`);
 		}
-		const scriptBody = await fs.readFile(this.#installerScriptPath, "utf8");
+		const scriptBody = normalizeShellLineEndings(await fs.readFile(this.#installerScriptPath, "utf8"));
 		const sshArgs = buildSshDeployArgs(validated, { preflightOnly: true });
 		if (this.#activePreflightChild) {
 			terminateChildWithEscalation(this.#activePreflightChild);
@@ -654,6 +659,10 @@ export class SshBotDeployer {
 			throw new Error("A remote deployment is already in progress.");
 		}
 		const validated = validateRemoteDeployRequest(request);
+		const targetKey = `${validated.username}@${validated.host}:${validated.port}`;
+		if ((this.#drainingByTarget.get(targetKey)?.size ?? 0) > 0) {
+			throw new Error("A previous deployment to this host is still shutting down; wait a moment and retry.");
+		}
 		if (!existsSync(this.#installerScriptPath)) {
 			throw new Error(`Remote installer script not found at ${this.#installerScriptPath}.`);
 		}
@@ -672,6 +681,24 @@ export class SshBotDeployer {
 			}
 		};
 
+		const trackDrainingChild = (child: ChildProcess) => {
+			let bucket = this.#drainingByTarget.get(targetKey);
+			if (!bucket) {
+				bucket = new Set();
+				this.#drainingByTarget.set(targetKey, bucket);
+			}
+			if (bucket.has(child)) return;
+			bucket.add(child);
+			const release = () => {
+				const cur = this.#drainingByTarget.get(targetKey);
+				if (!cur) return;
+				cur.delete(child);
+				if (cur.size === 0) this.#drainingByTarget.delete(targetKey);
+			};
+			child.once("close", release);
+			child.once("error", release);
+		};
+
 		const emitIfActive = (phase: RemoteDeployPhase, message: string) => {
 			if (runId === this.#deploySeq) {
 				this.#emitProgress(phase, message);
@@ -683,6 +710,7 @@ export class SshBotDeployer {
 			activeUploadCleanup?.();
 			activeUploadCleanup = null;
 			if (spawnedChild) {
+				trackDrainingChild(spawnedChild);
 				clearKillTimer();
 				killTimer = terminateChildWithEscalation(spawnedChild);
 				if (this.#activeChild === spawnedChild) {
@@ -696,7 +724,7 @@ export class SshBotDeployer {
 		this.#activeCancelRun = cancelRun;
 
 		try {
-			const scriptBody = await fs.readFile(this.#installerScriptPath, "utf8");
+			const scriptBody = normalizeShellLineEndings(await fs.readFile(this.#installerScriptPath, "utf8"));
 			const preambleLines: string[] = [];
 			if (validated.tunnelToken) {
 				preambleLines.push(`export CLOUDFLARED_TUNNEL_TOKEN='${validated.tunnelToken.replaceAll("'", "'\\''")}'`);
@@ -727,8 +755,14 @@ export class SshBotDeployer {
 			await this.#syncLocalSidecarIfCompatible(validated, {
 				isCancelled: () => runCancelled,
 				setActiveChild: child => {
+					const prev = spawnedChild;
 					spawnedChild = child;
-					this.#activeChild = child;
+					if (runId !== this.#deploySeq) return;
+					if (child === null) {
+						if (this.#activeChild === prev) this.#activeChild = null;
+					} else {
+						this.#activeChild = child;
+					}
 				},
 				setUploadCleanup: fn => {
 					activeUploadCleanup = fn;

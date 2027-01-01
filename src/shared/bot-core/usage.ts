@@ -4,6 +4,7 @@
  * Extracts usage directly from `message_end` (`AssistantMessage.usage`) and supports
  * `get_session_stats` delta fallback when provider messages omit usage blocks.
  */
+import { BOT_SILENT_SENTINEL_RE } from "../bot-message-preview";
 
 export interface BotRunUsageSnapshot {
 	model: string | null;
@@ -61,7 +62,7 @@ export class BotRunUsageAccumulator {
 	}
 
 	get totalTokens(): number {
-		return this.#inputTokens + this.#outputTokens;
+		return this.#inputTokens + this.#outputTokens + this.#cacheReadTokens + this.#cacheWriteTokens;
 	}
 
 	recordAssistantMessage(message: unknown): void {
@@ -124,7 +125,7 @@ export class BotRunUsageAccumulator {
 			}
 			return;
 		}
-		if (this.#inputTokens + this.#outputTokens === 0) {
+		if (this.totalTokens === 0) {
 			this.#inputTokens = deltaInput;
 			this.#outputTokens = deltaOutput;
 			this.#cacheReadTokens = deltaCacheRead;
@@ -150,5 +151,5 @@ export class BotRunUsageAccumulator {
 }
 
 export function isHeartbeatNoopReply(text: string): boolean {
-	return /^\[(?:heartbeat_ok|pass)\]$/i.test(text.trim());
+	return BOT_SILENT_SENTINEL_RE.test(text.trim());
 }

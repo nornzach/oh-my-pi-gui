@@ -1373,6 +1373,11 @@ describe("Batch D (M7 & M8): Resource Locks, Channel Ownership/Transfer, Bounded
 		expect(getSession(specB.id).prompts).toHaveLength(0);
 
 		// 9b) silentParent propagation: reply_to_bot called from a silent background routine enqueues child with trigger="routine"!
+		await waitUntil(
+			() => store.listRuns(chief.id).every(r => r.state === "succeeded"),
+			3_000,
+			"chief 9a run settled before 9b routine",
+		);
 		let silentReplyRunId: string | null = null;
 		const silentReplyDone = Promise.withResolvers<void>();
 		getSession(specA.id).onPrompt = async () => {
@@ -1651,6 +1656,16 @@ describe("Batch D (M7 & M8): Resource Locks, Channel Ownership/Transfer, Bounded
 		expect(replyMsg?.sessionId).toBe(activeGroupSession.id);
 		expect(replyMsg?.round).toBe(2);
 		expect(store.getGroupSession(activeGroupSession.id)?.interBotReplyCount).toBe(1);
+
+		// Wait for 11a's async dispatch_work run on beta to finish before 11b reassigns beta.onPrompt.
+		await waitUntil(
+			() =>
+				store
+					.listRuns(beta.id)
+					.every(r => r.state === "succeeded" || r.state === "failed" || r.state === "cancelled"),
+			4_000,
+			"11a beta delegation settled",
+		);
 
 		// 11b) Unauthorized delegate_work(handoff_mode="transfer") rejected BEFORE creating/persisting/running delegation!
 		const delegationsBefore = store.listDelegations().length;
@@ -2072,6 +2087,8 @@ describe("Batch D (M7 & M8): Resource Locks, Channel Ownership/Transfer, Bounded
 		expect(parsedNoSummary.wokenRunId).toBeUndefined();
 		expect(parsedNoSummary.handoffMessageId).toBeUndefined();
 
+		// P1-62: Explicit handoff_summary is ALWAYS persisted as a handoff message even when wake is false
+		// or the target bot is stopped, while no wake run is enqueued for those cases.
 		const parsedWakeFalse = JSON.parse(wakeFalseTransferRes!.text) as {
 			ok: boolean;
 			wokenRunId?: string;
@@ -2079,7 +2096,7 @@ describe("Batch D (M7 & M8): Resource Locks, Channel Ownership/Transfer, Bounded
 		};
 		expect(parsedWakeFalse.ok).toBe(true);
 		expect(parsedWakeFalse.wokenRunId).toBeUndefined();
-		expect(parsedWakeFalse.handoffMessageId).toBeUndefined();
+		expect(typeof parsedWakeFalse.handoffMessageId).toBe("string");
 
 		const parsedStopped = JSON.parse(stoppedTransferRes!.text) as {
 			ok: boolean;
@@ -2089,7 +2106,7 @@ describe("Batch D (M7 & M8): Resource Locks, Channel Ownership/Transfer, Bounded
 		};
 		expect(parsedStopped.ok).toBe(true);
 		expect(parsedStopped.wokenRunId).toBeUndefined();
-		expect(parsedStopped.handoffMessageId).toBeUndefined();
+		expect(typeof parsedStopped.handoffMessageId).toBe("string");
 		expect(parsedStopped.wakeSkippedReason).toMatch(/stopped/i);
 		expect(getSession(stoppedBot.id).prompts.length).toBe(stoppedPromptsBefore);
 
@@ -2103,12 +2120,13 @@ describe("Batch D (M7 & M8): Resource Locks, Channel Ownership/Transfer, Bounded
 		expect(typeof parsedExplicitWake.handoffMessageId).toBe("string");
 		await waitUntil(() => getSession(beta.id).prompts.length > betaPromptsBefore, 3_000, "beta woken explicitly");
 
-		// Exactly ONE new "call" message was added across all four transfers (only the explicit wake)!
+		// Three call messages added across the four transfers: wake:false summary, stopped-target summary, and explicit wake
+		// (while the no-summary silent transfer created ZERO call messages).
 		const callsAfter = store.listGroupMessages(group.id).filter(m => m.intent === "call");
-		expect(callsAfter.length).toBe(callsBefore + 1);
+		expect(callsAfter.length).toBe(callsBefore + 3);
 		expect(callsAfter.at(-1)?.id).toBe(parsedExplicitWake.handoffMessageId);
-		expect(callsAfter.some(m => m.content.includes("Summary without waking"))).toBe(false);
-		expect(callsAfter.some(m => m.content.includes("Should not leave orphan call for stopped bot"))).toBe(false);
+		expect(callsAfter.some(m => m.content.includes("Summary without waking"))).toBe(true);
+		expect(callsAfter.some(m => m.content.includes("Should not leave orphan call for stopped bot"))).toBe(true);
 
 		// 13c) dispatch_work / delegate_work accept camelCase `deliverTo` in addition to `deliver_to`
 		getSession(beta.id).onPrompt = async prompt => {

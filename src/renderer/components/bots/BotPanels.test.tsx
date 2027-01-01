@@ -873,6 +873,19 @@ describe("BotActivityPanel", () => {
 			connected: false,
 			connectionState: "reconnecting",
 			bots: [BOT_A],
+			routines: [
+				{
+					id: "rt-1",
+					botId: BOT_A.id,
+					name: "Daily check",
+					prompt: "Check status",
+					schedule: { kind: "interval", everyMs: 3_600_000, anchor: Date.now() },
+					enabled: true,
+					nextRunAt: Date.now() + 3_600_000,
+					createdAt: Date.now(),
+					updatedAt: Date.now(),
+				},
+			],
 			runs: [activeRun, failedRun],
 			loadLogs,
 		});

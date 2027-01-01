@@ -2,7 +2,6 @@ import {
 	BrowserSecretProtectionBubble,
 	buildZeroPlaintextFillScript,
 	normalizeVaultOrigin,
-	originMatchesAllowedOrigins,
 	type ParsedBrowserPageRef,
 	parseBrowserPageRef,
 } from "../../shared/bot-core/browser-secret-bubble";
@@ -31,6 +30,13 @@ export interface CdpSecretInjectorOptions {
 	wsTimeoutMs?: number;
 	/** Post-injection dynamic secret redaction retention window in ms (default: 30000ms). */
 	retainRedactionMs?: number;
+	/**
+	 * Fail-safe maximum duration (ms) active secret protection stays armed on a page if callers
+	 * never invoke `onDidNavigate` or `clearBotProtection` (default: 5 minutes). When expired,
+	 * active protection transitions to the bounded `retainRedactionMs` window and clears automatically
+	 * so global `dynamicSecrets` never leak permanently.
+	 */
+	protectionTtlMs?: number;
 	/** Optional shared protection bubble instance. */
 	bubble?: BrowserSecretProtectionBubble;
 	/** Optional fetch implementation override for unit tests. */
@@ -46,6 +52,38 @@ export interface RemoteCdpBrowserSecretInjector extends BrowserSecretInjector {
 		pageId: number | string,
 		botId?: string,
 	): Promise<{ origin: string | null; targetId: string } | null>;
+	/**
+	 * Query whether secret protection is currently active:
+	 * - With `pageId` (and optional `botId`/`resolvedTargetId`): checks that specific page bubble key.
+	 * - With `pageId === undefined` and `botId`: returns true if ANY page injected for `botId` is still protected
+	 *   (usable by `computer-tools.ts` / `bot-host/runtime.ts` to gate `computer_screenshot` or raw CDP calls).
+	 * - With both omitted: returns true if ANY page in the protection bubble is currently protected.
+	 */
+	isProtected(pageId?: number | string, botId?: string, resolvedTargetId?: string): boolean;
+	/**
+	 * Checks whether a CDP command (e.g. `Runtime.evaluate`, `Page.captureScreenshot`, or unsafe `Page.navigate`)
+	 * is blocked while secret protection is active for the given page/bot.
+	 */
+	isBlockedCdpMethod(
+		pageId: number | string,
+		method: string,
+		params?: Record<string, unknown>,
+		currentUrl?: string,
+		botId?: string,
+		resolvedTargetId?: string,
+	): boolean;
+	/**
+	 * Releases active secret protection after main-frame navigation completes (retaining dynamic secret redaction
+	 * for `retainRedactionMs`). Callers observing `Page.frameNavigated` / post-login navigation invoke this.
+	 */
+	onDidNavigate(
+		pageId: number | string,
+		newUrl: string,
+		botId?: string,
+		resolvedTargetId?: string,
+	): { leaked: boolean; scrubbedUrl: string };
+	/** Clears all active & retained secret protection entries tracked for `botId` (e.g. on bot stop/teardown). */
+	clearBotProtection(botId: string): void;
 	dispose(): void;
 }
 
@@ -307,16 +345,62 @@ const evalCdp = (wsUrl, expression, timeoutMs) => {
  *   and retains dynamic redaction across a bounded post-fill window (cleaned up on `dispose()`).
  * - Returns a clear diagnostic error when no desktop Chromium CDP endpoint is reachable (headless mode).
  */
+const DEFAULT_PROTECTION_TTL_MS = 5 * 60_000;
+
 export function createRemoteCdpSecretInjector(options?: CdpSecretInjectorOptions): RemoteCdpBrowserSecretInjector {
 	const cdpUrl = normalizeCdpBaseUrl(options?.cdpUrl ?? process.env.OMP_BOT_CDP_URL);
 	const httpTimeoutMs = Math.max(200, options?.httpTimeoutMs ?? 2_500);
 	const wsTimeoutMs = Math.max(500, options?.wsTimeoutMs ?? 5_000);
 	const retainRedactionMs = Math.max(0, options?.retainRedactionMs ?? 30_000);
+	const protectionTtlMs =
+		options?.protectionTtlMs === undefined ? DEFAULT_PROTECTION_TTL_MS : Math.max(0, options.protectionTtlMs);
 	const bubble = options?.bubble ?? new BrowserSecretProtectionBubble();
 	const fetchImpl = options?.fetchFn ?? fetch;
 	const wsFactory = options?.createWebSocket ?? ((url: string) => new WebSocket(url));
 	const supervisor = options?.supervisor;
 	const isDockerMode = options?.hostBackend === "docker" || supervisor?.backend === "docker";
+	const protectedKeysByBot = new Map<string, Set<number>>();
+	const protectionTimers = new Map<number, NodeJS.Timeout>();
+
+	const clearProtectionTimer = (key: number): void => {
+		const existing = protectionTimers.get(key);
+		if (existing) {
+			clearTimeout(existing);
+			protectionTimers.delete(key);
+		}
+	};
+
+	const trackBotBubbleKey = (botId: string | undefined, key: number): void => {
+		const cleanBot = botId?.trim();
+		if (!cleanBot) return;
+		let set = protectedKeysByBot.get(cleanBot);
+		if (!set) {
+			set = new Set<number>();
+			protectedKeysByBot.set(cleanBot, set);
+		}
+		set.add(key);
+	};
+
+	const untrackBotBubbleKey = (botId: string | undefined, key: number): void => {
+		const cleanBot = botId?.trim();
+		if (!cleanBot) return;
+		const set = protectedKeysByBot.get(cleanBot);
+		if (!set) return;
+		set.delete(key);
+		if (set.size === 0) protectedKeysByBot.delete(cleanBot);
+	};
+
+	const armProtectionTimer = (key: number, botId?: string): void => {
+		clearProtectionTimer(key);
+		if (protectionTtlMs <= 0) return;
+		const timer = setTimeout(() => {
+			protectionTimers.delete(key);
+			untrackBotBubbleKey(botId, key);
+			bubble.onDidNavigate(key, "", retainRedactionMs);
+		}, protectionTtlMs);
+		timer.unref?.();
+		protectionTimers.set(key, timer);
+	};
 
 	const shouldUseDockerContainer = (botId?: string): botId is string =>
 		Boolean(isDockerMode && supervisor && typeof botId === "string" && botId.trim().length > 0);
@@ -558,6 +642,74 @@ export function createRemoteCdpSecretInjector(options?: CdpSecretInjectorOptions
 		cdpUrl,
 		bubble,
 		resolvePageTarget,
+		isProtected(pageId?: number | string, botId?: string, resolvedTargetId?: string): boolean {
+			if (pageId !== undefined) {
+				const key = bubbleKeyForPage(pageId, resolvedTargetId, botId);
+				if (bubble.isProtected(key)) return true;
+				if (resolvedTargetId) {
+					const targetKey = bubbleKeyForPage(resolvedTargetId, resolvedTargetId, botId);
+					if (bubble.isProtected(targetKey)) return true;
+				}
+				return false;
+			}
+			const cleanBot = botId?.trim();
+			if (cleanBot) {
+				const keys = protectedKeysByBot.get(cleanBot);
+				if (!keys) return false;
+				for (const key of keys) {
+					if (bubble.isProtected(key)) return true;
+				}
+				return false;
+			}
+			return bubble.hasAnyProtected();
+		},
+		isBlockedCdpMethod(
+			pageId: number | string,
+			method: string,
+			params?: Record<string, unknown>,
+			currentUrl?: string,
+			botId?: string,
+			resolvedTargetId?: string,
+		): boolean {
+			const key = bubbleKeyForPage(pageId, resolvedTargetId, botId);
+			if (bubble.isBlockedCdpMethod(key, method, params, currentUrl)) return true;
+			if (resolvedTargetId) {
+				const targetKey = bubbleKeyForPage(resolvedTargetId, resolvedTargetId, botId);
+				if (bubble.isBlockedCdpMethod(targetKey, method, params, currentUrl)) return true;
+			}
+			return false;
+		},
+		onDidNavigate(
+			pageId: number | string,
+			newUrl: string,
+			botId?: string,
+			resolvedTargetId?: string,
+		): { leaked: boolean; scrubbedUrl: string } {
+			const key = bubbleKeyForPage(pageId, resolvedTargetId, botId);
+			clearProtectionTimer(key);
+			untrackBotBubbleKey(botId, key);
+			const result = bubble.onDidNavigate(key, newUrl, retainRedactionMs);
+			if (resolvedTargetId) {
+				const targetKey = bubbleKeyForPage(resolvedTargetId, resolvedTargetId, botId);
+				if (targetKey !== key) {
+					clearProtectionTimer(targetKey);
+					untrackBotBubbleKey(botId, targetKey);
+					bubble.onDidNavigate(targetKey, newUrl, retainRedactionMs);
+				}
+			}
+			return result;
+		},
+		clearBotProtection(botId: string): void {
+			const cleanBot = botId.trim();
+			if (!cleanBot) return;
+			const keys = protectedKeysByBot.get(cleanBot);
+			if (!keys) return;
+			protectedKeysByBot.delete(cleanBot);
+			for (const key of keys) {
+				clearProtectionTimer(key);
+				bubble.clearPage(key);
+			}
+		},
 		async getPageOrigin(pageId: number | string, botId?: string): Promise<string | null> {
 			const resolved = await resolvePageTarget(pageId, botId);
 			return resolved ? resolved.origin : null;
@@ -576,11 +728,14 @@ export function createRemoteCdpSecretInjector(options?: CdpSecretInjectorOptions
 					return { ok: false, error: `Invalid browser page reference "${String(params.pageId)}".` };
 				}
 				const bubbleKey = bubbleKeyForPage(params.pageId, params.resolvedTargetId, params.botId);
+				const wasAlreadyProtected = bubble.isProtected(bubbleKey);
 				bubble.enter(bubbleKey, {
 					keyName: params.keyName,
 					origin: expectedOrigin,
 					secretValues: [params.value],
 				});
+				trackBotBubbleKey(params.botId, bubbleKey);
+				let succeeded = false;
 				try {
 					const script = buildZeroPlaintextFillScript(params.selector, params.value, expectedOrigin);
 					const res = await runContainerHelper(
@@ -598,6 +753,7 @@ export function createRemoteCdpSecretInjector(options?: CdpSecretInjectorOptions
 						httpTimeoutMs + wsTimeoutMs + 3_000,
 					);
 					if (res.ok === true) {
+						succeeded = true;
 						return { ok: true };
 					}
 					if (res.code === "cdp_unreachable") {
@@ -616,7 +772,15 @@ export function createRemoteCdpSecretInjector(options?: CdpSecretInjectorOptions
 						error: err instanceof Error ? err.message : "Browser secret injection failed inside bot container.",
 					};
 				} finally {
-					bubble.onDidNavigate(bubbleKey, expectedOrigin, retainRedactionMs);
+					// Keep active protection alive after a successful fill until navigation/teardown
+					// (bounded by the fail-safe protectionTtlMs timer); release immediately on failed first fill.
+					if (succeeded) {
+						armProtectionTimer(bubbleKey, params.botId);
+					} else if (!wasAlreadyProtected) {
+						clearProtectionTimer(bubbleKey);
+						bubble.clearPage(bubbleKey);
+						untrackBotBubbleKey(params.botId, bubbleKey);
+					}
 				}
 			}
 
@@ -630,8 +794,9 @@ export function createRemoteCdpSecretInjector(options?: CdpSecretInjectorOptions
 						: `Browser page ${params.pageId} not found in desktop Chromium (${pages.length} open page(s)).`,
 				};
 			}
+			const expectedOrigin = normalizeVaultOrigin(params.origin);
 			const liveOrigin = normalizeVaultOrigin(target.url);
-			if (!liveOrigin || !originMatchesAllowedOrigins(target.url, [params.origin])) {
+			if (!expectedOrigin || !liveOrigin || liveOrigin !== expectedOrigin) {
 				return {
 					ok: false,
 					error: "Live page origin changed or does not match the verified allowed origin.",
@@ -645,21 +810,38 @@ export function createRemoteCdpSecretInjector(options?: CdpSecretInjectorOptions
 			}
 
 			const bubbleKey = bubbleKeyForPage(params.pageId, target.id, params.botId);
+			const wasAlreadyProtected = bubble.isProtected(bubbleKey);
 			bubble.enter(bubbleKey, {
 				keyName: params.keyName,
 				origin: liveOrigin,
 				secretValues: [params.value],
 			});
+			trackBotBubbleKey(params.botId, bubbleKey);
+			let succeeded = false;
 			try {
 				const script = buildZeroPlaintextFillScript(params.selector, params.value, liveOrigin);
-				return await evalOverCdp(target.webSocketDebuggerUrl, script);
+				const outcome = await evalOverCdp(target.webSocketDebuggerUrl, script);
+				succeeded = outcome.ok;
+				return outcome;
 			} finally {
-				// Release active CDP-blocking mode after injection while retaining dynamic secret redaction
-				// across the bounded retention window so trailing logs/frames remain scrubbed.
-				bubble.onDidNavigate(bubbleKey, target.url, retainRedactionMs);
+				// Keep active protection alive after a successful fill until navigation/teardown
+				// (callers inspect `isProtected`/`isBlockedCdpMethod` and call `onDidNavigate` once navigation finishes,
+				// with a fail-safe `protectionTtlMs` timer so global dynamicSecrets never leak permanently).
+				if (succeeded) {
+					armProtectionTimer(bubbleKey, params.botId);
+				} else if (!wasAlreadyProtected) {
+					clearProtectionTimer(bubbleKey);
+					bubble.clearPage(bubbleKey);
+					untrackBotBubbleKey(params.botId, bubbleKey);
+				}
 			}
 		},
 		dispose(): void {
+			for (const timer of protectionTimers.values()) {
+				clearTimeout(timer);
+			}
+			protectionTimers.clear();
+			protectedKeysByBot.clear();
 			bubble.dispose();
 		},
 	};

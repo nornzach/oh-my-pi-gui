@@ -5,6 +5,7 @@
  * and resilient long polling.
  */
 
+import { createHash } from "node:crypto";
 import type {
 	ChannelActionKind,
 	ChannelActionOutcome,
@@ -13,10 +14,12 @@ import type {
 	ChannelTestResult,
 	FetchLike,
 	InboundChannelAction,
+	InboundChannelAttachment,
 	InboundChannelMessage,
 	MessagingChannelAdapter,
 	OutboundApprovalPayload,
 	OutboundBriefingPayload,
+	OutboundHumanRequestPayload,
 	TelegramChannelConfig,
 } from "./types";
 
@@ -35,7 +38,19 @@ const DEFAULT_STOP_DRAIN_TIMEOUT_MS = 2_000;
 const TELEGRAM_MAX_TEXT_CHARS = 3_900;
 const TELEGRAM_MAX_CALLBACK_BYTES = 64;
 const TELEGRAM_MAX_CALLBACK_ACK_CHARS = 190;
+const TELEGRAM_CLOUD_GETFILE_HARD_MAX_BYTES = 20 * 1024 * 1024;
+const DEFAULT_MAX_INBOUND_MEDIA_BYTES = 10 * 1024 * 1024;
+const MAX_HUMAN_REQUEST_SHORT_KEYS = 500;
 const VOICE_PLACEHOLDER_TEXT = "[Voice message received via Telegram]";
+const MEDIA_PLACEHOLDER_TEXT = "[Media attachment received via Telegram]";
+
+export const TELEGRAM_BOT_COMMANDS: ReadonlyArray<{ command: string; description: string }> = [
+	{ command: "status", description: "Show bot host status and active runs" },
+	{ command: "bots", description: "List available bots" },
+	{ command: "stop", description: "Stop the active run" },
+	{ command: "new", description: "Start a fresh conversation session" },
+	{ command: "help", description: "Show available commands" },
+];
 
 interface TelegramInlineKeyboardButton {
 	text: string;
@@ -67,12 +82,37 @@ interface TelegramChat {
 	id: number;
 }
 
+interface TelegramPhotoSize {
+	file_id: string;
+	file_size?: number;
+	width?: number;
+	height?: number;
+}
+
+interface TelegramDocument {
+	file_id: string;
+	file_name?: string;
+	mime_type?: string;
+	file_size?: number;
+}
+
 interface TelegramVoice {
 	file_id: string;
+	mime_type?: string;
+	file_size?: number;
 }
 
 interface TelegramAudio {
 	file_id: string;
+	file_name?: string;
+	mime_type?: string;
+	file_size?: number;
+}
+
+interface TelegramFileInfo {
+	file_id: string;
+	file_size?: number;
+	file_path?: string;
 }
 
 interface TelegramMessage {
@@ -82,6 +122,8 @@ interface TelegramMessage {
 	from?: TelegramUser;
 	text?: string;
 	caption?: string;
+	photo?: TelegramPhotoSize[];
+	document?: TelegramDocument;
 	voice?: TelegramVoice;
 	audio?: TelegramAudio;
 }
@@ -113,6 +155,7 @@ export interface TelegramAdapterOptions {
 	stopDrainTimeoutMs?: number;
 	initialOffset?: number;
 	onOffsetChange?: (offset: number) => void | Promise<void>;
+	maxMediaBytes?: number;
 	sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
@@ -120,9 +163,105 @@ function escapeHtml(text: string): string {
 	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+function sliceSafeCodeUnits(text: string, maxLen: number): string {
+	if (maxLen <= 0) return "";
+	if (text.length <= maxLen) return text;
+	let end = maxLen;
+	// Avoid splitting a UTF-16 surrogate pair.
+	const lastCode = text.charCodeAt(end - 1);
+	if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+		end -= 1;
+	}
+	return text.slice(0, Math.max(0, end));
+}
+
 function truncateText(text: string, maxChars: number): string {
 	if (text.length <= maxChars) return text;
-	return `${text.slice(0, Math.max(0, maxChars - 1))}…`;
+	if (maxChars <= 1) return sliceSafeCodeUnits(text, maxChars);
+	return `${sliceSafeCodeUnits(text, maxChars - 1)}…`;
+}
+
+/**
+ * Truncate plain text BEFORE HTML escaping so the escaped output never exceeds
+ * `maxEscapedChars` and never splits an HTML tag or `&amp;`/`&lt;`/`&gt;` entity.
+ */
+function truncatePlainForHtml(plain: string, maxEscapedChars: number): string {
+	if (maxEscapedChars <= 0) return "";
+	const fullEscaped = escapeHtml(plain);
+	if (fullEscaped.length <= maxEscapedChars) return fullEscaped;
+	if (maxEscapedChars === 1) return "…";
+	let lo = 0;
+	let hi = plain.length;
+	while (lo < hi) {
+		const mid = Math.ceil((lo + hi) / 2);
+		const candidate = escapeHtml(truncateText(plain, mid));
+		if (candidate.length <= maxEscapedChars) {
+			lo = mid;
+		} else {
+			hi = mid - 1;
+		}
+	}
+	return escapeHtml(truncateText(plain, lo));
+}
+
+/**
+ * Split long plain text into Telegram-safe chunks (`<= maxChars`), preferring
+ * paragraph (`\n\n`), line (`\n`), and word boundaries over mid-word cuts.
+ */
+export function chunkTelegramText(text: string, maxChars = TELEGRAM_MAX_TEXT_CHARS): string[] {
+	const limit = Math.max(1, Math.floor(maxChars));
+	if (text.length <= limit) return [text];
+	const chunks: string[] = [];
+	let remaining = text;
+	const minBreak = Math.max(1, Math.floor(limit * 0.5));
+	while (remaining.length > limit) {
+		const window = sliceSafeCodeUnits(remaining, limit);
+		let splitIdx = -1;
+		const paraIdx = window.lastIndexOf("\n\n");
+		if (paraIdx >= minBreak) {
+			splitIdx = paraIdx + 2;
+		} else {
+			const nlIdx = window.lastIndexOf("\n");
+			if (nlIdx >= minBreak) {
+				splitIdx = nlIdx + 1;
+			} else {
+				let wsIdx = -1;
+				for (let i = window.length - 1; i >= minBreak; i -= 1) {
+					const ch = window[i]!;
+					if (ch === " " || ch === "\t") {
+						wsIdx = i + 1;
+						break;
+					}
+				}
+				splitIdx = wsIdx >= minBreak ? wsIdx : window.length;
+			}
+		}
+		if (splitIdx <= 0) splitIdx = window.length;
+		const piece = remaining.slice(0, splitIdx).trimEnd();
+		if (piece.length > 0) {
+			chunks.push(piece);
+		}
+		remaining = remaining.slice(splitIdx).replace(/^[ \t]+/, "");
+		if (remaining.startsWith("\n")) {
+			remaining = remaining.replace(/^\n+/, "");
+		}
+	}
+	if (remaining.length > 0) {
+		chunks.push(remaining);
+	}
+	return chunks.length > 0 ? chunks : [truncateText(text, limit)];
+}
+
+function isTelegramHtmlParseError(res: TelegramCallResult<unknown>): boolean {
+	if (res.statusCode !== 400 && res.errorCode !== 400) return false;
+	const desc = (res.error ?? "").toLowerCase();
+	return (
+		desc.includes("can't parse entities") ||
+		desc.includes("parse entities") ||
+		desc.includes("unsupported start tag") ||
+		desc.includes("unexpected end tag") ||
+		desc.includes("unclosed")
+	);
 }
 
 function fitCallbackData(prefix: string, targetId: string): string {
@@ -136,7 +275,32 @@ function fitCallbackData(prefix: string, targetId: string): string {
 	return `${prefix}${id}`;
 }
 
+export function formatHumanRequestCallbackData(shortKey: string, act: "ack" | "done" | "dismiss"): string {
+	return fitCallbackData(`hr:${shortKey}:`, act);
+}
+
+export function isSafeTelegramFilePath(filePath: string): boolean {
+	const trimmed = filePath.trim();
+	if (!trimmed || trimmed.length > 512) return false;
+	if (trimmed.startsWith("/") || trimmed.includes("\\") || trimmed.includes("\0") || /[\r\n]/.test(trimmed)) {
+		return false;
+	}
+	if (trimmed.includes("://") || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+		return false;
+	}
+	const segments = trimmed.split("/");
+	return segments.every(seg => seg.length > 0 && seg !== "." && seg !== "..");
+}
+
 export function parseTelegramCallbackData(data: string): { action: ChannelActionKind; targetId: string } | null {
+	const hrMatch = /^hr:([A-Za-z0-9_-]{1,40}):(ack|done|dismiss)$/.exec(data.trim());
+	if (hrMatch) {
+		const shortKey = hrMatch[1]!;
+		const verb = hrMatch[2]!;
+		const action: ChannelActionKind =
+			verb === "done" ? "human_request_done" : verb === "dismiss" ? "human_request_dismiss" : "human_request_ack";
+		return { action, targetId: shortKey };
+	}
 	const prefixes: ReadonlyArray<{ prefix: string; action: ChannelActionKind }> = [
 		{ prefix: "bf:up:", action: "briefing_up" },
 		{ prefix: "bf:down:", action: "briefing_down" },
@@ -167,44 +331,122 @@ function callbackSuccessLabel(action: ChannelActionKind): string {
 			return "✅ 已批准";
 		case "reject":
 			return "❌ 已拒绝";
+		case "human_request_ack":
+			return "👀 已确认收到";
+		case "human_request_done":
+			return "✅ 已标记完成";
+		case "human_request_dismiss":
+			return "✖️ 已忽略";
 	}
+}
+
+function formatBriefingPlainText(payload: OutboundBriefingPayload): string {
+	const badge =
+		payload.tier === "urgent" ? "🚨 [URGENT]" : payload.tier === "proactive" ? "✨ [PROACTIVE]" : "📋 [DIGEST]";
+	const lines: string[] = [`${badge} ${payload.title}`, `From ${payload.botName}`, "", payload.summary];
+	const trimmedBody = payload.bodyMd.trim();
+	if (trimmedBody && trimmedBody !== payload.summary.trim()) {
+		lines.push("", trimmedBody);
+	}
+	if (payload.speculativeBranch) {
+		lines.push("", `🌿 Branch: ${payload.speculativeBranch}`);
+	}
+	if (payload.url) {
+		lines.push(`🔗 ${payload.url}`);
+	}
+	return truncateText(lines.join("\n"), TELEGRAM_MAX_TEXT_CHARS);
 }
 
 function formatBriefingHtml(payload: OutboundBriefingPayload): string {
 	const badge =
 		payload.tier === "urgent" ? "🚨 [URGENT]" : payload.tier === "proactive" ? "✨ [PROACTIVE]" : "📋 [DIGEST]";
-	const lines: string[] = [
-		`<b>${badge} ${escapeHtml(payload.title)}</b>`,
-		`<i>From ${escapeHtml(payload.botName)}</i>`,
-		"",
-		escapeHtml(payload.summary),
-	];
-	const trimmedBody = payload.bodyMd.trim();
-	if (trimmedBody && trimmedBody !== payload.summary.trim()) {
-		lines.push("", escapeHtml(trimmedBody));
-	}
+	const headerTitle = `<b>${badge} ${truncatePlainForHtml(payload.title, 250)}</b>`;
+	const headerBot = `<i>From ${truncatePlainForHtml(payload.botName, 120)}</i>`;
+	const footerLines: string[] = [];
 	if (payload.speculativeBranch) {
-		lines.push("", `🌿 Branch: <code>${escapeHtml(payload.speculativeBranch)}</code>`);
+		footerLines.push("", `🌿 Branch: <code>${truncatePlainForHtml(payload.speculativeBranch, 200)}</code>`);
 	}
 	if (payload.url) {
-		lines.push(`🔗 ${escapeHtml(payload.url)}`);
+		footerLines.push(`🔗 ${truncatePlainForHtml(payload.url, 400)}`);
+	}
+	const footerText = footerLines.join("\n");
+	const prefixText = `${headerTitle}\n${headerBot}\n\n`;
+	const footerOverhead = footerText ? footerText.length + 1 : 0;
+	const available = Math.max(0, TELEGRAM_MAX_TEXT_CHARS - prefixText.length - footerOverhead);
+
+	const trimmedBody = payload.bodyMd.trim();
+	const hasDistinctBody = Boolean(trimmedBody && trimmedBody !== payload.summary.trim());
+	let contentPart = "";
+	if (!hasDistinctBody) {
+		contentPart = truncatePlainForHtml(payload.summary, available);
+	} else {
+		const summaryBudget = Math.min(available, Math.max(200, Math.floor(available * 0.4)));
+		const summaryHtml = truncatePlainForHtml(payload.summary, summaryBudget);
+		const bodyBudget = available - summaryHtml.length - 2; // "\n\n"
+		if (bodyBudget > 20) {
+			const bodyHtml = truncatePlainForHtml(trimmedBody, bodyBudget);
+			contentPart = `${summaryHtml}\n\n${bodyHtml}`;
+		} else {
+			contentPart = truncatePlainForHtml(payload.summary, available);
+		}
+	}
+	return footerText ? `${prefixText}${contentPart}\n${footerText}` : `${prefixText}${contentPart}`;
+}
+
+function formatApprovalPlainText(payload: OutboundApprovalPayload): string {
+	const taintTag = payload.tainted ? " ⚠️ [TAINTED SOURCE]" : "";
+	const lines: string[] = [
+		`🔐 Approval Needed${taintTag}`,
+		payload.title,
+		`Bot: ${payload.botName} · Risk: ${payload.riskCategory}`,
+		"",
+		payload.actionSummary,
+	];
+	if (payload.speculativeBranch) {
+		lines.push("", `🌿 Branch: ${payload.speculativeBranch}`);
 	}
 	return truncateText(lines.join("\n"), TELEGRAM_MAX_TEXT_CHARS);
 }
 
 function formatApprovalHtml(payload: OutboundApprovalPayload): string {
 	const taintTag = payload.tainted ? " ⚠️ [TAINTED SOURCE]" : "";
-	const lines: string[] = [
+	const headerLines = [
 		`<b>🔐 Approval Needed${taintTag}</b>`,
-		`<b>${escapeHtml(payload.title)}</b>`,
-		`<i>Bot: ${escapeHtml(payload.botName)} · Risk: ${escapeHtml(payload.riskCategory)}</i>`,
-		"",
-		escapeHtml(payload.actionSummary),
+		`<b>${truncatePlainForHtml(payload.title, 250)}</b>`,
+		`<i>Bot: ${truncatePlainForHtml(payload.botName, 120)} · Risk: ${truncatePlainForHtml(payload.riskCategory, 80)}</i>`,
 	];
-	if (payload.speculativeBranch) {
-		lines.push("", `🌿 Branch: <code>${escapeHtml(payload.speculativeBranch)}</code>`);
+	const footerText = payload.speculativeBranch
+		? `\n\n🌿 Branch: <code>${truncatePlainForHtml(payload.speculativeBranch, 200)}</code>`
+		: "";
+	const prefixText = `${headerLines.join("\n")}\n\n`;
+	const available = Math.max(0, TELEGRAM_MAX_TEXT_CHARS - prefixText.length - footerText.length);
+	const summaryHtml = truncatePlainForHtml(payload.actionSummary, available);
+	return `${prefixText}${summaryHtml}${footerText}`;
+}
+
+function formatHumanRequestPlainText(payload: OutboundHumanRequestPayload): string {
+	const lines: string[] = [
+		`🙋 Needs Your Input · ${payload.title}`,
+		`Bot: ${payload.botName}${payload.kind ? ` · ${payload.kind}` : ""}`,
+		"",
+		payload.prompt,
+	];
+	if (payload.url) {
+		lines.push("", `🔗 ${payload.url}`);
 	}
 	return truncateText(lines.join("\n"), TELEGRAM_MAX_TEXT_CHARS);
+}
+
+function formatHumanRequestHtml(payload: OutboundHumanRequestPayload): string {
+	const headerLines = [
+		`<b>🙋 Needs Your Input · ${truncatePlainForHtml(payload.title, 250)}</b>`,
+		`<i>Bot: ${truncatePlainForHtml(payload.botName, 120)}${payload.kind ? ` · ${truncatePlainForHtml(payload.kind, 60)}` : ""}</i>`,
+	];
+	const footerText = payload.url ? `\n\n🔗 ${truncatePlainForHtml(payload.url, 400)}` : "";
+	const prefixText = `${headerLines.join("\n")}\n\n`;
+	const available = Math.max(0, TELEGRAM_MAX_TEXT_CHARS - prefixText.length - footerText.length);
+	const bodyHtml = truncatePlainForHtml(payload.prompt, available);
+	return `${prefixText}${bodyHtml}${footerText}`;
 }
 
 function defaultAbortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -276,6 +518,7 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 	#actionTimeoutMs: number;
 	#maxConcurrentMessages: number;
 	#stopDrainTimeoutMs: number;
+	#maxMediaBytes: number;
 	#onOffsetChange?: (offset: number) => void | Promise<void>;
 	#sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
 
@@ -288,6 +531,8 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 	#chatQueues = new Map<string, Promise<void>>();
 	#activeMessageTasks = 0;
 	#messageSlotWaiters: Array<() => void> = [];
+	#humanRequestIdsByShortKey = new Map<string, string>();
+	#commandsRegistered = false;
 	#lastError?: string;
 
 	constructor(config: TelegramChannelConfig, options: TelegramAdapterOptions = {}) {
@@ -343,6 +588,13 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 			options.stopDrainTimeoutMs >= 0
 				? Math.floor(options.stopDrainTimeoutMs)
 				: DEFAULT_STOP_DRAIN_TIMEOUT_MS;
+		const requestedMaxMedia =
+			typeof options.maxMediaBytes === "number" &&
+			Number.isFinite(options.maxMediaBytes) &&
+			options.maxMediaBytes > 0
+				? Math.floor(options.maxMediaBytes)
+				: DEFAULT_MAX_INBOUND_MEDIA_BYTES;
+		this.#maxMediaBytes = Math.min(TELEGRAM_CLOUD_GETFILE_HARD_MAX_BYTES, requestedMaxMedia);
 		if (
 			typeof options.initialOffset === "number" &&
 			Number.isFinite(options.initialOffset) &&
@@ -373,7 +625,34 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 			this.#stopAbort = new AbortController();
 		}
 		this.#pollAbort = new AbortController();
+		if (!this.#commandsRegistered && this.#botToken) {
+			this.#commandsRegistered = true;
+			void this.#registerBotCommands(this.#stopAbort.signal);
+		}
 		this.#pollLoopPromise = this.#pollLoop(this.#pollAbort.signal);
+	}
+
+	async #registerBotCommands(signal: AbortSignal): Promise<void> {
+		try {
+			await this.#callApi("setMyCommands", { commands: TELEGRAM_BOT_COMMANDS }, SEND_TIMEOUT_MS, signal);
+		} catch {
+			// Fail-open: command registration is cosmetic and must never disrupt polling.
+		}
+	}
+
+	#registerHumanRequestShortKey(requestId: string): string {
+		const shortKey = createHash("sha256").update(requestId).digest("base64url").slice(0, 10);
+		if (this.#humanRequestIdsByShortKey.has(shortKey)) {
+			// Refresh LRU position.
+			this.#humanRequestIdsByShortKey.delete(shortKey);
+		}
+		this.#humanRequestIdsByShortKey.set(shortKey, requestId);
+		while (this.#humanRequestIdsByShortKey.size > MAX_HUMAN_REQUEST_SHORT_KEYS) {
+			const oldest = this.#humanRequestIdsByShortKey.keys().next().value;
+			if (!oldest) break;
+			this.#humanRequestIdsByShortKey.delete(oldest);
+		}
+		return shortKey;
 	}
 
 	async stop(): Promise<void> {
@@ -401,8 +680,9 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 		}
 	}
 
-	async sendBriefing(payload: OutboundBriefingPayload): Promise<ChannelSendResult> {
+	async sendBriefing(payload: OutboundBriefingPayload, signal?: AbortSignal): Promise<ChannelSendResult> {
 		const html = formatBriefingHtml(payload);
+		const plainFallback = formatBriefingPlainText(payload);
 		const replyMarkup: TelegramInlineKeyboardMarkup = {
 			inline_keyboard: [
 				[
@@ -411,11 +691,16 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 				],
 			],
 		};
-		return this.#broadcastMessage(html, "HTML", replyMarkup);
+		return this.#broadcastMessage(html, "HTML", replyMarkup, plainFallback, signal);
 	}
 
-	async sendApproval(payload: OutboundApprovalPayload, chatId?: string): Promise<ChannelSendResult> {
+	async sendApproval(
+		payload: OutboundApprovalPayload,
+		chatId?: string,
+		signal?: AbortSignal,
+	): Promise<ChannelSendResult> {
 		const html = formatApprovalHtml(payload);
+		const plainFallback = formatApprovalPlainText(payload);
 		const replyMarkup: TelegramInlineKeyboardMarkup = {
 			inline_keyboard: [
 				[
@@ -432,15 +717,49 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 					channelId: this.id,
 					kind: this.kind,
 					error: "Target chatId is not in allowedChatIds",
+					statusCode: 403,
 				};
 			}
-			return this.#sendSingleMessage(normalized, html, "HTML", replyMarkup);
+			return this.#sendSingleMessage(normalized, html, "HTML", replyMarkup, plainFallback, signal);
 		}
-		return this.#broadcastMessage(html, "HTML", replyMarkup);
+		return this.#broadcastMessage(html, "HTML", replyMarkup, plainFallback, signal);
 	}
 
-	async sendText(text: string, chatId?: string): Promise<ChannelSendResult> {
-		const safeText = truncateText(text, TELEGRAM_MAX_TEXT_CHARS);
+	async sendHumanRequest(
+		payload: OutboundHumanRequestPayload,
+		chatId?: string,
+		signal?: AbortSignal,
+	): Promise<ChannelSendResult> {
+		const html = formatHumanRequestHtml(payload);
+		const plainFallback = formatHumanRequestPlainText(payload);
+		const shortKey = this.#registerHumanRequestShortKey(payload.requestId);
+		const replyMarkup: TelegramInlineKeyboardMarkup = {
+			inline_keyboard: [
+				[
+					{ text: "✅ 已完成", callback_data: formatHumanRequestCallbackData(shortKey, "done") },
+					{ text: "👀 已收到", callback_data: formatHumanRequestCallbackData(shortKey, "ack") },
+					{ text: "✖️ 忽略", callback_data: formatHumanRequestCallbackData(shortKey, "dismiss") },
+				],
+			],
+		};
+		const normalized = chatId?.trim();
+		if (normalized) {
+			if (!this.#allowedChatIds.has(normalized)) {
+				return {
+					ok: false,
+					channelId: this.id,
+					kind: this.kind,
+					error: "Target chatId is not in allowedChatIds",
+					statusCode: 403,
+				};
+			}
+			return this.#sendSingleMessage(normalized, html, "HTML", replyMarkup, plainFallback, signal);
+		}
+		return this.#broadcastMessage(html, "HTML", replyMarkup, plainFallback, signal);
+	}
+
+	async sendText(text: string, chatId?: string, signal?: AbortSignal): Promise<ChannelSendResult> {
+		const chunks = chunkTelegramText(text, TELEGRAM_MAX_TEXT_CHARS);
 		if (chatId !== undefined) {
 			const normalized = chatId.trim();
 			if (!this.#allowedChatIds.has(normalized)) {
@@ -449,11 +768,77 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 					channelId: this.id,
 					kind: this.kind,
 					error: "Target chatId is not in allowedChatIds",
+					statusCode: 403,
 				};
 			}
-			return this.#sendSingleMessage(normalized, safeText);
+			return this.#sendChunkedToChat(normalized, chunks, signal);
 		}
-		return this.#broadcastMessage(safeText);
+		if (this.#allowedChatIds.size === 0) {
+			return {
+				ok: false,
+				channelId: this.id,
+				kind: this.kind,
+				error: "No allowedChatIds configured",
+				statusCode: 400,
+			};
+		}
+		const errors: string[] = [];
+		let lastStatusCode: number | undefined;
+		for (const targetChatId of this.#allowedChatIds) {
+			if (signal?.aborted || this.#stopAbort.signal.aborted) {
+				errors.push(`chat ${targetChatId}: delivery aborted`);
+				break;
+			}
+			const res = await this.#sendChunkedToChat(targetChatId, chunks, signal);
+			if (res.statusCode !== undefined) lastStatusCode = res.statusCode;
+			if (!res.ok) {
+				errors.push(`chat ${targetChatId}: ${res.error ?? "send failed"}`);
+			}
+		}
+		if (errors.length > 0) {
+			const combined = errors.join("; ");
+			this.#lastError = combined;
+			return {
+				ok: false,
+				channelId: this.id,
+				kind: this.kind,
+				error: combined,
+				...(lastStatusCode !== undefined ? { statusCode: lastStatusCode } : {}),
+			};
+		}
+		return {
+			ok: true,
+			channelId: this.id,
+			kind: this.kind,
+			...(lastStatusCode !== undefined ? { statusCode: lastStatusCode } : {}),
+		};
+	}
+
+	async #sendChunkedToChat(
+		chatId: string,
+		chunks: readonly string[],
+		signal?: AbortSignal,
+	): Promise<ChannelSendResult> {
+		let lastStatusCode: number | undefined;
+		for (const chunk of chunks) {
+			if (signal?.aborted || this.#stopAbort.signal.aborted) {
+				return {
+					ok: false,
+					channelId: this.id,
+					kind: this.kind,
+					error: "Telegram send aborted",
+				};
+			}
+			const res = await this.#sendSingleMessage(chatId, chunk, undefined, undefined, undefined, signal);
+			if (res.statusCode !== undefined) lastStatusCode = res.statusCode;
+			if (!res.ok) return res;
+		}
+		return {
+			ok: true,
+			channelId: this.id,
+			kind: this.kind,
+			...(lastStatusCode !== undefined ? { statusCode: lastStatusCode } : {}),
+		};
 	}
 
 	async testConnection(): Promise<ChannelTestResult> {
@@ -462,13 +847,32 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 			return { ok: false, message: "Telegram botToken is empty", latencyMs: 0 };
 		}
 		const res = await this.#callApi<TelegramUser>("getMe", undefined, SEND_TIMEOUT_MS);
-		const latencyMs = Date.now() - startedAt;
 		if (!res.ok || !res.result) {
-			return { ok: false, message: res.error ?? "Telegram getMe failed", latencyMs };
+			return { ok: false, message: res.error ?? "Telegram getMe failed", latencyMs: Date.now() - startedAt };
 		}
 		const handle = res.result.username ? `@${res.result.username}` : String(res.result.id);
 		const displayName = res.result.first_name ? ` (${res.result.first_name})` : "";
-		return { ok: true, message: `Connected as ${handle}${displayName}`, latencyMs };
+		if (this.#allowedChatIds.size === 0) {
+			return {
+				ok: true,
+				message: `Connected as ${handle}${displayName} (no allowedChatIds configured; delivery not tested)`,
+				latencyMs: Date.now() - startedAt,
+			};
+		}
+		const deliveryRes = await this.#broadcastMessage(`OMP Chief of Staff connection test (${handle}).`);
+		const latencyMs = Date.now() - startedAt;
+		if (!deliveryRes.ok) {
+			return {
+				ok: false,
+				message: `Authenticated as ${handle}${displayName}, but test message delivery failed: ${deliveryRes.error ?? "sendMessage failed"}`,
+				latencyMs,
+			};
+		}
+		return {
+			ok: true,
+			message: `Connected as ${handle}${displayName} · Test message delivered to ${this.#allowedChatIds.size} chat(s)`,
+			latencyMs,
+		};
 	}
 
 	/**
@@ -599,8 +1003,28 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 		const rawText = (message.text ?? message.caption ?? "").trim();
 		const mediaFileId = message.voice?.file_id ?? message.audio?.file_id;
 		const voiceUrl = mediaFileId ? `telegram-file:${mediaFileId}` : undefined;
-		if (!rawText && !voiceUrl) return;
-		const text = rawText || VOICE_PLACEHOLDER_TEXT;
+		const mediaCandidate = this.#extractInboundMediaCandidate(message);
+		if (!rawText && !voiceUrl && !mediaCandidate) return;
+
+		let attachments: InboundChannelAttachment[] | undefined;
+		if (mediaCandidate) {
+			if (mediaCandidate.declaredSize !== undefined && mediaCandidate.declaredSize > this.#maxMediaBytes) {
+				const sizeMb = (mediaCandidate.declaredSize / (1024 * 1024)).toFixed(1);
+				const maxMb = (this.#maxMediaBytes / (1024 * 1024)).toFixed(1);
+				await this.#sendSingleMessage(
+					chatId,
+					`⚠️ Attachment "${mediaCandidate.name}" is too large (${sizeMb} MiB; max ${maxMb} MiB). Please send a smaller file.`,
+				);
+				if (!rawText && !voiceUrl) return;
+			} else {
+				const downloaded = await this.#downloadTelegramMedia(mediaCandidate, chatId);
+				if (downloaded) {
+					attachments = [downloaded];
+				}
+			}
+		}
+
+		const text = rawText || (voiceUrl ? VOICE_PLACEHOLDER_TEXT : MEDIA_PLACEHOLDER_TEXT);
 
 		const inbound: InboundChannelMessage = {
 			channelId: this.id,
@@ -610,6 +1034,7 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 			chatId,
 			text,
 			...(voiceUrl ? { voiceUrl } : {}),
+			...(attachments && attachments.length > 0 ? { attachments } : {}),
 			receivedAt:
 				typeof message.date === "number" ? new Date(message.date * 1000).toISOString() : new Date().toISOString(),
 		};
@@ -618,6 +1043,160 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 			await this.#callbacks.onMessage?.(inbound);
 		} catch (err) {
 			this.#lastError = this.#sanitizeError(err);
+		}
+	}
+
+	#extractInboundMediaCandidate(message: TelegramMessage): {
+		fileId: string;
+		kind: "image" | "file" | "audio";
+		name: string;
+		mimeType: string;
+		declaredSize?: number;
+	} | null {
+		if (Array.isArray(message.photo) && message.photo.length > 0) {
+			// Pick the highest-resolution photo within the configured size cap (falling back to largest so oversize notice fires).
+			const sorted = [...message.photo].sort((a, b) => (b.file_size ?? 0) - (a.file_size ?? 0));
+			const chosen = sorted.find(p => p.file_size === undefined || p.file_size <= this.#maxMediaBytes) ?? sorted[0]!;
+			return {
+				fileId: chosen.file_id,
+				kind: "image",
+				name: `telegram-photo-${message.message_id}.jpg`,
+				mimeType: "image/jpeg",
+				...(typeof chosen.file_size === "number" ? { declaredSize: chosen.file_size } : {}),
+			};
+		}
+		if (message.document?.file_id) {
+			const mime = message.document.mime_type?.trim() || "application/octet-stream";
+			const name = message.document.file_name?.trim() || `telegram-file-${message.message_id}`;
+			return {
+				fileId: message.document.file_id,
+				kind: mime.startsWith("image/") ? "image" : mime.startsWith("audio/") ? "audio" : "file",
+				name,
+				mimeType: mime,
+				...(typeof message.document.file_size === "number" ? { declaredSize: message.document.file_size } : {}),
+			};
+		}
+		if (message.voice?.file_id) {
+			return {
+				fileId: message.voice.file_id,
+				kind: "audio",
+				name: `telegram-voice-${message.message_id}.ogg`,
+				mimeType: message.voice.mime_type?.trim() || "audio/ogg",
+				...(typeof message.voice.file_size === "number" ? { declaredSize: message.voice.file_size } : {}),
+			};
+		}
+		if (message.audio?.file_id) {
+			return {
+				fileId: message.audio.file_id,
+				kind: "audio",
+				name: message.audio.file_name?.trim() || `telegram-audio-${message.message_id}.mp3`,
+				mimeType: message.audio.mime_type?.trim() || "audio/mpeg",
+				...(typeof message.audio.file_size === "number" ? { declaredSize: message.audio.file_size } : {}),
+			};
+		}
+		return null;
+	}
+
+	async #downloadTelegramMedia(
+		candidate: {
+			fileId: string;
+			kind: "image" | "file" | "audio";
+			name: string;
+			mimeType: string;
+			declaredSize?: number;
+		},
+		chatId: string,
+	): Promise<InboundChannelAttachment | null> {
+		if (!this.#botToken) return null;
+		const metaRes = await this.#callApi<TelegramFileInfo>("getFile", { file_id: candidate.fileId }, SEND_TIMEOUT_MS);
+		if (!metaRes.ok || !metaRes.result || typeof metaRes.result.file_path !== "string") {
+			return null;
+		}
+		const filePath = metaRes.result.file_path.trim();
+		if (!isSafeTelegramFilePath(filePath)) {
+			this.#lastError = "Rejected unsafe Telegram file_path from getFile";
+			return null;
+		}
+		if (typeof metaRes.result.file_size === "number" && metaRes.result.file_size > this.#maxMediaBytes) {
+			const sizeMb = (metaRes.result.file_size / (1024 * 1024)).toFixed(1);
+			const maxMb = (this.#maxMediaBytes / (1024 * 1024)).toFixed(1);
+			await this.#sendSingleMessage(
+				chatId,
+				`⚠️ Attachment "${candidate.name}" is too large (${sizeMb} MiB; max ${maxMb} MiB). Please send a smaller file.`,
+			);
+			return null;
+		}
+
+		const encodedPath = filePath
+			.split("/")
+			.map(seg => encodeURIComponent(seg))
+			.join("/");
+		const downloadUrl = `${this.#apiBaseUrl}/file/bot${this.#botToken}/${encodedPath}`;
+		const controller = new AbortController();
+		const timer = setTimeout(() => controller.abort(), SEND_TIMEOUT_MS);
+		timer.unref?.();
+		try {
+			const res = await this.#fetchImpl(downloadUrl, { method: "GET", signal: controller.signal });
+			if (!res.ok) return null;
+			const contentLength = Number(res.headers.get("content-length") ?? "");
+			if (Number.isFinite(contentLength) && contentLength > this.#maxMediaBytes) {
+				const sizeMb = (contentLength / (1024 * 1024)).toFixed(1);
+				const maxMb = (this.#maxMediaBytes / (1024 * 1024)).toFixed(1);
+				await this.#sendSingleMessage(
+					chatId,
+					`⚠️ Attachment "${candidate.name}" is too large (${sizeMb} MiB; max ${maxMb} MiB).`,
+				);
+				return null;
+			}
+			const chunks: Uint8Array[] = [];
+			let total = 0;
+			if (res.body) {
+				const reader = res.body.getReader();
+				try {
+					for (;;) {
+						const { done, value } = await reader.read();
+						if (done) break;
+						if (!value || value.byteLength === 0) continue;
+						total += value.byteLength;
+						if (total > this.#maxMediaBytes) {
+							await reader.cancel().catch(() => undefined);
+							const maxMb = (this.#maxMediaBytes / (1024 * 1024)).toFixed(1);
+							await this.#sendSingleMessage(
+								chatId,
+								`⚠️ Attachment "${candidate.name}" exceeded the ${maxMb} MiB download limit.`,
+							);
+							return null;
+						}
+						chunks.push(value);
+					}
+				} finally {
+					reader.releaseLock();
+				}
+			} else {
+				const raw = new Uint8Array(await res.arrayBuffer());
+				if (raw.byteLength > this.#maxMediaBytes) return null;
+				total = raw.byteLength;
+				chunks.push(raw);
+			}
+			const merged = new Uint8Array(total);
+			let offset = 0;
+			for (const chunk of chunks) {
+				merged.set(chunk, offset);
+				offset += chunk.byteLength;
+			}
+			return {
+				id: `tg-media-${candidate.fileId.slice(0, 24)}`,
+				kind: candidate.kind,
+				name: candidate.name,
+				mimeType: candidate.mimeType,
+				size: total,
+				data: Buffer.from(merged).toString("base64"),
+			};
+		} catch (err) {
+			this.#lastError = this.#sanitizeError(err);
+			return null;
+		} finally {
+			clearTimeout(timer);
 		}
 	}
 
@@ -653,21 +1232,34 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 			return;
 		}
 
+		const isHumanRequestAction =
+			parsed.action === "human_request_ack" ||
+			parsed.action === "human_request_done" ||
+			parsed.action === "human_request_dismiss";
+		const resolvedTargetId = isHumanRequestAction
+			? (this.#humanRequestIdsByShortKey.get(parsed.targetId) ?? parsed.targetId)
+			: parsed.targetId;
+
 		const inbound: InboundChannelAction = {
 			channelId: this.id,
 			kind: this.kind,
 			senderId: String(query.from?.id ?? chatId),
 			chatId,
 			action: parsed.action,
-			targetId: parsed.targetId,
+			targetId: resolvedTargetId,
 		};
 
 		let ackText = callbackSuccessLabel(parsed.action);
+		let outcomeOk = true;
 		if (this.#callbacks.onAction) {
 			try {
 				const outcome = await this.#runActionWithTimeout(this.#callbacks.onAction, inbound);
+				if (outcome && typeof outcome === "object" && outcome.ok === false) {
+					outcomeOk = false;
+				}
 				ackText = this.#formatActionOutcome(parsed.action, outcome);
 			} catch (err) {
+				outcomeOk = false;
 				const sanitized = this.#sanitizeError(err);
 				this.#lastError = sanitized;
 				ackText = truncateText(`❌ ${sanitized}`, TELEGRAM_MAX_CALLBACK_ACK_CHARS);
@@ -682,6 +1274,19 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 			},
 			SEND_TIMEOUT_MS,
 		);
+
+		// Disable inline keyboard buttons after resolving a human_request action so users don't double-submit.
+		if (isHumanRequestAction && outcomeOk && query.message?.message_id) {
+			await this.#callApi(
+				"editMessageReplyMarkup",
+				{
+					chat_id: chatId,
+					message_id: query.message.message_id,
+					reply_markup: { inline_keyboard: [] },
+				},
+				SEND_TIMEOUT_MS,
+			).catch(() => undefined);
+		}
 	}
 
 	#runActionWithTimeout(
@@ -822,6 +1427,8 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 		text: string,
 		parseMode?: "HTML",
 		replyMarkup?: TelegramInlineKeyboardMarkup,
+		plainFallbackText?: string,
+		signal?: AbortSignal,
 	): Promise<ChannelSendResult> {
 		if (this.#allowedChatIds.size === 0) {
 			return {
@@ -829,13 +1436,18 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 				channelId: this.id,
 				kind: this.kind,
 				error: "No allowedChatIds configured",
+				statusCode: 400,
 			};
 		}
 
 		const errors: string[] = [];
 		let lastStatusCode: number | undefined;
 		for (const chatId of this.#allowedChatIds) {
-			const res = await this.#sendSingleMessage(chatId, text, parseMode, replyMarkup);
+			if (signal?.aborted || this.#stopAbort.signal.aborted) {
+				errors.push(`chat ${chatId}: delivery aborted`);
+				break;
+			}
+			const res = await this.#sendSingleMessage(chatId, text, parseMode, replyMarkup, plainFallbackText, signal);
 			if (res.statusCode !== undefined) lastStatusCode = res.statusCode;
 			if (!res.ok) {
 				errors.push(`chat ${chatId}: ${res.error ?? "send failed"}`);
@@ -867,6 +1479,8 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 		text: string,
 		parseMode?: "HTML",
 		replyMarkup?: TelegramInlineKeyboardMarkup,
+		plainFallbackText?: string,
+		callerSignal?: AbortSignal,
 	): Promise<ChannelSendResult> {
 		const body: Record<string, unknown> = {
 			chat_id: chatId,
@@ -876,9 +1490,20 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 		if (parseMode) body.parse_mode = parseMode;
 		if (replyMarkup) body.reply_markup = replyMarkup;
 
-		const stopSignal = this.#stopAbort.signal;
+		const combinedSignal = callerSignal
+			? AbortSignal.any([this.#stopAbort.signal, callerSignal])
+			: this.#stopAbort.signal;
+		let fellBackToPlain = false;
 		for (let attempt = 0; attempt <= this.#maxRateLimitRetries; attempt += 1) {
-			const res = await this.#callApi<TelegramMessage>("sendMessage", body, SEND_TIMEOUT_MS, stopSignal);
+			if (combinedSignal.aborted) {
+				return {
+					ok: false,
+					channelId: this.id,
+					kind: this.kind,
+					error: "Telegram send aborted",
+				};
+			}
+			const res = await this.#callApi<TelegramMessage>("sendMessage", body, SEND_TIMEOUT_MS, combinedSignal);
 			if (res.ok) {
 				this.#lastError = undefined;
 				return {
@@ -889,20 +1514,34 @@ export class TelegramChannelAdapter implements MessagingChannelAdapter {
 				};
 			}
 
+			// Fallback cleanly to plain text if Telegram rejects HTML entities with HTTP 400.
+			if (
+				!fellBackToPlain &&
+				body.parse_mode === "HTML" &&
+				isTelegramHtmlParseError(res) &&
+				!combinedSignal.aborted
+			) {
+				fellBackToPlain = true;
+				delete body.parse_mode;
+				body.text = truncateText(plainFallbackText ?? text.replace(/<[^>]+>/g, ""), TELEGRAM_MAX_TEXT_CHARS);
+				attempt -= 1;
+				continue;
+			}
+
 			const isRateLimited = res.statusCode === 429 || res.errorCode === 429;
-			if (isRateLimited && attempt < this.#maxRateLimitRetries && !stopSignal.aborted) {
+			if (isRateLimited && attempt < this.#maxRateLimitRetries && !combinedSignal.aborted) {
 				const retryAfterSec =
 					typeof res.retryAfterSec === "number" && res.retryAfterSec > 0 ? res.retryAfterSec : 1;
 				if (retryAfterSec <= this.#maxOutboundRetryAfterSec) {
 					const waitMs = retryAfterSec * 1000 + this.#computeRateLimitJitterMs();
 					this.#lastError = res.error ?? `Telegram 429 Too Many Requests (retry after ${retryAfterSec}s)`;
-					await this.#sleepImpl(waitMs, stopSignal);
-					if (stopSignal.aborted) {
+					await this.#sleepImpl(waitMs, combinedSignal);
+					if (combinedSignal.aborted) {
 						return {
 							ok: false,
 							channelId: this.id,
 							kind: this.kind,
-							error: "Telegram adapter stopped during rate-limit backoff",
+							error: "Telegram delivery aborted during rate-limit backoff",
 							statusCode: 429,
 						};
 					}

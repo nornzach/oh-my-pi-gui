@@ -16,21 +16,28 @@ interface ActiveWatch {
 }
 
 export function globToRegex(pattern: string): RegExp | null {
-	const trimmed = pattern.trim().replaceAll("\\", "/").slice(0, 200);
+	const trimmed = pattern
+		.trim()
+		.replaceAll("\\", "/")
+		.replace(/^(?:\.\/|\/)+/, "")
+		.slice(0, 200);
 	if (!trimmed || trimmed === "*" || trimmed === "**/*") return null;
 	// Collapse consecutive globstars and cap to prevent exponential backtracking (ReDoS, P1-5).
 	const collapsed = trimmed.replace(/\*{2,}/g, "**").replace(/(?:\*\*\/)+/g, "**/");
 	let globstarCount = 0;
 	const escaped = collapsed
 		.replace(/[.+^${}()|[\]\\]/g, "\\$&")
-		.replace(/\*\*\//g, () => (++globstarCount <= 3 ? "___GLOBSTAR_DIR___" : "[^/\\\\]*[/\\\\]"))
-		.replace(/\*\*/g, () => (++globstarCount <= 3 ? "___GLOBSTAR___" : "[^/\\\\]*"))
-		.replace(/\*/g, "[^/\\\\]*")
-		.replace(/\?/g, "[^/\\\\]")
+		.replace(/\*\*\//g, () => (++globstarCount <= 3 ? "___GLOBSTAR_DIR___" : "___STAR______SLASH___"))
+		.replace(/\*\*/g, () => (++globstarCount <= 3 ? "___GLOBSTAR___" : "___STAR___"))
+		.replace(/\*/g, "___STAR___")
+		.replace(/\?/g, "___QMARK___")
 		.replace(/\//g, "[/\\\\]")
+		.replace(/___SLASH___/g, "[/\\\\]")
+		.replace(/___STAR___/g, "[^/\\\\]*")
+		.replace(/___QMARK___/g, "[^/\\\\]")
 		.replace(/___GLOBSTAR_DIR___/g, "(?:.*[/\\\\])?")
 		.replace(/___GLOBSTAR___/g, ".*");
-	return new RegExp(`(?:^|[/\\\\])${escaped}$`, "i");
+	return new RegExp(`^${escaped}$`, "i");
 }
 
 /**
@@ -111,7 +118,11 @@ export class LocalBotFileWatcher {
 			const onFsEvent = (filePath: string) => {
 				if (this.#disposed || this.#active.get(config.id) !== entry) return;
 				if (isIgnoredRelPath(filePath)) return;
-				if (matcher && !matcher.test(filePath)) return;
+				const relPath = path.relative(targetPath, filePath).replaceAll("\\", "/");
+				if (matcher) {
+					if (!relPath || relPath.startsWith("..") || path.isAbsolute(relPath)) return;
+					if (!matcher.test(relPath)) return;
+				}
 				if (entry.pendingPaths.size < MAX_BATCHED_EVENTS) {
 					entry.pendingPaths.add(filePath);
 				}

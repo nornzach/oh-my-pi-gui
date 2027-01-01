@@ -1507,4 +1507,96 @@ describe("OmpEcosystemBridge", () => {
 		}
 		expect(runRpc).not.toHaveBeenCalled();
 	});
+
+	it("scrubs secrets from omp_sessions list, search, and read transcripts via redactBotSecrets + optional redactText (P4-06)", async () => {
+		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bridge-sessions-test-"));
+		const sessionFile = path.join(tempDir, "session-01.jsonl");
+		const fakeOpenAiKey = "sk-proj-1234567890abcdefghijklmnop1234567890";
+		const fakeGhPat = "ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD";
+		const fakeVaultPass = "VaultCustomSecretValue999";
+
+		await fs.writeFile(
+			sessionFile,
+			[
+				JSON.stringify({
+					type: "message",
+					timestamp: 1000,
+					message: { role: "user", content: `Use key ${fakeOpenAiKey} and vault=${fakeVaultPass}` },
+				}),
+				JSON.stringify({
+					type: "message",
+					timestamp: 2000,
+					message: { role: "assistant", content: `Authenticated with ${fakeGhPat} cleanly.` },
+				}),
+			].join("\n"),
+			"utf8",
+		);
+
+		const bridge = new OmpEcosystemBridge({
+			runRpc: vi.fn(async cmd => ok(cmd.type, {})),
+			sessionsDir: tempDir,
+			redactText: text => text.replaceAll(fakeVaultPass, "[VAULT:CUSTOM]"),
+			listSessions: vi.fn(async () => [
+				{
+					id: "s1",
+					path: sessionFile,
+					title: `Setup with ${fakeOpenAiKey}`,
+					cwd: "/repo",
+					model: "claude-sonnet-4",
+					messageCount: 2,
+					size: 256,
+					status: "complete" as const,
+					created: "2027-01-01T00:00:00.000Z",
+					modified: "2027-01-01T00:01:00.000Z",
+					firstMessage: `Token ${fakeGhPat} and ${fakeVaultPass}`,
+				},
+			]),
+			searchConversations: vi.fn(async () => ({
+				indexed: 1,
+				indexing: null,
+				results: [
+					{
+						path: sessionFile,
+						sessionId: "s1",
+						cwd: "/repo",
+						title: `Key ${fakeOpenAiKey}`,
+						modified: 2000,
+						hits: [
+							{
+								entryId: "e1",
+								role: "user" as const,
+								snippet: `Found ${fakeGhPat} and ${fakeVaultPass}`,
+								timestamp: 1000,
+							},
+						],
+						more: 0,
+					},
+				],
+			})),
+		});
+
+		const listed = (await bridge.querySessions("list")) as {
+			sessions: Array<{ title: string; firstMessage?: string }>;
+		};
+		expect(listed.sessions[0]?.title).not.toContain(fakeOpenAiKey);
+		expect(listed.sessions[0]?.firstMessage).not.toContain(fakeGhPat);
+		expect(listed.sessions[0]?.firstMessage).not.toContain(fakeVaultPass);
+		expect(listed.sessions[0]?.firstMessage).toContain("[VAULT:CUSTOM]");
+
+		const searched = (await bridge.querySessions("search", { query: "Token" })) as {
+			results: Array<{ title: string | null; hits: Array<{ snippet: string }> }>;
+		};
+		expect(searched.results[0]?.title).not.toContain(fakeOpenAiKey);
+		expect(searched.results[0]?.hits[0]?.snippet).not.toContain(fakeGhPat);
+		expect(searched.results[0]?.hits[0]?.snippet).not.toContain(fakeVaultPass);
+
+		const readRes = (await bridge.querySessions("read", { sessionPath: sessionFile })) as {
+			turns: Array<{ role: string; text: string }>;
+		};
+		expect(readRes.turns).toHaveLength(2);
+		expect(readRes.turns[0]?.text).not.toContain(fakeOpenAiKey);
+		expect(readRes.turns[0]?.text).not.toContain(fakeVaultPass);
+		expect(readRes.turns[0]?.text).toContain("[VAULT:CUSTOM]");
+		expect(readRes.turns[1]?.text).not.toContain(fakeGhPat);
+	});
 });

@@ -13,6 +13,7 @@ export class RoutineScheduler {
 	readonly #onCheckBackDue?: (checkBack: BotCheckBack) => void;
 	readonly #onTickMaintenance?: (now?: number) => Promise<void> | void;
 	readonly #onWaitExpired?: (wait: BotAgentWait) => Promise<void> | void;
+	readonly #onDailyPrune?: (now: number) => Promise<void> | void;
 	readonly #auditedCappedCheckBacks = new Set<string>();
 	readonly #auditedCappedOnceRoutines = new Set<string>();
 	#timer: NodeJS.Timeout | null = null;
@@ -26,6 +27,7 @@ export class RoutineScheduler {
 		onCheckBackDue?: (checkBack: BotCheckBack) => void,
 		onTickMaintenance?: (now?: number) => Promise<void> | void,
 		onWaitExpired?: (wait: BotAgentWait) => Promise<void> | void,
+		onDailyPrune?: (now: number) => Promise<void> | void,
 	) {
 		this.#store = store;
 		this.#onDue = onDue;
@@ -33,6 +35,7 @@ export class RoutineScheduler {
 		this.#onCheckBackDue = onCheckBackDue;
 		this.#onTickMaintenance = onTickMaintenance;
 		this.#onWaitExpired = onWaitExpired;
+		this.#onDailyPrune = onDailyPrune;
 	}
 
 	start(): void {
@@ -76,6 +79,10 @@ export class RoutineScheduler {
 		if (this.#onWaitExpired) {
 			for (const wait of this.#store.dueExpiredWaits(now)) {
 				try {
+					const bot = this.#store.getBot(wait.botId);
+					if (bot && (bot.status === "stopped" || this.#store.getComputer(wait.botId).takeover)) {
+						continue;
+					}
 					const expired = this.#store.closeAgentWait(
 						wait.id,
 						"expired",
@@ -83,7 +90,9 @@ export class RoutineScheduler {
 					);
 					if (!expired) continue;
 					this.#events?.emit({ type: "wait.updated", wait: expired });
-					void Promise.resolve(this.#onWaitExpired(expired)).catch(() => undefined);
+					if (bot) {
+						void Promise.resolve(this.#onWaitExpired(expired)).catch(() => undefined);
+					}
 				} catch {
 					// isolate failing wait expiry iteration so remaining waits still sweep
 				}
@@ -95,6 +104,9 @@ export class RoutineScheduler {
 				this.#store.pruneOldData(30, now);
 			} catch {
 				// non-fatal background retention sweep
+			}
+			if (this.#onDailyPrune) {
+				void Promise.resolve(this.#onDailyPrune(now)).catch(() => undefined);
 			}
 		}
 		for (const routine of this.#store.dueRoutines(now)) {

@@ -12,12 +12,13 @@ import {
 import { isHiddenBotStubMessage } from "../../../shared/bot-message-preview";
 import type { BotGroupMessage, BotMessage } from "../../../shared/bot-protocol";
 import { insertDictated } from "../../lib/dictation";
-import { useT } from "../../lib/i18n";
+import { translate, useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { useNowTick } from "../../lib/now-tick";
 import type { TabRpc } from "../../lib/tab-rpc";
 import { useBotHostStore } from "../../stores/bot-host";
 import { useSettingsStore } from "../../stores/settings";
+import { toast } from "../../stores/toast";
 import type { ChatWidth } from "../../stores/ui";
 import type { ConversationAnchor } from "../chat/chat-stream-utils";
 import { type ComposerDictation, useDictation } from "../layout/use-dictation";
@@ -348,7 +349,14 @@ export function useBotDictation(options: {
 			return;
 		}
 		const Ctor = getBrowserSpeechRecognitionCtor();
-		if (!Ctor) return;
+		if (!Ctor) {
+			toast({
+				variant: "info",
+				title: translate("voice.dictation.region"),
+				message: translate("bots.voice.sttUnavailable"),
+			});
+			return;
+		}
 		try {
 			const rec = new Ctor();
 			rec.continuous = true;
@@ -387,6 +395,11 @@ export function useBotDictation(options: {
 				if (recognitionRef.current !== rec) return;
 				recognitionRef.current = null;
 				setBrowserRecording(false);
+				toast({
+					variant: "warning",
+					title: translate("voice.dictation.region"),
+					message: translate("bots.voice.sttUnavailable"),
+				});
 			};
 			recognitionRef.current = rec;
 			setBrowserRecording(true);
@@ -394,6 +407,11 @@ export function useBotDictation(options: {
 		} catch {
 			recognitionRef.current = null;
 			setBrowserRecording(false);
+			toast({
+				variant: "warning",
+				title: translate("voice.dictation.region"),
+				message: translate("bots.voice.sttUnavailable"),
+			});
 		}
 	}, [options.textareaRef, stopBrowser]);
 
@@ -426,12 +444,11 @@ export function useBotDictation(options: {
 	useEffect(() => () => cancelBrowser(), [cancelBrowser]);
 
 	const sttEnabled = storeSttEnabled || fallbackSttEnabled;
-	const hasBrowserStt = getBrowserSpeechRecognitionCtor() !== null;
 	if (options.tabId) {
 		return { dictation: tabDictation, canDictate: sttEnabled };
 	}
 	return {
-		canDictate: sttEnabled && hasBrowserStt,
+		canDictate: sttEnabled,
 		dictation: {
 			view: browserRecording ? { phase: "recording", level: 0.4, partial: "" } : null,
 			toggle: toggleBrowser,

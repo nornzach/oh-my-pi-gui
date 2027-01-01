@@ -71,6 +71,7 @@ interface VaultStoredEntry {
 	ciphertext: string;
 	iv?: string;
 	tag?: string;
+	totpBackend?: "custom" | "aes-256-gcm";
 	totpCiphertext?: string;
 	totpIv?: string;
 	totpTag?: string;
@@ -93,6 +94,24 @@ function isEexist(err: unknown): boolean {
 
 export function isValidVaultKeyName(keyName: string): boolean {
 	return typeof keyName === "string" && VAULT_KEY_NAME_RE.test(keyName);
+}
+
+/**
+ * Returns true when a stored vault secret `scope` is accessible to `botId`:
+ * - Omitted/empty `botId` skips bot filtering (host-wide/admin access).
+ * - `"global"`, `""`, or `"*"` is accessible to every bot.
+ * - Otherwise requires exact match with `botId` or `"bot:<botId>"`.
+ */
+export function isVaultScopePermittedForBot(scope: string | undefined, botId?: string | null): boolean {
+	const cleanBotId = typeof botId === "string" ? botId.trim() : "";
+	if (!cleanBotId) return true;
+	const cleanScope = (scope ?? "").trim();
+	if (!cleanScope || cleanScope.toLowerCase() === "global" || cleanScope === "*") return true;
+	if (cleanScope === cleanBotId) return true;
+	if (cleanScope.toLowerCase().startsWith("bot:")) {
+		return cleanScope.slice(4).trim() === cleanBotId;
+	}
+	return false;
 }
 
 function assertValidKeyName(keyName: string): void {
@@ -407,6 +426,19 @@ export class BotSecretVault {
 		return decrypted.toString("utf8");
 	}
 
+	async #decryptTotpSeed(entry: VaultStoredEntry): Promise<string | null> {
+		if (!entry.totpCiphertext) return null;
+		const totpEntry: VaultStoredEntry = {
+			...entry,
+			keyName: `${entry.keyName}::TOTP`,
+			backend: entry.totpBackend ?? entry.backend,
+			ciphertext: entry.totpCiphertext,
+			iv: entry.totpIv,
+			tag: entry.totpTag,
+		};
+		return this.#decryptEntry(totpEntry);
+	}
+
 	async setSecret(keyName: string, plaintextValue: string, meta?: BotSecretMetaInput): Promise<BotVaultSecretMeta> {
 		assertValidKeyName(keyName);
 		if (typeof plaintextValue !== "string" || plaintextValue.length === 0) {
@@ -437,17 +469,42 @@ export class BotSecretVault {
 					: existing?.username;
 			const allowedOrigins =
 				meta?.allowedOrigins !== undefined ? sanitizeAllowedOrigins(meta.allowedOrigins) : existing?.allowedOrigins;
-			let totpEncrypted: { ciphertext: string; iv?: string; tag?: string } | null = null;
+			let totpEncrypted: {
+				backend: "custom" | "aes-256-gcm";
+				ciphertext: string;
+				iv?: string;
+				tag?: string;
+			} | null = null;
 			if (meta?.totpSecret !== undefined) {
 				if (meta.totpSecret?.trim()) {
 					totpEncrypted = await this.#encryptPlaintext(`${keyName}::TOTP`, meta.totpSecret.trim());
 				}
 			} else if (existing?.totpCiphertext) {
-				totpEncrypted = {
-					ciphertext: existing.totpCiphertext,
-					...(existing.totpIv ? { iv: existing.totpIv } : {}),
-					...(existing.totpTag ? { tag: existing.totpTag } : {}),
-				};
+				const prevTotpBackend = existing.totpBackend ?? existing.backend;
+				if (prevTotpBackend !== encrypted.backend) {
+					// Re-encrypt existing TOTP seed under the active backend when switching encryption backends.
+					try {
+						const existingSeed = await this.#decryptTotpSeed(existing);
+						if (existingSeed) {
+							totpEncrypted = await this.#encryptPlaintext(`${keyName}::TOTP`, existingSeed);
+						}
+					} catch {
+						// Preserve original backend metadata so decryption never misinterprets ciphertext format.
+						totpEncrypted = {
+							backend: prevTotpBackend,
+							ciphertext: existing.totpCiphertext,
+							...(existing.totpIv ? { iv: existing.totpIv } : {}),
+							...(existing.totpTag ? { tag: existing.totpTag } : {}),
+						};
+					}
+				} else {
+					totpEncrypted = {
+						backend: prevTotpBackend,
+						ciphertext: existing.totpCiphertext,
+						...(existing.totpIv ? { iv: existing.totpIv } : {}),
+						...(existing.totpTag ? { tag: existing.totpTag } : {}),
+					};
+				}
 			}
 
 			const nextEntry: VaultStoredEntry = {
@@ -464,6 +521,7 @@ export class BotSecretVault {
 				...(encrypted.tag ? { tag: encrypted.tag } : {}),
 				...(totpEncrypted
 					? {
+							totpBackend: totpEncrypted.backend,
 							totpCiphertext: totpEncrypted.ciphertext,
 							...(totpEncrypted.iv ? { totpIv: totpEncrypted.iv } : {}),
 							...(totpEncrypted.tag ? { totpTag: totpEncrypted.tag } : {}),
@@ -478,10 +536,93 @@ export class BotSecretVault {
 		});
 	}
 
-	async listSecrets(): Promise<BotVaultSecretMeta[]> {
+	/**
+	 * Updates metadata (description/label, scope, kind, username, allowedOrigins, and/or TOTP seed)
+	 * on an existing vault entry without requiring the caller to re-enter the plaintext password.
+	 */
+	async updateSecretMeta(keyName: string, meta: BotSecretMetaInput): Promise<BotVaultSecretMeta> {
+		assertValidKeyName(keyName);
+		return this.#enqueue(async () => {
+			const store = await this.#readStore();
+			const existing = store.entries[keyName];
+			if (!existing) {
+				throw new Error(`Vault secret "${keyName}" not found.`);
+			}
+			const now = Date.now();
+			const description =
+				meta.description !== undefined
+					? redactBotSecrets(meta.description.replace(/\s+/g, " ").trim()).slice(0, MAX_DESCRIPTION_CHARS)
+					: existing.description;
+			const scope =
+				meta.scope !== undefined
+					? redactBotSecrets(meta.scope.replace(/\s+/g, " ").trim()).slice(0, MAX_SCOPE_CHARS) || "global"
+					: existing.scope;
+			const kind = meta.kind !== undefined ? meta.kind : existing.kind;
+			const username =
+				meta.username !== undefined
+					? meta.username
+						? meta.username
+								.replace(/[\r\n\0]/g, "")
+								.trim()
+								.slice(0, 160) || null
+						: null
+					: existing.username;
+			const allowedOrigins =
+				meta.allowedOrigins !== undefined ? sanitizeAllowedOrigins(meta.allowedOrigins) : existing.allowedOrigins;
+
+			let totpEncrypted: {
+				backend: "custom" | "aes-256-gcm";
+				ciphertext: string;
+				iv?: string;
+				tag?: string;
+			} | null = null;
+			if (meta.totpSecret !== undefined) {
+				if (meta.totpSecret?.trim()) {
+					totpEncrypted = await this.#encryptPlaintext(`${keyName}::TOTP`, meta.totpSecret.trim());
+				}
+			} else if (existing.totpCiphertext) {
+				totpEncrypted = {
+					backend: existing.totpBackend ?? existing.backend,
+					ciphertext: existing.totpCiphertext,
+					...(existing.totpIv ? { iv: existing.totpIv } : {}),
+					...(existing.totpTag ? { tag: existing.totpTag } : {}),
+				};
+			}
+
+			const nextEntry: VaultStoredEntry = {
+				keyName,
+				description,
+				scope,
+				...(kind ? { kind } : {}),
+				...(username !== undefined ? { username } : {}),
+				...(allowedOrigins && allowedOrigins.length > 0 ? { allowedOrigins } : {}),
+				maskedHint: existing.maskedHint,
+				backend: existing.backend,
+				ciphertext: existing.ciphertext,
+				...(existing.iv ? { iv: existing.iv } : {}),
+				...(existing.tag ? { tag: existing.tag } : {}),
+				...(totpEncrypted
+					? {
+							totpBackend: totpEncrypted.backend,
+							totpCiphertext: totpEncrypted.ciphertext,
+							...(totpEncrypted.iv ? { totpIv: totpEncrypted.iv } : {}),
+							...(totpEncrypted.tag ? { totpTag: totpEncrypted.tag } : {}),
+						}
+					: {}),
+				createdAt: existing.createdAt,
+				updatedAt: now,
+			};
+			store.entries[keyName] = nextEntry;
+			await this.#writeStore(store);
+			return entryToMeta(nextEntry);
+		});
+	}
+
+	async listSecrets(options?: { botId?: string }): Promise<BotVaultSecretMeta[]> {
 		return this.#enqueue(async () => {
 			const store = await this.#readStore();
 			return Object.values(store.entries)
+				.filter(entry => isVaultScopePermittedForBot(entry.scope, options?.botId))
 				.map(entryToMeta)
 				.sort((a, b) => a.keyName.localeCompare(b.keyName));
 		});
@@ -493,7 +634,7 @@ export class BotSecretVault {
 	 * encrypted vault entries with any registered available read-only external `VaultCredentialProvider`s.
 	 * NEVER exposes passwords or TOTP seeds!
 	 */
-	async listLoginsForOrigin(origin: string): Promise<VaultOriginLoginSummary[]> {
+	async listLoginsForOrigin(origin: string, options?: { botId?: string }): Promise<VaultOriginLoginSummary[]> {
 		const normalizedOrigin = normalizeVaultOrigin(origin);
 		if (!normalizedOrigin) return [];
 
@@ -501,6 +642,7 @@ export class BotSecretVault {
 			const store = await this.#readStore();
 			const out: VaultOriginLoginSummary[] = [];
 			for (const entry of Object.values(store.entries)) {
+				if (!isVaultScopePermittedForBot(entry.scope, options?.botId)) continue;
 				if (!entry.allowedOrigins || entry.allowedOrigins.length === 0) continue;
 				if (!originMatchesAllowedOrigins(normalizedOrigin, entry.allowedOrigins)) continue;
 				out.push({
@@ -557,6 +699,7 @@ export class BotSecretVault {
 		keyName: string,
 		currentOrigin: string,
 		field: "password" | "totp" | "username" = "password",
+		options?: { botId?: string },
 	): Promise<{ value: string; origin: string; keyName: string }> {
 		const normalizedOrigin = normalizeVaultOrigin(currentOrigin);
 		if (!normalizedOrigin) {
@@ -598,6 +741,11 @@ export class BotSecretVault {
 			if (!entry) {
 				throw new Error(`Vault secret "${keyName}" not found.`);
 			}
+			if (!isVaultScopePermittedForBot(entry.scope, options?.botId)) {
+				throw new Error(
+					`Vault secret "${keyName}" is not permitted for bot "${options?.botId}" (scope "${entry.scope}").`,
+				);
+			}
 			if (!originMatchesAllowedOrigins(normalizedOrigin, entry.allowedOrigins)) {
 				throw new Error(
 					`Origin "${normalizedOrigin}" is not permitted for vault secret "${keyName}". Refusing secret injection.`,
@@ -611,14 +759,10 @@ export class BotSecretVault {
 			}
 			if (field === "totp") {
 				if (entry.totpCiphertext) {
-					const totpEntry: VaultStoredEntry = {
-						...entry,
-						keyName: `${entry.keyName}::TOTP`,
-						ciphertext: entry.totpCiphertext,
-						iv: entry.totpIv,
-						tag: entry.totpTag,
-					};
-					const seed = await this.#decryptEntry(totpEntry);
+					const seed = await this.#decryptTotpSeed(entry);
+					if (!seed) {
+						throw new Error(`Vault secret "${keyName}" does not have a TOTP seed configured.`);
+					}
 					return { value: generateTotpCode(seed), origin: normalizedOrigin, keyName };
 				}
 				if (entry.kind === "totp") {
@@ -637,8 +781,9 @@ export class BotSecretVault {
 		keyName: string,
 		currentOrigin: string,
 		field: "password" | "totp" | "username" = "password",
+		options?: { botId?: string },
 	): Promise<{ value: string; origin: string; keyName: string }> {
-		return this.resolveLoginSecretForOrigin(keyName, currentOrigin, field);
+		return this.resolveLoginSecretForOrigin(keyName, currentOrigin, field, options);
 	}
 
 	async hasSecret(keyName: string): Promise<boolean> {
@@ -664,7 +809,7 @@ export class BotSecretVault {
 	 * Internal runtime-only accessor for injecting secrets into `BotLab` subprocesses or MCP environments.
 	 * NEVER return these values directly to LLM tool outputs or chat transcripts.
 	 */
-	async getSecretValues(keyNames?: readonly string[]): Promise<Record<string, string>> {
+	async getSecretValues(keyNames?: readonly string[], options?: { botId?: string }): Promise<Record<string, string>> {
 		return this.#enqueue(async () => {
 			const store = await this.#readStore();
 			const targets = keyNames ? [...new Set(keyNames)] : Object.keys(store.entries);
@@ -672,6 +817,7 @@ export class BotSecretVault {
 			for (const keyName of targets) {
 				const entry = store.entries[keyName];
 				if (!entry) continue;
+				if (!isVaultScopePermittedForBot(entry.scope, options?.botId)) continue;
 				try {
 					out[keyName] = await this.#decryptEntry(entry);
 				} catch {
@@ -683,30 +829,58 @@ export class BotSecretVault {
 	}
 
 	/**
-	 * Replaces any stored secret values (>= 6 chars, plus trimmed/URL-encoded variants)
-	 * with `[VAULT:${keyName}]` in script/service stdout, stderr, and logs.
+	 * Replaces any stored secret values (including decrypted TOTP seeds, trimmed, `%20` URL-encoded,
+	 * and `+` form-encoded variants >= 6 chars) with `[VAULT:${keyName}]` in script/service stdout, stderr, and logs.
 	 */
 	async redactSecrets(text: string): Promise<string> {
 		if (!text) return text;
 		const pairs = await this.#enqueue(async () => {
 			const store = await this.#readStore();
 			const resolved: Array<{ keyName: string; needle: string }> = [];
+			const addVariants = (keyName: string, value: string, compactBase32 = false): void => {
+				const candidates = new Set<string>();
+				const register = (v: string): void => {
+					if (v.length >= MIN_REDACT_VALUE_LENGTH) candidates.add(v);
+				};
+				register(value);
+				const trimmed = value.trim();
+				register(trimmed);
+				const encoded = encodeURIComponent(trimmed);
+				if (encoded !== trimmed) register(encoded);
+				if (trimmed.includes(" ")) {
+					const formEncoded = encoded.replaceAll("%20", "+");
+					if (formEncoded !== trimmed && formEncoded !== encoded) register(formEncoded);
+				}
+				if (value !== trimmed) {
+					const rawEncoded = encodeURIComponent(value);
+					if (rawEncoded !== value) register(rawEncoded);
+					if (value.includes(" ")) {
+						const rawFormEncoded = rawEncoded.replaceAll("%20", "+");
+						if (rawFormEncoded !== value && rawFormEncoded !== rawEncoded) register(rawFormEncoded);
+					}
+				}
+				if (compactBase32) {
+					const compact = trimmed.replace(/\s+/g, "");
+					if (compact !== trimmed) register(compact);
+				}
+				for (const needle of candidates) {
+					resolved.push({ keyName, needle });
+				}
+			};
 			for (const entry of Object.values(store.entries)) {
-				let value: string;
 				try {
-					value = await this.#decryptEntry(entry);
+					const value = await this.#decryptEntry(entry);
+					addVariants(entry.keyName, value, entry.kind === "totp");
 				} catch {
 					// Never crash output redaction if one entry uses a different backend.
-					continue;
 				}
-				const candidates = new Set<string>();
-				if (value.length >= MIN_REDACT_VALUE_LENGTH) candidates.add(value);
-				const trimmed = value.trim();
-				if (trimmed.length >= MIN_REDACT_VALUE_LENGTH) candidates.add(trimmed);
-				const encoded = encodeURIComponent(trimmed);
-				if (encoded !== trimmed && encoded.length >= MIN_REDACT_VALUE_LENGTH) candidates.add(encoded);
-				for (const needle of candidates) {
-					resolved.push({ keyName: entry.keyName, needle });
+				if (entry.totpCiphertext) {
+					try {
+						const totpSeed = await this.#decryptTotpSeed(entry);
+						if (totpSeed) addVariants(entry.keyName, totpSeed, true);
+					} catch {
+						// Never crash output redaction if TOTP decryption fails for a single entry.
+					}
 				}
 			}
 			// Replace longest secret first so overlapping substrings cannot leak fragments.

@@ -114,10 +114,13 @@ export const BOT_EVENT_FILTER_TYPES = [
 	"tool_execution_start",
 	"tool_execution_update",
 	"tool_execution_end",
+	"tool_stream_update",
 	"auto_retry_start",
 	"auto_retry_end",
 	"auto_compaction_start",
 	"auto_compaction_end",
+	"manual_compaction_start",
+	"manual_compaction_end",
 	"todo_reminder",
 	"goal_updated",
 	"loop_updated",
@@ -148,9 +151,9 @@ export function isBotContainerName(value: string): boolean {
 }
 
 export class RequestBodyError extends Error {
-	readonly status: 400 | 413;
+	readonly status: 400 | 404 | 409 | 413;
 
-	constructor(message: string, status: 400 | 413 = 413) {
+	constructor(message: string, status: 400 | 404 | 409 | 413 = 413) {
 		super(message);
 		this.name = "RequestBodyError";
 		this.status = status;
@@ -230,6 +233,39 @@ export interface ExecSession {
 	close(): void;
 }
 
+export interface BotTerminalOptions {
+	cols?: number;
+	rows?: number;
+	shell?: string;
+}
+
+export interface BotTerminalCallbacks {
+	onOutput: (data: string) => void;
+	onExit: (exitCode: number) => void;
+	onError?: (message: string) => void;
+}
+
+export interface BotTerminalSession {
+	write(data: string | Uint8Array): void;
+	resize(cols: number, rows: number): void;
+	pause(): void;
+	resume(): void;
+	close(): void;
+}
+
+export type SupervisorTerminalClientFrame =
+	| { type: "input"; data: string }
+	| { type: "resize"; cols: number; rows: number }
+	| { type: "pause" }
+	| { type: "resume" }
+	| { type: "ping"; ts?: number };
+
+export type SupervisorTerminalServerFrame =
+	| { type: "output"; data: string }
+	| { type: "exit"; exitCode: number }
+	| { type: "error"; message: string }
+	| { type: "pong"; ts?: number };
+
 const SAFE_PROVIDER_NAME_RE = /^[a-zA-Z0-9._-]{1,80}$/;
 
 function sanitizeProviderNames(list?: readonly string[]): string[] {
@@ -275,9 +311,17 @@ export interface BotHostSupervisor {
 	workspaceDirFor?(botId: string): string;
 	readFile(botId: string, path: string): Promise<Uint8Array>;
 	writeFile(botId: string, path: string, content: Uint8Array): Promise<void>;
+	deleteFile?(botId: string, path: string, options?: { recursive?: boolean }): Promise<void>;
+	mkdir?(botId: string, path: string): Promise<void>;
+	renameFile?(botId: string, fromPath: string, toPath: string): Promise<void>;
 	syncSeed(botId: string): Promise<{ ok: boolean }>;
 	fetchVncAsset(botId: string, assetPath: string): Promise<Response>;
 	openVncSocket(botId: string): WebSocket;
+	openTerminal?(
+		botId: string,
+		options: BotTerminalOptions,
+		callbacks: BotTerminalCallbacks,
+	): Promise<BotTerminalSession>;
 	connectExec(
 		bot: BotProfile,
 		routineToken: string,
@@ -292,6 +336,7 @@ export interface BotHostSupervisor {
 		botIds?: readonly string[],
 		options?: ApplyAgentSeedOptions,
 	): Promise<ApplyAgentSeedResult>;
+	dispose?(): Promise<void>;
 }
 
 export class SupervisorClient implements BotHostSupervisor {
@@ -461,6 +506,28 @@ export class SupervisorClient implements BotHostSupervisor {
 		});
 	}
 
+	async deleteFile(botId: string, path: string, options?: { recursive?: boolean }): Promise<void> {
+		const params = new URLSearchParams({ path });
+		if (options?.recursive) params.set("recursive", "1");
+		await this.#request(`/containers/${encodeURIComponent(botId)}/file?${params.toString()}`, {
+			method: "DELETE",
+		});
+	}
+
+	async mkdir(botId: string, path: string): Promise<void> {
+		await this.#request(`/containers/${encodeURIComponent(botId)}/files/mkdir`, {
+			method: "POST",
+			body: JSON.stringify({ path }),
+		});
+	}
+
+	async renameFile(botId: string, fromPath: string, toPath: string): Promise<void> {
+		await this.#request(`/containers/${encodeURIComponent(botId)}/files/rename`, {
+			method: "POST",
+			body: JSON.stringify({ fromPath, toPath }),
+		});
+	}
+
 	async syncSeed(botId: string): Promise<{ ok: boolean }> {
 		const response = await this.#request(`/containers/${encodeURIComponent(botId)}/sync-seed`, {
 			method: "POST",
@@ -586,6 +653,137 @@ export class SupervisorClient implements BotHostSupervisor {
 		});
 		socket.binaryType = "arraybuffer";
 		return socket;
+	}
+
+	async openTerminal(
+		botId: string,
+		options: BotTerminalOptions,
+		callbacks: BotTerminalCallbacks,
+	): Promise<BotTerminalSession> {
+		const cols = Math.max(20, Math.min(400, Math.floor(options.cols ?? 80)));
+		const rows = Math.max(5, Math.min(200, Math.floor(options.rows ?? 24)));
+		const url = new URL(
+			`${this.#baseUrl.replace(/^http/, "ws")}/containers/${encodeURIComponent(botId)}/terminal/ws`,
+		);
+		url.searchParams.set("cols", String(cols));
+		url.searchParams.set("rows", String(rows));
+		if (options.shell?.trim()) {
+			url.searchParams.set("shell", options.shell.trim());
+		}
+		const BunWebSocket = WebSocket as unknown as new (
+			url: string | URL,
+			options: { headers: Record<string, string> },
+		) => WebSocket;
+		const socket = new BunWebSocket(url, {
+			headers: {
+				authorization: `Bearer ${this.#token}`,
+			},
+		});
+		const opened = Promise.withResolvers<void>();
+		let settledOpen = false;
+		let exitNotified = false;
+		const openTimer = setTimeout(() => {
+			if (!settledOpen) {
+				settledOpen = true;
+				opened.reject(new Error("Supervisor terminal socket timed out before opening"));
+				try {
+					socket.close();
+				} catch {
+					// ignore
+				}
+			}
+		}, 15_000);
+		openTimer.unref?.();
+
+		const sendFrame = (frame: SupervisorTerminalClientFrame): void => {
+			if (socket.readyState !== WebSocket.OPEN) return;
+			try {
+				socket.send(JSON.stringify(frame));
+			} catch {
+				// ignore send errors on closing socket
+			}
+		};
+
+		socket.addEventListener(
+			"open",
+			() => {
+				clearTimeout(openTimer);
+				if (!settledOpen) {
+					settledOpen = true;
+					opened.resolve();
+				}
+			},
+			{ once: true },
+		);
+		socket.addEventListener("message", event => {
+			try {
+				const parsed = JSON.parse(String(event.data)) as Partial<SupervisorTerminalServerFrame>;
+				if (parsed.type === "output" && typeof parsed.data === "string") {
+					callbacks.onOutput(parsed.data);
+				} else if (parsed.type === "exit") {
+					if (!exitNotified) {
+						exitNotified = true;
+						callbacks.onExit(typeof parsed.exitCode === "number" ? parsed.exitCode : 0);
+					}
+				} else if (parsed.type === "error" && typeof parsed.message === "string") {
+					callbacks.onError?.(parsed.message);
+				}
+			} catch {
+				// ignore malformed frames
+			}
+		});
+		socket.addEventListener(
+			"error",
+			() => {
+				clearTimeout(openTimer);
+				if (!settledOpen) {
+					settledOpen = true;
+					opened.reject(new Error("Supervisor terminal socket failed"));
+				} else {
+					callbacks.onError?.("Terminal connection error.");
+				}
+			},
+			{ once: true },
+		);
+		socket.addEventListener(
+			"close",
+			() => {
+				clearTimeout(openTimer);
+				if (!settledOpen) {
+					settledOpen = true;
+					opened.reject(new Error("Supervisor terminal socket closed before opening"));
+					return;
+				}
+				if (!exitNotified) {
+					exitNotified = true;
+					callbacks.onExit(0);
+				}
+			},
+			{ once: true },
+		);
+
+		await opened.promise;
+		const decoder = new TextDecoder();
+		return {
+			write: data => {
+				const text = typeof data === "string" ? data : decoder.decode(data);
+				if (text.length > 0) sendFrame({ type: "input", data: text });
+			},
+			resize: (nextCols, nextRows) => {
+				const c = Math.max(20, Math.min(400, Math.floor(nextCols)));
+				const r = Math.max(5, Math.min(200, Math.floor(nextRows)));
+				sendFrame({ type: "resize", cols: c, rows: r });
+			},
+			pause: () => sendFrame({ type: "pause" }),
+			resume: () => sendFrame({ type: "resume" }),
+			close: () => {
+				try {
+					socket.close();
+				} catch {
+					// ignore
+				}
+			},
+		};
 	}
 
 	async connectExec(
@@ -744,15 +942,14 @@ export class SupervisorClient implements BotHostSupervisor {
 			try {
 				frame = JSON.parse(String(event.data)) as unknown;
 			} catch {
-				reassembler.clear();
+				// Non-JSON / malformed supervisor frames become `{ type: "log" }` and must not wipe in-flight chunks.
 				frame = { type: "log", level: "error", message: "Invalid supervisor frame" };
 			}
-			if (
-				typeof frame === "object" &&
-				frame !== null &&
-				!Array.isArray(frame) &&
-				(frame as Record<string, unknown>).type === "rpc_chunk"
-			) {
+			const frameType =
+				typeof frame === "object" && frame !== null && !Array.isArray(frame)
+					? (frame as Record<string, unknown>).type
+					: undefined;
+			if (frameType === "rpc_chunk") {
 				try {
 					const full = reassembler.feed(frame as RpcChunkFrame);
 					if (full) {
@@ -764,7 +961,8 @@ export class SupervisorClient implements BotHostSupervisor {
 				}
 				return;
 			}
-			if (reassembler.pending) reassembler.clear();
+			// Interleaved stderr/stdout `{ type: "log" }` frames must not abort in-progress `rpc_chunk` reassembly.
+			if (frameType !== "log" && reassembler.pending) reassembler.clear();
 			dispatchFrame(frame);
 		});
 		socket.addEventListener(

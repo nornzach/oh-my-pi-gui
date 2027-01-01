@@ -1,6 +1,7 @@
-import { ArrowUp, ArrowUpRight, MessageCircleQuestion, Square, Trash2 } from "lucide-react";
+import { ArrowUp, ArrowUpRight, Check, Copy, MessageCircleQuestion, Square, Trash2 } from "lucide-react";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import type { BotProfile } from "../../../shared/bot-protocol";
+import { copyText } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { useBotHostStore } from "../../stores/bot-host";
@@ -28,7 +29,21 @@ export function BotSideQuestionPanel({ bot, initialQuestion, onClose }: BotSideQ
 	const [draft, setDraft] = useState(initialQuestion ?? "");
 	const [submitting, setSubmitting] = useState(false);
 	const [promoting, setPromoting] = useState(false);
+	const [copied, setCopied] = useState(false);
+	const copiedTimerRef = useRef<number | null>(null);
+	const mountedRef = useRef(true);
 	const inputRef = useRef<HTMLTextAreaElement>(null);
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+			if (copiedTimerRef.current !== null) {
+				window.clearTimeout(copiedTimerRef.current);
+				copiedTimerRef.current = null;
+			}
+		};
+	}, []);
 
 	useEffect(() => {
 		if (initialQuestion?.trim()) {
@@ -70,6 +85,24 @@ export function BotSideQuestionPanel({ bot, initialQuestion, onClose }: BotSideQ
 		} finally {
 			setPromoting(false);
 		}
+	};
+
+	const handleCopyAnswer = () => {
+		const text = aside?.answer?.trim();
+		if (!text) return;
+		void copyText(text).then(ok => {
+			if (!mountedRef.current) return;
+			if (!ok) {
+				toast({ variant: "error", message: t("copySelector.failed") });
+				return;
+			}
+			setCopied(true);
+			if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+			copiedTimerRef.current = window.setTimeout(() => {
+				copiedTimerRef.current = null;
+				if (mountedRef.current) setCopied(false);
+			}, 1400);
+		});
 	};
 
 	return (
@@ -134,6 +167,23 @@ export function BotSideQuestionPanel({ bot, initialQuestion, onClose }: BotSideQ
 									>
 										<ArrowUpRight size={12} className="mr-1" />
 										{t("bots.aside.promote")}
+									</Button>
+								)}
+								{aside.answer.trim() && (
+									<Button
+										size="sm"
+										variant="ghost"
+										data-bot-aside-copy=""
+										aria-label={t("chat.copyMessage")}
+										title={t("chat.copyMessage")}
+										onClick={handleCopyAnswer}
+									>
+										{copied ? (
+											<Check size={11} className="mr-1 text-(--omp-success)" />
+										) : (
+											<Copy size={11} className="mr-1" />
+										)}
+										{copied ? t("bots.mcp.copied") : t("common.copy")}
 									</Button>
 								)}
 							</div>

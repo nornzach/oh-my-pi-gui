@@ -23,6 +23,7 @@ export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 
 	const [name, setName] = useState("");
 	const [notice, setNotice] = useState("");
+	const [workDir, setWorkDir] = useState("");
 	const [mode, setMode] = useState<"admin" | "everyone">("admin");
 	const [memberIds, setMemberIds] = useState<string[]>([]);
 	const [adminBotId, setAdminBotId] = useState<string>("");
@@ -47,6 +48,7 @@ export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 			const defaultAdmin = ordered.find(b => b.isMain && defaults.includes(b.id))?.id ?? defaults[0] ?? "";
 			setName("");
 			setNotice("");
+			setWorkDir("");
 			setMode("admin");
 			setMemberIds(defaults);
 			setAdminBotId(defaultAdmin);
@@ -107,16 +109,19 @@ export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 		try {
 			const resolvedAdmin =
 				mode === "admin" ? (validMemberIds.includes(adminBotId) ? adminBotId : (validMemberIds[0] ?? null)) : null;
+			const trimmedWorkDir = workDir.trim();
 			await createGroup({
 				name: trimmedName,
 				notice: notice.trim() || undefined,
 				memberIds: validMemberIds,
 				mode,
 				adminBotId: resolvedAdmin,
+				...(trimmedWorkDir ? { workDir: trimmedWorkDir } : {}),
 			});
 			if (session !== sessionSeqRef.current) return;
 			setName("");
 			setNotice("");
+			setWorkDir("");
 			onClose();
 		} catch (err) {
 			if (session !== sessionSeqRef.current) return;
@@ -167,6 +172,21 @@ export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 						value={notice}
 						onChange={event => setNotice(event.target.value)}
 						placeholder={t("bots.groupDescriptionPlaceholder")}
+					/>
+				</div>
+
+				<div className="flex flex-col gap-1 text-omp-xs">
+					<label htmlFor={`${fieldId}-workdir`} className="font-medium text-(--omp-text-secondary)">
+						{t("bots.settings.workDir")}
+					</label>
+					<Input
+						id={`${fieldId}-workdir`}
+						data-group-create-workdir=""
+						compact
+						value={workDir}
+						onChange={event => setWorkDir(event.target.value)}
+						placeholder={t("bots.settings.workDirPlaceholder")}
+						className="font-mono"
 					/>
 				</div>
 

@@ -73,26 +73,57 @@ export function confirmDiscardFileDrafts(owner?: BrowserWindow): boolean {
 	}
 }
 
-/** Confirm before closing a single window that still owns running agent turns. */
-export function confirmCloseWindowWithRunningWork(owner: BrowserWindow): boolean {
+export interface CloseWindowWorkOptions {
+	/**
+	 * True when closing this window will quit the entire app (e.g. closing the
+	 * last live window on Windows/Linux with `closeToTray: false`), so active
+	 * local bots and scheduled tasks are confirmed BEFORE the window closes.
+	 */
+	willQuitAppOnClose?: boolean;
+}
+
+/**
+ * Confirm before closing a single window that still owns running agent turns,
+ * or (when closing the last window will quit the app on Windows/Linux) any
+ * active background local bots or scheduled tasks.
+ */
+export function confirmCloseWindowWithRunningWork(owner: BrowserWindow, options?: CloseWindowWorkOptions): boolean {
 	if (approved || owner.isDestroyed()) return true;
 	if (asking) return false;
 	const winTabs = inventory().filter(tab => tab.windowId === owner.webContents.id);
 	const working = winTabs.filter(tab => tab.inFlight).length;
-	if (working === 0) return true;
+	const willQuitApp = options?.willQuitAppOnClose === true;
+	const tasks = willQuitApp ? runningTasks() : 0;
+	if (working === 0 && tasks === 0) return true;
 	const language = getMainLanguage();
 	const target = resolveDialogOwner(owner, false);
-	const options: MessageBoxSyncOptions = {
+	const detail = [
+		working > 0 ? mainT("quit.workingBody", language, { working, total: winTabs.length, windows: 1 }) : null,
+		tasks > 0 ? mainT("quit.runningTasks", language, { count: tasks }) : null,
+	]
+		.filter(line => line !== null)
+		.join("\n\n");
+	const dialogOptions: MessageBoxSyncOptions = {
 		type: "warning",
 		buttons: [mainT("quit.quitAnyway", language), mainT("quit.keepWorking", language)],
 		defaultId: 1,
 		cancelId: 1,
 		message: mainT("quit.workingTitle", language),
-		detail: mainT("quit.workingBody", language, { working, total: winTabs.length, windows: 1 }),
+		detail,
 	};
 	asking = true;
 	try {
-		return (target ? dialog.showMessageBoxSync(target, options) : dialog.showMessageBoxSync(options)) === 0;
+		const confirmed =
+			(target ? dialog.showMessageBoxSync(target, dialogOptions) : dialog.showMessageBoxSync(dialogOptions)) === 0;
+		if (confirmed && willQuitApp) {
+			// Closing the last window on Windows/Linux with closeToTray: false will
+			// end the process. Approve the quit latch now and trigger app.quit() on
+			// the next turn after close persistence finishes so before-quit never
+			// prompts a second time for the exact same running tasks.
+			approved = true;
+			setImmediate(() => app.quit());
+		}
+		return confirmed;
 	} finally {
 		asking = false;
 	}

@@ -4,6 +4,7 @@ import { redactBotSecrets } from "./secrets";
 
 const SKILL_NAME_RE = /^[a-z0-9][a-z0-9-]{1,62}$/;
 const MAX_SKILL_CONTENT_CHARS = 32_000;
+const LEADING_FRONTMATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n+|$)/;
 
 export const BOT_SAVE_SKILL_HOST_TOOL: HostToolDefinition = {
 	name: "bot_save_skill",
@@ -34,6 +35,9 @@ export const BOT_SAVE_SKILL_HOST_TOOL: HostToolDefinition = {
 export interface ValidatedBotSkill {
 	name: string;
 	description: string;
+	/** Clean frontmatter-free markdown body suitable for Core `manage_skill` RPC (which adds its own YAML frontmatter). */
+	body: string;
+	/** Full `SKILL.md` file content including YAML frontmatter. */
 	markdown: string;
 }
 
@@ -46,7 +50,12 @@ export function validateAndFormatBotSkill(args: Record<string, unknown>): Valida
 	if (!rawDescription || rawDescription.length > 280) {
 		throw new Error("Skill description is required and must be at most 280 characters.");
 	}
-	const rawContent = typeof args.content === "string" ? args.content.trim() : "";
+	let rawContent = typeof args.content === "string" ? args.content.trim() : "";
+	const fmMatch = LEADING_FRONTMATTER_RE.exec(rawContent);
+	if (fmMatch && /^(?:name|description)\s*:/m.test(fmMatch[1] ?? "")) {
+		const stripped = rawContent.slice(fmMatch[0].length).trim();
+		if (stripped) rawContent = stripped;
+	}
 	if (!rawContent) {
 		throw new Error("Skill content is required.");
 	}
@@ -54,5 +63,5 @@ export function validateAndFormatBotSkill(args: Record<string, unknown>): Valida
 	const cleanBody = safeSlice(redactBotSecrets(rawContent), MAX_SKILL_CONTENT_CHARS);
 	const yamlDesc = JSON.stringify(cleanDescription);
 	const markdown = `---\nname: ${rawName}\ndescription: ${yamlDesc}\n---\n\n${cleanBody}\n`;
-	return { name: rawName, description: cleanDescription, markdown };
+	return { name: rawName, description: cleanDescription, body: cleanBody, markdown };
 }

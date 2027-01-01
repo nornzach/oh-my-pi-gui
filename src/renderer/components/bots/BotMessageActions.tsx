@@ -13,11 +13,12 @@ import {
 	RotateCw,
 	Search,
 	Shield,
+	Trash2,
 	Volume2,
 	VolumeX,
 	X,
 } from "lucide-react";
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import type { BotApprovalMode, BotProfile } from "../../../shared/bot-protocol";
 import { copyText, cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -25,6 +26,7 @@ import { isImeKeyEvent } from "../../lib/ime";
 import { speakText, stopSpeaking } from "../../lib/voice";
 import { useBotHostStore } from "../../stores/bot-host";
 import { toast } from "../../stores/toast";
+import { findRangesInRow, findTextSpans, paintFindHighlights } from "../chat/transcript-find";
 import { ModelValueSelect } from "../settings/ModelValueSelect";
 import { BotContextRing } from "./BotContextRing";
 import { useBotWorkspaceActive } from "./bot-workspace-context";
@@ -36,6 +38,7 @@ export interface BotMessageActionBarProps {
 	onEdit?: () => void;
 	onRetry?: () => void;
 	onBranch?: () => void;
+	onDelete?: () => void;
 	disabled?: boolean;
 }
 
@@ -46,6 +49,7 @@ export const BotMessageActionBar = memo(function BotMessageActionBar({
 	onEdit,
 	onRetry,
 	onBranch,
+	onDelete,
 	disabled = false,
 }: BotMessageActionBarProps) {
 	const t = useT();
@@ -119,7 +123,7 @@ export const BotMessageActionBar = memo(function BotMessageActionBar({
 		});
 	};
 
-	if (!content && !onRetry) return null;
+	if (!content && !onRetry && !onDelete) return null;
 
 	return (
 		<div
@@ -202,6 +206,19 @@ export const BotMessageActionBar = memo(function BotMessageActionBar({
 					<RotateCw size={12} />
 				</button>
 			)}
+			{onDelete && (
+				<button
+					type="button"
+					disabled={disabled}
+					data-bot-message-delete=""
+					onClick={onDelete}
+					aria-label={t("common.delete")}
+					title={t("common.delete")}
+					className="omp-pressable flex size-6 items-center justify-center rounded-md text-(--omp-dim) hover:bg-(--omp-error-dim) hover:text-(--omp-error) disabled:opacity-40"
+				>
+					<Trash2 size={12} />
+				</button>
+			)}
 		</div>
 	);
 });
@@ -215,6 +232,80 @@ export interface BotInlineFindBarProps {
 	onQueryChange: (next: string) => void;
 	onStep: (delta: 1 | -1) => void;
 	onClose: () => void;
+}
+
+function collectTextNodes(root: Node, out: Text[] = []): Text[] {
+	for (let child = root.firstChild; child; child = child.nextSibling) {
+		if (child.nodeType === 3) {
+			out.push(child as Text);
+		} else if (child.hasChildNodes()) {
+			collectTextNodes(child, out);
+		}
+	}
+	return out;
+}
+
+/** Collect DOM text Ranges matching `query` inside a bot/group message row (markdown + plain user/system prose). */
+export function findBotMessageRanges(row: HTMLElement, query: string): Range[] {
+	if (typeof document === "undefined" || typeof document.createRange !== "function") {
+		return [];
+	}
+	const hasNodeFilter = typeof NodeFilter !== "undefined" && typeof document.createTreeWalker === "function";
+	const ranges = hasNodeFilter ? findRangesInRow(row, query) : [];
+	const selector = hasNodeFilter ? "[data-bot-find-text]" : ".markdown-body, [data-bot-find-text]";
+	for (const scope of row.querySelectorAll<HTMLElement>(selector)) {
+		const nodes = collectTextNodes(scope);
+		for (const { start, end } of findTextSpans(
+			nodes.map(node => node.data),
+			query,
+		)) {
+			const range = document.createRange();
+			if (typeof range.setStart !== "function" || typeof range.setEnd !== "function") return ranges;
+			range.setStart(nodes[start.node]!, start.offset);
+			range.setEnd(nodes[end.node]!, end.offset);
+			ranges.push(range);
+		}
+	}
+	return ranges;
+}
+
+/** Paint CSS Custom Highlight API inline ranges for mounted bot/group message rows. */
+export function useBotTranscriptFindHighlights(options: {
+	containerRef: RefObject<HTMLElement | null>;
+	open: boolean;
+	query: string;
+	activeMessageId: string | null;
+	paneKey: string;
+	version: number;
+}): void {
+	const { containerRef, open, query, activeMessageId, paneKey, version } = options;
+	useEffect(() => {
+		void version;
+		const trimmed = query.trim();
+		const root = containerRef.current;
+		if (!open || !trimmed || !root) {
+			paintFindHighlights([], null, paneKey);
+			return;
+		}
+		const all: Range[] = [];
+		let current: Range | null = null;
+		for (const row of root.querySelectorAll<HTMLElement>("[data-bot-message-id]")) {
+			const rowRanges = findBotMessageRanges(row, trimmed);
+			for (const range of rowRanges) all.push(range);
+			if (
+				current === null &&
+				activeMessageId &&
+				row.getAttribute("data-bot-message-id") === activeMessageId &&
+				rowRanges.length > 0
+			) {
+				current = rowRanges[0]!;
+			}
+		}
+		paintFindHighlights(all, current, paneKey);
+		return () => {
+			paintFindHighlights([], null, paneKey);
+		};
+	}, [containerRef, open, query, activeMessageId, paneKey, version]);
 }
 
 export function BotInlineFindBar({

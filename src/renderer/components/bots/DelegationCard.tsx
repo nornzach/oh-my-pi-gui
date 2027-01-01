@@ -8,7 +8,9 @@ import {
 	GitBranch,
 	HelpCircle,
 	Loader2,
+	Lock,
 	PanelRightOpen,
+	RotateCcw,
 	ShieldAlert,
 	Square,
 	X,
@@ -54,6 +56,43 @@ const LiveDelegationPhrase = memo(function LiveDelegationPhrase({
 	);
 });
 
+const LiveDelegationLockBadge = memo(function LiveDelegationLockBadge({
+	botId,
+	variant,
+}: {
+	botId: string;
+	variant: "compact" | "detailed";
+}) {
+	const t = useT();
+	const workspaceActive = useBotWorkspaceActive();
+	const lock = useBotHostStore(s => {
+		if (!workspaceActive) return null;
+		const run = s.runs.find(
+			r => r.botId === botId && (r.state === "running" || r.state === "queued") && Boolean(r.waitingOnResource),
+		);
+		return run?.waitingOnResource ?? null;
+	});
+	if (!lock) return null;
+	const label = t(lock.kind === "browser" ? "bots.lock.waitingBrowser" : "bots.lock.waitingWorkspace", {
+		holder: lock.holderBotName,
+	});
+	return (
+		<span
+			data-resource-lock-wait={lock.kind}
+			title={lock.target ? `${label} (${lock.target})` : label}
+			className={cx(
+				"inline-flex items-center gap-1 rounded-full border border-(--omp-warning)/35 bg-(--omp-warning-dim) font-medium text-(--omp-warning)",
+				variant === "compact"
+					? "max-w-[180px] truncate px-1.5 py-px text-omp-xxs"
+					: "w-fit max-w-full px-2 py-0.5 text-omp-xxs",
+			)}
+		>
+			<Lock size={10} className="shrink-0" />
+			<span className="truncate">{label}</span>
+		</span>
+	);
+});
+
 export interface DelegationCardProps {
 	delegation: BotDelegation;
 	fromBot?: BotProfile;
@@ -64,6 +103,7 @@ export interface DelegationCardProps {
 	onResolveApproval?: (approvalId: string, approved: boolean, choice?: string) => void | Promise<void>;
 	onAnswerDelegation?: (workRef: string, answer: string) => void | Promise<unknown>;
 	onCancelDelegation?: (workRef: string) => void | Promise<unknown>;
+	onRetryDelegation?: (workRef: string) => void | Promise<unknown>;
 	onSelectBot?: (botId: string) => void;
 	onInspectTeammate?: (botId: string) => void;
 }
@@ -78,17 +118,21 @@ export const DelegationCard = memo(function DelegationCard({
 	onResolveApproval,
 	onAnswerDelegation,
 	onCancelDelegation,
+	onRetryDelegation,
 	onSelectBot,
 	onInspectTeammate,
 }: DelegationCardProps) {
 	const t = useT();
 	const workspaceActive = useBotWorkspaceActive();
 	const storeCancelDelegation = useBotHostStore(s => s.cancelDelegation);
+	const storeRetryDelegation = useBotHostStore(s => s.retryDelegation);
 	const now = useMinuteTick(workspaceActive && mode !== "hidden");
 	const [resolvingId, setResolvingId] = useState<string | null>(null);
 	const resolvingIdRef = useRef<string | null>(null);
 	const [cancelling, setCancelling] = useState(false);
 	const cancellingRef = useRef(false);
+	const [retrying, setRetrying] = useState(false);
+	const retryingRef = useRef(false);
 	const [askReply, setAskReply] = useState("");
 	const [askBusy, setAskBusy] = useState(false);
 	const askBusyRef = useRef(false);
@@ -112,14 +156,16 @@ export const DelegationCard = memo(function DelegationCard({
 		setResolvingId(prev => (prev && prev !== pendingApprovalId ? null : prev));
 	}, [pendingApprovalId]);
 
-	// biome-ignore lint/correctness/useExhaustiveDependencies: reset ask-back/cancel draft/error when switching delegations
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset ask-back/cancel/retry draft/error when switching delegations
 	useEffect(() => {
 		askBusyRef.current = false;
 		cancellingRef.current = false;
+		retryingRef.current = false;
 		setAskReply("");
 		setAskBusy(false);
 		setAskError(null);
 		setCancelling(false);
+		setRetrying(false);
 	}, [delegation.id, delegation.workRef]);
 
 	useEffect(() => {
@@ -137,8 +183,26 @@ export const DelegationCard = memo(function DelegationCard({
 	if (mode === "hidden") return null;
 
 	const isLive = delegation.state === "running" || delegation.state === "queued" || delegation.state === "waiting";
+	const canRetry = delegation.state === "failed" || delegation.state === "cancelled";
 	const targetName = toBot?.name ?? delegation.toBotName ?? delegation.toBotId;
 	const sourceName = fromBot?.name ?? delegation.fromBotName ?? delegation.fromBotId;
+
+	const handleRetry = () => {
+		if (!canRetry || retrying || retryingRef.current) return;
+		const targetWorkRef = delegation.workRef;
+		retryingRef.current = true;
+		setRetrying(true);
+		const runRetry = onRetryDelegation ?? storeRetryDelegation;
+		void Promise.resolve()
+			.then(() => runRetry(targetWorkRef))
+			.catch(() => undefined)
+			.finally(() => {
+				if (activeWorkRef.current === targetWorkRef) {
+					retryingRef.current = false;
+					if (mountedRef.current) setRetrying(false);
+				}
+			});
+	};
 
 	const handleCancel = () => {
 		if (!isLive || cancelling || cancellingRef.current) return;
@@ -357,6 +421,7 @@ export const DelegationCard = memo(function DelegationCard({
 					{delegation.state === "running" && (
 						<LiveDelegationPhrase botId={delegation.toBotId} overridePhrase={livePhrase} variant="compact" />
 					)}
+					{isLive && <LiveDelegationLockBadge botId={delegation.toBotId} variant="compact" />}
 					<span title={stampTitle} className="shrink-0 text-omp-xxs tabular-nums text-(--omp-dim)">
 						{stampText}
 					</span>
@@ -373,6 +438,22 @@ export const DelegationCard = memo(function DelegationCard({
 							>
 								<Square size={9} className="fill-current" />
 								<span>{t("bots.delegation.cancel")}</span>
+							</button>
+						</>
+					)}
+					{canRetry && (
+						<>
+							<span className="h-3 w-px shrink-0 bg-(--omp-border-muted)" />
+							<button
+								type="button"
+								disabled={retrying}
+								data-bot-delegation-retry={delegation.workRef}
+								onClick={handleRetry}
+								title={t("bots.delegation.retry")}
+								className="inline-flex shrink-0 items-center gap-0.5 text-omp-xxs font-medium text-(--omp-accent) transition-opacity hover:underline disabled:cursor-not-allowed disabled:opacity-45"
+							>
+								<RotateCcw size={10} className={cx(retrying && "animate-spin")} />
+								<span>{retrying ? t("bots.delegation.retrying") : t("bots.delegation.retry")}</span>
 							</button>
 						</>
 					)}
@@ -457,6 +538,19 @@ export const DelegationCard = memo(function DelegationCard({
 							<span>{t("bots.delegation.cancel")}</span>
 						</button>
 					)}
+					{canRetry && (
+						<button
+							type="button"
+							disabled={retrying}
+							data-bot-delegation-retry={delegation.workRef}
+							onClick={handleRetry}
+							title={t("bots.delegation.retry")}
+							className="inline-flex items-center gap-1 rounded-md border border-(--omp-accent)/35 bg-(--omp-accent-dim)/60 px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-accent) transition-colors hover:bg-(--omp-accent-dim) disabled:cursor-not-allowed disabled:opacity-45"
+						>
+							<RotateCcw size={10} className={cx(retrying && "animate-spin")} />
+							<span>{retrying ? t("bots.delegation.retrying") : t("bots.delegation.retry")}</span>
+						</button>
+					)}
 					{onInspectTeammate && toBot && (
 						<button
 							type="button"
@@ -496,6 +590,7 @@ export const DelegationCard = memo(function DelegationCard({
 			{delegation.state === "running" && (
 				<LiveDelegationPhrase botId={delegation.toBotId} overridePhrase={livePhrase} variant="detailed" />
 			)}
+			{isLive && <LiveDelegationLockBadge botId={delegation.toBotId} variant="detailed" />}
 			{delegation.result && delegation.state !== "waiting" && (
 				<div className="omp-bot-surface-subtle line-clamp-3 rounded-lg px-2.5 py-1.5 text-omp-xxs text-(--omp-muted)">
 					{delegation.result}

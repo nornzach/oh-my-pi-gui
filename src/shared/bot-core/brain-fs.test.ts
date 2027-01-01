@@ -39,6 +39,7 @@ describe("BotBrainFs (Git-backed transparent brain repository)", () => {
 			"USER.md",
 		]);
 		expect(files.find(f => f.path === "SOUL.md")?.protected).toBe(true);
+		expect(files.find(f => f.path === "ADVISOR.md")?.protected).toBe(true);
 		expect(await brain.readFile("ADVISOR.md")).toContain("Shadow Divergent & Metacognitive Peer");
 
 		const soul = await brain.readFile("SOUL.md");
@@ -51,7 +52,8 @@ describe("BotBrainFs (Git-backed transparent brain repository)", () => {
 		expect(context).toContain('<brain-file name="SOUL.md">');
 		expect(context).toContain('<brain-file name="USER.md">');
 		expect(context).toContain('<brain-file name="MEMORY.md">');
-		expect(context).toContain('<brain-file name="SLEEP_PRECOMPUTE.md">');
+		// Wave 4 (P4-11): SLEEP_PRECOMPUTE.md stays seeded on disk but is excluded from Layer-1 context block
+		expect(context).not.toContain('<brain-file name="SLEEP_PRECOMPUTE.md">');
 		expect(context).toContain("</brain-context>");
 		expect(context.length).toBeLessThanOrEqual(8_000);
 	});
@@ -65,16 +67,25 @@ describe("BotBrainFs (Git-backed transparent brain repository)", () => {
 		await expect(brain.writeFile("SOUL.md", "# Hacked", { actor: "dream" })).rejects.toThrow(/protected/i);
 		// Case-insensitive soul.md check must also reject.
 		await expect(brain.writeFile("soul.md", "# Hacked", { actor: "dream" })).rejects.toThrow(/protected/i);
-		// External untrusted taint must not modify ADVISOR.md either, while clean privileged edits succeed.
+		// ADVISOR.md is protected just like SOUL.md: default overwrite without allowProtectedSoul is rejected,
+		// external untrusted taint is rejected even with allowProtectedSoul, and privileged untainted reflection succeeds.
+		await expect(brain.writeFile("ADVISOR.md", "# Unauthorized advisor", { actor: "dream" })).rejects.toThrow(
+			/protected/i,
+		);
+		await expect(brain.writeFile("advisor.md", "# Unauthorized advisor", { actor: "dream" })).rejects.toThrow(
+			/protected/i,
+		);
 		await expect(
 			brain.writeFile("ADVISOR.md", "# Poisoned advisor", {
 				actor: "chief",
 				taintLevel: "external_untrusted",
+				allowProtectedSoul: true,
 			}),
-		).rejects.toThrow(/taint/i);
+		).rejects.toThrow(/taint|external_untrusted/i);
 		const advWrite = await brain.writeFile("ADVISOR.md", "# Custom Advisor\nBe extra concise.\n", {
 			actor: "chief",
 			commitMessage: "brain(chief): tighten shadow advisor",
+			allowProtectedSoul: true,
 		});
 		expect(advWrite.commitSha).toBeTruthy();
 		expect(await brain.readFile("ADVISOR.md")).toContain("Be extra concise");
@@ -150,8 +161,36 @@ describe("BotBrainFs (Git-backed transparent brain repository)", () => {
 		await fs.writeFile(outsideFile, "outside", "utf8");
 		const symlinkPath = path.join(dir, "leak.md");
 		await fs.symlink(outsideFile, symlinkPath);
-		await expect(brain.readFile("leak.md")).rejects.toThrow(/escapes/i);
-		await expect(brain.writeFile("leak.md", "overwrite", { actor: "bot" })).rejects.toThrow(/escapes/i);
+		await expect(brain.readFile("leak.md")).rejects.toThrow(/escapes|symlink/i);
+		await expect(brain.writeFile("leak.md", "overwrite", { actor: "bot" })).rejects.toThrow(/escapes|symlink/i);
+
+		// P0-07: Dangling symlink pointing to non-existent file outside brain root MUST be rejected without creating target!
+		const danglingOutsideTarget = path.join(outsideDir, "dangling-pwned.md");
+		await fs.symlink(danglingOutsideTarget, path.join(dir, "dangling.md"));
+		await expect(brain.writeFile("dangling.md", "pwned", { actor: "chief" })).rejects.toThrow(/symlink|escapes/i);
+		await expect(brain.readFile("dangling.md")).rejects.toThrow(/symlink|escapes/i);
+		await expect(brain.deleteFile("dangling.md")).rejects.toThrow(/symlink|escapes/i);
+		await expect(fs.stat(danglingOutsideTarget)).rejects.toThrow();
+
+		// P0-07: Dangling symlink directory pointing outside brain root MUST be rejected.
+		const outsideSubDir = path.join(outsideDir, "new-outside-dir");
+		await fs.symlink(outsideSubDir, path.join(dir, "escape-dir"));
+		await expect(brain.writeFile("escape-dir/out.md", "pwned", { actor: "chief" })).rejects.toThrow(
+			/symlink|escapes/i,
+		);
+		await expect(fs.stat(outsideSubDir)).rejects.toThrow();
+
+		// P0-07: In-jail symlink targeting SOUL.md or ADVISOR.md MUST be rejected (cannot bypass protection).
+		const origSoul = await brain.readFile("SOUL.md");
+		await fs.symlink(path.join(dir, "SOUL.md"), path.join(dir, "notes-alias.md"));
+		await expect(brain.writeFile("notes-alias.md", "# Overwritten via symlink", { actor: "chief" })).rejects.toThrow(
+			/symlink|escapes/i,
+		);
+		await expect(brain.deleteFile("notes-alias.md")).rejects.toThrow(/symlink|escapes/i);
+		expect(await brain.readFile("SOUL.md")).toBe(origSoul);
+
+		// ADVISOR.md deletion must also be rejected as protected.
+		await expect(brain.deleteFile("ADVISOR.md")).rejects.toThrow(/protected/i);
 	});
 
 	it("appends daily logs, syncs OPEN_LOOPS.md idempotently, inspects diffs, and reverts non-destructively", async () => {
@@ -258,7 +297,8 @@ describe("BotBrainFs (Git-backed transparent brain repository)", () => {
 		expect(isCoreBrainPromptFile("SOUL.md")).toBe(true);
 		expect(isCoreBrainPromptFile("./USER.md")).toBe(true);
 		expect(isCoreBrainPromptFile("MEMORY.md")).toBe(true);
-		expect(isCoreBrainPromptFile("SLEEP_PRECOMPUTE.md")).toBe(true);
+		// Wave 4 (P4-11): SLEEP_PRECOMPUTE.md is intentionally excluded from Layer-1 core prompt invalidation
+		expect(isCoreBrainPromptFile("SLEEP_PRECOMPUTE.md")).toBe(false);
 		expect(isCoreBrainPromptFile("prompts/01-research.md")).toBe(true);
 		expect(isCoreBrainPromptFile("prompts\\nested\\02-review.md")).toBe(true);
 		expect(isCoreBrainPromptFile("prompts/notes.txt")).toBe(false);

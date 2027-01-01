@@ -11,7 +11,12 @@ import type {
 	BotToolStep,
 } from "../bot-protocol";
 import { defaultExecutiveSettings } from "../bot-protocol";
-import { buildAutonomySnapshot, classifyAutonomyAudit, classifyAutonomyTool } from "./autonomy-snapshot";
+import {
+	buildAutonomySnapshot,
+	CIRCUIT_BREAKER_THRESHOLD,
+	classifyAutonomyAudit,
+	classifyAutonomyTool,
+} from "./autonomy-snapshot";
 
 const NOW = 1_770_000_000_000;
 
@@ -84,7 +89,7 @@ describe("autonomy-snapshot", () => {
 				schedule: { kind: "interval", everyMs: 21_600_000, anchor: NOW - 21_600_000 },
 				enabled: true,
 				nextRunAt: NOW + 7_200_000,
-				consecutiveFailures: 3,
+				consecutiveFailures: 5,
 				track: "sleep_dream",
 				createdAt: NOW - 10_000_000,
 				updatedAt: NOW - 10_000_000,
@@ -134,6 +139,8 @@ describe("autonomy-snapshot", () => {
 				model: "anthropic/claude-sonnet-4",
 				inputTokens: 500,
 				outputTokens: 50,
+				cacheReadTokens: 200,
+				cacheWriteTokens: 50,
 				costUsd: 0.004,
 				turns: 1,
 			},
@@ -372,12 +379,19 @@ describe("autonomy-snapshot", () => {
 		});
 
 		// Tracks: always 4 in canonical order
+		expect(CIRCUIT_BREAKER_THRESHOLD).toBe(5);
 		expect(snap.tracks.map(t => t.track)).toEqual(["heartbeat", "sleep_dream", "proactive_exec", "weekly_evolution"]);
 		expect(snap.tracks[0]?.running).toBe(true);
 		expect(snap.tracks[0]?.activeRunId).toBe("run-t1-live");
 		expect(snap.tracks[1]?.circuitBroken).toBe(true);
 		expect(snap.tracks[1]?.lastRun?.error).toBe("Upstream timeout");
 		expect(snap.tracks[1]?.lastRun?.durationMs).toBe(9_000);
+		// P2-13: cacheReadTokens + cacheWriteTokens are preserved & included in recentCalls total tokens
+		expect(snap.tracks[1]?.lastRun?.inputTokens).toBe(500);
+		expect(snap.tracks[1]?.lastRun?.outputTokens).toBe(50);
+		expect(snap.tracks[1]?.lastRun?.cacheReadTokens).toBe(200);
+		expect(snap.tracks[1]?.lastRun?.cacheWriteTokens).toBe(50);
+		expect(snap.recentCalls.find(c => c.id === "run:run-t2-fail")?.tokens).toBe(800);
 		expect(snap.tracks[2]?.enabled).toBe(false);
 		expect(snap.tracks[3]?.lastRun).toBeNull();
 
@@ -405,7 +419,7 @@ describe("autonomy-snapshot", () => {
 		expect(snap.subconscious.pendingThoughtsCount).toBe(2);
 		expect(snap.subconscious.innerThoughts[0]?.id).toBe("th-high");
 
-		// Scoping to WORKER filters recentCalls to WORKER only, while still surfacing Chief's tracks as fallback
+		// P1-71: Scoping to WORKER strictly isolates tracks & recentCalls to WORKER (never leaks Chief's routines/runs)
 		const workerSnap = buildAutonomySnapshot({
 			now: NOW,
 			hostMode: "local",
@@ -418,7 +432,24 @@ describe("autonomy-snapshot", () => {
 			audit,
 		});
 		expect(workerSnap.recentCalls.map(c => c.name)).toEqual(["bot_lab"]);
-		expect(workerSnap.tracks[0]?.botName).toBe("Chief");
+		expect(workerSnap.tracks[0]?.botId).toBe(WORKER.id);
+		expect(workerSnap.tracks[0]?.botName).toBe("Researcher");
+		expect(workerSnap.tracks[0]?.running).toBe(false);
+		expect(workerSnap.tracks[0]?.lastRun).toBeNull();
+		expect(workerSnap.tracks[1]?.circuitBroken).toBe(false);
+
+		// P1-71: circuitBreaker threshold is strictly 5 (4 failures is NOT broken; 5 failures IS broken)
+		const fourFailSnap = buildAutonomySnapshot({
+			now: NOW,
+			hostMode: "local",
+			executiveSettings: defaultExecutiveSettings(),
+			bots: [CHIEF],
+			routines: routines.map(r => (r.id === "rt-t2" ? { ...r, consecutiveFailures: 4 } : r)),
+			runs,
+			toolSteps: [],
+			audit: [],
+		});
+		expect(fourFailSnap.tracks[1]?.circuitBroken).toBe(false);
 	});
 
 	it("links audit-triggered manual track runs with null routineId, hydrates trackRunSteps, and emits evolution timeline items", () => {

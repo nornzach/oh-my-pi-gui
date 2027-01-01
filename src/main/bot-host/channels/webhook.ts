@@ -13,6 +13,7 @@ import type {
 	MessagingChannelAdapter,
 	OutboundApprovalPayload,
 	OutboundBriefingPayload,
+	OutboundHumanRequestPayload,
 	WebhookChannelConfig,
 } from "./types";
 
@@ -27,13 +28,22 @@ export interface WebhookAdapterOptions {
 	maxRetries?: number;
 	retryBaseDelayMs?: number;
 	maxRetryDelayMs?: number;
-	sleepImpl?: (ms: number) => Promise<void>;
+	sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
-function defaultSleep(ms: number): Promise<void> {
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.resolve();
 	const deferred = Promise.withResolvers<void>();
-	const timer = setTimeout(() => deferred.resolve(), ms);
+	const onAbort = (): void => {
+		clearTimeout(timer);
+		deferred.resolve();
+	};
+	const timer = setTimeout(() => {
+		signal?.removeEventListener("abort", onAbort);
+		deferred.resolve();
+	}, ms);
 	timer.unref?.();
+	signal?.addEventListener("abort", onAbort, { once: true });
 	return deferred.promise;
 }
 
@@ -86,9 +96,15 @@ export async function computeFeishuSignature(timestampSec: string, signingSecret
 }
 
 /**
- * Compute generic webhook signature header (`sha256=<hex>`) over raw UTF-8 body.
+ * Compute generic webhook signature header (`sha256=<hex>`).
+ * When `timestampSec` is provided, binds `${timestampSec}.${rawBody}` into the HMAC
+ * to prevent replay attacks; omitting `timestampSec` preserves legacy raw-body signing.
  */
-export async function computeWebhookSignature(rawBody: string, signingSecret: string): Promise<string> {
+export async function computeWebhookSignature(
+	rawBody: string,
+	signingSecret: string,
+	timestampSec?: string,
+): Promise<string> {
 	const encoder = new TextEncoder();
 	const key = await crypto.subtle.importKey(
 		"raw",
@@ -97,8 +113,39 @@ export async function computeWebhookSignature(rawBody: string, signingSecret: st
 		false,
 		["sign"],
 	);
-	const sigBuffer = await crypto.subtle.sign("HMAC", key, encoder.encode(rawBody));
+	const payload = timestampSec?.trim() ? `${timestampSec.trim()}.${rawBody}` : rawBody;
+	const sigBuffer = await crypto.subtle.sign("HMAC", key, encoder.encode(payload));
 	return `sha256=${bytesToHex(new Uint8Array(sigBuffer))}`;
+}
+
+function constantTimeStringEqual(a: string, b: string): boolean {
+	if (a.length !== b.length) return false;
+	let diff = 0;
+	for (let i = 0; i < a.length; i += 1) {
+		diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+	}
+	return diff === 0;
+}
+
+/**
+ * Verify a generic webhook HMAC signature. Accepts timestamp-bound `${timestampSec}.${rawBody}`
+ * signatures when `timestampSec` is supplied, and falls back cleanly to legacy raw-body verification.
+ */
+export async function verifyWebhookSignature(
+	rawBody: string,
+	signingSecret: string,
+	signatureHeader: string | null | undefined,
+	timestampSec?: string | null,
+): Promise<boolean> {
+	const actual = signatureHeader?.trim().toLowerCase() ?? "";
+	if (!actual) return false;
+	const normalizedActual = actual.startsWith("sha256=") ? actual : `sha256=${actual}`;
+	if (timestampSec?.trim()) {
+		const expectedBound = (await computeWebhookSignature(rawBody, signingSecret, timestampSec.trim())).toLowerCase();
+		if (constantTimeStringEqual(normalizedActual, expectedBound)) return true;
+	}
+	const expectedLegacy = (await computeWebhookSignature(rawBody, signingSecret)).toLowerCase();
+	return constantTimeStringEqual(normalizedActual, expectedLegacy);
 }
 
 function buildFeishuBriefingBody(payload: OutboundBriefingPayload): Record<string, unknown> {
@@ -151,6 +198,33 @@ function buildFeishuApprovalBody(payload: OutboundApprovalPayload): Record<strin
 					content:
 						`**Bot:** ${payload.botName} · **Risk:** ${payload.riskCategory} · **ID:** \`${payload.approvalId}\`${taintNote}${branchNote}\n\n` +
 						truncate(payload.actionSummary, 3_000),
+				},
+			],
+		},
+	};
+}
+
+function buildFeishuHumanRequestBody(payload: OutboundHumanRequestPayload): Record<string, unknown> {
+	const parts: string[] = [
+		`**Bot:** ${payload.botName}${payload.kind ? ` · **Kind:** ${payload.kind}` : ""} · **ID:** \`${payload.requestId}\``,
+		"",
+		truncate(payload.prompt, 3_000),
+	];
+	if (payload.url) {
+		parts.push("", `[Open in OMP](${payload.url})`);
+	}
+	return {
+		msg_type: "interactive",
+		card: {
+			config: { wide_screen_mode: true },
+			header: {
+				title: { tag: "plain_text", content: truncate(`🙋 Needs Input: ${payload.title}`, 120) },
+				template: "purple",
+			},
+			elements: [
+				{
+					tag: "markdown",
+					content: parts.join("\n"),
 				},
 			],
 		},
@@ -219,6 +293,30 @@ function buildDiscordApprovalBody(payload: OutboundApprovalPayload, now: Date): 
 				title: truncate(`🔐 Approval Needed: ${payload.title}`, 256),
 				description: truncate(payload.actionSummary, 4_000),
 				color: payload.tainted ? 0xe74c3c : 0xf39c12,
+				fields,
+				timestamp: now.toISOString(),
+				footer: { text: `OMP · ${payload.botName}` },
+			},
+		],
+	};
+}
+
+function buildDiscordHumanRequestBody(payload: OutboundHumanRequestPayload, now: Date): Record<string, unknown> {
+	const fields: Array<{ name: string; value: string; inline?: boolean }> = [
+		{ name: "Bot", value: payload.botName, inline: true },
+		{ name: "Request ID", value: payload.requestId, inline: true },
+	];
+	if (payload.kind) {
+		fields.push({ name: "Kind", value: payload.kind, inline: true });
+	}
+	return {
+		username: payload.botName,
+		embeds: [
+			{
+				title: truncate(`🙋 Needs Input: ${payload.title}`, 256),
+				description: truncate(payload.prompt, 4_000),
+				color: 0x9b59b6,
+				...(payload.url ? { url: payload.url } : {}),
 				fields,
 				timestamp: now.toISOString(),
 				footer: { text: `OMP · ${payload.botName}` },
@@ -300,6 +398,36 @@ function buildSlackApprovalBody(payload: OutboundApprovalPayload): Record<string
 	};
 }
 
+function buildSlackHumanRequestBody(payload: OutboundHumanRequestPayload): Record<string, unknown> {
+	const contextElements: Array<{ type: "mrkdwn"; text: string }> = [
+		{ type: "mrkdwn", text: `*Bot:* ${payload.botName}` },
+		{ type: "mrkdwn", text: `*Request ID:* \`${payload.requestId}\`` },
+	];
+	if (payload.kind) {
+		contextElements.push({ type: "mrkdwn", text: `*Kind:* ${payload.kind}` });
+	}
+	if (payload.url) {
+		contextElements.push({ type: "mrkdwn", text: `<${payload.url}|Open in OMP>` });
+	}
+	return {
+		text: `🙋 Needs Input: ${payload.title}`,
+		blocks: [
+			{
+				type: "header",
+				text: { type: "plain_text", text: truncate(`🙋 ${payload.title}`, 150) },
+			},
+			{
+				type: "section",
+				text: { type: "mrkdwn", text: truncate(payload.prompt, 2_900) },
+			},
+			{
+				type: "context",
+				elements: contextElements,
+			},
+		],
+	};
+}
+
 function buildSlackTextBody(text: string): Record<string, unknown> {
 	return {
 		text: truncate(text, 2_900),
@@ -322,7 +450,7 @@ export class WebhookChannelAdapter implements MessagingChannelAdapter {
 	#maxRetries: number;
 	#retryBaseDelayMs: number;
 	#maxRetryDelayMs: number;
-	#sleepImpl: (ms: number) => Promise<void>;
+	#sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
 	#running = false;
 	#lastError?: string;
 
@@ -367,7 +495,7 @@ export class WebhookChannelAdapter implements MessagingChannelAdapter {
 		this.#running = false;
 	}
 
-	async sendBriefing(payload: OutboundBriefingPayload): Promise<ChannelSendResult> {
+	async sendBriefing(payload: OutboundBriefingPayload, signal?: AbortSignal): Promise<ChannelSendResult> {
 		const now = this.#now();
 		let body: Record<string, unknown>;
 		switch (this.#config.kind) {
@@ -389,10 +517,14 @@ export class WebhookChannelAdapter implements MessagingChannelAdapter {
 				};
 				break;
 		}
-		return this.#post(body, now);
+		return this.#post(body, now, signal);
 	}
 
-	async sendApproval(payload: OutboundApprovalPayload): Promise<ChannelSendResult> {
+	async sendApproval(
+		payload: OutboundApprovalPayload,
+		_chatId?: string,
+		signal?: AbortSignal,
+	): Promise<ChannelSendResult> {
 		const now = this.#now();
 		let body: Record<string, unknown>;
 		switch (this.#config.kind) {
@@ -414,10 +546,39 @@ export class WebhookChannelAdapter implements MessagingChannelAdapter {
 				};
 				break;
 		}
-		return this.#post(body, now);
+		return this.#post(body, now, signal);
 	}
 
-	async sendText(text: string, chatId?: string): Promise<ChannelSendResult> {
+	async sendHumanRequest(
+		payload: OutboundHumanRequestPayload,
+		_chatId?: string,
+		signal?: AbortSignal,
+	): Promise<ChannelSendResult> {
+		const now = this.#now();
+		let body: Record<string, unknown>;
+		switch (this.#config.kind) {
+			case "feishu":
+				body = buildFeishuHumanRequestBody(payload);
+				break;
+			case "discord":
+				body = buildDiscordHumanRequestBody(payload, now);
+				break;
+			case "slack":
+				body = buildSlackHumanRequestBody(payload);
+				break;
+			case "webhook":
+				body = {
+					event: "human_request",
+					channelId: this.id,
+					timestamp: now.toISOString(),
+					payload,
+				};
+				break;
+		}
+		return this.#post(body, now, signal);
+	}
+
+	async sendText(text: string, chatId?: string, signal?: AbortSignal): Promise<ChannelSendResult> {
 		const now = this.#now();
 		let body: Record<string, unknown>;
 		switch (this.#config.kind) {
@@ -442,12 +603,12 @@ export class WebhookChannelAdapter implements MessagingChannelAdapter {
 				};
 				break;
 		}
-		return this.#post(body, now);
+		return this.#post(body, now, signal);
 	}
 
 	async testConnection(): Promise<ChannelTestResult> {
 		const startedAt = Date.now();
-		if (!this.#config.webhookUrl.trim()) {
+		if (!(this.#config.webhookUrl?.trim() ?? "")) {
 			return { ok: false, message: "Webhook URL is empty", latencyMs: 0 };
 		}
 		const res = await this.sendText("OMP Chief of Staff channel connection test.");
@@ -458,8 +619,12 @@ export class WebhookChannelAdapter implements MessagingChannelAdapter {
 		return { ok: true, message: `Webhook (${this.kind}) responded with HTTP ${res.statusCode ?? 200}`, latencyMs };
 	}
 
-	async #post(bodyObj: Record<string, unknown>, initialNow: Date): Promise<ChannelSendResult> {
-		const webhookUrl = this.#config.webhookUrl.trim();
+	async #post(
+		bodyObj: Record<string, unknown>,
+		initialNow: Date,
+		callerSignal?: AbortSignal,
+	): Promise<ChannelSendResult> {
+		const webhookUrl = this.#config.webhookUrl?.trim() ?? "";
 		if (!webhookUrl) {
 			const error = "Webhook URL is empty";
 			this.#lastError = error;
@@ -467,6 +632,11 @@ export class WebhookChannelAdapter implements MessagingChannelAdapter {
 		}
 
 		for (let attempt = 0; attempt <= this.#maxRetries; attempt += 1) {
+			if (callerSignal?.aborted) {
+				const error = "Webhook delivery aborted";
+				this.#lastError = error;
+				return { ok: false, channelId: this.id, kind: this.kind, error };
+			}
 			const attemptNow = attempt === 0 ? initialNow : this.#now();
 			try {
 				const payloadObj: Record<string, unknown> = { ...bodyObj };
@@ -488,15 +658,20 @@ export class WebhookChannelAdapter implements MessagingChannelAdapter {
 				const rawBody = JSON.stringify(payloadObj);
 
 				if (this.#config.kind !== "feishu" && this.#config.signingSecret) {
+					const signature = await computeWebhookSignature(rawBody, this.#config.signingSecret, timestampSec);
 					headers["X-Omp-Timestamp"] = timestampSec;
-					headers["X-Omp-Signature"] = await computeWebhookSignature(rawBody, this.#config.signingSecret);
+					headers["X-Webhook-Timestamp"] = timestampSec;
+					headers["X-Omp-Signature"] = signature;
+					headers["X-Omp-Signature-256"] = signature;
 				}
 
+				const timeoutSignal = AbortSignal.timeout(WEBHOOK_TIMEOUT_MS);
+				const fetchSignal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
 				const response = await this.#fetchImpl(webhookUrl, {
 					method: "POST",
 					headers,
 					body: rawBody,
-					signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+					signal: fetchSignal,
 				});
 
 				if (!response.ok) {
@@ -504,7 +679,7 @@ export class WebhookChannelAdapter implements MessagingChannelAdapter {
 					const error = detail ? `HTTP ${response.status}: ${detail}` : `HTTP ${response.status}`;
 
 					if (response.status === 429) {
-						if (attempt < this.#maxRetries) {
+						if (attempt < this.#maxRetries && !callerSignal?.aborted) {
 							const retryAfterMs = parseRetryAfterMs(response.headers?.get?.("retry-after") ?? null, attemptNow);
 							const delayMs =
 								retryAfterMs !== null
@@ -512,7 +687,16 @@ export class WebhookChannelAdapter implements MessagingChannelAdapter {
 									: Math.min(this.#maxRetryDelayMs, this.#retryBaseDelayMs * 2 ** attempt);
 							if (delayMs <= this.#maxRetryDelayMs) {
 								this.#lastError = error;
-								await this.#sleepImpl(delayMs);
+								await this.#sleepImpl(delayMs, callerSignal);
+								if (callerSignal?.aborted) {
+									return {
+										ok: false,
+										channelId: this.id,
+										kind: this.kind,
+										error: "Webhook delivery aborted",
+										statusCode: 429,
+									};
+								}
 								continue;
 							}
 						}
@@ -527,10 +711,19 @@ export class WebhookChannelAdapter implements MessagingChannelAdapter {
 					}
 
 					if (response.status >= 500 && response.status < 600) {
-						if (attempt < this.#maxRetries) {
+						if (attempt < this.#maxRetries && !callerSignal?.aborted) {
 							const delayMs = Math.min(this.#maxRetryDelayMs, this.#retryBaseDelayMs * 2 ** attempt);
 							this.#lastError = error;
-							await this.#sleepImpl(delayMs);
+							await this.#sleepImpl(delayMs, callerSignal);
+							if (callerSignal?.aborted) {
+								return {
+									ok: false,
+									channelId: this.id,
+									kind: this.kind,
+									error: "Webhook delivery aborted",
+									statusCode: response.status,
+								};
+							}
 							continue;
 						}
 						this.#lastError = error;
@@ -577,10 +770,22 @@ export class WebhookChannelAdapter implements MessagingChannelAdapter {
 				};
 			} catch (err) {
 				const error = err instanceof Error ? err.message : String(err);
+				if (callerSignal?.aborted) {
+					this.#lastError = error;
+					return {
+						ok: false,
+						channelId: this.id,
+						kind: this.kind,
+						error,
+					};
+				}
 				if (attempt < this.#maxRetries) {
 					const delayMs = Math.min(this.#maxRetryDelayMs, this.#retryBaseDelayMs * 2 ** attempt);
 					this.#lastError = error;
-					await this.#sleepImpl(delayMs);
+					await this.#sleepImpl(delayMs, callerSignal);
+					if (callerSignal?.aborted) {
+						return { ok: false, channelId: this.id, kind: this.kind, error: "Webhook delivery aborted" };
+					}
 					continue;
 				}
 				this.#lastError = error;

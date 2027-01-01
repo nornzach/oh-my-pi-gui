@@ -9,7 +9,7 @@ import { useUiStore } from "../../stores/ui";
 import { Button, Spinner } from "../common";
 import { CopyButton } from "../common/CopyButton";
 import { McpServerWizard } from "../panels/mcp/McpServerWizard";
-import { BotConnectorOAuthBar, BotConnectorRow } from "./BotConnectorCard";
+import { BotConnectorOAuthBar, BotConnectorRow, resolveConnectorScope } from "./BotConnectorCard";
 import { useBotWorkspaceActive } from "./bot-workspace-context";
 
 const CONNECTOR_POPOVER_LIMIT = 500;
@@ -33,11 +33,14 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 	onCloseRef.current = onClose;
 
 	const hostMode = useBotHostStore(s => s.hostMode);
+	const hostBackend = useBotHostStore(s => s.hostBackend);
+	const hostCapabilities = useBotHostStore(s => s.hostCapabilities);
 	const snapshot = useBotHostStore(s => s.connectorSnapshot);
 	const snapshotBotId = useBotHostStore(s => s.connectorSnapshotBotId);
 	const loading = useBotHostStore(s => s.connectorsLoading);
 	const error = useBotHostStore(s => s.connectorsError);
 	const pendingOAuth = useBotHostStore(s => s.pendingOAuth);
+	const connectorScope = resolveConnectorScope(hostMode, hostBackend, hostCapabilities);
 
 	const [query, setQuery] = useState("");
 	const [activeTab, setActiveTab] = useState<ConnectorFilterTab>("active");
@@ -217,8 +220,13 @@ export function BotConnectorPopover({ open, botId, onClose, onSummaryChange }: B
 					<span className="truncate text-omp-xs font-semibold text-(--omp-text)">
 						{t("bots.connectors.popoverTitle")}
 					</span>
-					<span className="shrink-0 rounded-full bg-(--omp-badge-bg) px-1.5 py-0.5 text-omp-xxs text-(--omp-muted)">
-						{t("bots.connectors.sharedBadge")}
+					<span
+						data-connector-scope={connectorScope}
+						className="shrink-0 rounded-full bg-(--omp-badge-bg) px-1.5 py-0.5 text-omp-xxs text-(--omp-muted)"
+					>
+						{connectorScope === "per-bot-container"
+							? t("bots.connectors.scopePerBotContainer")
+							: t("bots.connectors.scopeSharedOnHost")}
 					</span>
 				</div>
 				<div className="flex shrink-0 items-center gap-1">

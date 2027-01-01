@@ -138,6 +138,45 @@ function persistDailySpend(record: DailySpendRecord): void {
 }
 
 const firedAlertKeys = new Set<string>();
+const recordedBotRunCostIds = new Set<string>();
+const MAX_RECORDED_BOT_RUN_COST_IDS = 2_000;
+
+function monthKey(now = Date.now()): string {
+	const d = new Date(now);
+	return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function trackBotRunCostId(runId: string): boolean {
+	if (!runId) return true;
+	if (recordedBotRunCostIds.has(runId)) return false;
+	recordedBotRunCostIds.add(runId);
+	while (recordedBotRunCostIds.size > MAX_RECORDED_BOT_RUN_COST_IDS) {
+		const oldest = recordedBotRunCostIds.values().next().value;
+		if (oldest === undefined) break;
+		recordedBotRunCostIds.delete(oldest);
+	}
+	return true;
+}
+
+export interface BotRunCostAlertParams {
+	runId: string;
+	botId: string;
+	botName?: string | null;
+	costUsd: number;
+	now?: number;
+}
+
+export interface WorkspaceBudgetAlertParams {
+	scope: "workspace" | "bot";
+	period: "daily" | "monthly";
+	botId?: string | null;
+	botName?: string | null;
+	spentUsd: number;
+	capUsd: number;
+	thresholdPercent: number;
+	exceeded: boolean;
+	at?: number;
+}
 
 interface CostAlertsState extends CostAlertsConfig {
 	dailySpendUsd: number;
@@ -200,6 +239,7 @@ export const useCostAlertsStore = create<CostAlertsState>()((set, get) => ({
 	},
 	resetFired: () => {
 		firedAlertKeys.clear();
+		recordedBotRunCostIds.clear();
 		memoryDailySpend = { day: todayKey(), totalUsd: 0 };
 		const storage = safeStorage();
 		if (storage) {
@@ -274,6 +314,86 @@ export function evaluateSessionCostAlert(params: {
 			});
 		}
 	}
+}
+
+/**
+ * Record a settled bot run's cost into rolling daily spend (deduplicated by `runId`)
+ * and evaluate the shared daily spend alert threshold across coding sessions + bots (F-26).
+ */
+export function evaluateBotRunCostAlert(params: BotRunCostAlertParams): number {
+	const costUsd = Number.isFinite(params.costUsd) && params.costUsd > 0 ? params.costUsd : 0;
+	const state = useCostAlertsStore.getState();
+	if (costUsd <= 0) return state.dailySpendUsd;
+	if (!trackBotRunCostId(params.runId)) {
+		return state.dailySpendUsd;
+	}
+	const dailyTotal = state.recordDailySpend(costUsd, params.now);
+	if (!state.enabled) return dailyTotal;
+
+	if (state.dailyUsdLimit !== null && dailyTotal >= state.dailyUsdLimit) {
+		const day = todayKey(params.now);
+		const key = `daily:${day}:${state.dailyUsdLimit}`;
+		if (!firedAlertKeys.has(key)) {
+			firedAlertKeys.add(key);
+			const title = translate("usage.alerts.dailyTriggeredTitle");
+			const body = translate("usage.alerts.dailyTriggeredBody", {
+				spent: formatCost(dailyTotal),
+				limit: formatCost(state.dailyUsdLimit),
+			});
+			toast({ variant: "warning", title, message: body });
+			useNotificationsStore.getState().push({
+				kind: "cost",
+				tone: "warning",
+				title,
+				body,
+				openUsage: true,
+			});
+		}
+	}
+	return dailyTotal;
+}
+
+/**
+ * Surface host-emitted `budget.alert` threshold / cap-exceeded events in toasts
+ * and the unified Notification Center with per-window deduplication (F-26).
+ */
+export function recordWorkspaceBudgetAlert(params: WorkspaceBudgetAlertParams): boolean {
+	const state = useCostAlertsStore.getState();
+	if (!state.enabled) return false;
+	const at = typeof params.at === "number" && Number.isFinite(params.at) ? params.at : Date.now();
+	const bucket = params.period === "monthly" ? monthKey(at) : todayKey(at);
+	const scopeKey = params.scope === "bot" ? `bot:${params.botId ?? ""}` : "workspace";
+	const pct = Math.max(0, Math.round(params.thresholdPercent));
+	const cap = Number.isFinite(params.capUsd) ? Number(params.capUsd.toFixed(4)) : 0;
+	const key = `budget:${scopeKey}:${params.period}:${bucket}:${cap}:${pct}:${params.exceeded ? "exceeded" : "warn"}`;
+	if (firedAlertKeys.has(key)) return false;
+	firedAlertKeys.add(key);
+
+	const periodLabel = translate(
+		params.period === "monthly" ? "usage.alerts.periodMonthly" : "usage.alerts.periodDaily",
+	);
+	const subject =
+		params.scope === "bot"
+			? params.botName?.trim() || params.botId?.trim() || translate("usage.alerts.botSubjectDefault")
+			: translate("usage.alerts.workspaceSubject");
+	const title = params.exceeded
+		? translate("usage.alerts.budgetCapReachedTitle", { subject, period: periodLabel })
+		: translate("usage.alerts.budgetThresholdTitle", { subject, period: periodLabel, percent: pct });
+	const body = translate("usage.alerts.budgetSpendBody", {
+		spent: formatCost(params.spentUsd),
+		cap: formatCost(params.capUsd),
+		period: periodLabel,
+	});
+	const tone = params.exceeded ? "error" : "warning";
+	toast({ variant: tone, title, message: body });
+	useNotificationsStore.getState().push({
+		kind: "cost",
+		tone,
+		title,
+		body,
+		openUsage: true,
+	});
+	return true;
 }
 
 /** Evaluate low-quota alerts whenever fresh provider reports arrive. */

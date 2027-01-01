@@ -11,6 +11,7 @@ import type {
 import {
 	countGroupUnreadMessages,
 	hasMessageWindowGap,
+	MODEL_SYNC_LEADER_KEY_PREFIX,
 	shouldCountGroupMessageUnread,
 	useBotHostStore,
 } from "./bot-host";
@@ -3639,6 +3640,858 @@ describe("bot-host store remote upgrade & migration flows", () => {
 			vi.useRealTimers();
 			globalThis.WebSocket = origWebSocket;
 			globalThis.fetch = origFetch;
+		}
+	});
+
+	it("P2-20: passes rePairOnDeploy on 401 SSH fallback during non-active upgradeRemoteHost so deployRemoteHost re-pairs with result.pairingCode", async () => {
+		const activeUrl = "https://active.example.com";
+		const secondaryUrl = "https://secondary.example.com";
+		const setCredential = vi.fn(async () => {});
+		const selectSavedHost = vi.fn(async (id: string) => {
+			if (id === "h-secondary") {
+				return {
+					baseUrl: secondaryUrl,
+					token: "stale-secondary-tok",
+					host: { id: "h-secondary", name: "Secondary", baseUrl: secondaryUrl, lastConnectedAt: 1 },
+				};
+			}
+			if (id === "h-active") {
+				return {
+					baseUrl: activeUrl,
+					token: "active-tok",
+					host: { id: "h-active", name: "Active", baseUrl: activeUrl, lastConnectedAt: 2 },
+				};
+			}
+			return null;
+		});
+		const deployRemote = vi.fn(async () => ({
+			hostUrl: secondaryUrl,
+			pairingCode: "FRESH-PAIR-9999",
+			exposureMode: "cloudflare-tunnel" as const,
+			backend: "native" as const,
+		}));
+		const updateSavedHost = vi.fn(async () => useBotHostStore.getState().savedRemoteHosts);
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					deployRemote,
+					onDeployProgress: () => () => {},
+				},
+				botHost: {
+					getCredential: vi.fn(async () => ({ baseUrl: activeUrl, token: "active-tok" })),
+					setCredential,
+					clearCredential: vi.fn(async () => {}),
+					listSavedHosts: vi.fn(async () => useBotHostStore.getState().savedRemoteHosts),
+					selectSavedHost,
+					updateSavedHost,
+				},
+			},
+		};
+
+		let pairCalledWithCode: string | null = null;
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url === `${secondaryUrl}/health`) {
+				return new Response(
+					JSON.stringify({
+						ok: true,
+						bootId: "boot-1",
+						hostBackend: "native",
+						hostVersion: "2",
+						appVersion: "1.14.0",
+						capabilities: ["host-upgrade"],
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url === `${secondaryUrl}/api/host/upgrade` && init?.method === "POST") {
+				return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+			}
+			if (url === `${secondaryUrl}/api/pair` && init?.method === "POST") {
+				const body = JSON.parse(String(init.body ?? "{}")) as { code?: string };
+				pairCalledWithCode = body.code ?? null;
+				return new Response(JSON.stringify({ token: "fresh-secondary-tok" }), { status: 200 });
+			}
+			if (url === `${secondaryUrl}/api/bootstrap`) {
+				return new Response(
+					JSON.stringify({ bots: [], groups: [], routines: [], runs: [], approvals: [], audit: [] }),
+					{ status: 200 },
+				);
+			}
+			return new Response(JSON.stringify({}), { status: 200 });
+		}) as unknown as typeof fetch;
+
+		try {
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connection: { baseUrl: activeUrl, token: "active-tok" },
+				connected: true,
+				connectionState: "connected",
+				hostBootstrapLoaded: true,
+				savedRemoteHosts: [
+					{ id: "h-active", name: "Active", baseUrl: activeUrl, lastConnectedAt: 2 },
+					{
+						id: "h-secondary",
+						name: "Secondary",
+						baseUrl: secondaryUrl,
+						sshHost: "10.0.0.22",
+						sshPort: 22,
+						sshUser: "ubuntu",
+						backend: "native",
+						needsRepair: false,
+						lastConnectedAt: 1,
+					},
+				],
+			});
+
+			const res = await useBotHostStore.getState().upgradeRemoteHost("h-secondary");
+			expect(res.ok).toBe(true);
+			expect(res.status).toBe("upgraded");
+			expect(deployRemote).toHaveBeenCalledTimes(1);
+			expect(pairCalledWithCode).toBe("FRESH-PAIR-9999");
+			expect(setCredential).toHaveBeenCalledWith(
+				expect.objectContaining({
+					baseUrl: secondaryUrl,
+					token: "fresh-secondary-tok",
+					replaceSavedHostId: "h-secondary",
+				}),
+			);
+			// Active host remains untouched!
+			expect(useBotHostStore.getState().connection?.baseUrl).toBe(activeUrl);
+			expect(selectSavedHost).toHaveBeenCalledWith("h-active", { commit: true });
+		} finally {
+			useBotHostStore.getState().disconnect();
+		}
+	});
+
+	it("F-08: manages remote API tokens (list, rotate peer & rotate current with credential update, revoke peer & current) and pairing codes (get & regenerate)", async () => {
+		const remoteUrl = "https://tokens.example.com";
+		const setCredential = vi.fn(async () => {});
+		const clearCredential = vi.fn(async () => {});
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				botHost: {
+					getCredential: vi.fn(async () => ({ baseUrl: remoteUrl, token: "tok-old" })),
+					setCredential,
+					clearCredential,
+					listSavedHosts: vi.fn(async () => useBotHostStore.getState().savedRemoteHosts),
+				},
+			},
+		};
+
+		let currentPairing = "PAIR-INIT-1111";
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url === `${remoteUrl}/api/tokens` && (!init?.method || init.method === "GET")) {
+				return new Response(
+					JSON.stringify({
+						tokens: [
+							{ id: "tok-cur", name: "MacBook", createdAt: 10, lastUsedAt: 20, revokedAt: null },
+							{ id: "tok-peer", name: "iPad", createdAt: 5, lastUsedAt: 8, revokedAt: null },
+						],
+						currentTokenId: "tok-cur",
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url === `${remoteUrl}/api/tokens/tok-peer/rotate` && init?.method === "POST") {
+				return new Response(
+					JSON.stringify({ id: "tok-peer", name: "iPad", token: "rotated-peer-tok", createdAt: 30 }),
+					{ status: 200 },
+				);
+			}
+			if (url === `${remoteUrl}/api/tokens/tok-cur/rotate` && init?.method === "POST") {
+				return new Response(
+					JSON.stringify({ id: "tok-cur", name: "MacBook", token: "rotated-cur-tok", createdAt: 40 }),
+					{ status: 200 },
+				);
+			}
+			if (url === `${remoteUrl}/api/tokens/tok-peer` && init?.method === "DELETE") {
+				return new Response(JSON.stringify({ ok: true }), { status: 200 });
+			}
+			if (url === `${remoteUrl}/api/tokens/tok-cur` && init?.method === "DELETE") {
+				return new Response(JSON.stringify({ ok: true }), { status: 200 });
+			}
+			if (url === `${remoteUrl}/api/pairing` && (!init?.method || init.method === "GET")) {
+				return new Response(JSON.stringify({ pairingCode: currentPairing, expiresAt: 500_000 }), { status: 200 });
+			}
+			if (url === `${remoteUrl}/api/pairing/codes` && init?.method === "POST") {
+				currentPairing = "PAIR-NEW-2222";
+				return new Response(JSON.stringify({ pairingCode: currentPairing, expiresAt: 900_000 }), { status: 201 });
+			}
+			if (url === `${remoteUrl}/api/events` && init?.method === "POST") {
+				return new Response(JSON.stringify({ ticket: "reconnect-ticket" }), { status: 200 });
+			}
+			return new Response(JSON.stringify({}), { status: 200 });
+		}) as unknown as typeof fetch;
+
+		try {
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connection: { baseUrl: remoteUrl, token: "tok-old" },
+				connected: true,
+				connectionState: "connected",
+				savedRemoteHosts: [{ id: "h-tok", name: "Token Host", baseUrl: remoteUrl, lastConnectedAt: 1 }],
+			});
+
+			// 1. Pairing get + regenerate update activePairingCode
+			const initialPair = await useBotHostStore.getState().getHostPairingCode();
+			expect(initialPair).toEqual({ pairingCode: "PAIR-INIT-1111", expiresAt: 500_000 });
+			expect(useBotHostStore.getState().activePairingCode).toBe("PAIR-INIT-1111");
+
+			const regenPair = await useBotHostStore.getState().regenerateHostPairingCode();
+			expect(regenPair).toEqual({ pairingCode: "PAIR-NEW-2222", expiresAt: 900_000 });
+			expect(useBotHostStore.getState().activePairingCode).toBe("PAIR-NEW-2222");
+
+			// 2. List tokens caches currentTokenId ("tok-cur")
+			const listed = await useBotHostStore.getState().listHostTokens();
+			expect(listed.currentTokenId).toBe("tok-cur");
+			expect(listed.tokens).toHaveLength(2);
+
+			// 3. Rotating a peer token does NOT overwrite active connection token
+			const rotatedPeer = await useBotHostStore.getState().rotateHostToken("tok-peer");
+			expect(rotatedPeer?.token).toBe("rotated-peer-tok");
+			expect(useBotHostStore.getState().connection?.token).toBe("tok-old");
+			expect(setCredential).not.toHaveBeenCalled();
+
+			// 4. Rotating the current token auto-updates connection.token + persists via setCredential!
+			const rotatedCur = await useBotHostStore.getState().rotateHostToken("tok-cur");
+			expect(rotatedCur?.token).toBe("rotated-cur-tok");
+			expect(useBotHostStore.getState().connection?.token).toBe("rotated-cur-tok");
+			expect(setCredential).toHaveBeenCalledWith(
+				expect.objectContaining({
+					baseUrl: remoteUrl,
+					token: "rotated-cur-tok",
+					replaceSavedHostId: "h-tok",
+				}),
+			);
+
+			// 5. Revoking a peer token keeps session connected; revoking current token disconnects cleanly!
+			const revokedPeer = await useBotHostStore.getState().revokeHostToken("tok-peer");
+			expect(revokedPeer).toBe(true);
+			expect(useBotHostStore.getState().connected).toBe(true);
+
+			const revokedCur = await useBotHostStore.getState().revokeHostToken("tok-cur");
+			expect(revokedCur).toBe(true);
+			expect(useBotHostStore.getState().connected).toBe(false);
+			expect(useBotHostStore.getState().connection).toBeNull();
+		} finally {
+			useBotHostStore.getState().disconnect();
+		}
+	});
+
+	it("W2-16: guards notifyLocalModelsChanged with a cross-window localStorage leader lease so concurrent windows do not race on /api/agent-seed/apply", async () => {
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		const origLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+		const storage = new Map<string, string>();
+		(globalThis as Record<string, unknown>).localStorage = {
+			getItem: (k: string) => storage.get(k) ?? null,
+			setItem: (k: string, v: string) => storage.set(k, v),
+			removeItem: (k: string) => storage.delete(k),
+		};
+
+		const remoteUrl = "https://multiwin.example.com";
+		const leaseKey = `${MODEL_SYNC_LEADER_KEY_PREFIX}${remoteUrl}`;
+		const applyCalls: number[] = [];
+		let seedHash = "hash-1";
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					exportModelAuthSeed: vi.fn(async () => ({
+						base64: "H4sIAAAAAAAAA0tJTQEAo0F5jAQAAAA=",
+						hash: seedHash,
+						warnings: [],
+						skippedSealedProviders: [],
+					})),
+				},
+			},
+		};
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url === `${remoteUrl}/api/agent-seed/sync` && init?.method === "POST") {
+				applyCalls.push(Date.now());
+				return new Response(
+					JSON.stringify({
+						ok: true,
+						applied: true,
+						modelsCount: 1,
+						models: [{ id: "gpt-5.4", provider: "openai", name: "GPT-5.4" }],
+						warnings: [],
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.includes("/api/models")) {
+				return new Response(JSON.stringify({ models: [] }), { status: 200 });
+			}
+			return new Response(JSON.stringify({}), { status: 200 });
+		}) as unknown as typeof fetch;
+
+		try {
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connection: { baseUrl: remoteUrl, token: "tok-mw" },
+				connected: true,
+				connectionState: "connected",
+				hostCapabilities: ["model-catalog-sync"],
+			});
+
+			// 1. Another window holds an active lease -> this window skips POST /api/agent-seed/apply!
+			storage.set(leaseKey, JSON.stringify({ owner: "other-electron-window", expiresAt: Date.now() + 4_000 }));
+			await useBotHostStore.getState().notifyLocalModelsChanged({
+				reason: "models-updated",
+				skipLocalRefresh: true,
+			});
+			expect(applyCalls).toHaveLength(0);
+
+			// 2. Lease expires -> this window acquires leadership and syncs!
+			storage.set(leaseKey, JSON.stringify({ owner: "other-electron-window", expiresAt: Date.now() - 10 }));
+			await useBotHostStore.getState().notifyLocalModelsChanged({
+				reason: "models-updated",
+				skipLocalRefresh: true,
+			});
+			expect(applyCalls).toHaveLength(1);
+
+			// 3. Same window making a second consecutive edit within 5s renews its own lease and still syncs!
+			seedHash = "hash-2";
+			await useBotHostStore.getState().notifyLocalModelsChanged({
+				reason: "models-updated-2",
+				skipLocalRefresh: true,
+			});
+			expect(applyCalls).toHaveLength(2);
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = origWindow;
+			(globalThis as Record<string, unknown>).localStorage = origLocalStorage;
+		}
+	});
+
+	it("Wave 3 Remote HTTP: wires PTY WS ticket URL, File CRUD, War-Room, Bot/Group lifecycle, Retry Delegation, Webhook test/rotate, MCP edit/logs, symmetric Migration export/import, and Briefings mark-all-read", async () => {
+		const remoteUrl = "https://w3.example.com";
+		const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+		const baseSession: BotGroupSession = {
+			id: "sess-rem-1",
+			groupId: "grp-rem",
+			groupName: "Remote Room",
+			initiatedByBotId: "b1",
+			originRunId: null,
+			topic: "Remote Sync",
+			status: "running",
+			currentRound: 1,
+			maxRounds: 3,
+			participantIds: ["b1"],
+			activeSpeakerIds: ["b1"],
+			passedByRound: {},
+			conclusionSummary: null,
+			humanIntervened: false,
+			startedAt: 100,
+			endedAt: null,
+		};
+
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const method = init?.method ?? "GET";
+			const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+			calls.push({ url, method, body });
+
+			if (url.endsWith("/api/bots/b1/computer/terminal/ticket") && method === "POST") {
+				return new Response(JSON.stringify({ ticket: "pty-tok-123", expiresAt: 999999 }), { status: 200 });
+			}
+			if (url.includes("/api/bots/b1/files?") && method === "DELETE") {
+				return new Response(JSON.stringify({ ok: true }), { status: 200 });
+			}
+			if (url.endsWith("/api/bots/b1/files/mkdir") && method === "POST") {
+				return new Response(JSON.stringify({ ok: true }), { status: 200 });
+			}
+			if (url.endsWith("/api/bots/b1/files/rename") && method === "POST") {
+				return new Response(JSON.stringify({ ok: true }), { status: 200 });
+			}
+			if (url.endsWith("/api/groups/grp-rem/sessions") && method === "POST") {
+				return new Response(JSON.stringify({ session: baseSession }), { status: 200 });
+			}
+			if (url.endsWith("/api/groups/grp-rem/sessions/sess-rem-1/pause") && method === "POST") {
+				return new Response(JSON.stringify({ session: { ...baseSession, status: "paused" } }), { status: 200 });
+			}
+			if (url.endsWith("/api/groups/grp-rem/sessions/sess-rem-1/resume") && method === "POST") {
+				return new Response(JSON.stringify({ session: { ...baseSession, status: "running" } }), { status: 200 });
+			}
+			if (url.endsWith("/api/groups/grp-rem/sessions/sess-rem-1/extend") && method === "POST") {
+				return new Response(JSON.stringify({ session: { ...baseSession, maxRounds: 6 } }), { status: 200 });
+			}
+			if (url.endsWith("/api/groups/grp-rem/clear") && method === "POST") {
+				return new Response(JSON.stringify({ ok: true, clearedCount: 4 }), { status: 200 });
+			}
+			if (url.endsWith("/api/bots/b1/stop") && method === "POST") {
+				return new Response(
+					JSON.stringify({
+						bot: {
+							id: "b1",
+							name: "Alpha",
+							avatar: "AL",
+							instructions: "",
+							model: "",
+							engine: "omp",
+							status: "stopped",
+							approvalMode: "smart-auto",
+							createdAt: 1,
+							updatedAt: 2,
+						},
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.endsWith("/api/bots/b1/start") && method === "POST") {
+				return new Response(
+					JSON.stringify({
+						bot: {
+							id: "b1",
+							name: "Alpha",
+							avatar: "AL",
+							instructions: "",
+							model: "",
+							engine: "omp",
+							status: "ready",
+							approvalMode: "smart-auto",
+							createdAt: 1,
+							updatedAt: 3,
+						},
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.endsWith("/api/bots/b1/clone") && method === "POST") {
+				return new Response(
+					JSON.stringify({
+						bot: {
+							id: "b2",
+							name: "Alpha 2",
+							avatar: "AL",
+							instructions: "",
+							model: "",
+							engine: "omp",
+							status: "ready",
+							approvalMode: "smart-auto",
+							createdAt: 4,
+							updatedAt: 4,
+						},
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.endsWith("/api/bots/stop-all") && method === "POST") {
+				return new Response(JSON.stringify({ ok: true, stoppedBotIds: ["b1"], cancelledRunCount: 2 }), {
+					status: 200,
+				});
+			}
+			if (url.endsWith("/api/bots/bulk-retire") && method === "POST") {
+				return new Response(JSON.stringify({ ok: true, retiredBotIds: ["b2"], skippedBotIds: [] }), {
+					status: 200,
+				});
+			}
+			if (url.includes("/api/bots/b1/messages/m-1?threadId=th-1") && method === "DELETE") {
+				return new Response(JSON.stringify({ ok: true, deleted: true }), { status: 200 });
+			}
+			if (url.endsWith("/api/delegations/W-9/retry") && method === "POST") {
+				return new Response(JSON.stringify({ ok: true, workRef: "W-10", previousWorkRef: "W-9" }), { status: 200 });
+			}
+			if (url.endsWith("/api/webhooks/wh-1/test") && method === "POST") {
+				return new Response(JSON.stringify({ ok: true, webhookId: "wh-1", runId: "r-wh" }), { status: 200 });
+			}
+			if (url.endsWith("/api/webhooks/wh-1/rotate-secret") && method === "POST") {
+				return new Response(
+					JSON.stringify({
+						ok: true,
+						webhook: {
+							id: "wh-1",
+							botId: "b1",
+							name: "CI",
+							secretPreview: "wh_...99",
+							promptTemplate: "",
+							enabled: true,
+							rateLimitPerMin: 10,
+							createdAt: 1,
+							updatedAt: 2,
+							lastTriggeredAt: null,
+						},
+						secret: "new-raw-secret-xyz",
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.endsWith("/api/mcp/grants/g-rem") && method === "PATCH") {
+				return new Response(
+					JSON.stringify({
+						grant: {
+							id: "g-rem",
+							name: "Updated",
+							allowedBotIds: ["b1"],
+							allowedActions: ["chat"],
+							rateLimitPerHour: 100,
+							maxConcurrent: 3,
+							dailyBudgetUsd: 12,
+							revokedAt: null,
+							createdAt: 1,
+							lastUsedAt: null,
+						},
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.endsWith("/api/mcp/grants/g-rem/logs?limit=25") && method === "GET") {
+				return new Response(
+					JSON.stringify({
+						logs: [{ id: "l-1", grantId: "g-rem", action: "chat", ok: true, createdAt: 10 }],
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.includes("/api/migration/export?") && method === "GET") {
+				return new Response(
+					JSON.stringify({
+						bundle: {
+							version: 1,
+							exportedAt: 500,
+							bots: [],
+							groups: [],
+							routines: [],
+							memories: [],
+						},
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.endsWith("/api/migration/import") && method === "POST") {
+				return new Response(
+					JSON.stringify({
+						ok: true,
+						botsCreated: 2,
+						botsUpdated: 0,
+						botsSkipped: 0,
+						groupsSynced: 1,
+						routinesSynced: 0,
+						memoriesSynced: 0,
+						messagesImported: 0,
+						workspacesSynced: 0,
+						agentSeedApplied: false,
+						warnings: [],
+						botIdMap: {},
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.endsWith("/api/briefings/mark-all-read") && method === "POST") {
+				return new Response(JSON.stringify({ ok: true, count: 3 }), { status: 200 });
+			}
+			if (url.endsWith("/api/bootstrap")) {
+				return new Response(JSON.stringify({ bots: [], groups: [], runs: [], routines: [], approvals: [] }), {
+					status: 200,
+				});
+			}
+			return new Response(JSON.stringify({}), { status: 200 });
+		}) as unknown as typeof fetch;
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection: { baseUrl: remoteUrl, token: "tok-secret-never-in-url" },
+			connected: true,
+			connectionState: "connected",
+			bots: [
+				{
+					id: "b1",
+					name: "Alpha",
+					avatar: "AL",
+					instructions: "",
+					model: "",
+					engine: "omp",
+					status: "ready",
+					approvalMode: "smart-auto",
+					createdAt: 1,
+					updatedAt: 1,
+				},
+			],
+			threadMessages: {
+				"th-1": [{ id: "m-1", botId: "b1", runId: null, role: "user", content: "hi", createdAt: 1 }],
+			},
+			mcpStatus: {
+				enabled: true,
+				endpointUrl: `${remoteUrl}/mcp`,
+				grants: [
+					{
+						id: "g-rem",
+						name: "Old",
+						allowedBotIds: ["b1"],
+						allowedActions: ["chat"],
+						rateLimitPerHour: 60,
+						maxConcurrent: 2,
+						dailyBudgetUsd: null,
+						revokedAt: null,
+						createdAt: 1,
+						lastUsedAt: null,
+					},
+				],
+			},
+		});
+
+		try {
+			// F-29 Remote PTY WS URL uses single-use ticket, NEVER bearer token in URL!
+			const termUrl = await useBotHostStore
+				.getState()
+				.createTerminalWsUrl("b1", { cols: 120, rows: 40, shell: "/bin/bash" });
+			expect(termUrl.wsUrl).toBe(
+				"wss://w3.example.com/api/bots/b1/computer/terminal?ticket=pty-tok-123&cols=120&rows=40&shell=%2Fbin%2Fbash",
+			);
+			expect(termUrl.wsUrl).not.toContain("tok-secret-never-in-url");
+
+			// F-30 File CRUD
+			expect(await useBotHostStore.getState().deleteFile("b1", "tmp/dir", { recursive: true })).toBe(true);
+			expect(await useBotHostStore.getState().mkdir("b1", "newdir")).toBe(true);
+			expect(await useBotHostStore.getState().renameFile("b1", "a.txt", "b.txt")).toBe(true);
+
+			// F-13 War-Room + F-20 Clear Group
+			expect((await useBotHostStore.getState().startGroupSession("grp-rem", { topic: "Remote Sync" }))?.id).toBe(
+				"sess-rem-1",
+			);
+			expect((await useBotHostStore.getState().pauseGroupSession("grp-rem", "sess-rem-1"))?.status).toBe("paused");
+			expect((await useBotHostStore.getState().resumeGroupSession("grp-rem", "sess-rem-1"))?.status).toBe("running");
+			expect((await useBotHostStore.getState().extendGroupSession("grp-rem", "sess-rem-1", 3))?.maxRounds).toBe(6);
+			expect((await useBotHostStore.getState().clearGroupMessages("grp-rem")).clearedCount).toBe(4);
+
+			// F-15 / F-20 / F-21 Bot lifecycle & message delete
+			expect(await useBotHostStore.getState().deleteMessage("b1", "m-1", "th-1")).toBe(true);
+			expect(useBotHostStore.getState().threadMessages["th-1"]).toEqual([]);
+			expect((await useBotHostStore.getState().stopBot("b1"))?.status).toBe("stopped");
+			expect((await useBotHostStore.getState().startBot("b1"))?.status).toBe("ready");
+			expect((await useBotHostStore.getState().cloneBot("b1", "Alpha 2")).id).toBe("b2");
+			expect((await useBotHostStore.getState().stopAllBots()).cancelledRunCount).toBe(2);
+			expect((await useBotHostStore.getState().bulkRetireBots(["b2"])).retiredBotIds).toEqual(["b2"]);
+
+			// F-16 / F-17 / F-19
+			expect((await useBotHostStore.getState().retryDelegation("W-9")).workRef).toBe("W-10");
+			expect((await useBotHostStore.getState().testWebhook("wh-1")).runId).toBe("r-wh");
+			expect((await useBotHostStore.getState().rotateWebhookSecret("wh-1")).secret).toBe("new-raw-secret-xyz");
+			expect((await useBotHostStore.getState().updateMcpGrant("g-rem", { name: "Updated" }))?.name).toBe("Updated");
+			expect(await useBotHostStore.getState().listMcpGrantLogs("g-rem", 25)).toHaveLength(1);
+
+			// F-25 Symmetric Remote Migration export + import
+			const bundle = await useBotHostStore.getState().exportMigrationBundle({ includeMessages: true });
+			expect(bundle.version).toBe(1);
+			const importRes = await useBotHostStore
+				.getState()
+				.importMigrationBundle(bundle, { conflictStrategy: "merge" });
+			expect(importRes.botsCreated).toBe(2);
+
+			// F-32 Briefings Mark All Read
+			expect((await useBotHostStore.getState().markAllBriefingsRead("b1")).count).toBe(3);
+			expect(
+				calls.some(
+					c =>
+						c.url.endsWith("/api/briefings/mark-all-read") &&
+						c.method === "POST" &&
+						(c.body as { botId?: string })?.botId === "b1",
+				),
+			).toBe(true);
+		} finally {
+			useBotHostStore.getState().disconnect();
+		}
+	});
+
+	it("F-33: searchMessagesAllHosts aggregates active Remote host + Local host in parallel, dedupes branch hits, and sorts newest first", async () => {
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					searchMessages: vi.fn(async () => [
+						{
+							targetKind: "bot" as const,
+							targetId: "local-bot",
+							threadId: "th-local",
+							messageId: "m-local-1",
+							runId: "r-l",
+							senderName: "Local Chief",
+							senderBotId: "local-bot",
+							snippet: "deploy checklist local",
+							createdAt: 2_000,
+						},
+					]),
+				},
+			},
+		};
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.includes("vps-1.example.com/api/search/messages")) {
+				return new Response(
+					JSON.stringify({
+						hits: [
+							{
+								targetKind: "bot",
+								targetId: "rem-bot",
+								threadId: "th-rem",
+								messageId: "m-rem-1",
+								runId: "r-r",
+								senderName: "Remote Ops",
+								senderBotId: "rem-bot",
+								snippet: "deploy checklist remote",
+								createdAt: 3_000,
+							},
+							// Duplicate of same message in same thread should be deduped!
+							{
+								targetKind: "bot",
+								targetId: "rem-bot",
+								threadId: "th-rem",
+								messageId: "m-rem-1",
+								runId: "r-r",
+								senderName: "Remote Ops",
+								senderBotId: "rem-bot",
+								snippet: "deploy checklist remote",
+								createdAt: 3_000,
+							},
+						],
+					}),
+					{ status: 200 },
+				);
+			}
+			return new Response("offline", { status: 503 });
+		}) as unknown as typeof fetch;
+
+		try {
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connection: { baseUrl: "https://vps-1.example.com", token: "tok-1" },
+				connected: true,
+				connectionState: "connected",
+				savedRemoteHosts: [
+					{ id: "h-vps1", name: "VPS 1", baseUrl: "https://vps-1.example.com", lastConnectedAt: 10 },
+				],
+			});
+
+			const hits = await useBotHostStore.getState().searchMessagesAllHosts("deploy checklist", 10);
+			expect(hits).toHaveLength(2);
+			expect(hits[0]).toMatchObject({
+				hostKey: "remote:h-vps1",
+				hostName: "VPS 1",
+				hostMode: "remote",
+				hostId: "h-vps1",
+				threadId: "th-rem",
+				messageId: "m-rem-1",
+			});
+			expect(hits[1]).toMatchObject({
+				hostKey: "local",
+				hostMode: "local",
+				hostId: null,
+				threadId: "th-local",
+				messageId: "m-local-1",
+			});
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = origWindow;
+		}
+	});
+
+	it("Wave 4 Remote HTTP: wires GET /api/doctor, POST /api/doctor/heal, GET/PUT /api/vault/providers, and GET /api/memory?includeInvalidated=true&kind=...", async () => {
+		const remoteUrl = "https://w4.example.com";
+		const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const method = init?.method ?? "GET";
+			const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+			calls.push({ url, method, body });
+
+			if (url.startsWith(`${remoteUrl}/api/memory?`) && method === "GET") {
+				return new Response(JSON.stringify({ items: [] }), { status: 200 });
+			}
+			if (url === `${remoteUrl}/api/doctor` && method === "GET") {
+				return new Response(
+					JSON.stringify({
+						report: {
+							ok: true,
+							status: "ok",
+							checkedAt: 2_000,
+							hostMode: "remote",
+							hostBackend: "native",
+							checks: [],
+							summary: { ok: 6, warn: 0, error: 0 },
+						},
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url === `${remoteUrl}/api/doctor/heal` && method === "POST") {
+				return new Response(
+					JSON.stringify({
+						result: { ok: true, action: "prune_old_data", message: "Pruned 12 rows" },
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url === `${remoteUrl}/api/vault/providers` && method === "GET") {
+				return new Response(
+					JSON.stringify({
+						providers: [
+							{ id: "bitwarden", label: "Bitwarden CLI", enabled: true, available: true, configured: true },
+						],
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url === `${remoteUrl}/api/vault/providers/bitwarden` && method === "PUT") {
+				return new Response(
+					JSON.stringify({
+						provider: {
+							id: "bitwarden",
+							label: "Bitwarden CLI",
+							enabled: false,
+							available: true,
+							configured: true,
+						},
+					}),
+					{ status: 200 },
+				);
+			}
+			return new Response(JSON.stringify({}), { status: 200 });
+		}) as unknown as typeof fetch;
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection: { baseUrl: remoteUrl, token: "tok-w4" },
+			connected: true,
+			connectionState: "connected",
+		});
+
+		try {
+			await useBotHostStore.getState().listMemories({
+				scope: "team",
+				scopeId: "team-1",
+				kind: "procedure",
+				includeInvalidated: true,
+				query: "部署流程",
+				limit: 40,
+			});
+			const memCall = calls.find(c => c.url.includes("/api/memory?"));
+			expect(memCall?.url).toContain("kind=procedure");
+			expect(memCall?.url).toContain("includeInvalidated=true");
+
+			const report = await useBotHostStore.getState().runHostDoctor();
+			expect(report.ok).toBe(true);
+			expect(report.summary.ok).toBe(6);
+
+			const heal = await useBotHostStore.getState().runHostDoctorHeal("prune_old_data");
+			expect(heal.ok).toBe(true);
+			expect(
+				calls.some(
+					c => c.url.endsWith("/api/doctor/heal") && (c.body as { action?: string })?.action === "prune_old_data",
+				),
+			).toBe(true);
+
+			const providers = await useBotHostStore.getState().getExternalVaultProviders();
+			expect(providers[0]?.id).toBe("bitwarden");
+
+			const updated = await useBotHostStore.getState().setExternalVaultProvider("bitwarden", { enabled: false });
+			expect(updated.enabled).toBe(false);
+		} finally {
+			useBotHostStore.getState().disconnect();
 		}
 	});
 });

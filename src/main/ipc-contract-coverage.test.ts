@@ -31,7 +31,7 @@ function isBotScopedCommandKey(key: string): boolean {
 }
 
 function isBotScopedEventKey(key: string): boolean {
-	return key.startsWith("BOT_") || key.startsWith("SCREEN_ASK_");
+	return key.startsWith("BOT_") || key.startsWith("BOTS_") || key.startsWith("SCREEN_ASK_");
 }
 
 const REGEX_PREFIX_KEYWORDS = new Set([

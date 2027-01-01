@@ -113,4 +113,21 @@ describe("BotResourceLockManager (M7)", () => {
 		releaseH();
 		expect(locks.listActiveLocks()).toHaveLength(0);
 	});
+
+	it("handles dot-root relative paths and bare Windows drive targets cleanly (P1-24)", () => {
+		expect(normalizeResourceTarget("workspace", ".")).toBe(".");
+		expect(normalizeResourceTarget("workspace", "./sub/dir")).toBe("sub/dir");
+		expect(resourceTargetsOverlap("workspace", ".", "./sub")).toBe(true);
+		expect(resourceTargetsOverlap("workspace", ".", "sub/nested")).toBe(true);
+		expect(resourceTargetsOverlap("workspace", "./sub", ".")).toBe(true);
+		expect(resourceTargetsOverlap("workspace", ".", "../outside")).toBe(false);
+		expect(resourceTargetsOverlap("workspace", ".", "/abs/path")).toBe(false);
+
+		expect(normalizeResourceTarget("workspace", "C:")).toBe("c:/");
+		expect(normalizeResourceTarget("workspace", "C:\\")).toBe("c:/");
+		expect(normalizeResourceTarget("workspace", "C:\\repo\\app")).toBe("c:/repo/app");
+		expect(resourceTargetsOverlap("workspace", "C:", "c:/repo")).toBe(true);
+		expect(resourceTargetsOverlap("workspace", "c:/repo", "C:")).toBe(true);
+		expect(resourceTargetsOverlap("workspace", "C:", "D:/repo")).toBe(false);
+	});
 });

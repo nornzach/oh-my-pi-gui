@@ -16,6 +16,7 @@ const {
 	fromWebContentsMock,
 	getAllWindowsMock,
 	runtimeLogPathMock,
+	createdNotifications,
 } = vi.hoisted(() => ({
 	handleMap: new Map<string, (...args: unknown[]) => unknown>(),
 	onMap: new Map<string, (...args: unknown[]) => unknown>(),
@@ -26,13 +27,32 @@ const {
 	fromWebContentsMock: vi.fn(),
 	getAllWindowsMock: vi.fn(() => []),
 	runtimeLogPathMock: vi.fn(() => ""),
+	createdNotifications: [] as Array<{
+		options: unknown;
+		listeners: Map<string, Array<() => void>>;
+		emitClick: () => void;
+	}>,
 }));
 
 vi.mock("electron", () => {
 	class MockNotification {
 		static isSupported = () => true;
-		on = vi.fn();
+		readonly listeners = new Map<string, Array<() => void>>();
+		on = vi.fn((event: string, listener: () => void) => {
+			const list = this.listeners.get(event) ?? [];
+			list.push(listener);
+			this.listeners.set(event, list);
+		});
 		show = vi.fn();
+		constructor(options?: unknown) {
+			createdNotifications.push({
+				options,
+				listeners: this.listeners,
+				emitClick: () => {
+					for (const cb of this.listeners.get("click") ?? []) cb();
+				},
+			});
+		}
 	}
 	return {
 		app: {
@@ -759,5 +779,576 @@ describe("registerIpcHandlers security & lifecycle fixes", () => {
 
 		const bootstrap = handleMap.get(IPC_COMMANDS.BOTS_LOCAL_BOOTSTRAP)!;
 		await expect(bootstrap({ sender })).rejects.toThrow(downgradeMessage);
+	});
+
+	it("spawns a window on SYSTEM_NOTIFY click when all windows are closed, forwards hostMode/hostId, and exposes BOTS_CONSUME_PENDING_OPEN_TARGET (W2-14)", async () => {
+		createdNotifications.length = 0;
+
+		const spawnedSender = Object.assign(makeSender(99), { isLoading: () => true });
+		const spawnedWin = {
+			webContents: spawnedSender,
+			isDestroyed: () => false,
+			isMinimized: () => false,
+			restore: vi.fn(),
+			show: vi.fn(),
+			focus: vi.fn(),
+			isFocusable: () => true,
+		};
+		const spawnWindow = vi.fn(() => spawnedWin);
+		fromWebContentsMock.mockReturnValue(null);
+		getAllWindowsMock.mockReturnValue([]);
+
+		handleMap.clear();
+		onMap.clear();
+		registerIpcHandlers({
+			sidecarPool: {
+				sidecarForWindow: () => null,
+				sidecarForTab: () => null,
+				tabForSidecar: () => null,
+				activeTabForWindow: () => null,
+				refreshSpare: vi.fn(),
+				hostToolExecutor: null,
+			},
+			browserHost: {},
+			sessionIndex: { sessionsDir, onChange: null },
+			statsClient: { port: 0 },
+			statsRestart: () => "exhausted",
+			logWatcher: { onLines: null, getSnapshot: () => ({ lines: [], nextSequence: 0 }) },
+			memoryWatcher: { onChange: null, onError: null },
+			customThemesWatcher: { onChange: null, dir: workspaceDir },
+			conversationIndex: null,
+			windowManager: {
+				recordFor: () => null,
+				subscribeWindowClosed: vi.fn(),
+				getAllWindows: () => [],
+				getTargetWindow: () => null,
+				setRunProgress: vi.fn(),
+			},
+			benchmarkBinaryPath: process.execPath,
+			benchmarkEnv: async () => process.env,
+			proxyWarnings: async () => [],
+			spawnWindow,
+			initialCwd: () => workspaceDir,
+			schedulerHost: null,
+		} as never);
+
+		const notify = handleMap.get(IPC_COMMANDS.SYSTEM_NOTIFY)!;
+		const consumePending = handleMap.get(IPC_COMMANDS.BOTS_CONSUME_PENDING_OPEN_TARGET)!;
+
+		await notify(
+			{ sender },
+			{
+				title: "Remote Bot Alert",
+				body: "Task complete",
+				dedupeKey: "w2-14-cold-start",
+				route: { kind: "bot", id: "bot-remote-1", drawer: "briefings", hostMode: "remote", hostId: "host-tokyo" },
+			},
+		);
+		expect(createdNotifications).toHaveLength(1);
+		createdNotifications[0]!.emitClick();
+
+		expect(spawnWindow).toHaveBeenCalledTimes(1);
+		expect(spawnedWin.show).toHaveBeenCalledTimes(1);
+		expect(spawnedWin.focus).toHaveBeenCalledTimes(1);
+		// Cold-started loading window queues target for one-shot consumption on mount (never dropped before React mounts)
+		expect(await consumePending({ sender: spawnedSender })).toEqual({
+			kind: "bot",
+			id: "bot-remote-1",
+			drawer: "briefings",
+			hostMode: "remote",
+			hostId: "host-tokyo",
+		});
+		expect(await consumePending({ sender: spawnedSender })).toBeNull();
+
+		// When an existing loaded window is open, click immediately sends BOT_OPEN_TARGET with hostMode & hostId
+		const loadedSender = Object.assign(makeSender(100), { isLoading: () => false });
+		const loadedWin = {
+			webContents: loadedSender,
+			isDestroyed: () => false,
+			isMinimized: () => false,
+			restore: vi.fn(),
+			show: vi.fn(),
+			focus: vi.fn(),
+			isFocusable: () => true,
+		};
+		fromWebContentsMock.mockReturnValue(loadedWin);
+		await notify(
+			{ sender: loadedSender },
+			{
+				title: "Local Docker Alert",
+				body: "Check inbox",
+				dedupeKey: "w2-14-live-win",
+				route: { kind: "group", id: "grp-1", drawer: "inbox", hostMode: "local-docker", hostId: null },
+			},
+		);
+		expect(createdNotifications).toHaveLength(2);
+		createdNotifications[1]!.emitClick();
+		expect(loadedSender.send).toHaveBeenCalledWith(IPC_EVENTS.BOT_OPEN_TARGET, {
+			kind: "group",
+			id: "grp-1",
+			drawer: "inbox",
+			hostMode: "local-docker",
+			hostId: null,
+		});
+	});
+
+	it("wires all Wave-2 local bot IPC handlers (F-06, F-07, F-12, F-18) with input validation", async () => {
+		const updateSecretMeta = vi.fn(async () => ({
+			keyName: "GH_LOGIN",
+			description: "Work GitHub",
+			scope: "global",
+			maskedHint: "••••",
+			createdAt: 1,
+			updatedAt: 2,
+		}));
+		const getSpeculativeDiff = vi.fn(async () => ({
+			branch: "bot/speculative-1",
+			baseBranch: "main",
+			commits: ["abc1234 Fix bug"],
+			stat: "1 file changed",
+			diff: "+ok",
+		}));
+		const wakeAgentWait = vi.fn(async () => ({ ok: true, wait: null, runId: "run-9" }));
+		const extendAgentWait = vi.fn(async () => ({ id: "wait-1", expiresAt: 9_999 }));
+		const manageSelfExtension = vi.fn(async () => ({ ok: true, message: "disabled" }));
+		const manageBotLabService = vi.fn(async () => ({ ok: true, logs: "line1\nline2" }));
+		const consumePendingFromDeps = vi.fn(() => ({
+			kind: "bot" as const,
+			id: "chief",
+			hostMode: "local" as const,
+		}));
+
+		handleMap.clear();
+		onMap.clear();
+		registerIpcHandlers({
+			sidecarPool: {
+				sidecarForWindow: () => null,
+				sidecarForTab: () => null,
+				tabForSidecar: () => null,
+				activeTabForWindow: () => null,
+				refreshSpare: vi.fn(),
+				hostToolExecutor: null,
+			},
+			browserHost: {},
+			sessionIndex: { sessionsDir, onChange: null },
+			statsClient: { port: 0 },
+			statsRestart: () => "exhausted",
+			logWatcher: { onLines: null, getSnapshot: () => ({ lines: [], nextSequence: 0 }) },
+			memoryWatcher: { onChange: null, onError: null },
+			customThemesWatcher: { onChange: null, dir: workspaceDir },
+			conversationIndex: null,
+			windowManager: {
+				recordFor: () => ({ cwd: workspaceDir }),
+				subscribeWindowClosed: vi.fn(),
+				getAllWindows: () => [win],
+				getTargetWindow: () => win,
+				setRunProgress: vi.fn(),
+			},
+			benchmarkBinaryPath: process.execPath,
+			benchmarkEnv: async () => process.env,
+			proxyWarnings: async () => [],
+			spawnWindow: vi.fn(() => null),
+			initialCwd: () => workspaceDir,
+			schedulerHost: null,
+			consumePendingOpenTarget: consumePendingFromDeps,
+			localBots: {
+				updateSecretMeta,
+				getSpeculativeDiff,
+				wakeAgentWait,
+				extendAgentWait,
+				manageSelfExtension,
+				manageBotLabService,
+			},
+		} as never);
+
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_CONSUME_PENDING_OPEN_TARGET)!({ sender })).toEqual({
+			kind: "bot",
+			id: "chief",
+			hostMode: "local",
+		});
+
+		await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_VAULT_UPDATE_META)!({ sender }, " GH_LOGIN ", {
+			label: "Work GitHub",
+			username: "zach",
+			allowedOrigins: ["https://github.com"],
+			scope: "global",
+		});
+		expect(updateSecretMeta).toHaveBeenCalledWith("GH_LOGIN", {
+			label: "Work GitHub",
+			description: "Work GitHub",
+			username: "zach",
+			allowedOrigins: ["https://github.com"],
+			scope: "global",
+		});
+
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_BRIEFING_SPECULATIVE_DIFF)!({ sender }, "br-1")).toMatchObject(
+			{
+				branch: "bot/speculative-1",
+			},
+		);
+		expect(getSpeculativeDiff).toHaveBeenCalledWith("br-1");
+
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_WAKE_AGENT_WAIT)!({ sender }, "wait-1", "ready now")).toEqual({
+			ok: true,
+			wait: null,
+			runId: "run-9",
+		});
+		expect(wakeAgentWait).toHaveBeenCalledWith("wait-1", "ready now");
+
+		await expect(handleMap.get(IPC_COMMANDS.BOTS_LOCAL_EXTEND_AGENT_WAIT)!({ sender }, "wait-1", -2)).rejects.toThrow(
+			/positive/i,
+		);
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_EXTEND_AGENT_WAIT)!({ sender }, "wait-1", 24)).toMatchObject({
+			id: "wait-1",
+		});
+		expect(extendAgentWait).toHaveBeenCalledWith("wait-1", 24);
+
+		expect(
+			await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_MANAGE_EXTENSION)!({ sender }, "weather", "disable", {
+				kind: "extension",
+			}),
+		).toEqual({ ok: true, message: "disabled" });
+		expect(manageSelfExtension).toHaveBeenCalledWith("weather", "disable", { kind: "extension" });
+
+		expect(
+			await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_MANAGE_LAB_SERVICE)!({ sender }, "poller", "logs", {
+				botId: "chief",
+				lines: 200,
+			}),
+		).toEqual({ ok: true, logs: "line1\nline2" });
+		expect(manageBotLabService).toHaveBeenCalledWith("poller", "logs", { botId: "chief", lines: 200 });
+	});
+
+	it("wires all Wave-3 local bot IPC handlers and broadcasts BOTS_LOCAL_TERMINAL_EVENT to open windows", async () => {
+		const terminalListeners: Array<(payload: Record<string, unknown>) => void> = [];
+		const onTerminalEvent = vi.fn((cb: (payload: Record<string, unknown>) => void) => {
+			terminalListeners.push(cb);
+			return () => {
+				const idx = terminalListeners.indexOf(cb);
+				if (idx >= 0) terminalListeners.splice(idx, 1);
+			};
+		});
+		const openTerminal = vi.fn(async () => ({ sessionId: "pty-1", botId: "chief", cols: 120, rows: 40 }));
+		const writeTerminal = vi.fn(async () => ({ ok: true }));
+		const resizeTerminal = vi.fn(async () => ({ ok: true }));
+		const closeTerminal = vi.fn(async () => ({ ok: true }));
+		const deleteFile = vi.fn(async () => ({ ok: true }));
+		const mkdir = vi.fn(async () => ({ ok: true }));
+		const renameFile = vi.fn(async () => ({ ok: true }));
+		const startGroupSession = vi.fn(async () => ({ id: "sess-1", groupId: "grp-1", status: "running" }));
+		const pauseGroupSession = vi.fn(async () => ({ id: "sess-1", groupId: "grp-1", status: "paused" }));
+		const resumeGroupSession = vi.fn(async () => ({ id: "sess-1", groupId: "grp-1", status: "running" }));
+		const extendGroupSession = vi.fn(async () => ({ id: "sess-1", groupId: "grp-1", maxRounds: 5 }));
+		const stopBot = vi.fn(async () => ({ id: "b1", status: "stopped" }));
+		const startBot = vi.fn(async () => ({ id: "b1", status: "ready" }));
+		const retryDelegation = vi.fn(async () => ({ ok: true, workRef: "W2", previousWorkRef: "W1" }));
+		const testFileWatch = vi.fn(async () => ({ ok: true, watchId: "fw-1", matchedFiles: ["a.ts"] }));
+		const updateMcpGrant = vi.fn(async () => ({ id: "g-1", name: "Cursor" }));
+		const listMcpGrantLogs = vi.fn(async () => [
+			{ id: "l-1", grantId: "g-1", action: "chat", ok: true, createdAt: 1 },
+		]);
+		const deleteMessage = vi.fn(async () => ({ ok: true, deleted: true }));
+		const clearGroupMessages = vi.fn(async () => ({ ok: true, clearedCount: 12 }));
+		const cloneBot = vi.fn(async () => ({ id: "b1-copy", name: "Chief Copy" }));
+		const stopAllBots = vi.fn(async () => ({ ok: true, stoppedBotIds: ["b1"], cancelledRunCount: 2 }));
+		const bulkRetireBots = vi.fn(async () => ({ ok: true, retiredBotIds: ["b2"], skippedBotIds: ["chief"] }));
+		const importMigrationBundle = vi.fn(async () => ({
+			ok: true,
+			botsCreated: 1,
+			botsUpdated: 0,
+			botsSkipped: 0,
+			groupsSynced: 0,
+			routinesSynced: 0,
+			memoriesSynced: 0,
+			messagesImported: 0,
+			workspacesSynced: 0,
+			agentSeedApplied: false,
+			warnings: [],
+			botIdMap: { src: "dst" },
+		}));
+		const markAllBriefingsRead = vi.fn(async () => ({ ok: true, count: 4 }));
+
+		handleMap.clear();
+		onMap.clear();
+		registerIpcHandlers({
+			sidecarPool: {
+				sidecarForWindow: () => null,
+				sidecarForTab: () => null,
+				tabForSidecar: () => null,
+				activeTabForWindow: () => null,
+				refreshSpare: vi.fn(),
+				hostToolExecutor: null,
+			},
+			browserHost: {},
+			sessionIndex: { sessionsDir, onChange: null },
+			statsClient: { port: 0 },
+			statsRestart: () => "exhausted",
+			logWatcher: { onLines: null, getSnapshot: () => ({ lines: [], nextSequence: 0 }) },
+			memoryWatcher: { onChange: null, onError: null },
+			customThemesWatcher: { onChange: null, dir: workspaceDir },
+			conversationIndex: null,
+			windowManager: {
+				recordFor: () => ({ cwd: workspaceDir }),
+				subscribeWindowClosed: vi.fn(),
+				getAllWindows: () => [win],
+				getTargetWindow: () => win,
+				setRunProgress: vi.fn(),
+			},
+			benchmarkBinaryPath: process.execPath,
+			benchmarkEnv: async () => process.env,
+			proxyWarnings: async () => [],
+			spawnWindow: vi.fn(() => null),
+			initialCwd: () => workspaceDir,
+			schedulerHost: null,
+			localBots: {
+				onTerminalEvent,
+				openTerminal,
+				writeTerminal,
+				resizeTerminal,
+				closeTerminal,
+				deleteFile,
+				mkdir,
+				renameFile,
+				startGroupSession,
+				pauseGroupSession,
+				resumeGroupSession,
+				extendGroupSession,
+				stopBot,
+				startBot,
+				retryDelegation,
+				testFileWatch,
+				updateMcpGrant,
+				listMcpGrantLogs,
+				deleteMessage,
+				clearGroupMessages,
+				cloneBot,
+				stopAllBots,
+				bulkRetireBots,
+				importMigrationBundle,
+				markAllBriefingsRead,
+			},
+		} as never);
+
+		// F-29 PTY + terminal event broadcast
+		expect(
+			await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_TERMINAL_OPEN)!({ sender }, " chief ", {
+				cols: 120,
+				rows: 40,
+				shell: "/bin/zsh",
+			}),
+		).toMatchObject({ sessionId: "pty-1" });
+		expect(openTerminal).toHaveBeenCalledWith("chief", { cols: 120, rows: 40, shell: "/bin/zsh" });
+		expect(onTerminalEvent).toHaveBeenCalledTimes(1);
+		for (const listener of terminalListeners) {
+			listener({ sessionId: "pty-1", botId: "chief", type: "output", data: "$ " });
+		}
+		expect(sender.send).toHaveBeenCalledWith(IPC_EVENTS.BOTS_LOCAL_TERMINAL_EVENT, {
+			sessionId: "pty-1",
+			botId: "chief",
+			type: "output",
+			data: "$ ",
+		});
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_TERMINAL_WRITE)!({ sender }, "pty-1", "ls\n")).toEqual({
+			ok: true,
+		});
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_TERMINAL_RESIZE)!({ sender }, "pty-1", 100, 30)).toEqual({
+			ok: true,
+		});
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_TERMINAL_CLOSE)!({ sender }, "pty-1")).toEqual({ ok: true });
+
+		// F-30 File CRUD
+		expect(
+			await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_DELETE_FILE)!({ sender }, "chief", "tmp", { recursive: true }),
+		).toEqual({ ok: true });
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_MKDIR)!({ sender }, "chief", "src/new")).toEqual({ ok: true });
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_RENAME_FILE)!({ sender }, "chief", "a.ts", "b.ts")).toEqual({
+			ok: true,
+		});
+
+		// F-13 War-Room
+		expect(
+			await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_START_GROUP_SESSION)!({ sender }, "grp-1", {
+				topic: "Launch review",
+				maxRounds: 3,
+			}),
+		).toMatchObject({ id: "sess-1" });
+		expect(
+			await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_PAUSE_GROUP_SESSION)!({ sender }, "grp-1", "sess-1"),
+		).toMatchObject({ status: "paused" });
+		expect(
+			await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_RESUME_GROUP_SESSION)!({ sender }, "grp-1", "sess-1", "go on"),
+		).toMatchObject({ status: "running" });
+		expect(
+			await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_EXTEND_GROUP_SESSION)!({ sender }, "grp-1", "sess-1", 2),
+		).toMatchObject({ maxRounds: 5 });
+
+		// F-15 / F-16 / F-17 / F-19 / F-20 / F-21 / F-25 / F-32
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_STOP_BOT)!({ sender }, "b1")).toMatchObject({
+			status: "stopped",
+		});
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_START_BOT)!({ sender }, "b1")).toMatchObject({
+			status: "ready",
+		});
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_RETRY_DELEGATION)!({ sender }, "W1")).toMatchObject({
+			workRef: "W2",
+		});
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_WATCHES_TEST)!({ sender }, "fw-1")).toMatchObject({
+			ok: true,
+		});
+		expect(
+			await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_MCP_UPDATE_GRANT)!({ sender }, "g-1", { name: "Cursor" }),
+		).toMatchObject({ name: "Cursor" });
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_MCP_GRANT_LOGS)!({ sender }, "g-1", 50)).toHaveLength(1);
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_DELETE_MESSAGE)!({ sender }, "b1", "m1", null)).toEqual({
+			ok: true,
+			deleted: true,
+		});
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_CLEAR_GROUP_MESSAGES)!({ sender }, "grp-1")).toEqual({
+			ok: true,
+			clearedCount: 12,
+		});
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_CLONE_BOT)!({ sender }, "b1", "Chief Copy")).toMatchObject({
+			id: "b1-copy",
+		});
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_STOP_ALL_BOTS)!({ sender })).toMatchObject({
+			cancelledRunCount: 2,
+		});
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_BULK_RETIRE_BOTS)!({ sender }, ["b2", "chief"])).toMatchObject(
+			{
+				retiredBotIds: ["b2"],
+			},
+		);
+		expect(
+			await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_IMPORT_MIGRATION)!({ sender }, { version: 1, bots: [] }),
+		).toMatchObject({ ok: true, botsCreated: 1 });
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_MARK_ALL_BRIEFINGS_READ)!({ sender }, "chief")).toEqual({
+			ok: true,
+			count: 4,
+		});
+	});
+
+	it("wires all Wave-4 local bot IPC handlers (external vault providers, health doctor + heal, memory filter) with strict validation", async () => {
+		const getExternalVaultProviders = vi.fn(async () => [
+			{
+				id: "1password" as const,
+				label: "1Password CLI (op)",
+				enabled: true,
+				available: true,
+				configured: true,
+				vault: "Work",
+				hasToken: true,
+				lastCheckedAt: 1000,
+				error: null,
+			},
+		]);
+		const setExternalVaultProvider = vi.fn(async () => ({
+			id: "1password" as const,
+			label: "1Password CLI (op)",
+			enabled: true,
+			available: true,
+			configured: true,
+			vault: "Work",
+			hasToken: true,
+			lastCheckedAt: 1000,
+			error: null,
+		}));
+		const runDoctor = vi.fn(async () => ({
+			ok: true,
+			status: "ok" as const,
+			checkedAt: 1000,
+			hostMode: "local" as const,
+			hostBackend: "local" as const,
+			checks: [],
+			summary: { ok: 1, warn: 0, error: 0 },
+		}));
+		const runDoctorHeal = vi.fn(async () => ({
+			ok: true,
+			action: "wal_checkpoint" as const,
+			message: "WAL truncated",
+		}));
+		const listMemories = vi.fn(() => []);
+
+		handleMap.clear();
+		onMap.clear();
+		registerIpcHandlers({
+			sidecarPool: {
+				sidecarForWindow: () => null,
+				sidecarForTab: () => null,
+				tabForSidecar: () => null,
+				activeTabForWindow: () => null,
+				refreshSpare: vi.fn(),
+				hostToolExecutor: null,
+			},
+			browserHost: {},
+			sessionIndex: { sessionsDir, onChange: null },
+			statsClient: { port: 0 },
+			statsRestart: () => "exhausted",
+			logWatcher: { onLines: null, getSnapshot: () => ({ lines: [], nextSequence: 0 }) },
+			memoryWatcher: { onChange: null, onError: null },
+			customThemesWatcher: { onChange: null, dir: workspaceDir },
+			conversationIndex: null,
+			windowManager: {
+				recordFor: () => ({ cwd: workspaceDir }),
+				subscribeWindowClosed: vi.fn(),
+				getAllWindows: () => [win],
+				getTargetWindow: () => win,
+				setRunProgress: vi.fn(),
+			},
+			benchmarkBinaryPath: process.execPath,
+			benchmarkEnv: async () => process.env,
+			proxyWarnings: async () => [],
+			spawnWindow: vi.fn(() => null),
+			initialCwd: () => workspaceDir,
+			schedulerHost: null,
+			ensureBotsReady: async () => ({
+				getExternalVaultProviders,
+				setExternalVaultProvider,
+				runDoctor,
+				runDoctorHeal,
+				listMemories,
+			}),
+		} as never);
+
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_GET_VAULT_PROVIDERS)!({ sender })).toHaveLength(1);
+		expect(
+			await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_SET_VAULT_PROVIDER)!({ sender }, "1password", {
+				enabled: true,
+				vault: "Work",
+				timeoutMs: 4000,
+			}),
+		).toMatchObject({ id: "1password", enabled: true, vault: "Work" });
+		expect(setExternalVaultProvider).toHaveBeenCalledWith("1password", {
+			enabled: true,
+			vault: "Work",
+			timeoutMs: 4000,
+		});
+
+		await expect(
+			handleMap.get(IPC_COMMANDS.BOTS_LOCAL_SET_VAULT_PROVIDER)!({ sender }, "invalid-provider", { enabled: true }),
+		).rejects.toThrow(/Unsupported external vault provider/i);
+
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_RUN_DOCTOR)!({ sender })).toMatchObject({
+			ok: true,
+			status: "ok",
+		});
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_DOCTOR_HEAL)!({ sender }, "wal_checkpoint")).toMatchObject({
+			ok: true,
+			action: "wal_checkpoint",
+		});
+		expect(await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_DOCTOR_HEAL)!({ sender }, "drop_database")).toMatchObject({
+			ok: false,
+			error: "invalid_action",
+		});
+
+		await handleMap.get(IPC_COMMANDS.BOTS_LOCAL_MEMORY_LIST)!(
+			{ sender },
+			{ scope: "user", kind: "preference", includeInvalidated: true, query: "咖啡" },
+		);
+		expect(listMemories).toHaveBeenCalledWith({
+			scope: "user",
+			kind: "preference",
+			includeInvalidated: true,
+			query: "咖啡",
+		});
 	});
 });

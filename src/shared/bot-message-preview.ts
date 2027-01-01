@@ -1,7 +1,7 @@
 import type { BotAttachment, BotMessage, BotViewCard } from "./bot-protocol";
 
 export const BOT_PUNCTUATION_ONLY_RE = /^[\s.。,，:：;；\-–—•·…!?！？]+$/;
-export const BOT_SILENT_SENTINEL_RE = /^[\s`*_~>\-–—]*\[(?:HEARTBEAT_OK|NOOP|PASS)\][\s`*_~.\-–—!！。]*$/i;
+export const BOT_SILENT_SENTINEL_RE = /^[\s`*_~>\-–—]*\[(?:HEARTBEAT_OK|NOOP|NO_OP|PASS)\][\s`*_~.\-–—!！。]*$/i;
 
 const SCHEDULED_ROUTINE_PROMPT_RE =
 	/^\[Scheduled Routine:[^\]]+\]\r?\n(?:One of your scheduled routines is firing right now\.|\[Track:\s*T[1-4]\b|Carry out the instruction below directly\.)/;

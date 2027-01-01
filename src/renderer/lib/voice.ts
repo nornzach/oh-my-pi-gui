@@ -11,12 +11,18 @@
  * another is still synthesizing or playing is DROPPED (documented choice;
  * the TUI vocalizer chains utterances, the GUI keeps the transport simple).
  */
+import { isSilentBackgroundBotRun } from "../../shared/bot-core/background-runs";
+import { isMidSessionGroupMessage } from "../../shared/bot-core/group-war-room";
+import { isHiddenBotStubMessage } from "../../shared/bot-message-preview";
+import type { BotGroupMessage, BotMessage } from "../../shared/bot-protocol";
 import type { SynthesizeSpeechResult } from "../../shared/rpc-types";
+import { type BotHostState, useBotHostStore } from "../stores/bot-host";
 import { useMessagesStore } from "../stores/messages";
 import { useSessionStore } from "../stores/session";
 import { onFocusedSessionRuntimeChange } from "../stores/session-runtime-context";
 import { useSettingsStore } from "../stores/settings";
 import { toast } from "../stores/toast";
+import { useUiStore } from "../stores/ui";
 import { translate } from "./i18n";
 import { messageText } from "./messages";
 
@@ -303,11 +309,198 @@ export function startVoiceAutoSpeak(): () => void {
 		lastRunAssistantText = null;
 	});
 
+	const unsubscribeBots = startBotVoiceAutoSpeak();
+
 	return () => {
 		disposed = true;
 		lastRunAssistantText = null;
+		unsubscribeBots();
 		unsubscribeFocus();
 		unsubscribeMessages();
 		unsubscribeSession();
+	};
+}
+
+const HEARTBEAT_OK_RE = /^\s*\[?\s*HEARTBEAT_OK\s*\]?\s*$/i;
+const MAX_SEEN_BOT_VOICE_IDS = 2_000;
+
+function isHeartbeatOkText(content: string): boolean {
+	return HEARTBEAT_OK_RE.test(content);
+}
+
+function shouldSpeakBotMessage(message: BotMessage, state: Pick<BotHostState, "runs" | "routines">): boolean {
+	if (message.role !== "assistant") return false;
+	if (message.id.startsWith("optimistic:")) return false;
+	if (isHiddenBotStubMessage(message)) return false;
+	if (isHeartbeatOkText(message.content)) return false;
+	if (message.source === "handoff" && message.workRef !== null && !message.senderBotId) return false;
+	if (message.runId) {
+		const run = state.runs.find(r => r.id === message.runId);
+		if (run && isSilentBackgroundBotRun(run, state.routines)) return false;
+	}
+	return sanitizeTextForSpeech(message.content).length > 0;
+}
+
+function shouldSpeakGroupMessage(
+	message: BotGroupMessage,
+	state: Pick<BotHostState, "runs" | "routines" | "groupSessions">,
+): boolean {
+	if (message.senderKind !== "bot") return false;
+	if (message.id.startsWith("optimistic:")) return false;
+	if (message.intent && message.intent !== "visible") return false;
+	if (isHiddenBotStubMessage({ content: message.content, attachments: message.attachments })) return false;
+	if (isHeartbeatOkText(message.content)) return false;
+	if (isMidSessionGroupMessage(message, state.groupSessions)) return false;
+	if (message.runId) {
+		const run = state.runs.find(r => r.id === message.runId);
+		if (run && isSilentBackgroundBotRun(run, state.routines)) return false;
+	}
+	return sanitizeTextForSpeech(message.content).length > 0;
+}
+
+/**
+ * Subscribe to `useBotHostStore` so finalized replies for the active Bot DM/branch
+ * or active Group Chat auto-speak whenever `speech.enabled` and `botsOpen` are true,
+ * skipping `[HEARTBEAT_OK]`, silent background tracks/routines, hidden stubs,
+ * mid-session roundtable chatter, and historical hydration loads (#94 §5).
+ */
+export function startBotVoiceAutoSpeak(): () => void {
+	let disposed = false;
+	const seenIds = new Set<string>();
+
+	const rememberId = (id: string): void => {
+		seenIds.add(id);
+		while (seenIds.size > MAX_SEEN_BOT_VOICE_IDS) {
+			const oldest = seenIds.values().next().value;
+			if (oldest === undefined) break;
+			seenIds.delete(oldest);
+		}
+	};
+
+	const seedActiveIds = (state: BotHostState): void => {
+		const target = state.activeTarget ?? (state.activeBotId ? { kind: "bot" as const, id: state.activeBotId } : null);
+		if (!target) return;
+		if (target.kind === "group") {
+			for (const msg of state.groupMessages[target.id] ?? []) rememberId(msg.id);
+			return;
+		}
+		const threadId = state.activeThreadIdByBot[target.id] ?? null;
+		const list = threadId ? (state.threadMessages[threadId] ?? []) : (state.messages[target.id] ?? []);
+		for (const msg of list) rememberId(msg.id);
+	};
+
+	seedActiveIds(useBotHostStore.getState());
+
+	const unsubscribe = useBotHostStore.subscribe((state, previous) => {
+		if (disposed) return;
+
+		const target = state.activeTarget ?? (state.activeBotId ? { kind: "bot" as const, id: state.activeBotId } : null);
+		const prevTarget =
+			previous.activeTarget ?? (previous.activeBotId ? { kind: "bot" as const, id: previous.activeBotId } : null);
+
+		const targetChanged =
+			state.hostSessionEpoch !== previous.hostSessionEpoch ||
+			state.hostMode !== previous.hostMode ||
+			target?.kind !== prevTarget?.kind ||
+			target?.id !== prevTarget?.id;
+
+		if (targetChanged) {
+			seedActiveIds(state);
+			return;
+		}
+		if (!target) return;
+
+		if (target.kind === "group") {
+			const nextList = state.groupMessages[target.id];
+			const prevList = previous.groupMessages[target.id];
+			if (!nextList || nextList === prevList) return;
+
+			const prevLoaded = Boolean(previous.groupMessagesLoaded[target.id]);
+			const nextLoaded = Boolean(state.groupMessagesLoaded[target.id]);
+			if (!prevLoaded && nextLoaded) {
+				for (const msg of nextList) rememberId(msg.id);
+				return;
+			}
+			// Pagination prepends older history without changing the tail ID.
+			const prevTailId = prevList && prevList.length > 0 ? prevList[prevList.length - 1]?.id : null;
+			const nextTailId = nextList.length > 0 ? nextList[nextList.length - 1]?.id : null;
+			if (prevTailId && prevTailId === nextTailId) {
+				for (const msg of nextList) rememberId(msg.id);
+				return;
+			}
+
+			let latestSpeakable: string | null = null;
+			let unseenCount = 0;
+			for (const msg of nextList) {
+				if (seenIds.has(msg.id)) continue;
+				rememberId(msg.id);
+				unseenCount += 1;
+				if (shouldSpeakGroupMessage(msg, state)) {
+					latestSpeakable = msg.content;
+				}
+			}
+			if (
+				unseenCount <= 2 &&
+				latestSpeakable &&
+				useSettingsStore.getState().speechEnabled &&
+				useUiStore.getState().botsOpen
+			) {
+				speakText(latestSpeakable);
+			}
+			return;
+		}
+
+		const activeThreadId = state.activeThreadIdByBot[target.id] ?? null;
+		const prevThreadId = previous.activeThreadIdByBot[target.id] ?? null;
+		if (activeThreadId !== prevThreadId) {
+			seedActiveIds(state);
+			return;
+		}
+
+		const nextList = activeThreadId ? state.threadMessages[activeThreadId] : state.messages[target.id];
+		const prevList = activeThreadId ? previous.threadMessages[activeThreadId] : previous.messages[target.id];
+		if (!nextList || nextList === prevList) return;
+
+		const prevLoaded = activeThreadId
+			? Boolean(previous.threadMessagesLoaded[activeThreadId])
+			: Boolean(previous.messagesLoadedByBot[target.id]);
+		const nextLoaded = activeThreadId
+			? Boolean(state.threadMessagesLoaded[activeThreadId])
+			: Boolean(state.messagesLoadedByBot[target.id]);
+		if (!prevLoaded && nextLoaded) {
+			for (const msg of nextList) rememberId(msg.id);
+			return;
+		}
+		const prevTailId = prevList && prevList.length > 0 ? prevList[prevList.length - 1]?.id : null;
+		const nextTailId = nextList.length > 0 ? nextList[nextList.length - 1]?.id : null;
+		if (prevTailId && prevTailId === nextTailId) {
+			for (const msg of nextList) rememberId(msg.id);
+			return;
+		}
+
+		let latestSpeakable: string | null = null;
+		let unseenCount = 0;
+		for (const msg of nextList) {
+			if (seenIds.has(msg.id)) continue;
+			rememberId(msg.id);
+			unseenCount += 1;
+			if (shouldSpeakBotMessage(msg, state)) {
+				latestSpeakable = msg.content;
+			}
+		}
+		if (
+			unseenCount <= 2 &&
+			latestSpeakable &&
+			useSettingsStore.getState().speechEnabled &&
+			useUiStore.getState().botsOpen
+		) {
+			speakText(latestSpeakable);
+		}
+	});
+
+	return () => {
+		disposed = true;
+		seenIds.clear();
+		unsubscribe();
 	};
 }

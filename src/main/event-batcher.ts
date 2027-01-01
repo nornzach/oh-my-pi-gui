@@ -484,7 +484,7 @@ export class BotEventCoalescer {
 	push(event: BotEvent): void {
 		if (this.#disposed) return;
 		if (event.type === "message.delta") {
-			const key = `m:${event.botId}:${event.runId}`;
+			const key = `m:${event.botId}:${event.runId}:${event.threadId ?? ""}`;
 			const prev = this.#pending.get(key);
 			if (event.replace) {
 				this.#pending.set(key, event);

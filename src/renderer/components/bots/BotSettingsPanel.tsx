@@ -9,8 +9,10 @@ import {
 	Eye,
 	Maximize2,
 	Palette,
+	Play,
 	SlidersHorizontal,
 	Sparkles,
+	Square,
 	Trash2,
 	X,
 } from "lucide-react";
@@ -23,6 +25,7 @@ import {
 	isChineseLocale,
 } from "../../../shared/bot-presets";
 import type {
+	BotActMode,
 	BotApprovalMode,
 	BotComputerTakeover,
 	BotContainerProfile,
@@ -115,6 +118,8 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	const updateWorkspaceSettings = useBotHostStore(s => s.updateWorkspaceSettings);
 	const updateBot = useBotHostStore(s => s.updateBot);
 	const deleteBot = useBotHostStore(s => s.deleteBot);
+	const stopBot = useBotHostStore(s => s.stopBot);
+	const startBot = useBotHostStore(s => s.startBot);
 	const updateGroup = useBotHostStore(s => s.updateGroup);
 	const deleteGroup = useBotHostStore(s => s.deleteGroup);
 	const remoteModels = useBotHostStore(s => s.remoteModels);
@@ -128,6 +133,10 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	const [botRole, setBotRole] = useState("");
 	const [botModel, setBotModel] = useState("");
 	const [botFallbackModels, setBotFallbackModels] = useState<string[]>([]);
+	const [botThinkingLevel, setBotThinkingLevel] = useState("");
+	const [botWorkDir, setBotWorkDir] = useState("");
+	const [botActMode, setBotActMode] = useState<BotActMode>("auto");
+	const [botApprovalTimeoutSec, setBotApprovalTimeoutSec] = useState("600");
 	const [botShape, setBotShape] = useState("");
 	const [botColor, setBotColor] = useState("");
 	const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
@@ -144,6 +153,8 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	const [promptEditorOpen, setPromptEditorOpen] = useState(false);
 	const [promptEditorTab, setPromptEditorTab] = useState<"edit" | "preview">("edit");
 	const [savingBotId, setSavingBotId] = useState<string | null>(null);
+	const [togglingBotStatus, setTogglingBotStatus] = useState(false);
+	const [promotingBot, setPromotingBot] = useState(false);
 	const [botSaved, setBotSaved] = useState(false);
 	const [deleteBotOpen, setDeleteBotOpen] = useState(false);
 	const [deletingBot, setDeletingBot] = useState(false);
@@ -151,6 +162,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	// Active group draft state
 	const [groupName, setGroupName] = useState("");
 	const [groupNotice, setGroupNotice] = useState("");
+	const [groupWorkDir, setGroupWorkDir] = useState("");
 	const [groupMode, setGroupMode] = useState<"admin" | "everyone">("admin");
 	const [groupMembership, setGroupMembership] = useState<{ memberIds: string[]; adminBotId: string }>({
 		memberIds: [],
@@ -172,6 +184,8 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	const groupSavingRef = useRef(false);
 	const deletingBotRef = useRef(false);
 	const deletingGroupRef = useRef(false);
+	const togglingBotStatusRef = useRef(false);
+	const promotingBotRef = useRef(false);
 
 	useEffect(() => {
 		if (hostMode !== "local" && connectionState === "connected") {
@@ -193,6 +207,9 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	activeGroupIdRef.current = activeGroupId;
 	const syncedBotRef = useRef<BotProfile | null>(null);
 	const syncedGroupRef = useRef<BotGroup | null>(null);
+	const [syncedBotRev, setSyncedBotRev] = useState(0);
+	const [syncedGroupRev, setSyncedGroupRev] = useState(0);
+	const workerRolePresets = useMemo(() => BOT_ROLE_PRESETS.filter(preset => preset.id !== "chief"), []);
 	const botSavedTimerRef = useRef<number | null>(null);
 	const groupSavedTimerRef = useRef<number | null>(null);
 
@@ -209,6 +226,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	}, []);
 
 	const isDirty = useMemo(() => {
+		void syncedBotRev;
 		const synced = syncedBotRef.current;
 		if (!synced || !activeBot || synced.id !== activeBot.id) return false;
 		const draftModel = botModel.trim();
@@ -218,6 +236,10 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		const syncedQuota = `${synced.containerCpus ?? (syncedProfile === "headless" ? 1 : 2)}-${synced.containerMemoryMb ?? (syncedProfile === "headless" ? 1024 : 4096)}`;
 		const syncedDaily = synced.dailyBudgetUsd != null ? String(synced.dailyBudgetUsd) : "";
 		const syncedMaxRun = synced.maxRunCostUsd != null ? String(synced.maxRunCostUsd) : "";
+		const syncedThinking = synced.thinkingLevel ?? "";
+		const syncedWorkDir = synced.workDir ?? "";
+		const syncedActMode: BotActMode = synced.actMode ?? "auto";
+		const syncedApprovalTimeout = synced.approvalTimeoutSec != null ? String(synced.approvalTimeoutSec) : "600";
 		return (
 			botName !== synced.name ||
 			botRole !== (synced.role ?? "") ||
@@ -225,6 +247,10 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 			botColor !== (synced.avatarColor ?? AVATAR_COLORS[0] ?? "#4F7DF3") ||
 			draftModel !== (synced.model ?? "") ||
 			!sameStringList(draftFallbacks, syncedFallbacks) ||
+			botThinkingLevel !== syncedThinking ||
+			botWorkDir.trim() !== syncedWorkDir ||
+			botActMode !== syncedActMode ||
+			botApprovalTimeoutSec.trim() !== syncedApprovalTimeout ||
 			botApprovalMode !== normalizeBotApprovalDraft(synced.approvalMode) ||
 			(!synced.isMain && botTrustZone !== normalizeTrustZoneDraft(synced)) ||
 			botComputerEnabled !== Boolean(synced.computerEnabled) ||
@@ -243,6 +269,10 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		botColor,
 		botModel,
 		botFallbackModels,
+		botThinkingLevel,
+		botWorkDir,
+		botActMode,
+		botApprovalTimeoutSec,
 		botApprovalMode,
 		botTrustZone,
 		botComputerEnabled,
@@ -254,12 +284,14 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		botDailyBudgetUsd,
 		botMaxRunCostUsd,
 		botInstructions,
+		syncedBotRev,
 	]);
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: sync drafts when switching bots or when activeBot updates externally (e.g. configure_self)
 	useEffect(() => {
 		if (!activeBot) {
 			syncedBotRef.current = null;
+			setSyncedBotRev(r => r + 1);
 			setBotSaved(false);
 			setDeleteBotOpen(false);
 			setPromptEditorOpen(false);
@@ -426,6 +458,41 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 						patched = { ...patched, maxRunCostUsd: activeBot.maxRunCostUsd };
 					}
 				}
+				if ((activeBot.thinkingLevel ?? "") !== (prevSynced.thinkingLevel ?? "")) {
+					if (botThinkingLevel === (prevSynced.thinkingLevel ?? "")) {
+						setBotThinkingLevel(activeBot.thinkingLevel ?? "");
+						patched = { ...patched, thinkingLevel: activeBot.thinkingLevel };
+					} else if (botThinkingLevel === (activeBot.thinkingLevel ?? "")) {
+						patched = { ...patched, thinkingLevel: activeBot.thinkingLevel };
+					}
+				}
+				if ((activeBot.workDir ?? "") !== (prevSynced.workDir ?? "")) {
+					if (botWorkDir.trim() === (prevSynced.workDir ?? "")) {
+						setBotWorkDir(activeBot.workDir ?? "");
+						patched = { ...patched, workDir: activeBot.workDir };
+					} else if (botWorkDir.trim() === (activeBot.workDir ?? "")) {
+						patched = { ...patched, workDir: activeBot.workDir };
+					}
+				}
+				if ((activeBot.actMode ?? "auto") !== (prevSynced.actMode ?? "auto")) {
+					if (botActMode === (prevSynced.actMode ?? "auto")) {
+						setBotActMode(activeBot.actMode ?? "auto");
+						patched = { ...patched, actMode: activeBot.actMode };
+					} else if (botActMode === (activeBot.actMode ?? "auto")) {
+						patched = { ...patched, actMode: activeBot.actMode };
+					}
+				}
+				const prevTimeoutStr =
+					prevSynced.approvalTimeoutSec != null ? String(prevSynced.approvalTimeoutSec) : "600";
+				const nextTimeoutStr = activeBot.approvalTimeoutSec != null ? String(activeBot.approvalTimeoutSec) : "600";
+				if (nextTimeoutStr !== prevTimeoutStr) {
+					if (botApprovalTimeoutSec.trim() === prevTimeoutStr) {
+						setBotApprovalTimeoutSec(nextTimeoutStr);
+						patched = { ...patched, approvalTimeoutSec: activeBot.approvalTimeoutSec };
+					} else if (botApprovalTimeoutSec.trim() === nextTimeoutStr) {
+						patched = { ...patched, approvalTimeoutSec: activeBot.approvalTimeoutSec };
+					}
+				}
 				if ((activeBot.instructions ?? "") !== (prevSynced.instructions ?? "")) {
 					if (botInstructions === (prevSynced.instructions ?? "")) {
 						setBotInstructions(activeBot.instructions ?? "");
@@ -434,11 +501,15 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 						patched = { ...patched, instructions: activeBot.instructions };
 					}
 				}
-				if (patched !== prevSynced) syncedBotRef.current = patched;
+				if (patched !== prevSynced) {
+					syncedBotRef.current = patched;
+					setSyncedBotRev(r => r + 1);
+				}
 			}
 			return;
 		}
 		syncedBotRef.current = activeBot;
+		setSyncedBotRev(r => r + 1);
 		setBotName(activeBot.name);
 		setBotRole(activeBot.role ?? "");
 		setBotShape(activeBot.avatarShape ?? AVATAR_PRESETS[0]?.id ?? "squircle");
@@ -446,6 +517,10 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		setBotModel(activeBot.model ?? "");
 		const nextFallbacks = normalizeFallbackModels(activeBot.fallbackModels, activeBot.model ?? "");
 		setBotFallbackModels(prev => (sameStringList(prev, nextFallbacks) ? prev : nextFallbacks));
+		setBotThinkingLevel(activeBot.thinkingLevel ?? "");
+		setBotWorkDir(activeBot.workDir ?? "");
+		setBotActMode(activeBot.actMode ?? "auto");
+		setBotApprovalTimeoutSec(activeBot.approvalTimeoutSec != null ? String(activeBot.approvalTimeoutSec) : "600");
 		setBotApprovalMode(normalizeBotApprovalDraft(activeBot.approvalMode));
 		setBotTrustZone(normalizeTrustZoneDraft(activeBot));
 		setBotComputerEnabled(Boolean(activeBot.computerEnabled));
@@ -481,26 +556,30 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 	};
 
 	const groupIsDirty = useMemo(() => {
+		void syncedGroupRev;
 		const synced = syncedGroupRef.current;
 		if (!synced || !activeGroup || synced.id !== activeGroup.id) return false;
 		const sameMembers =
 			groupMembers.length === synced.memberIds.length &&
 			groupMembers.every((id, idx) => id === synced.memberIds[idx]);
 		const expectedAdmin = groupMode === "admin" ? groupAdminBotId || groupMembers[0] || null : null;
-		const currentAdmin = synced.mode === "admin" ? (synced.adminBotId ?? synced.memberIds[0] ?? null) : null;
+		const currentAdmin =
+			synced.mode === "admin" ? (synced.ownerBotId ?? synced.adminBotId ?? synced.memberIds[0] ?? null) : null;
 		return (
 			groupName !== synced.name ||
 			groupNotice !== synced.notice ||
+			groupWorkDir.trim() !== (synced.workDir ?? "") ||
 			groupMode !== synced.mode ||
 			!sameMembers ||
 			expectedAdmin !== currentAdmin
 		);
-	}, [activeGroup, groupName, groupNotice, groupMode, groupMembers, groupAdminBotId]);
+	}, [activeGroup, groupName, groupNotice, groupWorkDir, groupMode, groupMembers, groupAdminBotId, syncedGroupRev]);
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: sync group drafts when switching groups
 	useEffect(() => {
 		if (!activeGroup) {
 			syncedGroupRef.current = null;
+			setSyncedGroupRev(r => r + 1);
 			setGroupSaved(false);
 			setDeleteGroupOpen(false);
 			return;
@@ -508,12 +587,17 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		const switchedGroup = syncedGroupRef.current?.id !== activeGroup.id;
 		if (!switchedGroup && groupIsDirty) return;
 		syncedGroupRef.current = activeGroup;
+		setSyncedGroupRev(r => r + 1);
 		setGroupName(activeGroup.name);
 		setGroupNotice(activeGroup.notice);
+		setGroupWorkDir(activeGroup.workDir ?? "");
 		setGroupMode(activeGroup.mode);
 		setGroupMembership({
 			memberIds: activeGroup.memberIds,
-			adminBotId: resolvePreferredGroupAdmin(activeGroup.memberIds, activeGroup.adminBotId),
+			adminBotId: resolvePreferredGroupAdmin(
+				activeGroup.memberIds,
+				activeGroup.ownerBotId ?? activeGroup.adminBotId,
+			),
 		});
 		if (switchedGroup) {
 			if (groupSavedTimerRef.current !== null) {
@@ -532,6 +616,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 			const prunedSynced = syncedGroupRef.current.memberIds.filter(id => validIds.has(id));
 			if (prunedSynced.length !== syncedGroupRef.current.memberIds.length) {
 				syncedGroupRef.current = { ...syncedGroupRef.current, memberIds: prunedSynced };
+				setSyncedGroupRev(r => r + 1);
 			}
 		}
 		setGroupMembership(prev => {
@@ -634,6 +719,10 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 			setSettingsError(maxRunCheck.error);
 			return false;
 		}
+		const parsedTimeoutRaw = botApprovalTimeoutSec.trim();
+		const parsedTimeout = parsedTimeoutRaw ? Number.parseInt(parsedTimeoutRaw, 10) : 600;
+		const resolvedApprovalTimeoutSec =
+			Number.isFinite(parsedTimeout) && parsedTimeout >= 0 ? Math.min(86400, parsedTimeout) : 600;
 		const targetBotId = activeBot.id;
 		botSavingRef.current = true;
 		setSavingBotId(targetBotId);
@@ -641,6 +730,12 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		try {
 			const resolvedModel = botModel.trim();
 			const resolvedFallbackModels = normalizeFallbackModels(botFallbackModels, resolvedModel);
+			const synced = syncedBotRef.current;
+			const thinkingLevelChanged = botThinkingLevel !== (synced?.thinkingLevel ?? "");
+			const workDirChanged = botWorkDir.trim() !== (synced?.workDir ?? "");
+			const actModeChanged = botActMode !== (synced?.actMode ?? "auto");
+			const timeoutChanged =
+				resolvedApprovalTimeoutSec !== (synced?.approvalTimeoutSec != null ? synced.approvalTimeoutSec : 600);
 			const updated = await updateBot(targetBotId, {
 				name: botName.trim(),
 				role: botRole.trim().slice(0, 48),
@@ -648,6 +743,10 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 				avatarColor: botColor,
 				model: resolvedModel,
 				fallbackModels: resolvedFallbackModels,
+				...(thinkingLevelChanged ? { thinkingLevel: botThinkingLevel || null } : {}),
+				...(workDirChanged ? { workDir: botWorkDir.trim() || null } : {}),
+				...(actModeChanged ? { actMode: botActMode } : {}),
+				...(timeoutChanged ? { approvalTimeoutSec: resolvedApprovalTimeoutSec } : {}),
 				approvalMode: botApprovalMode,
 				trustZone: activeBot.isMain ? "privileged" : botTrustZone,
 				computerEnabled: isDockerHost && botContainerProfile === "headless" ? false : botComputerEnabled,
@@ -667,12 +766,17 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 			if (!mountedRef.current || activeBotIdRef.current !== targetBotId) return false;
 			if (updated) {
 				syncedBotRef.current = updated;
+				setSyncedBotRev(r => r + 1);
 				setBotName(updated.name);
 				setBotRole(updated.role ?? "");
 				setBotShape(updated.avatarShape ?? AVATAR_PRESETS[0]?.id ?? "squircle");
 				setBotColor(updated.avatarColor ?? AVATAR_COLORS[0] ?? "#4F7DF3");
 				setBotModel(updated.model ?? "");
 				setBotFallbackModels(normalizeFallbackModels(updated.fallbackModels, updated.model ?? ""));
+				setBotThinkingLevel(updated.thinkingLevel ?? "");
+				setBotWorkDir(updated.workDir ?? "");
+				setBotActMode(updated.actMode ?? "auto");
+				setBotApprovalTimeoutSec(updated.approvalTimeoutSec != null ? String(updated.approvalTimeoutSec) : "600");
 				setBotApprovalMode(normalizeBotApprovalDraft(updated.approvalMode));
 				setBotTrustZone(normalizeTrustZoneDraft(updated));
 				setBotComputerEnabled(Boolean(updated.computerEnabled));
@@ -721,22 +825,29 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		setSavingGroupId(targetGroupId);
 		setSettingsError(null);
 		try {
+			const nextCoordinatorId = groupMode === "admin" ? groupAdminBotId || groupMembers[0] || null : null;
+			const syncedGroup = syncedGroupRef.current;
+			const groupWorkDirChanged = groupWorkDir.trim() !== (syncedGroup?.workDir ?? "");
 			const updated = await updateGroup(targetGroupId, {
 				name: groupName.trim(),
 				notice: groupNotice.trim(),
+				...(groupWorkDirChanged ? { workDir: groupWorkDir.trim() || null } : {}),
 				mode: groupMode,
 				memberIds: groupMembers,
-				adminBotId: groupMode === "admin" ? groupAdminBotId || groupMembers[0] || null : null,
+				adminBotId: nextCoordinatorId,
+				ownerBotId: nextCoordinatorId,
 			});
 			if (!mountedRef.current || activeGroupIdRef.current !== targetGroupId) return;
 			if (updated) {
 				syncedGroupRef.current = updated;
+				setSyncedGroupRev(r => r + 1);
 				setGroupName(updated.name);
 				setGroupNotice(updated.notice);
+				setGroupWorkDir(updated.workDir ?? "");
 				setGroupMode(updated.mode);
 				setGroupMembership({
 					memberIds: updated.memberIds,
-					adminBotId: resolvePreferredGroupAdmin(updated.memberIds, updated.adminBotId),
+					adminBotId: resolvePreferredGroupAdmin(updated.memberIds, updated.ownerBotId ?? updated.adminBotId),
 				});
 			}
 			setGroupSaved(true);
@@ -753,6 +864,51 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 			if (mountedRef.current) {
 				setSavingGroupId(prev => (prev === targetGroupId ? null : prev));
 			}
+		}
+	};
+
+	const handleToggleBotStatus = async () => {
+		if (
+			!activeBot ||
+			togglingBotStatusRef.current ||
+			togglingBotStatus ||
+			isRemoteDisconnected ||
+			activeBot.status === "provisioning"
+		) {
+			return;
+		}
+		const targetBotId = activeBot.id;
+		const isStopped = activeBot.status === "stopped";
+		togglingBotStatusRef.current = true;
+		setTogglingBotStatus(true);
+		setSettingsError(null);
+		try {
+			await (isStopped ? startBot(targetBotId) : stopBot(targetBotId));
+		} catch (err) {
+			if (mountedRef.current && activeBotIdRef.current === targetBotId) {
+				setSettingsError(botErrorMessage(err));
+			}
+		} finally {
+			togglingBotStatusRef.current = false;
+			if (mountedRef.current) setTogglingBotStatus(false);
+		}
+	};
+
+	const handlePromoteEphemeral = async () => {
+		if (!activeBot?.ephemeral || promotingBotRef.current || promotingBot || isRemoteDisconnected) return;
+		const targetBotId = activeBot.id;
+		promotingBotRef.current = true;
+		setPromotingBot(true);
+		setSettingsError(null);
+		try {
+			await updateBot(targetBotId, { ephemeral: false });
+		} catch (err) {
+			if (mountedRef.current && activeBotIdRef.current === targetBotId) {
+				setSettingsError(botErrorMessage(err));
+			}
+		} finally {
+			promotingBotRef.current = false;
+			if (mountedRef.current) setPromotingBot(false);
 		}
 	};
 
@@ -783,14 +939,75 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 			{/* Active Bot Profile (streamlined essentials) */}
 			{activeBot && (
 				<section className="omp-bot-card p-3">
-					<div className="flex items-center justify-between gap-2">
-						<h3 className="text-omp-xs font-semibold text-(--omp-text)">{t("bots.botProfileSettings")}</h3>
-						{isDirty && (
-							<span className="rounded-full bg-(--omp-warning-dim) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-warning)">
-								{t("bots.unsavedChanges")}
-							</span>
-						)}
+					<div className="flex flex-wrap items-center justify-between gap-2">
+						<div className="flex items-center gap-1.5">
+							<h3 className="text-omp-xs font-semibold text-(--omp-text)">{t("bots.botProfileSettings")}</h3>
+							{activeBot.status === "stopped" && (
+								<span
+									data-bot-stopped-badge=""
+									className="rounded-full bg-(--omp-warning-dim) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-warning)"
+								>
+									{t("bots.settings.statusStopped")}
+								</span>
+							)}
+						</div>
+						<div className="flex items-center gap-1.5">
+							{isDirty && (
+								<span className="rounded-full bg-(--omp-warning-dim) px-2 py-0.5 text-omp-xxs font-medium text-(--omp-warning)">
+									{t("bots.unsavedChanges")}
+								</span>
+							)}
+							<Button
+								type="button"
+								size="sm"
+								variant="ghost"
+								data-bot-stop-start-toggle=""
+								disabled={
+									togglingBotStatus ||
+									botSaving ||
+									deletingBot ||
+									isRemoteDisconnected ||
+									activeBot.status === "provisioning"
+								}
+								onClick={() => void handleToggleBotStatus()}
+							>
+								{activeBot.status === "stopped" ? (
+									<>
+										<Play size={11} className="mr-1 text-(--omp-success)" />
+										{t("bots.settings.startBot")}
+									</>
+								) : (
+									<>
+										<Square size={10} className="mr-1 text-(--omp-warning)" />
+										{t("bots.settings.stopBot")}
+									</>
+								)}
+							</Button>
+						</div>
 					</div>
+
+					{activeBot.ephemeral && (
+						<div
+							data-bot-ephemeral-banner=""
+							className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-2.5 py-2 text-omp-xxs"
+						>
+							<div className="min-w-0 flex-1">
+								<div className="font-semibold text-(--omp-warning)">{t("bots.settings.ephemeralBadge")}</div>
+								<div className="text-(--omp-text-secondary)">{t("bots.settings.ephemeralHint")}</div>
+							</div>
+							<Button
+								type="button"
+								size="sm"
+								variant="secondary"
+								data-bot-promote-standing=""
+								disabled={promotingBot || botSaving || isRemoteDisconnected}
+								onClick={() => void handlePromoteEphemeral()}
+							>
+								<Sparkles size={11} className="mr-1" />
+								{t("bots.settings.promoteToStanding")}
+							</Button>
+						</div>
+					)}
 
 					<div className="mt-2.5 flex flex-col gap-3">
 						{/* Compact Avatar + Name + Role row */}
@@ -963,6 +1180,26 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 								</select>
 							</label>
 						</div>
+
+						{/* Thinking Level (F-10) */}
+						<label className="flex min-w-0 flex-col gap-1 text-omp-xxs">
+							<span className="text-(--omp-muted)">{t("bots.settings.thinkingLevel")}</span>
+							<select
+								data-bot-thinking-level=""
+								value={botThinkingLevel}
+								onChange={event => setBotThinkingLevel(event.target.value)}
+								className="h-8 w-full min-w-0 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none"
+							>
+								<option value="">{t("bots.settings.thinkingLevel.inherit")}</option>
+								<option value="auto">{t("bots.settings.thinkingLevel.auto")}</option>
+								<option value="off">{t("bots.settings.thinkingLevel.off")}</option>
+								<option value="minimal">{t("bots.settings.thinkingLevel.minimal")}</option>
+								<option value="low">{t("bots.settings.thinkingLevel.low")}</option>
+								<option value="medium">{t("bots.settings.thinkingLevel.medium")}</option>
+								<option value="high">{t("bots.settings.thinkingLevel.high")}</option>
+								<option value="xhigh">{t("bots.settings.thinkingLevel.xhigh")}</option>
+							</select>
+						</label>
 
 						{/* Ordered Fallback Models (failover chain) */}
 						<div className="flex flex-col gap-1.5 text-omp-xxs" data-bot-fallback-models="">
@@ -1144,7 +1381,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 										</button>
 									</div>
 									<div className="flex flex-wrap gap-1" data-bot-role-presets="">
-										{BOT_ROLE_PRESETS.map(preset => (
+										{workerRolePresets.map(preset => (
 											<button
 												key={preset.id}
 												type="button"
@@ -1235,6 +1472,20 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 								rows={2}
 								value={groupNotice}
 								onChange={event => setGroupNotice(event.target.value)}
+							/>
+						</div>
+						<div className="flex flex-col gap-1 text-omp-xxs">
+							<label htmlFor={`${fieldId}-group-workdir`} className="text-(--omp-muted)">
+								{t("bots.settings.workDir")}
+							</label>
+							<Input
+								id={`${fieldId}-group-workdir`}
+								data-group-workdir=""
+								compact
+								value={groupWorkDir}
+								onChange={event => setGroupWorkDir(event.target.value)}
+								placeholder={t("bots.settings.workDirPlaceholder")}
+								className="font-mono"
 							/>
 						</div>
 						<label className="flex flex-col gap-1 text-omp-xxs">
@@ -1346,6 +1597,55 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 				<div className="flex flex-col gap-3 p-3">
 					{activeBot && (
 						<>
+							<div className="flex flex-col gap-1 text-omp-xxs">
+								<label htmlFor={`${fieldId}-bot-workdir`} className="text-(--omp-muted)">
+									{t("bots.settings.workDir")}
+								</label>
+								<Input
+									id={`${fieldId}-bot-workdir`}
+									data-bot-workdir-input=""
+									fieldSize="xs"
+									value={botWorkDir}
+									onChange={event => setBotWorkDir(event.target.value)}
+									placeholder={t("bots.settings.workDirPlaceholder")}
+									className="min-h-8 font-mono"
+								/>
+							</div>
+
+							<div className="grid grid-cols-1 gap-2 @[420px]:grid-cols-2">
+								<label className="flex min-w-0 flex-col gap-1 text-omp-xxs">
+									<span className="text-(--omp-muted)">{t("bots.settings.actMode")}</span>
+									<select
+										data-bot-act-mode=""
+										value={botActMode}
+										onChange={event => setBotActMode(event.target.value as BotActMode)}
+										className="h-8 w-full min-w-0 rounded-lg border border-(--omp-border) bg-(--omp-input-bg) px-2 text-omp-xs text-(--omp-text) focus:border-(--omp-input-focus-border) focus:outline-none"
+									>
+										<option value="auto">{t("bots.settings.actMode.auto")}</option>
+										<option value="on">{t("bots.settings.actMode.on")}</option>
+										<option value="off">{t("bots.settings.actMode.off")}</option>
+									</select>
+								</label>
+								<div className="flex min-w-0 flex-col gap-1 text-omp-xxs">
+									<label htmlFor={`${fieldId}-approval-timeout`} className="text-(--omp-muted)">
+										{t("bots.settings.approvalTimeoutSec")}
+									</label>
+									<Input
+										id={`${fieldId}-approval-timeout`}
+										data-bot-approval-timeout=""
+										fieldSize="xs"
+										type="number"
+										min={0}
+										max={86400}
+										step={10}
+										value={botApprovalTimeoutSec}
+										onChange={event => setBotApprovalTimeoutSec(event.target.value)}
+										placeholder="600"
+										className="min-h-8"
+									/>
+								</div>
+							</div>
+
 							<div className="grid grid-cols-1 gap-2 @[420px]:grid-cols-2">
 								<div className="flex min-w-0 flex-col gap-1 text-omp-xxs">
 									<div className="flex items-center justify-between gap-1 text-(--omp-muted)">
@@ -1764,7 +2064,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 							<>
 								<div className="flex flex-wrap items-center gap-1.5">
 									<span className="text-omp-xxs text-(--omp-muted)">{t("bots.presets.label")}:</span>
-									{BOT_ROLE_PRESETS.map(preset => (
+									{workerRolePresets.map(preset => (
 										<button
 											key={preset.id}
 											type="button"

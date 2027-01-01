@@ -1,5 +1,6 @@
 import {
 	AlertTriangle,
+	Archive,
 	ArrowUpRight,
 	BellRing,
 	Check,
@@ -33,6 +34,7 @@ import { type BotTarget, useBotHostStore } from "../../stores/bot-host";
 import { Button } from "../common";
 import { isTopmostFloatingLayer, registerFloatingLayer } from "../common/dialog-layer";
 import { BotAvatar } from "./avatar/BotAvatar";
+import { BotBriefingArchiveModal } from "./BotBriefingArchiveModal";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
 import { ApprovalCountdown } from "./bot-chat-helpers";
 import { useBotWorkspaceActive } from "./bot-workspace-context";
@@ -127,8 +129,16 @@ export function BotWaitingPopover({
 	const declineHumanRequest = useBotHostStore(s => s.declineHumanRequest);
 	const resolveRoutineProposal = useBotHostStore(s => s.resolveRoutineProposal);
 	const answerDelegation = useBotHostStore(s => s.answerDelegation);
+	const unreadBriefingsCount = useBotHostStore(s => {
+		let count = 0;
+		for (const item of s.briefings) {
+			if (item.readAt === null) count += 1;
+		}
+		return count;
+	});
 
 	const [open, setOpen] = useState(false);
+	const [archiveOpen, setArchiveOpen] = useState(false);
 	const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
 	const [draftById, setDraftById] = useState<Record<string, string>>({});
 	const [secretById, setSecretById] = useState<Record<string, string>>({});
@@ -323,7 +333,16 @@ export function BotWaitingPopover({
 		};
 	}, [open, close, updatePosition]);
 
-	if (totalCount === 0) return null;
+	if (totalCount === 0) {
+		if (!archiveOpen) return null;
+		return (
+			<BotBriefingArchiveModal
+				open={workspaceActive && archiveOpen}
+				onClose={() => setArchiveOpen(false)}
+				onSelectBot={targetBotId => onSelectTarget({ kind: "bot", id: targetBotId })}
+			/>
+		);
+	}
 
 	const runEntryAction = async (entryId: string, fn: () => Promise<void>) => {
 		if (busyIdsRef.current.has(entryId)) return;
@@ -426,18 +445,38 @@ export function BotWaitingPopover({
 					style={popoverStyle ?? { position: "fixed", left: 12, top: 88, width: 320, maxHeight: 400 }}
 					className="z-[90] flex flex-col overflow-hidden rounded-xl border border-(--omp-border) bg-(--omp-bg-elevated) shadow-(--omp-shadow-lg)"
 				>
-					<div className="flex shrink-0 items-center justify-between border-b border-(--omp-border-muted) px-3 py-2">
-						<span className="text-omp-xs font-semibold text-(--omp-text)">
+					<div className="flex shrink-0 items-center justify-between gap-2 border-b border-(--omp-border-muted) px-3 py-2">
+						<span className="truncate text-omp-xs font-semibold text-(--omp-text)">
 							{t("bots.waitingInbox.title", { count: totalCount })}
 						</span>
-						<button
-							type="button"
-							aria-label={t("common.close")}
-							onClick={close}
-							className="rounded-md p-1 text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
-						>
-							<X size={13} />
-						</button>
+						<div className="flex shrink-0 items-center gap-1">
+							<button
+								type="button"
+								data-waiting-open-briefings=""
+								title={t("bots.briefings.archiveTitle")}
+								onClick={() => {
+									close();
+									setArchiveOpen(true);
+								}}
+								className="inline-flex items-center gap-1 rounded-md border border-(--omp-border-muted) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-text-secondary) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+							>
+								<Archive size={11} className="shrink-0 text-(--omp-accent)" />
+								<span>{t("bots.briefings.archiveOpen")}</span>
+								{unreadBriefingsCount > 0 && (
+									<span className="rounded-full bg-(--omp-accent-dim) px-1 font-mono text-omp-xxs text-(--omp-accent) tabular-nums">
+										{unreadBriefingsCount}
+									</span>
+								)}
+							</button>
+							<button
+								type="button"
+								aria-label={t("common.close")}
+								onClick={close}
+								className="rounded-md p-1 text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+							>
+								<X size={13} />
+							</button>
+						</div>
 					</div>
 
 					<div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto p-2">
@@ -839,6 +878,14 @@ export function BotWaitingPopover({
 											{entry.kind === "delegation_ask" &&
 												(() => {
 													const answer = draftById[entry.id] ?? "";
+													const questionText = entry.item.result?.trim() || entry.item.goal;
+													const formattedWorkRef = entry.item.workRef.startsWith("#")
+														? entry.item.workRef
+														: `#${entry.item.workRef}`;
+													const workerName =
+														botById.get(entry.item.toBotId)?.name ??
+														entry.item.toBotName ??
+														entry.item.toBotId;
 													const submitAnswer = () =>
 														void runEntryAction(entry.id, async () => {
 															const res = await answerDelegation(entry.item.workRef, answer.trim());
@@ -848,6 +895,26 @@ export function BotWaitingPopover({
 														});
 													return (
 														<>
+															<div
+																data-waiting-delegation-meta={entry.id}
+																className="flex flex-wrap items-center gap-1.5 text-omp-xxs text-(--omp-muted)"
+															>
+																<span className="font-mono font-semibold text-(--omp-accent)">
+																	{formattedWorkRef}
+																</span>
+																<span>·</span>
+																<span className="truncate font-medium text-(--omp-text-secondary)">
+																	{workerName}
+																</span>
+															</div>
+															{questionText && (
+																<p
+																	data-waiting-delegation-question={entry.id}
+																	className="whitespace-pre-wrap break-words text-omp-xxs text-(--omp-text-secondary)"
+																>
+																	{questionText}
+																</p>
+															)}
 															<input
 																type="text"
 																value={answer}
@@ -938,6 +1005,12 @@ export function BotWaitingPopover({
 					</div>
 				</div>
 			)}
+
+			<BotBriefingArchiveModal
+				open={workspaceActive && archiveOpen}
+				onClose={() => setArchiveOpen(false)}
+				onSelectBot={targetBotId => onSelectTarget({ kind: "bot", id: targetBotId })}
+			/>
 		</div>
 	);
 }

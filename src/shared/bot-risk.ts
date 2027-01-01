@@ -44,7 +44,6 @@ export const AUTO_APPROVE_HOST_TOOLS: ReadonlySet<string> = new Set([
 	"bot_recall",
 	"show_view",
 	"check_back",
-	"bot_save_skill",
 	"workspace_exec_status",
 	"omp_models",
 	"omp_usage",
@@ -84,6 +83,7 @@ export const AUTO_APPROVE_HOST_TOOLS: ReadonlySet<string> = new Set([
  * blocked by `isTaintedActionBlocked` before reaching this gate.
  */
 const EXECUTIVE_AUTO_EVOLUTION_TOOLS: ReadonlySet<string> = new Set([
+	"bot_save_skill",
 	"self_tune",
 	"bot_lab",
 	"self_extend",
@@ -257,9 +257,11 @@ export function shouldAutoApproveBotAction(input: {
 	) {
 		return false;
 	}
-	if (input.effectivePolicy === "full-auto" && input.effectiveTrustZone !== "quarantined") return true;
-	if (input.isConfirmApproval && (input.computerTakeover === "foreground" || input.computerTakeover === "always")) {
-		return true;
+	if (input.isConfirmApproval) {
+		if (taintLevel === "external_untrusted" || input.isMcpRun === true) {
+			return false;
+		}
+		return input.computerTakeover === "foreground" || input.computerTakeover === "always";
 	}
 	if (input.risk.level === "low" || input.risk.level === "medium") {
 		return true;
@@ -321,6 +323,154 @@ const MCP_SHELL_COMMAND_TOOLS = new Set(["bash", "terminal", "workspace_exec_bg"
 
 const VAULT_STORAGE_FILE_RE = /(?:^|[\s"'=:/\\><])(?:secrets\.enc\.json|\.vault\.key)(?=\s|$|["'`;|&)])/i;
 const PROTECTED_CONSTITUTION_FILE_RE = /(?:^|[\s"'=:/\\><])(?:SOUL|ADVISOR)\.md(?=\s|$|["'`;|&)])/i;
+const UNTRUSTED_EXTERNAL_TOOL_RE =
+	/^(?:web_fetch|fetch|fetch_url|web_search|search_web|browser|http_request|http_get|http_fetch|scrape|web_scrape|read_url|github|github_[\w-]+|gh_[\w-]+|gitlab|gitlab_[\w-]+|mcp__github[\w-]*|mcp__gitlab[\w-]*|mail_read|email_read)$/i;
+const UNTRUSTED_SHELL_FETCH_RE = /\b(?:curl|wget|gh\s+(?:issue|pr|api|release|repo\s+view)|glab\s+(?:issue|mr|api))\b/i;
+
+function stripSurroundingQuotes(raw: string): string {
+	const trimmed = raw.trim();
+	if (
+		trimmed.length >= 2 &&
+		((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+			(trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+			(trimmed.startsWith("`") && trimmed.endsWith("`")))
+	) {
+		return trimmed.slice(1, -1).trim();
+	}
+	return trimmed;
+}
+
+/**
+ * Extracts ALL target file paths from a plain-text approval prompt body
+ * (e.g. Core `write`/`edit`/`patch` approval lines: `Path: ...`, `File: ...`,
+ * `Target: ...`, `Move: <src> → <dst>`).
+ */
+export function extractApprovalTargetPaths(body: string): string[] {
+	if (typeof body !== "string" || !body.trim()) return [];
+	const out: string[] = [];
+	const seen = new Set<string>();
+	const pushPath = (raw: string): void => {
+		const cleaned = stripSurroundingQuotes(raw);
+		if (!cleaned || cleaned.toLowerCase() === "(unknown)") return;
+		if (!seen.has(cleaned)) {
+			seen.add(cleaned);
+			out.push(cleaned);
+		}
+	};
+
+	for (const line of body.split(/\r?\n/)) {
+		const moveMatch = /^\s*move\s*:\s*(.+?)\s*(?:→|->)\s*(.+)$/i.exec(line);
+		if (moveMatch) {
+			if (moveMatch[1]) pushPath(moveMatch[1]);
+			if (moveMatch[2]) pushPath(moveMatch[2]);
+			continue;
+		}
+		const targetMatch = /^\s*(?:path|file|target|file_path|filePath)\s*:\s*(.+)$/i.exec(line);
+		if (targetMatch?.[1]) {
+			pushPath(targetMatch[1]);
+		}
+	}
+	return out;
+}
+
+const PATH_ARG_KEYS = [
+	"path",
+	"file_path",
+	"filePath",
+	"target",
+	"relPath",
+	"to",
+	"dest",
+	"destination",
+	"newPath",
+	"new_path",
+	"from",
+	"src",
+	"source",
+] as const;
+
+function collectPathCandidates(args: Record<string, unknown>, options?: { includeBareSingleLine?: boolean }): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	const push = (raw: string): void => {
+		const cleaned = stripSurroundingQuotes(raw);
+		if (!cleaned || seen.has(cleaned)) return;
+		seen.add(cleaned);
+		out.push(cleaned);
+	};
+
+	for (const key of PATH_ARG_KEYS) {
+		const val = args[key];
+		if (typeof val === "string") push(val);
+	}
+	for (const arrKey of ["paths", "files"] as const) {
+		const val = args[arrKey];
+		if (Array.isArray(val)) {
+			for (const item of val) {
+				if (typeof item === "string") push(item);
+			}
+		}
+	}
+	for (const textKey of ["raw", "rawBody", "body", "message"] as const) {
+		const val = args[textKey];
+		if (typeof val !== "string" || !val.trim()) continue;
+		const extracted = extractApprovalTargetPaths(val);
+		for (const p of extracted) push(p);
+		if (extracted.length === 0 && options?.includeBareSingleLine) {
+			const trimmed = val.trim();
+			if (!/[\r\n]/.test(trimmed)) {
+				push(trimmed);
+			}
+		}
+	}
+	return out;
+}
+
+function isSoulPathValue(raw: string): boolean {
+	const normalized = normalizePosixSegments(stripSurroundingQuotes(raw).replace(/\\/g, "/"));
+	const lower = normalized.toLowerCase();
+	return lower === "soul.md" || lower === "advisor.md" || /(?:^|\/)(?:soul|advisor)\.md$/i.test(normalized);
+}
+
+function isVaultStoragePathValue(raw: string): boolean {
+	const normalized = normalizePosixSegments(stripSurroundingQuotes(raw).replace(/\\/g, "/"));
+	const lower = normalized.toLowerCase();
+	return (
+		lower === "secrets.enc.json" ||
+		lower === ".vault.key" ||
+		lower.endsWith("/secrets.enc.json") ||
+		lower.endsWith("/.vault.key")
+	);
+}
+
+/**
+ * Shared CaMeL untrusted-external tool detector used by both `local-bot` and `bot-host`.
+ * Returns true when a tool invocation ingests untrusted external data (web fetch/search, browser,
+ * GitHub/GitLab/MCP GitHub/GitLab, `http_request`, `read(https?://...)`, `user_activity_read`
+ * on external sources, or shell commands invoking `curl`/`wget`/`gh issue`/`gh pr`).
+ */
+export function isUntrustedExternalTool(toolName: string, args: Record<string, unknown> = {}): boolean {
+	const lower = toolName.trim().toLowerCase();
+	if (!lower) return false;
+	if (UNTRUSTED_EXTERNAL_TOOL_RE.test(lower)) return true;
+	if (lower === "read") {
+		if (typeof args.url === "string" && /^https?:\/\//i.test(args.url.trim())) return true;
+		for (const candidate of collectPathCandidates(args, { includeBareSingleLine: true })) {
+			if (/^https?:\/\//i.test(candidate.trim())) return true;
+		}
+	}
+	if (lower === "user_activity_read") {
+		const source = typeof args.source === "string" ? args.source.trim().toLowerCase() : "";
+		if (source === "github" || source === "gitlab" || source === "web") return true;
+	}
+	if (MCP_SHELL_COMMAND_TOOLS.has(lower)) {
+		const cmdText =
+			extractShellCommandText(args) ||
+			(typeof args.raw === "string" ? args.raw : typeof args.body === "string" ? args.body : "");
+		if (cmdText && UNTRUSTED_SHELL_FETCH_RE.test(cmdText)) return true;
+	}
+	return false;
+}
 
 function extractShellCommandText(args: Record<string, unknown>): string {
 	const parts: string[] = [];
@@ -343,21 +493,7 @@ function extractShellCommandText(args: Record<string, unknown>): string {
 }
 
 function isVaultStoragePathArg(args: Record<string, unknown>): boolean {
-	for (const key of ["path", "file_path", "filePath", "target", "relPath"]) {
-		const val = args[key];
-		if (typeof val !== "string") continue;
-		const normalized = normalizePosixSegments(val.trim().replace(/\\/g, "/"));
-		const lower = normalized.toLowerCase();
-		if (
-			lower === "secrets.enc.json" ||
-			lower === ".vault.key" ||
-			lower.endsWith("/secrets.enc.json") ||
-			lower.endsWith("/.vault.key")
-		) {
-			return true;
-		}
-	}
-	return false;
+	return collectPathCandidates(args, { includeBareSingleLine: true }).some(isVaultStoragePathValue);
 }
 
 /**
@@ -379,6 +515,12 @@ export function isMcpForbiddenHostToolCall(toolName: string, args: Record<string
 	}
 	if (tool === "brain_revert") {
 		return "External MCP runs cannot revert brain history (brain_revert).";
+	}
+	if (tool === "bot_save_skill" || tool === "manage_skill") {
+		return "External MCP runs cannot install or modify global managed skills.";
+	}
+	if (tool === "local_bot_invoke" || tool === "remote_bot_invoke") {
+		return `External MCP runs cannot pivot to paired companion or remote hosts via ${tool}.`;
 	}
 	if (tool === "write" || tool === "edit" || tool === "patch") {
 		if (isSoulPathArg(args)) {
@@ -631,7 +773,6 @@ const TAINTED_SAFE_INTERNAL_TOOLS = new Set([
 	"answer_work",
 	"cancel_work",
 	"check_back",
-	"bot_save_skill",
 	"local_memory_sync",
 	"read",
 	"grep",
@@ -641,16 +782,7 @@ const TAINTED_SAFE_INTERNAL_TOOLS = new Set([
 ]);
 
 function isSoulPathArg(args: Record<string, unknown>): boolean {
-	for (const key of ["path", "file_path", "filePath", "target", "relPath"]) {
-		const val = args[key];
-		if (typeof val !== "string") continue;
-		const normalized = normalizePosixSegments(val.trim().replace(/\\/g, "/"));
-		const lower = normalized.toLowerCase();
-		if (lower === "soul.md" || lower === "advisor.md" || /(?:^|\/)(?:soul|advisor)\.md$/i.test(normalized)) {
-			return true;
-		}
-	}
-	return false;
+	return collectPathCandidates(args, { includeBareSingleLine: true }).some(isSoulPathValue);
 }
 
 /**
@@ -693,12 +825,24 @@ export function isTaintedActionBlocked(
 		const raw = record.deliver_to ?? record.deliverTo;
 		return typeof raw === "string" && raw.trim().toLowerCase() === "user";
 	};
+	const isFullAutoArg = (record: Record<string, unknown>): boolean => {
+		const raw = record.approvalMode ?? record.approval_mode;
+		return typeof raw === "string" && raw.trim().toLowerCase() === "full-auto";
+	};
+	const isPrivilegedTrustZoneArg = (record: Record<string, unknown>): boolean => {
+		const raw = record.trustZone ?? record.trust_zone;
+		return typeof raw === "string" && raw.trim().toLowerCase() === "privileged";
+	};
+	const isComputerEnabledArg = (record: Record<string, unknown>): boolean =>
+		record.computerEnabled === true || record.computer_enabled === true;
 	if (
 		(tool === "delegate_work" || tool === "dispatch_work") &&
 		(args.handoff_mode === "transfer" ||
 			args.handoffMode === "transfer" ||
 			hasExplicitGroupRef(args) ||
-			isUserDeliver(args))
+			isUserDeliver(args) ||
+			isPrivilegedTrustZoneArg(args) ||
+			isFullAutoArg(args))
 	) {
 		return true;
 	}
@@ -722,27 +866,34 @@ export function isTaintedActionBlocked(
 		return false;
 	}
 
-	// Allow workspace file writes/edits (e.g. inside speculative worktrees) except SOUL.md or sensitive paths.
+	// Allow workspace file writes/edits (e.g. inside speculative worktrees) except SOUL.md/ADVISOR.md, vault storage, or sensitive paths.
 	if (tool === "write" || tool === "edit" || tool === "patch") {
-		if (isSoulPathArg(args)) return true;
-		let serialized = "";
-		try {
-			serialized = JSON.stringify(args);
-		} catch {
-			return true;
+		if (isSoulPathArg(args) || isVaultStoragePathArg(args)) return true;
+		let bodyForRisk = "";
+		if (typeof args.raw === "string") {
+			bodyForRisk = args.raw;
+		} else if (typeof args.body === "string") {
+			bodyForRisk = args.body;
+		} else {
+			try {
+				bodyForRisk = JSON.stringify(args);
+			} catch {
+				return true;
+			}
 		}
-		return classifyBotActionRisk({ toolName: tool, body: serialized, workDir: options?.workDir }).level === "high";
+		return classifyBotActionRisk({ toolName: tool, body: bodyForRisk, workDir: options?.workDir }).level === "high";
 	}
 
 	// Allow spawning/updating non-escalated specialist sub-bots; block privilege escalation under external taint.
 	if (tool === "create_bot") {
-		return args.approvalMode === "full-auto" || args.computerEnabled === true;
+		return isFullAutoArg(args) || isComputerEnabledArg(args) || isPrivilegedTrustZoneArg(args);
 	}
 	if (tool === "swarm_fanout") {
 		if (
 			(typeof args.create_group_name === "string" && args.create_group_name.trim().length > 0) ||
 			(typeof args.createGroupName === "string" && args.createGroupName.trim().length > 0) ||
-			hasExplicitGroupRef(args)
+			hasExplicitGroupRef(args) ||
+			isPrivilegedTrustZoneArg(args)
 		) {
 			return true;
 		}
@@ -751,9 +902,9 @@ export function isTaintedActionBlocked(
 				if (!item || typeof item !== "object" || Array.isArray(item)) continue;
 				const rec = item as Record<string, unknown>;
 				if (
-					rec.approvalMode === "full-auto" ||
-					rec.approval_mode === "full-auto" ||
-					rec.computerEnabled === true ||
+					isFullAutoArg(rec) ||
+					isComputerEnabledArg(rec) ||
+					isPrivilegedTrustZoneArg(rec) ||
 					rec.handoff_mode === "transfer" ||
 					rec.handoffMode === "transfer" ||
 					hasExplicitGroupRef(rec) ||
@@ -766,7 +917,7 @@ export function isTaintedActionBlocked(
 		return false;
 	}
 	if (tool === "update_bot") {
-		return args.approvalMode === "full-auto" || args.trustZone === "privileged" || args.computerEnabled === true;
+		return isFullAutoArg(args) || isPrivilegedTrustZoneArg(args) || isComputerEnabledArg(args);
 	}
 
 	// Routine scheduling: allow read-only `list` under external taint; block creating/modifying/triggering
@@ -776,11 +927,12 @@ export function isTaintedActionBlocked(
 		return action !== "list";
 	}
 
-	// Self-config, remote host invocation, group broadcasts, and self-evolution/human-escalation/closure mutations
+	// Self-config, remote host invocation, group broadcasts, brain history reverts, and self-evolution/human-escalation/closure mutations
 	// are strictly blocked when carrying external untrusted taint to prevent prompt-injection hijacking or phishing.
 	if (
 		tool === "configure_self" ||
 		tool === "local_bot_invoke" ||
+		tool === "remote_bot_invoke" ||
 		tool === "create_group" ||
 		tool === "post_to_group" ||
 		tool === "group_convene" ||
@@ -790,6 +942,9 @@ export function isTaintedActionBlocked(
 		tool === "await_event" ||
 		tool === "close_wait" ||
 		tool === "browser_fill_secret" ||
+		tool === "bot_save_skill" ||
+		tool === "manage_skill" ||
+		tool === "brain_revert" ||
 		tool === "self_tune" ||
 		tool === "request_human_help" ||
 		tool === "resolve_confirmation" ||
@@ -816,7 +971,15 @@ export function isTaintedActionBlocked(
 
 	let serialized = "";
 	try {
-		serialized = tool === "bash" && typeof args.command === "string" ? args.command : JSON.stringify(args);
+		if (tool === "bash" && typeof args.command === "string") {
+			const rawCwd = args.cwd ?? args.working_directory ?? args.workingDirectory ?? args.directory;
+			serialized =
+				typeof rawCwd === "string" && rawCwd.trim().length > 0
+					? `Cwd: ${rawCwd.trim()}\nCommand: ${args.command}`
+					: args.command;
+		} else {
+			serialized = JSON.stringify(args);
+		}
 	} catch {
 		return true;
 	}
@@ -911,43 +1074,263 @@ function leadingCommandToken(segment: string): { prefix: string; cmd: string; re
 	return { prefix, cmd: tokenMatch[1]!, rest: tokenMatch[2] ?? "" };
 }
 
-function stripSearchToolUnquotedPattern(rest: string): string {
-	// Strip `-e <pattern>` / `--regexp <pattern>` and the first unquoted non-path pattern token so
-	// e.g. `rg sudo src/` does not trigger privilege_escalation while `rg secret ~/.ssh/id_rsa` still catches sensitive_path.
-	const strippedRegexFlag = rest.replace(
-		/(^|\s)(-(?:[a-zA-Z]*e)|--regexp)(?:=|\s+)([^\s'"`$/~][^\s]*)/g,
-		(match, ws: string, flag: string, val: string) => {
-			if (val.includes("/") || val.startsWith("~") || val.includes(".ssh") || val.includes("auth.json")) {
-				return match;
+const SEARCH_TOOL_VALUE_FLAGS = new Set([
+	"-f",
+	"--file",
+	"-m",
+	"--max-count",
+	"-A",
+	"--after-context",
+	"-B",
+	"--before-context",
+	"-C",
+	"--context",
+	"-g",
+	"--glob",
+	"--iglob",
+	"-t",
+	"--type",
+	"-T",
+	"--type-not",
+	"--type-add",
+	"--color",
+	"--colors",
+	"--exclude",
+	"--exclude-dir",
+	"--include",
+	"-E",
+	"--encoding",
+	"-j",
+	"--threads",
+	"-M",
+	"--max-columns",
+	"-d",
+	"--max-depth",
+	"--maxdepth",
+	"--path-separator",
+	"--pre",
+	"--pre-glob",
+	"--ignore-file",
+	"--label",
+	"-D",
+	"--devices",
+	"--directories",
+]);
+
+const FD_VALUE_FLAGS = new Set([
+	"-d",
+	"--max-depth",
+	"--min-depth",
+	"--exact-depth",
+	"-t",
+	"--type",
+	"-e",
+	"--extension",
+	"-E",
+	"--exclude",
+	"--search-path",
+	"--base-directory",
+	"-S",
+	"--size",
+	"--changed-within",
+	"--changed-before",
+	"-j",
+	"--threads",
+	"--color",
+	"--max-results",
+	"--format",
+	"--owner",
+	"--path-separator",
+	"--ignore-file",
+]);
+
+const FD_EXEC_FLAG_RE = /^(?:-[a-zA-Z]*[xX]|--exec(?:=.*)?|--exec-batch(?:=.*)?)$/;
+const SEARCH_PATTERN_SHORT_FLAG_RE = /^-[a-zA-Z]*e$/;
+const SEARCH_FILE_SHORT_FLAG_RE = /^-[a-zA-Z]*f$/;
+const SHELL_REDIRECT_TOKEN_RE = /^(?:\d*[<>]+|&>)$/;
+const SENSITIVE_SEARCH_PATTERN_RE =
+	/(?:\/|\\|~|^\.|\.ssh\b|id_(?:rsa|ed25519|ecdsa|dsa)\b|authorized_keys\b|auth\.json\b|secrets\.enc\.json\b|\.vault\.key\b|\b(?:soul|advisor)\.md\b|\.kube\b|\.aws\b|shadow\b|passwd\b)/i;
+
+interface ShellTokenSpan {
+	raw: string;
+	start: number;
+	end: number;
+}
+
+function scanShellTokensWithSpans(input: string): ShellTokenSpan[] {
+	const tokens: ShellTokenSpan[] = [];
+	let i = 0;
+	while (i < input.length) {
+		while (i < input.length && /\s/.test(input[i]!)) i += 1;
+		if (i >= input.length) break;
+		const start = i;
+		let inSingle = false;
+		let inDouble = false;
+		let escaped = false;
+		while (i < input.length) {
+			const ch = input[i]!;
+			if (escaped) {
+				escaped = false;
+				i += 1;
+				continue;
 			}
-			return `${ws}${flag} ""`;
-		},
-	);
+			if (ch === "\\" && !inSingle) {
+				escaped = true;
+				i += 1;
+				continue;
+			}
+			if (ch === "'" && !inDouble) {
+				inSingle = !inSingle;
+				i += 1;
+				continue;
+			}
+			if (ch === '"' && !inSingle) {
+				inDouble = !inDouble;
+				i += 1;
+				continue;
+			}
+			if (!inSingle && !inDouble && /\s/.test(ch)) {
+				break;
+			}
+			i += 1;
+		}
+		tokens.push({ raw: input.slice(start, i), start, end: i });
+	}
+	return tokens;
+}
+
+function isSafeSearchPatternLiteral(raw: string): boolean {
+	let inSingle = false;
+	let inDouble = false;
+	let escaped = false;
+	let unquoted = "";
+
+	for (let i = 0; i < raw.length; i += 1) {
+		const ch = raw[i]!;
+		if (escaped) {
+			unquoted += ch;
+			escaped = false;
+			continue;
+		}
+		if (ch === "\\" && !inSingle) {
+			escaped = true;
+			continue;
+		}
+		if (ch === "'" && !inDouble) {
+			inSingle = !inSingle;
+			continue;
+		}
+		if (ch === '"' && !inSingle) {
+			inDouble = !inDouble;
+			continue;
+		}
+		if (!inSingle) {
+			if (ch === "`") return false;
+			if (ch === "$" && raw[i + 1] === "(") return false;
+		}
+		unquoted += ch;
+	}
+	if (inSingle || inDouble || escaped) return false;
+	if (!unquoted) return true;
+	return !SENSITIVE_SEARCH_PATTERN_RE.test(unquoted);
+}
+
+/**
+ * Token-aware sanitizer for `rg`/`grep`/`egrep`/`fgrep`/`ag`/`fd` arguments:
+ * - Sanitizes ONLY safe search pattern literals (`-e`/`--regexp` values and the first positional pattern).
+ * - Preserves ALL subsequent positional file operands (e.g. `"/etc/shadow"`, `"~/.ssh/id_rsa"`, `"secrets.enc.json"`),
+ *   value-taking non-pattern flags (`-f`, `--file`, `--pre`, `--search-path`, ...), command substitutions (`$(...)`, `` ` ``),
+ *   and everything from `fd -x`/`--exec`/`-X`/`--exec-batch` onward verbatim.
+ */
+function sanitizeSearchToolRest(rest: string, isFd: boolean): string {
+	const tokens = scanShellTokensWithSpans(rest);
+	if (tokens.length === 0) return rest;
+
+	const valueFlags = isFd ? FD_VALUE_FLAGS : SEARCH_TOOL_VALUE_FLAGS;
+	const replacements: Array<{ start: number; end: number; text: string }> = [];
 	let seenPattern = false;
 	let endOfFlags = false;
-	return strippedRegexFlag.replace(/\S+/g, token => {
-		if (seenPattern) return token;
-		if (token === "--") {
-			endOfFlags = true;
-			return token;
+	let expectPatternValue = false;
+	let skipNextValue = false;
+
+	for (const tok of tokens) {
+		if (expectPatternValue) {
+			expectPatternValue = false;
+			if (isSafeSearchPatternLiteral(tok.raw)) {
+				replacements.push({ start: tok.start, end: tok.end, text: '""' });
+			}
+			continue;
 		}
-		if (!endOfFlags && token.startsWith("-")) return token;
-		if (token === '""' || token === "''") {
+		if (skipNextValue) {
+			skipNextValue = false;
+			continue;
+		}
+		if (SHELL_REDIRECT_TOKEN_RE.test(tok.raw)) {
+			skipNextValue = true;
+			continue;
+		}
+		if (!endOfFlags) {
+			if (tok.raw === "--") {
+				endOfFlags = true;
+				continue;
+			}
+			if (isFd && FD_EXEC_FLAG_RE.test(tok.raw)) {
+				// Preserve `fd -x`/`--exec`/`-X`/`--exec-batch` command and arguments completely verbatim.
+				break;
+			}
+			if (!isFd) {
+				if (tok.raw === "--regexp" || SEARCH_PATTERN_SHORT_FLAG_RE.test(tok.raw)) {
+					seenPattern = true;
+					expectPatternValue = true;
+					continue;
+				}
+				const regexpEqMatch = /^(--regexp|-e)=(.*)$/.exec(tok.raw);
+				if (regexpEqMatch) {
+					seenPattern = true;
+					const flagPart = regexpEqMatch[1]!;
+					const valPart = regexpEqMatch[2]!;
+					if (isSafeSearchPatternLiteral(valPart)) {
+						replacements.push({ start: tok.start, end: tok.end, text: `${flagPart}=""` });
+					}
+					continue;
+				}
+				if (tok.raw === "--file" || SEARCH_FILE_SHORT_FLAG_RE.test(tok.raw)) {
+					seenPattern = true;
+					skipNextValue = true;
+					continue;
+				}
+				if (/^(?:--file|-f)=/.test(tok.raw)) {
+					seenPattern = true;
+					continue;
+				}
+			}
+			if (valueFlags.has(tok.raw)) {
+				skipNextValue = true;
+				continue;
+			}
+			if (tok.raw.startsWith("-")) {
+				continue;
+			}
+		}
+
+		// Positional operand: only the first positional token (when no `-e`/`--regexp`/`-f` was given) is the pattern.
+		if (!seenPattern) {
 			seenPattern = true;
-			return token;
+			if (isSafeSearchPatternLiteral(tok.raw)) {
+				replacements.push({ start: tok.start, end: tok.end, text: '""' });
+			}
 		}
-		seenPattern = true;
-		if (
-			token.includes("/") ||
-			token.startsWith("~") ||
-			token.startsWith(".") ||
-			token.includes("$(") ||
-			token.includes("`")
-		) {
-			return token;
-		}
-		return '""';
-	});
+	}
+
+	if (replacements.length === 0) return rest;
+	let out = "";
+	let cursor = 0;
+	for (const rep of replacements) {
+		out += rest.slice(cursor, rep.start) + rep.text;
+		cursor = rep.end;
+	}
+	out += rest.slice(cursor);
+	return out;
 }
 
 function splitEchoBeforeRedirect(rest: string): { before: string; redirect: string } {
@@ -994,10 +1377,9 @@ function sanitizeShellForRiskScan(raw: string): string {
 		const lowerCmd = cmd.toLowerCase();
 		let sanitizedSeg: string;
 		if (SEARCH_TOOL_PATTERN_RE.test(lowerCmd)) {
-			const quotedStripped = rest.replace(SAFE_QUOTED_LITERAL_RE, '""');
-			sanitizedSeg = `${prefix}${cmd}${stripSearchToolUnquotedPattern(quotedStripped)}`;
+			sanitizedSeg = `${prefix}${cmd}${sanitizeSearchToolRest(rest, false)}`;
 		} else if (lowerCmd === "fd") {
-			sanitizedSeg = `${prefix}${cmd}${rest.replace(SAFE_QUOTED_LITERAL_RE, '""')}`;
+			sanitizedSeg = `${prefix}${cmd}${sanitizeSearchToolRest(rest, true)}`;
 		} else if (lowerCmd === "echo") {
 			const nextSegText = segments[i + 1]?.text.trim() ?? "";
 			const pipedToInterpreter = seg.nextOp === "|" && SHELL_INTERPRETER_RE.test(nextSegText);
@@ -1119,36 +1501,94 @@ function isSingleSafeRmSegment(segment: string, currentDir: string | null, norma
 	});
 }
 
-function extractCommandPayload(body: string): string | null {
+interface ExtractedShellApprovalPayload {
+	command: string;
+	explicitCwds: string[];
+}
+
+function extractCommandAndCwd(body: string): ExtractedShellApprovalPayload | null {
 	const lines = body
 		.split(/\r?\n/)
 		.map(line => line.trim())
 		.filter(Boolean);
 	if (lines.length === 0) return null;
-	const commandLines = lines
-		.filter(line => !/^(?:Reason|Cwd|Working directory|Timeout|Directory):/i.test(line))
-		.map(line => (/^Command:\s*/i.test(line) ? line.replace(/^Command:\s*/i, "").trim() : line))
-		.filter(Boolean);
+	const commandLines: string[] = [];
+	const explicitCwds: string[] = [];
+	for (const line of lines) {
+		const cwdMatch = /^(?:Cwd|Working directory|Directory):\s*(.*)$/i.exec(line);
+		if (cwdMatch) {
+			explicitCwds.push((cwdMatch[1] ?? "").trim());
+			continue;
+		}
+		if (/^(?:Reason|Timeout):/i.test(line)) {
+			continue;
+		}
+		const cleaned = /^Command:\s*/i.test(line) ? line.replace(/^Command:\s*/i, "").trim() : line;
+		if (cleaned) commandLines.push(cleaned);
+	}
 	if (commandLines.length === 0) return null;
-	return commandLines.join("\n");
+	return { command: commandLines.join("\n"), explicitCwds };
 }
 
-function isSafeRmInsideWorkDir(text: string, workDir?: string | null): boolean {
+const UNSAFE_DIR_OR_WRAPPER_CMD_RE =
+	/^(?:cd|pushd|popd|builtin|command|eval|exec|source|\.|env|sh|bash|zsh|dash|ksh|fish|if|elif|then|else|while|until|do|time)$/i;
+const HIDDEN_DIR_CHANGE_RE = /(?:^|[\s;|&({`])(?:\\?['"]?c\\?['"]?d['"]?|pushd|popd)(?:\s|$)/i;
+
+function segmentMayChangeWorkingDirectory(trimmedSegment: string): boolean {
+	if (/^[({!]/.test(trimmedSegment)) return true;
+	const { cmd } = leadingCommandToken(trimmedSegment);
+	const unescapedCmd = cmd
+		.replace(/[\\'"]/g, "")
+		.replace(/^.*\//, "")
+		.toLowerCase();
+	if (UNSAFE_DIR_OR_WRAPPER_CMD_RE.test(unescapedCmd)) return true;
+	return HIDDEN_DIR_CHANGE_RE.test(trimmedSegment);
+}
+
+function isSafeRmInsideWorkDir(text: string, workDir?: string | null, extraCwds: readonly string[] = []): boolean {
 	if (!workDir) return false;
 	const normalizedWorkDir = normalizePosixSegments(workDir.replace(/\\/g, "/").replace(/\/+$/, ""));
 	if (!normalizedWorkDir || normalizedWorkDir === "/") return false;
-	const command = extractCommandPayload(text);
-	if (!command) return false;
+	const extracted = extractCommandAndCwd(text);
+	if (!extracted) return false;
 
-	const segments = splitShellSegments(command);
 	let currentDir: string | null = normalizedWorkDir;
+	const allExplicitCwds = [...extraCwds, ...extracted.explicitCwds];
+	if (allExplicitCwds.length > 0) {
+		let resolvedHeaderDir: string | null = null;
+		for (const rawCwd of allExplicitCwds) {
+			const cleanCwd = stripSurroundingQuotes(rawCwd).trim();
+			if (
+				!cleanCwd ||
+				cleanCwd.startsWith("~") ||
+				/^[a-zA-Z]:|^\\\\/.test(cleanCwd) ||
+				/[;&|`$()<>{}?[\]]/.test(cleanCwd)
+			) {
+				return false;
+			}
+			const slashCwd = cleanCwd.replace(/\\/g, "/");
+			const resolved = slashCwd.startsWith("/")
+				? normalizePosixSegments(slashCwd)
+				: normalizePosixSegments(`${normalizedWorkDir}/${slashCwd}`);
+			if (resolved !== normalizedWorkDir && !resolved.startsWith(`${normalizedWorkDir}/`)) {
+				return false;
+			}
+			if (resolvedHeaderDir !== null && resolvedHeaderDir !== resolved) {
+				return false;
+			}
+			resolvedHeaderDir = resolved;
+		}
+		currentDir = resolvedHeaderDir;
+	}
+
+	const segments = splitShellSegments(extracted.command);
 	let sawRmSegment = false;
 
 	for (const seg of segments) {
 		const trimmed = seg.text.trim();
 		if (!trimmed) continue;
 
-		// Track directory changes across compound `&&`/`;` segments so `cd /etc && rm -rf foo` fails closed
+		// Track bare `cd <dir>` across compound `&&`/`;` segments so `cd /etc && rm -rf foo` fails closed
 		// while `cd packages/gui && rm -rf dist && bun run build` stays inside workDir.
 		const cdMatch = /^cd(?:\s+(.*))?$/.exec(trimmed);
 		if (cdMatch) {
@@ -1180,6 +1620,10 @@ function isSafeRmInsideWorkDir(text: string, workDir?: string | null): boolean {
 		}
 
 		if (!RM_SEGMENT_PATTERN.test(trimmed)) {
+			// Fail closed on any non-bare directory change or shell wrapper (`pushd`, `popd`, `builtin cd`, `\cd`, `command cd`, subshells, etc.).
+			if (segmentMayChangeWorkingDirectory(trimmed)) {
+				currentDir = null;
+			}
 			continue;
 		}
 		sawRmSegment = true;
@@ -1192,7 +1636,59 @@ function isSafeRmInsideWorkDir(text: string, workDir?: string | null): boolean {
 }
 
 /**
- * Strictly extracts the top-level JSON arguments object from an approval prompt body.
+ * Reconstructs valid JSON from Core `formatApprovalArguments` payloads where multiline
+ * strings are formatted as quoted blocks containing raw newlines and 2-space indentation.
+ * Unterminated strings or truncated payloads are returned unchanged so `JSON.parse` fails closed.
+ */
+function repairCoreMultilineJson(raw: string): string {
+	let out = "";
+	let i = 0;
+	while (i < raw.length) {
+		const ch = raw[i]!;
+		if (ch !== '"') {
+			out += ch;
+			i += 1;
+			continue;
+		}
+		let j = i + 1;
+		let hasRawNewline = false;
+		while (j < raw.length) {
+			const c = raw[j]!;
+			if (c === "\\") {
+				j += 2;
+				continue;
+			}
+			if (c === '"') break;
+			if (c === "\n" || c === "\r") hasRawNewline = true;
+			j += 1;
+		}
+		if (j >= raw.length) {
+			return raw;
+		}
+		const inner = raw.slice(i + 1, j);
+		if (!hasRawNewline) {
+			out += raw.slice(i, j + 1);
+		} else {
+			const lf = inner.replace(/\r\n?/g, "\n");
+			const blockMatch = /^\n([\s\S]*)\n([ ]*)$/.exec(lf);
+			if (blockMatch) {
+				const body = blockMatch[1]!;
+				const closingPad = blockMatch[2]!;
+				const linePad = `${closingPad}  `;
+				const lines = body.split("\n").map(line => (line.startsWith(linePad) ? line.slice(linePad.length) : line));
+				out += `"${lines.join("\\n")}"`;
+			} else {
+				out += `"${lf.replace(/\n/g, "\\n")}"`;
+			}
+		}
+		i = j + 1;
+	}
+	return out;
+}
+
+/**
+ * Strictly extracts the top-level JSON arguments object from an approval prompt body,
+ * including Core's multiline-string `formatApprovalArguments` layout.
  * Fails closed (`null`) on truncated payloads, non-JSON text, or arrays.
  */
 export function parseApprovalToolArgs(body: string): Record<string, unknown> | null {
@@ -1200,13 +1696,21 @@ export function parseApprovalToolArgs(body: string): Record<string, unknown> | n
 	const argsMatch = /(?:^|\n)Arguments:\n([\s\S]+)$/.exec(trimmed);
 	const rawPayload = (argsMatch ? argsMatch[1] : trimmed).trim();
 	if (!rawPayload.startsWith("{") || !rawPayload.endsWith("}")) return null;
-	try {
-		const parsed: unknown = JSON.parse(rawPayload);
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-		return parsed as Record<string, unknown>;
-	} catch {
-		return null;
+	const tryParse = (candidate: string): Record<string, unknown> | null => {
+		try {
+			const parsed: unknown = JSON.parse(candidate);
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+			return parsed as Record<string, unknown>;
+		} catch {
+			return null;
+		}
+	};
+	const direct = tryParse(rawPayload);
+	if (direct) return direct;
+	if (/[\r\n]/.test(rawPayload)) {
+		return tryParse(repairCoreMultilineJson(rawPayload));
 	}
+	return null;
 }
 
 /**
@@ -1289,11 +1793,18 @@ export function isReadOnlyPluginsApproval(toolName: string, body: string): boole
 
 /**
  * Strict, fail-closed read-only check for `bot_lab` arguments.
- * Only `list`, `service_status`, and `service_logs` are read-only; all script/service mutations fail closed.
+ * Only `list`, `read_script`, `list_services`, `service_status`, and `service_logs` are read-only;
+ * all script/service mutations fail closed.
  */
 export function isReadOnlyBotLabArgs(args: Record<string, unknown>): boolean {
 	const action = typeof args.action === "string" ? args.action : undefined;
-	return action === "list" || action === "service_status" || action === "service_logs";
+	return (
+		action === "list" ||
+		action === "read_script" ||
+		action === "list_services" ||
+		action === "service_status" ||
+		action === "service_logs"
+	);
 }
 
 /**
@@ -1392,9 +1903,9 @@ export function classifyBotActionRisk(input: BotActionRiskInput): BotActionRiskA
 		return { level: "high", reasonCode: "privilege_escalation" };
 	}
 
-	// Conversational confirmation resolution & sub-bot retirement: high under smart-auto/ask,
+	// Conversational confirmation resolution, global skill authoring, & sub-bot retirement: high under smart-auto/ask,
 	// auto-approved under untainted `executive-auto`, and strictly blocked under `external_untrusted`.
-	if (toolName === "resolve_confirmation" || toolName === "retire_bot") {
+	if (toolName === "resolve_confirmation" || toolName === "retire_bot" || toolName === "bot_save_skill") {
 		return { level: "high", reasonCode: "privilege_escalation" };
 	}
 
@@ -1432,7 +1943,7 @@ export function classifyBotActionRisk(input: BotActionRiskInput): BotActionRiskA
 		return { level: "high", reasonCode: "privilege_escalation" };
 	}
 
-	// Transparent brain writes: SOUL.md & ADVISOR.md are protected constitutions and always classified high-risk.
+	// Transparent brain writes & history reverts: SOUL.md & ADVISOR.md are protected constitutions and always classified high-risk.
 	if (toolName === "brain_write") {
 		const parsed = parseApprovalToolArgs(body);
 		if (parsed && isSoulPathArg(parsed)) {
@@ -1443,13 +1954,39 @@ export function classifyBotActionRisk(input: BotActionRiskInput): BotActionRiskA
 		}
 		return { level: "low", reasonCode: null };
 	}
+	if (toolName === "brain_revert") {
+		return { level: "high", reasonCode: "soul_modification" };
+	}
+
+	// Direct file writes/edits/patches: inspect ALL structured & plain-text Path:/File:/Move: targets so
+	// relative or multi-file mutations to SOUL.md, ADVISOR.md, or SecretVault storage can never slip through.
+	if (toolName === "write" || toolName === "edit" || toolName === "patch") {
+		const parsed = parseApprovalToolArgs(body);
+		const targets = [
+			...(parsed ? collectPathCandidates(parsed, { includeBareSingleLine: true }) : []),
+			...extractApprovalTargetPaths(body),
+		];
+		if (targets.some(isSoulPathValue)) {
+			return { level: "high", reasonCode: "soul_modification" };
+		}
+		if (targets.some(isVaultStoragePathValue)) {
+			return { level: "high", reasonCode: "sensitive_path" };
+		}
+	}
 
 	let scanBody = body;
+	const structuredCwds: string[] = [];
 	if (MCP_SHELL_COMMAND_TOOLS.has(toolName)) {
 		const parsedShell = parseApprovalToolArgs(body);
 		if (parsedShell) {
 			const extracted = extractShellCommandText(parsedShell);
 			if (extracted) scanBody = extracted;
+			for (const cwdKey of ["cwd", "working_directory", "workingDirectory", "directory"] as const) {
+				const rawCwd = parsedShell[cwdKey];
+				if (typeof rawCwd === "string" && rawCwd.trim().length > 0) {
+					structuredCwds.push(rawCwd.trim());
+				}
+			}
 		}
 	}
 	const sanitizedBody = sanitizeShellForRiskScan(scanBody);
@@ -1460,7 +1997,7 @@ export function classifyBotActionRisk(input: BotActionRiskInput): BotActionRiskA
 			if (
 				rule.allowSafeWorkDirRm &&
 				!rule.pattern.test(sanitizedTitle) &&
-				isSafeRmInsideWorkDir(sanitizedBody, input.workDir)
+				isSafeRmInsideWorkDir(sanitizedBody, input.workDir, structuredCwds)
 			) {
 				continue;
 			}

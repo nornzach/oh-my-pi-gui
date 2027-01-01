@@ -33,6 +33,8 @@ EXPOSURE_MODE="cloudflare-tunnel"
 TUNNEL_TOKEN="${CLOUDFLARED_TUNNEL_TOKEN:-}"
 PUBLIC_URL=""
 BIND_ADDR="127.0.0.1:18780"
+BIND_ADDR_EXPLICIT="0"
+INTERNAL_NO_PROXY="127.0.0.1,localhost,::1,omp-bot-host-supervisor,supervisor,host"
 CONTROL_IMAGE="${OMP_BOT_CONTROL_IMAGE:-ghcr.io/nornzach/omp-bot-control:latest}"
 DESKTOP_IMAGE="${OMP_BOT_DESKTOP_IMAGE:-ghcr.io/nornzach/omp-bot-desktop:latest}"
 HEADLESS_IMAGE="${OMP_BOT_HEADLESS_IMAGE:-ghcr.io/nornzach/omp-bot-headless:latest}"
@@ -77,6 +79,7 @@ while [ "$#" -gt 0 ]; do
     --bind)
       require_arg "$@"
       BIND_ADDR="$2"
+      BIND_ADDR_EXPLICIT="1"
       shift 2
       ;;
     --control-image)
@@ -149,6 +152,142 @@ if [ "$RESOLVED_BACKEND" = "auto" ]; then
     RESOLVED_BACKEND="native"
   else
     RESOLVED_BACKEND="docker"
+  fi
+fi
+
+read_env_file_var() {
+  local env_file="$1"
+  local key="$2"
+  if [ ! -f "$env_file" ]; then
+    return 0
+  fi
+  local found=""
+  local line trimmed raw_val inner last_idx i ch next out
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    case "$trimmed" in
+      ""|\#*) continue ;;
+      export[[:space:]]*)
+        trimmed="${trimmed#export}"
+        trimmed="${trimmed#"${trimmed%%[![:space:]]*}"}"
+        ;;
+    esac
+    case "$trimmed" in
+      "${key}="*)
+        raw_val="${trimmed#"${key}="}"
+        if [ "${#raw_val}" -ge 2 ]; then
+          last_idx=$((${#raw_val} - 1))
+          if [ "${raw_val:0:1}" = '"' ] && [ "${raw_val:$last_idx:1}" = '"' ]; then
+            inner="${raw_val:1:$((${#raw_val} - 2))}"
+            out=""
+            i=0
+            while [ "$i" -lt "${#inner}" ]; do
+              ch="${inner:$i:1}"
+              if [ "$ch" = '\' ] && [ $((i + 1)) -lt "${#inner}" ]; then
+                next="${inner:$((i + 1)):1}"
+                case "$next" in
+                  '"'|'\'|'$'|'`')
+                    out="${out}${next}"
+                    i=$((i + 2))
+                    continue
+                    ;;
+                esac
+              fi
+              out="${out}${ch}"
+              i=$((i + 1))
+            done
+            found="$out"
+            continue
+          elif [ "${raw_val:0:1}" = "'" ] && [ "${raw_val:$last_idx:1}" = "'" ]; then
+            inner="${raw_val:1:$((${#raw_val} - 2))}"
+            found="${inner//\'\\\'\'/\'}"
+            continue
+          fi
+        fi
+        # Unquoted value: preserve verbatim (trim trailing whitespace only) without shell evaluation.
+        found="${raw_val%"${raw_val##*[![:space:]]}"}"
+        ;;
+    esac
+  done < "$env_file"
+  printf '%s' "$found"
+}
+
+merge_no_proxy() {
+  local merged=""
+  local seen=","
+  local list item trimmed lower
+  local old_ifs="$IFS"
+  for list in "$@" "$INTERNAL_NO_PROXY"; do
+    IFS=','
+    for item in $list; do
+      trimmed="$(printf '%s' "$item" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+      if [ -z "$trimmed" ]; then
+        continue
+      fi
+      lower="$(printf '%s' "$trimmed" | tr '[:upper:]' '[:lower:]')"
+      case "$seen" in
+        *,"${lower}",*) continue ;;
+      esac
+      seen="${seen}${lower},"
+      if [ -z "$merged" ]; then
+        merged="$trimmed"
+      else
+        merged="${merged},${trimmed}"
+      fi
+    done
+  done
+  IFS="$old_ifs"
+  printf '%s' "$merged"
+}
+
+if [ "$BIND_ADDR_EXPLICIT" = "0" ] && [ -f "$INSTALL_DIR/.env" ]; then
+  if [ "$RESOLVED_BACKEND" = "native" ]; then
+    PREV_NATIVE_PORT="$(read_env_file_var "$INSTALL_DIR/.env" OMP_BOT_PORT)"
+    PREV_NATIVE_HOST="$(read_env_file_var "$INSTALL_DIR/.env" OMP_BOT_HOST)"
+    PREV_NATIVE_BIND="$(read_env_file_var "$INSTALL_DIR/.env" OMP_BOT_BIND)"
+    if [ -z "$PREV_NATIVE_PORT" ] && [ -n "$PREV_NATIVE_BIND" ] && [[ "$PREV_NATIVE_BIND" == *:* ]]; then
+      PREV_NATIVE_PORT="${PREV_NATIVE_BIND##*:}"
+    fi
+    if [ -z "$PREV_NATIVE_HOST" ] && [ -n "$PREV_NATIVE_BIND" ] && [[ "$PREV_NATIVE_BIND" == *:* ]]; then
+      PREV_NATIVE_HOST="${PREV_NATIVE_BIND%:*}"
+    fi
+    if [[ "$PREV_NATIVE_PORT" =~ ^[0-9]+$ ]] && [ "$PREV_NATIVE_PORT" -ge 1 ] && [ "$PREV_NATIVE_PORT" -le 65535 ]; then
+      if [ "$EXPOSURE_MODE" = "direct" ]; then
+        if [ -n "$PREV_NATIVE_HOST" ] && [ "$PREV_NATIVE_HOST" != "127.0.0.1" ]; then
+          BIND_ADDR="${PREV_NATIVE_HOST}:${PREV_NATIVE_PORT}"
+        else
+          BIND_ADDR="0.0.0.0:${PREV_NATIVE_PORT}"
+        fi
+      else
+        if [ -n "$PREV_NATIVE_HOST" ] && [ "$PREV_NATIVE_HOST" != "0.0.0.0" ] && [ "$PREV_NATIVE_HOST" != "::" ]; then
+          BIND_ADDR="${PREV_NATIVE_HOST}:${PREV_NATIVE_PORT}"
+        else
+          BIND_ADDR="127.0.0.1:${PREV_NATIVE_PORT}"
+        fi
+      fi
+    fi
+  else
+    PREV_DOCKER_BIND="$(read_env_file_var "$INSTALL_DIR/.env" OMP_BOT_BIND)"
+    if [ -n "$PREV_DOCKER_BIND" ] && [[ "$PREV_DOCKER_BIND" == *:* ]]; then
+      PREV_DOCKER_HOST="${PREV_DOCKER_BIND%:*}"
+      PREV_DOCKER_PORT="${PREV_DOCKER_BIND##*:}"
+      if [[ "$PREV_DOCKER_PORT" =~ ^[0-9]+$ ]] && [ "$PREV_DOCKER_PORT" -ge 1 ] && [ "$PREV_DOCKER_PORT" -le 65535 ]; then
+        if [ "$EXPOSURE_MODE" = "direct" ]; then
+          if [ -n "$PREV_DOCKER_HOST" ] && [ "$PREV_DOCKER_HOST" != "127.0.0.1" ]; then
+            BIND_ADDR="${PREV_DOCKER_HOST}:${PREV_DOCKER_PORT}"
+          else
+            BIND_ADDR="0.0.0.0:${PREV_DOCKER_PORT}"
+          fi
+        else
+          if [ -n "$PREV_DOCKER_HOST" ] && [ "$PREV_DOCKER_HOST" != "0.0.0.0" ] && [ "$PREV_DOCKER_HOST" != "::" ]; then
+            BIND_ADDR="${PREV_DOCKER_HOST}:${PREV_DOCKER_PORT}"
+          else
+            BIND_ADDR="127.0.0.1:${PREV_DOCKER_PORT}"
+          fi
+        fi
+      fi
+    fi
   fi
 fi
 
@@ -496,7 +635,7 @@ run_preflight() {
     if { [ -f "$INSTALL_DIR/.env" ] && grep -qE '^OMP_BOT_BACKEND=native([[:space:]]|$)' "$INSTALL_DIR/.env" 2>/dev/null; } || [ -f "$HOME/Library/LaunchAgents/sh.omp.bot-host.plist" ] || [ -f "$HOME/.config/systemd/user/omp-bot-host.service" ]; then
       existing_omp="1"
       SUMMARY_EXISTING_STACK="true"
-    elif command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "http://127.0.0.1:${port_num}/health" 2>/dev/null | grep -q '"hostVersion"'; then
+    elif command -v curl >/dev/null 2>&1 && curl -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:${port_num}/health" 2>/dev/null | grep -q '"hostVersion"'; then
       existing_omp="1"
       SUMMARY_EXISTING_STACK="true"
     fi
@@ -511,7 +650,7 @@ run_preflight() {
     if [ -n "$omp_containers" ]; then
       existing_omp="1"
       SUMMARY_EXISTING_STACK="true"
-    elif command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "http://127.0.0.1:${port_num}/health" 2>/dev/null | grep -q '"hostVersion"'; then
+    elif command -v curl >/dev/null 2>&1 && curl -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:${port_num}/health" 2>/dev/null | grep -q '"hostVersion"'; then
       existing_omp="1"
       SUMMARY_EXISTING_STACK="true"
     fi
@@ -717,7 +856,7 @@ is_port_listening() {
     lsof -nP -iTCP:"${port}" -sTCP:LISTEN >/dev/null 2>&1
     return $?
   elif command -v curl >/dev/null 2>&1; then
-    curl -fsS --max-time 1 "http://127.0.0.1:${port}/health" >/dev/null 2>&1
+    curl -fsS --noproxy '*' --max-time 1 "http://127.0.0.1:${port}/health" >/dev/null 2>&1
     return $?
   fi
   return 1
@@ -956,16 +1095,47 @@ install_native_host() {
   TUNNEL_LOG="$INSTALL_DIR/logs/cloudflared.log"
   SAFE_UTF8_LOCALE="$(resolve_utf8_locale)"
 
+  # Preserve proxy settings, trust-proxy, and recovery token across Native redeploys.
+  NATIVE_ENV_FILE="$INSTALL_DIR/.env"
+  NATIVE_HTTP_PROXY="${HTTP_PROXY:-$(read_env_file_var "$NATIVE_ENV_FILE" HTTP_PROXY)}"
+  NATIVE_HTTPS_PROXY="${HTTPS_PROXY:-$(read_env_file_var "$NATIVE_ENV_FILE" HTTPS_PROXY)}"
+  NATIVE_ALL_PROXY="${ALL_PROXY:-$(read_env_file_var "$NATIVE_ENV_FILE" ALL_PROXY)}"
+  NATIVE_PI_PROXY="${PI_PROXY:-$(read_env_file_var "$NATIVE_ENV_FILE" PI_PROXY)}"
+  NATIVE_HTTP_PROXY_LOWER="${http_proxy:-$(read_env_file_var "$NATIVE_ENV_FILE" http_proxy)}"
+  NATIVE_HTTPS_PROXY_LOWER="${https_proxy:-$(read_env_file_var "$NATIVE_ENV_FILE" https_proxy)}"
+  NATIVE_ALL_PROXY_LOWER="${all_proxy:-$(read_env_file_var "$NATIVE_ENV_FILE" all_proxy)}"
+  NATIVE_NO_PROXY="$(merge_no_proxy "${NO_PROXY:-}" "${no_proxy:-}" "$(read_env_file_var "$NATIVE_ENV_FILE" NO_PROXY)" "$(read_env_file_var "$NATIVE_ENV_FILE" no_proxy)")"
+  NATIVE_TRUST_PROXY="${OMP_BOT_TRUST_PROXY:-$(read_env_file_var "$NATIVE_ENV_FILE" OMP_BOT_TRUST_PROXY)}"
+  NATIVE_RECOVERY_TOKEN="${OMP_BOT_RECOVERY_TOKEN:-$(read_env_file_var "$NATIVE_ENV_FILE" OMP_BOT_RECOVERY_TOKEN)}"
+
+  # Record whether a Named Tunnel was previously configured BEFORE mutating .tunnel.env.
+  PREV_WAS_NAMED_TUNNEL="0"
+  if [ -f "$INSTALL_DIR/.tunnel.env" ]; then
+    PREV_WAS_NAMED_TUNNEL="1"
+  fi
+
   # Quote every value cleanly in .env (0600)
   {
     printf 'OMP_BOT_BACKEND=%q\n' "native"
     printf 'OMP_BOT_HOST=%q\n' "$BIND_HOST"
     printf 'OMP_BOT_PORT=%q\n' "$PORT_NUM"
+    printf 'OMP_BOT_BIND=%q\n' "${BIND_HOST}:${PORT_NUM}"
     printf 'OMP_BOT_DATA_DIR=%q\n' "$INSTALL_DIR/data"
     printf 'OMP_BOT_HOST_DIR=%q\n' "$INSTALL_DIR"
     printf 'OMP_BOT_DB=%q\n' "$INSTALL_DIR/data/bot-host.db"
     printf 'OMP_BOT_BIN=%q\n' "$OMP_BIN"
     printf 'LANG=%q\n' "$SAFE_UTF8_LOCALE"
+    [ -n "$NATIVE_TRUST_PROXY" ] && printf 'OMP_BOT_TRUST_PROXY=%q\n' "$NATIVE_TRUST_PROXY"
+    [ -n "$NATIVE_RECOVERY_TOKEN" ] && printf 'OMP_BOT_RECOVERY_TOKEN=%q\n' "$NATIVE_RECOVERY_TOKEN"
+    [ -n "$NATIVE_HTTP_PROXY" ] && printf 'HTTP_PROXY=%q\n' "$NATIVE_HTTP_PROXY"
+    [ -n "$NATIVE_HTTPS_PROXY" ] && printf 'HTTPS_PROXY=%q\n' "$NATIVE_HTTPS_PROXY"
+    [ -n "$NATIVE_ALL_PROXY" ] && printf 'ALL_PROXY=%q\n' "$NATIVE_ALL_PROXY"
+    [ -n "$NATIVE_PI_PROXY" ] && printf 'PI_PROXY=%q\n' "$NATIVE_PI_PROXY"
+    [ -n "$NATIVE_HTTP_PROXY_LOWER" ] && printf 'http_proxy=%q\n' "$NATIVE_HTTP_PROXY_LOWER"
+    [ -n "$NATIVE_HTTPS_PROXY_LOWER" ] && printf 'https_proxy=%q\n' "$NATIVE_HTTPS_PROXY_LOWER"
+    [ -n "$NATIVE_ALL_PROXY_LOWER" ] && printf 'all_proxy=%q\n' "$NATIVE_ALL_PROXY_LOWER"
+    printf 'NO_PROXY=%q\n' "$NATIVE_NO_PROXY"
+    printf 'no_proxy=%q\n' "$NATIVE_NO_PROXY"
   } > "$INSTALL_DIR/.env"
   chmod 600 "$INSTALL_DIR/.env"
 
@@ -1049,7 +1219,7 @@ port_listening_upgrade() {
     lsof -nP -iTCP:"\${p}" -sTCP:LISTEN >/dev/null 2>&1
     return \$?
   elif command -v curl >/dev/null 2>&1; then
-    curl -fsS --max-time 1 "http://127.0.0.1:\${p}/health" >/dev/null 2>&1
+    curl -fsS --noproxy '*' --max-time 1 "http://127.0.0.1:\${p}/health" >/dev/null 2>&1
     return \$?
   fi
   return 1
@@ -1278,6 +1448,14 @@ EOF
     if [ -n "$BIND_HOST" ] && [ "$BIND_HOST" != "0.0.0.0" ] && [ "$BIND_HOST" != "::" ] && [ "$BIND_HOST" != "[::]" ]; then
       TUNNEL_ORIGIN_HOST="$BIND_HOST"
     fi
+    # Check whether the PREVIOUS tunnel script was already a Quick Tunnel targeting the same origin
+    # BEFORE overwriting run-tunnel.sh (and verify we were not previously running a Named Tunnel).
+    CF_SAME_ORIGIN="0"
+    if [ "$PREV_WAS_NAMED_TUNNEL" = "0" ] \
+      && [ -f "$INSTALL_DIR/run-tunnel.sh" ] \
+      && grep -Fq "http://${TUNNEL_ORIGIN_HOST}:${PORT_NUM}" "$INSTALL_DIR/run-tunnel.sh" 2>/dev/null; then
+      CF_SAME_ORIGIN="1"
+    fi
     cat > "$INSTALL_DIR/run-tunnel.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
@@ -1305,10 +1483,6 @@ EOF
       fi
       if [ -z "$EXISTING_CF_URL" ]; then
         EXISTING_CF_URL="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TUNNEL_LOG" 2>/dev/null | tail -n 1 || true)"
-      fi
-      CF_SAME_ORIGIN="0"
-      if [ -f "$INSTALL_DIR/run-tunnel.sh" ] && grep -Fq "http://${TUNNEL_ORIGIN_HOST}:${PORT_NUM}" "$INSTALL_DIR/run-tunnel.sh" 2>/dev/null; then
-        CF_SAME_ORIGIN="1"
       fi
       CF_ALIVE="0"
       if [ "$OS_KERNEL_INIT" = "Darwin" ] && launchctl print "gui/$(id -u)/sh.omp.bot-host-tunnel" >/dev/null 2>&1; then
@@ -1548,8 +1722,9 @@ read_prev_env() {
 PERSIST_HTTP_PROXY="${HTTP_PROXY:-$(read_prev_env HTTP_PROXY)}"
 PERSIST_HTTPS_PROXY="${HTTPS_PROXY:-$(read_prev_env HTTPS_PROXY)}"
 PERSIST_ALL_PROXY="${ALL_PROXY:-$(read_prev_env ALL_PROXY)}"
-PERSIST_NO_PROXY="${NO_PROXY:-$(read_prev_env NO_PROXY)}"
+PERSIST_NO_PROXY="$(merge_no_proxy "${NO_PROXY:-}" "${no_proxy:-}" "$(read_prev_env NO_PROXY)" "$(read_prev_env no_proxy)")"
 PERSIST_PI_PROXY="${PI_PROXY:-$(read_prev_env PI_PROXY)}"
+PERSIST_OMP_BOT_RECOVERY_TOKEN="${OMP_BOT_RECOVERY_TOKEN:-$(read_prev_env OMP_BOT_RECOVERY_TOKEN)}"
 # Preserve existing Named Cloudflare Tunnel token across SSH upgrades when caller omits CLOUDFLARED_TUNNEL_TOKEN.
 if [ "$EXPOSURE_MODE" = "cloudflare-tunnel" ] && [ -z "$TUNNEL_TOKEN" ] && [ -n "$PUBLIC_URL" ]; then
   TUNNEL_TOKEN="$(read_prev_env CLOUDFLARED_TUNNEL_TOKEN)"
@@ -1607,12 +1782,14 @@ OMP_BOT_AUTH_GATEWAY_MODELS=${PERSIST_OMP_BOT_AUTH_GATEWAY_MODELS}
 OMP_BOT_CPUS=${PERSIST_OMP_BOT_CPUS}
 OMP_BOT_MEMORY_MB=${PERSIST_OMP_BOT_MEMORY_MB}
 OMP_BOT_TRUST_PROXY=${PERSIST_OMP_BOT_TRUST_PROXY}
+OMP_BOT_RECOVERY_TOKEN=${PERSIST_OMP_BOT_RECOVERY_TOKEN}
 OMP_BOT_DOCKER_SOCK=${PERSIST_OMP_BOT_DOCKER_SOCK}
 CLOUDFLARED_TUNNEL_TOKEN=$TUNNEL_TOKEN
 HTTP_PROXY=${PERSIST_HTTP_PROXY}
 HTTPS_PROXY=${PERSIST_HTTPS_PROXY}
 ALL_PROXY=${PERSIST_ALL_PROXY}
 NO_PROXY=${PERSIST_NO_PROXY}
+no_proxy=${PERSIST_NO_PROXY}
 PI_PROXY=${PERSIST_PI_PROXY}
 OMP_BOT_DNS=${PERSIST_OMP_BOT_DNS}
 EOF
@@ -1708,10 +1885,17 @@ if [ -n "${PERSIST_OMP_BOT_AUTH_GATEWAY_CLIENTS_FILE:-}" ]; then
 fi
 
 cat > "$INSTALL_DIR/compose.yml" <<EOF
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
 services:
   supervisor:
     image: \${OMP_BOT_CONTROL_IMAGE:-ghcr.io/nornzach/omp-bot-control:latest}
     init: true
+    logging: *default-logging
     command: ["bun", "run", "src/main/bot-host/index.ts"]
     environment:
       OMP_BOT_ROLE: supervisor
@@ -1729,7 +1913,8 @@ services:
       HTTP_PROXY: \${HTTP_PROXY:-}
       HTTPS_PROXY: \${HTTPS_PROXY:-}
       ALL_PROXY: \${ALL_PROXY:-}
-      NO_PROXY: \${NO_PROXY:-}
+      NO_PROXY: \${NO_PROXY:-127.0.0.1,localhost,::1,omp-bot-host-supervisor,supervisor,host}
+      no_proxy: \${no_proxy:-\${NO_PROXY:-127.0.0.1,localhost,::1,omp-bot-host-supervisor,supervisor,host}}
       PI_PROXY: \${PI_PROXY:-}
       OMP_BOT_DNS: \${OMP_BOT_DNS:-}
     volumes:
@@ -1749,6 +1934,7 @@ services:
   host:
     image: \${OMP_BOT_CONTROL_IMAGE:-ghcr.io/nornzach/omp-bot-control:latest}
     init: true
+    logging: *default-logging
     command: ["bun", "run", "src/main/bot-host/index.ts"]
     environment:
       OMP_BOT_ROLE: host
@@ -1761,6 +1947,13 @@ services:
       OMP_BOT_MEMORY_MB: \${OMP_BOT_MEMORY_MB:-4096}
       OMP_BOT_PORT: 8080
       OMP_BOT_TRUST_PROXY: \${OMP_BOT_TRUST_PROXY:-0}
+      OMP_BOT_RECOVERY_TOKEN: \${OMP_BOT_RECOVERY_TOKEN:-}
+      HTTP_PROXY: \${HTTP_PROXY:-}
+      HTTPS_PROXY: \${HTTPS_PROXY:-}
+      ALL_PROXY: \${ALL_PROXY:-}
+      NO_PROXY: \${NO_PROXY:-127.0.0.1,localhost,::1,omp-bot-host-supervisor,supervisor,host}
+      no_proxy: \${no_proxy:-\${NO_PROXY:-127.0.0.1,localhost,::1,omp-bot-host-supervisor,supervisor,host}}
+      PI_PROXY: \${PI_PROXY:-}
     ports:
       - "\${OMP_BOT_BIND:-127.0.0.1:18780}:8080"
     volumes:
@@ -1774,6 +1967,7 @@ services:
   cloudflared:
     image: cloudflare/cloudflared:latest
     profiles: ["tunnel"]
+    logging: *default-logging
     command: ["tunnel", "--no-autoupdate", "--url", "http://host:8080"]
     depends_on: [host]
     restart: unless-stopped${COMPOSE_DNS_BLOCK}
@@ -1782,6 +1976,7 @@ services:
   cloudflared-named:
     image: cloudflare/cloudflared:latest
     profiles: ["tunnel-named"]
+    logging: *default-logging
     command: ["tunnel", "--no-autoupdate", "run"]
     environment:
       TUNNEL_TOKEN: \${CLOUDFLARED_TUNNEL_TOKEN:-}
@@ -1937,7 +2132,7 @@ if [ -n "$DOCKER_BIND_HOST" ] && [ "$DOCKER_BIND_HOST" != "$BIND_ADDR" ] && [ "$
 fi
 
 check_docker_host_health() {
-  if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "http://${HEALTH_PROBE_HOST}:${DOCKER_PORT_NUM}/health" >/dev/null 2>&1; then
+  if command -v curl >/dev/null 2>&1 && curl -fsS --noproxy '*' --max-time 2 "http://${HEALTH_PROBE_HOST}:${DOCKER_PORT_NUM}/health" >/dev/null 2>&1; then
     return 0
   fi
   docker compose exec -T host bun -e "const r = await fetch('http://127.0.0.1:8080/health'); if (!r.ok) process.exit(1)" >/dev/null 2>&1

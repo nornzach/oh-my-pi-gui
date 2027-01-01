@@ -819,4 +819,43 @@ describe("bot-retry", () => {
 		expect(midRunPrompt).toContain("[Partial Output Already Produced]");
 		expect(midRunPrompt).toContain("Checked 4 repos with <\uFF5Cimage_pad\uFF5C> marker");
 	});
+
+	it("treats 'Bot run stalled' watchdog timeouts as retryable (P1-74)", () => {
+		expect(isRetryableBotRunError(new Error("Bot run stalled (no activity for 12m)."))).toBe(true);
+		expect(isRetryableBotRunError("bot run stalled")).toBe(true);
+		expect(isRetryableBotRunError(new BotRunError("Bot run stalled", { retryable: false }))).toBe(false);
+	});
+
+	it("narrows authentication/billing regexes to actual failures and excludes permanent TLS cert errors from retry & Phoenix (P4-08)", () => {
+		// Transient upstream errors that merely mention 'billing' or 'authentication' services ARE retryable!
+		expect(isRetryableBotRunError(new Error("503 Service Unavailable from billing service"))).toBe(true);
+		expect(isRetryableBotRunError(new Error("ECONNRESET talking to authentication proxy"))).toBe(true);
+		expect(isRetryableBotRunError(new Error("TLS handshake timeout while connecting to upstream"))).toBe(true);
+
+		// Genuine authentication & billing failures stay non-retryable (and remain failover-eligible)
+		for (const permanentAuthBilling of [
+			new Error("Authentication failed: invalid bearer token"),
+			new Error("Invalid authentication credentials"),
+			new Error("billing account disabled"),
+			new Error("quota exceeded for current billing period"),
+		]) {
+			expect(isRetryableBotRunError(permanentAuthBilling), permanentAuthBilling.message).toBe(false);
+			expect(isModelFailoverEligibleError(permanentAuthBilling), permanentAuthBilling.message).toBe(true);
+		}
+
+		// Permanent TLS certificate verification errors are NOT retryable and NOT Phoenix-resurrectable
+		for (const certErr of [
+			new Error("request failed: CERT_HAS_EXPIRED (TLS certificate has expired)"),
+			new Error("ERR_TLS_CERT_ALTNAME_INVALID: Hostname/IP does not match certificate's altnames"),
+			new Error("DEPTH_ZERO_SELF_SIGNED_CERT on TLS endpoint"),
+			new Error("SELF_SIGNED_CERT_IN_CHAIN while opening TLS socket"),
+			new Error("UNABLE_TO_VERIFY_LEAF_SIGNATURE (SSL handshake failed)"),
+			new Error("UNABLE_TO_GET_ISSUER_CERT_LOCALLY"),
+			new Error("unable to verify the first certificate"),
+		]) {
+			expect(isRetryableBotRunError(certErr), certErr.message).toBe(false);
+			expect(isPhoenixResurrectableError(certErr), certErr.message).toBe(false);
+			expect(isPhoenixResurrectableError(certErr, { hasFallbackModels: true }), certErr.message).toBe(false);
+		}
+	});
 });

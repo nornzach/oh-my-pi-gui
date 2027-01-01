@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isLocalDockerHostUrl } from "../../shared/bot-host-url";
-import type { BotProfile, BotRun, BotUsageRunRecord } from "../../shared/bot-protocol";
+import type { BotHostMode, BotProfile, BotRun, BotUsageRunRecord } from "../../shared/bot-protocol";
 import { type StatsRangeKey, statsRangeSinceMs } from "../../shared/bot-stats-merge";
 import { useBotHostStore } from "../stores/bot-host";
 
@@ -20,14 +20,24 @@ function normalizeRemoteUrl(baseUrl: string): string {
 	return baseUrl.trim().replace(/\/+$/, "");
 }
 
-function toRecordFromLegacyRun(run: BotRun, botsById: Map<string, BotProfile>): BotUsageRunRecord {
+function isLocalDockerConnectionUrl(hostMode: BotHostMode, baseUrl: string | null | undefined): boolean {
+	if (hostMode === "local-docker") return true;
+	if (!baseUrl) return false;
+	return isLocalDockerHostUrl(baseUrl);
+}
+
+function toRecordFromLegacyRun(
+	run: BotRun,
+	botsById: Map<string, BotProfile>,
+	source: "local" | "remote",
+): BotUsageRunRecord {
 	const bot = botsById.get(run.botId);
 	return {
 		id: run.id,
 		botId: run.botId,
 		botName: bot?.name?.trim() || "Bot",
 		...(bot?.isMain ? { botIsMain: true } : {}),
-		source: "remote",
+		source,
 		trigger: run.trigger,
 		state: run.state,
 		routineName: null,
@@ -47,11 +57,12 @@ function toRecordFromLegacyRun(run: BotRun, botsById: Map<string, BotProfile>): 
 	};
 }
 
-async function fetchRemoteUsageRuns(
+async function fetchHostUsageRuns(
 	baseUrl: string,
 	token: string,
 	sinceMs: number | null,
 	fallbackBots: readonly BotProfile[],
+	source: "local" | "remote",
 ): Promise<{ ok: boolean; runs: BotUsageRunRecord[] }> {
 	const cleanBase = normalizeRemoteUrl(baseUrl);
 	if (!cleanBase || !token) return { ok: false, runs: [] };
@@ -68,7 +79,7 @@ async function fetchRemoteUsageRuns(
 			const raw = Array.isArray(json.runs) ? (json.runs as BotUsageRunRecord[]) : [];
 			return {
 				ok: true,
-				runs: raw.map(item => ({ ...item, source: "remote" as const })),
+				runs: raw.map(item => ({ ...item, source })),
 			};
 		}
 		if (res.status !== 404) {
@@ -78,7 +89,7 @@ async function fetchRemoteUsageRuns(
 		return { ok: false, runs: [] };
 	}
 
-	// Graceful fallback for older un-upgraded remote hosts that predate `/api/usage-runs`.
+	// Graceful fallback for older un-upgraded hosts that predate `/api/usage-runs`.
 	try {
 		const [runsRes, botsRes] = await Promise.all([
 			fetch(`${cleanBase}/api/runs`, { headers, signal: AbortSignal.timeout(REMOTE_FETCH_TIMEOUT_MS) }),
@@ -100,7 +111,7 @@ async function fetchRemoteUsageRuns(
 			}
 		}
 		const mapped = rawRuns
-			.map(run => toRecordFromLegacyRun(run, botsById))
+			.map(run => toRecordFromLegacyRun(run, botsById, source))
 			.filter(run => sinceMs === null || (run.endedAt ?? run.startedAt ?? run.createdAt) >= sinceMs);
 		return { ok: true, runs: mapped };
 	} catch {
@@ -109,13 +120,17 @@ async function fetchRemoteUsageRuns(
 }
 
 /**
- * Loads Local Bot and (if configured & reachable) Remote Bot run usage records
+ * Loads Local Bot (native + Local Docker) and (if configured & reachable) Remote Bot run usage records
  * for the requested time range so `StatsDashboard` and `UsageWindow` can merge
  * bot token/cost usage cleanly alongside OMP coding sessions.
  */
 export function useBotUsageRuns(range: StatsRangeKey, enabled: boolean, refreshKey = 0): BotUsageRunsState {
-	const remoteConn = useBotHostStore(s => s.connection);
-	const key = `${range}:${remoteConn?.baseUrl ?? ""}`;
+	const hostMode = useBotHostStore(s => s.hostMode);
+	const storeConn = useBotHostStore(s => s.connection);
+	const activeConnIsLocalDocker = Boolean(storeConn && isLocalDockerConnectionUrl(hostMode, storeConn.baseUrl));
+	const activeRemoteConn = storeConn && !activeConnIsLocalDocker ? storeConn : null;
+	const activeLocalDockerConn = storeConn && activeConnIsLocalDocker ? storeConn : null;
+	const key = `${range}:${hostMode}:${storeConn?.baseUrl ?? ""}`;
 	const [state, setState] = useState<{
 		key: string;
 		runs: BotUsageRunRecord[];
@@ -126,7 +141,7 @@ export function useBotUsageRuns(range: StatsRangeKey, enabled: boolean, refreshK
 	}>({
 		key,
 		runs: [],
-		hasRemoteConfigured: Boolean(remoteConn),
+		hasRemoteConfigured: Boolean(activeRemoteConn),
 		remoteReachable: false,
 		isLoading: enabled,
 		hasLoaded: false,
@@ -156,7 +171,7 @@ export function useBotUsageRuns(range: StatsRangeKey, enabled: boolean, refreshK
 					: {
 							key,
 							runs: [],
-							hasRemoteConfigured: Boolean(remoteConn),
+							hasRemoteConfigured: Boolean(activeRemoteConn),
 							remoteReachable: false,
 							isLoading: true,
 							hasLoaded: false,
@@ -167,8 +182,12 @@ export function useBotUsageRuns(range: StatsRangeKey, enabled: boolean, refreshK
 			const listLocalUsage = typeof ompApi?.bots?.listUsageRuns === "function" ? ompApi.bots.listUsageRuns : null;
 			const getRemoteCredential =
 				typeof ompApi?.botHost?.getCredential === "function" ? ompApi.botHost.getCredential : null;
+			const listSavedHosts =
+				typeof ompApi?.botHost?.listSavedHosts === "function" ? ompApi.botHost.listSavedHosts : null;
+			const selectSavedHost =
+				typeof ompApi?.botHost?.selectSavedHost === "function" ? ompApi.botHost.selectSavedHost : null;
 
-			if (!listLocalUsage && !remoteConn && !getRemoteCredential) {
+			if (!listLocalUsage && !storeConn && !getRemoteCredential && !listSavedHosts) {
 				if (active) {
 					setState({
 						key,
@@ -188,26 +207,72 @@ export function useBotUsageRuns(range: StatsRangeKey, enabled: boolean, refreshK
 			}
 
 			try {
-				const localPromise: Promise<BotUsageRunRecord[]> = listLocalUsage
+				const savedCred = getRemoteCredential ? await getRemoteCredential().catch(() => null) : null;
+				const savedIsLocalDocker = Boolean(
+					savedCred?.baseUrl &&
+						savedCred?.token &&
+						(savedCred.saveToSavedHosts === false || isLocalDockerHostUrl(savedCred.baseUrl)),
+				);
+				const localDockerTarget =
+					activeLocalDockerConn ??
+					(savedIsLocalDocker && savedCred?.baseUrl && savedCred?.token
+						? { baseUrl: savedCred.baseUrl, token: savedCred.token }
+						: null);
+
+				const storeSnap = useBotHostStore.getState();
+				const dockerFallbackBots =
+					storeSnap.hostMode === "local-docker"
+						? storeSnap.bots
+						: (storeSnap.hostRostersByKey["local-docker"]?.bots ?? []);
+
+				const nativeLocalPromise: Promise<BotUsageRunRecord[]> = listLocalUsage
 					? listLocalUsage({ ...(sinceMs !== null ? { sinceMs } : {}), limit: 10_000 })
 							.then(list => (Array.isArray(list) ? list.map(r => ({ ...r, source: "local" as const })) : []))
 							.catch(() => [])
 					: Promise.resolve([]);
 
+				const localDockerPromise: Promise<BotUsageRunRecord[]> =
+					localDockerTarget?.baseUrl && localDockerTarget?.token
+						? fetchHostUsageRuns(
+								localDockerTarget.baseUrl,
+								localDockerTarget.token,
+								sinceMs,
+								dockerFallbackBots,
+								"local",
+							)
+								.then(res => (res.ok ? res.runs : []))
+								.catch(() => [])
+						: Promise.resolve([]);
+
 				const remotePromise: Promise<{ configured: boolean; reachable: boolean; runs: BotUsageRunRecord[] }> =
 					(async () => {
-						let target = remoteConn;
-						if (!target && getRemoteCredential) {
+						let target = activeRemoteConn;
+						if (
+							!target &&
+							savedCred?.baseUrl &&
+							savedCred?.token &&
+							!savedIsLocalDocker &&
+							!LOOPBACK_HOST_URL_RE.test(savedCred.baseUrl.trim())
+						) {
+							target = { baseUrl: savedCred.baseUrl, token: savedCred.token };
+						}
+						if (!target && listSavedHosts && selectSavedHost) {
 							try {
-								const saved = await getRemoteCredential();
-								if (
-									saved?.baseUrl &&
-									saved?.token &&
-									saved.saveToSavedHosts !== false &&
-									!isLocalDockerHostUrl(saved.baseUrl) &&
-									!LOOPBACK_HOST_URL_RE.test(saved.baseUrl.trim())
-								) {
-									target = { baseUrl: saved.baseUrl, token: saved.token };
+								const savedHosts = await listSavedHosts();
+								const candidate = [...savedHosts]
+									.filter(
+										h =>
+											!h.needsRepair &&
+											Boolean(h.baseUrl?.trim()) &&
+											!isLocalDockerHostUrl(h.baseUrl) &&
+											!LOOPBACK_HOST_URL_RE.test(h.baseUrl.trim()),
+									)
+									.sort((a, b) => (b.lastConnectedAt ?? 0) - (a.lastConnectedAt ?? 0))[0];
+								if (candidate) {
+									const peeked = await selectSavedHost(candidate.id, { commit: false }).catch(() => null);
+									if (peeked?.baseUrl && peeked?.token) {
+										target = { baseUrl: peeked.baseUrl, token: peeked.token };
+									}
 								}
 							} catch {
 								target = null;
@@ -216,20 +281,33 @@ export function useBotUsageRuns(range: StatsRangeKey, enabled: boolean, refreshK
 						if (!target?.baseUrl || !target?.token) {
 							return { configured: false, reachable: false, runs: [] };
 						}
-						const res = await fetchRemoteUsageRuns(
+						const remoteFallbackBots = storeSnap.hostMode === "remote" ? storeSnap.bots : [];
+						const res = await fetchHostUsageRuns(
 							target.baseUrl,
 							target.token,
 							sinceMs,
-							useBotHostStore.getState().bots,
+							remoteFallbackBots,
+							"remote",
 						);
 						return { configured: true, reachable: res.ok, runs: res.runs };
 					})();
 
-				const [localRuns, remoteRes] = await Promise.all([localPromise, remotePromise]);
+				const [nativeLocalRuns, localDockerRuns, remoteRes] = await Promise.all([
+					nativeLocalPromise,
+					localDockerPromise,
+					remotePromise,
+				]);
 				if (!active) return;
+				const seenLocalIds = new Set<string>();
+				const mergedLocalRuns: BotUsageRunRecord[] = [];
+				for (const run of [...nativeLocalRuns, ...localDockerRuns]) {
+					if (seenLocalIds.has(run.id)) continue;
+					seenLocalIds.add(run.id);
+					mergedLocalRuns.push(run);
+				}
 				setState({
 					key,
-					runs: [...localRuns, ...remoteRes.runs],
+					runs: [...mergedLocalRuns, ...remoteRes.runs],
 					hasRemoteConfigured: remoteRes.configured,
 					remoteReachable: remoteRes.reachable,
 					isLoading: false,
@@ -258,7 +336,7 @@ export function useBotUsageRuns(range: StatsRangeKey, enabled: boolean, refreshK
 			window.clearInterval(timer);
 			document.removeEventListener("visibilitychange", onVisible);
 		};
-	}, [enabled, key, range, remoteConn]);
+	}, [activeLocalDockerConn, activeRemoteConn, enabled, key, range, storeConn]);
 
 	useEffect(() => {
 		if (enabled && refreshKey > 0) {
@@ -269,7 +347,7 @@ export function useBotUsageRuns(range: StatsRangeKey, enabled: boolean, refreshK
 	if (state.key !== key || (enabled && !state.hasLoaded && !state.isLoading)) {
 		return {
 			runs: [],
-			hasRemoteConfigured: Boolean(remoteConn),
+			hasRemoteConfigured: Boolean(activeRemoteConn),
 			remoteReachable: false,
 			isLoading: enabled,
 			refetch,

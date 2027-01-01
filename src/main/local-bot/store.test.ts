@@ -701,4 +701,838 @@ describe("LocalBotStore", () => {
 			await fs.rm(rootDir, { recursive: true, force: true });
 		}
 	});
+
+	it("P1-52: unifies group ownerBotId/adminBotId, honors everyone mode with null admin, and reconciles on bot deletion", () => {
+		const store = createMemoryStore();
+		const chief = store.ensureChiefBot("/tmp/work");
+		const alice = store.createBot({ name: "Alice", role: "Researcher" });
+		const bob = store.createBot({ name: "Bob", role: "Reviewer" });
+
+		// mode="everyone" with explicit adminBotId: null MUST leave both adminBotId and ownerBotId null (not Chief).
+		const everyoneGroup = store.createGroup({
+			name: "Open Floor",
+			mode: "everyone",
+			adminBotId: null,
+			memberIds: [chief.id, alice.id, bob.id],
+		});
+		expect(everyoneGroup.adminBotId).toBeNull();
+		expect(everyoneGroup.ownerBotId).toBeNull();
+
+		// mode="admin" with adminBotId=alice sets both adminBotId and ownerBotId to alice.
+		const adminGroup = store.createGroup({
+			name: "Core Council",
+			mode: "admin",
+			adminBotId: alice.id,
+			memberIds: [chief.id, alice.id, bob.id],
+		});
+		expect(adminGroup.adminBotId).toBe(alice.id);
+		expect(adminGroup.ownerBotId).toBe(alice.id);
+
+		// Explicitly changing adminBotId in updateGroup syncs ownerBotId when ownerBotId is omitted.
+		const reassigned = store.updateGroup(adminGroup.id, { adminBotId: bob.id });
+		expect(reassigned?.adminBotId).toBe(bob.id);
+		expect(reassigned?.ownerBotId).toBe(bob.id);
+
+		// Switching to mode="everyone" with adminBotId=null clears both.
+		const switchedEveryone = store.updateGroup(everyoneGroup.id, { adminBotId: alice.id });
+		expect(switchedEveryone?.adminBotId).toBe(alice.id);
+		expect(switchedEveryone?.ownerBotId).toBe(alice.id);
+		// Deleting alice on mode="everyone" reconciles admin/owner to null; deleting bob on mode="admin" transfers to remaining member.
+		store.deleteBot(alice.id);
+		const afterAliceDel = store.getGroup(everyoneGroup.id);
+		expect(afterAliceDel?.adminBotId).toBeNull();
+		expect(afterAliceDel?.ownerBotId).toBeNull();
+
+		store.deleteBot(bob.id);
+		const afterBobDel = store.getGroup(adminGroup.id);
+		expect(afterBobDel?.adminBotId).toBe(chief.id);
+		expect(afterBobDel?.ownerBotId).toBe(chief.id);
+	});
+
+	it("P1-53 & P1-54: excludes mid-session/synced war-room messages from unread counts and fairly caps listGroupMessages per group", () => {
+		const store = createMemoryStore();
+		const chief = store.ensureChiefBot("/tmp/work");
+		const worker = store.createBot({ name: "Worker", role: "Helper" });
+		const g1 = store.createGroup({ name: "Group A", memberIds: [chief.id, worker.id] });
+		const g2 = store.createGroup({ name: "Group B", memberIds: [chief.id, worker.id] });
+		const g3 = store.createGroup({ name: "Group C", memberIds: [chief.id, worker.id] });
+
+		const chatRun = store.createRun(worker.id, "message", null, g1.id);
+
+		// P1-53: mid-session message & syncWithOrigin=true synthesis are excluded from group unreadCount (no-cursor & with-cursor).
+		const syncedSession = store.createGroupSession({
+			groupId: g1.id,
+			groupName: g1.name,
+			topic: "DM Synced Roundtable",
+			maxRounds: 2,
+			participantIds: [worker.id],
+			syncWithOrigin: true,
+		});
+		store.addGroupMessage(g1.id, "bot", worker.id, "Round 1 chatter", [], "visible", chatRun.id, undefined, {
+			sessionId: syncedSession.id,
+			round: 1,
+			stance: "input",
+		});
+		store.addGroupMessage(g1.id, "bot", chief.id, "Synced synthesis", [], "visible", chatRun.id, undefined, {
+			sessionId: syncedSession.id,
+			round: 2,
+			stance: "synthesis",
+		});
+		expect(store.listTargetSummaries()[`group:${g1.id}`]?.unreadCount ?? 0).toBe(0);
+
+		// Unsynced synthesis + normal visible group message ARE counted in unreadCount.
+		const unsyncedSession = store.createGroupSession({
+			groupId: g1.id,
+			groupName: g1.name,
+			topic: "Native Group Roundtable",
+			maxRounds: 1,
+			participantIds: [worker.id],
+			syncWithOrigin: false,
+		});
+		store.addGroupMessage(g1.id, "bot", worker.id, "Mid-session hidden", [], "visible", chatRun.id, undefined, {
+			sessionId: unsyncedSession.id,
+			round: 1,
+			stance: "input",
+		});
+		store.addGroupMessage(g1.id, "bot", chief.id, "Visible synthesis", [], "visible", chatRun.id, undefined, {
+			sessionId: unsyncedSession.id,
+			round: 1,
+			stance: "synthesis",
+		});
+		store.addGroupMessage(g1.id, "bot", worker.id, "Direct group update", [], "visible", chatRun.id);
+		expect(store.listTargetSummaries()[`group:${g1.id}`]?.unreadCount).toBe(2);
+		// Also verify with explicit read cursor earlier than messages (groupUnreadWithCursorStmt).
+		store.markTargetRead(`group:${g1.id}`, Date.now() - 60_000);
+		expect(store.listTargetSummaries()[`group:${g1.id}`]?.unreadCount).toBe(2);
+
+		// P1-54: Fair per-group cap via Math.floor without cross-group slice evicting older groups.
+		for (let i = 0; i < 6; i += 1) {
+			store.addGroupMessage(g1.id, "bot", worker.id, `g1-msg-${i}`);
+		}
+		for (let i = 0; i < 6; i += 1) {
+			store.addGroupMessage(g2.id, "bot", worker.id, `g2-msg-${i}`);
+		}
+		for (let i = 0; i < 6; i += 1) {
+			store.addGroupMessage(g3.id, "bot", worker.id, `g3-msg-${i}`);
+		}
+		const fairAll = store.listGroupMessages(undefined, 9);
+		const byGroup = new Map<string, number>();
+		for (const msg of fairAll) {
+			byGroup.set(msg.groupId, (byGroup.get(msg.groupId) ?? 0) + 1);
+		}
+		expect(byGroup.get(g1.id)).toBe(3);
+		expect(byGroup.get(g2.id)).toBe(3);
+		expect(byGroup.get(g3.id)).toBe(3);
+	});
+
+	it("P1-63, P1-72 & P2-28: excludes heartbeat track from daily routine counts, validates IANA timezone, and normalizes Telegram allowedChatIds", () => {
+		const store = createMemoryStore();
+		const chief = store.ensureChiefBot("/tmp/work");
+		const now = Date.now();
+
+		// P1-63: heartbeat track routines & synthetic track:heartbeat are excluded from daily caps.
+		const hbRoutine = store.createRoutine(
+			{
+				botId: chief.id,
+				name: "Heartbeat Patrol",
+				prompt: "patrol",
+				schedule: { kind: "interval", everyMs: 60_000, anchor: now },
+				mode: "heartbeat",
+				suppressNoop: true,
+				track: "heartbeat",
+			},
+			now + 60_000,
+		);
+		const normalRoutine = store.createRoutine(
+			{
+				botId: chief.id,
+				name: "Morning Report",
+				prompt: "report",
+				schedule: { kind: "interval", everyMs: 3_600_000, anchor: now },
+				mode: "full",
+				suppressNoop: false,
+				track: "custom",
+			},
+			now + 3_600_000,
+		);
+		store.recordRoutineOutcome(hbRoutine.id, chief.id, now - 30_000, "succeeded", null, now - 20_000);
+		store.recordRoutineOutcome("track:heartbeat", chief.id, now - 25_000, "succeeded", null, now - 15_000);
+		store.recordRoutineOutcome(normalRoutine.id, chief.id, now - 10_000, "succeeded", null, now - 5_000);
+
+		const dailyCounts = store.getDailyRoutineCountsByBot(now - 60_000);
+		expect(dailyCounts[chief.id]).toBe(1);
+		expect(store.countBotRoutineRunsSince(chief.id, now - 60_000, { excludeHeartbeatTrack: true })).toBe(1);
+		expect(store.countBotRoutineRunsSince(chief.id, now - 60_000, { excludeHeartbeatTrack: false })).toBe(3);
+
+		// P1-72: reject invalid IANA quietHours.timezone, accept valid one.
+		expect(() =>
+			store.updateExecutiveSettings({
+				quietHours: { enabled: true, startHour: 23, endHour: 7, timezone: "Mars/Olympus" },
+			}),
+		).toThrow(/Invalid IANA timezone/i);
+
+		const validExec = store.updateExecutiveSettings({
+			quietHours: { enabled: true, startHour: 23, endHour: 7, timezone: "Asia/Shanghai" },
+			messagingChannels: [
+				{
+					id: "tg-norm",
+					kind: "telegram",
+					name: "TG Multi",
+					enabled: true,
+					allowedChatIds: ["10001", " 10002 ", "10001"],
+					botToken: "999:NORM_TOKEN",
+				} as never,
+			],
+		});
+		expect(validExec.quietHours.timezone).toBe("Asia/Shanghai");
+		// P2-28: allowedChatIds normalized into comma-separated deduplicated chatId.
+		expect(validExec.messagingChannels.find(c => c.id === "tg-norm")?.chatId).toBe("10001,10002");
+
+		// P1-72: syncChiefExecutiveRoutines safely falls back if persisted timezone was corrupted externally.
+		store.setSetting(
+			"executive_settings",
+			JSON.stringify({
+				...validExec,
+				quietHours: { enabled: true, startHour: 23, endHour: 7, timezone: "Invalid/Zone_Corrupt" },
+			}),
+		);
+		expect(() => store.syncChiefExecutiveRoutines(chief.id)).not.toThrow();
+	});
+
+	it("P1-22, P1-70 & P2-18: closes linked waits on routine/group delete, returns expired rows with excludeIds, and returns threadId in searchMessages", () => {
+		const store = createMemoryStore();
+		const chief = store.ensureChiefBot("/tmp/work");
+		const group = store.createGroup({ name: "Wait Room", memberIds: [chief.id] });
+		const now = Date.now();
+
+		const routine = store.createRoutine(
+			{
+				botId: chief.id,
+				name: "Poll Job",
+				prompt: "poll",
+				schedule: { kind: "interval", everyMs: 60_000, anchor: now },
+			},
+			now + 60_000,
+		);
+		const routineWait = store.createAgentWait({
+			botId: chief.id,
+			requestSummary: "Waiting on Poll Job",
+			note: "check result",
+			wakeSource: "routine",
+			routineId: routine.id,
+		});
+		const groupWait = store.createAgentWait({
+			botId: chief.id,
+			groupId: group.id,
+			requestSummary: "Waiting in group",
+			note: "group continuation",
+			wakeSource: "check_back",
+		});
+
+		// P1-22: deleteRoutine closes linked open waits and returns them.
+		const closedRoutineWaits = store.deleteRoutine(routine.id);
+		expect(closedRoutineWaits.map(w => w.id)).toEqual([routineWait.id]);
+		expect(store.getAgentWait(routineWait.id)?.status).toBe("closed");
+
+		// P1-22: deleteGroup closes group open waits (never leaking them into DM with groupId=null).
+		const closedGroupWaits = store.deleteGroup(group.id);
+		expect(closedGroupWaits.map(w => w.id)).toEqual([groupWait.id]);
+		expect(store.getAgentWait(groupWait.id)?.status).toBe("closed");
+
+		// P1-70: expireStaleDeferredApprovals & expireStaleHumanRequests return expired rows & honor excludeIds.
+		const oldTs = now - 10 * 60_000;
+		const def1 = store.enqueueDeferredApproval(
+			{
+				botId: chief.id,
+				title: "Run old action 1",
+				actionSummary: "old action 1",
+				toolName: "bash",
+				argsJson: "{}",
+				riskCategory: "shell",
+			},
+			oldTs,
+		);
+		const def2 = store.enqueueDeferredApproval(
+			{
+				botId: chief.id,
+				title: "Run old action 2",
+				actionSummary: "old action 2",
+				toolName: "bash",
+				argsJson: "{}",
+				riskCategory: "shell",
+			},
+			oldTs,
+		);
+		const expiredDefs = store.expireStaleDeferredApprovals(60_000, now, new Set([def2.id]));
+		expect(expiredDefs.map(d => d.id)).toEqual([def1.id]);
+		expect(expiredDefs[0]?.status).toBe("expired");
+		expect(store.getDeferredApproval(def2.id)?.status).toBe("pending");
+
+		const reconciled = store.reconcileExpiredDeferredApproval(def1.id, "approved", "resolved after lock", now + 10);
+		expect(reconciled?.status).toBe("approved");
+		expect(reconciled?.resolutionNote).toBe("resolved after lock");
+
+		const hr1 = store.createHumanRequest(
+			{ botId: chief.id, kind: "secret", title: "Q1", reason: "need input", secretKeyName: "TEST_KEY_ONE" },
+			oldTs,
+		);
+		const hr2 = store.createHumanRequest(
+			{ botId: chief.id, kind: "secret", title: "Q2", reason: "locked", secretKeyName: "TEST_KEY_TWO" },
+			oldTs,
+		);
+		const expiredHrs = store.expireStaleHumanRequests(60_000, now, new Set([hr2.id]));
+		expect(expiredHrs.map(h => h.id)).toEqual([hr1.id]);
+		expect(expiredHrs[0]?.status).toBe("expired");
+		expect(store.getHumanRequest(hr2.id)?.status).toBe("pending");
+
+		// P2-18: searchMessages returns threadId on branch messages and omits it on main DM messages.
+		const anchorMsg = store.addMessage(chief.id, "user", "AnchorForBranch771");
+		const { thread } = store.createBranchThread(chief.id, anchorMsg.id, "Side Branch");
+		store.addMessage(chief.id, "user", "UniqueSearchTokenMain771");
+		store.addMessage(chief.id, "assistant", "UniqueSearchTokenBranch882", null, { threadId: thread.id });
+
+		const branchHits = store.searchMessages("UniqueSearchTokenBranch882");
+		expect(branchHits).toHaveLength(1);
+		expect(branchHits[0]?.threadId).toBe(thread.id);
+
+		const mainHits = store.searchMessages("UniqueSearchTokenMain771");
+		expect(mainHits).toHaveLength(1);
+		expect(mainHits[0]?.threadId).toBeUndefined();
+	});
+
+	it("W2-05, W2-07 & W2-18: creates hot indexes, prunes mcp_idempotency/closed agent_waits/executive rows, and cleans bot_thinking_level & feedback on deleteBot", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-store-w2-"));
+		const dbPath = path.join(rootDir, "bots.db");
+		try {
+			const store = new LocalBotStore(dbPath);
+			const chief = store.ensureChiefBot(path.join(rootDir, "work"));
+			const worker = store.createBot({ name: "TempWorker", role: "Helper" });
+			const now = Date.now();
+			const oldTs = now - 45 * 24 * 60 * 60_000;
+
+			// W2-18: set per-bot thinking level + briefing feedback, then deleteBot.
+			store.setSetting(`bot_thinking_level:${worker.id}`, "high");
+			const briefing = store.createBriefing(
+				{ botId: worker.id, tier: "digest", title: "Old Worker Digest", summary: "s", bodyMd: "b" },
+				now,
+			);
+			store.recordFeedback({ briefingId: briefing.id, topicTags: ["ops"], signal: "thumbs_up" }, now);
+			store.deleteBot(worker.id);
+			expect(store.getSetting(`bot_thinking_level:${worker.id}`)).toBeNull();
+
+			// Seed old pruneable data + recent/active data for W2-07.
+			const closedWait = store.createAgentWait({
+				botId: chief.id,
+				requestSummary: "Old closed wait",
+				note: "done",
+				wakeSource: "webhook",
+			});
+			store.closeAgentWait(closedWait.id, "closed");
+			const openWait = store.createAgentWait({
+				botId: chief.id,
+				requestSummary: "Active open wait",
+				note: "still waiting",
+				wakeSource: "webhook",
+			});
+			const oldBriefing = store.createBriefing(
+				{ botId: chief.id, tier: "digest", title: "Stale Digest", summary: "old", bodyMd: "old" },
+				oldTs,
+			);
+			store.rateBriefing(oldBriefing.id, -1, oldTs);
+			store.close();
+
+			// Verify W2-05 hot indexes, W2-18 feedback cleanup, and backdate timestamps for W2-07 pruning.
+			const rawDb = new DatabaseSync(dbPath);
+			try {
+				const idxRows = rawDb.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as Array<{
+					name: string;
+				}>;
+				const idxNames = new Set(idxRows.map(r => r.name));
+				expect(idxNames.has("local_tool_steps_run_idx")).toBe(true);
+				expect(idxNames.has("local_runs_state_created_idx")).toBe(true);
+				expect(idxNames.has("local_audit_bot_created_idx")).toBe(true);
+				expect(idxNames.has("local_delegations_work_ref_idx")).toBe(true);
+
+				const fbCount = rawDb
+					.prepare("SELECT COUNT(*) AS cnt FROM bot_feedback_events WHERE briefing_id = ?")
+					.get(briefing.id) as { cnt: number };
+				expect(fbCount.cnt).toBe(0);
+
+				rawDb
+					.prepare("UPDATE agent_waits SET created_at = ?, updated_at = ? WHERE id = ?")
+					.run(oldTs, oldTs, closedWait.id);
+				rawDb
+					.prepare("UPDATE agent_waits SET created_at = ?, updated_at = ? WHERE id = ?")
+					.run(oldTs, oldTs, openWait.id);
+				rawDb
+					.prepare(
+						"INSERT INTO mcp_idempotency(grant_id, tool_name, request_id, args_hash, status, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+					)
+					.run("grant-1", "ask_bot", "req-done", "h1", "completed", "{}", oldTs);
+				rawDb
+					.prepare(
+						"INSERT INTO mcp_idempotency(grant_id, tool_name, request_id, args_hash, status, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+					)
+					.run("grant-1", "ask_bot", "req-flight", "h2", "in_flight", null, oldTs);
+			} finally {
+				rawDb.close();
+			}
+
+			const store2 = new LocalBotStore(dbPath);
+			try {
+				const pruned = store2.pruneOldData(30, now);
+				expect(pruned.mcpIdempotency).toBe(1);
+				expect(pruned.agentWaits).toBe(1);
+				expect(pruned.executive).toBeGreaterThanOrEqual(1);
+				expect(store2.getAgentWait(closedWait.id)).toBeNull();
+				expect(store2.getAgentWait(openWait.id)).not.toBeNull();
+			} finally {
+				store2.close();
+			}
+		} finally {
+			await fs.rm(rootDir, { recursive: true, force: true });
+		}
+	});
+
+	it("W2-06 & F-12: listTargetSummaries derives previews without parsing base64 previewUrl blobs across multiple bots/groups and extendAgentWait extends active waits safely", () => {
+		const store = createMemoryStore();
+		const chief = store.ensureChiefBot("/tmp/work");
+		const worker = store.createBot({ name: "WorkerA", role: "Helper" });
+		const group = store.createGroup({ name: "Summary Group", memberIds: [chief.id, worker.id] });
+
+		const runChief = store.createRun(chief.id, "message");
+		const runWorker = store.createRun(worker.id, "message");
+		const runGroup = store.createRun(worker.id, "message", null, group.id);
+
+		// Message with huge inline base64 previewUrl and empty content -> preview must derive "[diagram.png +1]" in SQL without pulling previewUrl.
+		const hugeBase64 = `data:image/png;base64,${"A".repeat(250_000)}`;
+		store.addMessage(chief.id, "assistant", "", runChief.id, {
+			attachments: [
+				{
+					id: "a1",
+					kind: "image",
+					name: "diagram.png",
+					mimeType: "image/png",
+					size: 250_000,
+					previewUrl: hugeBase64,
+				},
+				{ id: "a2", kind: "file", name: "notes.txt", mimeType: "text/plain", size: 42 },
+			],
+		});
+		// Message with viewCard + unread count on worker.
+		store.addMessage(worker.id, "assistant", "", runWorker.id, {
+			viewCard: { id: "vc-1", kind: "confirm", title: "Approve Deploy", data: { body: "Deploy v2?" } },
+		});
+		// Group message with huge content (>4096 chars) & attachment.
+		store.addGroupMessage(
+			group.id,
+			"bot",
+			worker.id,
+			`${" ".repeat(100)}Quarterly report summary ready ${"x".repeat(6000)}`,
+			[],
+			"visible",
+			runGroup.id,
+		);
+
+		const summaries = store.listTargetSummaries();
+		expect(summaries[`bot:${chief.id}`]?.lastPreview).toBe("[diagram.png +1]");
+		expect(summaries[`bot:${chief.id}`]?.unreadCount).toBe(1);
+		expect(summaries[`bot:${worker.id}`]?.lastPreview).toBe("Approve Deploy");
+		expect(summaries[`bot:${worker.id}`]?.unreadCount).toBe(1);
+		expect(summaries[`group:${group.id}`]?.lastPreview).toContain("Quarterly report summary ready");
+		expect(summaries[`group:${group.id}`]?.unreadCount).toBe(1);
+
+		// Mark read clears unreadCount for chief while keeping worker & group unread intact.
+		store.markTargetRead(`bot:${chief.id}`, Date.now() + 10);
+		const afterRead = store.listTargetSummaries();
+		expect(afterRead[`bot:${chief.id}`]?.unreadCount).toBe(0);
+		expect(afterRead[`bot:${worker.id}`]?.unreadCount).toBe(1);
+		expect(afterRead[`group:${group.id}`]?.unreadCount).toBe(1);
+
+		// F-12: extendAgentWait extends open/woken waits, rejects non-positive hours, and refuses closed waits.
+		const now = Date.now();
+		const wait = store.createAgentWait({
+			botId: chief.id,
+			requestSummary: "Wait for CI",
+			note: "Resume after build",
+			wakeSource: "webhook",
+			expiresAt: now + 3_600_000,
+		});
+		expect(() => store.extendAgentWait(wait.id, 0, now)).toThrow(/positive/i);
+		expect(() => store.extendAgentWait(wait.id, -2, now)).toThrow(/positive/i);
+		const extended = store.extendAgentWait(wait.id, 24, now);
+		expect(extended?.expiresAt).toBe(now + 25 * 3_600_000);
+		store.closeAgentWait(wait.id, "closed");
+		expect(store.extendAgentWait(wait.id, 12, now)).toBeNull();
+	});
+
+	it("Wave 3 (F-10, F-13, F-19, F-20, F-26, F-32): thinkingLevel persistence, paused group session active/recovery, MCP grant update & call logs, deleteMessage/clearGroupMessages, workspace spend caps, and markAllBriefingsRead", () => {
+		const store = createMemoryStore();
+		const chief = store.ensureChiefBot("/tmp/work");
+
+		// F-10: thinkingLevel persists on createBot & updateBot and clears on null.
+		const analyst = store.createBot({
+			name: "Analyst",
+			instructions: "Analyze data",
+			thinkingLevel: "high",
+		});
+		expect(store.getBot(analyst.id)?.thinkingLevel).toBe("high");
+		const updatedAnalyst = store.updateBot(analyst.id, { thinkingLevel: "low" });
+		expect(updatedAnalyst?.thinkingLevel).toBe("low");
+		expect(store.getBot(analyst.id)?.thinkingLevel).toBe("low");
+		const clearedAnalyst = store.updateBot(analyst.id, { thinkingLevel: null });
+		expect(clearedAnalyst?.thinkingLevel).toBeUndefined();
+		expect(store.getBot(analyst.id)?.thinkingLevel).toBeUndefined();
+
+		// F-13: paused group sessions remain active and recover cleanly on restart.
+		const group = store.createGroup({ name: "War Room", memberIds: [chief.id, analyst.id] });
+		const session = store.createGroupSession({
+			groupId: group.id,
+			groupName: group.name,
+			initiatedByBotId: chief.id,
+			originRunId: null,
+			topic: "Launch plan",
+			status: "running",
+			currentRound: 1,
+			maxRounds: 2,
+			participantIds: [chief.id, analyst.id],
+			activeSpeakerIds: [],
+			passedByRound: {},
+			conclusionSummary: null,
+			humanIntervened: false,
+			syncWithOrigin: false,
+		});
+		store.updateGroupSession(session.id, { status: "paused" });
+		expect(store.getActiveGroupSession(group.id)?.status).toBe("paused");
+		store.failStaleToolStepsAndDelegations(Date.now());
+		expect(store.getGroupSession(session.id)?.status).toBe("interrupted");
+		expect(store.getActiveGroupSession(group.id)).toBeNull();
+
+		// F-19: updateMcpGrant, recordMcpGrantCallLog, listMcpGrantLogs, and live stats.
+		const createdGrant = store.createMcpGrant({
+			name: "CI Client",
+			allowedActions: ["read_status"],
+			allowedBotIds: [chief.id],
+			rateLimitPerHour: 10,
+			maxConcurrent: 1,
+			dailyBudgetUsd: 2.0,
+		});
+		const editedGrant = store.updateMcpGrant(createdGrant.grant.id, {
+			name: "CI Client v2",
+			allowedActions: ["read_status", "chat"],
+			allowedBotIds: [chief.id, analyst.id],
+			rateLimitPerHour: 60,
+			maxConcurrent: 3,
+			dailyBudgetUsd: 5.5,
+		});
+		expect(editedGrant?.name).toBe("CI Client v2");
+		expect(editedGrant?.allowedBotIds).toEqual([chief.id, analyst.id]);
+		expect(editedGrant?.rateLimitPerHour).toBe(60);
+		expect(editedGrant?.maxConcurrent).toBe(3);
+		expect(editedGrant?.dailyBudgetUsd).toBe(5.5);
+		// RT3-08: empty allowedBotIds MUST throw rather than escalating to wildcard ["*"].
+		expect(() => store.updateMcpGrant(createdGrant.grant.id, { allowedBotIds: [] })).toThrow(
+			/At least one allowed bot ID/i,
+		);
+		expect(() => store.updateMcpGrant(createdGrant.grant.id, { allowedBotIds: ["   ", ""] })).toThrow(
+			/At least one allowed bot ID/i,
+		);
+		expect(store.getGrantById(createdGrant.grant.id)?.allowedBotIds).toEqual([chief.id, analyst.id]);
+
+		store.recordMcpGrantCallLog({
+			grantId: createdGrant.grant.id,
+			botId: chief.id,
+			action: "list_bots",
+			toolName: "list_bots",
+			ok: true,
+			durationMs: 12,
+		});
+		store.recordMcpGrantCallLog({
+			grantId: createdGrant.grant.id,
+			botId: analyst.id,
+			action: "ask_bot",
+			toolName: "ask_bot",
+			ok: false,
+			durationMs: 45,
+			error: "budget exceeded",
+		});
+		const logs = store.listMcpGrantLogs(createdGrant.grant.id, 10);
+		expect(logs).toHaveLength(2);
+		expect(logs[0]?.toolName).toBe("ask_bot");
+		expect(logs[0]?.ok).toBe(false);
+		expect(logs[1]?.toolName).toBe("list_bots");
+
+		const inFlight = new Map([[createdGrant.grant.id, 2]]);
+		const grantsWithLive = store.listMcpGrants(inFlight);
+		expect(grantsWithLive[0]?.callsLastHour).toBe(2);
+		expect(grantsWithLive[0]?.activeInFlight).toBe(2);
+		expect(store.deleteMcpGrant(createdGrant.grant.id)).toBe(true);
+		expect(store.listMcpGrantLogs(createdGrant.grant.id, 10)).toEqual([]);
+
+		// F-20: deleteMessage (thread-scoped safety) and clearGroupMessages.
+		const mainMsg = store.addMessage(chief.id, "user", "Keep or delete");
+		const { thread } = store.createBranchThread(chief.id, mainMsg.id, "Branch A");
+		const branchMsg = store.addMessage(chief.id, "user", "Branch msg", null, { threadId: thread.id });
+		// Mismatched threadId refuses deletion.
+		expect(store.deleteMessage(chief.id, branchMsg.id, null).deleted).toBe(false);
+		expect(store.deleteMessage(chief.id, branchMsg.id, thread.id).deleted).toBe(true);
+		expect(store.listMessages(chief.id, 50, undefined, thread.id).some(m => m.id === branchMsg.id)).toBe(false);
+
+		store.addGroupMessage(group.id, "user", null, "Group line 1");
+		store.addGroupMessage(group.id, "bot", chief.id, "Group line 2");
+		expect(store.clearGroupMessages(group.id)).toBe(2);
+		expect(store.listGroupMessages(group.id, 50)).toEqual([]);
+
+		// F-26: Workspace spend caps persist & aggregate across all bots (including ephemeral).
+		const ws = store.updateWorkspaceSettings({
+			dailySpendCapUsd: 10,
+			monthlySpendCapUsd: 100,
+			budgetAlertThresholds: [80, 50, 100, 50],
+		});
+		expect(ws.dailySpendCapUsd).toBe(10);
+		expect(ws.monthlySpendCapUsd).toBe(100);
+		expect(ws.budgetAlertThresholds).toEqual([50, 80, 100]);
+		const ephemeral = store.createBot({ name: "Worker-1", ephemeral: true });
+		const r1 = store.createRun(chief.id, "message", null);
+		store.updateRun(r1.id, { state: "succeeded", costUsd: 1.25 });
+		const r2 = store.createRun(ephemeral.id, "message", null);
+		store.updateRun(r2.id, { state: "succeeded", costUsd: 0.75 });
+		expect(store.getWorkspaceDailySpendUsd()).toBeCloseTo(2.0, 5);
+		expect(store.getWorkspaceMonthlySpendUsd()).toBeCloseTo(2.0, 5);
+
+		// F-32: markAllBriefingsRead respects botId filter and global scope.
+		store.createBriefing({ botId: chief.id, tier: "digest", title: "B1", summary: "s1", bodyMd: "body 1" });
+		store.createBriefing({ botId: chief.id, tier: "silent_log", title: "B2", summary: "s2", bodyMd: "body 2" });
+		store.createBriefing({ botId: analyst.id, tier: "proactive", title: "B3", summary: "s3", bodyMd: "body 3" });
+		const chiefMarked = store.markAllBriefingsRead(chief.id);
+		expect(chiefMarked).toHaveLength(2);
+		expect(store.listBriefings({ unreadOnly: true })).toHaveLength(1);
+		const remainingMarked = store.markAllBriefingsRead();
+		expect(remainingMarked).toHaveLength(1);
+		expect(store.listBriefings({ unreadOnly: true })).toHaveLength(0);
+	});
+
+	it("Wave 4 (P4-09, P4-12/P4-13, Omnichannel WS, External Vault Providers, Memory V2): SQLite PRAGMAs/checkpoint, attachment path tracking, WS channel secret encryption, encrypted external vault provider config, and CJK/conflict memory queries", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-bot-wave4-store-"));
+		const dbPath = path.join(rootDir, "bots.db");
+		try {
+			const store = new LocalBotStore(dbPath);
+			try {
+				expect(store.getDbFilePath()).toBe(path.resolve(dbPath));
+				expect(store.runQuickIntegrityCheck()).toEqual({ ok: true, messages: ["ok"] });
+				const ckpt = store.runWalCheckpointAndOptimize();
+				expect(ckpt.busy).toBe(0);
+
+				const chief = store.ensureChiefBot(path.join(rootDir, "work"));
+
+				// Verify per-connection PRAGMA journal_size_limit & wal_autocheckpoint on file-backed DB.
+				expect(store.getSqlitePragmaSettings()).toEqual({
+					journalSizeLimit: 67108864,
+					walAutocheckpoint: 1000,
+				});
+
+				// Active session files, referenced attachments, thread attachment paths, and deleteMessage attachmentPaths.
+				const activeSessPath = path.join(rootDir, "sessions", chief.id, "chat-active.jsonl");
+				store.setSetting(`session_file:${chief.id}:chat`, activeSessPath);
+				expect(store.listActiveSessionFiles().has(path.resolve(activeSessPath))).toBe(true);
+
+				const attMain = path.join(rootDir, "work", chief.id, "attachments", "main-doc.csv");
+				const attBranch = path.join(rootDir, "work", chief.id, "attachments", "branch-chart.png");
+				const mainMsg = store.addMessage(chief.id, "assistant", "Here is main", null, {
+					attachments: [
+						{ id: "a-main", kind: "file", name: "main-doc.csv", mimeType: "text/csv", size: 42, path: attMain },
+					],
+				});
+				const { thread } = store.createBranchThread(chief.id, mainMsg.id, "Branch W4");
+				store.addMessage(chief.id, "assistant", "Here is branch", null, {
+					threadId: thread.id,
+					attachments: [
+						{
+							id: "a-branch",
+							kind: "image",
+							name: "branch-chart.png",
+							mimeType: "image/png",
+							size: 128,
+							path: attBranch,
+						},
+					],
+				});
+				const referenced = store.listReferencedAttachmentPaths();
+				expect(referenced.has(path.resolve(attMain))).toBe(true);
+				expect(referenced.has(path.resolve(attBranch))).toBe(true);
+				expect(store.listThreadAttachmentPaths(thread.id)).toEqual([attMain, attBranch]);
+				const delRes = store.deleteMessage(chief.id, mainMsg.id, null);
+				expect(delRes.deleted).toBe(true);
+				expect(delRes.attachmentPaths).toEqual([attMain]);
+
+				// Omnichannel WS config: encrypts appToken/botToken/appSecret, masks them on read, preserves WS fields.
+				const chUpdatedAt = Date.now();
+				const updatedExec = store.updateExecutiveSettings({
+					messagingChannels: [
+						{
+							id: "ch-slack",
+							kind: "slack",
+							name: "Slack Two-Way",
+							enabled: true,
+							mode: "socket",
+							appToken: "xapp-1-secret-token",
+							botToken: "xoxb-secret-token",
+							allowedChannelIds: ["C123", "C456"],
+							allowedUserIds: ["U999"],
+							botIds: [chief.id],
+							eventTypes: ["briefing", "approval"],
+							minTier: "proactive",
+							updatedAt: chUpdatedAt,
+						},
+						{
+							id: "ch-discord",
+							kind: "discord",
+							name: "Discord Gateway",
+							enabled: true,
+							mode: "gateway",
+							botToken: "discord-bot-secret",
+							allowedChannelIds: ["111222333"],
+							intents: 37377,
+							updatedAt: chUpdatedAt,
+						},
+						{
+							id: "ch-feishu",
+							kind: "feishu",
+							name: "Feishu WS",
+							enabled: true,
+							mode: "ws",
+							appId: "cli_abc123",
+							appSecret: "feishu-app-secret",
+							domain: "lark",
+							allowedUserIds: ["ou_123"],
+							updatedAt: chUpdatedAt,
+						},
+					],
+				});
+				const slackSaved = updatedExec.messagingChannels.find(c => c.id === "ch-slack");
+				expect(slackSaved?.mode).toBe("socket");
+				expect(slackSaved?.appToken).toBeUndefined();
+				expect(slackSaved?.botToken).toBeUndefined();
+				expect(slackSaved?.appTokenConfigured).toBe(true);
+				expect(slackSaved?.botTokenConfigured).toBe(true);
+				expect(slackSaved?.allowedChannelIds).toEqual(["C123", "C456"]);
+				expect(slackSaved?.allowedUserIds).toEqual(["U999"]);
+				expect(slackSaved?.botIds).toEqual([chief.id]);
+				expect(slackSaved?.eventTypes).toEqual(["briefing", "approval"]);
+				expect(slackSaved?.minTier).toBe("proactive");
+				expect(store.getChannelSecret("ch-slack")).toEqual({
+					appToken: "xapp-1-secret-token",
+					botToken: "xoxb-secret-token",
+				});
+
+				const discordSaved = updatedExec.messagingChannels.find(c => c.id === "ch-discord");
+				expect(discordSaved?.mode).toBe("gateway");
+				expect(discordSaved?.botToken).toBeUndefined();
+				expect(discordSaved?.botTokenConfigured).toBe(true);
+				expect(discordSaved?.intents).toBe(37377);
+				expect(store.getChannelSecret("ch-discord")).toEqual({ botToken: "discord-bot-secret" });
+
+				const feishuSaved = updatedExec.messagingChannels.find(c => c.id === "ch-feishu");
+				expect(feishuSaved?.mode).toBe("ws");
+				expect(feishuSaved?.appId).toBe("cli_abc123");
+				expect(feishuSaved?.appSecret).toBeUndefined();
+				expect(feishuSaved?.appSecretConfigured).toBe(true);
+				expect(feishuSaved?.domain).toBe("lark");
+				expect(store.getChannelSecret("ch-feishu")).toEqual({ appSecret: "feishu-app-secret" });
+
+				// External vault provider encrypted persistence & token preservation/clearing.
+				store.setExternalVaultProviderConfig("1password", {
+					enabled: true,
+					vault: "Engineering",
+					serviceAccountToken: "ops_super_secret_token_99",
+					timeoutMs: 7500,
+				});
+				const rawProviderSetting = store.getSetting("external_vault_provider:1password") ?? "";
+				expect(rawProviderSetting).not.toContain("ops_super_secret_token_99");
+				expect(store.getExternalVaultProviderConfig("1password")).toEqual({
+					enabled: true,
+					binaryPath: null,
+					vault: "Engineering",
+					sessionToken: null,
+					serviceAccountToken: "ops_super_secret_token_99",
+					timeoutMs: 7500,
+				});
+				// Disabling without resending token preserves encrypted token; explicit null clears it.
+				store.setExternalVaultProviderConfig("1password", { enabled: false, vault: "Engineering" });
+				expect(store.getExternalVaultProviderConfig("1password")?.serviceAccountToken).toBe(
+					"ops_super_secret_token_99",
+				);
+				store.setExternalVaultProviderConfig("1password", { enabled: false, serviceAccountToken: null });
+				expect(store.getExternalVaultProviderConfig("1password")?.serviceAccountToken).toBeNull();
+
+				// Memory V2: CJK recall, kind + includeInvalidated filtering, and conflict candidates.
+				const cjkMem = store.addMemoryItem({
+					scope: "bot",
+					scopeId: chief.id,
+					kind: "preference",
+					content: "项目默认使用 pnpm 包管理器构建前端",
+					keywords: ["pnpm", "包管理器"],
+				});
+				const oldPort = store.addMemoryItem({
+					scope: "bot",
+					scopeId: chief.id,
+					kind: "fact",
+					content: "Local dev server listens on port 8080",
+				});
+				store.supersedeMemoryItem(oldPort.item.id, {
+					content: "Local dev server listens on port 9090",
+				});
+
+				const cjkHits = store.listMemories({ kind: "preference", query: "包管理器" });
+				expect(cjkHits.some(m => m.id === cjkMem.item.id)).toBe(true);
+				const activeFacts = store.listMemories({ kind: "fact" });
+				expect(activeFacts.some(m => m.id === oldPort.item.id)).toBe(false);
+				const allFacts = store.listMemories({ kind: "fact", includeInvalidated: true });
+				expect(allFacts.some(m => m.id === oldPort.item.id)).toBe(true);
+
+				const conflicts = store.findMemoryConflictCandidates(
+					"bot",
+					chief.id,
+					"项目不再使用 pnpm 包管理器，改用 bun 构建前端",
+					{ keywords: ["pnpm", "包管理器"] },
+				);
+				expect(conflicts.some(c => c.item.id === cjkMem.item.id && c.hasPolarityShift)).toBe(true);
+
+				// Prune aged mcp_call_logs alongside pruneOldData(30, now).
+				const now = Date.now();
+				const oldTs = now - 45 * 24 * 60 * 60_000;
+				const grantRes = store.createMcpGrant({
+					name: "Retention Grant",
+					allowedActions: ["read_status"],
+					allowedBotIds: [chief.id],
+				});
+				store.recordMcpGrantCallLog({
+					grantId: grantRes.grant.id,
+					botId: chief.id,
+					action: "list_bots",
+					toolName: "list_bots",
+					ok: true,
+					durationMs: 5,
+					createdAt: oldTs,
+				});
+				store.recordMcpGrantCallLog({
+					grantId: grantRes.grant.id,
+					botId: chief.id,
+					action: "list_bots",
+					toolName: "list_bots",
+					ok: true,
+					durationMs: 7,
+					createdAt: now,
+				});
+				store.pruneOldData(30, now);
+				const remainingLogs = store.listMcpGrantLogs(grantRes.grant.id, 10);
+				expect(remainingLogs).toHaveLength(1);
+				expect(remainingLogs[0]?.durationMs).toBe(7);
+			} finally {
+				store.close();
+			}
+		} finally {
+			await fs.rm(rootDir, { recursive: true, force: true });
+		}
+	});
 });

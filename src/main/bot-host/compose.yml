@@ -1,7 +1,14 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
 services:
   supervisor:
     image: ${OMP_BOT_CONTROL_IMAGE:-ghcr.io/nornzach/omp-bot-control:latest}
     init: true
+    logging: *default-logging
     command: ["bun", "run", "src/main/bot-host/index.ts"]
     environment:
       OMP_BOT_ROLE: supervisor
@@ -19,7 +26,8 @@ services:
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       ALL_PROXY: ${ALL_PROXY:-}
-      NO_PROXY: ${NO_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-127.0.0.1,localhost,::1,omp-bot-host-supervisor,supervisor,host}
+      no_proxy: ${no_proxy:-${NO_PROXY:-127.0.0.1,localhost,::1,omp-bot-host-supervisor,supervisor,host}}
       PI_PROXY: ${PI_PROXY:-}
       OMP_BOT_DNS: ${OMP_BOT_DNS:-}
     volumes:
@@ -39,6 +47,7 @@ services:
   host:
     image: ${OMP_BOT_CONTROL_IMAGE:-ghcr.io/nornzach/omp-bot-control:latest}
     init: true
+    logging: *default-logging
     command: ["bun", "run", "src/main/bot-host/index.ts"]
     environment:
       OMP_BOT_ROLE: host
@@ -51,6 +60,12 @@ services:
       OMP_BOT_MEMORY_MB: ${OMP_BOT_MEMORY_MB:-4096}
       OMP_BOT_PORT: 8080
       OMP_BOT_TRUST_PROXY: ${OMP_BOT_TRUST_PROXY:-0}
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      ALL_PROXY: ${ALL_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-127.0.0.1,localhost,::1,omp-bot-host-supervisor,supervisor,host}
+      no_proxy: ${no_proxy:-${NO_PROXY:-127.0.0.1,localhost,::1,omp-bot-host-supervisor,supervisor,host}}
+      PI_PROXY: ${PI_PROXY:-}
     ports:
       - "${OMP_BOT_BIND:-127.0.0.1:18780}:8080"
     volumes:
@@ -64,6 +79,7 @@ services:
   cloudflared:
     image: cloudflare/cloudflared:latest
     profiles: ["tunnel"]
+    logging: *default-logging
     command: ["tunnel", "--no-autoupdate", "--url", "http://host:8080"]
     depends_on: [host]
     restart: unless-stopped
@@ -72,6 +88,7 @@ services:
   cloudflared-named:
     image: cloudflare/cloudflared:latest
     profiles: ["tunnel-named"]
+    logging: *default-logging
     command: ["tunnel", "--no-autoupdate", "run"]
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARED_TUNNEL_TOKEN:-}

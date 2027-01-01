@@ -49,6 +49,7 @@ import {
 import {
 	BrowserSecretProtectionBubble,
 	buildZeroPlaintextFillScript,
+	isAllowedProtectedPageNavigateUrl,
 	normalizeVaultOrigin,
 	parseBrowserPageRef,
 } from "../shared/bot-core/browser-secret-bubble";
@@ -550,9 +551,9 @@ class TabBrowser {
 		this.#ping = null;
 		if (socket && socket.readyState !== WebSocket.CLOSED && socket.readyState !== WebSocket.CLOSING) socket.close();
 		for (const page of this.#pages.values()) {
-			this.#secretBubble.clearPage(page.id);
-			page.protectedPathname = undefined;
-			page.protectedHash = undefined;
+			// Preserve `#secretBubble`, `protectedPathname`, and `protectedHash` across transient relay
+			// disconnects/reconnects: the underlying Electron page is still open on the login form and
+			// will be cleaned up on navigation completion (`did-navigate`), page close (`#forget`), or `dispose()`.
 			// The relay's groups end with its connection, and the agent's work with them.
 			page.driven = false;
 			page.activeUntil = 0;
@@ -612,10 +613,23 @@ class TabBrowser {
 			case "send": {
 				const page = this.#requirePage(request.tabId);
 				if (!page.attached) throw new Error(`Debugger is not attached to tab ${request.tabId}`);
-				if (this.#secretBubble.isBlockedCdpMethod(page.id, request.method)) {
+				const currentUrl = page.view.webContents.getURL();
+				const cdpParams = request.params ?? {};
+				if (this.#secretBubble.isBlockedCdpMethod(page.id, request.method, cdpParams, currentUrl)) {
 					throw new Error(
 						`Secret protection mode is active on tab ${page.id}; "${request.method}" is blocked until login navigation completes.`,
 					);
+				}
+				if (request.method === "Page.navigate") {
+					const navUrl = typeof cdpParams.url === "string" ? cdpParams.url.trim() : "";
+					if (!navUrl || !isPageUrl(navUrl) || !isAllowedNavigationFrom(currentUrl, navUrl)) {
+						throw new Error(`Blocked or invalid Page.navigate address: ${navUrl || "(empty)"}`);
+					}
+					if (this.#secretBubble.isProtected(page.id) && !isAllowedProtectedPageNavigateUrl(currentUrl, navUrl)) {
+						throw new Error(
+							`Secret protection mode is active on tab ${page.id}; unsafe or hash-only Page.navigate is blocked until login navigation completes.`,
+						);
+					}
 				}
 				// The relay's client sends to every page; only one the agent drives is worked in.
 				if (page.driven) this.#agentWorks(page);
@@ -656,8 +670,17 @@ class TabBrowser {
 				const timeoutMs = Math.min(Math.max(Math.floor(request.timeoutMs ?? 15_000), 100), 90_000);
 				if (request.action === "goto") {
 					const targetUrl = typeof request.url === "string" ? request.url.trim() : "";
-					if (!targetUrl || !isPageUrl(targetUrl)) {
+					const currentUrl = contents.getURL();
+					if (!targetUrl || !isPageUrl(targetUrl) || !isAllowedNavigationFrom(currentUrl, targetUrl)) {
 						throw new Error(`Blocked or invalid address: ${targetUrl || "(empty)"}`);
+					}
+					if (
+						this.#secretBubble.isProtected(page.id) &&
+						!isAllowedProtectedPageNavigateUrl(currentUrl, targetUrl)
+					) {
+						throw new Error(
+							`Secret protection mode is active on tab ${page.id}; unsafe or hash-only navigation is blocked until login navigation completes.`,
+						);
 					}
 					let timedOut = false;
 					const { promise: timeoutPromise, resolve: resolveTimeout } = Promise.withResolvers<void>();
@@ -887,7 +910,23 @@ class TabBrowser {
 	async #checkVisibleTextSecretEcho(page: BrowserPage): Promise<boolean> {
 		const contents = page.view.webContents;
 		if (contents.isDestroyed()) return false;
-		const visibleText = await contents.executeJavaScript('document.body?.innerText?.slice(0, 8192) ?? ""', false);
+		const visibleText = await contents.executeJavaScript(
+			`(() => {
+				const chunks = [];
+				const bodyText = document.body?.innerText?.slice(0, 8192) ?? "";
+				if (bodyText) chunks.push(bodyText);
+				let inputChars = 0;
+				for (const el of document.querySelectorAll("input, textarea")) {
+					if ((el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && el.value) {
+						chunks.push(el.value);
+						inputChars += el.value.length;
+						if (inputChars >= 4096) break;
+					}
+				}
+				return chunks.join("\\n").slice(0, 12288);
+			})()`,
+			false,
+		);
 		if (typeof visibleText !== "string" || visibleText.length === 0) return false;
 		const scrubbed = redactBotSecrets(visibleText);
 		if (scrubbed !== visibleText) {
@@ -981,37 +1020,47 @@ class TabBrowser {
 					return;
 				}
 				let pathnameChanged = false;
-				let hashChanged = false;
 				try {
 					const parsed = new URL(nextUrl);
 					pathnameChanged = page.protectedPathname !== undefined && parsed.pathname !== page.protectedPathname;
-					hashChanged =
-						page.protectedHash !== undefined &&
-						parsed.hash !== page.protectedHash &&
-						(page.protectedHash.startsWith("#/") || parsed.hash.startsWith("#/"));
 				} catch {
 					// keep protected on malformed URL
 				}
-				if (pathnameChanged || hashChanged) {
+				// Never release protection on hash-only changes; only inspect for SPA release when pathname changed.
+				if (pathnameChanged) {
 					const navSeq = ++page.secretNavSeq;
 					const enteredAt = protection?.enteredAt;
 					this.#pageUpdated(page);
 					void contents
 						.executeJavaScript(
 							`(() => {
-								const inputs = document.querySelectorAll('input[type="password"]');
-								for (const el of inputs) {
-									if (el instanceof HTMLInputElement && el.value && el.value.length > 0) return true;
+								const values = [];
+								let total = 0;
+								for (const el of document.querySelectorAll("input, textarea")) {
+									if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) continue;
+									if (!el.value || el.value.length === 0) continue;
+									if (el instanceof HTMLInputElement && el.type === "password") return true;
+									values.push(el.value);
+									total += el.value.length;
+									if (total >= 8192) break;
 								}
-								return false;
+								return values.length > 0 ? values.join("\\n").slice(0, 8192) : false;
 							})()`,
 							false,
 						)
-						.then(hasFilledPassword => {
+						.then(inputCheck => {
 							if (contents.isDestroyed() || this.#pages.get(page.id) !== page) return;
 							if (page.secretNavSeq !== navSeq) return;
 							if (!this.#secretBubble.isProtected(page.id)) return;
-							if (hasFilledPassword === false) {
+							if (inputCheck === true) return;
+							if (
+								typeof inputCheck === "string" &&
+								inputCheck.length > 0 &&
+								redactBotSecrets(inputCheck) !== inputCheck
+							) {
+								return;
+							}
+							if (inputCheck === false || typeof inputCheck === "string") {
 								void this.#maybeReleaseProtectionAfterNavigation(page, nextUrl, navSeq, enteredAt, false);
 							}
 						})

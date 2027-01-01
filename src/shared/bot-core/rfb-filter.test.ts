@@ -177,4 +177,36 @@ describe("RfbReadOnlyFilter", () => {
 		const overflow = setupMessages();
 		expect(overflow.filterClientFrame(new Uint8Array(20_000)).action).toBe("close");
 	});
+
+	it("handles RFB 3.3 client downgrade handshake against an RFB 3.8 server (P1-28)", () => {
+		// Case 1: Server offers RFB 3.8, client downgrades to RFB 3.3, server picks None (1) via 4-byte u32
+		const fNone = new RfbReadOnlyFilter();
+		fNone.onServerBytes(enc("RFB 003.008\n"));
+		expect(fNone.filterClientFrame(enc("RFB 003.003\n")).action).toBe("forward");
+		expect(fNone.phase).toBe("client_init");
+		fNone.onServerBytes(new Uint8Array([0, 0, 0, 1]));
+		expect(fNone.phase).toBe("client_init");
+		expect(fNone.filterClientFrame(new Uint8Array([1])).action).toBe("forward");
+		expect(fNone.phase).toBe("messages");
+		// Input opcodes remain strictly blocked
+		expect(fNone.filterClientFrame(new Uint8Array([4, 1, 0, 0, 0, 0, 0, 65])).action).toBe("close");
+
+		// Case 2: Server offers RFB 3.8, client downgrades to RFB 3.3, server picks VNC Auth (2) via 4-byte u32
+		const fVnc = new RfbReadOnlyFilter();
+		fVnc.onServerBytes(enc("RFB 003.008\n"));
+		expect(fVnc.filterClientFrame(enc("RFB 003.003\n")).action).toBe("forward");
+		fVnc.onServerBytes(new Uint8Array([0, 0, 0, 2]));
+		expect(fVnc.phase).toBe("vnc_auth");
+		expect(fVnc.filterClientFrame(new Uint8Array(16)).action).toBe("forward");
+		expect(fVnc.phase).toBe("client_init");
+		expect(fVnc.filterClientFrame(new Uint8Array([1])).action).toBe("forward");
+		expect(fVnc.phase).toBe("messages");
+
+		// Case 3: Server offers RFB 3.8, client downgrades to RFB 3.3, server picks unsupported secType (18) -> closes
+		const fBad = new RfbReadOnlyFilter();
+		fBad.onServerBytes(enc("RFB 003.008\n"));
+		expect(fBad.filterClientFrame(enc("RFB 003.003\n")).action).toBe("forward");
+		fBad.onServerBytes(new Uint8Array([0, 0, 0, 18]));
+		expect(fBad.filterClientFrame(new Uint8Array([1])).action).toBe("close");
+	});
 });

@@ -16,6 +16,7 @@ import type {
 	BotInnerThought,
 	BotInnerThoughtCategory,
 	BotInnerThoughtStatus,
+	BotMemoryFilter,
 	BotMemoryItem,
 	BotMemoryKind,
 	BotMemoryScope,
@@ -91,6 +92,7 @@ interface MemoryRow {
 	confidence?: number | null;
 	keywords_json?: string | null;
 	links_json?: string | null;
+	search_text?: string | null;
 	created_at: number;
 	updated_at: number;
 	rank?: number;
@@ -308,6 +310,37 @@ const DEFAULT_FEEDBACK_WEIGHTS: Record<BotFeedbackSignal, number> = {
 };
 
 const CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/;
+const CJK_RUN_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+/g;
+const NON_CJK_TOKEN_RE = /[^\p{Z}\p{P}\p{S}\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+/gu;
+const PUNCT_SPACE_SPLIT_RE = /[\s,.;:!?/\\|、，。；：！？（）()【】[\]「」"'`~@#$%^&*+=<>]+/;
+const STOP_WORDS = new Set([
+	"the",
+	"and",
+	"for",
+	"that",
+	"this",
+	"with",
+	"from",
+	"have",
+	"been",
+	"will",
+	"are",
+	"was",
+	"were",
+	"has",
+	"had",
+	"not",
+	"but",
+	"use",
+	"uses",
+	"using",
+	"into",
+	"about",
+	"your",
+	"user",
+]);
+const NEGATION_OR_REPLACEMENT_RE =
+	/\b(?:no longer|never|don't|do not|doesn't|does not|won't|will not|stopped|switched|migrated|changed|instead|moved to|deprecated|replaced|disabled|removed|prefer(?:s)?\s+\S+\s+over)\b|不再|改为|换成|切换|取消|停止|改用|弃用|禁用|不要|不是|已经换|改成/i;
 const DEFAULT_SOFT_CAP_PER_SCOPE = 200;
 const MAX_CONTENT_CHARS = 1_600;
 const MAX_DEFERRED_ARGS_JSON_CHARS = 256 * 1024;
@@ -335,7 +368,63 @@ const MEMORY_V2_COLUMNS: ReadonlyArray<{ name: string; definition: string }> = [
 	{ name: "confidence", definition: "REAL" },
 	{ name: "keywords_json", definition: "TEXT" },
 	{ name: "links_json", definition: "TEXT" },
+	{ name: "search_text", definition: "TEXT" },
 ];
+
+function extractCjkBigrams(text: string, maxBigrams = 512): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const match of text.matchAll(CJK_RUN_RE)) {
+		const run = match[0];
+		if (!run) continue;
+		if (run.length === 1) {
+			if (!seen.has(run)) {
+				seen.add(run);
+				out.push(run);
+				if (out.length >= maxBigrams) break;
+			}
+			continue;
+		}
+		for (let i = 0; i <= run.length - 2; i++) {
+			const bg = run.slice(i, i + 2);
+			if (seen.has(bg)) continue;
+			seen.add(bg);
+			out.push(bg);
+			if (out.length >= maxBigrams) return out;
+		}
+	}
+	return out;
+}
+
+/**
+ * Builds the FTS5-indexed `search_text` column combining content, A-MEM keywords,
+ * and space-separated overlapping CJK bigrams so SQLite `unicode61` delivers full
+ * BM25 recall on unspaced Chinese/Japanese/Korean phrases without requiring a
+ * custom C tokenizer extension.
+ */
+export function buildMemorySearchText(content: string, keywords?: readonly string[] | null): string {
+	const kwPart = Array.isArray(keywords) && keywords.length > 0 ? keywords.join(" ") : "";
+	const base = kwPart ? `${content} ${kwPart}` : content;
+	const bigrams = extractCjkBigrams(base, 512);
+	return bigrams.length > 0 ? `${base} ${bigrams.join(" ")}` : base;
+}
+
+function extractConflictTerms(text: string, keywords?: readonly string[] | null): Set<string> {
+	const combined = keywords && keywords.length > 0 ? `${text} ${keywords.join(" ")}` : text;
+	const terms = new Set<string>();
+	for (const match of combined.toLowerCase().matchAll(NON_CJK_TOKEN_RE)) {
+		const tok = match[0]?.trim() ?? "";
+		if (tok.length >= 2 && !STOP_WORDS.has(tok)) {
+			terms.add(tok);
+		}
+	}
+	for (const bg of extractCjkBigrams(combined, 128)) {
+		if (bg.length >= 2) {
+			terms.add(bg);
+		}
+	}
+	return terms;
+}
 
 function normalizeScope(scope: BotMemoryScope): BotMemoryScope {
 	return VALID_SCOPES.has(scope) ? scope : "bot";
@@ -616,14 +705,57 @@ function escapeLikePattern(term: string): string {
 }
 
 function buildFtsQuery(rawQuery: string): string | null {
-	const tokens = rawQuery
-		.toLowerCase()
-		.split(/[^\p{L}\p{N}_-]+/u)
-		.map(t => t.trim())
-		.filter(t => t.length >= 2)
-		.slice(0, 8);
-	if (tokens.length === 0) return null;
-	return tokens.map(t => `"${t.replace(/"/g, '""')}"*`).join(" OR ");
+	const terms: string[] = [];
+	const seen = new Set<string>();
+	const addTerm = (expr: string): void => {
+		if (terms.length >= 24 || seen.has(expr)) return;
+		seen.add(expr);
+		terms.push(expr);
+	};
+
+	for (const match of rawQuery.toLowerCase().matchAll(NON_CJK_TOKEN_RE)) {
+		const tok = match[0]?.trim() ?? "";
+		if (tok.length < 2) continue;
+		addTerm(`"${tok.replace(/"/g, '""')}"*`);
+	}
+
+	for (const bg of extractCjkBigrams(rawQuery, 24)) {
+		addTerm(`"${bg.replace(/"/g, '""')}"`);
+	}
+
+	if (terms.length === 0) return null;
+	return terms.join(" OR ");
+}
+
+function extractLikeFallbackTerms(rawQuery: string): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	const push = (term: string): void => {
+		const clean = term.trim();
+		if (!clean) return;
+		const key = clean.toLowerCase();
+		if (seen.has(key) || out.length >= 12) return;
+		seen.add(key);
+		out.push(clean);
+	};
+
+	for (const part of rawQuery.split(PUNCT_SPACE_SPLIT_RE)) {
+		const trimmed = part.trim();
+		if (!trimmed) continue;
+		if (CJK_RE.test(trimmed)) {
+			if (trimmed.length <= 8) push(trimmed);
+			for (const bg of extractCjkBigrams(trimmed, 10)) {
+				push(bg);
+			}
+		} else if (trimmed.length >= 2) {
+			push(trimmed);
+		}
+	}
+
+	if (out.length === 0 && rawQuery.trim()) {
+		push(rawQuery.trim());
+	}
+	return out;
 }
 
 function scoreMemoryCandidate(item: BotMemoryItem, bm25Rank: number | undefined, now: number): number {
@@ -657,6 +789,13 @@ export interface BotMemorySearchWithLinksResult {
 	direct: BotMemoryItem[];
 	linked: BotMemoryItem[];
 	items: BotMemoryItem[];
+}
+
+export interface BotMemoryConflictCandidate {
+	item: BotMemoryItem;
+	overlapScore: number;
+	matchedTerms: string[];
+	hasPolarityShift: boolean;
 }
 
 export interface CreateBotOpenLoopInput {
@@ -863,6 +1002,17 @@ export interface ListBotEvolutionFilter {
  * for open loops, inner thoughts, briefings, implicit feedback calibration,
  * deferred approvals, skill effectiveness stats, and activity ingestion watermarks.
  */
+export interface PruneExecutiveDataResult {
+	briefings: number;
+	feedbackEvents: number;
+	innerThoughts: number;
+	deferredApprovals: number;
+	humanRequests: number;
+	evolutionLedger: number;
+	invalidatedMemories: number;
+	total: number;
+}
+
 export class BotExecutiveEngine {
 	readonly #sql: BotMemorySqlAdapter;
 
@@ -2114,6 +2264,93 @@ export class BotExecutiveEngine {
 		);
 		return this.getEvolutionEntry(id);
 	}
+
+	/**
+	 * Prunes old non-active rows across the 6 executive tables (`bot_briefings`,
+	 * `bot_feedback_events`, `bot_inner_thoughts`, `bot_deferred_approvals`,
+	 * `bot_human_requests`, `bot_evolution_ledger`) older than `cutoffMs` to prevent
+	 * unbounded SQLite growth on 24/7 hosts. Pending items, active evolutions, curated
+	 * briefings, and briefings with unresolved speculative branches are preserved.
+	 */
+	pruneExecutiveData(cutoffMs: number): PruneExecutiveDataResult {
+		if (!Number.isFinite(cutoffMs) || cutoffMs <= 0) {
+			return {
+				briefings: 0,
+				feedbackEvents: 0,
+				innerThoughts: 0,
+				deferredApprovals: 0,
+				humanRequests: 0,
+				evolutionLedger: 0,
+				invalidatedMemories: 0,
+				total: 0,
+			};
+		}
+		const safeCutoff = Math.floor(cutoffMs);
+		const briefings = this.#sql.run(
+			`DELETE FROM bot_briefings
+			 WHERE created_at < ?
+			   AND (curated_followup IS NULL OR curated_followup = '')
+			   AND (speculative_branch IS NULL OR speculative_resolution IS NOT NULL)`,
+			safeCutoff,
+		).changes;
+		const feedbackEvents = this.#sql.run("DELETE FROM bot_feedback_events WHERE created_at < ?", safeCutoff).changes;
+		const innerThoughts = this.#sql.run(
+			`DELETE FROM bot_inner_thoughts
+			 WHERE (status != 'pending' AND created_at < ?)
+			    OR (expires_at IS NOT NULL AND expires_at < ?)`,
+			safeCutoff,
+			safeCutoff,
+		).changes;
+		const deferredApprovals = this.#sql.run(
+			`DELETE FROM bot_deferred_approvals
+			 WHERE status != 'pending' AND COALESCE(resolved_at, created_at) < ?`,
+			safeCutoff,
+		).changes;
+		const humanRequests = this.#sql.run(
+			`DELETE FROM bot_human_requests
+			 WHERE status != 'pending' AND COALESCE(resolved_at, created_at) < ?`,
+			safeCutoff,
+		).changes;
+		const evolutionLedger = this.#sql.run(
+			`DELETE FROM bot_evolution_ledger
+			 WHERE status != 'active' AND COALESCE(reviewed_at, created_at) < ?`,
+			safeCutoff,
+		).changes;
+		let invalidatedMemories = 0;
+		const hasMemoriesTable = this.#sql.get<{ ok: number }>(
+			"SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'bot_memories'",
+		);
+		if (hasMemoriesTable) {
+			const memCols = new Set(
+				this.#sql.all<{ name: string }>("PRAGMA table_info(bot_memories)").map(col => col.name),
+			);
+			if (memCols.has("invalidated_at")) {
+				invalidatedMemories = this.#sql.run(
+					`DELETE FROM bot_memories
+					 WHERE invalidated_at IS NOT NULL AND updated_at < ?`,
+					safeCutoff,
+				).changes;
+			}
+		}
+		const total =
+			briefings +
+			feedbackEvents +
+			innerThoughts +
+			deferredApprovals +
+			humanRequests +
+			evolutionLedger +
+			invalidatedMemories;
+		return {
+			briefings,
+			feedbackEvents,
+			innerThoughts,
+			deferredApprovals,
+			humanRequests,
+			evolutionLedger,
+			invalidatedMemories,
+			total,
+		};
+	}
 }
 
 /**
@@ -2152,6 +2389,11 @@ export class BotMemoryEngine {
 		return this.#executive;
 	}
 
+	/** Convenience proxy to `this.executive.pruneExecutiveData(cutoffMs)`. */
+	pruneExecutiveData(cutoffMs: number): PruneExecutiveDataResult {
+		return this.#executive.pruneExecutiveData(cutoffMs);
+	}
+
 	#initSchema(): void {
 		const existingCols = this.#sql.all<{ name: string }>("PRAGMA table_info(bot_memories)");
 		const hasLegacyTable = existingCols.length > 0 && !existingCols.some(col => col.name === "rowid_id");
@@ -2184,6 +2426,7 @@ export class BotMemoryEngine {
 						confidence REAL,
 						keywords_json TEXT,
 						links_json TEXT,
+						search_text TEXT,
 						created_at INTEGER NOT NULL,
 						updated_at INTEGER NOT NULL
 					);
@@ -2225,6 +2468,7 @@ export class BotMemoryEngine {
 					confidence REAL,
 					keywords_json TEXT,
 					links_json TEXT,
+					search_text TEXT,
 					created_at INTEGER NOT NULL,
 					updated_at INTEGER NOT NULL
 				);
@@ -2249,27 +2493,80 @@ export class BotMemoryEngine {
 				ON bot_memories(supersedes_id);
 		`);
 
+		// Upgrade legacy `content`-only FTS5 index to `search_text` (content + keywords + CJK bigrams).
+		const existingFtsMeta = this.#sql.get<{ sql: string }>(
+			"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bot_memories_fts'",
+		);
+		const needsFtsUpgrade = Boolean(existingFtsMeta && !existingFtsMeta.sql.includes("search_text"));
+		if (needsFtsUpgrade) {
+			this.#sql.exec(`
+				DROP TRIGGER IF EXISTS bot_memories_ai;
+				DROP TRIGGER IF EXISTS bot_memories_ad;
+				DROP TRIGGER IF EXISTS bot_memories_au;
+				DROP TABLE IF EXISTS bot_memories_fts;
+			`);
+		}
+
+		// Backfill search_text on any rows created before P4-09.
+		const missingSearchText = this.#sql.all<{ id: string; content: string; keywords_json: string | null }>(
+			"SELECT id, content, keywords_json FROM bot_memories WHERE search_text IS NULL",
+		);
+		if (missingSearchText.length > 0) {
+			this.#sql.exec("BEGIN IMMEDIATE");
+			try {
+				for (const row of missingSearchText) {
+					const searchText = buildMemorySearchText(row.content, parseJsonStringArray(row.keywords_json));
+					this.#sql.run("UPDATE bot_memories SET search_text = ? WHERE id = ?", searchText, row.id);
+				}
+				this.#sql.exec("COMMIT");
+			} catch (err) {
+				try {
+					this.#sql.exec("ROLLBACK");
+				} catch {
+					// already rolled back
+				}
+				throw err;
+			}
+		}
+
 		try {
 			this.#sql.exec(`
 				CREATE VIRTUAL TABLE IF NOT EXISTS bot_memories_fts USING fts5(
-					content,
+					search_text,
 					content='bot_memories',
 					content_rowid='rowid_id',
 					tokenize='unicode61 remove_diacritics 2'
 				);
 				CREATE TRIGGER IF NOT EXISTS bot_memories_ai AFTER INSERT ON bot_memories BEGIN
-					INSERT INTO bot_memories_fts(rowid, content) VALUES (new.rowid_id, new.content);
+					INSERT INTO bot_memories_fts(rowid, search_text)
+					VALUES (new.rowid_id, COALESCE(new.search_text, new.content));
 				END;
 				CREATE TRIGGER IF NOT EXISTS bot_memories_ad AFTER DELETE ON bot_memories BEGIN
-					INSERT INTO bot_memories_fts(bot_memories_fts, rowid, content) VALUES ('delete', old.rowid_id, old.content);
+					INSERT INTO bot_memories_fts(bot_memories_fts, rowid, search_text)
+					VALUES ('delete', old.rowid_id, COALESCE(old.search_text, old.content));
 				END;
-				CREATE TRIGGER IF NOT EXISTS bot_memories_au AFTER UPDATE OF content ON bot_memories BEGIN
-					INSERT INTO bot_memories_fts(bot_memories_fts, rowid, content) VALUES ('delete', old.rowid_id, old.content);
-					INSERT INTO bot_memories_fts(rowid, content) VALUES (new.rowid_id, new.content);
+				CREATE TRIGGER IF NOT EXISTS bot_memories_au AFTER UPDATE OF content, keywords_json, search_text ON bot_memories BEGIN
+					INSERT INTO bot_memories_fts(bot_memories_fts, rowid, search_text)
+					VALUES ('delete', old.rowid_id, COALESCE(old.search_text, old.content));
+					INSERT INTO bot_memories_fts(rowid, search_text)
+					VALUES (new.rowid_id, COALESCE(new.search_text, new.content));
 				END;
 			`);
-			if (hasLegacyTable) {
+			if (hasLegacyTable || needsFtsUpgrade || missingSearchText.length > 0) {
 				this.#sql.exec("INSERT INTO bot_memories_fts(bot_memories_fts) VALUES('rebuild');");
+			} else {
+				// Guard against mid-migration crashes where bot_memories has rows but bot_memories_fts
+				// was never populated (external-content FTS5 stores real indexed count in *_docsize).
+				const memCountRow = this.#sql.get<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM bot_memories");
+				const memCount = memCountRow?.cnt ?? 0;
+				if (memCount > 0) {
+					const ftsCountRow = this.#sql.get<{ cnt: number }>(
+						"SELECT COUNT(*) AS cnt FROM bot_memories_fts_docsize",
+					);
+					if ((ftsCountRow?.cnt ?? 0) !== memCount) {
+						this.#sql.exec("INSERT INTO bot_memories_fts(bot_memories_fts) VALUES('rebuild');");
+					}
+				}
 			}
 			this.#ftsAvailable = true;
 		} catch {
@@ -2318,6 +2615,7 @@ export class BotMemoryEngine {
 					48,
 				);
 				const mergedLinks = sanitizeIdArray([...parseJsonStringArray(duplicate.links_json), ...links], 64);
+				const mergedSearchText = buildMemorySearchText(content, mergedKeywords);
 				this.#sql.run(
 					`UPDATE bot_memories SET
 						content = ?, kind = ?, pinned = ?,
@@ -2327,6 +2625,7 @@ export class BotMemoryEngine {
 						confidence = COALESCE(?, confidence),
 						keywords_json = ?,
 						links_json = ?,
+						search_text = ?,
 						updated_at = ?
 					WHERE id = ?`,
 					content,
@@ -2338,6 +2637,7 @@ export class BotMemoryEngine {
 					confidence,
 					mergedKeywords.length > 0 ? JSON.stringify(mergedKeywords) : null,
 					mergedLinks.length > 0 ? JSON.stringify(mergedLinks) : null,
+					mergedSearchText,
 					now,
 					duplicate.id,
 				);
@@ -2358,12 +2658,13 @@ export class BotMemoryEngine {
 			}
 
 			const id = randomUUID();
+			const searchText = buildMemorySearchText(content, keywords);
 			this.#sql.run(
 				`INSERT INTO bot_memories(
 					id, scope, scope_id, content, kind, pinned, author, source_run_id,
 					valid_from, invalidated_at, supersedes_id, source_kind, source_ref,
-					trust_level, confidence, keywords_json, links_json, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					trust_level, confidence, keywords_json, links_json, search_text, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				id,
 				scope,
 				scopeId,
@@ -2381,6 +2682,7 @@ export class BotMemoryEngine {
 				confidence,
 				keywords.length > 0 ? JSON.stringify(keywords) : null,
 				links.length > 0 ? JSON.stringify(links) : null,
+				searchText,
 				now,
 				now,
 			);
@@ -2467,12 +2769,13 @@ export class BotMemoryEngine {
 			this.#sql.run("UPDATE bot_memories SET invalidated_at = ?, updated_at = ? WHERE id = ?", nowIso, now, oldId);
 
 			const newId = randomUUID();
+			const searchText = buildMemorySearchText(content, keywords);
 			this.#sql.run(
 				`INSERT INTO bot_memories(
 					id, scope, scope_id, content, kind, pinned, author, source_run_id,
 					valid_from, invalidated_at, supersedes_id, source_kind, source_ref,
-					trust_level, confidence, keywords_json, links_json, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					trust_level, confidence, keywords_json, links_json, search_text, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				newId,
 				scope,
 				scopeId,
@@ -2490,6 +2793,7 @@ export class BotMemoryEngine {
 				confidence,
 				keywords.length > 0 ? JSON.stringify(keywords) : null,
 				links.length > 0 ? JSON.stringify(links) : null,
+				searchText,
 				now,
 				now,
 			);
@@ -2583,6 +2887,7 @@ export class BotMemoryEngine {
 		const keywords =
 			patch.keywords !== undefined ? sanitizeStringArray(patch.keywords, 24, 48) : (current.keywords ?? []);
 		const links = patch.links !== undefined ? sanitizeIdArray(patch.links, 64) : (current.links ?? []);
+		const searchText = buildMemorySearchText(content, keywords);
 
 		this.#sql.run(
 			`UPDATE bot_memories SET
@@ -2590,7 +2895,7 @@ export class BotMemoryEngine {
 				valid_from = ?, invalidated_at = ?, supersedes_id = ?,
 				source_kind = ?, source_ref = ?, trust_level = ?,
 				confidence = ?, keywords_json = ?, links_json = ?,
-				updated_at = ?
+				search_text = ?, updated_at = ?
 			WHERE id = ?`,
 			content,
 			kind,
@@ -2604,6 +2909,7 @@ export class BotMemoryEngine {
 			confidence,
 			keywords.length > 0 ? JSON.stringify(keywords) : null,
 			links.length > 0 ? JSON.stringify(links) : null,
+			searchText,
 			now,
 			id,
 		);
@@ -2625,64 +2931,126 @@ export class BotMemoryEngine {
 		return res.changes;
 	}
 
-	list(filter?: {
-		scope?: BotMemoryScope;
-		scopeId?: string;
-		query?: string;
-		limit?: number;
-		includeInvalidated?: boolean;
-	}): BotMemoryItem[] {
+	#searchWithPredicate(
+		predicateSql: string,
+		predicateParams: readonly unknown[],
+		query: string,
+		limit: number,
+		now: number,
+		includeInvalidated: boolean,
+	): BotMemoryItem[] {
+		const safeLimit = clampLimit(limit, 12, 1, 500);
+		const validClause = includeInvalidated ? "1=1" : "m.invalidated_at IS NULL";
+		const trimmed = query.trim();
+		if (!trimmed) {
+			const rows = this.#sql.all<MemoryRow>(
+				`SELECT m.* FROM bot_memories m WHERE (${predicateSql}) AND ${validClause} ORDER BY m.pinned DESC, m.updated_at DESC LIMIT ?`,
+				...predicateParams,
+				safeLimit,
+			);
+			return rows.map(rowToItem);
+		}
+
+		const scored = new Map<string, { item: BotMemoryItem; score: number }>();
+
+		if (this.#ftsAvailable) {
+			const ftsExpr = buildFtsQuery(trimmed);
+			if (ftsExpr) {
+				try {
+					const rows = this.#sql.all<MemoryRow>(
+						`SELECT m.*, bm25(bot_memories_fts) AS rank
+						FROM bot_memories_fts f
+						JOIN bot_memories m ON m.rowid_id = f.rowid
+						WHERE bot_memories_fts MATCH ? AND (${predicateSql}) AND ${validClause}
+						ORDER BY rank ASC
+						LIMIT ?`,
+						ftsExpr,
+						...predicateParams,
+						safeLimit * 3,
+					);
+					for (const row of rows) {
+						const item = rowToItem(row);
+						scored.set(item.id, { item, score: scoreMemoryCandidate(item, row.rank, now) });
+					}
+				} catch {
+					// Fall through to LIKE fallback on malformed FTS syntax.
+				}
+			}
+		}
+
+		// CJK substring fallback, punctuation-split keyword match, & low-recall supplement.
+		if (scored.size < safeLimit || CJK_RE.test(trimmed)) {
+			const likeTerms = extractLikeFallbackTerms(trimmed);
+			const likeClause = likeTerms
+				.map(() => "(m.content LIKE ? ESCAPE '\\' OR COALESCE(m.keywords_json, '') LIKE ? ESCAPE '\\')")
+				.join(" OR ");
+			const likeParams = likeTerms.flatMap(t => {
+				const pattern = `%${escapeLikePattern(t)}%`;
+				return [pattern, pattern];
+			});
+			const fallbackRows = this.#sql.all<MemoryRow>(
+				`SELECT m.* FROM bot_memories m
+				WHERE (${predicateSql}) AND ${validClause} AND (${likeClause})
+				ORDER BY m.pinned DESC, m.updated_at DESC
+				LIMIT ?`,
+				...predicateParams,
+				...likeParams,
+				safeLimit * 2,
+			);
+			const lowerTerms = likeTerms.map(t => t.toLowerCase());
+			for (const row of fallbackRows) {
+				if (scored.has(row.id)) continue;
+				const item = rowToItem(row);
+				const haystack = `${row.content} ${row.keywords_json ?? ""}`.toLowerCase();
+				let hits = 0;
+				for (const term of lowerTerms) {
+					if (haystack.includes(term)) hits += 1;
+				}
+				const ratio = hits / Math.max(1, lowerTerms.length);
+				const fallbackRank = -(0.8 + 1.4 * ratio);
+				scored.set(item.id, { item, score: scoreMemoryCandidate(item, fallbackRank, now) });
+			}
+		}
+
+		return [...scored.values()]
+			.sort((a, b) => b.score - a.score || b.item.updatedAt - a.item.updatedAt)
+			.slice(0, safeLimit)
+			.map(entry => entry.item);
+	}
+
+	list(filter?: BotMemoryFilter): BotMemoryItem[] {
 		const limit = clampLimit(filter?.limit, 100, 1, 500);
-		const query = filter?.query?.trim();
+		const query = filter?.query?.trim() ?? "";
 		const includeInvalidated = filter?.includeInvalidated === true;
-		const validClause = includeInvalidated ? "1=1" : "invalidated_at IS NULL";
 		const hasExplicitScopeId = typeof filter?.scopeId === "string" && filter.scopeId.trim().length > 0;
+		const conditions: string[] = [];
+		const params: unknown[] = [];
+
 		if (filter?.scope) {
 			const normScope = normalizeScope(filter.scope);
+			conditions.push("m.scope = ?");
+			params.push(normScope);
 			const filterByScopeId = normScope === "user" || normScope === "team" || hasExplicitScopeId;
 			if (filterByScopeId) {
 				const normId = normalizeScopeId(normScope, filter.scopeId ?? "global");
-				if (query) {
-					return this.search([{ scope: normScope, scopeId: normId }], query, limit, Date.now(), {
-						includeInvalidated,
-					});
-				}
-				const rows = this.#sql.all<MemoryRow>(
-					`SELECT * FROM bot_memories WHERE scope = ? AND scope_id = ? AND ${validClause} ORDER BY pinned DESC, updated_at DESC LIMIT ?`,
-					normScope,
-					normId,
-					limit,
-				);
-				return rows.map(rowToItem);
+				conditions.push("m.scope_id = ?");
+				params.push(normId);
 			}
-			if (query) {
-				const like = `%${escapeLikePattern(query)}%`;
-				const rows = this.#sql.all<MemoryRow>(
-					`SELECT * FROM bot_memories WHERE scope = ? AND ${validClause} AND content LIKE ? ESCAPE '\\' ORDER BY pinned DESC, updated_at DESC LIMIT ?`,
-					normScope,
-					like,
-					limit,
-				);
-				return rows.map(rowToItem);
-			}
-			const rows = this.#sql.all<MemoryRow>(
-				`SELECT * FROM bot_memories WHERE scope = ? AND ${validClause} ORDER BY pinned DESC, updated_at DESC LIMIT ?`,
-				normScope,
-				limit,
-			);
-			return rows.map(rowToItem);
 		}
+
+		if (filter?.kind && VALID_KINDS.has(filter.kind)) {
+			conditions.push("m.kind = ?");
+			params.push(filter.kind);
+		}
+
+		const predicateSql = conditions.length > 0 ? conditions.join(" AND ") : "1=1";
 		if (query) {
-			const like = `%${escapeLikePattern(query)}%`;
-			const rows = this.#sql.all<MemoryRow>(
-				`SELECT * FROM bot_memories WHERE ${validClause} AND content LIKE ? ESCAPE '\\' ORDER BY pinned DESC, updated_at DESC LIMIT ?`,
-				like,
-				limit,
-			);
-			return rows.map(rowToItem);
+			return this.#searchWithPredicate(predicateSql, params, query, limit, Date.now(), includeInvalidated);
 		}
+		const validClause = includeInvalidated ? "1=1" : "m.invalidated_at IS NULL";
 		const rows = this.#sql.all<MemoryRow>(
-			`SELECT * FROM bot_memories WHERE ${validClause} ORDER BY pinned DESC, updated_at DESC LIMIT ?`,
+			`SELECT m.* FROM bot_memories m WHERE (${predicateSql}) AND ${validClause} ORDER BY m.pinned DESC, m.updated_at DESC LIMIT ?`,
+			...params,
 			limit,
 		);
 		return rows.map(rowToItem);
@@ -2703,80 +3071,92 @@ export class BotMemoryEngine {
 		const safeLimit = clampLimit(limit, 12, 1, 100);
 		const whereClause = cleanScopes.map(() => "(m.scope = ? AND m.scope_id = ?)").join(" OR ");
 		const scopeParams = cleanScopes.flatMap(ref => [ref.scope, ref.scopeId]);
-		const validClause = options?.includeInvalidated === true ? "1=1" : "m.invalidated_at IS NULL";
+		return this.#searchWithPredicate(
+			whereClause,
+			scopeParams,
+			query,
+			safeLimit,
+			now,
+			options?.includeInvalidated === true,
+		);
+	}
 
-		const trimmed = query.trim();
-		if (!trimmed) {
-			const rows = this.#sql.all<MemoryRow>(
-				`SELECT m.* FROM bot_memories m WHERE (${whereClause}) AND ${validClause} ORDER BY m.pinned DESC, m.updated_at DESC LIMIT ?`,
-				...scopeParams,
-				safeLimit,
-			);
-			return rows.map(rowToItem);
-		}
+	/**
+	 * Finds active memories in the same scope that strongly overlap with a new candidate
+	 * memory (and optionally signal a polarity/supersession shift) so callers like
+	 * `bot_remember` can surface `possibleConflicts` and prompt `supersedes_id` usage.
+	 */
+	findConflictCandidates(
+		scope: BotMemoryScope,
+		scopeId: string,
+		content: string,
+		options?: { keywords?: readonly string[]; excludeId?: string; limit?: number; now?: number },
+	): BotMemoryConflictCandidate[] {
+		const normScope = normalizeScope(scope);
+		const normScopeId = normalizeScopeId(normScope, scopeId);
+		const cleanContent = sanitizeMemoryContent(content);
+		if (!cleanContent) return [];
+		const cleanKeywords = sanitizeStringArray(options?.keywords, 24, 48);
+		const incomingTerms = extractConflictTerms(cleanContent, cleanKeywords);
+		if (incomingTerms.size === 0) return [];
 
-		const scored = new Map<string, { item: BotMemoryItem; score: number }>();
+		const safeLimit = clampLimit(options?.limit, 5, 1, 20);
+		const now = options?.now ?? Date.now();
+		const queryText = cleanKeywords.length > 0 ? `${cleanContent} ${cleanKeywords.join(" ")}` : cleanContent;
+		const pool = this.search(
+			[{ scope: normScope, scopeId: normScopeId }],
+			queryText,
+			Math.max(safeLimit * 3, 12),
+			now,
+			{
+				includeInvalidated: false,
+			},
+		);
 
-		if (this.#ftsAvailable) {
-			const ftsExpr = buildFtsQuery(trimmed);
-			if (ftsExpr) {
-				try {
-					const rows = this.#sql.all<MemoryRow>(
-						`SELECT m.*, bm25(bot_memories_fts) AS rank
-						FROM bot_memories_fts f
-						JOIN bot_memories m ON m.rowid_id = f.rowid
-						WHERE bot_memories_fts MATCH ? AND (${whereClause}) AND ${validClause}
-						ORDER BY rank ASC
-						LIMIT ?`,
-						ftsExpr,
-						...scopeParams,
-						safeLimit * 3,
-					);
-					for (const row of rows) {
-						const item = rowToItem(row);
-						scored.set(item.id, { item, score: scoreMemoryCandidate(item, row.rank, now) });
-					}
-				} catch {
-					// Fall through to LIKE fallback on malformed FTS syntax.
-				}
+		const incomingDedup = normalizedDedupKey(cleanContent);
+		const incomingHasNeg = NEGATION_OR_REPLACEMENT_RE.test(cleanContent);
+		const candidates: BotMemoryConflictCandidate[] = [];
+
+		for (const item of pool) {
+			if (options?.excludeId && item.id === options.excludeId) continue;
+			if (normalizedDedupKey(item.content) === incomingDedup) continue;
+
+			const candidateTerms = extractConflictTerms(item.content, item.keywords);
+			if (candidateTerms.size === 0) continue;
+
+			const matchedTerms: string[] = [];
+			for (const term of incomingTerms) {
+				if (candidateTerms.has(term)) matchedTerms.push(term);
 			}
-		}
+			if (matchedTerms.length === 0) continue;
 
-		// CJK substring fallback, keyword match, & low-recall supplement.
-		if (scored.size < safeLimit || CJK_RE.test(trimmed)) {
-			const terms = trimmed
-				.split(/\s+/)
-				.map(t => t.trim())
-				.filter(t => t.length >= 2)
-				.slice(0, 6);
-			const likeTerms = terms.length > 0 ? terms : [trimmed];
-			const likeClause = likeTerms
-				.map(() => "(m.content LIKE ? ESCAPE '\\' OR COALESCE(m.keywords_json, '') LIKE ? ESCAPE '\\')")
-				.join(" OR ");
-			const likeParams = likeTerms.flatMap(t => {
-				const pattern = `%${escapeLikePattern(t)}%`;
-				return [pattern, pattern];
+			const denom = Math.max(1, Math.min(incomingTerms.size, candidateTerms.size));
+			const overlapScore = Math.round((matchedTerms.length / denom) * 1_000) / 1_000;
+			const candidateHasNeg = NEGATION_OR_REPLACEMENT_RE.test(item.content);
+			const hasPolarityShift = incomingHasNeg || incomingHasNeg !== candidateHasNeg;
+
+			const qualifies =
+				(matchedTerms.length >= 2 && overlapScore >= 0.25) ||
+				(matchedTerms.length >= 1 && overlapScore >= 0.45 && hasPolarityShift);
+			if (!qualifies) continue;
+
+			candidates.push({
+				item,
+				overlapScore,
+				matchedTerms: matchedTerms.slice(0, 12),
+				hasPolarityShift,
 			});
-			const fallbackRows = this.#sql.all<MemoryRow>(
-				`SELECT m.* FROM bot_memories m
-				WHERE (${whereClause}) AND ${validClause} AND (${likeClause})
-				ORDER BY m.pinned DESC, m.updated_at DESC
-				LIMIT ?`,
-				...scopeParams,
-				...likeParams,
-				safeLimit * 2,
-			);
-			for (const row of fallbackRows) {
-				if (scored.has(row.id)) continue;
-				const item = rowToItem(row);
-				scored.set(item.id, { item, score: scoreMemoryCandidate(item, -1.5, now) });
-			}
 		}
 
-		return [...scored.values()]
-			.sort((a, b) => b.score - a.score || b.item.updatedAt - a.item.updatedAt)
-			.slice(0, safeLimit)
-			.map(entry => entry.item);
+		return candidates
+			.sort(
+				(a, b) =>
+					Number(b.hasPolarityShift) - Number(a.hasPolarityShift) ||
+					b.overlapScore - a.overlapScore ||
+					b.matchedTerms.length - a.matchedTerms.length ||
+					b.item.updatedAt - a.item.updatedAt,
+			)
+			.slice(0, safeLimit);
 	}
 
 	/**
@@ -2845,14 +3225,14 @@ export class BotMemoryEngine {
 		const whereClause = cleanScopes.map(() => "(scope = ? AND scope_id = ?)").join(" OR ");
 		const scopeParams = cleanScopes.flatMap(ref => [ref.scope, ref.scopeId]);
 		const pinnedRows = this.#sql.all<MemoryRow>(
-			`SELECT * FROM bot_memories WHERE pinned = 1 AND invalidated_at IS NULL AND (${whereClause}) ORDER BY updated_at DESC LIMIT 60`,
+			`SELECT * FROM bot_memories WHERE pinned = 1 AND invalidated_at IS NULL AND COALESCE(trust_level, 'trusted_user') != 'untrusted_external' AND (${whereClause}) ORDER BY scope ASC, created_at ASC, id ASC LIMIT 60`,
 			...scopeParams,
 		);
 		const rows =
 			pinnedRows.length > 0
 				? pinnedRows
 				: this.#sql.all<MemoryRow>(
-						`SELECT * FROM bot_memories WHERE invalidated_at IS NULL AND (${whereClause}) ORDER BY updated_at DESC LIMIT 12`,
+						`SELECT * FROM bot_memories WHERE invalidated_at IS NULL AND COALESCE(trust_level, 'trusted_user') != 'untrusted_external' AND (${whereClause}) ORDER BY scope ASC, created_at ASC, id ASC LIMIT 12`,
 						...scopeParams,
 					);
 		const lines: string[] = [];
@@ -2999,12 +3379,13 @@ export class BotMemoryEngine {
 				const incomingLinks = sanitizeIdArray(incoming.links, 64);
 
 				if (!existing) {
+					const syncSearchText = buildMemorySearchText(content, incomingKeywords);
 					this.#sql.run(
 						`INSERT INTO bot_memories(
 							id, scope, scope_id, content, kind, pinned, author, source_run_id,
 							valid_from, invalidated_at, supersedes_id, source_kind, source_ref,
-							trust_level, confidence, keywords_json, links_json, created_at, updated_at
-						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+							trust_level, confidence, keywords_json, links_json, search_text, created_at, updated_at
+						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 						incoming.id,
 						scope,
 						scopeId,
@@ -3022,6 +3403,7 @@ export class BotMemoryEngine {
 						incoming.confidence !== undefined ? clampUnit(incoming.confidence, 1) : null,
 						incomingKeywords.length > 0 ? JSON.stringify(incomingKeywords) : null,
 						incomingLinks.length > 0 ? JSON.stringify(incomingLinks) : null,
+						syncSearchText,
 						incoming.createdAt,
 						incoming.updatedAt,
 					);
@@ -3045,11 +3427,12 @@ export class BotMemoryEngine {
 					48,
 				);
 				const mergedLinks = sanitizeIdArray([...parseJsonStringArray(existing.links_json), ...incomingLinks], 64);
+				const mergedSearchText = buildMemorySearchText(content, mergedKeywords);
 				this.#sql.run(
 					`UPDATE bot_memories SET
 						scope = ?, scope_id = ?, content = ?, kind = ?, pinned = ?, author = ?, source_run_id = ?,
 						valid_from = ?, invalidated_at = ?, supersedes_id = ?, source_kind = ?, source_ref = ?,
-						trust_level = ?, confidence = ?, keywords_json = ?, links_json = ?, updated_at = ?
+						trust_level = ?, confidence = ?, keywords_json = ?, links_json = ?, search_text = ?, updated_at = ?
 					WHERE id = ?`,
 					scope,
 					scopeId,
@@ -3071,6 +3454,7 @@ export class BotMemoryEngine {
 					incoming.confidence !== undefined ? clampUnit(incoming.confidence, 1) : (existing.confidence ?? null),
 					mergedKeywords.length > 0 ? JSON.stringify(mergedKeywords) : null,
 					mergedLinks.length > 0 ? JSON.stringify(mergedLinks) : null,
+					mergedSearchText,
 					incoming.updatedAt,
 					incoming.id,
 				);

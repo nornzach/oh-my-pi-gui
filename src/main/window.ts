@@ -16,6 +16,7 @@ import {
 	screen,
 	shell,
 } from "electron";
+import type { BotOpenTarget } from "../shared/bot-protocol";
 import {
 	type CaptionColors,
 	type DeepLinkPayload,
@@ -31,7 +32,12 @@ import {
 	quitRisk,
 	requestQuit,
 } from "./app-quit";
-import { isWindowShown, shouldHideWindowOnClose, shouldPersistWindowBounds } from "./close-to-tray";
+import {
+	isWindowShown,
+	shouldHideWindowOnClose,
+	shouldPersistWindowBounds,
+	shouldQuitWhenAllWindowsClosed,
+} from "./close-to-tray";
 import { relaunchArguments } from "./deep-link";
 import { editableContextMenuTemplate } from "./editable-context-menu";
 import { setWindowFileDrafts } from "./file-draft-guard";
@@ -94,6 +100,10 @@ export interface WindowRecord {
 	pendingSessionPath?: string;
 	/** Links the renderer has yet to pull: the one that started the app comes before the renderer listens. */
 	deepLinks: DeepLinkPayload[];
+	/** Queued Bot/Group navigation target awaiting cold-start renderer mount (W2-15). */
+	pendingBotOpenTarget?: BotOpenTarget;
+	/** True after this window's renderer mounts and consumes pending Bot open targets via IPC. */
+	botTargetListenerReady?: boolean;
 }
 
 /**
@@ -121,6 +131,7 @@ export class WindowManager {
 	#launchResourceIdentity = this.#readResourceIdentity();
 	#resourceRestartScheduled = false;
 	#windowClosedListeners = new Set<(record: WindowRecord) => void>();
+	#fallbackPendingBotOpenTarget: BotOpenTarget | null = null;
 	/**
 	 * Subscribe to window teardown (tray aggregates, tab-layout persistence).
 	 * A listener set rather than one slot because more than one consumer needs
@@ -253,9 +264,13 @@ export class WindowManager {
 		// Keep the privileged preload attached only to the desktop shell. Links
 		// and dropped documents must not replace it with arbitrary page content.
 		win.webContents.on("will-navigate", event => event.preventDefault());
+		win.webContents.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
+			if (isMainFrame && !isInPlace) record.botTargetListenerReady = false;
+		});
 
 		// Persist state on close, or hide to the system tray on non-macOS when configured (#111).
 		win.on("close", event => {
+			const otherLiveWindowCount = this.getAllWindows().filter(other => other !== win).length;
 			if (
 				shouldHideWindowOnClose({
 					platform: process.platform,
@@ -270,7 +285,17 @@ export class WindowManager {
 				win.hide();
 				return;
 			}
-			if (!isQuitting() && (!confirmDiscardFileDrafts(win) || !confirmCloseWindowWithRunningWork(win))) {
+			const willQuitAppOnClose =
+				otherLiveWindowCount === 0 &&
+				shouldQuitWhenAllWindowsClosed({
+					platform: process.platform,
+					closeToTray: this.#shouldCloseToTray(),
+					quitting: isQuitting(),
+				});
+			if (
+				!isQuitting() &&
+				(!confirmDiscardFileDrafts(win) || !confirmCloseWindowWithRunningWork(win, { willQuitAppOnClose }))
+			) {
 				event.preventDefault();
 				return;
 			}
@@ -371,6 +396,7 @@ export class WindowManager {
 		});
 
 		win.webContents.on("render-process-gone", (_event, details) => {
+			record.botTargetListenerReady = false;
 			const now = Date.now();
 			const isCrash = isRendererProcessCrash(details);
 			const shouldReload = shouldReloadRenderer(details.reason, lastRendererRecoveryAt, now, details.exitCode);
@@ -583,6 +609,82 @@ export class WindowManager {
 	/** Read-and-clear the links waiting for `win`. */
 	consumeDeepLinks(win: BrowserWindow): DeepLinkPayload[] {
 		return this.#records.get(win.webContents.id)?.deepLinks.splice(0) ?? [];
+	}
+
+	/**
+	 * Queue or push a Bot/Group navigation target (`BOT_OPEN_TARGET`) to `win`.
+	 * Cold-started, still-loading, or not-yet-mounted windows buffer the target
+	 * for one-shot pull via `consumePendingBotOpenTarget()` so notification clicks
+	 * and Screen Ask handoffs are never dropped before React mounts (W2-15).
+	 */
+	openBotTarget(win: BrowserWindow, target: BotOpenTarget, options?: { freshlySpawned?: boolean }): void {
+		if (win.isDestroyed() || win.webContents.isDestroyed()) return;
+		const record = this.#records.get(win.webContents.id);
+		if (record) {
+			if (record.botTargetListenerReady && !options?.freshlySpawned && !win.webContents.isLoading()) {
+				record.pendingBotOpenTarget = undefined;
+				win.webContents.send(IPC_EVENTS.BOT_OPEN_TARGET, target);
+				return;
+			}
+			record.pendingBotOpenTarget = target;
+			return;
+		}
+		if (!options?.freshlySpawned && !win.webContents.isLoading()) {
+			win.webContents.send(IPC_EVENTS.BOT_OPEN_TARGET, target);
+			return;
+		}
+		this.#fallbackPendingBotOpenTarget = target;
+	}
+
+	/**
+	 * Explicitly queue a pending `BotOpenTarget` for the next renderer mount (used
+	 * by `SYSTEM_NOTIFY` cold-start clicks in `ipc.ts` via `IpcDeps.queuePendingBotOpenTarget`).
+	 */
+	queuePendingBotOpenTarget(target: BotOpenTarget, win?: BrowserWindow | null): void {
+		const targetWin = win && !win.isDestroyed() ? win : this.getTargetWindow();
+		const record = targetWin && !targetWin.isDestroyed() ? this.#records.get(targetWin.webContents.id) : undefined;
+		if (record) {
+			record.pendingBotOpenTarget = target;
+			return;
+		}
+		this.#fallbackPendingBotOpenTarget = target;
+	}
+
+	/**
+	 * Read-and-clear any queued cold-start `BotOpenTarget` (one-shot) and mark
+	 * live mounted window(s) ready to receive live `BOT_OPEN_TARGET` push events.
+	 */
+	consumePendingBotOpenTarget(win?: BrowserWindow | null): BotOpenTarget | null {
+		let pending: BotOpenTarget | null = null;
+		if (win && !win.isDestroyed()) {
+			const record = this.#records.get(win.webContents.id);
+			if (record) {
+				record.botTargetListenerReady = true;
+				if (record.pendingBotOpenTarget) {
+					pending = record.pendingBotOpenTarget;
+					record.pendingBotOpenTarget = undefined;
+				}
+			}
+		} else {
+			for (const record of this.#records.values()) {
+				if (record.win.isDestroyed() || record.win.webContents.isDestroyed()) continue;
+				if (!record.win.webContents.isLoading()) {
+					record.botTargetListenerReady = true;
+				}
+				if (!pending && record.pendingBotOpenTarget) {
+					record.botTargetListenerReady = true;
+					pending = record.pendingBotOpenTarget;
+					record.pendingBotOpenTarget = undefined;
+				}
+			}
+		}
+		if (pending) return pending;
+		if (this.#fallbackPendingBotOpenTarget) {
+			const fallback = this.#fallbackPendingBotOpenTarget;
+			this.#fallbackPendingBotOpenTarget = null;
+			return fallback;
+		}
+		return null;
 	}
 
 	getMainWindow(): BrowserWindow | null {

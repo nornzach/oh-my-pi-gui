@@ -459,10 +459,16 @@ describe("group-war-room (Plan 28)", () => {
 		expect(workerNames.has("post_to_group")).toBe(true);
 		const workerPostProps = (
 			workerTools.find(t => t.name === "post_to_group")!.parameters as {
-				properties: { trigger?: { enum?: string[] } };
+				properties: {
+					trigger?: { enum?: string[] };
+					intent?: { enum?: string[] };
+					wait?: { type?: string };
+				};
 			}
 		).properties;
-		expect(workerPostProps.trigger?.enum).toEqual(["none"]);
+		expect(workerPostProps.trigger?.enum).toEqual(["none", "mentions", "members", "all"]);
+		expect(workerPostProps.intent?.enum).toEqual(["visible", "request"]);
+		expect(workerPostProps.wait?.type).toBe("boolean");
 
 		const quarantinedWorkerNames = new Set(filterToolsForTrustZone(workerTools, "quarantined").map(t => t.name));
 		expect(quarantinedWorkerNames.has("read_group")).toBe(true);

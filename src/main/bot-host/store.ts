@@ -11,6 +11,7 @@ import {
 import {
 	type ApplySyncDeltaResult,
 	type BotActivityWatermark,
+	type BotMemoryConflictCandidate,
 	BotMemoryEngine,
 	type BotMemoryScopeRef,
 	type BotMemorySearchWithLinksResult,
@@ -68,6 +69,8 @@ import {
 	type BotEvolutionEntry,
 	type BotEvolutionStatus,
 	type BotExecutiveSettings,
+	type BotExternalVaultProviderConfig,
+	type BotExternalVaultProviderId,
 	type BotFeedbackEvent,
 	type BotHumanRequest,
 	type BotHumanRequestStatus,
@@ -75,7 +78,9 @@ import {
 	type BotInnerThoughtStatus,
 	type BotLogEntry,
 	type BotMcpGrantAction,
+	type BotMcpGrantCallLog,
 	type BotMcpGrantPublic,
+	type BotMemoryFilter,
 	type BotMemoryItem,
 	type BotMemoryScope,
 	type BotMemorySyncDelta,
@@ -97,6 +102,8 @@ import {
 	type CreateBotWebhookInput,
 	defaultExecutiveSettings,
 	type MessagingChannelConfig,
+	type MessagingChannelMode,
+	type UpdateBotMcpGrantInput,
 	type UpdateBotMemoryInput,
 	type UpdateBotWebhookInput,
 } from "../../shared/bot-protocol";
@@ -107,9 +114,15 @@ import {
 	type CompanionNodeCapability,
 	isCompanionNodeCapability,
 } from "../../shared/companion-bridge-protocol";
-import { nextFireAfter } from "../../shared/schedule";
+import { isValidTimeZone, nextFireAfter } from "../../shared/schedule";
 import type { TaskSchedule } from "../../shared/scheduler-types";
-import type { ChannelConfig, ChannelManagerPersistedState } from "./channels/types";
+import type {
+	ChannelConfig,
+	ChannelManagerPersistedState,
+	DiscordChannelConfig,
+	FeishuChannelConfig,
+	SlackChannelConfig,
+} from "./channels/types";
 import type {
 	BotActMode,
 	BotApproval,
@@ -152,6 +165,7 @@ interface BotRow {
 	instructions: string;
 	model: string;
 	fallback_models_json?: string | null;
+	thinking_level?: string | null;
 	engine: BotProfile["engine"];
 	status: BotProfile["status"];
 	section: string | null;
@@ -549,7 +563,6 @@ export function createDefaultExecutiveSettings(): BotExecutiveSettings {
 }
 
 export interface ExecutiveChannelSecretUpdate extends MessagingChannelConfig {
-	botToken?: string;
 	allowedChatIds?: string[];
 	signingSecret?: string;
 	headers?: Record<string, string>;
@@ -781,8 +794,11 @@ interface LightweightPreviewRow {
 	sender_kind?: BotGroupMessage["senderKind"];
 	source?: BotMessage["source"] | null;
 	content: string;
-	view_card_json: string | null;
-	attachments_json: string | null;
+	has_view_card: number;
+	view_card_title: string | null;
+	view_card_kind: string | null;
+	attachment_count: number;
+	first_attachment_name: string | null;
 	created_at: number;
 }
 
@@ -796,16 +812,24 @@ function resolveLatestSummaryFromLightRows(rows: LightweightPreviewRow[]): {
 		if (quickPreview !== null) {
 			return { lastMessageAt: row.created_at, lastPreview: quickPreview };
 		}
-		const viewCard = row.view_card_json
-			? (() => {
-					try {
-						return JSON.parse(row.view_card_json) as BotMessage["viewCard"];
-					} catch {
-						return null;
-					}
-				})()
-			: null;
-		const attachments = parseAttachmentsJson(row.attachments_json);
+		const viewCard: BotMessage["viewCard"] =
+			row.has_view_card === 1
+				? ({
+						kind: (row.view_card_kind ?? "card") as NonNullable<BotMessage["viewCard"]>["kind"],
+						title: row.view_card_title ?? "",
+					} as BotMessage["viewCard"])
+				: null;
+		const attCount = Math.max(0, Math.min(999, Math.trunc(Number(row.attachment_count) || 0)));
+		const attachments: BotAttachment[] | undefined =
+			attCount > 0
+				? Array.from({ length: attCount }, (_, idx) => ({
+						id: String(idx),
+						kind: "file" as const,
+						name: idx === 0 ? row.first_attachment_name || "attachment" : "",
+						mimeType: "",
+						size: 0,
+					}))
+				: undefined;
 		const fullInput = {
 			role: row.role,
 			senderKind: row.sender_kind,
@@ -866,6 +890,7 @@ const botFromRow = (row: BotRow): BotProfile => {
 		instructions: row.instructions,
 		model: row.model,
 		...(fallbackModels ? { fallbackModels } : {}),
+		...(row.thinking_level ? { thinkingLevel: row.thinking_level } : {}),
 		engine: row.engine,
 		status: row.status,
 		section: row.section ?? null,
@@ -1266,6 +1291,34 @@ interface McpIdempotencyRow {
 	created_at: number;
 }
 
+interface McpGrantLogRow {
+	id: string;
+	grant_id: string;
+	bot_id: string | null;
+	action: string;
+	tool_name: string | null;
+	ok: number;
+	cost_usd: number | null;
+	duration_ms: number | null;
+	error: string | null;
+	created_at: number;
+}
+
+function mcpGrantLogFromRow(row: McpGrantLogRow): BotMcpGrantCallLog {
+	return {
+		id: row.id,
+		grantId: row.grant_id,
+		...(row.bot_id != null ? { botId: row.bot_id } : {}),
+		action: row.action,
+		...(row.tool_name != null ? { toolName: row.tool_name } : {}),
+		ok: row.ok === 1,
+		...(row.cost_usd != null ? { costUsd: row.cost_usd } : {}),
+		...(row.duration_ms != null ? { durationMs: row.duration_ms } : {}),
+		...(row.error != null ? { error: row.error } : {}),
+		createdAt: row.created_at,
+	};
+}
+
 const VALID_MCP_GRANT_ACTIONS = new Set<BotMcpGrantAction>([
 	"read_status",
 	"chat",
@@ -1363,7 +1416,9 @@ export class BotStore implements BotMcpStoreAdapter {
 		this.#dbPath = dbPath;
 		this.#db = new Database(dbPath);
 		this.#secretEnvelope = new LocalSecretEnvelope(dbPath, { keyFileName: ".bot-host-store.key" });
-		this.#db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+		this.#db.exec(
+			"PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA journal_size_limit = 67108864; PRAGMA wal_autocheckpoint = 1000;",
+		);
 		this.#db.exec(`
 			CREATE TABLE IF NOT EXISTS bots (
 				id TEXT PRIMARY KEY,
@@ -1646,6 +1701,7 @@ export class BotStore implements BotMcpStoreAdapter {
 		this.#ensureColumn("bots", "parent_bot_id", "TEXT");
 		this.#ensureColumn("bots", "ephemeral", "INTEGER NOT NULL DEFAULT 0");
 		this.#ensureColumn("bots", "fallback_models_json", "TEXT");
+		this.#ensureColumn("bots", "thinking_level", "TEXT");
 		this.#ensureColumn("runs", "group_id", "TEXT");
 		this.#ensureColumn("runs", "model", "TEXT");
 		this.#ensureColumn("runs", "provider", "TEXT");
@@ -1882,9 +1938,39 @@ export class BotStore implements BotMcpStoreAdapter {
 				created_at INTEGER NOT NULL,
 				PRIMARY KEY (grant_id, tool_name, request_id)
 			);
+			CREATE TABLE IF NOT EXISTS mcp_grant_logs (
+				id TEXT PRIMARY KEY,
+				grant_id TEXT NOT NULL,
+				bot_id TEXT,
+				action TEXT NOT NULL,
+				tool_name TEXT,
+				ok INTEGER NOT NULL DEFAULT 1,
+				cost_usd REAL,
+				duration_ms INTEGER,
+				error TEXT,
+				created_at INTEGER NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS idx_mcp_grant_logs_grant_created ON mcp_grant_logs(grant_id, created_at DESC);
 			CREATE INDEX IF NOT EXISTS idx_runs_mcp_grant_created ON runs(mcp_grant_id, created_at);
+			CREATE INDEX IF NOT EXISTS idx_runs_created_desc ON runs(created_at DESC);
+			CREATE INDEX IF NOT EXISTS idx_runs_state ON runs(state);
+			CREATE INDEX IF NOT EXISTS idx_tool_steps_run_started ON tool_steps(run_id, started_at ASC);
+			CREATE INDEX IF NOT EXISTS idx_tool_steps_bot_started_desc ON tool_steps(bot_id, started_at DESC);
+			CREATE INDEX IF NOT EXISTS idx_tool_steps_started_desc ON tool_steps(started_at DESC);
+			CREATE INDEX IF NOT EXISTS idx_audit_bot_created_desc ON audit(bot_id, created_at DESC);
+			CREATE INDEX IF NOT EXISTS idx_audit_created_desc ON audit(created_at DESC);
+			CREATE INDEX IF NOT EXISTS idx_approvals_bot_created_desc ON approvals(bot_id, created_at DESC);
+			CREATE INDEX IF NOT EXISTS idx_approvals_run_state ON approvals(run_id, state);
+			CREATE INDEX IF NOT EXISTS idx_approvals_state ON approvals(state);
+			CREATE INDEX IF NOT EXISTS idx_delegations_work_ref ON delegations(work_ref);
+			CREATE INDEX IF NOT EXISTS idx_delegations_created_desc ON delegations(created_at DESC);
+			CREATE INDEX IF NOT EXISTS idx_delegations_state ON delegations(state);
+			CREATE INDEX IF NOT EXISTS idx_mcp_idempotency_created ON mcp_idempotency(status, created_at);
 		`);
-		this.#db.exec(`PRAGMA user_version = ${BOT_DB_SCHEMA_VERSION}`);
+		const uvRow = this.#db.query("PRAGMA user_version").get() as { user_version?: number } | null;
+		if ((uvRow?.user_version ?? 0) < BOT_DB_SCHEMA_VERSION) {
+			this.#db.exec(`PRAGMA user_version = ${BOT_DB_SCHEMA_VERSION}`);
+		}
 	}
 
 	#ensureColumn(table: string, column: string, def: string): void {
@@ -1895,6 +1981,232 @@ export class BotStore implements BotMcpStoreAdapter {
 
 	get dbPath(): string {
 		return this.#dbPath;
+	}
+
+	walCheckpointTruncate(): { busy: number; log: number; checkpointed: number } | null {
+		if (this.#closed || this.#dbPath === ":memory:") return null;
+		try {
+			const row = this.#db.query("PRAGMA wal_checkpoint(TRUNCATE)").get() as {
+				busy?: number;
+				log?: number;
+				checkpointed?: number;
+			} | null;
+			try {
+				this.#db.exec("PRAGMA optimize;");
+			} catch {
+				// best-effort query planner maintenance
+			}
+			return {
+				busy: Number(row?.busy ?? 0),
+				log: Number(row?.log ?? 0),
+				checkpointed: Number(row?.checkpointed ?? 0),
+			};
+		} catch {
+			return null;
+		}
+	}
+
+	runQuickCheck(): { ok: boolean; messages: string[] } {
+		if (this.#closed) return { ok: false, messages: ["Database handle is closed."] };
+		try {
+			const rows = this.#db.query("PRAGMA quick_check").all() as Array<{ quick_check?: string }>;
+			const messages = rows
+				.map(r => (typeof r.quick_check === "string" ? r.quick_check.trim() : ""))
+				.filter(Boolean);
+			const ok = messages.length === 1 && messages[0]?.toLowerCase() === "ok";
+			return { ok, messages: messages.length > 0 ? messages : ["unknown"] };
+		} catch (err) {
+			return { ok: false, messages: [err instanceof Error ? err.message : String(err)] };
+		}
+	}
+
+	getExternalVaultProviderConfigs(): Partial<Record<BotExternalVaultProviderId, BotExternalVaultProviderConfig>> {
+		const raw = this.getSetting("external_vault_providers");
+		if (!raw) return {};
+		const decrypted = this.#secretEnvelope.decrypt(raw);
+		if (!decrypted) return {};
+		try {
+			const parsed = JSON.parse(decrypted) as Record<string, unknown>;
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+			const out: Partial<Record<BotExternalVaultProviderId, BotExternalVaultProviderConfig>> = {};
+			for (const id of ["1password", "bitwarden"] as const) {
+				const entry = parsed[id];
+				if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+				const rec = entry as Record<string, unknown>;
+				out[id] = {
+					enabled: rec.enabled === true,
+					...(typeof rec.binaryPath === "string" && rec.binaryPath.trim()
+						? { binaryPath: rec.binaryPath.trim() }
+						: {}),
+					...(typeof rec.vault === "string" && rec.vault.trim() ? { vault: rec.vault.trim() } : {}),
+					...(typeof rec.sessionToken === "string" && rec.sessionToken.trim()
+						? { sessionToken: rec.sessionToken.trim() }
+						: {}),
+					...(typeof rec.serviceAccountToken === "string" && rec.serviceAccountToken.trim()
+						? { serviceAccountToken: rec.serviceAccountToken.trim() }
+						: {}),
+					...(typeof rec.timeoutMs === "number" && Number.isFinite(rec.timeoutMs)
+						? { timeoutMs: Math.max(500, Math.min(30_000, Math.round(rec.timeoutMs))) }
+						: {}),
+				};
+			}
+			return out;
+		} catch {
+			return {};
+		}
+	}
+
+	setExternalVaultProviderConfig(
+		id: BotExternalVaultProviderId,
+		config: BotExternalVaultProviderConfig,
+	): BotExternalVaultProviderConfig {
+		const existingAll = this.getExternalVaultProviderConfigs();
+		const prev = existingAll[id];
+		const resolveOptionalStr = (
+			incoming: string | null | undefined,
+			fallback: string | null | undefined,
+		): string | undefined => {
+			if (incoming === null) return undefined;
+			if (typeof incoming === "string") {
+				const trimmed = incoming.trim();
+				return trimmed || undefined;
+			}
+			return typeof fallback === "string" && fallback.trim() ? fallback.trim() : undefined;
+		};
+		const nextBinaryPath = resolveOptionalStr(config.binaryPath, prev?.binaryPath);
+		const nextVault = resolveOptionalStr(config.vault, prev?.vault);
+		const nextSessionToken = resolveOptionalStr(config.sessionToken, prev?.sessionToken);
+		const nextServiceAccountToken = resolveOptionalStr(config.serviceAccountToken, prev?.serviceAccountToken);
+		const nextTimeoutMs =
+			typeof config.timeoutMs === "number" && Number.isFinite(config.timeoutMs)
+				? Math.max(500, Math.min(30_000, Math.round(config.timeoutMs)))
+				: prev?.timeoutMs;
+		const normalized: BotExternalVaultProviderConfig = {
+			enabled: Boolean(config.enabled),
+			...(nextBinaryPath ? { binaryPath: nextBinaryPath } : {}),
+			...(nextVault ? { vault: nextVault } : {}),
+			...(nextSessionToken ? { sessionToken: nextSessionToken } : {}),
+			...(nextServiceAccountToken ? { serviceAccountToken: nextServiceAccountToken } : {}),
+			...(nextTimeoutMs !== undefined ? { timeoutMs: nextTimeoutMs } : {}),
+		};
+		const updatedAll: Partial<Record<BotExternalVaultProviderId, BotExternalVaultProviderConfig>> = {
+			...existingAll,
+			[id]: normalized,
+		};
+		this.setSetting("external_vault_providers", this.#secretEnvelope.encrypt(JSON.stringify(updatedAll)));
+		return normalized;
+	}
+
+	listReferencedAttachmentPaths(botId?: string): Set<string> {
+		const paths = new Set<string>();
+		const collectJson = (raw: string | null | undefined) => {
+			if (!raw) return;
+			try {
+				const parsed = JSON.parse(raw) as unknown;
+				if (!Array.isArray(parsed)) return;
+				for (const item of parsed) {
+					if (item && typeof item === "object" && typeof (item as { path?: unknown }).path === "string") {
+						const p = (item as { path: string }).path.trim();
+						if (p) paths.add(p);
+					}
+				}
+			} catch {
+				// ignore malformed attachment JSON
+			}
+		};
+		const dmRows = (
+			botId
+				? this.#db
+						.query("SELECT attachments_json FROM messages WHERE bot_id = ? AND attachments_json IS NOT NULL")
+						.all(botId)
+				: this.#db.query("SELECT attachments_json FROM messages WHERE attachments_json IS NOT NULL").all()
+		) as Array<{ attachments_json: string | null }>;
+		for (const row of dmRows) collectJson(row.attachments_json);
+		const groupRows = this.#db
+			.query("SELECT attachments_json FROM group_messages WHERE attachments_json IS NOT NULL")
+			.all() as Array<{ attachments_json: string | null }>;
+		for (const row of groupRows) collectJson(row.attachments_json);
+		return paths;
+	}
+
+	listThreadAttachmentPaths(threadId: string): string[] {
+		const rows = this.#db
+			.query("SELECT attachments_json FROM messages WHERE thread_id = ? AND attachments_json IS NOT NULL")
+			.all(threadId) as Array<{ attachments_json: string | null }>;
+		const paths: string[] = [];
+		for (const row of rows) {
+			if (!row.attachments_json) continue;
+			try {
+				const parsed = JSON.parse(row.attachments_json) as unknown;
+				if (!Array.isArray(parsed)) continue;
+				for (const item of parsed) {
+					if (item && typeof item === "object" && typeof (item as { path?: unknown }).path === "string") {
+						const p = (item as { path: string }).path.trim();
+						if (p) paths.push(p);
+					}
+				}
+			} catch {
+				// ignore malformed JSON
+			}
+		}
+		return paths;
+	}
+
+	listActiveSessionFiles(): Set<string> {
+		const files = new Set<string>();
+		const settingRows = this.#db.query("SELECT value FROM settings WHERE key LIKE 'session_file:%'").all() as Array<{
+			value: string;
+		}>;
+		for (const row of settingRows) {
+			const trimmed = row.value?.trim();
+			if (trimmed) files.add(trimmed);
+		}
+		const threadRows = this.#db
+			.query("SELECT session_file FROM bot_threads WHERE session_file IS NOT NULL")
+			.all() as Array<{ session_file: string | null }>;
+		for (const row of threadRows) {
+			const trimmed = row.session_file?.trim();
+			if (trimmed) files.add(trimmed);
+		}
+		return files;
+	}
+
+	countPrunableRecords(
+		retainDays = 30,
+		now = Date.now(),
+	): { agedRuns: number; agedLogs: number; agedAudit: number; agedInvalidatedMemories: number } {
+		const cutoff = now - Math.max(1, retainDays) * 24 * 60 * 60_000;
+		const agedRuns = Number(
+			(
+				this.#db
+					.query(
+						"SELECT COUNT(*) AS cnt FROM runs WHERE state NOT IN ('queued', 'running') AND COALESCE(ended_at, created_at) < ?",
+					)
+					.get(cutoff) as { cnt: number } | null
+			)?.cnt ?? 0,
+		);
+		const agedLogs = Number(
+			(
+				this.#db.query("SELECT COUNT(*) AS cnt FROM bot_logs WHERE created_at < ?").get(cutoff) as {
+					cnt: number;
+				} | null
+			)?.cnt ?? 0,
+		);
+		const agedAudit = Number(
+			(
+				this.#db.query("SELECT COUNT(*) AS cnt FROM audit WHERE created_at < ?").get(cutoff) as {
+					cnt: number;
+				} | null
+			)?.cnt ?? 0,
+		);
+		const agedInvalidatedMemories = Number(
+			(
+				this.#db
+					.query("SELECT COUNT(*) AS cnt FROM bot_memories WHERE invalidated_at IS NOT NULL AND updated_at < ?")
+					.get(cutoff) as { cnt: number } | null
+			)?.cnt ?? 0,
+		);
+		return { agedRuns, agedLogs, agedAudit, agedInvalidatedMemories };
 	}
 
 	close(): void {
@@ -1984,7 +2296,34 @@ export class BotStore implements BotMcpStoreAdapter {
 						: DEFAULT_GLOBAL_APPROVAL_POLICY;
 				const promptSuggestionsEnabled =
 					typeof parsed.promptSuggestionsEnabled === "boolean" ? parsed.promptSuggestionsEnabled : true;
-				return { defaultApprovalMode, promptSuggestionsEnabled };
+				const settings: BotWorkspaceSettings = { defaultApprovalMode, promptSuggestionsEnabled };
+				if (parsed.dailySpendCapUsd === null) {
+					settings.dailySpendCapUsd = null;
+				} else if (
+					typeof parsed.dailySpendCapUsd === "number" &&
+					Number.isFinite(parsed.dailySpendCapUsd) &&
+					parsed.dailySpendCapUsd >= 0
+				) {
+					settings.dailySpendCapUsd = parsed.dailySpendCapUsd;
+				}
+				if (parsed.monthlySpendCapUsd === null) {
+					settings.monthlySpendCapUsd = null;
+				} else if (
+					typeof parsed.monthlySpendCapUsd === "number" &&
+					Number.isFinite(parsed.monthlySpendCapUsd) &&
+					parsed.monthlySpendCapUsd >= 0
+				) {
+					settings.monthlySpendCapUsd = parsed.monthlySpendCapUsd;
+				}
+				if (Array.isArray(parsed.budgetAlertThresholds)) {
+					const cleanThresholds = parsed.budgetAlertThresholds
+						.filter((n): n is number => typeof n === "number" && Number.isFinite(n) && n > 0 && n <= 100)
+						.map(n => Math.round(n));
+					if (cleanThresholds.length > 0) {
+						settings.budgetAlertThresholds = [...new Set(cleanThresholds)].sort((a, b) => a - b);
+					}
+				}
+				return settings;
 			} catch {
 				// Fall through to default settings.
 			}
@@ -2009,6 +2348,41 @@ export class BotStore implements BotMcpStoreAdapter {
 			defaultApprovalMode: nextMode,
 			promptSuggestionsEnabled: nextSuggestions,
 		};
+		const nextDailyCap =
+			patch.dailySpendCapUsd !== undefined
+				? patch.dailySpendCapUsd === null
+					? null
+					: typeof patch.dailySpendCapUsd === "number" &&
+							Number.isFinite(patch.dailySpendCapUsd) &&
+							patch.dailySpendCapUsd > 0
+						? patch.dailySpendCapUsd
+						: null
+				: current.dailySpendCapUsd;
+		if (nextDailyCap !== undefined) next.dailySpendCapUsd = nextDailyCap;
+		const nextMonthlyCap =
+			patch.monthlySpendCapUsd !== undefined
+				? patch.monthlySpendCapUsd === null
+					? null
+					: typeof patch.monthlySpendCapUsd === "number" &&
+							Number.isFinite(patch.monthlySpendCapUsd) &&
+							patch.monthlySpendCapUsd > 0
+						? patch.monthlySpendCapUsd
+						: null
+				: current.monthlySpendCapUsd;
+		if (nextMonthlyCap !== undefined) next.monthlySpendCapUsd = nextMonthlyCap;
+		const nextThresholds =
+			patch.budgetAlertThresholds !== undefined
+				? Array.isArray(patch.budgetAlertThresholds)
+					? [
+							...new Set(
+								patch.budgetAlertThresholds
+									.filter((n): n is number => typeof n === "number" && Number.isFinite(n) && n > 0 && n <= 100)
+									.map(n => Math.round(n)),
+							),
+						].sort((a, b) => a - b)
+					: current.budgetAlertThresholds
+				: current.budgetAlertThresholds;
+		if (nextThresholds && nextThresholds.length > 0) next.budgetAlertThresholds = nextThresholds;
 		this.setSetting("workspace_settings", JSON.stringify(next));
 		return next;
 	}
@@ -2258,6 +2632,20 @@ export class BotStore implements BotMcpStoreAdapter {
 
 	updateExecutiveSettings(patch: UpdateExecutiveSettingsInput): BotExecutiveSettings {
 		const current = this.getExecutiveSettings();
+		let nextTimezone = current.quietHours.timezone;
+		if (patch.quietHours?.timezone !== undefined) {
+			const trimmedTz = patch.quietHours.timezone.trim();
+			if (!trimmedTz) {
+				nextTimezone = undefined;
+			} else {
+				if (!isValidTimeZone(trimmedTz)) {
+					throw new Error(
+						`Invalid timezone "${trimmedTz}". Expected a valid IANA timezone (e.g. "UTC", "Asia/Shanghai").`,
+					);
+				}
+				nextTimezone = trimmedTz;
+			}
+		}
 		const nextQuietHours: BotQuietHours = {
 			enabled: patch.quietHours?.enabled ?? current.quietHours.enabled,
 			startHour:
@@ -2268,13 +2656,7 @@ export class BotStore implements BotMcpStoreAdapter {
 				typeof patch.quietHours?.endHour === "number" && Number.isFinite(patch.quietHours.endHour)
 					? Math.max(0, Math.min(23, Math.floor(patch.quietHours.endHour)))
 					: current.quietHours.endHour,
-			...(patch.quietHours?.timezone !== undefined
-				? patch.quietHours.timezone.trim()
-					? { timezone: patch.quietHours.timezone.trim() }
-					: {}
-				: current.quietHours.timezone
-					? { timezone: current.quietHours.timezone }
-					: {}),
+			...(nextTimezone ? { timezone: nextTimezone } : {}),
 		};
 		const quietHoursChannel = nextQuietHours.enabled
 			? {
@@ -2317,8 +2699,50 @@ export class BotStore implements BotMcpStoreAdapter {
 					typeof ch.allowInboundCommands === "boolean"
 						? ch.allowInboundCommands
 						: (prev?.allowInboundCommands ?? prevPub?.allowInboundCommands);
+				const sanitizeStringIds = (raw: unknown): string[] | undefined => {
+					if (!Array.isArray(raw)) return undefined;
+					const clean = [
+						...new Set(
+							raw
+								.filter((s): s is string => typeof s === "string")
+								.map(s => s.trim())
+								.filter(Boolean),
+						),
+					];
+					return clean.length > 0 ? clean : undefined;
+				};
+				const validEventTypes = new Set(["briefing", "approval", "human_request"]);
+				const botIds = ch.botIds !== undefined ? sanitizeStringIds(ch.botIds) : (prev?.botIds ?? prevPub?.botIds);
+				const groupIds =
+					ch.groupIds !== undefined ? sanitizeStringIds(ch.groupIds) : (prev?.groupIds ?? prevPub?.groupIds);
+				const sanitizeEventTypes = (raw: unknown): Array<"briefing" | "approval" | "human_request"> | undefined => {
+					if (!Array.isArray(raw)) return undefined;
+					const filtered = [
+						...new Set(
+							raw.filter(
+								(e): e is "briefing" | "approval" | "human_request" =>
+									typeof e === "string" && validEventTypes.has(e),
+							),
+						),
+					];
+					return filtered.length > 0 ? filtered : undefined;
+				};
+				const eventTypes =
+					ch.eventTypes !== undefined
+						? sanitizeEventTypes(ch.eventTypes)
+						: sanitizeEventTypes(prev?.eventTypes ?? prevPub?.eventTypes);
+				const sanitizeMinTier = (raw: unknown): "digest" | "proactive" | "urgent" | undefined =>
+					raw === "digest" || raw === "proactive" || raw === "urgent" ? raw : undefined;
+				const minTier =
+					ch.minTier !== undefined
+						? sanitizeMinTier(ch.minTier)
+						: sanitizeMinTier(prev?.minTier ?? prevPub?.minTier);
 				const sharedPolicy = {
 					...(deliverTiers !== undefined ? { deliverTiers } : {}),
+					...(botIds && botIds.length > 0 ? { botIds } : {}),
+					...(groupIds && groupIds.length > 0 ? { groupIds } : {}),
+					...(eventTypes && eventTypes.length > 0 ? { eventTypes } : {}),
+					...(minTier ? { minTier } : {}),
 					...(allowApprovals !== undefined ? { allowApprovals } : {}),
 					...(allowInboundCommands !== undefined ? { allowInboundCommands } : {}),
 				};
@@ -2378,7 +2802,7 @@ export class BotStore implements BotMcpStoreAdapter {
 						updatedAt: now,
 					});
 				} else if (ch.kind === "feishu" || ch.kind === "discord" || ch.kind === "slack" || ch.kind === "webhook") {
-					const prevWh = prev && prev.kind !== "telegram" ? prev : undefined;
+					const prevWh = prev && prev.kind === ch.kind ? prev : undefined;
 					const prevHeaders = prevWh && prevWh.kind !== "feishu" ? prevWh.headers : undefined;
 					const webhookUrl =
 						typeof ch.webhookUrl === "string" && ch.webhookUrl.trim()
@@ -2388,28 +2812,214 @@ export class BotStore implements BotMcpStoreAdapter {
 						typeof ch.signingSecret === "string" && ch.signingSecret.trim()
 							? ch.signingSecret.trim()
 							: prevWh?.signingSecret;
-					if (hasUnreadableChannelConfigs && !signingSecret && prevPub?.botTokenConfigured) {
-						preserveUnreadableBlob = true;
-					}
 					const headers = ch.headers !== undefined ? sanitizeChannelHeaders(ch.headers) : prevHeaders;
-					if (webhookUrl) {
-						if (ch.kind === "feishu") {
+					const allowedChannelIds =
+						ch.allowedChannelIds !== undefined
+							? sanitizeStringIds(ch.allowedChannelIds)
+							: prevWh && prevWh.kind !== "webhook"
+								? prevWh.allowedChannelIds
+								: prevPub?.allowedChannelIds;
+					const allowedUserIds =
+						ch.allowedUserIds !== undefined
+							? sanitizeStringIds(ch.allowedUserIds)
+							: prevWh && prevWh.kind !== "webhook"
+								? prevWh.allowedUserIds
+								: prevPub?.allowedUserIds;
+
+					if (ch.kind === "feishu") {
+						const prevFeishu = prevWh as FeishuChannelConfig | undefined;
+						const mode: "webhook" | "ws" =
+							ch.mode === "ws"
+								? "ws"
+								: ch.mode === "webhook"
+									? "webhook"
+									: prevFeishu?.mode === "ws" || prevPub?.mode === "ws"
+										? "ws"
+										: "webhook";
+						const appId =
+							typeof ch.appId === "string" && ch.appId.trim()
+								? ch.appId.trim()
+								: ch.appId === "" || ch.appId === null
+									? ""
+									: (prevFeishu?.appId ?? prevPub?.appId ?? "");
+						const appSecret =
+							typeof ch.appSecret === "string" && ch.appSecret.trim()
+								? ch.appSecret.trim()
+								: prevFeishu?.appSecret;
+						const domain: "feishu" | "lark" =
+							ch.domain === "lark"
+								? "lark"
+								: ch.domain === "feishu"
+									? "feishu"
+									: (prevFeishu?.domain ?? prevPub?.domain ?? "feishu");
+						if (
+							hasUnreadableChannelConfigs &&
+							((!signingSecret && prevPub?.botTokenConfigured) || (!appSecret && prevPub?.appSecretConfigured))
+						) {
+							preserveUnreadableBlob = true;
+						}
+						if ((mode === "ws" && appId && appSecret) || webhookUrl) {
 							nextLive.push({
 								id,
 								name,
 								kind: "feishu",
 								enabled,
-								webhookUrl,
+								mode,
+								...(webhookUrl ? { webhookUrl } : {}),
 								...(signingSecret ? { signingSecret } : {}),
+								...(appId ? { appId } : {}),
+								...(appSecret ? { appSecret } : {}),
+								domain,
+								...(allowedChannelIds && allowedChannelIds.length > 0 ? { allowedChannelIds } : {}),
+								...(allowedUserIds && allowedUserIds.length > 0 ? { allowedUserIds } : {}),
 								...sharedPolicy,
 								...(quietHoursChannel ? { quietHours: quietHoursChannel } : {}),
 							});
-						} else {
+						}
+						sanitizedPublic.push({
+							id,
+							kind: "feishu",
+							name,
+							enabled,
+							mode,
+							botTokenConfigured: Boolean(
+								signingSecret || (hasUnreadableChannelConfigs && prevPub?.botTokenConfigured),
+							),
+							appId: appId || null,
+							appSecretConfigured: Boolean(
+								appSecret || (hasUnreadableChannelConfigs && prevPub?.appSecretConfigured),
+							),
+							domain,
+							webhookUrl: webhookUrl || null,
+							...(allowedChannelIds && allowedChannelIds.length > 0 ? { allowedChannelIds } : {}),
+							...(allowedUserIds && allowedUserIds.length > 0 ? { allowedUserIds } : {}),
+							...sharedPolicy,
+							updatedAt: now,
+						});
+					} else if (ch.kind === "discord") {
+						const prevDiscord = prevWh as DiscordChannelConfig | undefined;
+						const mode: "webhook" | "gateway" =
+							ch.mode === "gateway"
+								? "gateway"
+								: ch.mode === "webhook"
+									? "webhook"
+									: prevDiscord?.mode === "gateway" || prevPub?.mode === "gateway"
+										? "gateway"
+										: "webhook";
+						const botToken =
+							typeof ch.botToken === "string" && ch.botToken.trim() ? ch.botToken.trim() : prevDiscord?.botToken;
+						const intents =
+							typeof ch.intents === "number" && Number.isFinite(ch.intents) && ch.intents >= 0
+								? Math.floor(ch.intents)
+								: (prevDiscord?.intents ?? prevPub?.intents);
+						if (hasUnreadableChannelConfigs && !botToken && !signingSecret && prevPub?.botTokenConfigured) {
+							preserveUnreadableBlob = true;
+						}
+						if ((mode === "gateway" && botToken) || webhookUrl) {
 							nextLive.push({
 								id,
 								name,
-								kind: ch.kind,
+								kind: "discord",
 								enabled,
+								mode,
+								...(webhookUrl ? { webhookUrl } : {}),
+								...(signingSecret ? { signingSecret } : {}),
+								...(botToken ? { botToken } : {}),
+								...(headers ? { headers } : {}),
+								...(allowedChannelIds && allowedChannelIds.length > 0 ? { allowedChannelIds } : {}),
+								...(allowedUserIds && allowedUserIds.length > 0 ? { allowedUserIds } : {}),
+								...(intents !== undefined ? { intents } : {}),
+								...sharedPolicy,
+								...(quietHoursChannel ? { quietHours: quietHoursChannel } : {}),
+							});
+						}
+						sanitizedPublic.push({
+							id,
+							kind: "discord",
+							name,
+							enabled,
+							mode,
+							botTokenConfigured: Boolean(
+								(mode === "gateway" ? botToken : signingSecret || botToken) ||
+									(hasUnreadableChannelConfigs && prevPub?.botTokenConfigured),
+							),
+							webhookUrl: webhookUrl || null,
+							...(allowedChannelIds && allowedChannelIds.length > 0 ? { allowedChannelIds } : {}),
+							...(allowedUserIds && allowedUserIds.length > 0 ? { allowedUserIds } : {}),
+							...(intents !== undefined ? { intents } : {}),
+							...sharedPolicy,
+							updatedAt: now,
+						});
+					} else if (ch.kind === "slack") {
+						const prevSlack = prevWh as SlackChannelConfig | undefined;
+						const mode: "webhook" | "socket" =
+							ch.mode === "socket"
+								? "socket"
+								: ch.mode === "webhook"
+									? "webhook"
+									: prevSlack?.mode === "socket" || prevPub?.mode === "socket"
+										? "socket"
+										: "webhook";
+						const appToken =
+							typeof ch.appToken === "string" && ch.appToken.trim() ? ch.appToken.trim() : prevSlack?.appToken;
+						const botToken =
+							typeof ch.botToken === "string" && ch.botToken.trim() ? ch.botToken.trim() : prevSlack?.botToken;
+						if (
+							hasUnreadableChannelConfigs &&
+							((!botToken && !signingSecret && prevPub?.botTokenConfigured) ||
+								(!appToken && prevPub?.appTokenConfigured))
+						) {
+							preserveUnreadableBlob = true;
+						}
+						if ((mode === "socket" && appToken && botToken) || webhookUrl) {
+							nextLive.push({
+								id,
+								name,
+								kind: "slack",
+								enabled,
+								mode,
+								...(webhookUrl ? { webhookUrl } : {}),
+								...(signingSecret ? { signingSecret } : {}),
+								...(appToken ? { appToken } : {}),
+								...(botToken ? { botToken } : {}),
+								...(headers ? { headers } : {}),
+								...(allowedChannelIds && allowedChannelIds.length > 0 ? { allowedChannelIds } : {}),
+								...(allowedUserIds && allowedUserIds.length > 0 ? { allowedUserIds } : {}),
+								...sharedPolicy,
+								...(quietHoursChannel ? { quietHours: quietHoursChannel } : {}),
+							});
+						}
+						sanitizedPublic.push({
+							id,
+							kind: "slack",
+							name,
+							enabled,
+							mode,
+							botTokenConfigured: Boolean(
+								(mode === "socket" ? botToken : signingSecret || botToken) ||
+									(hasUnreadableChannelConfigs && prevPub?.botTokenConfigured),
+							),
+							appTokenConfigured: Boolean(
+								appToken || (hasUnreadableChannelConfigs && prevPub?.appTokenConfigured),
+							),
+							webhookUrl: webhookUrl || null,
+							...(allowedChannelIds && allowedChannelIds.length > 0 ? { allowedChannelIds } : {}),
+							...(allowedUserIds && allowedUserIds.length > 0 ? { allowedUserIds } : {}),
+							...sharedPolicy,
+							updatedAt: now,
+						});
+					} else {
+						if (hasUnreadableChannelConfigs && !signingSecret && prevPub?.botTokenConfigured) {
+							preserveUnreadableBlob = true;
+						}
+						const mode: MessagingChannelMode = "webhook";
+						if (webhookUrl) {
+							nextLive.push({
+								id,
+								name,
+								kind: "webhook",
+								enabled,
+								mode,
 								webhookUrl,
 								...(signingSecret ? { signingSecret } : {}),
 								...(headers ? { headers } : {}),
@@ -2417,19 +3027,20 @@ export class BotStore implements BotMcpStoreAdapter {
 								...(quietHoursChannel ? { quietHours: quietHoursChannel } : {}),
 							});
 						}
+						sanitizedPublic.push({
+							id,
+							kind: "webhook",
+							name,
+							enabled,
+							mode,
+							botTokenConfigured: Boolean(
+								signingSecret || (hasUnreadableChannelConfigs && prevPub?.botTokenConfigured),
+							),
+							webhookUrl: webhookUrl || null,
+							...sharedPolicy,
+							updatedAt: now,
+						});
 					}
-					sanitizedPublic.push({
-						id,
-						kind: ch.kind,
-						name,
-						enabled,
-						botTokenConfigured: Boolean(
-							signingSecret || (hasUnreadableChannelConfigs && prevPub?.botTokenConfigured),
-						),
-						webhookUrl: webhookUrl || null,
-						...sharedPolicy,
-						updatedAt: now,
-					});
 				}
 			}
 			if (!preserveUnreadableBlob) {
@@ -2527,7 +3138,9 @@ export class BotStore implements BotMcpStoreAdapter {
 	): BotRoutine[] {
 		const bot = this.getBot(botId);
 		if (!bot) throw new Error(`Bot "${botId}" not found.`);
-		const tz = settings.quietHours.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+		const rawTz = settings.quietHours.timezone?.trim() || "";
+		const systemTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+		const tz = rawTz && isValidTimeZone(rawTz) ? rawTz : isValidTimeZone(systemTz) ? systemTz : "UTC";
 		const shouldEnable = settings.enabled && settings.autonomyTrack !== "standard";
 		const existing = this.listRoutines(botId);
 		const byTrack = new Map<BotRoutineTrack, BotRoutine>();
@@ -2678,15 +3291,24 @@ export class BotStore implements BotMcpStoreAdapter {
 		return chief;
 	}
 
+	#hydrateBotThinkingLevel(bot: BotProfile): BotProfile {
+		if (bot.thinkingLevel) return bot;
+		const legacy = this.getSetting(`bot_thinking_level:${bot.id}`)?.trim();
+		if (legacy) {
+			return { ...bot, thinkingLevel: legacy };
+		}
+		return bot;
+	}
+
 	listBots(): BotProfile[] {
-		return (this.#db.query("SELECT * FROM bots ORDER BY is_main DESC, created_at ASC").all() as BotRow[]).map(
-			botFromRow,
+		return (this.#db.query("SELECT * FROM bots ORDER BY is_main DESC, created_at ASC").all() as BotRow[]).map(row =>
+			this.#hydrateBotThinkingLevel(botFromRow(row)),
 		);
 	}
 
 	getBot(id: string): BotProfile | null {
 		const row = this.#db.query("SELECT * FROM bots WHERE id = ?").get(id) as BotRow | null;
-		return row ? botFromRow(row) : null;
+		return row ? this.#hydrateBotThinkingLevel(botFromRow(row)) : null;
 	}
 
 	createBot(input: CreateBotInput): BotProfile {
@@ -2707,6 +3329,8 @@ export class BotStore implements BotMcpStoreAdapter {
 		const containerMemoryMb = normalizeContainerMemoryMb(input.containerMemoryMb);
 		const model = input.model?.trim() ?? "";
 		const fallbackModels = normalizeFallbackModels(input.fallbackModels, model);
+		const thinkingLevel =
+			typeof input.thinkingLevel === "string" && input.thinkingLevel.trim() ? input.thinkingLevel.trim() : null;
 		const bot: BotProfile = {
 			id: randomUUID(),
 			name: input.name.trim() || "Bot",
@@ -2718,6 +3342,7 @@ export class BotStore implements BotMcpStoreAdapter {
 			instructions: input.instructions?.trim() ?? "",
 			model,
 			...(fallbackModels.length > 0 ? { fallbackModels } : {}),
+			...(thinkingLevel ? { thinkingLevel } : {}),
 			engine: input.engine ?? "omp",
 			status: "provisioning",
 			section: input.section ?? null,
@@ -2754,12 +3379,12 @@ export class BotStore implements BotMcpStoreAdapter {
 			.query(`
 			INSERT INTO bots(
 				id, name, avatar, role, is_main, avatar_shape, avatar_color,
-				instructions, model, fallback_models_json, engine, status, section, pinned, approval_mode, work_dir,
+				instructions, model, fallback_models_json, thinking_level, engine, status, section, pinned, approval_mode, work_dir,
 				act_mode, computer_enabled, computer_takeover, cross_instance, approval_timeout_sec,
 				container_profile, container_cpus, container_memory_mb, daily_budget_usd, max_run_cost_usd,
 				trust_zone, quiet_hours_json, autonomy_track, parent_bot_id, ephemeral,
 				created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`)
 			.run(
 				bot.id,
@@ -2772,6 +3397,7 @@ export class BotStore implements BotMcpStoreAdapter {
 				bot.instructions,
 				bot.model,
 				fallbackModels.length > 0 ? JSON.stringify(fallbackModels) : null,
+				thinkingLevel,
 				bot.engine,
 				bot.status,
 				bot.section ?? null,
@@ -2837,6 +3463,12 @@ export class BotStore implements BotMcpStoreAdapter {
 			patch.fallbackModels !== undefined ? patch.fallbackModels : current.fallbackModels,
 			nextModel,
 		);
+		const nextThinkingLevel =
+			patch.thinkingLevel !== undefined
+				? typeof patch.thinkingLevel === "string" && patch.thinkingLevel.trim()
+					? patch.thinkingLevel.trim()
+					: null
+				: (current.thinkingLevel ?? null);
 		const next: BotProfile = {
 			...current,
 			...patch,
@@ -2844,6 +3476,7 @@ export class BotStore implements BotMcpStoreAdapter {
 			role: patch.role !== undefined ? patch.role.trim().slice(0, 48) || undefined : current.role,
 			instructions: patch.instructions !== undefined ? patch.instructions.trim() : current.instructions,
 			model: nextModel,
+			...(nextThinkingLevel ? { thinkingLevel: nextThinkingLevel } : {}),
 			approvalMode: patch.approvalMode ?? current.approvalMode ?? "inherit",
 			actMode: patch.actMode ?? current.actMode ?? "auto",
 			computerEnabled:
@@ -2892,11 +3525,20 @@ export class BotStore implements BotMcpStoreAdapter {
 		else delete next.ephemeral;
 		if (nextFallbackModels.length > 0) next.fallbackModels = nextFallbackModels;
 		else delete next.fallbackModels;
+		if (nextThinkingLevel) next.thinkingLevel = nextThinkingLevel;
+		else delete next.thinkingLevel;
+		if (patch.thinkingLevel !== undefined) {
+			if (nextThinkingLevel) {
+				this.setSetting(`bot_thinking_level:${next.id}`, nextThinkingLevel);
+			} else {
+				this.deleteSetting(`bot_thinking_level:${next.id}`);
+			}
+		}
 		this.#db
 			.query(`
 			UPDATE bots SET
 				name = ?, avatar = ?, role = ?, avatar_shape = ?, avatar_color = ?,
-				instructions = ?, model = ?, fallback_models_json = ?, engine = ?, status = ?, section = ?, pinned = ?, approval_mode = ?, work_dir = ?,
+				instructions = ?, model = ?, fallback_models_json = ?, thinking_level = ?, engine = ?, status = ?, section = ?, pinned = ?, approval_mode = ?, work_dir = ?,
 				act_mode = ?, computer_enabled = ?, computer_takeover = ?, cross_instance = ?, approval_timeout_sec = ?,
 				container_profile = ?, container_cpus = ?, container_memory_mb = ?, daily_budget_usd = ?, max_run_cost_usd = ?,
 				trust_zone = ?, quiet_hours_json = ?, autonomy_track = ?, parent_bot_id = ?, ephemeral = ?,
@@ -2912,6 +3554,7 @@ export class BotStore implements BotMcpStoreAdapter {
 				next.instructions,
 				next.model,
 				nextFallbackModels.length > 0 ? JSON.stringify(nextFallbackModels) : null,
+				nextThinkingLevel,
 				next.engine,
 				next.status,
 				next.section ?? null,
@@ -2975,20 +3618,31 @@ export class BotStore implements BotMcpStoreAdapter {
 			this.#memory.deleteScope("bot", id);
 			this.#db.query("DELETE FROM bot_open_loops WHERE bot_id = ?").run(id);
 			this.#db.query("DELETE FROM bot_inner_thoughts WHERE bot_id = ?").run(id);
+			this.#db
+				.query(
+					"DELETE FROM bot_feedback_events WHERE briefing_id IN (SELECT id FROM bot_briefings WHERE bot_id = ?)",
+				)
+				.run(id);
 			this.#db.query("DELETE FROM bot_briefings WHERE bot_id = ?").run(id);
 			this.#db.query("DELETE FROM bot_deferred_approvals WHERE bot_id = ?").run(id);
 			this.#db.query("DELETE FROM bot_human_requests WHERE bot_id = ?").run(id);
 			this.#db.query("DELETE FROM bot_evolution_ledger WHERE bot_id = ?").run(id);
 			this.#db.query("DELETE FROM settings WHERE key = ?").run(`computer:${id}`);
+			this.#db.query("DELETE FROM settings WHERE key = ?").run(`bot_thinking_level:${id}`);
 			this.clearBotSessionSettings(id);
 			this.#db.query("DELETE FROM read_cursors WHERE target_key = ?").run(`bot:${id}`);
 			this.#db.query("DELETE FROM bots WHERE id = ?").run(id);
 			for (const group of this.listGroups()) {
 				if (!group.memberIds.includes(id) && group.adminBotId !== id && group.ownerBotId !== id) continue;
 				const memberIds = group.memberIds.filter(memberId => memberId !== id);
-				const adminBotId = group.adminBotId === id ? (memberIds[0] ?? null) : group.adminBotId;
+				const adminBotId =
+					group.adminBotId === id ? (group.mode === "admin" ? (memberIds[0] ?? null) : null) : group.adminBotId;
 				const ownerBotId =
-					group.ownerBotId === id ? (adminBotId ?? memberIds[0] ?? null) : (group.ownerBotId ?? null);
+					group.ownerBotId === id
+						? group.mode === "admin"
+							? (adminBotId ?? memberIds[0] ?? null)
+							: null
+						: (group.ownerBotId ?? null);
 				this.updateGroup(group.id, { memberIds, adminBotId, ownerBotId });
 			}
 		})();
@@ -3131,6 +3785,56 @@ export class BotStore implements BotMcpStoreAdapter {
 		this.markTargetRead(`bot:${botId}`, Date.now());
 	}
 
+	deleteMessage(
+		botId: string,
+		messageId: string,
+		threadId?: string | null,
+	): { deleted: boolean; threadId: string | null; runId: string | null; attachmentPaths: string[] } {
+		const cleanId = messageId.trim();
+		if (!cleanId) return { deleted: false, threadId: null, runId: null, attachmentPaths: [] };
+		const existing = (
+			threadId?.trim()
+				? this.#db
+						.query(
+							"SELECT id, thread_id, run_id, attachments_json FROM messages WHERE id = ? AND bot_id = ? AND thread_id = ?",
+						)
+						.get(cleanId, botId, threadId.trim())
+				: this.#db
+						.query("SELECT id, thread_id, run_id, attachments_json FROM messages WHERE id = ? AND bot_id = ?")
+						.get(cleanId, botId)
+		) as { id: string; thread_id: string | null; run_id: string | null; attachments_json: string | null } | null;
+		if (!existing) return { deleted: false, threadId: null, runId: null, attachmentPaths: [] };
+		const attachmentPaths: string[] = [];
+		if (existing.attachments_json) {
+			try {
+				const parsed = JSON.parse(existing.attachments_json) as unknown;
+				if (Array.isArray(parsed)) {
+					for (const item of parsed) {
+						if (item && typeof item === "object" && typeof (item as { path?: unknown }).path === "string") {
+							const p = (item as { path: string }).path.trim();
+							if (p) attachmentPaths.push(p);
+						}
+					}
+				}
+			} catch {
+				// ignore malformed attachment JSON
+			}
+		}
+		const res = this.#db.query("DELETE FROM messages WHERE id = ? AND bot_id = ?").run(existing.id, botId);
+		return {
+			deleted: Number(res.changes) > 0,
+			threadId: existing.thread_id ?? null,
+			runId: existing.run_id ?? null,
+			attachmentPaths,
+		};
+	}
+
+	clearGroupMessages(groupId: string): number {
+		const res = this.#db.query("DELETE FROM group_messages WHERE group_id = ?").run(groupId);
+		this.markTargetRead(`group:${groupId}`, Date.now());
+		return Number(res.changes);
+	}
+
 	markTargetRead(targetKey: string, readAt = Date.now()): void {
 		this.#db
 			.query(
@@ -3149,51 +3853,55 @@ export class BotStore implements BotMcpStoreAdapter {
 		for (const row of cursorRows) cursors.set(row.target_key, row.last_read_at);
 
 		const summaries: Record<string, BotTargetSummary> = {};
+		// W2-06: Extract only lightweight preview fields in SQLite (avoiding pulling megabytes of inline
+		// base64 attachment previewUrl blobs into JS or JSON.parse'ing full attachments_json) and batch
+		// unread counts into a single GROUP BY query per entity type instead of N+1 per bot/group.
+		const lightPreviewCols = `SUBSTR(TRIM(content, char(9, 10, 13, 32)), 1, 1024) AS content,
+			CASE WHEN view_card_json IS NOT NULL AND json_valid(view_card_json) AND json_type(view_card_json) = 'object' THEN 1 ELSE 0 END AS has_view_card,
+			CASE WHEN view_card_json IS NOT NULL AND json_valid(view_card_json) AND json_type(view_card_json) = 'object' THEN json_extract(view_card_json, '$.title') ELSE NULL END AS view_card_title,
+			CASE WHEN view_card_json IS NOT NULL AND json_valid(view_card_json) AND json_type(view_card_json) = 'object' THEN json_extract(view_card_json, '$.kind') ELSE NULL END AS view_card_kind,
+			CASE WHEN attachments_json IS NOT NULL AND json_valid(attachments_json) AND json_type(attachments_json) = 'array' THEN json_array_length(attachments_json) ELSE 0 END AS attachment_count,
+			CASE WHEN attachments_json IS NOT NULL AND json_valid(attachments_json) AND json_type(attachments_json) = 'array' THEN json_extract(attachments_json, '$[0].name') ELSE NULL END AS first_attachment_name,
+			created_at`;
 		const botPreviewStmt = this.#db.query(
-			"SELECT role, source, content, view_card_json, attachments_json, created_at FROM messages WHERE bot_id = ? AND thread_id IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 5",
+			`SELECT role, source, ${lightPreviewCols} FROM messages WHERE bot_id = ? AND thread_id IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 5`,
 		);
 		const botPreviewFallbackStmt = this.#db.query(
-			"SELECT role, source, content, view_card_json, attachments_json, created_at FROM messages WHERE bot_id = ? AND thread_id IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 250",
+			`SELECT role, source, ${lightPreviewCols} FROM messages WHERE bot_id = ? AND thread_id IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 250`,
 		);
-		const botLatestUserAtStmt = this.#db.query(
-			"SELECT COALESCE(MAX(created_at), 0) AS ts FROM messages WHERE bot_id = ? AND thread_id IS NULL AND role = 'user' AND COALESCE(source, 'chat') = 'chat'",
-		);
-		const botUnreadWithCursorStmt = this.#db.query(
-			`SELECT COUNT(*) AS cnt FROM messages m
-			LEFT JOIN runs r ON r.id = m.run_id
-			LEFT JOIN routines rt ON rt.id = r.routine_id
-			WHERE m.bot_id = ? AND m.thread_id IS NULL AND m.role = 'assistant' AND m.run_id IS NOT NULL AND m.created_at > ?
-				AND NOT (COALESCE(m.source, 'chat') = 'handoff' AND m.work_ref IS NOT NULL AND m.sender_bot_id IS NULL)
-				AND COALESCE(r.trigger, '') != 'routine'
-				AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
-				AND COALESCE(rt.track, 'custom') = 'custom'
-				AND COALESCE(rt.suppress_noop, 0) != 1
-				AND COALESCE(rt.mode, '') != 'heartbeat'
-				AND NOT (rt.target_group_id IS NOT NULL AND COALESCE(rt.suppress_noop, 1) != 0)
-				AND (
-					m.view_card_json IS NOT NULL
-					OR (m.attachments_json IS NOT NULL AND m.attachments_json != '[]' AND m.attachments_json != 'null')
-					OR TRIM(m.content, ?) != ''
-				)`,
-		);
-		const botUnreadNoCursorStmt = this.#db.query(
-			`SELECT COUNT(*) AS cnt FROM messages m
-			LEFT JOIN runs r ON r.id = m.run_id
-			LEFT JOIN routines rt ON rt.id = r.routine_id
-			WHERE m.bot_id = ? AND m.thread_id IS NULL AND m.role = 'assistant' AND m.run_id IS NOT NULL AND m.created_at > ?
-				AND NOT (COALESCE(m.source, 'chat') = 'handoff' AND m.work_ref IS NOT NULL AND m.sender_bot_id IS NULL)
-				AND COALESCE(r.trigger, '') != 'routine'
-				AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
-				AND COALESCE(rt.track, 'custom') = 'custom'
-				AND COALESCE(rt.suppress_noop, 0) != 1
-				AND COALESCE(rt.mode, '') != 'heartbeat'
-				AND NOT (rt.target_group_id IS NOT NULL AND COALESCE(rt.suppress_noop, 1) != 0)
-				AND (
-					m.view_card_json IS NOT NULL
-					OR (m.attachments_json IS NOT NULL AND m.attachments_json != '[]' AND m.attachments_json != 'null')
-					OR TRIM(m.content, ?) != ''
-				)`,
-		);
+		const botUnreadRows = this.#db
+			.query(
+				`SELECT m.bot_id, COUNT(*) AS cnt FROM messages m
+				LEFT JOIN read_cursors rc ON rc.target_key = 'bot:' || m.bot_id
+				LEFT JOIN (
+					SELECT bot_id, MAX(created_at) AS latest_user_at
+					FROM messages
+					WHERE thread_id IS NULL AND role = 'user' AND COALESCE(source, 'chat') = 'chat'
+					GROUP BY bot_id
+				) lu ON lu.bot_id = m.bot_id
+				LEFT JOIN runs r ON r.id = m.run_id
+				LEFT JOIN routines rt ON rt.id = r.routine_id
+				WHERE m.thread_id IS NULL AND m.role = 'assistant' AND m.run_id IS NOT NULL
+					AND m.created_at > COALESCE(rc.last_read_at, lu.latest_user_at, 0)
+					AND NOT (COALESCE(m.source, 'chat') = 'handoff' AND m.work_ref IS NOT NULL AND m.sender_bot_id IS NULL)
+					AND COALESCE(r.trigger, '') != 'routine'
+					AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
+					AND COALESCE(rt.track, 'custom') = 'custom'
+					AND COALESCE(rt.suppress_noop, 0) != 1
+					AND COALESCE(rt.mode, '') != 'heartbeat'
+					AND NOT (rt.target_group_id IS NOT NULL AND COALESCE(rt.suppress_noop, 1) != 0)
+					AND (
+						m.view_card_json IS NOT NULL
+						OR (m.attachments_json IS NOT NULL AND m.attachments_json != '[]' AND m.attachments_json != 'null')
+						OR TRIM(m.content, ?) != ''
+					)
+				GROUP BY m.bot_id`,
+			)
+			.all(HIDDEN_STUB_TRIM_CHARS) as Array<{ bot_id: string; cnt: number }>;
+		const botUnreadById = new Map<string, number>();
+		for (const row of botUnreadRows) {
+			botUnreadById.set(row.bot_id, Number(row.cnt ?? 0));
+		}
 		for (const bot of this.listBots()) {
 			const key = `bot:${bot.id}`;
 			const lastReadAt = cursors.get(key) ?? null;
@@ -3203,86 +3911,66 @@ export class BotStore implements BotMcpStoreAdapter {
 				const extendedRows = botPreviewFallbackStmt.all(bot.id) as LightweightPreviewRow[];
 				({ lastMessageAt, lastPreview } = resolveLatestSummaryFromLightRows(extendedRows));
 			}
-			let unreadCount = 0;
-			if (lightRows.length > 0) {
-				if (lastReadAt !== null) {
-					const row = botUnreadWithCursorStmt.get(bot.id, lastReadAt, HIDDEN_STUB_TRIM_CHARS) as {
-						cnt: number;
-					} | null;
-					unreadCount = Number(row?.cnt ?? 0);
-				} else {
-					const userRow = botLatestUserAtStmt.get(bot.id) as { ts: number } | null;
-					const latestUserAt = Number(userRow?.ts ?? 0);
-					const row = botUnreadNoCursorStmt.get(bot.id, latestUserAt, HIDDEN_STUB_TRIM_CHARS) as {
-						cnt: number;
-					} | null;
-					unreadCount = Number(row?.cnt ?? 0);
-				}
-			}
+			const unreadCount = lightRows.length > 0 ? (botUnreadById.get(bot.id) ?? 0) : 0;
 			summaries[key] = { lastMessageAt, lastPreview, unreadCount, lastReadAt };
 		}
 
 		const groupPreviewStmt = this.#db.query(
-			"SELECT sender_kind, content, view_card_json, attachments_json, created_at FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 5",
+			`SELECT sender_kind, ${lightPreviewCols} FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 5`,
 		);
 		const groupPreviewFallbackStmt = this.#db.query(
-			"SELECT sender_kind, content, view_card_json, attachments_json, created_at FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 250",
+			`SELECT sender_kind, ${lightPreviewCols} FROM group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 250`,
 		);
-		const groupLatestUserAtStmt = this.#db.query(
-			"SELECT COALESCE(MAX(created_at), 0) AS ts FROM group_messages WHERE group_id = ? AND sender_kind = 'user'",
-		);
-		const groupUnreadWithCursorStmt = this.#db.query(
-			`SELECT COUNT(*) AS cnt FROM group_messages m
-			LEFT JOIN runs r ON r.id = m.run_id
-			LEFT JOIN routines rt ON rt.id = r.routine_id
-			LEFT JOIN bot_group_sessions gs ON gs.id = m.session_id
-			LEFT JOIN runs osr ON osr.id = gs.origin_run_id
-			LEFT JOIN routines osrt ON osrt.id = osr.routine_id
-			WHERE m.group_id = ? AND m.sender_kind = 'bot' AND m.created_at > ?
-				AND COALESCE(r.trigger, '') != 'routine'
-				AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
-				AND COALESCE(rt.track, 'custom') = 'custom'
-				AND COALESCE(rt.suppress_noop, 0) != 1
-				AND COALESCE(rt.mode, '') != 'heartbeat'
-				AND NOT (rt.target_group_id IS NOT NULL AND COALESCE(rt.suppress_noop, 1) != 0)
-				AND COALESCE(osr.trigger, '') != 'routine'
-				AND COALESCE(osr.routine_id, '') NOT LIKE 'track:%'
-				AND COALESCE(osrt.track, 'custom') = 'custom'
-				AND COALESCE(osrt.suppress_noop, 0) != 1
-				AND COALESCE(osrt.mode, '') != 'heartbeat'
-				AND NOT (osrt.target_group_id IS NOT NULL AND COALESCE(osrt.suppress_noop, 1) != 0)
-				AND (
-					m.view_card_json IS NOT NULL
-					OR (m.attachments_json IS NOT NULL AND m.attachments_json != '[]' AND m.attachments_json != 'null')
-					OR TRIM(m.content, ?) != ''
-				)`,
-		);
-		const groupUnreadNoCursorStmt = this.#db.query(
-			`SELECT COUNT(*) AS cnt FROM group_messages m
-			LEFT JOIN runs r ON r.id = m.run_id
-			LEFT JOIN routines rt ON rt.id = r.routine_id
-			LEFT JOIN bot_group_sessions gs ON gs.id = m.session_id
-			LEFT JOIN runs osr ON osr.id = gs.origin_run_id
-			LEFT JOIN routines osrt ON osrt.id = osr.routine_id
-			WHERE m.group_id = ? AND m.sender_kind = 'bot' AND (m.run_id IS NOT NULL OR m.companion_label IS NOT NULL) AND m.created_at > ?
-				AND COALESCE(r.trigger, '') != 'routine'
-				AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
-				AND COALESCE(rt.track, 'custom') = 'custom'
-				AND COALESCE(rt.suppress_noop, 0) != 1
-				AND COALESCE(rt.mode, '') != 'heartbeat'
-				AND NOT (rt.target_group_id IS NOT NULL AND COALESCE(rt.suppress_noop, 1) != 0)
-				AND COALESCE(osr.trigger, '') != 'routine'
-				AND COALESCE(osr.routine_id, '') NOT LIKE 'track:%'
-				AND COALESCE(osrt.track, 'custom') = 'custom'
-				AND COALESCE(osrt.suppress_noop, 0) != 1
-				AND COALESCE(osrt.mode, '') != 'heartbeat'
-				AND NOT (osrt.target_group_id IS NOT NULL AND COALESCE(osrt.suppress_noop, 1) != 0)
-				AND (
-					m.view_card_json IS NOT NULL
-					OR (m.attachments_json IS NOT NULL AND m.attachments_json != '[]' AND m.attachments_json != 'null')
-					OR TRIM(m.content, ?) != ''
-				)`,
-		);
+		const groupUnreadRows = this.#db
+			.query(
+				`SELECT m.group_id, COUNT(*) AS cnt FROM group_messages m
+				LEFT JOIN read_cursors rc ON rc.target_key = 'group:' || m.group_id
+				LEFT JOIN (
+					SELECT group_id, MAX(created_at) AS latest_user_at
+					FROM group_messages
+					WHERE sender_kind = 'user'
+					GROUP BY group_id
+				) lu ON lu.group_id = m.group_id
+				LEFT JOIN runs r ON r.id = m.run_id
+				LEFT JOIN routines rt ON rt.id = r.routine_id
+				LEFT JOIN bot_group_sessions gs ON gs.id = m.session_id
+				LEFT JOIN runs osr ON osr.id = gs.origin_run_id
+				LEFT JOIN routines osrt ON osrt.id = osr.routine_id
+				WHERE m.sender_kind = 'bot'
+					AND (
+						(rc.last_read_at IS NOT NULL AND m.created_at > rc.last_read_at)
+						OR (
+							rc.last_read_at IS NULL
+							AND (m.run_id IS NOT NULL OR m.companion_label IS NOT NULL)
+							AND m.created_at > COALESCE(lu.latest_user_at, 0)
+						)
+					)
+					AND (m.session_id IS NULL OR COALESCE(m.stance, '') = 'synthesis')
+					AND COALESCE(gs.sync_with_origin, 0) != 1
+					AND COALESCE(r.trigger, '') != 'routine'
+					AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
+					AND COALESCE(rt.track, 'custom') = 'custom'
+					AND COALESCE(rt.suppress_noop, 0) != 1
+					AND COALESCE(rt.mode, '') != 'heartbeat'
+					AND NOT (rt.target_group_id IS NOT NULL AND COALESCE(rt.suppress_noop, 1) != 0)
+					AND COALESCE(osr.trigger, '') != 'routine'
+					AND COALESCE(osr.routine_id, '') NOT LIKE 'track:%'
+					AND COALESCE(osrt.track, 'custom') = 'custom'
+					AND COALESCE(osrt.suppress_noop, 0) != 1
+					AND COALESCE(osrt.mode, '') != 'heartbeat'
+					AND NOT (osrt.target_group_id IS NOT NULL AND COALESCE(osrt.suppress_noop, 1) != 0)
+					AND (
+						m.view_card_json IS NOT NULL
+						OR (m.attachments_json IS NOT NULL AND m.attachments_json != '[]' AND m.attachments_json != 'null')
+						OR TRIM(m.content, ?) != ''
+					)
+				GROUP BY m.group_id`,
+			)
+			.all(HIDDEN_STUB_TRIM_CHARS) as Array<{ group_id: string; cnt: number }>;
+		const groupUnreadById = new Map<string, number>();
+		for (const row of groupUnreadRows) {
+			groupUnreadById.set(row.group_id, Number(row.cnt ?? 0));
+		}
 		for (const group of this.listGroups()) {
 			const key = `group:${group.id}`;
 			const lastReadAt = cursors.get(key) ?? null;
@@ -3292,22 +3980,7 @@ export class BotStore implements BotMcpStoreAdapter {
 				const extendedRows = groupPreviewFallbackStmt.all(group.id) as LightweightPreviewRow[];
 				({ lastMessageAt, lastPreview } = resolveLatestSummaryFromLightRows(extendedRows));
 			}
-			let unreadCount = 0;
-			if (lightRows.length > 0) {
-				if (lastReadAt !== null) {
-					const row = groupUnreadWithCursorStmt.get(group.id, lastReadAt, HIDDEN_STUB_TRIM_CHARS) as {
-						cnt: number;
-					} | null;
-					unreadCount = Number(row?.cnt ?? 0);
-				} else {
-					const userRow = groupLatestUserAtStmt.get(group.id) as { ts: number } | null;
-					const latestUserAt = Number(userRow?.ts ?? 0);
-					const row = groupUnreadNoCursorStmt.get(group.id, latestUserAt, HIDDEN_STUB_TRIM_CHARS) as {
-						cnt: number;
-					} | null;
-					unreadCount = Number(row?.cnt ?? 0);
-				}
-			}
+			const unreadCount = lightRows.length > 0 ? (groupUnreadById.get(group.id) ?? 0) : 0;
 			summaries[key] = { lastMessageAt, lastPreview, unreadCount, lastReadAt };
 		}
 		return summaries;
@@ -3799,8 +4472,12 @@ export class BotStore implements BotMcpStoreAdapter {
 		return next;
 	}
 
-	deleteRoutine(id: string): void {
-		this.#db.query("DELETE FROM routines WHERE id = ?").run(id);
+	deleteRoutine(id: string): BotAgentWait[] {
+		return this.#db.transaction(() => {
+			const closedWaits = this.#closeOpenWaitsForColumn("routine_id", id, "Linked routine was deleted.");
+			this.#db.query("DELETE FROM routines WHERE id = ?").run(id);
+			return closedWaits;
+		})();
 	}
 
 	dueRoutines(now: number): BotRoutine[] {
@@ -4047,6 +4724,13 @@ export class BotStore implements BotMcpStoreAdapter {
 		return Number(row?.total ?? 0);
 	}
 
+	getTotalSpendSince(sinceMs: number): number {
+		const row = this.#db
+			.query("SELECT COALESCE(SUM(cost_usd), 0) AS total FROM runs WHERE created_at >= ?")
+			.get(sinceMs) as { total: number } | null;
+		return Number(row?.total ?? 0);
+	}
+
 	getDailySpendUsd(grantId: string, sinceMs = startOfTodayMs()): number {
 		if (!grantId) return 0;
 		const row = this.#db
@@ -4069,7 +4753,12 @@ export class BotStore implements BotMcpStoreAdapter {
 	getDailyRoutineCountsByBot(sinceMs: number): Record<string, number> {
 		const rows = this.#db
 			.query(
-				"SELECT bot_id, COUNT(*) AS cnt FROM routine_executions WHERE created_at >= ? AND status NOT IN ('capped', 'skipped', 'missed') GROUP BY bot_id",
+				`SELECT re.bot_id, COUNT(*) AS cnt FROM routine_executions re
+				LEFT JOIN routines r ON r.id = re.routine_id
+				WHERE re.created_at >= ? AND re.status NOT IN ('capped', 'skipped', 'missed')
+				AND (r.track IS NULL OR r.track != 'heartbeat')
+				AND COALESCE(re.routine_id, '') != 'track:heartbeat'
+				GROUP BY re.bot_id`,
 			)
 			.all(sinceMs) as Array<{ bot_id: string; cnt: number }>;
 		const out: Record<string, number> = {};
@@ -4318,61 +5007,104 @@ export class BotStore implements BotMcpStoreAdapter {
 		delegations: number;
 		checkBacks: number;
 		groupSessions: number;
+		mcpIdempotency: number;
+		mcpGrantLogs: number;
+		pairingCodes: number;
+		agentWaits: number;
 	} {
 		const cutoff = now - Math.max(1, retainDays) * 24 * 60 * 60_000;
-		const runs = Number(
-			this.#db
-				.query("DELETE FROM runs WHERE state NOT IN ('queued', 'running') AND COALESCE(ended_at, created_at) < ?")
-				.run(cutoff).changes,
-		);
-		const toolSteps = Number(
-			this.#db
-				.query("DELETE FROM tool_steps WHERE state != 'running' AND COALESCE(ended_at, started_at) < ?")
-				.run(cutoff).changes,
-		);
-		const audit = Number(this.#db.query("DELETE FROM audit WHERE created_at < ?").run(cutoff).changes);
-		const routineExecutions = Number(
-			this.#db.query("DELETE FROM routine_executions WHERE created_at < ?").run(cutoff).changes,
-		);
 		this.flushLogs();
-		const logs = Number(this.#db.query("DELETE FROM bot_logs WHERE created_at < ?").run(cutoff).changes);
-		const approvals = Number(
-			this.#db
-				.query("DELETE FROM approvals WHERE state != 'pending' AND COALESCE(resolved_at, created_at) < ?")
-				.run(cutoff).changes,
-		);
-		const routineProposals = Number(
-			this.#db
-				.query("DELETE FROM routine_proposals WHERE state != 'pending' AND COALESCE(resolved_at, created_at) < ?")
-				.run(cutoff).changes,
-		);
-		const delegations = Number(
-			this.#db
-				.query("DELETE FROM delegations WHERE state NOT IN ('queued', 'running', 'waiting') AND updated_at < ?")
-				.run(cutoff).changes,
-		);
-		const checkBacks = Number(
-			this.#db
-				.query("DELETE FROM check_backs WHERE status != 'pending' AND COALESCE(fired_at, created_at) < ?")
-				.run(cutoff).changes,
-		);
-		const groupSessions = Number(
-			this.#db
-				.query("DELETE FROM bot_group_sessions WHERE status != 'running' AND COALESCE(ended_at, started_at) < ?")
-				.run(cutoff).changes,
-		);
-		return {
-			runs,
-			toolSteps,
-			audit,
-			routineExecutions,
-			logs,
-			approvals,
-			routineProposals,
-			delegations,
-			checkBacks,
-			groupSessions,
-		};
+		const counts = this.#db.transaction(() => {
+			const runs = Number(
+				this.#db
+					.query(
+						"DELETE FROM runs WHERE state NOT IN ('queued', 'running') AND COALESCE(ended_at, created_at) < ?",
+					)
+					.run(cutoff).changes,
+			);
+			const toolSteps = Number(
+				this.#db
+					.query("DELETE FROM tool_steps WHERE state != 'running' AND COALESCE(ended_at, started_at) < ?")
+					.run(cutoff).changes,
+			);
+			const audit = Number(this.#db.query("DELETE FROM audit WHERE created_at < ?").run(cutoff).changes);
+			const routineExecutions = Number(
+				this.#db.query("DELETE FROM routine_executions WHERE created_at < ?").run(cutoff).changes,
+			);
+			const logs = Number(this.#db.query("DELETE FROM bot_logs WHERE created_at < ?").run(cutoff).changes);
+			const approvals = Number(
+				this.#db
+					.query("DELETE FROM approvals WHERE state != 'pending' AND COALESCE(resolved_at, created_at) < ?")
+					.run(cutoff).changes,
+			);
+			const routineProposals = Number(
+				this.#db
+					.query(
+						"DELETE FROM routine_proposals WHERE state != 'pending' AND COALESCE(resolved_at, created_at) < ?",
+					)
+					.run(cutoff).changes,
+			);
+			const delegations = Number(
+				this.#db
+					.query("DELETE FROM delegations WHERE state NOT IN ('queued', 'running', 'waiting') AND updated_at < ?")
+					.run(cutoff).changes,
+			);
+			const checkBacks = Number(
+				this.#db
+					.query("DELETE FROM check_backs WHERE status != 'pending' AND COALESCE(fired_at, created_at) < ?")
+					.run(cutoff).changes,
+			);
+			// P4-12: Preserve both active ("running") and paused ("paused") war-room sessions!
+			const groupSessions = Number(
+				this.#db
+					.query(
+						"DELETE FROM bot_group_sessions WHERE status NOT IN ('running', 'paused') AND COALESCE(ended_at, started_at) < ?",
+					)
+					.run(cutoff).changes,
+			);
+			const mcpIdempotency = Number(
+				this.#db.query("DELETE FROM mcp_idempotency WHERE status != 'in_flight' AND created_at < ?").run(cutoff)
+					.changes,
+			);
+			const mcpGrantLogs = Number(
+				this.#db.query("DELETE FROM mcp_grant_logs WHERE created_at < ?").run(cutoff).changes,
+			);
+			const pairingCodes = Number(
+				this.#db
+					.query("DELETE FROM pairing_codes WHERE expires_at < ? OR (used_at IS NOT NULL AND used_at < ?)")
+					.run(now, cutoff).changes,
+			);
+			const agentWaits = Number(
+				this.#db
+					.query("DELETE FROM agent_waits WHERE status IN ('closed', 'expired') AND updated_at < ?")
+					.run(cutoff).changes,
+			);
+			const memoryWithPrune = this.#memory as BotMemoryEngine & {
+				pruneExecutiveData?: (cutoffMs: number) => unknown;
+			};
+			if (typeof memoryWithPrune.pruneExecutiveData === "function") {
+				memoryWithPrune.pruneExecutiveData(cutoff);
+			}
+			return {
+				runs,
+				toolSteps,
+				audit,
+				routineExecutions,
+				logs,
+				approvals,
+				routineProposals,
+				delegations,
+				checkBacks,
+				groupSessions,
+				mcpIdempotency,
+				mcpGrantLogs,
+				pairingCodes,
+				agentWaits,
+			};
+		})();
+		// P4-12: Truncate WAL & refresh query planner statistics outside transaction after pruning.
+		this.walCheckpointTruncate();
+		return counts;
 	}
 
 	getRun(id: string): BotRun | null {
@@ -4774,19 +5506,32 @@ export class BotStore implements BotMcpStoreAdapter {
 		return rows.reverse().map(toolStepFromRow);
 	}
 
-	createGroup(input: CreateGroupInput): BotGroup {
+	createGroup(input: CreateGroupInput & { ownerBotId?: string | null }): BotGroup {
 		const now = Date.now();
 		const memberIds = [...new Set(input.memberIds)].filter(Boolean);
 		const kind: BotGroupKind = input.kind === "mission" ? "mission" : "persistent";
-		const adminBotId = input.adminBotId ?? memberIds[0] ?? null;
+		const mode: BotGroup["mode"] = input.mode ?? "admin";
+		let adminBotId: string | null;
+		if (input.adminBotId !== undefined) {
+			adminBotId = input.adminBotId !== null && memberIds.includes(input.adminBotId) ? input.adminBotId : null;
+		} else {
+			adminBotId = mode === "admin" ? (memberIds[0] ?? null) : null;
+		}
+		const explicitOwner = (input as CreateGroupInput & { ownerBotId?: string | null }).ownerBotId;
+		const ownerBotId =
+			explicitOwner !== undefined
+				? explicitOwner !== null && memberIds.includes(explicitOwner)
+					? explicitOwner
+					: null
+				: adminBotId;
 		const group: BotGroup = {
 			id: randomUUID(),
 			name: input.name.trim() || "Team Chat",
 			notice: input.notice?.trim() ?? "",
 			memberIds,
 			adminBotId,
-			ownerBotId: adminBotId,
-			mode: input.mode ?? "admin",
+			ownerBotId,
+			mode,
 			workDir: input.workDir ?? null,
 			kind,
 			originBotId: input.originBotId ?? null,
@@ -4840,9 +5585,14 @@ export class BotStore implements BotMcpStoreAdapter {
 		if (adminBotId !== null && !memberIds.includes(adminBotId)) {
 			adminBotId = nextMode === "admin" ? (memberIds[0] ?? null) : null;
 		}
-		let ownerBotId = patch.ownerBotId !== undefined ? patch.ownerBotId : (current.ownerBotId ?? null);
+		let ownerBotId =
+			patch.ownerBotId !== undefined
+				? (patch.ownerBotId ?? null)
+				: patch.adminBotId !== undefined
+					? adminBotId
+					: (current.ownerBotId ?? null);
 		if (ownerBotId !== null && !memberIds.includes(ownerBotId)) {
-			ownerBotId = adminBotId ?? memberIds[0] ?? null;
+			ownerBotId = nextMode === "admin" ? (adminBotId ?? memberIds[0] ?? null) : null;
 		}
 		const nextKind: BotGroupKind =
 			patch.kind === "mission" || patch.kind === "persistent" ? patch.kind : (current.kind ?? "persistent");
@@ -4900,8 +5650,8 @@ export class BotStore implements BotMcpStoreAdapter {
 		};
 	}
 
-	deleteGroup(id: string): void {
-		this.#db.transaction(() => {
+	deleteGroup(id: string): BotAgentWait[] {
+		return this.#db.transaction(() => {
 			this.#db.query("DELETE FROM bot_group_sessions WHERE group_id = ?").run(id);
 			this.#db.query("DELETE FROM group_messages WHERE group_id = ?").run(id);
 			this.#db.query("DELETE FROM tool_steps WHERE group_id = ?").run(id);
@@ -4909,6 +5659,7 @@ export class BotStore implements BotMcpStoreAdapter {
 			this.#db.query("DELETE FROM delegations WHERE group_id = ?").run(id);
 			this.#db.query("DELETE FROM queued_runs WHERE group_id = ?").run(id);
 			this.#db.query("DELETE FROM runs WHERE group_id = ?").run(id);
+			const closedWaits = this.#closeOpenWaitsForColumn("group_id", id, "Linked group was deleted.", true);
 			this.#db.query("UPDATE agent_waits SET group_id = NULL WHERE group_id = ?").run(id);
 			this.#db.query("UPDATE routines SET target_group_id = NULL WHERE target_group_id = ?").run(id);
 			this.#db
@@ -4923,6 +5674,7 @@ export class BotStore implements BotMcpStoreAdapter {
 				.run(`session_file:%:group:${escapeLikePattern(id)}`);
 			this.#db.query("DELETE FROM read_cursors WHERE target_key = ?").run(`group:${id}`);
 			this.#db.query("DELETE FROM groups WHERE id = ?").run(id);
+			return closedWaits;
 		})();
 	}
 
@@ -5191,7 +5943,7 @@ export class BotStore implements BotMcpStoreAdapter {
 	getActiveGroupSession(groupId: string): BotGroupSession | null {
 		const row = this.#db
 			.query(
-				"SELECT * FROM bot_group_sessions WHERE group_id = ? AND status = 'running' ORDER BY started_at DESC, rowid DESC LIMIT 1",
+				"SELECT * FROM bot_group_sessions WHERE group_id = ? AND status IN ('running', 'paused') ORDER BY started_at DESC, rowid DESC LIMIT 1",
 			)
 			.get(groupId) as GroupSessionRow | null;
 		return row ? groupSessionFromRow(row) : null;
@@ -5297,7 +6049,7 @@ export class BotStore implements BotMcpStoreAdapter {
 		}
 		const groups = this.listGroups();
 		if (groups.length === 0) return [];
-		const perGroupLimit = Math.max(1, Math.min(safeLimit, Math.ceil(safeLimit / groups.length)));
+		const perGroupLimit = Math.max(1, Math.min(safeLimit, Math.floor(safeLimit / groups.length)));
 		const stmt = hasBefore
 			? this.#db.query(
 					"SELECT * FROM group_messages WHERE group_id = ? AND created_at < ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
@@ -5315,7 +6067,7 @@ export class BotStore implements BotMcpStoreAdapter {
 			}
 		}
 		collected.sort((a, b) => a.createdAt - b.createdAt);
-		return collected.length > safeLimit ? collected.slice(-safeLimit) : collected;
+		return collected;
 	}
 
 	hasGroupResultForRun(groupId: string, runId: string, senderBotId: string): boolean {
@@ -5435,7 +6187,7 @@ export class BotStore implements BotMcpStoreAdapter {
 		};
 		const dmRows = this.#db
 			.query(
-				`SELECT id, bot_id, run_id, role, source, sender_bot_id, content, created_at
+				`SELECT id, bot_id, run_id, thread_id, role, source, sender_bot_id, content, created_at
 				FROM messages
 				WHERE content LIKE ? ESCAPE '\\' AND role IN ('user', 'assistant')
 				ORDER BY created_at DESC LIMIT ?`,
@@ -5444,6 +6196,7 @@ export class BotStore implements BotMcpStoreAdapter {
 			id: string;
 			bot_id: string;
 			run_id: string | null;
+			thread_id: string | null;
 			role: string;
 			source: string | null;
 			sender_bot_id: string | null;
@@ -5477,16 +6230,20 @@ export class BotStore implements BotMcpStoreAdapter {
 							content: row.content,
 						}),
 				)
-				.map(row => ({
-					targetKind: "bot" as const,
-					targetId: row.bot_id,
-					messageId: row.id,
-					runId: row.run_id,
-					senderName: row.role === "user" ? "You" : (botMap.get(row.sender_bot_id ?? row.bot_id) ?? "Bot"),
-					senderBotId: row.role === "user" ? null : (row.sender_bot_id ?? row.bot_id),
-					snippet: makeSnippet(row.content),
-					createdAt: row.created_at,
-				})),
+				.map(row => {
+					const hit: BotMessageSearchHit & { threadId?: string | null } = {
+						targetKind: "bot" as const,
+						targetId: row.bot_id,
+						messageId: row.id,
+						runId: row.run_id,
+						...(row.thread_id ? { threadId: row.thread_id } : {}),
+						senderName: row.role === "user" ? "You" : (botMap.get(row.sender_bot_id ?? row.bot_id) ?? "Bot"),
+						senderBotId: row.role === "user" ? null : (row.sender_bot_id ?? row.bot_id),
+						snippet: makeSnippet(row.content),
+						createdAt: row.created_at,
+					};
+					return hit;
+				}),
 			...grpRows.map(row => ({
 				targetKind: "group" as const,
 				targetId: row.group_id,
@@ -5581,14 +6338,17 @@ export class BotStore implements BotMcpStoreAdapter {
 		return this.#memory.remove(id);
 	}
 
-	listMemories(filter?: {
-		scope?: BotMemoryScope;
-		scopeId?: string;
-		query?: string;
-		limit?: number;
-		includeInvalidated?: boolean;
-	}): BotMemoryItem[] {
+	listMemories(filter?: BotMemoryFilter): BotMemoryItem[] {
 		return this.#memory.list(filter);
+	}
+
+	findConflictCandidates(
+		scope: BotMemoryScope,
+		scopeId: string,
+		content: string,
+		options?: { keywords?: readonly string[]; excludeId?: string; limit?: number; now?: number },
+	): BotMemoryConflictCandidate[] {
+		return this.#memory.findConflictCandidates(scope, scopeId, content, options);
 	}
 
 	searchMemories(
@@ -5688,6 +6448,16 @@ export class BotStore implements BotMcpStoreAdapter {
 		return this.#memory.markBriefingRead(id, now);
 	}
 
+	markAllBriefingsRead(botId?: string, now = Date.now()): number {
+		const cleanBotId = botId?.trim();
+		const res = cleanBotId
+			? this.#db
+					.query("UPDATE bot_briefings SET read_at = ? WHERE read_at IS NULL AND bot_id = ?")
+					.run(now, cleanBotId)
+			: this.#db.query("UPDATE bot_briefings SET read_at = ? WHERE read_at IS NULL").run(now);
+		return Number(res.changes);
+	}
+
 	rateBriefing(
 		id: string,
 		rating: BotBriefingRating,
@@ -5764,6 +6534,47 @@ export class BotStore implements BotMcpStoreAdapter {
 		return this.#memory.expireStaleDeferredApprovals(maxAgeMs, now);
 	}
 
+	expireStaleDeferredApprovalsReturning(
+		maxAgeMs: number,
+		now = Date.now(),
+		excludeIds?: ReadonlySet<string>,
+	): BotDeferredApproval[] {
+		if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) return [];
+		const cutoff = now - Math.floor(maxAgeMs);
+		return this.#db.transaction(() => {
+			const rows = this.#db
+				.query("SELECT id FROM bot_deferred_approvals WHERE status = 'pending' AND created_at <= ?")
+				.all(cutoff) as Array<{ id: string }>;
+			const expired: BotDeferredApproval[] = [];
+			for (const row of rows) {
+				if (excludeIds?.has(row.id)) continue;
+				const { approval, transitioned } = this.#memory.resolveDeferredApprovalIfPending(
+					row.id,
+					"expired",
+					"Expired automatically",
+					now,
+				);
+				if (transitioned && approval) expired.push(approval);
+			}
+			return expired;
+		})();
+	}
+
+	reconcileExpiredDeferredApprovalToApproved(
+		id: string,
+		resolutionNote?: string | null,
+		now = Date.now(),
+	): BotDeferredApproval | null {
+		const cleanNote = resolutionNote ? redactBotSecrets(resolutionNote.trim()).slice(0, 1_000) : null;
+		const res = this.#db
+			.query(
+				"UPDATE bot_deferred_approvals SET status = 'approved', resolved_at = ?, resolution_note = ? WHERE id = ? AND status = 'expired'",
+			)
+			.run(now, cleanNote, id);
+		if (Number(res.changes) === 0) return null;
+		return this.#memory.getDeferredApproval(id);
+	}
+
 	recordSkillUsage(skillName: string, outcome: "success" | "failure", now?: number): BotSkillStat {
 		return this.#memory.recordSkillUsage(skillName, outcome, now);
 	}
@@ -5807,6 +6618,32 @@ export class BotStore implements BotMcpStoreAdapter {
 
 	expireStaleHumanRequests(maxAgeMs: number, now?: number): number {
 		return this.#memory.expireStaleHumanRequests(maxAgeMs, now);
+	}
+
+	expireStaleHumanRequestsReturning(
+		maxAgeMs: number,
+		now = Date.now(),
+		excludeIds?: ReadonlySet<string>,
+	): BotHumanRequest[] {
+		if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) return [];
+		const cutoff = now - Math.floor(maxAgeMs);
+		return this.#db.transaction(() => {
+			const rows = this.#db
+				.query("SELECT id FROM bot_human_requests WHERE status = 'pending' AND created_at <= ?")
+				.all(cutoff) as Array<{ id: string }>;
+			const expired: BotHumanRequest[] = [];
+			for (const row of rows) {
+				if (excludeIds?.has(row.id)) continue;
+				const { request, transitioned } = this.#memory.resolveHumanRequestIfPending(
+					row.id,
+					"expired",
+					"Expired automatically",
+					now,
+				);
+				if (transitioned && request) expired.push(request);
+			}
+			return expired;
+		})();
 	}
 
 	recordEvolutionEntry(input: RecordBotEvolutionInput, now?: number): BotEvolutionEntry {
@@ -5911,6 +6748,15 @@ export class BotStore implements BotMcpStoreAdapter {
 			.query("INSERT INTO pairing_codes(code_hash, expires_at, used_at, created_at) VALUES (?, ?, NULL, ?)")
 			.run(sha256Hex(code), expiresAt, now);
 		return { code, expiresAt };
+	}
+
+	hasActivePairingCode(rawCode: string, now = Date.now()): boolean {
+		const normalized = normalizePairingCode(rawCode);
+		if (!normalized) return false;
+		const row = this.#db
+			.query("SELECT 1 FROM pairing_codes WHERE code_hash = ? AND used_at IS NULL AND expires_at > ? LIMIT 1")
+			.get(sha256Hex(normalized), now) as { 1: number } | null;
+		return row !== null;
 	}
 
 	consumePairingCode(rawCode: string, now = Date.now()): boolean {
@@ -6063,14 +6909,17 @@ export class BotStore implements BotMcpStoreAdapter {
 		}
 		if (options?.excludeTracks && options.excludeTracks.length > 0) {
 			const placeholders = options.excludeTracks.map(() => "?").join(", ");
+			const syntheticIds = options.excludeTracks.map(track => `track:${track}`);
+			const syntheticPlaceholders = syntheticIds.map(() => "?").join(", ");
 			const row = this.#db
 				.query(
 					`SELECT COUNT(*) as cnt FROM routine_executions re
 					LEFT JOIN routines r ON r.id = re.routine_id
 					WHERE re.bot_id = ? AND re.created_at >= ? AND re.status NOT IN ('capped', 'skipped', 'missed')
-					AND (r.track IS NULL OR r.track NOT IN (${placeholders}))`,
+					AND (r.track IS NULL OR r.track NOT IN (${placeholders}))
+					AND COALESCE(re.routine_id, '') NOT IN (${syntheticPlaceholders})`,
 				)
-				.get(botId, sinceMs, ...options.excludeTracks) as { cnt: number };
+				.get(botId, sinceMs, ...options.excludeTracks, ...syntheticIds) as { cnt: number };
 			return row.cnt;
 		}
 		const row = this.#db
@@ -6331,6 +7180,18 @@ export class BotStore implements BotMcpStoreAdapter {
 		return Number(res.changes) > 0;
 	}
 
+	rotateWebhookSecret(id: string): { webhook: BotWebhook; secret: string } | null {
+		const current = this.getWebhook(id);
+		if (!current) return null;
+		const nextSecret = randomBytes(32).toString("base64url");
+		const now = Date.now();
+		this.#db.query("UPDATE bot_webhooks SET secret = ?, updated_at = ? WHERE id = ?").run(nextSecret, now, id);
+		const updated = this.getWebhook(id);
+		if (!updated) return null;
+		const { secret: _s, ...pub } = updated;
+		return { webhook: pub, secret: nextSecret };
+	}
+
 	markWebhookFired(id: string, now = Date.now()): void {
 		this.#db.query("UPDATE bot_webhooks SET last_fired_at = ?, updated_at = ? WHERE id = ?").run(now, now, id);
 	}
@@ -6485,6 +7346,52 @@ export class BotStore implements BotMcpStoreAdapter {
 		return this.getAgentWait(id);
 	}
 
+	extendAgentWait(id: string, hours: number, now = Date.now()): BotAgentWait | null {
+		const current = this.getAgentWait(id);
+		if (!current || current.status === "closed" || current.status === "expired") return null;
+		const safeHours = Number.isFinite(hours) && hours > 0 ? Math.max(1 / 60, Math.min(720, hours)) : 24;
+		const base = Math.max(now, current.expiresAt ?? now);
+		const nextExpiresAt = base + Math.round(safeHours * 3_600_000);
+		const res = this.#db
+			.query("UPDATE agent_waits SET expires_at = ?, updated_at = ? WHERE id = ? AND status IN ('open', 'woken')")
+			.run(nextExpiresAt, now, id);
+		if (Number(res.changes) === 0) return null;
+		return this.getAgentWait(id);
+	}
+
+	#closeOpenWaitsForColumn(
+		column: "routine_id" | "group_id",
+		targetId: string,
+		reason: string,
+		clearGroupId = false,
+	): BotAgentWait[] {
+		const rows = this.#db
+			.query(`SELECT * FROM agent_waits WHERE ${column} = ? AND status IN ('open', 'woken') ORDER BY created_at ASC`)
+			.all(targetId) as AgentWaitRow[];
+		if (rows.length === 0) return [];
+		const now = Date.now();
+		const closed: BotAgentWait[] = [];
+		for (const row of rows) {
+			const nextNote = `${row.note}\n[Closed]: ${reason}`.slice(0, 4_000);
+			const res = clearGroupId
+				? this.#db
+						.query(
+							"UPDATE agent_waits SET status = 'closed', note = ?, group_id = NULL, updated_at = ? WHERE id = ? AND status IN ('open', 'woken')",
+						)
+						.run(nextNote, now, row.id)
+				: this.#db
+						.query(
+							"UPDATE agent_waits SET status = 'closed', note = ?, updated_at = ? WHERE id = ? AND status IN ('open', 'woken')",
+						)
+						.run(nextNote, now, row.id);
+			if (Number(res.changes) > 0) {
+				const updated = this.getAgentWait(row.id);
+				if (updated) closed.push(updated);
+			}
+		}
+		return closed;
+	}
+
 	closeAgentWait(id: string, status: "closed" | "expired" = "closed", note?: string): BotAgentWait | null {
 		const current = this.getAgentWait(id);
 		if (!current) return null;
@@ -6606,11 +7513,158 @@ export class BotStore implements BotMcpStoreAdapter {
 		return { grant: mcpGrantPublicFromGrant(stored), token };
 	}
 
-	listMcpGrants(): BotMcpGrantPublic[] {
+	listMcpGrants(options?: { activeInFlightByGrant?: ReadonlyMap<string, number> }): BotMcpGrantPublic[] {
 		const rows = this.#db
 			.query("SELECT * FROM mcp_grants ORDER BY created_at DESC, rowid DESC")
 			.all() as McpGrantRow[];
-		return rows.map(row => mcpGrantPublicFromGrant(mcpGrantFromRow(row)));
+		const dayStart = startOfTodayMs();
+		const hourAgo = Date.now() - 60 * 60_000;
+		return rows.map(row => {
+			const pub = mcpGrantPublicFromGrant(mcpGrantFromRow(row));
+			return {
+				...pub,
+				dailySpendUsd: this.getDailySpendUsd(pub.id, dayStart),
+				callsLastHour: this.countMcpGrantCallsSince(pub.id, hourAgo),
+				activeInFlight: options?.activeInFlightByGrant?.get(pub.id) ?? 0,
+			};
+		});
+	}
+
+	updateMcpGrant(id: string, patch: UpdateBotMcpGrantInput): BotMcpGrantPublic | null {
+		const current = this.getGrantById(id);
+		if (!current) return null;
+		const name = patch.name !== undefined ? patch.name.trim().slice(0, 80) : current.name;
+		if (!name) throw new Error("MCP grant name is required.");
+		const allowedActions =
+			patch.allowedActions !== undefined
+				? [
+						...new Set(
+							patch.allowedActions.filter(
+								(a): a is BotMcpGrantAction =>
+									typeof a === "string" && VALID_MCP_GRANT_ACTIONS.has(a as BotMcpGrantAction),
+							),
+						),
+					]
+				: current.allowedActions;
+		if (allowedActions.length === 0) throw new Error("MCP grant requires at least one allowed action.");
+		const allowedBotIds =
+			patch.allowedBotIds !== undefined
+				? [...new Set(patch.allowedBotIds.map(s => s.trim()).filter(Boolean))]
+				: current.allowedBotIds;
+		if (allowedBotIds.length === 0) throw new Error("MCP grant requires at least one allowed bot id or '*'.");
+		const rateLimitPerHour =
+			patch.rateLimitPerHour !== undefined && Number.isFinite(patch.rateLimitPerHour)
+				? Math.max(1, Math.min(10_000, Math.round(patch.rateLimitPerHour)))
+				: current.rateLimitPerHour;
+		const maxConcurrent =
+			patch.maxConcurrent !== undefined && Number.isFinite(patch.maxConcurrent)
+				? Math.max(1, Math.min(32, Math.round(patch.maxConcurrent)))
+				: current.maxConcurrent;
+		const dailyBudgetUsd =
+			patch.dailyBudgetUsd !== undefined
+				? patch.dailyBudgetUsd === null
+					? null
+					: Number.isFinite(patch.dailyBudgetUsd) && patch.dailyBudgetUsd >= 0
+						? patch.dailyBudgetUsd
+						: current.dailyBudgetUsd
+				: current.dailyBudgetUsd;
+		this.#db
+			.query(
+				`UPDATE mcp_grants SET
+					name = ?, allowed_actions_json = ?, allowed_bot_ids_json = ?,
+					rate_limit_per_hour = ?, max_concurrent = ?, daily_budget_usd = ?
+				WHERE id = ?`,
+			)
+			.run(
+				name,
+				JSON.stringify(allowedActions),
+				JSON.stringify(allowedBotIds),
+				rateLimitPerHour,
+				maxConcurrent,
+				dailyBudgetUsd,
+				id,
+			);
+		const updated = this.getGrantById(id);
+		if (!updated) return null;
+		const pub = mcpGrantPublicFromGrant(updated);
+		return {
+			...pub,
+			dailySpendUsd: this.getDailySpendUsd(pub.id, startOfTodayMs()),
+			callsLastHour: this.countMcpGrantCallsSince(pub.id, Date.now() - 60 * 60_000),
+		};
+	}
+
+	recordMcpGrantLog(entry: {
+		grantId: string;
+		botId?: string | null;
+		action: string;
+		toolName?: string | null;
+		ok: boolean;
+		costUsd?: number | null;
+		durationMs?: number | null;
+		error?: string | null;
+		createdAt?: number;
+	}): BotMcpGrantCallLog {
+		const id = randomUUID();
+		const createdAt = entry.createdAt ?? Date.now();
+		const safeError = entry.error ? redactBotSecrets(entry.error.trim()).slice(0, 500) : null;
+		this.#db
+			.query(
+				`INSERT INTO mcp_grant_logs(
+					id, grant_id, bot_id, action, tool_name, ok, cost_usd, duration_ms, error, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+			.run(
+				id,
+				entry.grantId,
+				entry.botId ?? null,
+				entry.action.trim().slice(0, 80),
+				entry.toolName?.trim().slice(0, 80) ?? null,
+				entry.ok ? 1 : 0,
+				typeof entry.costUsd === "number" && Number.isFinite(entry.costUsd) ? entry.costUsd : null,
+				typeof entry.durationMs === "number" && Number.isFinite(entry.durationMs)
+					? Math.max(0, Math.round(entry.durationMs))
+					: null,
+				safeError,
+				createdAt,
+			);
+		// Retain latest 500 call logs per grant to keep DB bounded.
+		this.#db
+			.query(
+				`DELETE FROM mcp_grant_logs WHERE grant_id = ? AND id NOT IN (
+					SELECT id FROM mcp_grant_logs WHERE grant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 500
+				)`,
+			)
+			.run(entry.grantId, entry.grantId);
+		return {
+			id,
+			grantId: entry.grantId,
+			...(entry.botId ? { botId: entry.botId } : {}),
+			action: entry.action.trim().slice(0, 80),
+			...(entry.toolName ? { toolName: entry.toolName.trim().slice(0, 80) } : {}),
+			ok: entry.ok,
+			...(typeof entry.costUsd === "number" && Number.isFinite(entry.costUsd) ? { costUsd: entry.costUsd } : {}),
+			...(typeof entry.durationMs === "number" && Number.isFinite(entry.durationMs)
+				? { durationMs: Math.max(0, Math.round(entry.durationMs)) }
+				: {}),
+			...(safeError ? { error: safeError } : {}),
+			createdAt,
+		};
+	}
+
+	listMcpGrantLogs(grantId: string, limit = 50): BotMcpGrantCallLog[] {
+		const safeLimit = clampStoreLimit(limit, 50, 500);
+		const rows = this.#db
+			.query("SELECT * FROM mcp_grant_logs WHERE grant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
+			.all(grantId, safeLimit) as McpGrantLogRow[];
+		return rows.map(mcpGrantLogFromRow);
+	}
+
+	countMcpGrantCallsSince(grantId: string, sinceMs: number): number {
+		const row = this.#db
+			.query("SELECT COUNT(*) AS count FROM mcp_grant_logs WHERE grant_id = ? AND created_at >= ?")
+			.get(grantId, sinceMs) as { count: number } | null;
+		return Number(row?.count ?? 0);
 	}
 
 	findGrantByTokenHash(tokenHash: string): BotMcpGrant | null {
@@ -6643,6 +7697,7 @@ export class BotStore implements BotMcpStoreAdapter {
 	deleteMcpGrant(id: string): boolean {
 		return this.#db.transaction(() => {
 			this.#db.query("DELETE FROM mcp_idempotency WHERE grant_id = ?").run(id);
+			this.#db.query("DELETE FROM mcp_grant_logs WHERE grant_id = ?").run(id);
 			const res = this.#db.query("DELETE FROM mcp_grants WHERE id = ?").run(id);
 			return Number(res.changes) > 0;
 		})();

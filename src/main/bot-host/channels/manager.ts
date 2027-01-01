@@ -5,9 +5,17 @@
  * bounded-timeout delivery, and per-channel dedup.
  */
 
+import { randomUUID } from "node:crypto";
+import { redactBotSecrets } from "../../../shared/bot-core/secrets";
+import { DiscordGatewayAdapter } from "./discord-gateway";
+import { FeishuWsAdapter } from "./feishu-ws";
+import { SlackSocketAdapter } from "./slack-socket";
 import { TelegramChannelAdapter } from "./telegram";
 import type {
+	BriefingTier,
 	ChannelConfig,
+	ChannelDeliveryRecord,
+	ChannelEventType,
 	ChannelInboundCallbacks,
 	ChannelManagerPersistedState,
 	ChannelQuietHours,
@@ -15,12 +23,15 @@ import type {
 	ChannelStatePersistence,
 	ChannelStatusSnapshot,
 	ChannelTestResult,
+	ChannelWebSocketFactory,
 	DispatchApprovalOptions,
 	DispatchBriefingOptions,
+	DispatchHumanRequestOptions,
 	FetchLike,
 	MessagingChannelAdapter,
 	OutboundApprovalPayload,
 	OutboundBriefingPayload,
+	OutboundHumanRequestPayload,
 	PersistedQueuedApproval,
 	PersistedQueuedBriefing,
 } from "./types";
@@ -30,11 +41,75 @@ const DEFAULT_DEDUP_WINDOW_MS = 5 * 60_000;
 const DEFAULT_MAX_QUEUED_BRIEFINGS = 20;
 const DEFAULT_MAX_QUEUED_APPROVALS = 20;
 const DEFAULT_SEND_TIMEOUT_MS = 20_000;
+const MAX_FLUSH_RETRIES = 5;
+const MAX_DELIVERY_HISTORY = 50;
 const HH_MM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+const BRIEFING_TIER_RANK: Record<BriefingTier, number> = {
+	digest: 0,
+	proactive: 1,
+	urgent: 2,
+};
+
+type SignalAwareChannelAdapter = MessagingChannelAdapter & {
+	sendBriefing(payload: OutboundBriefingPayload, signal?: AbortSignal): Promise<ChannelSendResult>;
+	sendApproval(payload: OutboundApprovalPayload, chatId?: string, signal?: AbortSignal): Promise<ChannelSendResult>;
+	sendHumanRequest?(
+		payload: OutboundHumanRequestPayload,
+		chatId?: string,
+		signal?: AbortSignal,
+	): Promise<ChannelSendResult>;
+	sendText(text: string, chatId?: string, signal?: AbortSignal): Promise<ChannelSendResult>;
+};
+
+function matchesChannelRouting(
+	config: ChannelConfig,
+	ctx: { eventType: ChannelEventType; botId?: string; groupId?: string; tier?: BriefingTier },
+): boolean {
+	if (ctx.eventType === "text") {
+		if (Array.isArray(config.botIds) && config.botIds.length > 0 && ctx.botId && !config.botIds.includes(ctx.botId)) {
+			return false;
+		}
+		if (
+			Array.isArray(config.groupIds) &&
+			config.groupIds.length > 0 &&
+			ctx.groupId &&
+			!config.groupIds.includes(ctx.groupId)
+		) {
+			return false;
+		}
+		return true;
+	}
+	if (Array.isArray(config.eventTypes) && config.eventTypes.length > 0 && !config.eventTypes.includes(ctx.eventType)) {
+		return false;
+	}
+	if (Array.isArray(config.botIds) && config.botIds.length > 0) {
+		if (!ctx.botId || !config.botIds.includes(ctx.botId)) {
+			return false;
+		}
+	}
+	if (Array.isArray(config.groupIds) && config.groupIds.length > 0) {
+		if (!ctx.groupId || !config.groupIds.includes(ctx.groupId)) {
+			return false;
+		}
+	}
+	if (ctx.eventType === "briefing" && ctx.tier && config.minTier) {
+		if (BRIEFING_TIER_RANK[ctx.tier] < BRIEFING_TIER_RANK[config.minTier]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function isPermanentChannelFailure(res: ChannelSendResult): boolean {
+	if (res.statusCode === undefined) return false;
+	return res.statusCode >= 400 && res.statusCode < 500 && res.statusCode !== 408 && res.statusCode !== 429;
+}
 
 export interface ChannelAdapterRuntimeHooks {
 	initialOffset?: number;
 	onOffsetChange?: (offset: number) => void | Promise<void>;
+	webSocketFactory?: ChannelWebSocketFactory;
 }
 
 export type ChannelAdapterFactory = (
@@ -48,6 +123,7 @@ export type ChannelAdapterFactory = (
 export interface ChannelManagerOptions {
 	callbacks?: ChannelInboundCallbacks;
 	fetchImpl?: FetchLike;
+	webSocketFactory?: ChannelWebSocketFactory;
 	now?: () => Date;
 	dedupWindowMs?: number;
 	maxQueuedBriefingsPerChannel?: number;
@@ -112,7 +188,15 @@ export function isWithinQuietHours(quietHours: ChannelQuietHours | undefined, no
  * in-place without stopping/restarting live adapters (e.g. Telegram pollers).
  */
 function transportFingerprint(config: ChannelConfig): string {
-	const { quietHours: _ignored, ...transport } = config;
+	const {
+		quietHours: _ignoredQuiet,
+		botIds: _ignoredBots,
+		groupIds: _ignoredGroups,
+		eventTypes: _ignoredEventTypes,
+		minTier: _ignoredMinTier,
+		deliverTiers: _ignoredTiers,
+		...transport
+	} = config;
 	return JSON.stringify(transport);
 }
 
@@ -131,18 +215,44 @@ function defaultAdapterFactory(
 			...(hooks?.onOffsetChange ? { onOffsetChange: hooks.onOffsetChange } : {}),
 		});
 	}
+	if (config.kind === "slack" && config.mode === "socket") {
+		return new SlackSocketAdapter(config, {
+			callbacks,
+			fetchImpl,
+			now,
+			...(hooks?.webSocketFactory ? { webSocketFactory: hooks.webSocketFactory } : {}),
+		});
+	}
+	if (config.kind === "discord" && config.mode === "gateway") {
+		return new DiscordGatewayAdapter(config, {
+			callbacks,
+			fetchImpl,
+			now,
+			...(hooks?.webSocketFactory ? { webSocketFactory: hooks.webSocketFactory } : {}),
+		});
+	}
+	if (config.kind === "feishu" && config.mode === "ws") {
+		return new FeishuWsAdapter(config, {
+			callbacks,
+			fetchImpl,
+			now,
+			...(hooks?.webSocketFactory ? { webSocketFactory: hooks.webSocketFactory } : {}),
+		});
+	}
 	return new WebhookChannelAdapter(config, { fetchImpl, now });
 }
 
 interface QueuedBriefingItem {
 	briefing: OutboundBriefingPayload;
 	queuedAt: number;
+	attempts?: number;
 }
 
 interface QueuedApprovalItem {
 	approval: OutboundApprovalPayload;
 	queuedAt: number;
 	chatId?: string;
+	attempts?: number;
 }
 
 interface ManagedChannelEntry {
@@ -152,6 +262,7 @@ interface ManagedChannelEntry {
 	running: boolean;
 	queuedBriefings: QueuedBriefingItem[];
 	queuedApprovals: QueuedApprovalItem[];
+	deliveryHistory: ChannelDeliveryRecord[];
 	lastError?: string;
 	lastSentAt?: string;
 }
@@ -171,7 +282,9 @@ function normalizePersistedBriefing(raw: unknown): QueuedBriefingItem | null {
 	const tier = b.tier === "urgent" || b.tier === "proactive" || b.tier === "digest" ? b.tier : "proactive";
 	const briefing: OutboundBriefingPayload = {
 		briefingId,
+		...(typeof b.botId === "string" && b.botId.trim() ? { botId: b.botId.trim() } : {}),
 		botName: typeof b.botName === "string" && b.botName.trim() ? b.botName : "Chief",
+		...(typeof b.groupId === "string" && b.groupId.trim() ? { groupId: b.groupId.trim() } : {}),
 		tier,
 		title: typeof b.title === "string" ? b.title : "",
 		summary: typeof b.summary === "string" ? b.summary : "",
@@ -199,7 +312,9 @@ function normalizePersistedApproval(raw: unknown): QueuedApprovalItem | null {
 	if (!approvalId) return null;
 	const approval: OutboundApprovalPayload = {
 		approvalId,
+		...(typeof a.botId === "string" && a.botId.trim() ? { botId: a.botId.trim() } : {}),
 		botName: typeof a.botName === "string" && a.botName.trim() ? a.botName : "Chief",
+		...(typeof a.groupId === "string" && a.groupId.trim() ? { groupId: a.groupId.trim() } : {}),
 		title: typeof a.title === "string" ? a.title : "",
 		actionSummary: typeof a.actionSummary === "string" ? a.actionSummary : "",
 		riskCategory: typeof a.riskCategory === "string" ? a.riskCategory : "unknown",
@@ -216,6 +331,7 @@ function normalizePersistedApproval(raw: unknown): QueuedApprovalItem | null {
 export class ChannelManager {
 	#callbacks: ChannelInboundCallbacks;
 	#fetchImpl?: FetchLike;
+	#webSocketFactory?: ChannelWebSocketFactory;
 	#now: () => Date;
 	#dedupWindowMs: number;
 	#maxQueuedBriefings: number;
@@ -232,10 +348,13 @@ export class ChannelManager {
 	#stateLoaded = false;
 	#stateLoadPromise: Promise<void> | null = null;
 	#saveChain: Promise<void> = Promise.resolve();
+	#lifecycleChain: Promise<void> = Promise.resolve();
+	#disposed = false;
 
 	constructor(options: ChannelManagerOptions = {}) {
 		this.#callbacks = options.callbacks ?? {};
 		this.#fetchImpl = options.fetchImpl;
+		this.#webSocketFactory = options.webSocketFactory;
 		this.#now = options.now ?? (() => new Date());
 		this.#dedupWindowMs =
 			typeof options.dedupWindowMs === "number" &&
@@ -414,11 +533,23 @@ export class ChannelManager {
 
 	/**
 	 * Reconcile the live set of channels against `configs`.
-	 * Removed or transport-changed adapters are cleanly stopped; unchanged
-	 * running adapters (including Quiet Hours-only edits) are preserved in-place.
+	 * Serialized via `#lifecycleChain` so overlapping `configure()` / `dispose()` calls
+	 * never leak orphan pollers (e.g. duplicate Telegram 409 Conflict loops).
 	 */
-	async configure(configs: ReadonlyArray<ChannelConfig>): Promise<void> {
+	configure(configs: ReadonlyArray<ChannelConfig>): Promise<void> {
+		const snapshot = [...configs];
+		const run = async (): Promise<void> => {
+			if (this.#disposed) return;
+			await this.#configureSerial(snapshot);
+		};
+		const next = this.#lifecycleChain.then(run, run);
+		this.#lifecycleChain = next.catch(() => undefined);
+		return next;
+	}
+
+	async #configureSerial(configs: ReadonlyArray<ChannelConfig>): Promise<void> {
 		await this.#ensureStateLoaded();
+		if (this.#disposed) return;
 		const now = this.#now();
 
 		const nextById = new Map<string, ChannelConfig>();
@@ -478,6 +609,7 @@ export class ChannelManager {
 
 			const preservedBriefings = existing ? [...existing.queuedBriefings] : [];
 			const preservedApprovals = existing ? [...existing.queuedApprovals] : [];
+			const preservedHistory = existing ? [...existing.deliveryHistory] : [];
 
 			const pendingBriefings = this.#pendingPersistedBriefings.get(config.id);
 			if (pendingBriefings) {
@@ -505,6 +637,7 @@ export class ChannelManager {
 				running: false,
 				queuedBriefings: preservedBriefings,
 				queuedApprovals: preservedApprovals,
+				deliveryHistory: preservedHistory,
 			};
 			this.#entries.set(config.id, entry);
 
@@ -556,17 +689,31 @@ export class ChannelManager {
 			) {
 				continue;
 			}
+			if (
+				!matchesChannelRouting(entry.config, {
+					eventType: "briefing",
+					botId: payload.botId,
+					groupId: payload.groupId,
+					tier: payload.tier,
+				})
+			) {
+				continue;
+			}
 
 			const dedupKey = `${entry.config.id}:briefing:${payload.briefingId}`;
 			if (this.#isDuplicate(dedupKey, now.getTime())) {
-				tasks.push(
-					Promise.resolve({
-						ok: true,
-						channelId: entry.config.id,
-						kind: entry.config.kind,
-						suppressed: "dedup",
-					}),
-				);
+				const res: ChannelSendResult = {
+					ok: true,
+					channelId: entry.config.id,
+					kind: entry.config.kind,
+					suppressed: "dedup",
+				};
+				this.#recordDelivery(entry, "briefing", res, now, {
+					botId: payload.botId,
+					groupId: payload.groupId,
+					summary: payload.title,
+				});
+				tasks.push(Promise.resolve(res));
 				continue;
 			}
 
@@ -577,34 +724,47 @@ export class ChannelManager {
 					queuedAt: now.getTime(),
 				});
 				if (!added) {
-					tasks.push(
-						Promise.resolve({
-							ok: true,
-							channelId: entry.config.id,
-							kind: entry.config.kind,
-							suppressed: "dedup",
-						}),
-					);
-					continue;
-				}
-				queueDirty = true;
-				tasks.push(
-					Promise.resolve({
+					const res: ChannelSendResult = {
 						ok: true,
 						channelId: entry.config.id,
 						kind: entry.config.kind,
-						suppressed: "quiet_hours",
-					}),
-				);
+						suppressed: "dedup",
+					};
+					this.#recordDelivery(entry, "briefing", res, now, {
+						botId: payload.botId,
+						groupId: payload.groupId,
+						summary: payload.title,
+					});
+					tasks.push(Promise.resolve(res));
+					continue;
+				}
+				queueDirty = true;
+				const res: ChannelSendResult = {
+					ok: true,
+					channelId: entry.config.id,
+					kind: entry.config.kind,
+					suppressed: "quiet_hours",
+				};
+				this.#recordDelivery(entry, "briefing", res, now, {
+					botId: payload.botId,
+					groupId: payload.groupId,
+					summary: payload.title,
+				});
+				tasks.push(Promise.resolve(res));
 				continue;
 			}
 
-			const adapter = entry.adapter;
+			const adapter = entry.adapter as SignalAwareChannelAdapter;
 			tasks.push(
-				this.#safeSendWithTimeout(() => adapter.sendBriefing(payload), entry, now).then(res => {
+				this.#safeSendWithTimeout(signal => adapter.sendBriefing(payload, signal), entry, now).then(res => {
 					if (res.ok) {
 						this.#markSent(dedupKey, now.getTime());
 					}
+					this.#recordDelivery(entry, "briefing", res, now, {
+						botId: payload.botId,
+						groupId: payload.groupId,
+						summary: payload.title,
+					});
 					return res;
 				}),
 			);
@@ -643,7 +803,8 @@ export class ChannelManager {
 				queueChanged = true;
 			}
 
-			const adapter = entry.adapter;
+			const entryId = entry.config.id;
+			const adapter = entry.adapter as SignalAwareChannelAdapter;
 			channelFlushTasks.push(
 				(async () => {
 					const channelResults: ChannelSendResult[] = [];
@@ -659,21 +820,40 @@ export class ChannelManager {
 						) {
 							continue;
 						}
-						const dedupKey = `${entry.config.id}:briefing:${payload.briefingId}`;
+						if (
+							!matchesChannelRouting(entry.config, {
+								eventType: "briefing",
+								botId: payload.botId,
+								groupId: payload.groupId,
+								tier: payload.tier,
+							})
+						) {
+							continue;
+						}
+						const dedupKey = `${entryId}:briefing:${payload.briefingId}`;
 						if (this.#isDuplicate(dedupKey, now.getTime())) {
 							channelResults.push({
 								ok: true,
-								channelId: entry.config.id,
+								channelId: entryId,
 								kind: entry.config.kind,
 								suppressed: "dedup",
 							});
 							continue;
 						}
-						const res = await this.#safeSendWithTimeout(() => adapter.sendBriefing(payload), entry, now);
+						const res = await this.#safeSendWithTimeout(
+							signal => adapter.sendBriefing(payload, signal),
+							entry,
+							now,
+						);
+						this.#recordDelivery(entry, "briefing", res, now, {
+							botId: payload.botId,
+							groupId: payload.groupId,
+							summary: payload.title,
+						});
 						if (res.ok) {
 							this.#markSent(dedupKey, now.getTime());
-						} else {
-							retryBriefings.push(item);
+						} else if (!isPermanentChannelFailure(res) && (item.attempts ?? 0) + 1 < MAX_FLUSH_RETRIES) {
+							retryBriefings.push({ ...item, attempts: (item.attempts ?? 0) + 1 });
 						}
 						channelResults.push(res);
 					}
@@ -683,34 +863,52 @@ export class ChannelManager {
 						if (entry.config.allowApprovals === false) {
 							continue;
 						}
-						const dedupKey = `${entry.config.id}:approval:${payload.approvalId}`;
+						if (
+							!matchesChannelRouting(entry.config, {
+								eventType: "approval",
+								botId: payload.botId,
+								groupId: payload.groupId,
+							})
+						) {
+							continue;
+						}
+						const dedupKey = `${entryId}:approval:${payload.approvalId}`;
 						if (this.#isDuplicate(dedupKey, now.getTime())) {
 							channelResults.push({
 								ok: true,
-								channelId: entry.config.id,
+								channelId: entryId,
 								kind: entry.config.kind,
 								suppressed: "dedup",
 							});
 							continue;
 						}
 						const res = await this.#safeSendWithTimeout(
-							() => adapter.sendApproval(payload, item.chatId),
+							signal => adapter.sendApproval(payload, item.chatId, signal),
 							entry,
 							now,
 						);
+						this.#recordDelivery(entry, "approval", res, now, {
+							botId: payload.botId,
+							groupId: payload.groupId,
+							summary: payload.title,
+						});
 						if (res.ok) {
 							this.#markSent(dedupKey, now.getTime());
-						} else {
-							retryApprovals.push(item);
+						} else if (!isPermanentChannelFailure(res) && (item.attempts ?? 0) + 1 < MAX_FLUSH_RETRIES) {
+							retryApprovals.push({ ...item, attempts: (item.attempts ?? 0) + 1 });
 						}
 						channelResults.push(res);
 					}
 
-					if (retryBriefings.length > 0) {
-						entry.queuedBriefings.unshift(...retryBriefings);
-					}
-					if (retryApprovals.length > 0) {
-						entry.queuedApprovals.unshift(...retryApprovals);
+					// Re-lookup live entry in case configure() replaced or removed the channel during flush.
+					const liveEntry = this.#entries.get(entryId);
+					if (liveEntry) {
+						if (retryBriefings.length > 0) {
+							liveEntry.queuedBriefings.unshift(...retryBriefings);
+						}
+						if (retryApprovals.length > 0) {
+							liveEntry.queuedApprovals.unshift(...retryApprovals);
+						}
 					}
 					return channelResults;
 				})(),
@@ -756,17 +954,30 @@ export class ChannelManager {
 			if (entry.config.allowApprovals === false) {
 				continue;
 			}
+			if (
+				!matchesChannelRouting(entry.config, {
+					eventType: "approval",
+					botId: payload.botId,
+					groupId: payload.groupId,
+				})
+			) {
+				continue;
+			}
 
 			const dedupKey = `${entry.config.id}:approval:${payload.approvalId}`;
 			if (this.#isDuplicate(dedupKey, now.getTime())) {
-				tasks.push(
-					Promise.resolve({
-						ok: true,
-						channelId: entry.config.id,
-						kind: entry.config.kind,
-						suppressed: "dedup",
-					}),
-				);
+				const res: ChannelSendResult = {
+					ok: true,
+					channelId: entry.config.id,
+					kind: entry.config.kind,
+					suppressed: "dedup",
+				};
+				this.#recordDelivery(entry, "approval", res, now, {
+					botId: payload.botId,
+					groupId: payload.groupId,
+					summary: payload.title,
+				});
+				tasks.push(Promise.resolve(res));
 				continue;
 			}
 
@@ -777,34 +988,51 @@ export class ChannelManager {
 					...(normalizedChatId ? { chatId: normalizedChatId } : {}),
 				});
 				if (!added) {
-					tasks.push(
-						Promise.resolve({
-							ok: true,
-							channelId: entry.config.id,
-							kind: entry.config.kind,
-							suppressed: "dedup",
-						}),
-					);
-					continue;
-				}
-				queueDirty = true;
-				tasks.push(
-					Promise.resolve({
+					const res: ChannelSendResult = {
 						ok: true,
 						channelId: entry.config.id,
 						kind: entry.config.kind,
-						suppressed: "quiet_hours",
-					}),
-				);
+						suppressed: "dedup",
+					};
+					this.#recordDelivery(entry, "approval", res, now, {
+						botId: payload.botId,
+						groupId: payload.groupId,
+						summary: payload.title,
+					});
+					tasks.push(Promise.resolve(res));
+					continue;
+				}
+				queueDirty = true;
+				const res: ChannelSendResult = {
+					ok: true,
+					channelId: entry.config.id,
+					kind: entry.config.kind,
+					suppressed: "quiet_hours",
+				};
+				this.#recordDelivery(entry, "approval", res, now, {
+					botId: payload.botId,
+					groupId: payload.groupId,
+					summary: payload.title,
+				});
+				tasks.push(Promise.resolve(res));
 				continue;
 			}
 
-			const adapter = entry.adapter;
+			const adapter = entry.adapter as SignalAwareChannelAdapter;
 			tasks.push(
-				this.#safeSendWithTimeout(() => adapter.sendApproval(payload, normalizedChatId), entry, now).then(res => {
+				this.#safeSendWithTimeout(
+					signal => adapter.sendApproval(payload, normalizedChatId, signal),
+					entry,
+					now,
+				).then(res => {
 					if (res.ok) {
 						this.#markSent(dedupKey, now.getTime());
 					}
+					this.#recordDelivery(entry, "approval", res, now, {
+						botId: payload.botId,
+						groupId: payload.groupId,
+						summary: payload.title,
+					});
 					return res;
 				}),
 			);
@@ -817,26 +1045,138 @@ export class ChannelManager {
 		return results;
 	}
 
-	async dispatchText(text: string, options?: { channelId?: string; chatId?: string }): Promise<ChannelSendResult[]> {
+	async dispatchHumanRequest(
+		payload: OutboundHumanRequestPayload,
+		opts?: DispatchHumanRequestOptions,
+	): Promise<ChannelSendResult[]> {
+		if (!this.#stateLoaded) {
+			await this.#ensureStateLoaded();
+		}
+		const now = this.#now();
+		this.#pruneDedup(now.getTime());
+		const normalizedChatId = typeof opts?.chatId === "string" && opts.chatId.trim() ? opts.chatId.trim() : undefined;
+		const bypassQuietHours = opts?.bypassQuietHours !== false;
+		const tasks: Array<Promise<ChannelSendResult>> = [];
+
+		for (const entry of this.#entries.values()) {
+			if (opts?.channelId && entry.config.id !== opts.channelId) continue;
+			if (!entry.config.enabled || !entry.adapter) continue;
+			if (
+				!matchesChannelRouting(entry.config, {
+					eventType: "human_request",
+					botId: payload.botId,
+					groupId: payload.groupId,
+				})
+			) {
+				continue;
+			}
+			const dedupKey = `${entry.config.id}:human_request:${payload.requestId}`;
+			if (this.#isDuplicate(dedupKey, now.getTime())) {
+				const res: ChannelSendResult = {
+					ok: true,
+					channelId: entry.config.id,
+					kind: entry.config.kind,
+					suppressed: "dedup",
+				};
+				this.#recordDelivery(entry, "human_request", res, now, {
+					botId: payload.botId,
+					groupId: payload.groupId,
+					summary: payload.title,
+				});
+				tasks.push(Promise.resolve(res));
+				continue;
+			}
+			if (!bypassQuietHours && isWithinQuietHours(entry.config.quietHours, now)) {
+				const res: ChannelSendResult = {
+					ok: true,
+					channelId: entry.config.id,
+					kind: entry.config.kind,
+					suppressed: "quiet_hours",
+				};
+				this.#recordDelivery(entry, "human_request", res, now, {
+					botId: payload.botId,
+					groupId: payload.groupId,
+					summary: payload.title,
+				});
+				tasks.push(Promise.resolve(res));
+				continue;
+			}
+
+			const adapter = entry.adapter as SignalAwareChannelAdapter;
+			tasks.push(
+				this.#safeSendWithTimeout(
+					signal =>
+						adapter.sendHumanRequest
+							? adapter.sendHumanRequest(payload, normalizedChatId, signal)
+							: adapter.sendText(
+									`🙋 ${payload.botName}: ${payload.title}\n\n${payload.prompt}${payload.url ? `\n${payload.url}` : ""}`,
+									normalizedChatId,
+									signal,
+								),
+					entry,
+					now,
+				).then(res => {
+					if (res.ok) {
+						this.#markSent(dedupKey, now.getTime());
+					}
+					this.#recordDelivery(entry, "human_request", res, now, {
+						botId: payload.botId,
+						groupId: payload.groupId,
+						summary: payload.title,
+					});
+					return res;
+				}),
+			);
+		}
+		return this.#collectSettledResults(tasks);
+	}
+
+	async dispatchText(
+		text: string,
+		options?: { channelId?: string; chatId?: string; botId?: string; groupId?: string },
+	): Promise<ChannelSendResult[]> {
 		const now = this.#now();
 		const tasks: Array<Promise<ChannelSendResult>> = [];
+		const summary = redactBotSecrets(text.trim()).slice(0, 120) || undefined;
 		for (const entry of this.#entries.values()) {
 			if (options?.channelId && entry.config.id !== options.channelId) continue;
 			if (!entry.config.enabled || !entry.adapter) continue;
-			const adapter = entry.adapter;
-			tasks.push(this.#safeSendWithTimeout(() => adapter.sendText(text, options?.chatId), entry, now));
+			if (
+				!matchesChannelRouting(entry.config, {
+					eventType: "text",
+					botId: options?.botId,
+					groupId: options?.groupId,
+				})
+			) {
+				continue;
+			}
+			const adapter = entry.adapter as SignalAwareChannelAdapter;
+			tasks.push(
+				this.#safeSendWithTimeout(signal => adapter.sendText(text, options?.chatId, signal), entry, now).then(
+					res => {
+						this.#recordDelivery(entry, "text", res, now, {
+							botId: options?.botId,
+							groupId: options?.groupId,
+							summary,
+						});
+						return res;
+					},
+				),
+			);
 		}
 		return this.#collectSettledResults(tasks);
 	}
 
 	async testChannel(config: ChannelConfig): Promise<ChannelTestResult> {
-		const adapter = this.#adapterFactory(config, {}, this.#fetchImpl, this.#now);
+		const adapter = this.#adapterFactory(config, {}, this.#fetchImpl, this.#now, {
+			...(this.#webSocketFactory ? { webSocketFactory: this.#webSocketFactory } : {}),
+		});
 		try {
 			return await adapter.testConnection();
 		} catch (err) {
 			return {
 				ok: false,
-				message: err instanceof Error ? err.message : String(err),
+				message: redactBotSecrets(err instanceof Error ? err.message : String(err)),
 			};
 		}
 	}
@@ -845,7 +1185,8 @@ export class ChannelManager {
 		const now = this.#now();
 		const out: ChannelStatusSnapshot[] = [];
 		for (const entry of this.#entries.values()) {
-			const lastError = entry.adapter?.lastError ?? entry.lastError;
+			const rawLastError = entry.adapter?.lastError ?? entry.lastError;
+			const lastError = rawLastError ? redactBotSecrets(rawLastError) : undefined;
 			out.push({
 				id: entry.config.id,
 				name: entry.config.name,
@@ -857,19 +1198,53 @@ export class ChannelManager {
 				queuedApprovals: entry.queuedApprovals.length,
 				...(lastError ? { lastError } : {}),
 				...(entry.lastSentAt ? { lastSentAt: entry.lastSentAt } : {}),
+				deliveryHistory: [...entry.deliveryHistory],
 			});
 		}
 		return out;
 	}
 
-	async dispose(): Promise<void> {
-		await this.#saveChain;
-		const entries = [...this.#entries.values()];
-		this.#entries.clear();
-		this.#dedupTimestamps.clear();
-		for (const entry of entries) {
-			await this.#stopEntry(entry);
+	#recordDelivery(
+		entry: ManagedChannelEntry,
+		kind: ChannelEventType,
+		res: ChannelSendResult,
+		now: Date,
+		meta?: { botId?: string; groupId?: string; summary?: string },
+	): void {
+		const liveEntry = this.#entries.get(entry.config.id) ?? entry;
+		const scrubbedError = res.error ? redactBotSecrets(res.error) : undefined;
+		const scrubbedSummary = meta?.summary ? redactBotSecrets(meta.summary).slice(0, 140) : undefined;
+		liveEntry.deliveryHistory.push({
+			id: randomUUID(),
+			ts: now.getTime(),
+			kind,
+			ok: res.ok,
+			...(res.statusCode !== undefined ? { statusCode: res.statusCode } : {}),
+			...(scrubbedError ? { error: scrubbedError } : {}),
+			...(res.suppressed ? { suppressed: res.suppressed } : {}),
+			...(meta?.botId ? { botId: meta.botId } : {}),
+			...(meta?.groupId ? { groupId: meta.groupId } : {}),
+			...(scrubbedSummary ? { summary: scrubbedSummary } : {}),
+		});
+		if (liveEntry.deliveryHistory.length > MAX_DELIVERY_HISTORY) {
+			liveEntry.deliveryHistory.splice(0, liveEntry.deliveryHistory.length - MAX_DELIVERY_HISTORY);
 		}
+	}
+
+	dispose(): Promise<void> {
+		this.#disposed = true;
+		const run = async (): Promise<void> => {
+			await this.#saveChain;
+			const entries = [...this.#entries.values()];
+			this.#entries.clear();
+			this.#dedupTimestamps.clear();
+			for (const entry of entries) {
+				await this.#stopEntry(entry);
+			}
+		};
+		const next = this.#lifecycleChain.then(run, run);
+		this.#lifecycleChain = next.catch(() => undefined);
+		return next;
 	}
 
 	async #startEntry(entry: ManagedChannelEntry): Promise<void> {
@@ -882,6 +1257,7 @@ export class ChannelManager {
 					this.#telegramOffsets.set(entry.config.id, offset);
 					return this.#persistState();
 				},
+				...(this.#webSocketFactory ? { webSocketFactory: this.#webSocketFactory } : {}),
 			};
 			const adapter = this.#adapterFactory(entry.config, this.#callbacks, this.#fetchImpl, this.#now, hooks);
 			entry.adapter = adapter;
@@ -907,13 +1283,15 @@ export class ChannelManager {
 	}
 
 	#safeSendWithTimeout(
-		fn: () => Promise<ChannelSendResult>,
+		fn: (signal: AbortSignal) => Promise<ChannelSendResult>,
 		entry: ManagedChannelEntry,
 		now: Date,
 	): Promise<ChannelSendResult> {
 		const deferred = Promise.withResolvers<ChannelSendResult>();
+		const abortController = new AbortController();
 		const timer = setTimeout(() => {
 			const error = `Channel delivery timed out after ${this.#sendTimeoutMs}ms`;
+			abortController.abort(new Error(error));
 			entry.lastError = error;
 			deferred.resolve({
 				ok: false,
@@ -926,7 +1304,7 @@ export class ChannelManager {
 
 		let pending: Promise<ChannelSendResult>;
 		try {
-			pending = fn();
+			pending = fn(abortController.signal);
 		} catch (err) {
 			clearTimeout(timer);
 			const error = err instanceof Error ? err.message : String(err);

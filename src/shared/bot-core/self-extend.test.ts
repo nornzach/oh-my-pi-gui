@@ -659,4 +659,30 @@ describe("BotSelfExtendManager (Canary-gated self-extension + MCP safe merge + W
 		expect((await manager.remove("shared-slug", "extension")).ok).toBe(true);
 		expect(await manager.listManaged()).toEqual([]);
 	});
+
+	it("validates http:/https: URLs in forgeMcpServer and rejects unsafe schemes or malformed URLs (P2-32)", async () => {
+		const agentDir = await makeTempDir("omp-self-ext-url-agent-");
+		const brainDir = await makeTempDir("omp-self-ext-url-brain-");
+		const brainFs = new BotBrainFs(brainDir);
+		await brainFs.ensureInitialized();
+
+		const manager = new BotSelfExtendManager({ agentDir, brainFs });
+
+		for (const badUrl of [
+			"file:///etc/passwd",
+			"javascript:alert(1)",
+			"ftp://example.com/mcp",
+			"not-a-url",
+			"https://example.com/mcp\nX-Injected: 1",
+		]) {
+			const res = await manager.forgeMcpServer({ name: "bad-url-mcp", url: badUrl });
+			expect(res.ok, badUrl).toBe(false);
+			expect(res.error, badUrl).toMatch(/url|http/i);
+		}
+
+		const okHttps = await manager.forgeMcpServer({ name: "good-https-mcp", url: "https://mcp.example.com/v1" });
+		expect(okHttps.ok).toBe(true);
+		const okHttp = await manager.forgeMcpServer({ name: "good-http-mcp", url: "http://127.0.0.1:8787/mcp" });
+		expect(okHttp.ok).toBe(true);
+	});
 });

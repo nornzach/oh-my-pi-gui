@@ -1,4 +1,15 @@
-import { Activity, Brain, CalendarClock, MessageCircleQuestion, Minimize2, RotateCcw, Sparkles } from "lucide-react";
+import {
+	Activity,
+	Brain,
+	CalendarClock,
+	Download,
+	MessageCircleQuestion,
+	Minimize2,
+	RotateCcw,
+	Sparkles,
+	Square,
+	Users,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
@@ -110,7 +121,7 @@ export function BotSlashPopover({
 
 	const items = useMemo<BotSlashItem[]>(() => {
 		const builtins: BotSlashItem[] = [
-			...(scope === "bot" && canAside
+			...(canAside
 				? [
 						{
 							id: "btw",
@@ -119,6 +130,25 @@ export function BotSlashPopover({
 							description: t("bots.slash.btw"),
 							kind: "builtin" as const,
 							insertText: "/btw ",
+						},
+					]
+				: []),
+			{
+				id: "stop",
+				command: "/stop",
+				label: "/stop",
+				description: t("bots.slash.stop"),
+				kind: "builtin",
+			},
+			...(scope === "group"
+				? [
+						{
+							id: "roundtable",
+							command: "/roundtable",
+							label: "/roundtable",
+							description: t("bots.slash.roundtable"),
+							kind: "builtin" as const,
+							insertText: "/roundtable ",
 						},
 					]
 				: []),
@@ -140,22 +170,25 @@ export function BotSlashPopover({
 				description: t("bots.slash.memory"),
 				kind: "builtin",
 			},
-			...(scope === "bot"
-				? [
-						{
-							id: "routine",
-							command: "/routine",
-							label: "/routine",
-							description: t("bots.slash.routine"),
-							kind: "builtin" as const,
-						},
-					]
-				: []),
+			{
+				id: "routine",
+				command: "/routine",
+				label: "/routine",
+				description: t("bots.slash.routine"),
+				kind: "builtin",
+			},
 			{
 				id: "compact",
 				command: "/compact",
 				label: "/compact",
 				description: t("bots.slash.compact"),
+				kind: "builtin",
+			},
+			{
+				id: "export",
+				command: "/export",
+				label: "/export",
+				description: t("bots.slash.export"),
 				kind: "builtin",
 			},
 			{
@@ -176,10 +209,10 @@ export function BotSlashPopover({
 		}));
 		const all = [...builtins, ...skillItems];
 		const needle = query.trim().toLowerCase();
-		if (!needle) return all.slice(0, 14);
-		return all
-			.filter(item => item.command.toLowerCase().includes(needle) || item.description.toLowerCase().includes(needle))
-			.slice(0, 14);
+		if (!needle) return all;
+		return all.filter(
+			item => item.command.toLowerCase().includes(needle) || item.description.toLowerCase().includes(needle),
+		);
 	}, [canAside, query, scope, skills, t]);
 
 	const workspaceActive = useBotWorkspaceActive();
@@ -226,6 +259,10 @@ export function BotSlashPopover({
 		switch (item.id) {
 			case "btw":
 				return <MessageCircleQuestion size={12} className="shrink-0 text-(--omp-accent)" />;
+			case "stop":
+				return <Square size={11} className="shrink-0 text-(--omp-error)" />;
+			case "roundtable":
+				return <Users size={12} className="shrink-0 text-(--omp-accent)" />;
 			case "reset":
 				return <RotateCcw size={12} className="shrink-0 text-(--omp-muted)" />;
 			case "memory":
@@ -234,6 +271,8 @@ export function BotSlashPopover({
 				return <CalendarClock size={12} className="shrink-0 text-(--omp-accent)" />;
 			case "compact":
 				return <Minimize2 size={12} className="shrink-0 text-(--omp-muted)" />;
+			case "export":
+				return <Download size={12} className="shrink-0 text-(--omp-accent)" />;
 			default:
 				return <Activity size={12} className="shrink-0 text-(--omp-muted)" />;
 		}

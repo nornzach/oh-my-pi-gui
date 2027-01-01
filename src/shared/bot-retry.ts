@@ -129,18 +129,40 @@ const USER_CANCEL_PATTERNS: RegExp[] = [
 	/\bretry cancell?ed\b/i,
 ];
 
+const AUTH_FAILURE_RE =
+	/\b(?:authentication\s+(?:failed|error|required|invalid|rejected|denied|expired)|invalid\s+authentication|auth\s+failed)\b/i;
+
+const BILLING_FAILURE_RE =
+	/\b(?:billing\s+(?:disabled|error|issue|limit|suspended|required|not\s+active|hard\s+limit|account\s+(?:disabled|suspended|inactive))|hard\s+limit\s+for\s+billing|current\s+billing\s+period)\b/i;
+
+const PERMANENT_TLS_CERT_PATTERNS: RegExp[] = [
+	/\bCERT_HAS_EXPIRED\b/i,
+	/\bERR_TLS_CERT_ALTNAME_INVALID\b/i,
+	/\bDEPTH_ZERO_SELF_SIGNED_CERT\b/i,
+	/\bSELF_SIGNED_CERT_IN_CHAIN\b/i,
+	/\bUNABLE_TO_VERIFY_LEAF_SIGNATURE\b/i,
+	/\bUNABLE_TO_GET_ISSUER_CERT(?:_LOCALLY)?\b/i,
+	/\bERR_TLS_CERT_SIGNATURE_ALGORITHM_UNSUPPORTED\b/i,
+	/\bCERT_NOT_YET_VALID\b/i,
+	/\bCERT_REVOKED\b/i,
+	/\bHostname\/IP does not match certificate's altnames\b/i,
+	/\bcertificate has expired\b/i,
+	/\bself[- ]signed certificate\b/i,
+	/\bunable to verify the first certificate\b/i,
+];
+
 const NON_RETRYABLE_PATTERNS: RegExp[] = [
 	...USER_CANCEL_PATTERNS,
+	...PERMANENT_TLS_CERT_PATTERNS,
 	/\b(?:http|status|code|error)\s*[:=]?\s*(400|401|402|403|404|422)\b/i,
 	/^\s*(400|401|402|403|404|422)\s+[a-z]/i,
 	/\bunauthorized\b/i,
 	/\bforbidden\b/i,
 	/\binvalid[ _-]?api[ _-]?key\b/i,
-	/\bauthentication\b/i,
-	/\bauth failed\b/i,
+	AUTH_FAILURE_RE,
 	/\binsufficient[ _-]?quota\b/i,
 	/\bquota exceeded\b/i,
-	/\bbilling\b/i,
+	BILLING_FAILURE_RE,
 	/\bcredit balance\b/i,
 	/\bpayment required\b/i,
 	/\bcontext[ _-]?length[ _-]?exceeded\b/i,
@@ -202,6 +224,7 @@ const RETRYABLE_PATTERNS: RegExp[] = [
 	/\brequest was aborted\b/i,
 	/\bthe operation was aborted\b/i,
 	/\bbot run aborted\b/i,
+	/\bbot run stalled\b/i,
 	/\bpremature close\b/i,
 	/\bunexpected eof\b/i,
 	/\bterminated\b/i,
@@ -549,14 +572,16 @@ const SESSION_POISON_EXCLUDED_HTTP_STATUSES = new Set([401, 402, 403, 404]);
 
 const SESSION_POISON_EXCLUDED_PATTERNS: RegExp[] = [
 	...USER_CANCEL_PATTERNS,
+	...PERMANENT_TLS_CERT_PATTERNS,
 	/\b(?:http|status|code|error)\s*[:=]?\s*(401|402|403|404)\b/i,
 	/^\s*(401|402|403|404)\s+[a-z]/i,
 	/\bunauthorized\b/i,
 	/\bforbidden\b/i,
 	/\binvalid[ _-]?api[ _-]?key\b/i,
+	AUTH_FAILURE_RE,
 	/\bquota[ _-]?exceeded\b/i,
 	/\binsufficient[ _-]?quota\b/i,
-	/\bbilling\b/i,
+	BILLING_FAILURE_RE,
 	/\bcredit balance\b/i,
 	/\bpayment required\b/i,
 	/\bmodel[ _-]?not[ _-]?found\b/i,
@@ -822,6 +847,7 @@ export function normalizeFallbackModels(raw: unknown, primaryModel?: string | nu
 
 const HARD_NON_RECOVERABLE_PATTERNS: RegExp[] = [
 	...USER_CANCEL_PATTERNS,
+	...PERMANENT_TLS_CERT_PATTERNS,
 	/controlling this bot['’]s computer/i,
 	/computer is not enabled/i,
 	/\bcost[ _-]?cap\b/i,
@@ -839,14 +865,13 @@ const MODEL_FAILOVER_ELIGIBLE_PATTERNS: RegExp[] = [
 	/\bmodel\b[^\n]{0,60}\bnot found\b/i,
 	/\bquota[ _-]?exceeded\b/i,
 	/\binsufficient[ _-]?quota\b/i,
-	/\bbilling\b/i,
+	BILLING_FAILURE_RE,
 	/\bcredit[ _-]?balance\b/i,
 	/\bpayment[ _-]?required\b/i,
 	/\bbad[ _-]?request(?:[ _-]?error)?\b/i,
 	/\binvalid[ _-]?request(?:[ _-]?error)?\b/i,
 	/\binvalid[ _-]?api[ _-]?key\b/i,
-	/\bauthentication\b/i,
-	/\bauth failed\b/i,
+	AUTH_FAILURE_RE,
 	/\bunauthorized\b/i,
 	/\bforbidden\b/i,
 	/\bempty stop after retry cap\b/i,

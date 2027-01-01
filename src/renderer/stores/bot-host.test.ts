@@ -1,16 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
 	BotActiveCompanionCall,
+	BotApproval,
+	BotBriefing,
 	BotCancelDelegationResult,
 	BotConnectorActionResult,
 	BotConnectorItem,
+	BotDeferredApproval,
 	BotDelegation,
 	BotEvent,
+	BotGroup,
 	BotGroupMessage,
+	BotGroupSession,
 	BotMessage,
 	BotProfile,
 	BotRoutine,
 	BotRoutineProposal,
+	BotRun,
+	BotTerminalEvent,
 } from "../../shared/bot-protocol";
 import { useBotAttentionStore } from "./bot-attention";
 import {
@@ -25,9 +32,16 @@ import {
 	mergeGroupMessages,
 	mergeMessages,
 	readLocalHostProfile,
+	selectActiveRunCount,
+	selectBotRunSummary,
+	selectPendingApprovalsCount,
+	selectRunningRunsByBot,
+	selectUnreadBriefingsCount,
 	useBotHostStore,
 	writeLocalHostProfile,
 } from "./bot-host";
+import { useCostAlertsStore } from "./cost-alerts";
+import { useNotificationsStore } from "./notifications";
 import { useToastStore } from "./toast";
 import { useUiStore } from "./ui";
 
@@ -4156,7 +4170,7 @@ describe("Plan 25 Chief of Staff executive store state, actions, events & compan
 		).toBe(true);
 		expect(useBotAttentionStore.getState().totalAttention).toBe(1);
 
-		// 2. briefing.created updates targetSummaries & unreadCounts for non-silent_log tiers; proactive/urgent also fires toast without double-counting attention
+		// 2. briefing.created updates targetSummaries & briefings without inflating unreadCounts (P1-14); proactive/urgent also fires toast and attention counts unread briefings cleanly
 		useToastStore.setState({ toasts: [] });
 		listenerState.handler?.({
 			type: "briefing.created",
@@ -4179,7 +4193,7 @@ describe("Plan 25 Chief of Staff executive store state, actions, events & compan
 			lastMessageAt: 100,
 			lastPreview: "Quiet Digest",
 		});
-		expect(useBotHostStore.getState().unreadCounts["bot:chief"]).toBe(1);
+		expect(useBotHostStore.getState().unreadCounts["bot:chief"]).toBeUndefined();
 		expect(useBotAttentionStore.getState().totalAttention).toBe(2);
 
 		listenerState.handler?.({
@@ -4207,8 +4221,44 @@ describe("Plan 25 Chief of Staff executive store state, actions, events & compan
 			lastMessageAt: 101,
 			lastPreview: "CI Pipeline Red",
 		});
-		expect(useBotHostStore.getState().unreadCounts["bot:chief"]).toBe(2);
+		expect(useBotHostStore.getState().unreadCounts["bot:chief"]).toBeUndefined();
 		expect(useBotAttentionStore.getState().totalAttention).toBe(3);
+
+		// Reading both briefings via briefing.updated clears totalAttention cleanly back to 1 (no ghost unreadCounts!)
+		listenerState.handler?.({
+			type: "briefing.updated",
+			briefing: {
+				id: "bf-digest-1",
+				botId: "chief",
+				tier: "digest",
+				title: "Quiet Digest",
+				summary: "Low priority recap",
+				bodyMd: "Body",
+				topicTags: [],
+				deliveredAt: 100,
+				readAt: 200,
+				rating: 0,
+				createdAt: 100,
+			},
+		});
+		listenerState.handler?.({
+			type: "briefing.updated",
+			briefing: {
+				id: "bf-urgent-1",
+				botId: "chief",
+				tier: "urgent",
+				title: "CI Pipeline Red",
+				summary: "Main branch build failed",
+				bodyMd: "Body",
+				topicTags: [],
+				deliveredAt: 101,
+				readAt: 201,
+				rating: 0,
+				createdAt: 101,
+			},
+		});
+		expect(useBotHostStore.getState().unreadCounts["bot:chief"]).toBeUndefined();
+		expect(useBotAttentionStore.getState().totalAttention).toBe(1);
 
 		// 3. brain.committed lazily refreshes brainFiles
 		listenerState.handler?.({
@@ -7411,5 +7461,2431 @@ describe("Plan 25 Chief of Staff executive store state, actions, events & compan
 				fallbackModels: ["openai/gpt-5", "google/gemini-2.5-pro"],
 			}),
 		);
+	});
+
+	it("P0-11: keeps 20s background observer pingTimer alive after receiving frames while resetting 65s watchdog", async () => {
+		vi.useFakeTimers();
+		const hostBUrl = "http://100.90.1.30:18780";
+		const savedHosts = [{ id: "host-b", name: "Host B", baseUrl: hostBUrl, lastConnectedAt: 1 }];
+		const origWs = globalThis.WebSocket;
+		const sentFrames: string[] = [];
+		const listeners: Record<string, Array<(ev: unknown) => void>> = {};
+		let activeSocket: {
+			url: string;
+			readyState: number;
+			sent: string[];
+			close: () => void;
+			send: (d: string) => void;
+			addEventListener: (t: string, cb: (ev: unknown) => void) => void;
+			emit: (t: string, ev?: unknown) => void;
+		} | null = null;
+
+		class PingFakeWs {
+			static OPEN = 1;
+			readyState = 0;
+			sent = sentFrames;
+			url: string;
+			constructor(url: string | URL) {
+				this.url = String(url);
+				activeSocket = this;
+			}
+			addEventListener(type: string, cb: (ev: unknown) => void) {
+				if (!listeners[type]) listeners[type] = [];
+				listeners[type].push(cb);
+			}
+			send(data: string) {
+				sentFrames.push(data);
+			}
+			close() {
+				this.readyState = 3;
+			}
+			emit(type: string, ev?: unknown) {
+				if (type === "open") this.readyState = 1;
+				for (const cb of listeners[type] ?? []) cb(ev);
+			}
+		}
+
+		try {
+			globalThis.WebSocket = PingFakeWs as unknown as typeof WebSocket;
+			(globalThis as Record<string, unknown>).window = {
+				omp: {
+					botHost: {
+						listSavedHosts: vi.fn(async () => savedHosts),
+						selectSavedHost: vi.fn(async () => ({ baseUrl: hostBUrl, token: "tok-b", host: savedHosts[0] })),
+						getCredential: vi.fn(async () => null),
+						setCredential: vi.fn(async () => {}),
+						clearCredential: vi.fn(async () => {}),
+					},
+				},
+			};
+			globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				if (String(input) === `${hostBUrl}/api/events` && init?.method === "POST") {
+					return jsonResponse({ ticket: "bg-ping-ticket" });
+				}
+				return jsonResponse({}, 404);
+			}) as unknown as typeof fetch;
+
+			useBotHostStore.setState({
+				hostMode: "local",
+				connection: null,
+				connected: true,
+				connectionState: "connected",
+				savedRemoteHosts: savedHosts,
+				hostRostersByKey: {
+					"remote:host-b": {
+						hostKey: "remote:host-b",
+						status: "online",
+						latencyMs: 10,
+						appVersion: "1.13.0",
+						gitCommit: null,
+						hostVersion: "2",
+						backend: "native",
+						capabilities: [],
+						canSelfUpgrade: true,
+						bots: [bot("b-chief")],
+						groups: [],
+						resolvedBaseUrl: hostBUrl,
+						latestSeq: 1,
+						loadedAt: Date.now(),
+						error: null,
+					},
+				},
+			});
+
+			useBotHostStore.getState().syncBackgroundHostObservers();
+			await vi.advanceTimersByTimeAsync(10);
+			expect(activeSocket).not.toBeNull();
+			activeSocket!.emit("open");
+
+			// Receive an immediate server frame (previously destroyed pingTimer on first frame!).
+			activeSocket!.emit("message", { data: JSON.stringify({ type: "ping", ts: 123 }) });
+			expect(sentFrames.map(s => JSON.parse(s))).toEqual([{ type: "pong", ts: 123 }]);
+			sentFrames.length = 0;
+
+			// Advance 20s -> client heartbeat ping MUST still fire!
+			await vi.advanceTimersByTimeAsync(20_000);
+			expect(sentFrames.some(s => JSON.parse(s).type === "ping")).toBe(true);
+			sentFrames.length = 0;
+
+			// Receive pong, advance another 20s -> next client heartbeat ping MUST still fire!
+			activeSocket!.emit("message", { data: JSON.stringify({ type: "pong", ts: 456 }) });
+			await vi.advanceTimersByTimeAsync(20_000);
+			expect(sentFrames.some(s => JSON.parse(s).type === "ping")).toBe(true);
+		} finally {
+			useBotHostStore.getState().stopBackgroundHostObservers();
+			globalThis.WebSocket = origWs;
+			vi.useRealTimers();
+		}
+	});
+
+	it("P0-12: disconnect() caches outgoing host as offline/null latency and does NOT immediately reconnect a background WS to it", async () => {
+		const hostAUrl = "http://100.90.1.40:18780";
+		const hostBUrl = "http://100.90.1.41:18780";
+		const savedHosts = [
+			{ id: "host-a", name: "Host A", baseUrl: hostAUrl, lastConnectedAt: 2 },
+			{ id: "host-b", name: "Host B", baseUrl: hostBUrl, lastConnectedAt: 1 },
+		];
+		const ticketCalls: string[] = [];
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				botHost: {
+					listSavedHosts: vi.fn(async () => savedHosts),
+					selectSavedHost: vi.fn(async (id: string) => {
+						const found = savedHosts.find(h => h.id === id);
+						return found ? { baseUrl: found.baseUrl, token: `tok-${id}`, host: found } : null;
+					}),
+					getCredential: vi.fn(async () => null),
+					setCredential: vi.fn(async () => {}),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith("/api/events") && init?.method === "POST") {
+				ticketCalls.push(url);
+				return jsonResponse({ ticket: "bg-ticket" });
+			}
+			return jsonResponse({}, 404);
+		}) as unknown as typeof fetch;
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection: { baseUrl: hostAUrl, token: "tok-host-a" },
+			connected: true,
+			connectionState: "connected",
+			hostBootstrapLoaded: true,
+			bots: [bot("a-chief")],
+			savedRemoteHosts: savedHosts,
+			hostRostersByKey: {
+				"remote:host-a": {
+					hostKey: "remote:host-a",
+					status: "online",
+					latencyMs: 18,
+					appVersion: "1.13.0",
+					gitCommit: null,
+					hostVersion: "2",
+					backend: "native",
+					capabilities: [],
+					canSelfUpgrade: true,
+					bots: [bot("a-chief")],
+					groups: [],
+					resolvedBaseUrl: hostAUrl,
+					loadedAt: Date.now(),
+					error: null,
+				},
+				"remote:host-b": {
+					hostKey: "remote:host-b",
+					status: "online",
+					latencyMs: 22,
+					appVersion: "1.13.0",
+					gitCommit: null,
+					hostVersion: "2",
+					backend: "native",
+					capabilities: [],
+					canSelfUpgrade: true,
+					bots: [bot("b-chief")],
+					groups: [],
+					resolvedBaseUrl: hostBUrl,
+					loadedAt: Date.now(),
+					error: null,
+				},
+			},
+		});
+
+		useBotHostStore.getState().syncBackgroundHostObservers();
+		await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+		expect(FakeWebSocket.instances[0]!.url).toContain("100.90.1.41");
+		ticketCalls.length = 0;
+
+		// Disconnect Host A -> cached entry MUST be offline with latencyMs: null, and NO background WS opens to Host A!
+		useBotHostStore.getState().disconnect();
+		await new Promise(resolve => setTimeout(resolve, 25));
+
+		const hostACache = useBotHostStore.getState().hostRostersByKey["remote:host-a"];
+		expect(hostACache?.status).toBe("offline");
+		expect(hostACache?.latencyMs).toBeNull();
+		expect(ticketCalls.filter(u => u.includes("100.90.1.40"))).toHaveLength(0);
+		expect(FakeWebSocket.instances.filter(ws => ws.url.includes("100.90.1.40"))).toHaveLength(0);
+		// Unaffected Host B observer stays open!
+		expect(FakeWebSocket.instances[0]!.readyState).toBe(0);
+
+		useBotHostStore.getState().stopBackgroundHostObservers();
+	});
+
+	it("P1-10: listMemories fetches remote /api/memory without requiring agent-waits capability and handles 404 gracefully", async () => {
+		const memItem = {
+			id: "mem-1",
+			scope: "bot" as const,
+			scopeId: "b1",
+			content: "Always use Bun",
+			pinned: true,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		let return404 = false;
+		const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+			if (String(input).includes("/api/memory")) {
+				if (return404) return jsonResponse({ error: "Not found" }, 404);
+				return jsonResponse({ items: [memItem] });
+			}
+			return jsonResponse({}, 404);
+		});
+		globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection: { baseUrl: "https://remote.example.com", token: "tok" },
+			connected: true,
+			hostBootstrapLoaded: true,
+			hostCapabilities: ["memory-fts"], // explicitly lacks "agent-waits"
+		});
+
+		const items = await useBotHostStore.getState().listMemories({ scope: "bot", scopeId: "b1" });
+		expect(items).toHaveLength(1);
+		expect(items[0]?.id).toBe("mem-1");
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+		// Also works before bootstrap populates capabilities, falling back cleanly to [] on 404
+		useBotHostStore.setState({ hostCapabilities: [], hostBootstrapLoaded: false });
+		return404 = true;
+		const fallbackItems = await useBotHostStore.getState().listMemories({ scope: "bot", scopeId: "b1" });
+		expect(fallbackItems).toEqual([]);
+	});
+
+	it("P1-11: navigateHistory cancels an in-flight host switch when jumping back to activeKey", async () => {
+		const hostAUrl = "http://100.90.1.50:18780";
+		const hostBUrl = "http://100.90.1.51:18780";
+		const botA1 = { ...bot("a1"), name: "A1", isMain: true };
+		const botA2 = { ...bot("a2"), name: "A2" };
+		const savedHosts = [
+			{ id: "host-a", name: "Host A", baseUrl: hostAUrl, lastConnectedAt: 2 },
+			{ id: "host-b", name: "Host B", baseUrl: hostBUrl, lastConnectedAt: 1 },
+		];
+		const probeBDeferred = Promise.withResolvers<Response>();
+		let probeBAborted = false;
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				botHost: {
+					listSavedHosts: vi.fn(async () => savedHosts),
+					selectSavedHost: vi.fn(async (id: string) => {
+						const found = savedHosts.find(h => h.id === id);
+						return found ? { baseUrl: found.baseUrl, token: `tok-${id}`, host: found } : null;
+					}),
+					getCredential: vi.fn(async () => null),
+					setCredential: vi.fn(async () => {}),
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+		globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url === `${hostBUrl}/api/events` && init?.method === "POST") {
+				init.signal?.addEventListener("abort", () => {
+					probeBAborted = true;
+				});
+				return probeBDeferred.promise;
+			}
+			return Promise.resolve(jsonResponse({ messages: [] }));
+		}) as unknown as typeof fetch;
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection: { baseUrl: hostAUrl, token: "tok-host-a" },
+			connected: true,
+			connectionState: "connected",
+			hostBootstrapLoaded: true,
+			bots: [botA1, botA2],
+			activeBotId: botA2.id,
+			activeTarget: { kind: "bot", id: botA2.id },
+			savedRemoteHosts: savedHosts,
+			navHistory: [
+				{ hostKey: "remote:host-a", target: { kind: "bot", id: botA1.id } },
+				{ hostKey: "remote:host-b", target: { kind: "bot", id: "b1" } },
+				{ hostKey: "remote:host-a", target: { kind: "bot", id: botA2.id } },
+			],
+			navIndex: 2,
+		});
+
+		// First Cmd+[ starts slow cross-host switch to Host B (navIndex -> 1).
+		const navToB = useBotHostStore
+			.getState()
+			.navigateHistory(-1)
+			.catch(() => undefined);
+		await vi.waitFor(() => expect(useBotHostStore.getState().switchingToHostKey).toBe("remote:host-b"));
+
+		// Second Cmd+[ jumps to index 0 (remote:host-a === activeKey!) -> MUST cancel in-flight Host B switch!
+		await useBotHostStore.getState().navigateHistory(-1);
+		expect(probeBAborted).toBe(true);
+		expect(useBotHostStore.getState().switchingToHostKey).toBeNull();
+		expect(useBotHostStore.getState().switchingHostId).toBeNull();
+		expect(useBotHostStore.getState().activeTarget).toEqual({ kind: "bot", id: botA1.id });
+
+		// Even if Host B's probe resolves late, Host A stays active and navIndex stays 0!
+		probeBDeferred.resolve(jsonResponse({ ticket: "late-ticket" }));
+		await navToB;
+		expect(useBotHostStore.getState().connection?.baseUrl).toBe(hostAUrl);
+		expect(useBotHostStore.getState().navIndex).toBe(0);
+	});
+
+	it("P1-12: guards renameThread, archiveThread, unarchiveThread, deleteThread, and cancelDelegation against mid-flight host switches", async () => {
+		const renameDeferred = Promise.withResolvers<Response>();
+		const archiveDeferred = Promise.withResolvers<Response>();
+		const unarchiveDeferred = Promise.withResolvers<Response>();
+		const deleteDeferred = Promise.withResolvers<Response>();
+		const cancelDelDeferred = Promise.withResolvers<Response>();
+
+		globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith("/api/threads/th-1") && init?.method === "PATCH") {
+				const body = JSON.parse(String(init.body ?? "{}")) as { title?: string; archived?: boolean };
+				if (body.title) return renameDeferred.promise;
+				if (body.archived === true) return archiveDeferred.promise;
+				if (body.archived === false) return unarchiveDeferred.promise;
+			}
+			if (url.endsWith("/api/threads/th-1") && init?.method === "DELETE") return deleteDeferred.promise;
+			if (url.endsWith("/api/delegations/W1/cancel")) return cancelDelDeferred.promise;
+			return Promise.resolve(jsonResponse({}));
+		}) as unknown as typeof fetch;
+
+		const oldConn = { baseUrl: "https://host-a.example.com", token: "tok-a" };
+		const newConn = { baseUrl: "https://host-b.example.com", token: "tok-b" };
+		const hostBThread = {
+			id: "th-1",
+			botId: "b1",
+			title: "Host B Thread",
+			parentThreadId: null,
+			branchMessageId: "m1",
+			archived: false,
+			createdAt: 10,
+			updatedAt: 10,
+		};
+		const hostBDelegation = {
+			id: "del-b1",
+			workRef: "W1",
+			fromBotId: "b1",
+			toBotId: "b2",
+			toBotName: "Worker",
+			fromRunId: "r1",
+			goal: "Host B work",
+			state: "running" as const,
+			result: null,
+			createdAt: 10,
+			updatedAt: 10,
+		};
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection: oldConn,
+			connected: true,
+			bots: [bot("b1")],
+			threadsByBot: { b1: [{ ...hostBThread, title: "Host A Thread" }] },
+			delegations: [{ ...hostBDelegation, id: "del-a1", goal: "Host A work" }],
+		});
+
+		const pRename = useBotHostStore.getState().renameThread("th-1", "Renamed on A");
+		const pArchive = useBotHostStore.getState().archiveThread("th-1");
+		const pUnarchive = useBotHostStore.getState().unarchiveThread("b1", "th-1");
+		const pDelete = useBotHostStore.getState().deleteThread("th-1");
+		const pCancelDel = useBotHostStore.getState().cancelDelegation("W1", "stop");
+
+		// Switch to Host B before any of Host A's requests settle (bumps connection + disconnect bumps modeSwitchGeneration)
+		useBotHostStore.getState().disconnect();
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection: newConn,
+			connected: true,
+			bots: [bot("b1")],
+			threadsByBot: { b1: [hostBThread] },
+			activeThreadIdByBot: { b1: "th-1" },
+			threadMessages: { "th-1": [] },
+			delegations: [hostBDelegation],
+		});
+
+		renameDeferred.resolve(jsonResponse({ thread: { ...hostBThread, title: "Renamed on A" } }));
+		archiveDeferred.resolve(jsonResponse({ thread: { ...hostBThread, archived: true } }));
+		unarchiveDeferred.resolve(jsonResponse({ thread: { ...hostBThread, title: "Restored on A", archived: false } }));
+		deleteDeferred.resolve(jsonResponse({ ok: true }));
+		cancelDelDeferred.resolve(jsonResponse({ cancelled: true, workRef: "W1" }));
+
+		await Promise.all([pRename, pArchive, pUnarchive, pDelete, pCancelDel]);
+
+		// Host B's thread and W1 delegation MUST remain completely untouched!
+		expect(useBotHostStore.getState().threadsByBot.b1).toEqual([hostBThread]);
+		expect(useBotHostStore.getState().activeThreadIdByBot.b1).toBe("th-1");
+		expect(useBotHostStore.getState().delegations[0]?.state).toBe("running");
+	});
+
+	it("P1-13 & P1-54: clears stale messages on external reset / authoritative empty fetch, and respects lastMessageAt & gap-skip for groupMessagesLoaded", async () => {
+		const revokeSpy = vi.fn();
+		const origRevoke = URL.revokeObjectURL;
+		URL.revokeObjectURL = revokeSpy;
+		try {
+			const b1 = { ...bot("b1"), isMain: true };
+			const grpEmpty = {
+				id: "g-empty",
+				name: "Empty Group",
+				notice: "",
+				memberIds: [b1.id],
+				adminBotId: b1.id,
+				mode: "everyone" as const,
+				workDir: null,
+				createdAt: 1,
+				updatedAt: 1,
+			};
+			const grpTruncated = {
+				...grpEmpty,
+				id: "g-trunc",
+				name: "Truncated Group",
+			};
+			const grpGap = {
+				...grpEmpty,
+				id: "g-gap",
+				name: "Gapped Group",
+			};
+
+			let dmResponse: BotMessage[] = [];
+			let groupResponse: BotGroupMessage[] = [];
+			let threadResponse: BotMessage[] = [];
+			const localBridge = {
+				bootstrap: vi.fn(async () => ({
+					...bootstrap([b1]),
+					groups: [grpEmpty, grpTruncated, grpGap],
+					// g-trunc omitted from bootstrap groupMessages even though lastMessageAt !== null!
+					// g-gap sends a disjoint newer page of size perGroupLimit (Math.floor(250/3) = 83)
+					groupMessages: Array.from({ length: 83 }, (_, idx) => ({
+						id: `g-gap-new-${idx}`,
+						groupId: grpGap.id,
+						runId: null,
+						senderKind: "bot" as const,
+						senderBotId: b1.id,
+						content: `new ${idx}`,
+						mentions: [],
+						intent: "visible" as const,
+						createdAt: 10_000 + idx,
+					})),
+					targetSummaries: {
+						[`bot:${b1.id}`]: { lastMessageAt: null, lastPreview: null, unreadCount: 0, lastReadAt: null },
+						[`group:${grpEmpty.id}`]: {
+							lastMessageAt: null,
+							lastPreview: null,
+							unreadCount: 0,
+							lastReadAt: null,
+						},
+						[`group:${grpTruncated.id}`]: {
+							lastMessageAt: 5_000,
+							lastPreview: "Hidden by truncation",
+							unreadCount: 1,
+							lastReadAt: null,
+						},
+						[`group:${grpGap.id}`]: {
+							lastMessageAt: 10_082,
+							lastPreview: "new 82",
+							unreadCount: 0,
+							lastReadAt: 10_082,
+						},
+					},
+				})),
+				loadMessages: vi.fn(async (_botId: string, opts?: { threadId?: string | null }) =>
+					opts?.threadId ? threadResponse : dmResponse,
+				),
+				loadGroupMessages: vi.fn(async () => groupResponse),
+				onEvent: vi.fn(() => () => {}),
+			};
+			(globalThis as Record<string, unknown>).window = { omp: { bots: localBridge, botHost: credentialStore } };
+
+			useBotHostStore.setState({
+				hostMode: "local",
+				connected: true,
+				hostBootstrapLoaded: true,
+				bots: [b1],
+				groups: [grpEmpty, grpTruncated, grpGap],
+				activeBotId: b1.id,
+				activeTarget: { kind: "bot", id: b1.id },
+				messages: {
+					[b1.id]: [
+						{
+							id: "old-persisted",
+							botId: b1.id,
+							runId: "r-old",
+							role: "user",
+							content: "before reset",
+							attachments: [
+								{
+									id: "a1",
+									kind: "image",
+									name: "a.png",
+									mimeType: "image/png",
+									size: 1,
+									previewUrl: "blob:reset-dm",
+								},
+							],
+							createdAt: 100,
+						},
+						{
+							id: "optimistic:in-flight",
+							botId: b1.id,
+							runId: null,
+							role: "user",
+							content: "still sending",
+							createdAt: 200,
+						},
+					],
+				},
+				hasMoreMessagesByBot: { [b1.id]: true },
+				groupMessages: {
+					[grpEmpty.id]: [
+						{
+							id: "old-g-msg",
+							groupId: grpEmpty.id,
+							runId: null,
+							senderKind: "user",
+							senderBotId: null,
+							content: "stale group msg",
+							mentions: [],
+							intent: "visible",
+							attachments: [
+								{
+									id: "ga1",
+									kind: "image",
+									name: "g.png",
+									mimeType: "image/png",
+									size: 1,
+									previewUrl: "blob:reset-grp",
+								},
+							],
+							createdAt: 100,
+						},
+					],
+					[grpGap.id]: [
+						{
+							id: "g-gap-old-1",
+							groupId: grpGap.id,
+							runId: null,
+							senderKind: "bot",
+							senderBotId: b1.id,
+							content: "very old",
+							mentions: [],
+							intent: "visible",
+							createdAt: 50,
+						},
+					],
+				},
+				groupMessagesLoaded: { [grpGap.id]: true },
+				hasMoreGroupMessages: { [grpEmpty.id]: true },
+			});
+
+			await useBotHostStore.getState().sync();
+			const st = useBotHostStore.getState();
+
+			// P1-13: reset bot & empty group clear persisted messages (retaining optimistic), revoke blob URLs, clear hasMore
+			expect(st.messages[b1.id]?.map(m => m.id)).toEqual(["optimistic:in-flight"]);
+			expect(st.hasMoreMessagesByBot[b1.id]).toBe(false);
+			expect(st.groupMessages[grpEmpty.id]).toEqual([]);
+			expect(st.hasMoreGroupMessages[grpEmpty.id]).toBe(false);
+			expect(revokeSpy).toHaveBeenCalledWith("blob:reset-dm");
+			expect(revokeSpy).toHaveBeenCalledWith("blob:reset-grp");
+
+			// P1-54: g-empty (lastMessageAt === null) is loaded, g-trunc (lastMessageAt !== null) is NOT falsely marked loaded,
+			// and g-gap (skipped merge due to hasMessageWindowGap) has groupMessagesLoaded cleared!
+			expect(st.groupMessagesLoaded[grpEmpty.id]).toBe(true);
+			expect(st.groupMessagesLoaded[grpTruncated.id]).toBeUndefined();
+			expect(st.groupMessagesLoaded[grpGap.id]).toBeUndefined();
+
+			// P1-13: authoritative [] from loadMessages / loadGroupMessages / loadThreadMessages retains only optimistic entries & revokes blob URLs
+			revokeSpy.mockClear();
+			useBotHostStore.setState({
+				messages: {
+					[b1.id]: [
+						{
+							id: "stale-dm",
+							botId: b1.id,
+							runId: "r1",
+							role: "assistant",
+							content: "stale",
+							attachments: [
+								{
+									id: "a2",
+									kind: "image",
+									name: "x.png",
+									mimeType: "image/png",
+									size: 1,
+									previewUrl: "blob:load-dm",
+								},
+							],
+							createdAt: 500,
+						},
+						{ id: "optimistic:dm-1", botId: b1.id, runId: null, role: "user", content: "opt", createdAt: 501 },
+					],
+				},
+				groupMessages: {
+					[grpTruncated.id]: [
+						{
+							id: "stale-grp",
+							groupId: grpTruncated.id,
+							runId: null,
+							senderKind: "bot",
+							senderBotId: b1.id,
+							content: "stale",
+							mentions: [],
+							intent: "visible",
+							attachments: [
+								{
+									id: "a3",
+									kind: "image",
+									name: "y.png",
+									mimeType: "image/png",
+									size: 1,
+									previewUrl: "blob:load-grp",
+								},
+							],
+							createdAt: 500,
+						},
+						{
+							id: "optimistic:grp-1",
+							groupId: grpTruncated.id,
+							runId: null,
+							senderKind: "user",
+							senderBotId: null,
+							content: "opt",
+							mentions: [],
+							intent: "visible",
+							createdAt: 501,
+						},
+					],
+				},
+				threadMessages: {
+					"th-1": [
+						{
+							id: "stale-th",
+							botId: b1.id,
+							threadId: "th-1",
+							runId: "r2",
+							role: "assistant",
+							content: "stale",
+							attachments: [
+								{
+									id: "a4",
+									kind: "image",
+									name: "z.png",
+									mimeType: "image/png",
+									size: 1,
+									previewUrl: "blob:load-th",
+								},
+							],
+							createdAt: 500,
+						},
+						{
+							id: "optimistic:th-1",
+							botId: b1.id,
+							threadId: "th-1",
+							runId: null,
+							role: "user",
+							content: "opt",
+							createdAt: 501,
+						},
+					],
+				},
+			});
+			dmResponse = [];
+			groupResponse = [];
+			threadResponse = [];
+
+			await useBotHostStore.getState().loadMessages(b1.id);
+			await useBotHostStore.getState().loadGroupMessages(grpTruncated.id);
+			await useBotHostStore.getState().loadThreadMessages(b1.id, "th-1");
+
+			expect(useBotHostStore.getState().messages[b1.id]?.map(m => m.id)).toEqual(["optimistic:dm-1"]);
+			expect(useBotHostStore.getState().groupMessages[grpTruncated.id]?.map(m => m.id)).toEqual([
+				"optimistic:grp-1",
+			]);
+			expect(useBotHostStore.getState().threadMessages["th-1"]?.map(m => m.id)).toEqual(["optimistic:th-1"]);
+			expect(useBotHostStore.getState().hasMoreMessagesByThread["th-1"]).toBe(false);
+			expect(revokeSpy).toHaveBeenCalledWith("blob:load-dm");
+			expect(revokeSpy).toHaveBeenCalledWith("blob:load-grp");
+			expect(revokeSpy).toHaveBeenCalledWith("blob:load-th");
+		} finally {
+			URL.revokeObjectURL = origRevoke;
+		}
+	});
+
+	it("P1-14 & P1-16: background briefing.created/updated updates & clears badges without inflating message unreads, and archiving a group updates totalAttention", () => {
+		const chief = { ...bot("chief"), name: "Chief", isMain: true };
+		const grp = {
+			id: "g-attn",
+			name: "Ops Group",
+			notice: "",
+			memberIds: [chief.id],
+			adminBotId: chief.id,
+			mode: "everyone" as const,
+			workDir: null,
+			archived: false,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+
+		// P1-16: archiving/unarchiving a group with pending approvals MUST recompute useBotAttentionStore!
+		useBotHostStore.setState({
+			hostMode: "local",
+			bots: [chief],
+			groups: [grp],
+			unreadCounts: {},
+			briefings: [],
+			approvals: [
+				{
+					id: "ap-grp-1",
+					botId: chief.id,
+					groupId: grp.id,
+					runId: "r1",
+					title: "Run cmd",
+					body: "",
+					options: ["Approve", "Deny"],
+					state: "pending",
+					createdAt: 1,
+					resolvedAt: null,
+				},
+			],
+		});
+		expect(useBotAttentionStore.getState().totalAttention).toBe(1);
+
+		// Only `groups` changes (archived: true) -> totalAttention MUST drop to 0!
+		useBotHostStore.setState({ groups: [{ ...grp, archived: true }] });
+		expect(useBotAttentionStore.getState().totalAttention).toBe(0);
+		useBotHostStore.setState({ groups: [{ ...grp, archived: false }] });
+		expect(useBotAttentionStore.getState().totalAttention).toBe(1);
+
+		// P1-14: background host briefing.created + message.created + briefing.updated
+		useBotHostStore.setState({
+			hostRostersByKey: {
+				"remote:host-b": {
+					hostKey: "remote:host-b",
+					status: "online",
+					latencyMs: 12,
+					appVersion: "1.13.0",
+					gitCommit: null,
+					hostVersion: "2",
+					backend: "native",
+					capabilities: [],
+					canSelfUpgrade: true,
+					bots: [chief],
+					groups: [],
+					loadedAt: Date.now(),
+					error: null,
+				},
+			},
+		});
+
+		const bf = {
+			id: "bg-bf-1",
+			botId: chief.id,
+			tier: "proactive" as const,
+			title: "Morning Brief",
+			summary: "All green",
+			bodyMd: "Details",
+			topicTags: [],
+			deliveredAt: 100,
+			readAt: null as number | null,
+			rating: 0 as const,
+			createdAt: 100,
+		};
+		useBotHostStore.getState().applyBackgroundHostEvent("remote:host-b", { type: "briefing.created", briefing: bf });
+		expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.unreadCounts?.[`bot:${chief.id}`]).toBe(1);
+		expect(
+			useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.messageUnreadCounts?.[`bot:${chief.id}`],
+		).toBeUndefined();
+
+		// Marking briefing read clears background badge back to 0!
+		useBotHostStore
+			.getState()
+			.applyBackgroundHostEvent("remote:host-b", { type: "briefing.updated", briefing: { ...bf, readAt: 200 } });
+		expect(
+			useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.unreadCounts?.[`bot:${chief.id}`],
+		).toBeUndefined();
+
+		// With 1 unread DM message + 1 unread briefing, Math.max is 1 (not 2!), and reading briefing leaves DM unread = 1.
+		useBotHostStore.getState().applyBackgroundHostEvent("remote:host-b", {
+			type: "message.created",
+			message: { id: "bg-m1", botId: chief.id, runId: "r-bg", role: "assistant", content: "Hello", createdAt: 300 },
+		});
+		useBotHostStore
+			.getState()
+			.applyBackgroundHostEvent("remote:host-b", { type: "briefing.created", briefing: { ...bf, id: "bg-bf-2" } });
+		expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.unreadCounts?.[`bot:${chief.id}`]).toBe(1);
+		useBotHostStore.getState().applyBackgroundHostEvent("remote:host-b", {
+			type: "briefing.updated",
+			briefing: { ...bf, id: "bg-bf-2", readAt: 400 },
+		});
+		expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.unreadCounts?.[`bot:${chief.id}`]).toBe(1);
+	});
+
+	it("P1-42 & P1-43: tags branch tool steps with threadId, isolates branch streaming clearing from main DM, and enforces monotonic run state transitions", async () => {
+		const chief = { ...bot("chief"), name: "Chief", isMain: true };
+		let localHandler: ((event: BotEvent) => void) | null = null;
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([chief])),
+					loadMessages: vi.fn(async () => []),
+					onEvent: (cb: (event: BotEvent) => void) => {
+						localHandler = cb;
+						return () => {
+							localHandler = null;
+						};
+					},
+				},
+				botHost: credentialStore,
+			},
+		};
+		await useBotHostStore.getState().switchHostMode("local");
+
+		useBotHostStore.setState({
+			runs: [
+				{
+					id: "run-branch-1",
+					botId: chief.id,
+					threadId: "th-branch",
+					routineId: null,
+					trigger: "message",
+					state: "running",
+					createdAt: 100,
+					startedAt: 100,
+					endedAt: null,
+					error: null,
+				},
+			],
+			streaming: { [chief.id]: "Main thread live stream" },
+			streamingByThread: { "th-branch": "Branch Pass 1 draft" },
+		});
+
+		// Branch shadow advisor tool.started clears streamingByThread["th-branch"] WITHOUT touching main streaming[chief.id]!
+		localHandler!({
+			type: "tool.started",
+			botId: chief.id,
+			runId: "run-branch-1",
+			toolId: "adv-1",
+			toolName: "shadow_advisor",
+			args: { summary: "Check details" },
+		});
+		expect(useBotHostStore.getState().streaming[chief.id]).toBe("Main thread live stream");
+		expect(useBotHostStore.getState().streamingByThread["th-branch"]).toBeUndefined();
+		expect(useBotHostStore.getState().toolSteps["run-branch-1"]?.[0]?.threadId).toBe("th-branch");
+
+		// Branch punctuation preamble clearing clears streamingByThread["th-branch"] WITHOUT touching main streaming[chief.id]
+		useBotHostStore.setState({
+			streaming: { [chief.id]: "..." },
+			streamingByThread: { "th-branch": "..." },
+		});
+		localHandler!({
+			type: "tool.started",
+			botId: chief.id,
+			runId: "run-branch-1",
+			toolId: "tool-2",
+			toolName: "read",
+			args: { path: "README.md" },
+			threadId: "th-branch",
+		});
+		expect(useBotHostStore.getState().streaming[chief.id]).toBe("...");
+		expect(useBotHostStore.getState().streamingByThread["th-branch"]).toBeUndefined();
+
+		// tool.ended preserves / sets threadId even for unmatched step
+		localHandler!({
+			type: "tool.ended",
+			botId: chief.id,
+			runId: "run-branch-1",
+			toolId: "tool-2",
+			toolName: "read",
+			ok: true,
+			outputPreview: "ok",
+		});
+		localHandler!({
+			type: "tool.ended",
+			botId: chief.id,
+			runId: "run-branch-1",
+			toolId: "tool-orphan",
+			toolName: "grep",
+			ok: true,
+			outputPreview: "found",
+		});
+		const steps = useBotHostStore.getState().toolSteps["run-branch-1"] ?? [];
+		expect(steps.find(s => s.id === "tool-2")?.threadId).toBe("th-branch");
+		expect(steps.find(s => s.id === "tool-orphan")?.threadId).toBe("th-branch");
+
+		// P1-43: monotonic run state machine — queued cannot overwrite running; running/queued cannot overwrite terminal!
+		localHandler!({
+			type: "run.updated",
+			run: {
+				id: "run-branch-1",
+				botId: chief.id,
+				threadId: "th-branch",
+				routineId: null,
+				trigger: "message",
+				state: "queued",
+				createdAt: 100,
+				startedAt: null,
+				endedAt: null,
+				error: null,
+			},
+		});
+		expect(useBotHostStore.getState().runs.find(r => r.id === "run-branch-1")?.state).toBe("running");
+
+		localHandler!({
+			type: "run.updated",
+			run: {
+				id: "run-branch-1",
+				botId: chief.id,
+				threadId: "th-branch",
+				routineId: null,
+				trigger: "message",
+				state: "succeeded",
+				createdAt: 100,
+				startedAt: 100,
+				endedAt: 200,
+				error: null,
+			},
+		});
+		expect(useBotHostStore.getState().runs.find(r => r.id === "run-branch-1")?.state).toBe("succeeded");
+
+		localHandler!({
+			type: "run.updated",
+			run: {
+				id: "run-branch-1",
+				botId: chief.id,
+				threadId: "th-branch",
+				routineId: null,
+				trigger: "message",
+				state: "running",
+				createdAt: 100,
+				startedAt: 100,
+				endedAt: null,
+				error: null,
+			},
+		});
+		expect(useBotHostStore.getState().runs.find(r => r.id === "run-branch-1")?.state).toBe("succeeded");
+	});
+
+	it("P1-45: preserves asideByBot across same-host refresh, prevents mid-flight dismiss resurrection, and scopes/restores asides across thread switches", async () => {
+		const chief = { ...bot("chief"), name: "Chief", isMain: true };
+		const thread1 = {
+			id: "th-1",
+			botId: chief.id,
+			title: "Branch 1",
+			parentThreadId: null,
+			branchMessageId: "m1",
+			archived: false,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		let localHandler: ((event: BotEvent) => void) | null = null;
+		const askDeferred = Promise.withResolvers<{
+			id: string;
+			botId: string;
+			question: string;
+			answer: string;
+			status: "running" | "complete" | "error" | "cancelled";
+			createdAt: number;
+			updatedAt: number;
+		}>();
+		const cancelAside = vi.fn(async () => {});
+		const askAside = vi.fn(() => askDeferred.promise);
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => ({ ...bootstrap([chief]), threads: [thread1] })),
+					loadMessages: vi.fn(async () => []),
+					askAside,
+					cancelAside,
+					onEvent: (cb: (event: BotEvent) => void) => {
+						localHandler = cb;
+						return () => {
+							localHandler = null;
+						};
+					},
+				},
+				botHost: credentialStore,
+			},
+		};
+		await useBotHostStore.getState().switchHostMode("local");
+
+		// 1. Mid-flight clearBotAside prevents resurrection when askBotAside resolves!
+		const pendingAsk = useBotHostStore.getState().askBotAside(chief.id, "Will this resurrect?");
+		useBotHostStore.getState().clearBotAside(chief.id);
+		askDeferred.resolve({
+			id: "aside-inflight",
+			botId: chief.id,
+			question: "Will this resurrect?",
+			answer: "",
+			status: "running",
+			createdAt: 10,
+			updatedAt: 10,
+		});
+		await pendingAsk;
+		expect(useBotHostStore.getState().asideByBot[chief.id]).toBeUndefined();
+		expect(cancelAside).toHaveBeenCalledWith(chief.id, "aside-inflight");
+
+		// Late bot.aside.updated for the cancelled mid-flight aside is also dropped!
+		localHandler!({
+			type: "bot.aside.updated",
+			botId: chief.id,
+			aside: {
+				id: "aside-inflight",
+				botId: chief.id,
+				question: "Will this resurrect?",
+				answer: "late answer",
+				status: "complete",
+				createdAt: 10,
+				updatedAt: 11,
+			},
+		});
+		expect(useBotHostStore.getState().asideByBot[chief.id]).toBeUndefined();
+
+		// 2. Ask on Main thread -> preserved across same-host sync() AND isolated when switching to Branch 1!
+		const mainAside = {
+			id: "aside-main",
+			botId: chief.id,
+			question: "Main question",
+			answer: "Main answer",
+			status: "complete" as const,
+			createdAt: 20,
+			updatedAt: 20,
+		};
+		askAside.mockImplementationOnce(async () => mainAside);
+		await useBotHostStore.getState().askBotAside(chief.id, "Main question");
+		expect(useBotHostStore.getState().asideByBot[chief.id]?.id).toBe("aside-main");
+
+		// Same-host refresh MUST preserve asideByBot!
+		await useBotHostStore.getState().sync();
+		expect(useBotHostStore.getState().asideByBot[chief.id]?.id).toBe("aside-main");
+
+		// Switching to Branch 1 hides Main's aside; switching back restores it!
+		await useBotHostStore.getState().selectThread(chief.id, thread1.id);
+		expect(useBotHostStore.getState().asideByBot[chief.id]).toBeUndefined();
+
+		await useBotHostStore.getState().selectThread(chief.id, null);
+		expect(useBotHostStore.getState().asideByBot[chief.id]?.id).toBe("aside-main");
+	});
+
+	it("P1-46: answerViewCard patches and rolls back state.threadMessages as well as state.messages", async () => {
+		const chief = { ...bot("chief"), name: "Chief", isMain: true };
+		let answerOk = true;
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([chief])),
+					loadMessages: vi.fn(async () => []),
+					answerViewCard: vi.fn(async () => ({ ok: answerOk })),
+					onEvent: vi.fn(() => () => {}),
+				},
+				botHost: credentialStore,
+			},
+		};
+		await useBotHostStore.getState().switchHostMode("local");
+
+		useBotHostStore.setState({
+			threadMessages: {
+				"th-vc": [
+					{
+						id: "msg-vc-1",
+						botId: chief.id,
+						threadId: "th-vc",
+						runId: "r1",
+						role: "assistant",
+						content: "Pick one",
+						viewCard: { id: "vc-1", kind: "confirm", title: "Confirm", data: {}, state: "pending" },
+						createdAt: 100,
+					},
+				],
+			},
+		});
+
+		const ok = await useBotHostStore.getState().answerViewCard("bot", chief.id, "msg-vc-1", "Yes");
+		expect(ok).toBe(true);
+		expect(useBotHostStore.getState().threadMessages["th-vc"]?.[0]?.viewCard).toMatchObject({
+			state: "answered",
+			answer: "Yes",
+		});
+
+		// Rollback on failure resets threadMessages back to pending!
+		answerOk = false;
+		const failed = await useBotHostStore.getState().answerViewCard("bot", chief.id, "msg-vc-1", "No");
+		expect(failed).toBe(false);
+		expect(useBotHostStore.getState().threadMessages["th-vc"]?.[0]?.viewCard?.state).toBe("pending");
+		expect(useBotHostStore.getState().threadMessages["th-vc"]?.[0]?.viewCard?.answer).toBeUndefined();
+	});
+
+	it("P2-01 / P2-02 / P2-03 / F-14: branch pagination, requestJumpToRun thread switching, branch optimistic/uncertain/blob cleanup, and archived branch restore", async () => {
+		const revokeSpy = vi.fn();
+		const origRevoke = URL.revokeObjectURL;
+		URL.revokeObjectURL = revokeSpy;
+		try {
+			const chief = { ...bot("chief"), name: "Chief", isMain: true };
+			const thActive = {
+				id: "th-active",
+				botId: chief.id,
+				title: "Active Branch",
+				parentThreadId: null,
+				branchMessageId: "m1",
+				archived: false,
+				createdAt: 10,
+				updatedAt: 10,
+			};
+			const thArchived = {
+				id: "th-archived",
+				botId: chief.id,
+				title: "Old Branch",
+				parentThreadId: null,
+				branchMessageId: "m1",
+				archived: true,
+				createdAt: 5,
+				updatedAt: 5,
+			};
+			let localHandler: ((event: BotEvent) => void) | null = null;
+			const olderPage: BotMessage[] = [
+				{
+					id: "th-old-1",
+					botId: chief.id,
+					threadId: thActive.id,
+					runId: null,
+					role: "user",
+					content: "older",
+					createdAt: 10,
+				},
+			];
+			const fullLatestPage: BotMessage[] = Array.from({ length: 200 }, (_, idx) => ({
+				id: `th-msg-${idx}`,
+				botId: chief.id,
+				threadId: thActive.id,
+				runId: "r-th",
+				role: idx % 2 === 0 ? ("user" as const) : ("assistant" as const),
+				content: `m ${idx}`,
+				createdAt: 1000 + idx,
+			}));
+
+			const listThreads = vi.fn(async () => [thActive, thArchived]);
+			const updateThread = vi.fn(async (id: string, patch: { archived?: boolean }) =>
+				id === thArchived.id ? { ...thArchived, archived: Boolean(patch.archived) } : null,
+			);
+			const deleteThread = vi.fn(async () => true);
+			const loadMessages = vi.fn(
+				async (_botId: string, opts?: { beforeCreatedAt?: number; threadId?: string | null }) => {
+					if (opts?.threadId === thActive.id) {
+						return opts.beforeCreatedAt ? olderPage : fullLatestPage;
+					}
+					return [];
+				},
+			);
+
+			(globalThis as Record<string, unknown>).window = {
+				omp: {
+					bots: {
+						bootstrap: vi.fn(async () => ({ ...bootstrap([chief]), threads: [thActive] })),
+						loadMessages,
+						listThreads,
+						updateThread,
+						deleteThread,
+						sendMessage: vi.fn(async () => ({
+							id: "r-send",
+							botId: chief.id,
+							threadId: thActive.id,
+							routineId: null,
+							trigger: "message",
+							state: "queued",
+							createdAt: 2000,
+							startedAt: null,
+							endedAt: null,
+							error: null,
+						})),
+						onEvent: (cb: (event: BotEvent) => void) => {
+							localHandler = cb;
+							return () => {
+								localHandler = null;
+							};
+						},
+					},
+					botHost: credentialStore,
+				},
+			};
+			await useBotHostStore.getState().switchHostMode("local");
+
+			// 1. P2-01: loadThreadMessages sets hasMoreMessagesByThread and loadOlderMessages(botId, threadId) prepends older messages!
+			await useBotHostStore.getState().loadThreadMessages(chief.id, thActive.id);
+			expect(useBotHostStore.getState().hasMoreMessagesByThread[thActive.id]).toBe(true);
+			await useBotHostStore.getState().loadOlderMessages(chief.id, thActive.id);
+			expect(useBotHostStore.getState().threadMessages[thActive.id]?.[0]?.id).toBe("th-old-1");
+			expect(useBotHostStore.getState().hasMoreMessagesByThread[thActive.id]).toBe(false);
+
+			// 2. F-14: listArchivedThreads & unarchiveThread restore archived branch into threadsByBot!
+			const archived = await useBotHostStore.getState().listArchivedThreads(chief.id);
+			expect(archived.map(t => t.id)).toEqual([thArchived.id]);
+			const restored = await useBotHostStore.getState().unarchiveThread(chief.id, thArchived.id);
+			expect(restored?.archived).toBe(false);
+			expect(useBotHostStore.getState().threadsByBot[chief.id]?.some(t => t.id === thArchived.id)).toBe(true);
+
+			// 3. P2-02: requestJumpToRun switches activeThreadIdByBot cleanly between branch and main runs!
+			useBotHostStore.setState({
+				activeThreadIdByBot: { [chief.id]: thActive.id },
+				runs: [
+					{
+						id: "run-main-1",
+						botId: chief.id,
+						threadId: null,
+						routineId: null,
+						trigger: "message",
+						state: "succeeded",
+						createdAt: 100,
+						startedAt: 100,
+						endedAt: 120,
+						error: null,
+					},
+					{
+						id: "run-th-2",
+						botId: chief.id,
+						threadId: thArchived.id,
+						routineId: null,
+						trigger: "message",
+						state: "succeeded",
+						createdAt: 200,
+						startedAt: 200,
+						endedAt: 220,
+						error: null,
+					},
+				],
+			});
+			// While on th-active, jumping to main-thread run-main-1 switches activeThreadIdByBot back to null!
+			useBotHostStore.getState().requestJumpToRun({ kind: "bot", id: chief.id }, "run-main-1");
+			expect(useBotHostStore.getState().activeThreadIdByBot[chief.id]).toBeNull();
+			expect(useBotHostStore.getState().jumpToRunRequest?.threadId).toBeNull();
+			// Jumping to branch run-th-2 switches activeThreadIdByBot to th-archived!
+			useBotHostStore.getState().requestJumpToRun({ kind: "bot", id: chief.id }, "run-th-2");
+			expect(useBotHostStore.getState().activeThreadIdByBot[chief.id]).toBe(thArchived.id);
+			expect(useBotHostStore.getState().jumpToRunRequest?.threadId).toBe(thArchived.id);
+
+			// 4. P2-03: isQueuedBehindActive is scoped per thread; branch message.created cleans optimisticQueuedIds;
+			// branch uncertain send reconciles; deleteThread / disconnect revoke threadMessages blob URLs!
+			useBotHostStore.setState({
+				runs: [
+					{
+						id: "run-main-live",
+						botId: chief.id,
+						threadId: null,
+						routineId: null,
+						trigger: "message",
+						state: "running",
+						createdAt: 300,
+						startedAt: 300,
+						endedAt: null,
+						error: null,
+					},
+				],
+				optimisticQueuedIds: {},
+				threadMessages: { [thActive.id]: [] },
+			});
+			// Main is running, branch thActive is IDLE -> sending in thActive MUST NOT mark optimisticQueuedIds!
+			await useBotHostStore.getState().sendMessage(chief.id, "parallel branch msg", undefined, thActive.id);
+			expect(Object.keys(useBotHostStore.getState().optimisticQueuedIds)).toHaveLength(0);
+
+			// Now branch thActive IS running -> sending in thActive marks optimisticQueuedIds, and branch message.created cleans it!
+			useBotHostStore.setState({
+				runs: [
+					{
+						id: "run-branch-live",
+						botId: chief.id,
+						threadId: thActive.id,
+						routineId: null,
+						trigger: "message",
+						state: "running",
+						createdAt: 400,
+						startedAt: 400,
+						endedAt: null,
+						error: null,
+					},
+				],
+			});
+			await useBotHostStore.getState().sendMessage(
+				chief.id,
+				"queued branch msg",
+				[
+					{
+						id: "att-th",
+						kind: "image",
+						name: "t.png",
+						mimeType: "image/png",
+						size: 5,
+						previewUrl: "blob:branch-opt",
+					},
+				],
+				thActive.id,
+			);
+			const queuedOptIds = Object.keys(useBotHostStore.getState().optimisticQueuedIds);
+			expect(queuedOptIds).toHaveLength(1);
+			const queuedMsg = useBotHostStore.getState().threadMessages[thActive.id]?.find(m => m.id === queuedOptIds[0]);
+			localHandler!({
+				type: "message.created",
+				message: {
+					id: "persisted-branch-q",
+					botId: chief.id,
+					threadId: thActive.id,
+					runId: "r-send",
+					role: "user",
+					content: "queued branch msg",
+					clientMessageId: queuedMsg?.clientMessageId ?? null,
+					createdAt: 2001,
+				},
+			});
+			expect(useBotHostStore.getState().optimisticQueuedIds).toEqual({});
+			expect(revokeSpy).toHaveBeenCalledWith("blob:branch-opt");
+
+			// deleteThread revokes threadMessages blob URLs & cleans optimisticQueuedIds
+			revokeSpy.mockClear();
+			useBotHostStore.setState({
+				threadMessages: {
+					[thActive.id]: [
+						{
+							id: "optimistic:th-del",
+							botId: chief.id,
+							threadId: thActive.id,
+							runId: null,
+							role: "user",
+							content: "bye",
+							attachments: [
+								{
+									id: "att-del",
+									kind: "image",
+									name: "d.png",
+									mimeType: "image/png",
+									size: 5,
+									previewUrl: "blob:th-del",
+								},
+							],
+							createdAt: 2005,
+						},
+					],
+				},
+				optimisticQueuedIds: { "optimistic:th-del": true },
+			});
+			await useBotHostStore.getState().deleteThread(thActive.id);
+			expect(revokeSpy).toHaveBeenCalledWith("blob:th-del");
+			expect(useBotHostStore.getState().optimisticQueuedIds).toEqual({});
+			expect(useBotHostStore.getState().hasMoreMessagesByThread[thActive.id]).toBeUndefined();
+
+			// Uncertain send in a branch thread on remote timeout reconciles via branch message.created!
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connection: { baseUrl: "https://remote.example.com", token: "tok" },
+				connected: true,
+				bots: [chief],
+				threadsByBot: { [chief.id]: [thArchived] },
+				threadMessages: {
+					[thArchived.id]: [
+						{
+							id: "m-blob-disconnect",
+							botId: chief.id,
+							threadId: thArchived.id,
+							runId: null,
+							role: "user",
+							content: "keep",
+							attachments: [
+								{
+									id: "att-dc",
+									kind: "image",
+									name: "dc.png",
+									mimeType: "image/png",
+									size: 5,
+									previewUrl: "blob:th-disconnect",
+								},
+							],
+							createdAt: 2010,
+						},
+					],
+				},
+			});
+			globalThis.fetch = vi.fn(
+				async () => new Response("Gateway Timeout", { status: 504 }),
+			) as unknown as typeof fetch;
+			await expect(
+				useBotHostStore.getState().sendMessage(chief.id, "branch uncertain", undefined, thArchived.id),
+			).rejects.toThrow();
+			const uncertainList = useBotHostStore.getState().uncertainSendsByTarget[`bot:${chief.id}`];
+			expect(uncertainList).toHaveLength(1);
+			expect(uncertainList?.[0]?.threadId).toBe(thArchived.id);
+
+			// disconnect() revokes threadMessages blob URLs too (revokeAllSessionBlobUrls)!
+			revokeSpy.mockClear();
+			useBotHostStore.getState().disconnect();
+			expect(revokeSpy).toHaveBeenCalledWith("blob:th-disconnect");
+		} finally {
+			URL.revokeObjectURL = origRevoke;
+		}
+	});
+
+	it("W2-08: caps live delegations, approvals, routineProposals, and toolSteps while preserving active/pending items", async () => {
+		const chief = { ...bot("chief"), name: "Chief", isMain: true };
+		let localHandler: ((event: BotEvent) => void) | null = null;
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([chief])),
+					loadMessages: vi.fn(async () => []),
+					onEvent: (cb: (event: BotEvent) => void) => {
+						localHandler = cb;
+						return () => {
+							localHandler = null;
+						};
+					},
+				},
+				botHost: credentialStore,
+			},
+		};
+		await useBotHostStore.getState().switchHostMode("local");
+
+		// Seed 500 settled delegations + 1 waiting delegation, emit one more settled delegation -> capped at 500 & waiting preserved!
+		const settledDelegations = Array.from({ length: 500 }, (_, i) => ({
+			id: `del-${i}`,
+			workRef: `W${i}`,
+			fromBotId: chief.id,
+			toBotId: "w1",
+			toBotName: "W",
+			fromRunId: "r1",
+			goal: "g",
+			state: "done" as const,
+			result: null,
+			createdAt: i + 1,
+			updatedAt: i + 1,
+		}));
+		const waitingDelegation = {
+			id: "del-waiting",
+			workRef: "W-LIVE",
+			fromBotId: chief.id,
+			toBotId: "w1",
+			toBotName: "W",
+			fromRunId: "r1",
+			goal: "waiting",
+			state: "waiting" as const,
+			result: null,
+			createdAt: 0,
+			updatedAt: 0,
+		};
+		useBotHostStore.setState({ delegations: [waitingDelegation, ...settledDelegations] });
+		localHandler!({
+			type: "delegation.updated",
+			delegation: {
+				...settledDelegations[0]!,
+				id: "del-newest",
+				workRef: "W-NEW",
+				createdAt: 9999,
+				updatedAt: 9999,
+			},
+		});
+		expect(useBotHostStore.getState().delegations).toHaveLength(500);
+		expect(useBotHostStore.getState().delegations.some(d => d.id === "del-waiting")).toBe(true);
+		expect(useBotHostStore.getState().delegations.some(d => d.id === "del-newest")).toBe(true);
+
+		// Seed 200 resolved approvals + 1 pending approval -> emit one more resolved approval -> capped at 200 & pending preserved!
+		const resolvedApprovals = Array.from({ length: 200 }, (_, i) => ({
+			id: `ap-${i}`,
+			botId: chief.id,
+			runId: "r1",
+			title: "cmd",
+			body: "",
+			options: ["Approve", "Deny"],
+			state: "approved" as const,
+			createdAt: i + 1,
+			resolvedAt: i + 1,
+		}));
+		const pendingApproval = {
+			...resolvedApprovals[0]!,
+			id: "ap-pending",
+			state: "pending" as const,
+			createdAt: 0,
+			resolvedAt: null,
+		};
+		useBotHostStore.setState({ approvals: [pendingApproval, ...resolvedApprovals] });
+		localHandler!({
+			type: "approval.resolved",
+			approval: { ...resolvedApprovals[0]!, id: "ap-newest", createdAt: 9999, resolvedAt: 9999 },
+		});
+		expect(useBotHostStore.getState().approvals).toHaveLength(200);
+		expect(useBotHostStore.getState().approvals.some(a => a.id === "ap-pending")).toBe(true);
+
+		// Tool steps per run capped at 200
+		const existingSteps = Array.from({ length: 205 }, (_, i) => ({
+			id: `step-${i}`,
+			botId: chief.id,
+			runId: "r-big",
+			toolName: "read",
+			args: {},
+			state: "succeeded" as const,
+			outputPreview: null,
+			startedAt: i,
+			endedAt: i,
+		}));
+		useBotHostStore.setState({ toolSteps: { "r-big": existingSteps } });
+		localHandler!({
+			type: "tool.started",
+			botId: chief.id,
+			runId: "r-big",
+			toolId: "step-latest",
+			toolName: "read",
+			args: {},
+		});
+		expect(useBotHostStore.getState().toolSteps["r-big"]).toHaveLength(200);
+		expect(useBotHostStore.getState().toolSteps["r-big"]?.at(-1)?.id).toBe("step-latest");
+	});
+
+	it("Wave-2: wires all 6 actions (updateVaultSecretMeta, getBriefingSpeculativeDiff, wakeAgentWait, extendAgentWait, manageSelfExtension, manageBotLabService) across Local IPC and Remote HTTP", async () => {
+		const chief = { ...bot("chief"), name: "Chief", isMain: true };
+		const updatedSecret = {
+			keyName: "GH_TOKEN",
+			description: "GitHub PAT",
+			scope: chief.id,
+			kind: "api_key" as const,
+			createdAt: 1,
+			updatedAt: 200,
+		};
+		const diffPayload = {
+			branch: "speculative/fix-1",
+			baseBranch: "main",
+			commits: ["abc123 Fix auth"],
+			stat: "1 file changed",
+			diff: "+fixed",
+			truncated: false,
+		};
+		const wokenWait = {
+			id: "w-1",
+			botId: chief.id,
+			status: "woken" as const,
+			wakeSource: "manual" as const,
+			reason: "Check deploy",
+			createdAt: 10,
+			updatedAt: 20,
+			expiresAt: 10_000,
+			wakeCount: 1,
+		};
+		const extendedWait = { ...wokenWait, status: "open" as const, expiresAt: 96_400 };
+		const updateVaultSecretMetaIpc = vi.fn(async () => updatedSecret);
+		const getBriefingSpeculativeDiffIpc = vi.fn(async () => diffPayload);
+		const wakeAgentWaitIpc = vi.fn(async () => ({ ok: true, wait: wokenWait, runId: "r-wake-1" }));
+		const extendAgentWaitIpc = vi.fn(async () => extendedWait);
+		const manageSelfExtensionIpc = vi.fn(async () => ({ ok: true, message: "Disabled" }));
+		const manageBotLabServiceIpc = vi.fn(async (_name: string, action: string) =>
+			action === "logs" ? { ok: true, logs: "line1\nline2" } : { ok: true, message: "Restarted" },
+		);
+		const getAutonomySnapshotIpc = vi.fn(async () => ({
+			generatedAt: Date.now(),
+			activeWaits: [extendedWait],
+			tracks: [],
+			managedExtensions: [],
+			labServices: [],
+		}));
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([chief])),
+					loadMessages: vi.fn(async () => []),
+					updateVaultSecretMeta: updateVaultSecretMetaIpc,
+					getBriefingSpeculativeDiff: getBriefingSpeculativeDiffIpc,
+					wakeAgentWait: wakeAgentWaitIpc,
+					extendAgentWait: extendAgentWaitIpc,
+					manageSelfExtension: manageSelfExtensionIpc,
+					manageBotLabService: manageBotLabServiceIpc,
+					getAutonomySnapshot: getAutonomySnapshotIpc,
+					onEvent: vi.fn(() => () => {}),
+				},
+				botHost: credentialStore,
+			},
+		};
+		await useBotHostStore.getState().switchHostMode("local");
+
+		// 1. Local IPC path
+		const localSecret = await useBotHostStore
+			.getState()
+			.updateVaultSecretMeta("GH_TOKEN", { description: "GitHub PAT", scope: chief.id });
+		expect(localSecret?.description).toBe("GitHub PAT");
+		expect(updateVaultSecretMetaIpc).toHaveBeenCalledWith("GH_TOKEN", {
+			description: "GitHub PAT",
+			scope: chief.id,
+		});
+
+		const localDiff = await useBotHostStore.getState().getBriefingSpeculativeDiff("bf-1");
+		expect(localDiff).toEqual(diffPayload);
+		expect(getBriefingSpeculativeDiffIpc).toHaveBeenCalledWith("bf-1");
+
+		const localWake = await useBotHostStore.getState().wakeAgentWait("w-1", "Go now");
+		expect(localWake).toMatchObject({ ok: true, runId: "r-wake-1" });
+		expect(useBotHostStore.getState().agentWaits.find(w => w.id === "w-1")?.status).toBe("woken");
+
+		const localExtend = await useBotHostStore.getState().extendAgentWait("w-1", 24);
+		expect(localExtend?.expiresAt).toBe(96_400);
+		expect(useBotHostStore.getState().agentWaits.find(w => w.id === "w-1")?.expiresAt).toBe(96_400);
+
+		const localExtRes = await useBotHostStore
+			.getState()
+			.manageSelfExtension("my-ext", "disable", { kind: "extension" });
+		expect(localExtRes).toEqual({ ok: true, message: "Disabled" });
+		expect(manageSelfExtensionIpc).toHaveBeenCalledWith("my-ext", "disable", { kind: "extension" });
+		await vi.waitFor(() => expect(getAutonomySnapshotIpc).toHaveBeenCalledTimes(1));
+
+		// manageBotLabService("logs") MUST NOT trigger autonomy snapshot refresh; "restart" DOES!
+		const localLogs = await useBotHostStore.getState().manageBotLabService("svc-a", "logs", { lines: 200 });
+		expect(localLogs).toEqual({ ok: true, logs: "line1\nline2" });
+		expect(getAutonomySnapshotIpc).toHaveBeenCalledTimes(1);
+
+		const localRestart = await useBotHostStore
+			.getState()
+			.manageBotLabService("svc-a", "restart", { botId: chief.id });
+		expect(localRestart).toEqual({ ok: true, message: "Restarted" });
+		await vi.waitFor(() => expect(getAutonomySnapshotIpc).toHaveBeenCalledTimes(2));
+
+		// 2. Remote HTTP path
+		const remoteCalls: Array<{ url: string; method: string; body?: string }> = [];
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			remoteCalls.push({ url, method: init?.method ?? "GET", body: init?.body ? String(init.body) : undefined });
+			if (url.endsWith("/api/vault/GH_TOKEN") && init?.method === "PATCH") {
+				return jsonResponse({ secret: updatedSecret });
+			}
+			if (url.endsWith("/api/briefings/bf-1/speculative/diff")) {
+				return jsonResponse(diffPayload);
+			}
+			if (url.endsWith("/api/waits/w-1/wake")) {
+				return jsonResponse({ ok: true, wait: wokenWait, runId: "r-remote-wake" });
+			}
+			if (url.endsWith("/api/waits/w-1/extend")) {
+				return jsonResponse({ wait: extendedWait });
+			}
+			if (url.endsWith("/api/extensions/my-ext/action")) {
+				return jsonResponse({ ok: true, message: "Rolled back" });
+			}
+			if (url.endsWith("/api/lab/services/svc-a/action")) {
+				const parsed = JSON.parse(String(init?.body ?? "{}")) as { action?: string };
+				return jsonResponse(
+					parsed.action === "logs" ? { ok: true, logs: "remote-log" } : { ok: true, message: "Stopped" },
+				);
+			}
+			if (url.includes("/api/autonomy/snapshot")) {
+				return jsonResponse({ snapshot: { generatedAt: Date.now(), activeWaits: [] } });
+			}
+			return jsonResponse({}, 404);
+		}) as unknown as typeof fetch;
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection: { baseUrl: "https://remote.example.com", token: "tok-remote" },
+			connected: true,
+			connectionState: "connected",
+			agentWaits: [],
+		});
+
+		const remoteSecret = await useBotHostStore.getState().updateVaultSecretMeta("GH_TOKEN", { label: "GH" });
+		expect(remoteSecret?.keyName).toBe("GH_TOKEN");
+		const remoteDiff = await useBotHostStore.getState().getBriefingSpeculativeDiff("bf-1");
+		expect(remoteDiff.branch).toBe("speculative/fix-1");
+		const remoteWake = await useBotHostStore.getState().wakeAgentWait("w-1", "wake note");
+		expect(remoteWake).toMatchObject({ ok: true, runId: "r-remote-wake" });
+		expect(useBotHostStore.getState().agentWaits.find(w => w.id === "w-1")?.status).toBe("woken");
+		const remoteExtend = await useBotHostStore.getState().extendAgentWait("w-1", 12);
+		expect(remoteExtend?.expiresAt).toBe(96_400);
+		const remoteExt = await useBotHostStore.getState().manageSelfExtension("my-ext", "rollback");
+		expect(remoteExt).toEqual({ ok: true, message: "Rolled back" });
+		const remoteLogs = await useBotHostStore.getState().manageBotLabService("svc-a", "logs", { lines: 100 });
+		expect(remoteLogs).toEqual({ ok: true, logs: "remote-log" });
+		const remoteStop = await useBotHostStore.getState().manageBotLabService("svc-a", "stop", { botId: chief.id });
+		expect(remoteStop).toEqual({ ok: true, message: "Stopped" });
+
+		expect(remoteCalls.some(c => c.url.endsWith("/api/vault/GH_TOKEN") && c.method === "PATCH")).toBe(true);
+		expect(remoteCalls.some(c => c.url.endsWith("/api/briefings/bf-1/speculative/diff") && c.method === "GET")).toBe(
+			true,
+		);
+		expect(remoteCalls.some(c => c.url.endsWith("/api/waits/w-1/wake") && c.method === "POST")).toBe(true);
+		expect(remoteCalls.some(c => c.url.endsWith("/api/waits/w-1/extend") && c.method === "POST")).toBe(true);
+		expect(remoteCalls.some(c => c.url.endsWith("/api/extensions/my-ext/action") && c.method === "POST")).toBe(true);
+		expect(remoteCalls.some(c => c.url.endsWith("/api/lab/services/svc-a/action") && c.method === "POST")).toBe(true);
+	});
+
+	it("W2-14: includes hostMode and hostId in SYSTEM_NOTIFY route for both Local and Remote bot notifications", async () => {
+		const chief = { ...bot("chief"), name: "Chief", isMain: true };
+		const ops = { ...bot("ops"), name: "Ops" };
+		const notifySpy = vi.fn();
+		let localHandler: ((event: BotEvent) => void) | null = null;
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				system: { notify: notifySpy },
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([chief, ops])),
+					loadMessages: vi.fn(async () => []),
+					onEvent: (cb: (event: BotEvent) => void) => {
+						localHandler = cb;
+						return () => {
+							localHandler = null;
+						};
+					},
+				},
+				botHost: credentialStore,
+			},
+		};
+		useUiStore.setState({ botsOpen: false, notifications: true, notificationsWhenFocused: true });
+		await useBotHostStore.getState().switchHostMode("local");
+		useBotHostStore.setState({ activeTarget: { kind: "bot", id: chief.id }, activeBotId: chief.id });
+
+		localHandler!({
+			type: "message.created",
+			message: {
+				id: "m-local-notify",
+				botId: ops.id,
+				runId: "r-local",
+				role: "assistant",
+				content: "Local job finished!",
+				createdAt: 100,
+			},
+		});
+		expect(notifySpy).toHaveBeenCalledWith(
+			"Ops",
+			"Local job finished!",
+			expect.objectContaining({
+				route: { kind: "bot", id: ops.id, hostMode: "local", hostId: null },
+			}),
+		);
+
+		// Remote mode includes hostMode: "remote" and matched saved hostId!
+		notifySpy.mockClear();
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith("/api/events") && init?.method === "POST") {
+				return jsonResponse({ ticket: "remote-notify-ticket" });
+			}
+			if (url.endsWith("/api/bootstrap")) {
+				return jsonResponse(bootstrap([chief, ops]));
+			}
+			if (url.endsWith("/messages")) {
+				return jsonResponse({ messages: [] });
+			}
+			if (url.endsWith("/computer")) {
+				return jsonResponse({
+					computer: { botId: chief.id, state: "running", containerId: null, ip: null, takeover: false },
+				});
+			}
+			return jsonResponse({});
+		}) as unknown as typeof fetch;
+
+		useBotHostStore.setState({
+			hostMode: "remote",
+			connection: { baseUrl: "https://vps-a.example.com", token: "tok-a" },
+			connected: true,
+			connectionState: "connected",
+			savedRemoteHosts: [
+				{ id: "saved-vps-a", name: "VPS A", baseUrl: "https://vps-a.example.com", lastConnectedAt: 1 },
+			],
+			bots: [chief, ops],
+			activeTarget: { kind: "bot", id: chief.id },
+			activeBotId: chief.id,
+		});
+		await useBotHostStore.getState().reconnectNow();
+		const remoteWs = FakeWebSocket.instances.at(-1)!;
+		remoteWs.emit(
+			"message",
+			JSON.stringify({
+				type: "message.created",
+				message: {
+					id: "m-remote-notify",
+					botId: ops.id,
+					runId: "r-remote",
+					role: "assistant",
+					content: "Remote alert!",
+					createdAt: 200,
+				},
+			}),
+		);
+		expect(notifySpy).toHaveBeenCalledWith(
+			"Ops",
+			"Remote alert!",
+			expect.objectContaining({
+				route: { kind: "bot", id: ops.id, hostMode: "remote", hostId: "saved-vps-a" },
+			}),
+		);
+		useBotHostStore.getState().disconnect();
+	});
+
+	it("W2-09: batches message.delta/group.delta per rAF frame, flushes synchronously before non-delta events, and memoizes WeakMap selectors", async () => {
+		const chief = { ...bot("chief"), name: "Chief", isMain: true };
+		let localHandler: ((event: BotEvent) => void) | null = null;
+		const rafQueue: Array<(ts: number) => void> = [];
+
+		(globalThis as Record<string, unknown>).window = {
+			requestAnimationFrame: (cb: (ts: number) => void) => {
+				rafQueue.push(cb);
+				return rafQueue.length;
+			},
+			cancelAnimationFrame: () => {},
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([chief])),
+					loadMessages: vi.fn(async () => []),
+					onEvent: (cb: (event: BotEvent) => void) => {
+						localHandler = cb;
+						return () => {
+							localHandler = null;
+						};
+					},
+				},
+				botHost: credentialStore,
+			},
+		};
+
+		await useBotHostStore.getState().switchHostMode("local");
+
+		let streamingEmitCount = 0;
+		const unsub = useBotHostStore.subscribe((state, prev) => {
+			if (state.streaming !== prev.streaming) streamingEmitCount += 1;
+		});
+
+		try {
+			localHandler!({ type: "message.delta", botId: chief.id, runId: "r-1", delta: "Hel" });
+			localHandler!({ type: "message.delta", botId: chief.id, runId: "r-1", delta: "lo " });
+			localHandler!({ type: "message.delta", botId: chief.id, runId: "r-1", delta: "world" });
+			// Buffered until frame tick — zero Zustand set() calls yet!
+			expect(streamingEmitCount).toBe(0);
+			expect(rafQueue).toHaveLength(1);
+
+			// Firing frame callback coalesces all 3 deltas into a single set().
+			rafQueue.shift()!(100);
+			expect(streamingEmitCount).toBe(1);
+			expect(useBotHostStore.getState().streaming[chief.id]).toBe("Hello world");
+
+			// Subsequent delta followed by non-delta event flushes synchronously before applying message.created.
+			localHandler!({ type: "message.delta", botId: chief.id, runId: "r-1", delta: "!" });
+			expect(useBotHostStore.getState().streaming[chief.id]).toBe("Hello world");
+			localHandler!({
+				type: "message.created",
+				message: {
+					id: "m-final",
+					botId: chief.id,
+					runId: "r-1",
+					role: "assistant",
+					content: "Hello world!",
+					createdAt: 200,
+				},
+			});
+			expect(useBotHostStore.getState().messages[chief.id]?.at(-1)?.content).toBe("Hello world!");
+			expect(useBotHostStore.getState().streaming[chief.id]).toBeUndefined();
+		} finally {
+			unsub();
+		}
+
+		// WeakMap-memoized selectors keep exact object identity while runs reference is unchanged.
+		const runs: BotRun[] = [
+			{
+				id: "r-active",
+				botId: chief.id,
+				routineId: null,
+				trigger: "message",
+				state: "running",
+				createdAt: 1,
+				startedAt: 2,
+				endedAt: null,
+				error: null,
+				waitingOnResource: {
+					kind: "workspace",
+					target: "/repo",
+					holderBotId: "other",
+					holderBotName: "Other",
+				},
+			},
+			{
+				id: "r-queued",
+				botId: chief.id,
+				routineId: null,
+				trigger: "message",
+				state: "queued",
+				createdAt: 3,
+				startedAt: null,
+				endedAt: null,
+				error: null,
+			},
+		];
+		const summary1 = selectBotRunSummary(runs, chief.id);
+		const summary2 = selectBotRunSummary(runs, chief.id);
+		expect(summary1).toBe(summary2);
+		expect(summary1).toEqual({
+			running: 1,
+			queued: 1,
+			hasActive: true,
+			waitingOnResource: {
+				kind: "workspace",
+				target: "/repo",
+				holderBotId: "other",
+				holderBotName: "Other",
+			},
+		});
+		expect(selectRunningRunsByBot(runs)).toBe(selectRunningRunsByBot(runs));
+		expect(selectActiveRunCount(runs)).toBe(2);
+
+		const approvals: BotApproval[] = [
+			{
+				id: "a1",
+				botId: chief.id,
+				runId: "r-active",
+				title: "Run bash",
+				body: "ls",
+				options: ["Approve"],
+				state: "pending",
+				createdAt: 1,
+				resolvedAt: null,
+			},
+		];
+		const deferred: BotDeferredApproval[] = [
+			{
+				id: "d1",
+				botId: chief.id,
+				title: "Deploy prod",
+				actionSummary: "deploy prod",
+				toolName: "bash",
+				argsJson: "{}",
+				riskCategory: "high",
+				tainted: false,
+				status: "pending",
+				createdAt: 2,
+			},
+		];
+		expect(selectPendingApprovalsCount(approvals, deferred)).toBe(2);
+
+		const briefings: BotBriefing[] = [
+			{
+				id: "br1",
+				botId: chief.id,
+				tier: "proactive",
+				title: "Summary",
+				summary: "Ready",
+				bodyMd: "Ready",
+				topicTags: [],
+				deliveredAt: 1,
+				readAt: null,
+				rating: 0,
+				createdAt: 1,
+			},
+			{
+				id: "br2",
+				botId: chief.id,
+				tier: "silent_log",
+				title: "Quiet",
+				summary: "Logged",
+				bodyMd: "Logged",
+				topicTags: [],
+				deliveredAt: 2,
+				readAt: null,
+				rating: 0,
+				createdAt: 2,
+			},
+		];
+		expect(selectUnreadBriefingsCount(briefings)).toBe(1);
+		expect(selectUnreadBriefingsCount(briefings, chief.id)).toBe(1);
+	});
+
+	it("Wave 3 Local IPC: wires PTY, File CRUD, War-Room, Bot/Group lifecycle, Retry Delegation, FileWatch test, MCP edit/logs/port, Migration, Briefings mark-all-read, and F-26 cost/budget alerts", async () => {
+		const chief = { ...bot("chief"), name: "Chief", isMain: true };
+		const cloneProfile: BotProfile = { ...bot("chief-copy"), name: "Chief Copy" };
+		const group: BotGroup = {
+			id: "grp-w3",
+			name: "Core Room",
+			notice: "",
+			memberIds: ["chief"],
+			adminBotId: "chief",
+			mode: "everyone",
+			workDir: null,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		const baseSession: BotGroupSession = {
+			id: "sess-w3",
+			groupId: "grp-w3",
+			groupName: "Core Room",
+			initiatedByBotId: "chief",
+			originRunId: null,
+			topic: "Architecture Review",
+			status: "running",
+			currentRound: 1,
+			maxRounds: 3,
+			participantIds: ["chief"],
+			activeSpeakerIds: ["chief"],
+			passedByRound: {},
+			conclusionSummary: null,
+			humanIntervened: false,
+			startedAt: 100,
+			endedAt: null,
+		};
+		let localHandler: ((event: BotEvent) => void) | null = null;
+		let termHandler: ((event: BotTerminalEvent) => void) | null = null;
+
+		const openTerminal = vi.fn(async () => ({
+			sessionId: "pty-1",
+			botId: "chief",
+			cols: 100,
+			rows: 30,
+			shell: "/bin/zsh",
+		}));
+		const writeTerminal = vi.fn(async () => ({ ok: true }));
+		const resizeTerminal = vi.fn(async () => ({ ok: true }));
+		const closeTerminal = vi.fn(async () => ({ ok: true }));
+		const deleteFile = vi.fn(async () => ({ ok: true }));
+		const mkdir = vi.fn(async () => ({ ok: true }));
+		const renameFile = vi.fn(async () => ({ ok: true }));
+		const stopBot = vi.fn(async () => ({ ...chief, status: "stopped" as const }));
+		const startBot = vi.fn(async () => ({ ...chief, status: "ready" as const }));
+		const cloneBot = vi.fn(async () => cloneProfile);
+		const stopAllBots = vi.fn(async () => ({ ok: true, stoppedBotIds: ["chief"], cancelledRunCount: 1 }));
+		const bulkRetireBots = vi.fn(async () => ({ ok: true, retiredBotIds: ["chief-copy"], skippedBotIds: [] }));
+		const deleteMessage = vi.fn(async () => ({ ok: true, deleted: true }));
+		const startGroupSession = vi.fn(async () => baseSession);
+		const pauseGroupSession = vi.fn(async () => ({ ...baseSession, status: "paused" as const }));
+		const resumeGroupSession = vi.fn(async () => ({ ...baseSession, status: "running" as const }));
+		const extendGroupSession = vi.fn(async () => ({ ...baseSession, maxRounds: 5 }));
+		const clearGroupMessages = vi.fn(async () => ({ ok: true, clearedCount: 2 }));
+		const retryDelegation = vi.fn(async () => ({
+			ok: true,
+			workRef: "W-2",
+			previousWorkRef: "W-1",
+			delegation: {
+				id: "del-2",
+				workRef: "W-2",
+				fromBotId: "chief",
+				toBotId: "chief-copy",
+				prompt: "Retry task",
+				state: "queued" as const,
+				result: null,
+				createdAt: 500,
+				updatedAt: 500,
+			},
+		}));
+		const testFileWatch = vi.fn(async () => ({ ok: true, watchId: "fw-1", matchedFiles: ["README.md"] }));
+		const setMcpEnabled = vi.fn(async (_enabled: boolean, port?: number) => ({
+			enabled: true,
+			endpointUrl: `http://127.0.0.1:${port ?? 9321}/mcp`,
+			port: 9322,
+			requestedPort: port ?? 9321,
+			portConflictWarning: "Port 9321 busy; bound to 9322",
+			grants: [
+				{
+					id: "g-1",
+					name: "Cursor",
+					allowedBotIds: ["chief"],
+					allowedActions: ["chat" as const],
+					rateLimitPerHour: 60,
+					maxConcurrent: 2,
+					dailyBudgetUsd: 5,
+					revokedAt: null,
+					createdAt: 1,
+					lastUsedAt: null,
+				},
+			],
+		}));
+		const updateMcpGrant = vi.fn(async () => ({
+			id: "g-1",
+			name: "Cursor Pro",
+			allowedBotIds: ["chief", "chief-copy"],
+			allowedActions: ["chat" as const],
+			rateLimitPerHour: 120,
+			maxConcurrent: 4,
+			dailyBudgetUsd: 10,
+			revokedAt: null,
+			createdAt: 1,
+			lastUsedAt: null,
+			dailySpendUsd: 1.25,
+			callsLastHour: 4,
+			activeInFlight: 1,
+		}));
+		const listMcpGrantLogs = vi.fn(async () => [
+			{ id: "log-1", grantId: "g-1", action: "chat", ok: true, costUsd: 0.12, durationMs: 420, createdAt: 100 },
+		]);
+		const exportMigrationBundle = vi.fn(async () => ({
+			version: 1 as const,
+			exportedAt: 1000,
+			bots: [],
+			groups: [],
+			routines: [],
+			memories: [],
+		}));
+		const importMigrationBundle = vi.fn(async () => ({
+			ok: true,
+			botsCreated: 1,
+			botsUpdated: 0,
+			botsSkipped: 0,
+			groupsSynced: 0,
+			routinesSynced: 0,
+			memoriesSynced: 0,
+			messagesImported: 0,
+			workspacesSynced: 0,
+			agentSeedApplied: false,
+			warnings: [],
+			botIdMap: {},
+		}));
+		const markAllBriefingsRead = vi.fn(async () => ({ ok: true, count: 1 }));
+
+		useCostAlertsStore.getState().setConfig({ enabled: true, dailyUsdLimit: 2.0, sessionUsdLimit: null });
+		useCostAlertsStore.getState().resetFired();
+		useNotificationsStore.getState().reset();
+		useToastStore.setState({ toasts: [] });
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => ({
+						...bootstrap([chief]),
+						groups: [group],
+						briefings: [
+							{
+								id: "br-1",
+								botId: "chief",
+								tier: "proactive" as const,
+								title: "Unread",
+								summary: "Body",
+								readAt: null,
+								createdAt: 10,
+							},
+						],
+					})),
+					loadMessages: vi.fn(async () => []),
+					loadGroupMessages: vi.fn(async () => []),
+					openTerminal,
+					writeTerminal,
+					resizeTerminal,
+					closeTerminal,
+					onTerminalEvent: (cb: (event: BotTerminalEvent) => void) => {
+						termHandler = cb;
+						return () => {
+							termHandler = null;
+						};
+					},
+					deleteFile,
+					mkdir,
+					renameFile,
+					stopBot,
+					startBot,
+					cloneBot,
+					stopAllBots,
+					bulkRetireBots,
+					deleteMessage,
+					startGroupSession,
+					pauseGroupSession,
+					resumeGroupSession,
+					extendGroupSession,
+					clearGroupMessages,
+					retryDelegation,
+					testFileWatch,
+					setMcpEnabled,
+					updateMcpGrant,
+					listMcpGrantLogs,
+					exportMigrationBundle,
+					importMigrationBundle,
+					markAllBriefingsRead,
+					onEvent: (cb: (event: BotEvent) => void) => {
+						localHandler = cb;
+						return () => {
+							localHandler = null;
+						};
+					},
+				},
+				botHost: credentialStore,
+			},
+		};
+
+		await useBotHostStore.getState().switchHostMode("local");
+
+		// F-29 PTY
+		const termEvents: BotTerminalEvent[] = [];
+		const unsubTerm = useBotHostStore.getState().onTerminalEvent(ev => termEvents.push(ev));
+		const opened = await useBotHostStore.getState().openTerminal("chief", { cols: 100, rows: 30 });
+		expect(opened.sessionId).toBe("pty-1");
+		await useBotHostStore.getState().writeTerminal("pty-1", "ls\n");
+		await useBotHostStore.getState().resizeTerminal("pty-1", 120, 40);
+		termHandler!({ sessionId: "pty-1", botId: "chief", type: "output", data: "ok\n" });
+		expect(termEvents).toHaveLength(1);
+		await useBotHostStore.getState().closeTerminal("pty-1");
+		unsubTerm();
+
+		// F-30 File CRUD
+		useBotHostStore.setState({
+			filesCache: {
+				chief: {
+					".": [
+						{ name: "old.txt", path: "old.txt", kind: "file", size: 10, updatedAt: 1 },
+						{ name: "keep.txt", path: "keep.txt", kind: "file", size: 20, updatedAt: 1 },
+					],
+				},
+			},
+		});
+		expect(await useBotHostStore.getState().deleteFile("chief", "old.txt")).toBe(true);
+		expect(useBotHostStore.getState().filesCache.chief?.["."]?.map(e => e.name)).toEqual(["keep.txt"]);
+		expect(await useBotHostStore.getState().mkdir("chief", "docs")).toBe(true);
+		expect(await useBotHostStore.getState().renameFile("chief", "keep.txt", "docs/keep.txt")).toBe(true);
+
+		// F-15 / F-21 Bot Lifecycle + Message Delete
+		useBotHostStore.setState({
+			messages: {
+				chief: [{ id: "m-del", botId: "chief", runId: null, role: "user", content: "Bye", createdAt: 1 }],
+			},
+		});
+		expect(await useBotHostStore.getState().deleteMessage("chief", "m-del")).toBe(true);
+		expect(useBotHostStore.getState().messages.chief).toEqual([]);
+
+		expect((await useBotHostStore.getState().stopBot("chief"))?.status).toBe("stopped");
+		expect((await useBotHostStore.getState().startBot("chief"))?.status).toBe("ready");
+		const cloned = await useBotHostStore.getState().cloneBot("chief", "Chief Copy");
+		expect(cloned.id).toBe("chief-copy");
+		expect(useBotHostStore.getState().bots.some(b => b.id === "chief-copy")).toBe(true);
+
+		const stopAllRes = await useBotHostStore.getState().stopAllBots();
+		expect(stopAllRes.stoppedBotIds).toEqual(["chief"]);
+		expect(useBotHostStore.getState().bots.find(b => b.id === "chief")?.status).toBe("stopped");
+
+		const retireRes = await useBotHostStore.getState().bulkRetireBots(["chief-copy"]);
+		expect(retireRes.retiredBotIds).toEqual(["chief-copy"]);
+		expect(useBotHostStore.getState().bots.some(b => b.id === "chief-copy")).toBe(false);
+
+		// F-13 War-Room + F-20 Clear Group Messages
+		const started = await useBotHostStore.getState().startGroupSession("grp-w3", { topic: "Architecture Review" });
+		expect(started?.status).toBe("running");
+		expect((await useBotHostStore.getState().pauseGroupSession("grp-w3", "sess-w3"))?.status).toBe("paused");
+		expect((await useBotHostStore.getState().resumeGroupSession("grp-w3", "sess-w3", "Focus on perf"))?.status).toBe(
+			"running",
+		);
+		expect((await useBotHostStore.getState().extendGroupSession("grp-w3", "sess-w3", 2))?.maxRounds).toBe(5);
+
+		useBotHostStore.setState({
+			groupMessages: {
+				"grp-w3": [
+					{
+						id: "gm-1",
+						groupId: "grp-w3",
+						runId: null,
+						senderKind: "user",
+						senderBotId: null,
+						content: "Clear me",
+						mentions: [],
+						intent: "visible",
+						createdAt: 10,
+					},
+				],
+			},
+		});
+		const cleared = await useBotHostStore.getState().clearGroupMessages("grp-w3");
+		expect(cleared.clearedCount).toBe(2);
+		expect(useBotHostStore.getState().groupMessages["grp-w3"]).toEqual([]);
+
+		// F-16 Retry Delegation + F-17 FileWatch Test
+		const retried = await useBotHostStore.getState().retryDelegation("#W-1");
+		expect(retried.ok).toBe(true);
+		expect(useBotHostStore.getState().delegations.some(d => d.workRef === "W-2")).toBe(true);
+		expect((await useBotHostStore.getState().testFileWatch("fw-1")).matchedFiles).toEqual(["README.md"]);
+
+		// F-19 MCP port conflict warning + grant edit + call logs
+		const mcp = await useBotHostStore.getState().setLocalMcpEnabled(true, 9321);
+		expect(mcp?.requestedPort).toBe(9321);
+		expect(mcp?.portConflictWarning).toContain("9322");
+		const updatedGrant = await useBotHostStore.getState().updateMcpGrant("g-1", { name: "Cursor Pro" });
+		expect(updatedGrant?.name).toBe("Cursor Pro");
+		expect(useBotHostStore.getState().mcpStatus?.grants[0]?.dailySpendUsd).toBe(1.25);
+		expect(await useBotHostStore.getState().listMcpGrantLogs("g-1", 10)).toHaveLength(1);
+
+		// F-25 Local symmetric Migration export/import
+		const exportedBundle = await useBotHostStore.getState().exportMigrationBundle();
+		expect(exportedBundle.version).toBe(1);
+		const imported = await useBotHostStore.getState().importMigrationBundle(JSON.stringify(exportedBundle));
+		expect(imported.ok).toBe(true);
+
+		// F-32 Briefings Mark All Read
+		const readAllRes = await useBotHostStore.getState().markAllBriefingsRead();
+		expect(readAllRes.count).toBe(1);
+		expect(useBotHostStore.getState().briefings[0]?.readAt).not.toBeNull();
+
+		// F-26 Settled bot run feeds useCostAlertsStore + budget.alert event
+		localHandler!({
+			type: "run.updated",
+			run: {
+				id: "run-cost-1",
+				botId: "chief",
+				routineId: null,
+				trigger: "message",
+				state: "succeeded",
+				createdAt: 100,
+				startedAt: 101,
+				endedAt: Date.now(),
+				error: null,
+				costUsd: 2.5,
+			},
+		});
+		expect(useCostAlertsStore.getState().dailySpendUsd).toBe(2.5);
+		expect(useNotificationsStore.getState().items.some(i => i.kind === "cost")).toBe(true);
+
+		localHandler!({
+			type: "budget.alert",
+			scope: "workspace",
+			period: "daily",
+			spentUsd: 9.5,
+			capUsd: 10,
+			thresholdPercent: 95,
+			exceeded: false,
+			at: Date.now(),
+		});
+		expect(useBotHostStore.getState().lastBudgetAlert?.thresholdPercent).toBe(95);
+		expect(useNotificationsStore.getState().items.length).toBeGreaterThanOrEqual(2);
+	});
+
+	it("Wave 4 Local IPC: wires runHostDoctor, runHostDoctorHeal, getExternalVaultProviders, setExternalVaultProvider, and Memory V2 includeInvalidated/kind filter", async () => {
+		const chief = { ...bot("chief"), name: "Chief", isMain: true };
+		const listMemories = vi.fn(async () => []);
+		const runDoctor = vi.fn(async () => ({
+			ok: true,
+			status: "warn" as const,
+			checkedAt: 1_000,
+			hostMode: "local" as const,
+			hostBackend: "local" as const,
+			checks: [
+				{
+					id: "sqlite-wal",
+					category: "database" as const,
+					status: "warn" as const,
+					title: "WAL size elevated",
+					detail: "WAL file is 64 MB",
+					healAction: "wal_checkpoint" as const,
+					healLabel: "Checkpoint WAL",
+				},
+			],
+			summary: { ok: 4, warn: 1, error: 0 },
+		}));
+		const runDoctorHeal = vi.fn(async (action: string) => ({
+			ok: true,
+			action: action as "wal_checkpoint",
+			message: "Checkpointed WAL",
+		}));
+		const getExternalVaultProviders = vi.fn(async () => [
+			{
+				id: "1password" as const,
+				label: "1Password CLI",
+				enabled: false,
+				available: true,
+				configured: false,
+			},
+		]);
+		const setExternalVaultProvider = vi.fn(async (id: "1password" | "bitwarden", config: { enabled: boolean }) => ({
+			id,
+			label: "1Password CLI",
+			enabled: config.enabled,
+			available: true,
+			configured: true,
+		}));
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([chief])),
+					loadMessages: vi.fn(async () => []),
+					listMemories,
+					runDoctor,
+					runDoctorHeal,
+					getExternalVaultProviders,
+					setExternalVaultProvider,
+					onEvent: () => () => {},
+				},
+				botHost: credentialStore,
+			},
+		};
+
+		await useBotHostStore.getState().switchHostMode("local");
+
+		await useBotHostStore.getState().listMemories({
+			scope: "bot",
+			scopeId: "chief",
+			kind: "decision",
+			includeInvalidated: true,
+			query: "数据库",
+			limit: 50,
+		});
+		expect(listMemories).toHaveBeenCalledWith({
+			scope: "bot",
+			scopeId: "chief",
+			kind: "decision",
+			includeInvalidated: true,
+			query: "数据库",
+			limit: 50,
+		});
+
+		const report = await useBotHostStore.getState().runHostDoctor();
+		expect(report.status).toBe("warn");
+		expect(report.checks[0]?.healAction).toBe("wal_checkpoint");
+
+		const heal = await useBotHostStore.getState().runHostDoctorHeal("wal_checkpoint");
+		expect(heal.ok).toBe(true);
+		expect(runDoctorHeal).toHaveBeenCalledWith("wal_checkpoint");
+
+		const providers = await useBotHostStore.getState().getExternalVaultProviders();
+		expect(providers).toHaveLength(1);
+		const updated = await useBotHostStore
+			.getState()
+			.setExternalVaultProvider("1password", { enabled: true, vault: "Private" });
+		expect(updated.enabled).toBe(true);
+		expect(setExternalVaultProvider).toHaveBeenCalledWith("1password", { enabled: true, vault: "Private" });
 	});
 });

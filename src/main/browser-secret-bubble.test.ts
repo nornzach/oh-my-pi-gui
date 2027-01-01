@@ -382,6 +382,8 @@ import {
 	buildZeroPlaintextFillScript,
 	extractRegistrableDomain,
 	generateTotpCode,
+	isAllowedProtectedPageNavigateUrl,
+	isSameDocumentHashNavigation,
 	originMatchesAllowedOrigins,
 	parseBrowserPageRef,
 } from "../shared/bot-core/browser-secret-bubble";
@@ -815,10 +817,12 @@ describe("M9 / M10 / M11: Secret Protection Bubble, Versioned Credentials, Schem
 		openServers.push(server);
 		const started = await server.start(0);
 		expect(started.endpointUrl).toBe(`http://127.0.0.1:${started.port}/mcp`);
-		expect(server.getStatus()).toEqual({
+		expect(server.getStatus()).toMatchObject({
 			running: true,
 			port: started.port,
 			endpointUrl: started.endpointUrl,
+			portFallback: false,
+			portConflictWarning: null,
 		});
 
 		// 1) Wrong Host (DNS rebinding) & cross-origin Origin rejected with 403
@@ -1686,6 +1690,245 @@ describe("M11 BrowserHost integration: capture block, title redaction, executeJa
 				resolveSecret: async () => ({ value: "s", origin: "https://example.com", keyName: "K" }),
 			}),
 		).rejects.toThrow(new RegExp(`PAGE1\\.${wcBot.id}.*PAGE1\\.${wcBot2.id}`));
+	});
+
+	it("blocks javascript:/data:/file: and hash-only Page.navigate via CDP send and prevents hash-only or visible-input protection release (P0-01)", async () => {
+		// 1) Pure helper unit checks
+		expect(isSameDocumentHashNavigation("https://github.com/login", "https://github.com/login#/x")).toBe(true);
+		expect(isSameDocumentHashNavigation("https://github.com/login#a", "https://github.com/login#b")).toBe(true);
+		expect(isSameDocumentHashNavigation("https://github.com/login", "https://github.com/dashboard")).toBe(false);
+		expect(isAllowedProtectedPageNavigateUrl("https://github.com/login", "https://github.com/dashboard")).toBe(true);
+		expect(isAllowedProtectedPageNavigateUrl("https://github.com/login", "https://github.com/login#/x")).toBe(false);
+		expect(isAllowedProtectedPageNavigateUrl("https://github.com/login", "javascript:alert(1)")).toBe(false);
+		expect(isAllowedProtectedPageNavigateUrl("https://github.com/login", "data:text/html,<h1>x</h1>")).toBe(false);
+		expect(isAllowedProtectedPageNavigateUrl("https://github.com/login", "file:///etc/passwd")).toBe(false);
+
+		const bubble = new BrowserSecretProtectionBubble();
+		bubble.enter(1, { keyName: "GH", origin: "https://github.com", secretValues: ["secret-val-123"] });
+		expect(bubble.hasAnyProtected()).toBe(true);
+		expect(bubble.isBlockedCdpMethod(1, "Page.navigate")).toBe(false);
+		expect(
+			bubble.isBlockedCdpMethod(1, "Page.navigate", { url: "javascript:alert(1)" }, "https://github.com/login"),
+		).toBe(true);
+		expect(
+			bubble.isBlockedCdpMethod(
+				1,
+				"Page.navigate",
+				{ url: "https://github.com/login#step2" },
+				"https://github.com/login",
+			),
+		).toBe(true);
+		expect(
+			bubble.isBlockedCdpMethod(
+				1,
+				"Page.navigate",
+				{ url: "https://github.com/dashboard" },
+				"https://github.com/login",
+			),
+		).toBe(false);
+		bubble.dispose();
+
+		// 2) End-to-end TabBrowser.#runRpc case "send" + did-navigate-in-page protection tests
+		globalThis.WebSocket = FakeRelayWebSocket as unknown as typeof WebSocket;
+		const host = new BrowserHost();
+		activeHosts.push(host);
+		const win = makeWindow();
+		const sidecar = new FakeExternalSidecar("ws://127.0.0.1:42010/ext");
+		host.attachExternalSidecar(sidecar, { tabId: "tab-p001", win });
+		sidecar.emitStatus("ready");
+
+		await expect.poll(() => FakeRelayWebSocket.instances.length).toBe(1);
+		const socket = FakeRelayWebSocket.instances[0]!;
+		await expect.poll(() => socket.sent.some(m => m.t === "hello")).toBe(true);
+
+		host.open("tab-p001", win, "https://github.com/login");
+		const wc = electronMocks.createdWebContents.at(-1)!;
+		wc.url = "https://github.com/login";
+
+		// Attach CDP debugger before issuing `send` RPCs
+		socket.receiveFromRelay({ t: "rpc", id: 9, op: "attach", tabId: wc.id });
+		await expect.poll(() => socket.sent.some(m => m.t === "rpcResult" && m.id === 9 && m.ok === true)).toBe(true);
+
+		// Even BEFORE protection, unsafe schemes via CDP Page.navigate MUST be rejected
+		socket.receiveFromRelay({
+			t: "rpc",
+			id: 10,
+			op: "send",
+			tabId: wc.id,
+			method: "Page.navigate",
+			params: { url: "javascript:document.title" },
+		});
+		await expect.poll(() => socket.sent.some(m => m.t === "rpcResult" && m.id === 10)).toBe(true);
+		const preProtectReply = socket.sent.find(m => m.t === "rpcResult" && m.id === 10);
+		expect(preProtectReply?.ok).toBe(false);
+		expect(String(preProtectReply?.error ?? "")).toMatch(/Blocked or invalid Page\.navigate/i);
+
+		// Enter secret protection
+		wc.executeJavaScript.mockResolvedValueOnce({ ok: true });
+		await host.fillSecretOnPage({
+			pageId: wc.id,
+			selector: 'input[type="password"]',
+			resolveSecret: async () => ({
+				value: "P001SecretPass!2026",
+				origin: "https://github.com",
+				keyName: "GH_P001",
+			}),
+		});
+		expect(host.isPageProtected(wc.id)).toBe(true);
+
+		// While protected: javascript:, data:, file:, AND same-document hash-only Page.navigate MUST ALL be blocked
+		const blockedUrls = [
+			{ id: 11, url: "javascript:alert(1)" },
+			{ id: 12, url: "data:text/html,hi" },
+			{ id: 13, url: "file:///etc/passwd" },
+			{ id: 14, url: "https://github.com/login#/fake-release" },
+		];
+		for (const item of blockedUrls) {
+			socket.receiveFromRelay({
+				t: "rpc",
+				id: item.id,
+				op: "send",
+				tabId: wc.id,
+				method: "Page.navigate",
+				params: { url: item.url },
+			});
+			await expect.poll(() => socket.sent.some(m => m.t === "rpcResult" && m.id === item.id)).toBe(true);
+			const reply = socket.sent.find(m => m.t === "rpcResult" && m.id === item.id);
+			expect(reply?.ok, item.url).toBe(false);
+		}
+		expect(host.isPageProtected(wc.id)).toBe(true);
+
+		// Real cross-path https navigation via CDP Page.navigate IS permitted while protected
+		socket.receiveFromRelay({
+			t: "rpc",
+			id: 15,
+			op: "send",
+			tabId: wc.id,
+			method: "Page.navigate",
+			params: { url: "https://github.com/dashboard" },
+		});
+		await expect.poll(() => socket.sent.some(m => m.t === "rpcResult" && m.id === 15)).toBe(true);
+		expect(socket.sent.find(m => m.t === "rpcResult" && m.id === 15)?.ok).toBe(true);
+
+		// did-navigate-in-page hash-only change MUST NOT release protection (even if executeJavaScript would return false)
+		const jsCallsBeforeHash = wc.executeJavaScript.mock.calls.length;
+		wc.url = "https://github.com/login#/step-hash";
+		wc.emit("did-navigate-in-page", {}, wc.url, true);
+		await new Promise(resolve => setTimeout(resolve, 25));
+		expect(host.isPageProtected(wc.id)).toBe(true);
+		expect(wc.executeJavaScript.mock.calls.length).toBe(jsCallsBeforeHash);
+
+		// did-navigate-in-page path change inspects ALL <input>/<textarea> values (not just type=password)
+		wc.url = "https://github.com/login/step-2";
+		wc.executeJavaScript.mockResolvedValueOnce(true); // e.g. visible <input type="text"> or <textarea> still holds value
+		wc.emit("did-navigate-in-page", {}, wc.url, true);
+		await expect.poll(() => wc.executeJavaScript.mock.calls.length).toBe(jsCallsBeforeHash + 1);
+		const inspectedScript = String(wc.executeJavaScript.mock.calls.at(-1)?.[0] ?? "");
+		expect(inspectedScript).toContain("textarea");
+		expect(inspectedScript).toContain("input");
+		expect(host.isPageProtected(wc.id)).toBe(true);
+	});
+
+	it("preserves secret protection across relay disconnect/reconnect and validates navigateTab goto while protected (RT-05)", async () => {
+		globalThis.WebSocket = FakeRelayWebSocket as unknown as typeof WebSocket;
+		const host = new BrowserHost();
+		activeHosts.push(host);
+		const win = makeWindow();
+		const sidecar = new FakeExternalSidecar("ws://127.0.0.1:42015/ext");
+		host.attachExternalSidecar(sidecar, { tabId: "tab-rt05", win });
+		sidecar.emitStatus("ready");
+
+		await expect.poll(() => FakeRelayWebSocket.instances.length).toBe(1);
+		const socket1 = FakeRelayWebSocket.instances[0]!;
+		await expect.poll(() => socket1.sent.some(m => m.t === "hello")).toBe(true);
+
+		host.open("tab-rt05", win, "https://github.com/login");
+		const wc = electronMocks.createdWebContents.at(-1)!;
+		wc.url = "https://github.com/login";
+
+		// Inject secret on the login page
+		wc.executeJavaScript.mockResolvedValueOnce({ ok: true });
+		await host.fillSecretOnPage({
+			pageId: wc.id,
+			selector: "#password",
+			resolveSecret: async () => ({
+				value: "RT05PersistSecret!2026",
+				origin: "https://github.com",
+				keyName: "GH_RT05",
+			}),
+		});
+		expect(host.isPageProtected(wc.id)).toBe(true);
+
+		// 1) Relay drops (sidecar restarting -> #dropSocket()) while login page stays open:
+		//    secret protection & dynamic redaction MUST NOT be wiped!
+		sidecar.emitStatus("restarting");
+		expect(socket1.readyState).toBe(FakeRelayWebSocket.CLOSED);
+		expect(host.isPageProtected(wc.id)).toBe(true);
+		expect(redactBotSecrets("leaked RT05PersistSecret!2026")).toBe("leaked [VAULT:GH_RT05]");
+
+		// 2) Relay reconnects on a fresh socket: re-attaching and attempting Runtime.evaluate or
+		//    Page.captureScreenshot MUST STILL be blocked!
+		sidecar.emitStatus("ready");
+		await expect.poll(() => FakeRelayWebSocket.instances.length).toBe(2);
+		const socket2 = FakeRelayWebSocket.instances[1]!;
+		await expect.poll(() => socket2.sent.some(m => m.t === "hello")).toBe(true);
+
+		socket2.receiveFromRelay({ t: "rpc", id: 21, op: "attach", tabId: wc.id });
+		await expect.poll(() => socket2.sent.some(m => m.t === "rpcResult" && m.id === 21 && m.ok === true)).toBe(true);
+
+		socket2.receiveFromRelay({
+			t: "rpc",
+			id: 22,
+			op: "send",
+			tabId: wc.id,
+			method: "Runtime.evaluate",
+			params: { expression: "document.querySelector('#password').value" },
+		});
+		await expect.poll(() => socket2.sent.some(m => m.t === "rpcResult" && m.id === 22)).toBe(true);
+		expect(socket2.sent.find(m => m.t === "rpcResult" && m.id === 22)?.ok).toBe(false);
+
+		socket2.receiveFromRelay({
+			t: "rpc",
+			id: 23,
+			op: "send",
+			tabId: wc.id,
+			method: "Page.captureScreenshot",
+		});
+		await expect.poll(() => socket2.sent.some(m => m.t === "rpcResult" && m.id === 23)).toBe(true);
+		expect(socket2.sent.find(m => m.t === "rpcResult" && m.id === 23)?.ok).toBe(false);
+
+		// 3) navigateTab action="goto" MUST block javascript:, file:, data:, and same-document hash-only navigation while protected
+		const blockedGotoTargets = [
+			{ id: 31, url: "javascript:alert(1)" },
+			{ id: 32, url: "file:///etc/passwd" },
+			{ id: 33, url: "data:text/html,hi" },
+			{ id: 34, url: "https://github.com/login#/fake-release" },
+		];
+		for (const item of blockedGotoTargets) {
+			socket2.receiveFromRelay({
+				t: "rpc",
+				id: item.id,
+				op: "navigateTab",
+				tabId: wc.id,
+				action: "goto",
+				url: item.url,
+			});
+			await expect.poll(() => socket2.sent.some(m => m.t === "rpcResult" && m.id === item.id)).toBe(true);
+			expect(socket2.sent.find(m => m.t === "rpcResult" && m.id === item.id)?.ok, item.url).toBe(false);
+		}
+		expect(host.isPageProtected(wc.id)).toBe(true);
+
+		// Real cross-path HTTPS goto navigation IS permitted while protected
+		socket2.receiveFromRelay({
+			t: "rpc",
+			id: 35,
+			op: "navigateTab",
+			tabId: wc.id,
+			action: "goto",
+			url: "https://github.com/dashboard",
+		});
+		await expect.poll(() => socket2.sent.some(m => m.t === "rpcResult" && m.id === 35)).toBe(true);
+		expect(socket2.sent.find(m => m.t === "rpcResult" && m.id === 35)?.ok).toBe(true);
 	});
 });
 

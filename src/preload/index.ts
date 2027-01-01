@@ -12,7 +12,7 @@ import type {
 	BotIpcEventSubscriber,
 	BotIpcPreloadSignature,
 } from "../shared/bot-ipc-contract";
-import type { BotEvent, RemoteDeployProgress } from "../shared/bot-protocol";
+import type { BotEvent, BotTerminalEvent, RemoteDeployProgress } from "../shared/bot-protocol";
 import type { DocumentPreviewResult } from "../shared/document-preview";
 import type {
 	BotOpenTarget,
@@ -199,9 +199,16 @@ const botsApi: BotIpcCommandMethods<"bots"> & BotIpcEventMethods<"bots"> = {
 	createBot: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_BOT, input),
 	updateBot: (botId, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_BOT, botId, patch),
 	deleteBot: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_BOT, botId),
+	stopBot: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_STOP_BOT, botId),
+	startBot: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_START_BOT, botId),
+	cloneBot: (botId, name) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CLONE_BOT, botId, name),
+	stopAllBots: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_STOP_ALL_BOTS),
+	bulkRetireBots: botIds => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_BULK_RETIRE_BOTS, botIds),
 	sendMessage: (botId, content, attachments, clientMessageId, threadId) =>
 		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEND_MESSAGE, botId, content, attachments, clientMessageId, threadId),
 	loadMessages: (botId, options) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LOAD_MESSAGES, botId, options),
+	deleteMessage: (botId, messageId, threadId) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_MESSAGE, botId, messageId, threadId),
 	resetSession: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RESET_SESSION, botId),
 	compactContext: (botId, customInstructions) =>
 		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_COMPACT_CONTEXT, botId, customInstructions),
@@ -238,16 +245,29 @@ const botsApi: BotIpcCommandMethods<"bots"> & BotIpcEventMethods<"bots"> = {
 	readFile: (botId, path) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_READ_FILE, botId, path),
 	readFileBytes: (botId, path) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_READ_FILE_BYTES, botId, path),
 	writeFile: (botId, path, content) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WRITE_FILE, botId, path, content),
+	deleteFile: (botId, path, options) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_FILE, botId, path, options),
+	mkdir: (botId, path) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MKDIR, botId, path),
+	renameFile: (botId, fromPath, toPath) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RENAME_FILE, botId, fromPath, toPath),
 	runTerminal: (botId, command) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RUN_TERMINAL, botId, command),
+	openTerminal: (botId, options) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TERMINAL_OPEN, botId, options),
+	writeTerminal: (sessionId, data) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TERMINAL_WRITE, sessionId, data),
+	resizeTerminal: (sessionId, cols, rows) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TERMINAL_RESIZE, sessionId, cols, rows),
+	closeTerminal: sessionId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TERMINAL_CLOSE, sessionId),
 	createGroup: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_GROUP, input),
 	updateGroup: (groupId, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_GROUP, groupId, patch),
 	transferGroupOwner: (groupId, ownerBotId, reason) =>
 		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_TRANSFER_GROUP_OWNER, groupId, ownerBotId, reason),
 	listWaits: (botId, includeClosed) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_WAITS, botId, includeClosed),
 	closeWait: (waitId, note) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CLOSE_WAIT, waitId, note),
+	wakeAgentWait: (waitId, note) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WAKE_AGENT_WAIT, waitId, note),
+	extendAgentWait: (waitId, hours) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_EXTEND_AGENT_WAIT, waitId, hours),
 	getMcpStatus: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MCP_STATUS),
 	setMcpEnabled: (enabled, port) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MCP_TOGGLE, enabled, port),
 	createMcpGrant: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MCP_CREATE_GRANT, input),
+	updateMcpGrant: (grantId, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MCP_UPDATE_GRANT, grantId, patch),
+	listMcpGrantLogs: (grantId, limit) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MCP_GRANT_LOGS, grantId, limit),
 	revokeMcpGrant: grantId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MCP_REVOKE_GRANT, grantId),
 	deleteMcpGrant: grantId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MCP_DELETE_GRANT, grantId),
 	deleteGroup: groupId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_GROUP, groupId),
@@ -255,7 +275,16 @@ const botsApi: BotIpcCommandMethods<"bots"> & BotIpcEventMethods<"bots"> = {
 		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEND_GROUP_MESSAGE, groupId, content, attachments, clientMessageId),
 	loadGroupMessages: (groupId, options) =>
 		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LOAD_GROUP_MESSAGES, groupId, options),
+	clearGroupMessages: groupId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CLEAR_GROUP_MESSAGES, groupId),
 	listGroupSessions: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_GROUP_SESSIONS, options),
+	startGroupSession: (groupId, input) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_START_GROUP_SESSION, groupId, input),
+	pauseGroupSession: (groupId, sessionId) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_PAUSE_GROUP_SESSION, groupId, sessionId),
+	resumeGroupSession: (groupId, sessionId, guidance) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RESUME_GROUP_SESSION, groupId, sessionId, guidance),
+	extendGroupSession: (groupId, sessionId, extraRounds) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_EXTEND_GROUP_SESSION, groupId, sessionId, extraRounds),
 	cancelGroupSession: sessionId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CANCEL_GROUP_SESSION, sessionId),
 	archiveGroup: (groupId, archived) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_ARCHIVE_GROUP, groupId, archived),
 	markRead: (targetKey, readAt) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MARK_READ, targetKey, readAt),
@@ -269,8 +298,10 @@ const botsApi: BotIpcCommandMethods<"bots"> & BotIpcEventMethods<"bots"> = {
 	listFileWatches: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WATCHES_LIST, botId),
 	createFileWatch: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WATCHES_CREATE, input),
 	updateFileWatch: (id, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WATCHES_UPDATE, id, patch),
+	testFileWatch: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WATCHES_TEST, id),
 	deleteFileWatch: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_WATCHES_DELETE, id),
 	onOpenTarget: callback => subscribe<BotOpenTarget>(IPC_EVENTS.BOT_OPEN_TARGET, callback),
+	consumePendingOpenTarget: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_CONSUME_PENDING_OPEN_TARGET),
 	searchConnectors: (query, options) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CONNECTORS_SEARCH, query, options),
 	runConnectorAction: (input, botId) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CONNECTOR_ACTION, input, botId),
 	submitConnectorOAuth: (requestId, code) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_OAUTH_SUBMIT, requestId, code),
@@ -283,18 +314,24 @@ const botsApi: BotIpcCommandMethods<"bots"> & BotIpcEventMethods<"bots"> = {
 		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_ANSWER_DELEGATION, workRef, answer),
 	cancelDelegation: (workRef, reason) =>
 		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CANCEL_DELEGATION, workRef, reason),
+	retryDelegation: workRef => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RETRY_DELEGATION, workRef),
 	searchMessages: (query, limit) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SEARCH_MESSAGES, query, limit),
 	exportMigrationBundle: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_EXPORT_MIGRATION, options),
+	importMigrationBundle: (bundle, options) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_IMPORT_MIGRATION, bundle, options),
 	exportModelAuthSeed: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_EXPORT_MODEL_AUTH_SEED),
 	refreshLocalModels: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_REFRESH_MODELS),
 	listBriefings: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_BRIEFINGS, options),
 	markBriefingRead: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MARK_BRIEFING_READ, id),
+	markAllBriefingsRead: botId => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MARK_ALL_BRIEFINGS_READ, botId),
 	rateBriefing: (id, rating) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RATE_BRIEFING, id, rating),
 	recordBriefingSignal: (id, signal) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RECORD_BRIEFING_SIGNAL, id, signal),
 	curateBriefing: (id, followup) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CURATE_BRIEFING, id, followup),
 	generateBriefingAudio: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GENERATE_BRIEFING_AUDIO, id),
 	mergeSpeculativeBranch: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MERGE_SPECULATIVE_BRANCH, id),
 	discardSpeculativeBranch: id => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DISCARD_SPECULATIVE_BRANCH, id),
+	getBriefingSpeculativeDiff: briefingId =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_BRIEFING_SPECULATIVE_DIFF, briefingId),
 	listOpenLoops: options => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_OPEN_LOOPS, options),
 	createOpenLoop: input => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_CREATE_OPEN_LOOP, input),
 	updateOpenLoop: (id, patch) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_UPDATE_OPEN_LOOP, id, patch),
@@ -308,7 +345,17 @@ const botsApi: BotIpcCommandMethods<"bots"> & BotIpcEventMethods<"bots"> = {
 	listVaultSecrets: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_VAULT_SECRETS),
 	setVaultSecret: (keyName, value, meta) =>
 		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SET_VAULT_SECRET, keyName, value, meta),
+	updateVaultSecretMeta: (keyName, meta) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_VAULT_UPDATE_META, keyName, meta),
 	deleteVaultSecret: keyName => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DELETE_VAULT_SECRET, keyName),
+	getExternalVaultProviders: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_GET_VAULT_PROVIDERS),
+	setExternalVaultProvider: (id, config) => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_SET_VAULT_PROVIDER, id, config),
+	runDoctor: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_RUN_DOCTOR),
+	runDoctorHeal: action => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_DOCTOR_HEAL, action),
+	manageSelfExtension: (slug, action, options) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MANAGE_EXTENSION, slug, action, options),
+	manageBotLabService: (name, action, options) =>
+		ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_MANAGE_LAB_SERVICE, name, action, options),
 	listBrainFiles: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_LIST_BRAIN_FILES),
 	readBrainFile: relPath => ipcRenderer.invoke(IPC_COMMANDS.BOTS_LOCAL_READ_BRAIN_FILE, relPath),
 	writeBrainFile: (relPath, content, options) =>
@@ -336,6 +383,7 @@ const botsApi: BotIpcCommandMethods<"bots"> & BotIpcEventMethods<"bots"> = {
 	deployRemote: request => ipcRenderer.invoke(IPC_COMMANDS.BOTS_REMOTE_DEPLOY, request),
 	cancelRemoteDeploy: () => ipcRenderer.invoke(IPC_COMMANDS.BOTS_REMOTE_DEPLOY_CANCEL),
 	onEvent: callback => subscribe<BotEvent>(IPC_EVENTS.BOT_EVENT, callback),
+	onTerminalEvent: callback => subscribe<BotTerminalEvent>(IPC_EVENTS.BOTS_LOCAL_TERMINAL_EVENT, callback),
 	onDeployProgress: callback => subscribe<RemoteDeployProgress>(IPC_EVENTS.BOT_DEPLOY_PROGRESS, callback),
 };
 

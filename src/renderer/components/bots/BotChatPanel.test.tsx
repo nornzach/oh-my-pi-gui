@@ -1206,7 +1206,7 @@ describe("BotChatPanel hardening", () => {
 			});
 			expect(markBriefingRead).toHaveBeenCalledWith("bf-mid");
 
-			// Selecting /memory slash command asks in chat instead of opening a drawer
+			// Selecting /memory slash command opens the mounted Memory drawer directly (F-02 / P1-51)
 			sendMessage.mockClear();
 			await act(async () => {
 				const props = getReactProps(textarea) as
@@ -1222,11 +1222,8 @@ describe("BotChatPanel hardening", () => {
 				memoryOpt?.click();
 				await Promise.resolve();
 			});
-			expect(onOpenDrawer).not.toHaveBeenCalled();
-			expect(sendMessage).toHaveBeenCalledWith(
-				chiefBot.id,
-				"What do you currently remember about me and my preferences?",
-			);
+			expect(onOpenDrawer).toHaveBeenCalledWith("memory");
+			expect(sendMessage).not.toHaveBeenCalled();
 		} finally {
 			vi.useRealTimers();
 		}

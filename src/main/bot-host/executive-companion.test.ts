@@ -3127,14 +3127,16 @@ describe("Wave 2B Remote Bot-Host Security, Isolation, Sync & Parity Regressions
 		for (let i = 0; i < 65; i++) tooMany[`KEY_${i}`] = "v";
 		expect(validateExecInitMessage({ type: "exec_init", extraEnv: tooMany }).ok).toBe(false);
 
-		// 2) Real SupervisorClient <-> startSupervisor passes -e KEY=VALUE to docker exec args
+		// 2) Real SupervisorClient <-> startSupervisor passes -e KEY (no secret value in argv, P4-01) + child env
 		const supToken = "t".repeat(48);
 		const capturedExecArgs: string[][] = [];
+		const capturedExecEnvs: Array<Record<string, string> | undefined> = [];
 		const supServer = startSupervisor(0, {
 			token: supToken,
 			inspectContainer: async () => ({ exists: true, attached: true, state: "running" }),
-			spawnExec: (_container, args) => {
+			spawnExec: (_container, args, env) => {
 				capturedExecArgs.push(args);
+				capturedExecEnvs.push(env);
 				return Bun.spawn(
 					[
 						process.execPath,
@@ -3169,8 +3171,11 @@ describe("Wave 2B Remote Bot-Host Security, Isolation, Sync & Parity Regressions
 		await closed.promise;
 		expect(capturedExecArgs).toHaveLength(1);
 		expect(capturedExecArgs[0]).toContain("-e");
-		expect(capturedExecArgs[0]).toContain("STRIPE_MCP_KEY=sk-live-docker-vault-999");
+		expect(capturedExecArgs[0]).toContain("STRIPE_MCP_KEY");
+		expect(capturedExecArgs[0]?.some(a => a.includes("sk-live-docker-vault-999"))).toBe(false);
 		expect(capturedExecArgs[0]?.some(a => a.includes("invalid-key"))).toBe(false);
+		expect(capturedExecEnvs[0]?.STRIPE_MCP_KEY).toBe("sk-live-docker-vault-999");
+		expect(capturedExecEnvs[0]?.["invalid-key"]).toBeUndefined();
 
 		// 3) Real NativeHostSupervisor merges validated extraEnv into spawned process env
 		const nativeDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-native-env-"));
@@ -4419,7 +4424,7 @@ exit 0
 		// 1. Chief creates a mission war-room (resolving valid bots + reporting unresolvedMembers) and inspects list_bots.
 		const chiefRun1 = await fx.runtime.sendMessage(chief.id, "Assemble a war room to harden our sync protocol.");
 		await waitFor(() => fx.supervisor.prompts.some(p => p.botId === chief.id));
-		const chiefSess = fx.supervisor.sessions.find(s => s.botId === chief.id)!;
+		let chiefSess = fx.supervisor.sessions.find(s => s.botId === chief.id)!;
 		const chiefPrompt1 = fx.supervisor.prompts.find(p => p.botId === chief.id)!;
 
 		const createMissionRes = await invokeHostTool(chiefSess, "p28-create-mission", "create_group", {
@@ -4608,10 +4613,13 @@ exit 0
 		await waitFor(() => fx.store.getRun(chiefRun1.id)?.state === "succeeded");
 
 		// 3. Subsequent Chief prompt <situational-brief> contains active-groups!
+		// Reset Chief's persistent DM session after the quarantined war-room turn (P1-02 taint persistence).
+		await fx.runtime.resetSession(chief.id);
 		const chiefPromptsBefore2 = fx.supervisor.prompts.filter(p => p.botId === chief.id).length;
 		const chiefRun2 = await fx.runtime.sendMessage(chief.id, "Follow up on Sync War Room.");
 		await waitFor(() => fx.supervisor.prompts.filter(p => p.botId === chief.id).length > chiefPromptsBefore2);
 		const chiefPrompt2 = fx.supervisor.prompts.filter(p => p.botId === chief.id).at(-1)!;
+		chiefSess = fx.supervisor.sessions.filter(s => s.botId === chief.id).at(-1)!;
 		expect(chiefPrompt2.message).toContain("<situational-brief>");
 		expect(chiefPrompt2.message).toContain("active-groups (1):");
 		expect(chiefPrompt2.message).toContain("Sync War Room");
@@ -4675,16 +4683,18 @@ exit 0
 		expect(secReadMsg?.content).toContain('<untrusted-member-data speaker="Security">');
 		expect(readGroupJson.sessions.some(s => s.id === syncSummary.sessionId && s.status === "concluded")).toBe(true);
 
-		// Finish Chief run 2 (now tainted by reading Security's quarantined output) and start a clean untainted run 3
-		// for group lifecycle management & REST checks.
+		// Finish Chief run 2 (now tainted by reading Security's quarantined output) and reset session before
+		// starting a clean untainted run 3 for group lifecycle management & REST checks (P1-02 taint persistence).
 		promptHandler = () => {};
 		finishTurn(chiefSess, chiefPrompt2.id, "Reviewed group history.");
 		await waitFor(() => fx.store.getRun(chiefRun2.id)?.state === "succeeded");
 
+		await fx.runtime.resetSession(chief.id);
 		const chiefPromptsBefore3 = fx.supervisor.prompts.filter(p => p.botId === chief.id).length;
 		const chiefRun3 = await fx.runtime.sendMessage(chief.id, "Manage groups cleanly.");
 		await waitFor(() => fx.supervisor.prompts.filter(p => p.botId === chief.id).length > chiefPromptsBefore3);
 		const chiefPrompt3 = fx.supervisor.prompts.filter(p => p.botId === chief.id).at(-1)!;
+		chiefSess = fx.supervisor.sessions.filter(s => s.botId === chief.id).at(-1)!;
 
 		// 6. manage_group: archive/unarchive, autonomous delete on mission group, and approval guard on persistent group!
 		const archiveRes = await invokeHostTool(chiefSess, "p28-archive", "manage_group", {
@@ -5036,7 +5046,7 @@ exit 0
 		// Boot Chief turn to issue hybrid group_convene calls
 		const chiefRun = await fx.runtime.sendMessage(chief.id, "Run hybrid cloud + MacBook war rooms.");
 		await waitFor(() => fx.supervisor.prompts.some(p => p.botId === chief.id));
-		const chiefSess = fx.supervisor.sessions.find(s => s.botId === chief.id)!;
+		let chiefSess = fx.supervisor.sessions.find(s => s.botId === chief.id)!;
 		const chiefPrompt = fx.supervisor.prompts.find(p => p.botId === chief.id)!;
 
 		const cleanGroup = fx.runtime.createGroup({
@@ -5234,9 +5244,11 @@ exit 0
 			adminBotId: chief.id,
 		});
 
+		await fx.runtime.resetSession(chief.id);
 		const chiefRun2 = await fx.runtime.sendMessage(chief.id, "Check offline resilience.");
 		await waitFor(() => fx.supervisor.prompts.filter(p => p.botId === chief.id).length >= 2);
 		const chiefPrompt2 = fx.supervisor.prompts.filter(p => p.botId === chief.id).at(-1)!;
+		chiefSess = fx.supervisor.sessions.filter(s => s.botId === chief.id).at(-1)!;
 		promptHandler = (session, frame) => {
 			if (session.botId === architect.id) {
 				finishTurn(session, String(frame.id), "Remote Architect R1: Proceeding cleanly without local node.");
@@ -6471,10 +6483,13 @@ describe("Wave 3B + 4B Remote Bot-Host Self-Evolution, Docker Sandbox, Hybrid Gr
 		await waitFor(() => fx.store.getRun(run1.id)?.state === "succeeded");
 
 		// 3) Cancelling Chief run while local_bot_invoke is in-flight immediately dispatches bot.cancel to companion node!
+		// Reset Chief's persistent DM session after run1's tainted companion result (P1-02 taint persistence).
+		await fx.runtime.resetSession(chief.id);
 		invokeMode = "hang";
 		const run2 = await fx.runtime.sendMessage(chief.id, "Long local task that gets cancelled");
 		await waitFor(() => fx.supervisor.prompts.length === 2);
-		sess.emit({
+		const sess2 = fx.supervisor.sessions.at(-1)!;
+		sess2.emit({
 			type: "host_tool_call",
 			id: "lbi-cancel",
 			toolName: "local_bot_invoke",
@@ -7013,6 +7028,7 @@ describe("Round-2 Audit Regressions (Hybrid Multi-Node Mentions, Quarantined Eph
 		await fx.runtime.writeBrainFile("SOUL.md", "# Private Chief Soul\nTOP_SECRET_SOUL_MARKER_42", {
 			allowProtectedSoul: true,
 		});
+		await fx.runtime.writeBrainFile("USER.md", "# Shared User Context\nSHARED_USER_BRAIN_MARKER_42");
 		await fx.runtime.setVaultSecret("PROD_API_KEY", "vault_secret_prod_9999");
 		const mcpRes = await fx.runtime.selfExtend.forgeMcpServer({
 			name: "vault-ext",
@@ -7085,7 +7101,9 @@ describe("Round-2 Audit Regressions (Hybrid Multi-Node Mentions, Quarantined Eph
 		const warmRun = await fx.runtime.sendMessage(worker.id, "Warm privileged session");
 		await waitFor(() => fx.store.getRun(warmRun.id)?.state === "succeeded");
 		const cachedPrivSess = fx.supervisor.sessions.find(s => s.botId === worker.id)!;
-		expect(cachedPrivSess.initBot.instructions).toContain("TOP_SECRET_SOUL_MARKER_42");
+		// P4-11: Non-main privileged specialists receive shared USER.md/MEMORY.md but NEVER Chief's SOUL.md
+		expect(cachedPrivSess.initBot.instructions).toContain("SHARED_USER_BRAIN_MARKER_42");
+		expect(cachedPrivSess.initBot.instructions).not.toContain("TOP_SECRET_SOUL_MARKER_42");
 		expect(cachedPrivSess.extraEnv?.PROD_API_KEY).toBe("vault_secret_prod_9999");
 		expect(cachedPrivSess.closed).toBe(false);
 
@@ -7122,6 +7140,7 @@ describe("Round-2 Audit Regressions (Hybrid Multi-Node Mentions, Quarantined Eph
 		expect(ephemeralSess).not.toBeNull();
 		expect(ephemeralSess).not.toBe(cachedPrivSess);
 		expect(ephemeralSess!.initBot.instructions).not.toContain("TOP_SECRET_SOUL_MARKER_42");
+		expect(ephemeralSess!.initBot.instructions).not.toContain("SHARED_USER_BRAIN_MARKER_42");
 		expect(ephemeralSess!.extraEnv).toBeUndefined();
 		expect(ephemeralSess!.initBot.approvalMode).toBe("ask");
 		expect(ephemeralSess!.initBot.computerEnabled).toBe(false);

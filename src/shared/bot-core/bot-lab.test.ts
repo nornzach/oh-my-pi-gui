@@ -1,3 +1,4 @@
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,6 +9,7 @@ import {
 	nodeSupportsStripTypes,
 	parseNodeSupportsStripTypes,
 	resolveScriptRunner,
+	resolveWindowsBatchSpawn,
 } from "./bot-lab";
 import { BotSecretVault } from "./secret-vault";
 
@@ -437,8 +439,24 @@ describe("BotLab (autonomous script workspace & managed daemon supervisor)", () 
 		await fs.writeFile(outsideScript, "console.log('escaped')", "utf8");
 		await fs.symlink(outsideScript, path.join(labDir, "scripts", "link.mjs"));
 
-		await expect(lab.runScript("scripts/link.mjs")).rejects.toThrow(/escapes/i);
-		await expect(lab.writeScript("scripts/link.mjs", "x")).rejects.toThrow(/escapes/i);
+		await expect(lab.runScript("scripts/link.mjs")).rejects.toThrow(/escapes|symlink/i);
+		await expect(lab.writeScript("scripts/link.mjs", "x")).rejects.toThrow(/escapes|symlink/i);
+
+		// P0-07: Dangling symlink pointing to nonexistent file outside labRoot MUST be rejected without creating target!
+		const danglingOutside = path.join(outsideDir, "dangling-pwned.mjs");
+		await fs.symlink(danglingOutside, path.join(labDir, "scripts", "dangling.mjs"));
+		await expect(lab.writeScript("scripts/dangling.mjs", "console.log('pwn')")).rejects.toThrow(/escapes|symlink/i);
+		await expect(lab.runScript("scripts/dangling.mjs")).rejects.toThrow(/escapes|symlink/i);
+		await expect(lab.deleteScript("scripts/dangling.mjs")).rejects.toThrow(/escapes|symlink/i);
+		await expect(fs.stat(danglingOutside)).rejects.toThrow();
+
+		// P0-07: In-jail symlink targeting another file inside labRoot is also rejected.
+		await lab.writeScript("scripts/real.mjs", "console.log('real');\n");
+		await fs.symlink(path.join(labDir, "scripts", "real.mjs"), path.join(labDir, "scripts", "alias.mjs"));
+		await expect(lab.writeScript("scripts/alias.mjs", "console.log('overwritten')")).rejects.toThrow(
+			/escapes|symlink/i,
+		);
+		expect(await fs.readFile(path.join(labDir, "scripts", "real.mjs"), "utf8")).toContain("real");
 	});
 
 	it("releases concurrency slots immediately when service spawn fails with ENOENT or EACCES", async () => {
@@ -831,5 +849,115 @@ describe("BotLab (autonomous script workspace & managed daemon supervisor)", () 
 
 		await lab2.stopService("dup-daemon");
 		expect(isPidAlive(liveAfterRace!.pid!)).toBe(false);
+	});
+
+	it("kills active runScript child processes cleanly during disposeAndWait (P0-07/P2-30)", async () => {
+		const labDir = await makeTempDir("omp-bot-lab-active-script-");
+		const pidFile = path.join(labDir, "active-script.pid");
+		const lab = new BotLab(labDir);
+		labsToDispose.push(lab);
+
+		await lab.writeScript(
+			"scripts/long-runner.mjs",
+			[
+				'import * as fs from "node:fs";',
+				`fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+				"setInterval(() => {}, 500);",
+			].join("\n"),
+		);
+
+		const runPromise = lab.runScript("scripts/long-runner.mjs", { timeoutMs: 60_000 });
+		let childPid = 0;
+		await waitForCondition(() => {
+			try {
+				const raw = nodeFs.readFileSync(pidFile, "utf8").trim();
+				childPid = Number.parseInt(raw, 10);
+				return Number.isInteger(childPid) && childPid > 0;
+			} catch {
+				return false;
+			}
+		});
+
+		await lab.disposeAndWait();
+		const res = await runPromise;
+		expect(res.ok).toBe(false);
+		let alive = false;
+		try {
+			process.kill(childPid, 0);
+			alive = true;
+		} catch {
+			alive = false;
+		}
+		expect(alive).toBe(false);
+	});
+
+	it("wraps Windows .cmd/.bat spawns safely via cmd.exe /d /s /c and resolves .ps1 scripts (W2-10)", async () => {
+		// Non-Windows or non-batch commands pass through unchanged.
+		expect(resolveWindowsBatchSpawn("/usr/bin/node", ["-v"], { platform: "darwin" })).toEqual({
+			command: "/usr/bin/node",
+			args: ["-v"],
+		});
+		expect(resolveWindowsBatchSpawn("C:\\Program Files\\nodejs\\node.exe", ["-v"], { platform: "win32" })).toEqual({
+			command: "C:\\Program Files\\nodejs\\node.exe",
+			args: ["-v"],
+		});
+
+		// Windows .cmd/.bat files wrap safe arguments via cmd.exe /d /s /c with windowsVerbatimArguments: true
+		// and double trailing backslashes so Windows CRT argv parsing never escapes the closing quote.
+		const wrapped = resolveWindowsBatchSpawn(
+			"C:\\Program Files (x86)\\Tools\\bun.cmd",
+			["run", "--mode=persist", "C:\\work\\dir\\", "scripts/check.ts"],
+			{
+				platform: "win32",
+				comspec: "C:\\Windows\\System32\\cmd.exe",
+			},
+		);
+		expect(wrapped.command).toBe("C:\\Windows\\System32\\cmd.exe");
+		expect(wrapped.windowsVerbatimArguments).toBe(true);
+		expect(wrapped.args.slice(0, 3)).toEqual(["/d", "/s", "/c"]);
+		expect(wrapped.args[3]).toBe(
+			'""C:\\Program Files (x86)\\Tools\\bun.cmd" "run" "--mode=persist" "C:\\work\\dir\\\\" "scripts/check.ts""',
+		);
+
+		// RT-01: BatBadBut / cmd.exe injection payloads (quotes, control chars, %/! expansion, &|<>^ metacharacters) MUST throw!
+		for (const badArg of [
+			'a"b',
+			'a" & calc.exe',
+			"%SECRET%&calc",
+			"%PATH%",
+			"!SECRET!",
+			"foo|calc",
+			"foo>out.txt",
+			"foo<in.txt",
+			"a^&b",
+			"ok\ncalc",
+			"ok\rcalc",
+			"ok\0calc",
+		]) {
+			expect(
+				() => resolveWindowsBatchSpawn("C:\\tool.bat", [badArg], { platform: "win32" }),
+				`Expected BatBadBut rejection for ${JSON.stringify(badArg)}`,
+			).toThrow(/Unsafe quote, control character, or cmd\.exe metacharacter/i);
+		}
+		expect(() => resolveWindowsBatchSpawn("C:\\evil&calc.cmd", ["-v"], { platform: "win32" })).toThrow(
+			/Unsafe quote, control character, or cmd\.exe metacharacter/i,
+		);
+
+		// .ps1 script runner resolves pwsh or Windows powershell.exe with non-interactive bypass flags.
+		const ps1Win = await resolveScriptRunner("C:\\lab\\scripts\\check.ps1", {
+			platform: "win32",
+			findExecutable: async () => null,
+		});
+		expect(ps1Win).toEqual({
+			command: "powershell.exe",
+			prefixArgs: [
+				"-NoProfile",
+				"-NonInteractive",
+				"-ExecutionPolicy",
+				"Bypass",
+				"-File",
+				"C:\\lab\\scripts\\check.ps1",
+			],
+		});
 	});
 });

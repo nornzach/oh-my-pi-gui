@@ -358,8 +358,9 @@ describe("GroupChatPanel audit & regression fixes", () => {
 			await Promise.resolve();
 			await Promise.resolve();
 		});
-		expect(answerViewCard).toHaveBeenCalledWith("group", baseGroup.id, "gm-vc", "Restart", undefined);
+		// Offline ViewCard rejects before sending or locking answered state (P1-46).
 		expect(sendGroupMessage).not.toHaveBeenCalled();
+		expect(answerViewCard).not.toHaveBeenCalled();
 		expect(restartBtn.disabled).toBe(false);
 		expect(el.textContent).toContain("Not connected to a bot host.");
 	});
@@ -419,8 +420,8 @@ describe("GroupChatPanel audit & regression fixes", () => {
 			retryBtn?.click();
 			await Promise.resolve();
 		});
-		// "@OpsLead" must NOT suppress prepending "@Ops" when retrying Ops!
-		expect(sendGroupMessage).toHaveBeenCalledWith(baseGroup.id, "@Ops @OpsLead check cluster");
+		// "@OpsLead" must NOT suppress prepending "@Ops", and non-target "@OpsLead" is stripped on targeted retry (P1-60).
+		expect(sendGroupMessage).toHaveBeenCalledWith(baseGroup.id, "@Ops check cluster");
 
 		// Now test subset failure where the only failed bot was deleted -> must NOT broadcast to surviving bots
 		sendGroupMessage.mockClear();
@@ -909,10 +910,7 @@ describe("GroupChatPanel audit & regression fixes", () => {
 			await Promise.resolve();
 		});
 
-		expect(onOpenDrawer).not.toHaveBeenCalled();
-		expect(sendGroupMessage).toHaveBeenCalledWith(
-			baseGroup.id,
-			"What do you currently remember about me and my preferences?",
-		);
+		expect(onOpenDrawer).toHaveBeenCalledWith("memory");
+		expect(sendGroupMessage).not.toHaveBeenCalled();
 	});
 });

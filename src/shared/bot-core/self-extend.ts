@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { BotManagedExtensionInfo } from "../bot-protocol";
-import { nodeSupportsStripTypes, parseNodeSupportsStripTypes } from "./bot-lab";
+import { nodeSupportsStripTypes, parseNodeSupportsStripTypes, resolveWindowsBatchSpawn } from "./bot-lab";
 import type { BotBrainFs } from "./brain-fs";
 import { isValidVaultKeyName } from "./secret-vault";
 import { redactBotSecrets } from "./secrets";
@@ -173,13 +173,21 @@ export async function findCanaryExecutableOnPath(binName: string): Promise<strin
 		return cached;
 	}
 	const dirs = getExecutableProbeDirs();
-	const extensions =
+	const rawExtensions =
 		process.platform === "win32"
 			? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
 					.split(";")
 					.filter(Boolean)
 					.map(ext => ext.toLowerCase())
 			: [""];
+	// Prefer native `.exe`/`.com` executables ahead of `.cmd`/`.bat` shims in each directory.
+	const extensions =
+		process.platform === "win32"
+			? [
+					...rawExtensions.filter(ext => ext === ".exe" || ext === ".com"),
+					...rawExtensions.filter(ext => ext !== ".exe" && ext !== ".com"),
+				]
+			: rawExtensions;
 
 	for (const dir of dirs) {
 		for (const ext of extensions) {
@@ -577,6 +585,7 @@ export class BotSelfExtendManager {
 			const runner = await resolveCanaryRunner(this.#canaryCommand);
 			const env = buildMinimalCanaryEnv(absTarget, runner.extraEnv);
 			const spawnArgs = [...runner.prefixArgs, harnessPath];
+			const invocation = resolveWindowsBatchSpawn(runner.command, spawnArgs);
 
 			const { promise, resolve } = Promise.withResolvers<{
 				exitCode: number | null;
@@ -585,10 +594,11 @@ export class BotSelfExtendManager {
 				timedOut: boolean;
 			}>();
 
-			const child = childProcess.spawn(runner.command, spawnArgs, {
+			const child = childProcess.spawn(invocation.command, invocation.args, {
 				cwd: harnessDir,
 				env,
 				windowsHide: true,
+				...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
 				stdio: ["ignore", "pipe", "pipe"],
 			});
 
@@ -629,6 +639,16 @@ export class BotSelfExtendManager {
 
 			const timeoutHandle = setTimeout(() => {
 				timedOut = true;
+				if (process.platform === "win32" && child.pid) {
+					childProcess.execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => {
+						try {
+							child.kill("SIGKILL");
+						} catch {
+							// already exited
+						}
+					});
+					return;
+				}
 				try {
 					child.kill("SIGKILL");
 				} catch {
@@ -884,6 +904,39 @@ export class BotSelfExtendManager {
 		const url = typeof input.url === "string" ? input.url.trim() : "";
 		if (!command && !url) {
 			return { ok: false, name, error: "MCP server requires either command or url." };
+		}
+		if (url) {
+			if (url.length > 2_048 || /[\r\n\0\s]/.test(url)) {
+				return {
+					ok: false,
+					name,
+					error: `Invalid MCP server URL "${url}". Expected a valid http:// or https:// URL without whitespace.`,
+				};
+			}
+			let parsedUrl: URL;
+			try {
+				parsedUrl = new URL(url);
+			} catch {
+				return {
+					ok: false,
+					name,
+					error: `Invalid MCP server URL "${url}". Expected a valid http:// or https:// URL.`,
+				};
+			}
+			if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+				return {
+					ok: false,
+					name,
+					error: `Invalid MCP server URL protocol "${parsedUrl.protocol}". Only http: and https: URLs are allowed.`,
+				};
+			}
+			if (!parsedUrl.hostname) {
+				return {
+					ok: false,
+					name,
+					error: `Invalid MCP server URL "${url}": hostname is required.`,
+				};
+			}
 		}
 
 		let envMap: Record<string, string> | undefined;

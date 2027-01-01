@@ -1,10 +1,14 @@
 import {
 	Activity,
 	ArrowLeft,
+	Brain,
 	CalendarClock,
 	ChevronLeft,
 	ChevronRight,
 	Cpu,
+	Database,
+	Download,
+	FolderOpen,
 	MessageCircleQuestion,
 	Monitor,
 	PanelRightOpen,
@@ -14,12 +18,13 @@ import {
 	Users,
 	X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { isSilentBackgroundBotRun, isSilentBackgroundFailureRun } from "../../../shared/bot-core/background-runs";
 import { findMatchingSavedRemoteHost } from "../../../shared/bot-host-url";
-import type { BotMessage, BotRoutine, BotRun } from "../../../shared/bot-protocol";
+import type { BotGroup, BotProfile, BotRoutine, BotRun } from "../../../shared/bot-protocol";
 import { useOverlayPresence } from "../../hooks/use-overlay-presence";
+import { type BotExportFormat, exportActiveBotTarget } from "../../lib/bot-export";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
@@ -35,9 +40,11 @@ import { BotBrandLogo } from "./avatar/BotBrandLogo";
 import { setAvatarClockPaused } from "./avatar/engine/dom/clock";
 import { BotActivityPanel } from "./BotActivityPanel";
 import { BotAutonomyMonitor } from "./BotAutonomyMonitor";
+import { BotBrainPanel } from "./BotBrainPanel";
 import { BotChatPanel, type BotDrawerTab } from "./BotChatPanel";
 import { BotComputerPanel } from "./BotComputerPanel";
 import { BotConnectionBadge, BotConnectionBanner, BotSafeModeBanner, botErrorMessage } from "./BotFeedback";
+import { BotMemoryPanel } from "./BotMemoryPanel";
 import { BotRosterSidebar } from "./BotRosterSidebar";
 import { BotSettingsPanel } from "./BotSettingsPanel";
 import { BotSideQuestionPanel } from "./BotSideQuestionPanel";
@@ -58,6 +65,358 @@ export interface BotWindowProps {
 const EMPTY_RUNS: BotRun[] = [];
 const EMPTY_ROUTINES: BotRoutine[] = [];
 const EMPTY_TRUE_MAP: Record<string, true> = {};
+
+/** Isolated leaf header status for the active bot so token/tool streaming churn never re-renders BotWindow (W2-09). */
+const BotHeaderBotStatus = memo(function BotHeaderBotStatus({
+	active,
+	bot,
+	onOpenSettings,
+}: {
+	active: boolean;
+	bot: BotProfile;
+	onOpenSettings: () => void;
+}) {
+	const t = useT();
+	const displayPrefs = useBotHostStore(s => s.displayPrefs);
+	const dismissedFailedRunIds = useBotHostStore(s => (active ? s.dismissedFailedRunIds : EMPTY_TRUE_MAP));
+	const routines = useBotHostStore(s => (active ? s.routines : EMPTY_ROUTINES));
+	const activeBotRuns = useBotHostStore(
+		useShallow(s => (active ? s.runs.filter(r => r.botId === bot.id && !r.groupId) : EMPTY_RUNS)),
+	);
+	const workingPhrase = useBotHostStore(s => (active ? s.workingPhrases[bot.id] : undefined));
+	const latestAssistantAt = useBotHostStore(s => {
+		if (!active) return 0;
+		const msgs = s.messages[bot.id];
+		if (!msgs || msgs.length === 0) return 0;
+		for (let i = msgs.length - 1; i >= 0; i -= 1) {
+			const m = msgs[i];
+			if (m && m.role === "assistant") return m.createdAt;
+		}
+		return 0;
+	});
+
+	const working = useMemo(
+		() =>
+			bot.status === "provisioning" ||
+			activeBotRuns.some(
+				run => (run.state === "running" || run.state === "queued") && !isSilentBackgroundBotRun(run, routines),
+			),
+		[bot.status, activeBotRuns, routines],
+	);
+
+	const hasError = useMemo(() => {
+		if (bot.status === "error") return true;
+		const botRuns = activeBotRuns
+			.filter(run => run.state !== "skipped_overlap" && !isSilentBackgroundFailureRun(run, routines))
+			.sort((a, b) => (b.endedAt ?? b.createdAt) - (a.endedAt ?? a.createdAt));
+		const latest = botRuns[0];
+		if (latest?.state !== "failed" || dismissedFailedRunIds[latest.id]) return false;
+		if (latestAssistantAt > (latest.endedAt ?? latest.createdAt)) return false;
+		return true;
+	}, [bot.status, activeBotRuns, routines, dismissedFailedRunIds, latestAssistantAt]);
+
+	return (
+		<div className="flex min-w-0 items-center gap-2.5">
+			<BotAvatar
+				botId={bot.id}
+				color={bot.avatarColor}
+				interactive={false}
+				shape={bot.avatarShape}
+				size={28}
+				state={working ? "working" : hasError ? "error" : "idle"}
+				still={!working}
+			/>
+			<span className="truncate text-omp-sm font-semibold text-(--omp-text)">{bot.name}</span>
+			<button
+				type="button"
+				onClick={onOpenSettings}
+				className="hidden truncate rounded-md px-1.5 py-0.5 text-omp-xs text-(--omp-dim) transition-colors hover:bg-(--omp-selected-bg) hover:text-(--omp-text) md:inline"
+				title={bot.model || t("bots.modelDefault")}
+			>
+				{working
+					? (displayPrefs.showToolSteps ? workingPhrase : undefined) || t("bots.thinking")
+					: bot.role
+						? bot.model
+							? `${bot.role} · ${bot.model}`
+							: bot.role
+						: bot.model || t("bots.modelDefault")}
+			</button>
+		</div>
+	);
+});
+
+/** Isolated header drawer toggle + alert dot so autonomy/run/log updates never re-render BotWindow (W2-09). */
+const BotDrawerToggleButton = memo(function BotDrawerToggleButton({
+	active,
+	activeBot,
+	activeGroup,
+	drawerOpen,
+	onToggle,
+}: {
+	active: boolean;
+	activeBot: BotProfile | null;
+	activeGroup: BotGroup | null;
+	drawerOpen: boolean;
+	onToggle: () => void;
+}) {
+	const t = useT();
+	const activeBotId = activeBot?.id ?? null;
+	const pendingRoutineProposalCount = useBotHostStore(s =>
+		active && activeBot
+			? s.routineProposals.filter(p => (activeBot.isMain || p.botId === activeBot.id) && p.state === "pending")
+					.length
+			: 0,
+	);
+	const activeLogErrorCount = useBotHostStore(s => {
+		if (!active) return 0;
+		if (activeBotId) return s.unreadLogErrorsByBot[activeBotId] ?? 0;
+		if (activeGroup) {
+			let sum = 0;
+			for (const id of activeGroup.memberIds) sum += s.unreadLogErrorsByBot[id] ?? 0;
+			return sum;
+		}
+		return 0;
+	});
+	const autonomyAlertCount = useBotHostStore(s => {
+		if (!active) return 0;
+		const circuitBroken = s.routines.filter(
+			r => r.track && r.track !== "custom" && (r.consecutiveFailures ?? 0) >= 5,
+		).length;
+		const quarantined = (s.autonomySnapshot?.extensions ?? []).filter(ext => ext.quarantined).length;
+		return circuitBroken + quarantined;
+	});
+	const autonomyRunningCount = useBotHostStore(s => {
+		if (!active) return 0;
+		const execRoutineIds = new Set<string>();
+		for (const r of s.routines) {
+			if (r.track && r.track !== "custom") execRoutineIds.add(r.id);
+		}
+		let count = 0;
+		for (const run of s.runs) {
+			if (run.state !== "running" && run.state !== "queued") continue;
+			if (run.routineId && (run.routineId.startsWith("track:") || execRoutineIds.has(run.routineId))) {
+				count += 1;
+			}
+		}
+		return count;
+	});
+
+	return (
+		<button
+			type="button"
+			data-bot-drawer-toggle=""
+			aria-label={t("bots.settings")}
+			title={t("bots.settings")}
+			aria-pressed={drawerOpen}
+			onClick={onToggle}
+			className={cx(
+				"omp-bot-row omp-pressable relative flex size-7 items-center justify-center transition-colors",
+				drawerOpen ? "bg-(--omp-selected-bg) text-(--omp-text)" : "text-(--omp-muted) hover:text-(--omp-text)",
+			)}
+		>
+			<Settings size={14} />
+			{!drawerOpen &&
+				(activeLogErrorCount > 0 ||
+					pendingRoutineProposalCount > 0 ||
+					autonomyAlertCount > 0 ||
+					autonomyRunningCount > 0) && (
+					<span
+						aria-hidden="true"
+						className={cx(
+							"absolute top-1 right-1 size-1.5 rounded-full ring-2 ring-(--omp-bg-primary)",
+							activeLogErrorCount > 0 || autonomyAlertCount > 0
+								? "bg-(--omp-error)"
+								: pendingRoutineProposalCount > 0
+									? "bg-(--omp-warning)"
+									: "bg-(--omp-accent)",
+						)}
+					/>
+				)}
+		</button>
+	);
+});
+
+/** Isolated drawer tab strip so badge count subscriptions only run when the drawer is mounted (W2-09). */
+const BotDrawerTabStrip = memo(function BotDrawerTabStrip({
+	active,
+	activeBot,
+	activeGroup,
+	asideTargetBot,
+	isDockerHost,
+	drawerTab,
+	renderedDrawerTab,
+	teammateSplitBot,
+	onOpenDrawer,
+}: {
+	active: boolean;
+	activeBot: BotProfile | null;
+	activeGroup: BotGroup | null;
+	asideTargetBot: BotProfile | null;
+	isDockerHost: boolean;
+	drawerTab: BotDrawerTab | null;
+	renderedDrawerTab: BotDrawerTab;
+	teammateSplitBot: BotProfile | null;
+	onOpenDrawer: (tab: BotDrawerTab) => void;
+}) {
+	const t = useT();
+	const activeBotId = activeBot?.id ?? null;
+	const asideTargetBotId = asideTargetBot?.id ?? null;
+	const hasAside = useBotHostStore(s => Boolean(asideTargetBotId && s.asideByBot[asideTargetBotId]));
+	const pendingRoutineProposalCount = useBotHostStore(s =>
+		active && activeBot
+			? s.routineProposals.filter(p => (activeBot.isMain || p.botId === activeBot.id) && p.state === "pending")
+					.length
+			: 0,
+	);
+	const activeLogErrorCount = useBotHostStore(s => {
+		if (!active) return 0;
+		if (activeBotId) return s.unreadLogErrorsByBot[activeBotId] ?? 0;
+		if (activeGroup) {
+			let sum = 0;
+			for (const id of activeGroup.memberIds) sum += s.unreadLogErrorsByBot[id] ?? 0;
+			return sum;
+		}
+		return 0;
+	});
+	const autonomyAlertCount = useBotHostStore(s => {
+		if (!active) return 0;
+		const circuitBroken = s.routines.filter(
+			r => r.track && r.track !== "custom" && (r.consecutiveFailures ?? 0) >= 5,
+		).length;
+		const quarantined = (s.autonomySnapshot?.extensions ?? []).filter(ext => ext.quarantined).length;
+		return circuitBroken + quarantined;
+	});
+	const autonomyRunningCount = useBotHostStore(s => {
+		if (!active) return 0;
+		const execRoutineIds = new Set<string>();
+		for (const r of s.routines) {
+			if (r.track && r.track !== "custom") execRoutineIds.add(r.id);
+		}
+		let count = 0;
+		for (const run of s.runs) {
+			if (run.state !== "running" && run.state !== "queued") continue;
+			if (run.routineId && (run.routineId.startsWith("track:") || execRoutineIds.has(run.routineId))) {
+				count += 1;
+			}
+		}
+		return count;
+	});
+
+	const drawerTabs: Array<{
+		id: BotDrawerTab;
+		label: string;
+		icon: typeof Monitor;
+		requiresBot?: boolean;
+		badge?: number;
+		badgeTone?: "accent" | "warning" | "error";
+	}> = [
+		{ id: "settings", label: t("bots.settings"), icon: Settings },
+		{
+			id: "routines",
+			label: t("bots.routines"),
+			icon: CalendarClock,
+			badge: pendingRoutineProposalCount > 0 ? pendingRoutineProposalCount : undefined,
+			badgeTone: "warning",
+		},
+		{
+			id: "activity",
+			label: t("bots.activity"),
+			icon: Activity,
+			badge: activeLogErrorCount > 0 ? activeLogErrorCount : undefined,
+			badgeTone: "error",
+		},
+		{
+			id: "autonomy",
+			label: t("bots.autonomy.tab"),
+			icon: Cpu,
+			badge:
+				autonomyAlertCount > 0 ? autonomyAlertCount : autonomyRunningCount > 0 ? autonomyRunningCount : undefined,
+			badgeTone: autonomyAlertCount > 0 ? "error" : "accent",
+		},
+		{
+			id: "memory",
+			label: t("bots.memory.tabLabel"),
+			icon: Database,
+		},
+		{
+			id: "brain",
+			label: t("bots.brain.tabTitle"),
+			icon: Brain,
+		},
+		{
+			id: "computer",
+			label: isDockerHost ? t("bots.computer") : t("bots.workspace"),
+			icon: isDockerHost ? Monitor : FolderOpen,
+			requiresBot: true,
+		},
+		...(asideTargetBot && (drawerTab === "aside" || hasAside)
+			? [
+					{
+						id: "aside" as const,
+						label: t("bots.aside.tab"),
+						icon: MessageCircleQuestion,
+					},
+				]
+			: []),
+		...(teammateSplitBot
+			? [
+					{
+						id: "teammate" as const,
+						label: teammateSplitBot.name,
+						icon: PanelRightOpen,
+					},
+				]
+			: []),
+	];
+	const visibleDrawerTabs = activeGroup ? drawerTabs.filter(tab => !tab.requiresBot) : drawerTabs;
+
+	return (
+		<div
+			data-bot-drawer-tabs=""
+			className="omp-segmented relative flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto p-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+		>
+			<Glide activeKey={renderedDrawerTab} selector='[aria-pressed="true"]' variant="thumb" />
+			{visibleDrawerTabs.map(tab => {
+				const Icon = tab.icon;
+				const disabled = Boolean(tab.requiresBot && !activeBot);
+				const isCurrent = renderedDrawerTab === tab.id;
+				return (
+					<button
+						key={tab.id}
+						type="button"
+						aria-label={tab.label}
+						title={tab.label}
+						disabled={disabled}
+						aria-pressed={isCurrent}
+						onClick={() => onOpenDrawer(tab.id)}
+						className={cx(
+							"relative z-1 inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-[8px] px-2 py-1 text-omp-xxs font-medium transition-colors duration-150 ease-out",
+							isCurrent ? "text-(--omp-text)" : "text-(--omp-muted) hover:text-(--omp-text)",
+							disabled && "cursor-not-allowed opacity-40",
+						)}
+					>
+						<Icon size={12} className="shrink-0" />
+						<span>{tab.label}</span>
+						{tab.badge !== undefined && (
+							<span
+								className={cx(
+									"ml-0.5 rounded-full px-1 text-omp-xxs font-semibold tabular-nums",
+									tab.badgeTone === "error"
+										? "bg-(--omp-btn-danger-bg) text-(--omp-btn-danger-text)"
+										: tab.badgeTone === "accent"
+											? "bg-(--omp-accent-dim) text-(--omp-accent)"
+											: "bg-(--omp-warning-dim) text-(--omp-warning)",
+								)}
+							>
+								{tab.badge > 99 ? "99+" : tab.badge}
+							</span>
+						)}
+					</button>
+				);
+			})}
+		</div>
+	);
+});
 
 export function BotWindow({ active = true }: BotWindowProps = {}) {
 	const t = useT();
@@ -85,10 +444,8 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 	const switchHostMode = useBotHostStore(s => s.switchHostMode);
 	const bots = useBotHostStore(s => s.bots);
 	const groups = useBotHostStore(s => s.groups);
-	const displayPrefs = useBotHostStore(s => s.displayPrefs);
 	const activeBotId = useBotHostStore(s => s.activeBotId);
 	const activeTarget = useBotHostStore(s => s.activeTarget);
-	const dismissedFailedRunIds = useBotHostStore(s => (active ? s.dismissedFailedRunIds : EMPTY_TRUE_MAP));
 	const restoreConnection = useBotHostStore(s => s.restoreConnection);
 	const syncBackgroundHostObservers = useBotHostStore(s => s.syncBackgroundHostObservers);
 	const stopBackgroundHostObservers = useBotHostStore(s => s.stopBackgroundHostObservers);
@@ -138,6 +495,9 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 	}, [navHistory, navIndex, hostMode, connection, savedRemoteHosts, groups, bots]);
 
 	const [drawerTab, setDrawerTab] = useState<BotDrawerTab | null>(null);
+	const [exportMenuOpen, setExportMenuOpen] = useState(false);
+	const [exporting, setExporting] = useState(false);
+	const exportMenuRef = useRef<HTMLDivElement>(null);
 	const [sideQuestionSeed, setSideQuestionSeed] = useState<string | null>(null);
 	const [teammateSplitBotId, setTeammateSplitBotId] = useState<string | null>(null);
 	const [activityInitialTab, setActivityInitialTab] = useState<"logs" | undefined>(undefined);
@@ -156,6 +516,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 	const [discardNonce, setDiscardNonce] = useState(0);
 	const settingsDirtyRef = useRef(false);
 	const computerDirtyRef = useRef(false);
+	const brainDirtyRef = useRef(false);
 	const [isNarrowOverlay, setIsNarrowOverlay] = useState(() =>
 		typeof window !== "undefined" ? window.innerWidth <= 1080 : false,
 	);
@@ -163,9 +524,16 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 	const previousFocusRef = useRef<HTMLElement | null>(null);
 	const wasDrawerOpenRef = useRef(false);
 
+	const hasAnyUnsavedDirty = useCallback(
+		() => settingsDirtyRef.current || computerDirtyRef.current || brainDirtyRef.current,
+		[],
+	);
+
 	const runWithUnsavedGuard = useCallback((action: () => void) => {
-		if (settingsDirtyRef.current || computerDirtyRef.current) {
-			setPendingUnsavedSource(computerDirtyRef.current && !settingsDirtyRef.current ? "file" : "settings");
+		if (settingsDirtyRef.current || computerDirtyRef.current || brainDirtyRef.current) {
+			setPendingUnsavedSource(
+				(computerDirtyRef.current || brainDirtyRef.current) && !settingsDirtyRef.current ? "file" : "settings",
+			);
 			setPendingSettingsAction(() => action);
 			return;
 		}
@@ -174,7 +542,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 
 	const openDrawer = useCallback(
 		(tab: BotDrawerTab | null, focus?: BotDrawerFocus) => {
-			const normalizedTab: BotDrawerTab | null = tab === "computer" && !isDockerHost ? "settings" : tab;
+			const normalizedTab: BotDrawerTab | null = tab;
 			const apply = () => {
 				setDrawerTab(normalizedTab);
 				if (normalizedTab === null) {
@@ -192,14 +560,15 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 			};
 			if (
 				(normalizedTab !== "settings" && settingsDirtyRef.current) ||
-				(normalizedTab !== "computer" && computerDirtyRef.current)
+				(normalizedTab !== "computer" && computerDirtyRef.current) ||
+				(normalizedTab !== "brain" && brainDirtyRef.current)
 			) {
 				runWithUnsavedGuard(apply);
 				return;
 			}
 			apply();
 		},
-		[isDockerHost, runWithUnsavedGuard],
+		[runWithUnsavedGuard],
 	);
 
 	const initialRestoreRanRef = useRef(false);
@@ -240,7 +609,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 				setSideQuestionSeed(null);
 				setTeammateSplitBotId(null);
 			};
-			if (settingsDirtyRef.current || computerDirtyRef.current) {
+			if (hasAnyUnsavedDirty()) {
 				runWithUnsavedGuard(apply);
 				return;
 			}
@@ -249,7 +618,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 		return () => {
 			unsubscribe?.();
 		};
-	}, [setActiveTarget, runWithUnsavedGuard]);
+	}, [setActiveTarget, runWithUnsavedGuard, hasAnyUnsavedDirty]);
 
 	useEffect(() => {
 		setAvatarClockPaused(!active);
@@ -391,15 +760,24 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 		[activeGroup, bots],
 	);
 
-	const activeBotIdResolved = activeBot?.id ?? null;
-	const activeAside = useBotHostStore(s => (activeBotIdResolved ? (s.asideByBot[activeBotIdResolved] ?? null) : null));
+	const asideTargetBot = useMemo(() => {
+		if (activeBot) return activeBot;
+		if (!activeGroup) return null;
+		const preferredId = activeGroup.ownerBotId ?? activeGroup.adminBotId ?? null;
+		if (preferredId) {
+			const owner = bots.find(b => b.id === preferredId);
+			if (owner) return owner;
+		}
+		return activeGroupMembers[0] ?? null;
+	}, [activeBot, activeGroup, activeGroupMembers, bots]);
+
 	const teammateSplitBot = useMemo(
 		() => (teammateSplitBotId ? (bots.find(b => b.id === teammateSplitBotId) ?? null) : null),
 		[teammateSplitBotId, bots],
 	);
 	const handleOpenSideQuestion = useCallback(
 		(initialQuestion?: string) => {
-			if (!activeBot) return;
+			if (!asideTargetBot) return;
 			const trimmed = initialQuestion?.trim() || "";
 			// When auto-submitting via askBotAside, clear seed so the panel draft is not prefilled with the same question.
 			setSideQuestionSeed(null);
@@ -407,14 +785,62 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 			if (trimmed) {
 				void useBotHostStore
 					.getState()
-					.askBotAside(activeBot.id, trimmed)
+					.askBotAside(asideTargetBot.id, trimmed)
 					.catch(err => {
 						toast({ variant: "error", title: t("bots.actionFailed"), message: botErrorMessage(err) });
 					});
 			}
 		},
-		[activeBot, openDrawer, t],
+		[asideTargetBot, openDrawer, t],
 	);
+
+	const handleExportTranscript = useCallback(
+		async (format: BotExportFormat) => {
+			if (exporting) return;
+			setExportMenuOpen(false);
+			setExporting(true);
+			try {
+				await exportActiveBotTarget(format);
+			} catch (err) {
+				toast({ variant: "error", title: t("bots.actionFailed"), message: botErrorMessage(err) });
+			} finally {
+				setExporting(false);
+			}
+		},
+		[exporting, t],
+	);
+
+	useEffect(() => {
+		if (!active) return;
+		const onBotsExport = (event: Event) => {
+			const detail = (event as CustomEvent<{ format?: BotExportFormat }>).detail;
+			const fmt: BotExportFormat =
+				detail?.format === "markdown" || detail?.format === "json" || detail?.format === "html"
+					? detail.format
+					: "html";
+			void handleExportTranscript(fmt);
+		};
+		window.addEventListener("omp:bots-export", onBotsExport);
+		return () => window.removeEventListener("omp:bots-export", onBotsExport);
+	}, [active, handleExportTranscript]);
+
+	useEffect(() => {
+		if (!exportMenuOpen) return;
+		const onMouseDown = (event: MouseEvent) => {
+			if (exportMenuRef.current && !exportMenuRef.current.contains(event.target as Node)) {
+				setExportMenuOpen(false);
+			}
+		};
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.key === "Escape") setExportMenuOpen(false);
+		};
+		document.addEventListener("mousedown", onMouseDown);
+		document.addEventListener("keydown", onKeyDown);
+		return () => {
+			document.removeEventListener("mousedown", onMouseDown);
+			document.removeEventListener("keydown", onKeyDown);
+		};
+	}, [exportMenuOpen]);
 	const handleInspectTeammate = useCallback(
 		(botId: string) => {
 			if (activeBot?.id === botId) {
@@ -427,87 +853,6 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 		},
 		[activeBot?.id, openDrawer],
 	);
-	const activeBotRuns = useBotHostStore(
-		useShallow(s =>
-			active && activeBotIdResolved ? s.runs.filter(r => r.botId === activeBotIdResolved && !r.groupId) : EMPTY_RUNS,
-		),
-	);
-	const activeBotMessages = useBotHostStore(s =>
-		active && activeBotIdResolved ? s.messages[activeBotIdResolved] : undefined,
-	);
-	const activeBotWorkingPhrase = useBotHostStore(s =>
-		active && activeBotIdResolved ? s.workingPhrases[activeBotIdResolved] : undefined,
-	);
-	const pendingRoutineProposalCount = useBotHostStore(s =>
-		active && activeBotIdResolved
-			? s.routineProposals.filter(p => p.botId === activeBotIdResolved && p.state === "pending").length
-			: 0,
-	);
-	const activeLogErrorCount = useBotHostStore(s => {
-		if (!active) return 0;
-		if (activeBotIdResolved) return s.unreadLogErrorsByBot[activeBotIdResolved] ?? 0;
-		if (activeGroup) {
-			let sum = 0;
-			for (const id of activeGroup.memberIds) sum += s.unreadLogErrorsByBot[id] ?? 0;
-			return sum;
-		}
-		return 0;
-	});
-	const autonomyAlertCount = useBotHostStore(s => {
-		if (!active) return 0;
-		const circuitBroken = s.routines.filter(
-			r => r.track && r.track !== "custom" && (r.consecutiveFailures ?? 0) >= 3,
-		).length;
-		const quarantined = (s.autonomySnapshot?.extensions ?? []).filter(ext => ext.quarantined).length;
-		return circuitBroken + quarantined;
-	});
-	const autonomyRunningCount = useBotHostStore(s => {
-		if (!active) return 0;
-		const execRoutineIds = new Set<string>();
-		for (const r of s.routines) {
-			if (r.track && r.track !== "custom") execRoutineIds.add(r.id);
-		}
-		let count = 0;
-		for (const run of s.runs) {
-			if (run.state !== "running" && run.state !== "queued") continue;
-			if (run.routineId && (run.routineId.startsWith("track:") || execRoutineIds.has(run.routineId))) {
-				count += 1;
-			}
-		}
-		return count;
-	});
-
-	const routines = useBotHostStore(s => (active ? s.routines : EMPTY_ROUTINES));
-	const activeBotWorking = useMemo(() => {
-		if (!activeBot) return false;
-		return (
-			activeBot.status === "provisioning" ||
-			activeBotRuns.some(
-				run => (run.state === "running" || run.state === "queued") && !isSilentBackgroundBotRun(run, routines),
-			)
-		);
-	}, [activeBot, activeBotRuns, routines]);
-
-	const activeBotHasError = useMemo(() => {
-		if (!activeBot) return false;
-		if (activeBot.status === "error") return true;
-		const botRuns = activeBotRuns
-			.filter(run => run.state !== "skipped_overlap" && !isSilentBackgroundFailureRun(run, routines))
-			.sort((a, b) => (b.endedAt ?? b.createdAt) - (a.endedAt ?? a.createdAt));
-		const latest = botRuns[0];
-		if (latest?.state !== "failed" || dismissedFailedRunIds[latest.id]) return false;
-		const msgs = activeBotMessages ?? [];
-		let lastAssistant: BotMessage | undefined;
-		for (let i = msgs.length - 1; i >= 0; i -= 1) {
-			const m = msgs[i];
-			if (m && m.role === "assistant" && m.runId !== latest.id) {
-				lastAssistant = m;
-				break;
-			}
-		}
-		if (lastAssistant && lastAssistant.createdAt > (latest.endedAt ?? latest.createdAt)) return false;
-		return true;
-	}, [activeBot, activeBotRuns, activeBotMessages, dismissedFailedRunIds, routines]);
 
 	const openHostSettings = useCallback((intent: HostSettingsIntent = "overview") => {
 		setHostSettingsIntent(intent);
@@ -572,83 +917,22 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 		openHostSettings,
 	]);
 
-	const drawerTabs: Array<{
-		id: BotDrawerTab;
-		label: string;
-		icon: typeof Monitor;
-		requiresBot?: boolean;
-		badge?: number;
-		badgeTone?: "accent" | "warning" | "error";
-	}> = [
-		{ id: "settings", label: t("bots.settings"), icon: Settings },
-		{
-			id: "routines",
-			label: t("bots.routines"),
-			icon: CalendarClock,
-			requiresBot: true,
-			badge: pendingRoutineProposalCount > 0 ? pendingRoutineProposalCount : undefined,
-			badgeTone: "warning",
-		},
-		{
-			id: "activity",
-			label: t("bots.activity"),
-			icon: Activity,
-			badge: activeLogErrorCount > 0 ? activeLogErrorCount : undefined,
-			badgeTone: "error",
-		},
-		{
-			id: "autonomy",
-			label: t("bots.autonomy.tab"),
-			icon: Cpu,
-			badge:
-				autonomyAlertCount > 0 ? autonomyAlertCount : autonomyRunningCount > 0 ? autonomyRunningCount : undefined,
-			badgeTone: autonomyAlertCount > 0 ? "error" : "accent",
-		},
-		...(isDockerHost
-			? [
-					{
-						id: "computer" as const,
-						label: t("bots.computer"),
-						icon: Monitor,
-						requiresBot: true,
-					},
-				]
-			: []),
-		...(activeBot && (drawerTab === "aside" || Boolean(activeAside))
-			? [
-					{
-						id: "aside" as const,
-						label: t("bots.aside.tab"),
-						icon: MessageCircleQuestion,
-						requiresBot: true,
-					},
-				]
-			: []),
-		...(teammateSplitBot
-			? [
-					{
-						id: "teammate" as const,
-						label: teammateSplitBot.name,
-						icon: PanelRightOpen,
-					},
-				]
-			: []),
-	];
-	const visibleDrawerTabs = activeGroup ? drawerTabs.filter(tab => !tab.requiresBot) : drawerTabs;
-
 	const effectiveDrawerTab: BotDrawerTab | null = useMemo(() => {
 		if (!drawerTab) return null;
-		if (!activeBot && (drawerTab === "computer" || drawerTab === "routines" || drawerTab === "aside")) {
+		if (!activeBot && drawerTab === "computer") {
+			return "settings";
+		}
+		if (!asideTargetBot && drawerTab === "aside") {
+			return "settings";
+		}
+		if (!activeBot && !activeGroup && drawerTab === "routines") {
 			return "settings";
 		}
 		if (drawerTab === "teammate" && !teammateSplitBot) {
 			return null;
 		}
-		if (drawerTab === "computer" && !isDockerHost) {
-			return "settings";
-		}
 		return drawerTab;
-	}, [drawerTab, activeBot, isDockerHost, teammateSplitBot]);
+	}, [drawerTab, activeBot, activeGroup, asideTargetBot, teammateSplitBot]);
 
 	const drawerOpen = Boolean(effectiveDrawerTab);
 	const { mounted: drawerMounted } = useOverlayPresence(drawerOpen);
@@ -690,13 +974,13 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 					toast({ variant: "error", title: t("bots.actionFailed"), message: botErrorMessage(err) });
 				});
 			};
-			if (settingsDirtyRef.current || computerDirtyRef.current) {
+			if (hasAnyUnsavedDirty()) {
 				runWithUnsavedGuard(run);
 				return;
 			}
 			run();
 		},
-		[navigateHistory, runWithUnsavedGuard, t],
+		[navigateHistory, runWithUnsavedGuard, t, hasAnyUnsavedDirty],
 	);
 
 	// Bots-scoped keyboard shortcuts: Esc chain (close drawer -> stop active run), Cmd/Ctrl+K search,
@@ -948,35 +1232,11 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 									</button>
 								</div>
 							) : activeBot ? (
-								<div className="flex min-w-0 items-center gap-2.5">
-									<BotAvatar
-										botId={activeBot.id}
-										color={activeBot.avatarColor}
-										interactive={false}
-										shape={activeBot.avatarShape}
-										size={28}
-										state={activeBotWorking ? "working" : activeBotHasError ? "error" : "idle"}
-										still={!activeBotWorking}
-									/>
-									<span className="truncate text-omp-sm font-semibold text-(--omp-text)">
-										{activeBot.name}
-									</span>
-									<button
-										type="button"
-										onClick={() => openDrawer("settings")}
-										className="hidden truncate rounded-md px-1.5 py-0.5 text-omp-xs text-(--omp-dim) transition-colors hover:bg-(--omp-selected-bg) hover:text-(--omp-text) md:inline"
-										title={activeBot.model || t("bots.modelDefault")}
-									>
-										{activeBotWorking
-											? (displayPrefs.showToolSteps ? activeBotWorkingPhrase : undefined) ||
-												t("bots.thinking")
-											: activeBot.role
-												? activeBot.model
-													? `${activeBot.role} · ${activeBot.model}`
-													: activeBot.role
-												: activeBot.model || t("bots.modelDefault")}
-									</button>
-								</div>
+								<BotHeaderBotStatus
+									active={active}
+									bot={activeBot}
+									onOpenSettings={() => openDrawer("settings")}
+								/>
 							) : (
 								<div className="flex items-center gap-2">
 									<BotBrandLogo size={18} className="text-(--omp-accent)" />
@@ -995,6 +1255,59 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 								<BotConnectionBadge />
 							</button>
 
+							{(activeBot || activeGroup) && (
+								<div ref={exportMenuRef} className="relative">
+									<button
+										type="button"
+										data-bot-export-btn=""
+										disabled={exporting}
+										aria-haspopup="menu"
+										aria-expanded={exportMenuOpen}
+										aria-label={t("bots.export.title")}
+										title={t("bots.export.title")}
+										onClick={() => setExportMenuOpen(prev => !prev)}
+										className="omp-bot-row omp-pressable flex size-7 items-center justify-center text-(--omp-muted) hover:text-(--omp-text) disabled:opacity-40"
+									>
+										<Download size={14} />
+									</button>
+									{exportMenuOpen && (
+										<div
+											role="menu"
+											data-bot-export-menu=""
+											className="absolute top-full right-0 z-30 mt-1.5 flex w-48 flex-col gap-0.5 rounded-xl border border-(--omp-border) bg-(--omp-bg-elevated) p-1 text-omp-xs shadow-(--omp-shadow-lg)"
+										>
+											<button
+												type="button"
+												role="menuitem"
+												data-bot-export-format="markdown"
+												onClick={() => void handleExportTranscript("markdown")}
+												className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-(--omp-text) hover:bg-(--omp-selected-bg)"
+											>
+												{t("bots.export.markdown")}
+											</button>
+											<button
+												type="button"
+												role="menuitem"
+												data-bot-export-format="html"
+												onClick={() => void handleExportTranscript("html")}
+												className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-(--omp-text) hover:bg-(--omp-selected-bg)"
+											>
+												{t("bots.export.html")}
+											</button>
+											<button
+												type="button"
+												role="menuitem"
+												data-bot-export-format="json"
+												onClick={() => void handleExportTranscript("json")}
+												className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-(--omp-text) hover:bg-(--omp-selected-bg)"
+											>
+												{t("bots.export.json")}
+											</button>
+										</div>
+									)}
+								</div>
+							)}
+
 							{activeBot && (
 								<button
 									type="button"
@@ -1011,39 +1324,13 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 								</button>
 							)}
 
-							<button
-								type="button"
-								data-bot-drawer-toggle=""
-								aria-label={t("bots.settings")}
-								title={t("bots.settings")}
-								aria-pressed={drawerOpen}
-								onClick={() => openDrawer(drawerOpen ? null : "settings")}
-								className={cx(
-									"omp-bot-row omp-pressable relative flex size-7 items-center justify-center transition-colors",
-									drawerOpen
-										? "bg-(--omp-selected-bg) text-(--omp-text)"
-										: "text-(--omp-muted) hover:text-(--omp-text)",
-								)}
-							>
-								<Settings size={14} />
-								{!drawerOpen &&
-									(activeLogErrorCount > 0 ||
-										pendingRoutineProposalCount > 0 ||
-										autonomyAlertCount > 0 ||
-										autonomyRunningCount > 0) && (
-										<span
-											aria-hidden="true"
-											className={cx(
-												"absolute top-1 right-1 size-1.5 rounded-full ring-2 ring-(--omp-bg-primary)",
-												activeLogErrorCount > 0 || autonomyAlertCount > 0
-													? "bg-(--omp-error)"
-													: pendingRoutineProposalCount > 0
-														? "bg-(--omp-warning)"
-														: "bg-(--omp-accent)",
-											)}
-										/>
-									)}
-							</button>
+							<BotDrawerToggleButton
+								active={active}
+								activeBot={activeBot}
+								activeGroup={activeGroup}
+								drawerOpen={drawerOpen}
+								onToggle={() => openDrawer(drawerOpen ? null : "settings")}
+							/>
 						</div>
 					</header>
 
@@ -1101,7 +1388,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 										});
 									});
 								};
-								if (settingsDirtyRef.current || computerDirtyRef.current) {
+								if (hasAnyUnsavedDirty()) {
 									runWithUnsavedGuard(apply);
 									return;
 								}
@@ -1119,22 +1406,42 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 									setActiveTarget(target);
 									return;
 								}
-								if (settingsDirtyRef.current || computerDirtyRef.current) {
+								if (hasAnyUnsavedDirty()) {
 									runWithUnsavedGuard(() => setActiveTarget(target));
 									return;
 								}
 								setActiveTarget(target);
 							}}
-							onJumpToMessage={(target, runId, messageId) => {
+							onJumpToMessage={(target, runId, messageId, threadId, targetHostKey) => {
 								const resolvedActiveTarget = activeGroup
 									? ({ kind: "group", id: activeGroup.id } as const)
 									: activeBot
 										? ({ kind: "bot", id: activeBot.id } as const)
 										: null;
 								const sameTarget =
-									resolvedActiveTarget?.kind === target.kind && resolvedActiveTarget.id === target.id;
-								const apply = () => useBotHostStore.getState().requestJumpToRun(target, runId, messageId);
-								if (!sameTarget && (settingsDirtyRef.current || computerDirtyRef.current)) {
+									!targetHostKey &&
+									resolvedActiveTarget?.kind === target.kind &&
+									resolvedActiveTarget.id === target.id;
+								const apply = () => {
+									if (targetHostKey) {
+										void selectHostTarget(targetHostKey, target)
+											.then(() => {
+												useBotHostStore
+													.getState()
+													.requestJumpToRun(target, runId, messageId, threadId ?? null);
+											})
+											.catch(err => {
+												toast({
+													variant: "error",
+													title: t("bots.actionFailed"),
+													message: botErrorMessage(err),
+												});
+											});
+										return;
+									}
+									useBotHostStore.getState().requestJumpToRun(target, runId, messageId, threadId ?? null);
+								};
+								if (!sameTarget && hasAnyUnsavedDirty()) {
 									runWithUnsavedGuard(apply);
 									return;
 								}
@@ -1153,8 +1460,8 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 									setDrawerTab("settings");
 								};
 								if (
-									(!sameTarget && (settingsDirtyRef.current || computerDirtyRef.current)) ||
-									(sameTarget && computerDirtyRef.current)
+									(!sameTarget && hasAnyUnsavedDirty()) ||
+									(sameTarget && (computerDirtyRef.current || brainDirtyRef.current))
 								) {
 									runWithUnsavedGuard(apply);
 									return;
@@ -1199,6 +1506,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 									key={`${executiveConnectionKey}:group:${activeGroup.id}`}
 									group={activeGroup}
 									onOpenDrawer={openDrawer}
+									onOpenSideQuestion={asideTargetBot ? handleOpenSideQuestion : undefined}
 									onSelectBot={id => runWithUnsavedGuard(() => setActiveTarget({ kind: "bot", id }))}
 									onInspectTeammate={handleInspectTeammate}
 								/>
@@ -1283,62 +1591,23 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 							{drawerMounted && (
 								<div className="omp-bot-drawer flex h-full w-[min(360px,100vw)] min-w-0 flex-col xl:w-[400px]">
 									<div className="flex items-center justify-between gap-2 border-b border-(--omp-border-muted) px-3 py-2">
-										<div
-											data-bot-drawer-tabs=""
-											className="omp-segmented relative flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto p-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-										>
-											<Glide
-												activeKey={renderedDrawerTab}
-												selector='[aria-pressed="true"]'
-												variant="thumb"
-											/>
-											{visibleDrawerTabs.map(tab => {
-												const Icon = tab.icon;
-												const disabled = Boolean(tab.requiresBot && !activeBot);
-												const isCurrent = renderedDrawerTab === tab.id;
-												return (
-													<button
-														key={tab.id}
-														type="button"
-														aria-label={tab.label}
-														title={tab.label}
-														disabled={disabled}
-														aria-pressed={isCurrent}
-														onClick={() => openDrawer(tab.id)}
-														className={cx(
-															"relative z-1 inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-[8px] px-2 py-1 text-omp-xxs font-medium transition-colors duration-150 ease-out",
-															isCurrent
-																? "text-(--omp-text)"
-																: "text-(--omp-muted) hover:text-(--omp-text)",
-															disabled && "cursor-not-allowed opacity-40",
-														)}
-													>
-														<Icon size={12} className="shrink-0" />
-														<span>{tab.label}</span>
-														{tab.badge !== undefined && (
-															<span
-																className={cx(
-																	"ml-0.5 rounded-full px-1 text-omp-xxs font-semibold tabular-nums",
-																	tab.badgeTone === "error"
-																		? "bg-(--omp-btn-danger-bg) text-(--omp-btn-danger-text)"
-																		: tab.badgeTone === "accent"
-																			? "bg-(--omp-accent-dim) text-(--omp-accent)"
-																			: "bg-(--omp-warning-dim) text-(--omp-warning)",
-																)}
-															>
-																{tab.badge > 99 ? "99+" : tab.badge}
-															</span>
-														)}
-													</button>
-												);
-											})}
-										</div>
+										<BotDrawerTabStrip
+											active={active}
+											activeBot={activeBot}
+											activeGroup={activeGroup}
+											asideTargetBot={asideTargetBot}
+											isDockerHost={isDockerHost}
+											drawerTab={drawerTab}
+											renderedDrawerTab={renderedDrawerTab}
+											teammateSplitBot={teammateSplitBot}
+											onOpenDrawer={openDrawer}
+										/>
 										<button
 											type="button"
 											aria-label={t("common.close")}
 											onClick={() => {
-												if (effectiveDrawerTab === "aside" && activeBot) {
-													clearBotAside(activeBot.id);
+												if (effectiveDrawerTab === "aside" && asideTargetBot) {
+													clearBotAside(asideTargetBot.id);
 												}
 												openDrawer(null);
 											}}
@@ -1352,10 +1621,10 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 										key={`${executiveConnectionKey}:${renderedDrawerTab}`}
 										className="flex min-h-0 flex-1 flex-col overflow-hidden"
 									>
-										{renderedDrawerTab === "aside" && activeBot ? (
+										{renderedDrawerTab === "aside" && asideTargetBot ? (
 											<BotSideQuestionPanel
-												key={`${executiveConnectionKey}:aside:${activeBot.id}`}
-												bot={activeBot}
+												key={`${executiveConnectionKey}:aside:${asideTargetBot.id}`}
+												bot={asideTargetBot}
 												initialQuestion={sideQuestionSeed}
 												onClose={() => openDrawer(null)}
 											/>
@@ -1369,7 +1638,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 													runWithUnsavedGuard(() => setActiveTarget({ kind: "bot", id }));
 												}}
 											/>
-										) : renderedDrawerTab === "computer" && activeBot && isDockerHost ? (
+										) : renderedDrawerTab === "computer" && activeBot ? (
 											<BotComputerPanel
 												key={`${executiveConnectionKey}:${activeBot.id}:${discardNonce}`}
 												bot={activeBot}
@@ -1378,10 +1647,26 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 													computerDirtyRef.current = dirty;
 												}}
 											/>
-										) : renderedDrawerTab === "routines" && activeBot ? (
+										) : renderedDrawerTab === "memory" ? (
+											<div className="flex min-h-0 flex-1 flex-col overflow-hidden p-3">
+												<BotMemoryPanel
+													key={`${executiveConnectionKey}:${activeGroup?.id ?? activeBot?.id ?? "global"}`}
+													botId={activeBot?.id ?? null}
+													groupId={activeGroup?.id ?? null}
+												/>
+											</div>
+										) : renderedDrawerTab === "brain" ? (
+											<BotBrainPanel
+												key={`${executiveConnectionKey}:brain:${discardNonce}`}
+												onDirtyChange={dirty => {
+													brainDirtyRef.current = dirty;
+												}}
+											/>
+										) : renderedDrawerTab === "routines" && (activeBot || activeGroup) ? (
 											<RoutinesPanel
-												key={`${executiveConnectionKey}:${activeBot.id}`}
+												key={`${executiveConnectionKey}:${activeGroup?.id ?? activeBot?.id ?? "routines"}`}
 												bot={activeBot}
+												group={activeGroup}
 												onClose={() => openDrawer(null)}
 											/>
 										) : renderedDrawerTab === "activity" ? (
@@ -1448,6 +1733,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 							setPendingSettingsAction(null);
 							settingsDirtyRef.current = false;
 							computerDirtyRef.current = false;
+							brainDirtyRef.current = false;
 							setDiscardNonce(n => n + 1);
 							action?.();
 						}}
