@@ -390,7 +390,7 @@ const ALL_DEFAULT_CHIEF_WELCOMES = new Set<string>([
 
 const ALL_DEFAULT_CHIEF_WELCOME_PLAIN = [...ALL_DEFAULT_CHIEF_WELCOMES].map(text => text.replace(/\*\*/g, ""));
 
-function matchesDefaultChiefWelcomeText(content: string): boolean {
+function matchesDefaultChiefWelcomePreview(content: string): boolean {
 	const trimmed = content.trim();
 	if (!trimmed) return false;
 	const plain = trimmed.replace(/\*\*/g, "");
@@ -407,7 +407,7 @@ export function defaultChiefWelcomeMessage(lang?: string, scope: "local" | "remo
 }
 
 export function isDefaultChiefWelcomeMessage(content: string): boolean {
-	return matchesDefaultChiefWelcomeText(content);
+	return ALL_DEFAULT_CHIEF_WELCOMES.has(content.trim());
 }
 
 /**
@@ -421,7 +421,7 @@ export function localizeDefaultChiefPreview(
 ): string | null {
 	if (!preview) return null;
 	if (!preview.trim()) return null;
-	if (!matchesDefaultChiefWelcomeText(preview)) return preview;
+	if (!matchesDefaultChiefWelcomePreview(preview)) return preview;
 	return defaultChiefWelcomeMessage(lang, scope).replace(/\*\*/g, "");
 }
 

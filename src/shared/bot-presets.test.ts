@@ -60,12 +60,13 @@ describe("Chief welcome messages", () => {
 
 		const truncatedLocalLegacy = `${LEGACY_KO_LOCAL.replace(/\*\*/g, "").slice(0, 24)}…`;
 		const truncatedRemoteLegacy = `${LEGACY_KO_REMOTE.replace(/\*\*/g, "").slice(0, 24)}…`;
-		expect(isDefaultChiefWelcomeMessage(truncatedLocalLegacy)).toBe(true);
-		expect(isDefaultChiefWelcomeMessage(truncatedRemoteLegacy)).toBe(true);
+		expect(isDefaultChiefWelcomeMessage(truncatedLocalLegacy)).toBe(false);
+		expect(isDefaultChiefWelcomeMessage(truncatedRemoteLegacy)).toBe(false);
 		expect(localizeDefaultChiefPreview(truncatedLocalLegacy, "ko", "local")).toBe(currentLocal);
 		expect(localizeDefaultChiefPreview(truncatedRemoteLegacy, "ko", "remote")).toBe(currentRemote);
 
 		const truncatedCurrentLocal = `${currentLocal.slice(0, 24)}…`;
+		expect(isDefaultChiefWelcomeMessage(truncatedCurrentLocal)).toBe(false);
 		expect(localizeDefaultChiefPreview(truncatedCurrentLocal, "ko", "local")).toBe(currentLocal);
 		expect(localizeDefaultChiefPreview("임의로 수정한 사용자 메시지입니다", "ko", "local")).toBe(
 			"임의로 수정한 사용자 메시지입니다",
