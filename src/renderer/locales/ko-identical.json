@@ -1,5 +1,6 @@
 [
 	"bots.cron",
+	"bots.autonomy.cat.bot_lab",
 	"bots.connectors.mcpUrlPlaceholder",
 	"bots.connectors.mcpCommandPlaceholder",
 	"plugins.readme",
