@@ -217,4 +217,29 @@ describe("ApprovalControl", () => {
 		const shield = button?.querySelector("svg");
 		expect(shield?.getAttribute("class") ?? "").toContain("text-[var(--omp-warning)]");
 	});
+
+	it("delegates YOLO confirmation when onRequestYoloConfirm is supplied (UX-B04)", async () => {
+		const onRequestYoloConfirm = vi.fn();
+		useSettingsStore.setState({ approvalMode: "write", approvalModeOverridden: false });
+		const root = createRoot(document.body as unknown as Element);
+		roots.push(root);
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<ApprovalControl onRequestYoloConfirm={onRequestYoloConfirm} />
+				</I18nProvider>,
+			);
+		});
+
+		await act(async () => {
+			trigger()?.click();
+		});
+		await act(async () => {
+			modeRow("yolo")?.click();
+		});
+
+		expect(onRequestYoloConfirm).toHaveBeenCalledTimes(1);
+		expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+		expect(writes()).toEqual([]);
+	});
 });

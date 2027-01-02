@@ -105,34 +105,77 @@ async function fileExists(target: string): Promise<boolean> {
 	}
 }
 
-async function resolveModelsPathAsync(): Promise<string> {
-	const dir = agentDir();
-	const yml = path.join(dir, "models.yml");
-	if (await fileExists(yml)) return yml;
-	const legacy = path.join(dir, "models.yaml");
-	return (await fileExists(legacy)) ? legacy : yml;
+function canonicalModelsYmlPath(): string {
+	return path.join(agentDir(), "models.yml");
+}
+
+function legacyModelsYamlPath(): string {
+	return path.join(agentDir(), "models.yaml");
+}
+
+function extractProvidersRecord(doc: Document): Record<string, unknown> {
+	const contents = doc.toJS();
+	const providers = isPlainRecord(contents) ? contents.providers : undefined;
+	return isPlainRecord(providers) ? providers : {};
 }
 
 async function readModelsFile(): Promise<ModelsFile> {
-	const file = await resolveModelsPathAsync();
+	const ymlPath = canonicalModelsYmlPath();
+	const yamlPath = legacyModelsYamlPath();
+	const [ymlExists, yamlExists] = await Promise.all([fileExists(ymlPath), fileExists(yamlPath)]);
+
+	if (!ymlExists && !yamlExists) {
+		return { doc: parseDocument(""), providers: {} };
+	}
+
+	const primaryPath = ymlExists ? ymlPath : yamlPath;
 	let raw: string;
 	try {
-		raw = await fsp.readFile(file, "utf8");
+		raw = await fsp.readFile(primaryPath, "utf8");
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
 			return { doc: parseDocument(""), providers: {} };
 		}
 		throw error;
 	}
-	const doc = parseDocument(raw);
+	const doc: Document = parseDocument(raw);
 	const issue = doc.errors[0] ?? doc.warnings[0];
-	if (doc.errors.length > 0) throw new Error(`${file}: ${issue?.message ?? "invalid YAML"}`);
-	const contents = doc.toJS();
-	const providers = isPlainRecord(contents) ? contents.providers : undefined;
-	return {
-		doc,
-		providers: isPlainRecord(providers) ? providers : {},
-	};
+	if (doc.errors.length > 0) throw new Error(`${primaryPath}: ${issue?.message ?? "invalid YAML"}`);
+	const providers = extractProvidersRecord(doc);
+
+	// UX-A02: When both models.yml and legacy models.yaml coexist, fold missing keys
+	// from legacy models.yaml under canonical models.yml so the next canonical write
+	// preserves unrelated providers while unlinking legacy models.yaml cleanly.
+	if (ymlExists && yamlExists) {
+		try {
+			const legacyRaw = await fsp.readFile(yamlPath, "utf8");
+			const legacyDoc = parseDocument(legacyRaw);
+			if (legacyDoc.errors.length === 0) {
+				const legacyJs = legacyDoc.toJS();
+				if (isPlainRecord(legacyJs)) {
+					if (isPlainRecord(legacyJs.providers)) {
+						for (const [legacyId, legacyEntry] of Object.entries(legacyJs.providers)) {
+							if (!isValidProviderId(legacyId)) continue;
+							if (Object.hasOwn(providers, legacyId)) continue;
+							if (!isMap(doc.get("providers", true))) {
+								doc.set("providers", doc.createNode({}));
+							}
+							doc.setIn(["providers", legacyId], legacyEntry);
+							providers[legacyId] = legacyEntry;
+						}
+					}
+					if (!doc.has("fallbackImageCountBudget") && "fallbackImageCountBudget" in legacyJs) {
+						if (!isMap(doc.contents)) doc.contents = doc.createNode({});
+						doc.set("fallbackImageCountBudget", legacyJs.fallbackImageCountBudget);
+					}
+				}
+			}
+		} catch {
+			// Best-effort legacy merge; never block valid canonical models.yml.
+		}
+	}
+
+	return { doc, providers };
 }
 
 let tmpCounter = 0;
@@ -148,12 +191,12 @@ function withWriteLock<R>(fn: () => Promise<R>): Promise<R> {
 }
 
 /**
- * Swap the file in one step. The agent watches this path and live-reloads it,
- * so a truncate-then-write leaves a window where a concurrent read sees an empty
- * or half-written config — and a crash inside it destroys every provider.
+ * Swap the canonical `models.yml` in one step and remove any legacy `models.yaml`
+ * sibling so deleted providers can never resurrect from stale `models.yaml` (UX-A02).
  */
 async function writeModelsFile(doc: Document): Promise<void> {
-	const file = await resolveModelsPathAsync();
+	const file = canonicalModelsYmlPath();
+	const legacy = legacyModelsYamlPath();
 	await fsp.mkdir(path.dirname(file), { recursive: true });
 	const tmp = `${file}.tmp-${process.pid}-${tmpCounter++}`;
 	try {
@@ -164,6 +207,9 @@ async function writeModelsFile(doc: Document): Promise<void> {
 	} catch (error) {
 		await fsp.rm(tmp, { force: true }).catch(() => {});
 		throw error;
+	}
+	if (await fileExists(legacy)) {
+		await fsp.rm(legacy, { force: true }).catch(() => {});
 	}
 }
 
@@ -463,12 +509,16 @@ export async function upsertModelsProvider(input: CustomProviderInput): Promise<
 			throw new Error(`Unsupported model protocol: ${model.api}`);
 		validateModelNumbers(model);
 	}
-	if (BUILTIN_PROVIDERS.has(input.id)) {
-		throw new Error(`"${input.id}" is a built-in provider id; choose a distinct custom id.`);
-	}
 	await withWriteLock(async () => {
 		const data = await readModelsFile();
-		const existingRaw = Object.hasOwn(data.providers, input.id) ? data.providers[input.id] : undefined;
+		const existsInFile = Object.hasOwn(data.providers, input.id);
+		const isBuiltin = BUILTIN_PROVIDERS.has(input.id);
+		// UX-A01: Reject creating a NEW entry colliding with a built-in provider ID,
+		// while allowing users to edit/rotate/clear an EXISTING legacy models.yml override.
+		if (isBuiltin && !existsInFile) {
+			throw new Error(`"${input.id}" is a built-in provider id; choose a distinct custom id.`);
+		}
+		const existingRaw = existsInFile ? data.providers[input.id] : undefined;
 		const existing = toView(input.id, existingRaw);
 		if (
 			input.type !== undefined &&
@@ -565,17 +615,27 @@ export async function upsertModelsProvider(input: CustomProviderInput): Promise<
 	});
 }
 
-/** Delete a custom provider entry (built-ins cannot be removed here). */
+/**
+ * Delete a custom provider entry or reset an existing legacy built-in override from `models.yml` (UX-A01).
+ * Still throws for built-in provider IDs that do NOT have an override entry in `models.yml`.
+ */
 export async function deleteModelsProvider(id: string): Promise<void> {
 	if (!isValidProviderId(id)) {
 		throw new Error(`Invalid provider id: "${id}"`);
 	}
-	if (BUILTIN_PROVIDERS.has(id)) {
-		throw new Error(`"${id}" is a built-in provider and cannot be removed from the GUI.`);
-	}
 	await withWriteLock(async () => {
 		const data = await readModelsFile();
-		if (!Object.hasOwn(data.providers, id)) return;
+		const existsInFile = Object.hasOwn(data.providers, id);
+		if (BUILTIN_PROVIDERS.has(id) && !existsInFile) {
+			throw new Error(`"${id}" is a built-in provider and cannot be removed from the GUI.`);
+		}
+		if (!existsInFile) {
+			// Still canonicalize & unlink stale legacy models.yaml if one exists.
+			if (await fileExists(legacyModelsYamlPath())) {
+				await writeModelsFile(data.doc);
+			}
+			return;
+		}
 		data.doc.deleteIn(["providers", id]);
 		await writeModelsFile(data.doc);
 	});

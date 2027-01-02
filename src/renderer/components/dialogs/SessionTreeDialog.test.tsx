@@ -11,7 +11,7 @@ import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import type { RpcCommand, RpcResponse } from "../../../shared/rpc-types";
-import { I18nProvider } from "../../lib/i18n";
+import { I18nProvider, translate } from "../../lib/i18n";
 import { useSessionStore } from "../../stores/session";
 import { type SessionRuntime, SessionRuntimeProvider } from "../../stores/session-runtime-context";
 import { useTabsStore } from "../../stores/tabs";
@@ -703,5 +703,109 @@ describe("SessionTreeDialog", () => {
 
 		pendingSwitch.resolve(success({ cancelled: true }));
 		await flush();
+	});
+
+	it("disables switch_leaf and summary submission with busyStreamingHint while isStreaming is true (UX-B11)", async () => {
+		const rpc = installMockOmp({
+			getSessionTree: vi.fn(async () =>
+				success({
+					activeLeafId: "head",
+					tree: [
+						{
+							entryId: "earlier",
+							parentId: null,
+							role: "user",
+							textPreview: "Earlier question",
+							timestamp: 1700000000000,
+							onActiveBranch: true,
+							isLeaf: false,
+						},
+						{
+							entryId: "head",
+							parentId: "earlier",
+							role: "assistant",
+							textPreview: "Streaming reply",
+							timestamp: 1700000001000,
+							onActiveBranch: true,
+							isLeaf: true,
+						},
+					],
+				}),
+			),
+		});
+		useSessionStore.setState({ isStreaming: true });
+		seedSession("tree-busy-streaming");
+		await mount(<SessionTreeDialog />);
+
+		const hint = translate("sessionTree.busyStreamingHint");
+		expect(document.querySelector("[data-session-tree-busy]")?.textContent).toContain(hint);
+
+		const node = nodeCards().find(card => card.getAttribute("data-tree-node") === "earlier")!;
+		await pointer(node, "pointerdown", 100, 100);
+		await pointer(canvas(), "pointerup", 100, 100);
+		await flush();
+
+		const summaryInput = document.querySelector("form input") as HTMLInputElement | null;
+		const summaryButton = document.querySelector('form button[type="submit"]') as HTMLButtonElement | null;
+		expect(summaryInput?.disabled).toBe(true);
+		expect(summaryInput?.getAttribute("title")).toBe(hint);
+		expect(summaryButton?.disabled).toBe(true);
+		expect(summaryButton?.getAttribute("title")).toBe(hint);
+
+		// Attempting form submit, Enter shortcut, or corner-menu switch must NOT call switchLeaf while streaming.
+		const form = queryAll("form")[0]!;
+		await dispatch(form, new Event("submit", { bubbles: true, cancelable: true }));
+		const enter = new Event("keydown", { bubbles: true, cancelable: true });
+		Object.assign(enter, { key: "Enter" });
+		await dispatch(document as unknown as TestElement, enter);
+		await triggerSwitchToThisPoint("earlier");
+		expect(rpc.switchLeaf).not.toHaveBeenCalled();
+	});
+
+	it("prevents form submission on CJK IME Enter in the summary focus input (UX-B05)", async () => {
+		const rpc = installMockOmp({
+			getSessionTree: vi.fn(async () =>
+				success({
+					activeLeafId: "head",
+					tree: [
+						{ entryId: "earlier", parentId: null, role: "assistant", textPreview: "First reply" },
+						{
+							entryId: "head",
+							parentId: "earlier",
+							role: "assistant",
+							textPreview: "Current reply",
+							isLeaf: true,
+						},
+					],
+				}),
+			),
+		});
+		seedSession("tree-summary-ime");
+		await mount(<SessionTreeDialog />);
+
+		const node = nodeCards().find(card => card.getAttribute("data-tree-node") === "earlier")!;
+		await pointer(node, "pointerdown", 100, 100);
+		await pointer(canvas(), "pointerup", 100, 100);
+		await flush();
+
+		const summaryInput = document.querySelector("form input");
+		expect(summaryInput).not.toBeNull();
+		const propsKey = Object.getOwnPropertyNames(summaryInput!).find(name => name.startsWith("__reactProps$"));
+		const props = propsKey
+			? (summaryInput as unknown as Record<string, { onKeyDown?: (event: Record<string, unknown>) => void }>)[
+					propsKey
+				]
+			: undefined;
+
+		const preventDefault = vi.fn();
+		await act(async () => {
+			props?.onKeyDown?.({
+				key: "Enter",
+				nativeEvent: { isComposing: true },
+				preventDefault,
+			});
+		});
+		expect(preventDefault).toHaveBeenCalledTimes(1);
+		expect(rpc.switchLeaf).not.toHaveBeenCalled();
 	});
 });

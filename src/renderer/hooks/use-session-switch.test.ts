@@ -624,6 +624,21 @@ describe("openSessionFromSidebar (gui#29)", () => {
 		expect(omp.rpc.switchSession).not.toHaveBeenCalled();
 		expect(omp.tabs.spawn).toHaveBeenCalledWith(expect.objectContaining({ sessionPath: "/sessions/a.jsonl" }));
 	});
+
+	it("never switches away a blank tab holding attached audio (UX-B07)", async () => {
+		seedFocusedTab(true);
+		useComposerStore.getState().setAudios([
+			{
+				name: "voice-note.wav",
+				content: { type: "audio", data: "UklGRg==", mimeType: "audio/wav" },
+			},
+		]);
+
+		await openSessionFromSidebar(session("/sessions/a.jsonl"));
+
+		expect(omp.rpc.switchSession).not.toHaveBeenCalled();
+		expect(omp.tabs.spawn).toHaveBeenCalledWith(expect.objectContaining({ sessionPath: "/sessions/a.jsonl" }));
+	});
 });
 
 describe("singleTabMode (#112)", () => {

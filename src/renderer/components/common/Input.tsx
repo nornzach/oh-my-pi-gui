@@ -7,6 +7,7 @@ import {
 	useLayoutEffect,
 	useRef,
 } from "react";
+import { isImeKeyEvent } from "../../lib/ime";
 
 const BASE_INPUT =
 	"w-full rounded-lg border bg-(--omp-input-bg) leading-[1.45] text-(--omp-text) placeholder:text-(--omp-dim) shadow-(--omp-shadow-sm) transition-[border-color,box-shadow] duration-150 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50";
@@ -81,7 +82,7 @@ export interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
 }
 
 export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
-	{ label, error, hint, mono, compact, fieldSize, wrapperClassName, className, ...rest },
+	{ label, error, hint, mono, compact, fieldSize, wrapperClassName, className, onKeyDown, ...rest },
 	ref,
 ) {
 	const resolvedSize = fieldSize ?? (compact ? "compact" : "default");
@@ -90,6 +91,13 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
 			<input
 				ref={ref}
 				className={`${BASE_INPUT} ${FIELD_SIZE[resolvedSize]} ${stateClasses(Boolean(error))} ${mono ? "font-mono" : ""} ${className ?? ""}`.trim()}
+				onKeyDown={event => {
+					if (event.key === "Enter" && isImeKeyEvent(event)) {
+						event.preventDefault();
+						return;
+					}
+					onKeyDown?.(event);
+				}}
 				{...rest}
 			/>
 		</FieldShell>

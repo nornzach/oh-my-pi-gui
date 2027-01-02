@@ -7348,9 +7348,10 @@ export const en: Record<string, string> = {
 	"bots.executive.channels.domain.feishu": "Feishu (open.feishu.cn)",
 	"bots.executive.channels.domain.lark": "Lark (open.larksuite.com)",
 	"bots.executive.channels.allowedChannelIds": "Allowed channel / chat IDs",
-	"bots.executive.channels.allowedChannelIdsPlaceholder": "Comma-separated channel or chat IDs (blank = any)",
+	"bots.executive.channels.allowedChannelIdsPlaceholder":
+		"Comma-separated channel/chat IDs (required for outbound push)",
 	"bots.executive.channels.allowedUserIds": "Allowed user IDs",
-	"bots.executive.channels.allowedUserIdsPlaceholder": "Comma-separated user IDs (blank = any)",
+	"bots.executive.channels.allowedUserIdsPlaceholder": "Comma-separated user IDs (or set allowed channel IDs above)",
 	"bots.executive.channels.intents": "Gateway intents bitmask (optional)",
 	"bots.executive.channels.intentsPlaceholder": "37376 (default)",
 	"bots.doctor.title": "Health Doctor & Self-Healing",
@@ -7398,4 +7399,79 @@ export const en: Record<string, string> = {
 	"bots.memory.trust.trusted_local": "Local",
 	"bots.memory.trust.untrusted_external": "External",
 	"bots.voice.sttUnavailable": "Voice dictation requires an active coding tab or browser speech recognition.",
+	"bots.executive.channels.allowlistRequired":
+		"At least one allowed channel/chat ID or allowed user ID is required (fail-closed).",
+	"bots.executive.channels.allowlistMisconfigured": "Allowlist required",
+	"bots.executive.channels.allowlistMisconfiguredHint":
+		"No allowed channel or user IDs are configured — inbound messages are dropped and outbound pushes will fail.",
+	"bots.executive.channels.outboundChannelNote":
+		"Only user IDs are configured; set at least one allowed channel/chat ID for proactive outbound pushes.",
+	"bots.spendCap.minError": "Spend cap must be at least $0.01 (leave blank for unlimited).",
+	"bots.workDir.dockerFixedHint": "Docker hosts always run inside /data/workspace; custom host paths are not used.",
+	"bots.settings.unsavedBarHint": "You have unsaved bot settings.",
+	"bots.settings.discardChanges": "Discard",
+	"bots.settings.advancedBotHeading": "Bot Advanced (Save required)",
+	"bots.settings.hostDisplayHeading": "Host & Display Preferences (Auto-saved)",
+	"bots.vault.clearToken": "Clear saved token",
+	"bots.vault.clearTokenQueued": "Saved token will be cleared on Save.",
+	"bots.vault.enabledUnavailable":
+		"Enabled, but CLI is unavailable or not signed in — fix the error below before vault lookups will work.",
+	"bots.autonomy.loadingExecutiveSettings": "Loading executive settings…",
+	"bots.delegation.actionFailed": "Action failed: {error}",
+	"bots.settings.approvalTimeoutHint": "30–86400 sec (leave blank for 600s default).",
+	"bots.settings.approvalTimeoutRangeError":
+		"Approval timeout must be between 30 and 86400 seconds (or blank for default).",
+	"bots.savedHostRepairingBanner":
+		'Repairing saved host "{name}" — paste the pairing token or update the URL below to replace it.',
+	"bots.savedHostRepairCancel": "Cancel repair",
+	"sidecar.missingWorkspaceHint":
+		"This folder no longer exists on disk. Choose a replacement folder to recover this tab.",
+	"sidecar.chooseFolder": "Choose Folder…",
+	"sidecar.offlineTranscriptNotice":
+		"Read-only transcript — workspace is disconnected. Choose a folder or restart to continue chatting.",
+	"sidebar.removeWorkspace": "Remove workspace",
+	"agent.parentAwaitingApproval": "Parent session is waiting for your response",
+	"agent.returnToParent": "Return to conversation",
+	"terminal.exitedNotice": "Shell exited",
+	"terminal.restartShell": "Restart shell",
+	"terminal.closeTab": "Close",
+	"sessionTree.busyStreamingHint": "Wait for the current response to finish before switching branches.",
+	"message.interruptStreamingTitle": "Interrupt active response?",
+	"message.interruptStreamingBody":
+		"The agent is still responding. Editing or branching from this message will stop the current run.",
+	"message.interruptStreamingConfirm": "Stop & Continue",
+	"providers.badge.override": "models.yml override",
+	"providers.editOverride": "Edit override",
+	"providers.resetOverride": "Reset override",
+	"providers.resetOverrideTitle": "Reset {provider} override?",
+	"providers.resetOverrideBody":
+		"This removes the custom models.yml override for {provider} and restores the built-in provider defaults.",
+	"providers.resetOverrideDone": "Removed models.yml override for {provider}.",
+	"providers.envManagedHint": "Managed via environment variable — unset it in your shell to sign out.",
+	"providers.logoutNoStoredAccounts":
+		"No stored credentials found for {provider}. If it is authenticated via an environment variable or models.yml, remove it there.",
+	"providers.updateApiKey": "Update API key for {provider}",
+	"providerCfg.list.resetToBuiltin": "Reset to built-in",
+	"providerCfg.form.builtinOverrideNotice":
+		"This entry in models.yml overrides a built-in provider. You can edit its settings, remove its API key, or reset it back to built-in defaults.",
+	"providerCfg.delete.resetTitle": "Reset built-in override?",
+	"providerCfg.delete.resetBody":
+		'Remove the models.yml override for "{id}" and restore built-in defaults? Stored OAuth/API credentials are not affected.',
+	"providerCfg.delete.resetConfirm": "Reset to built-in",
+	"modelRoles.unavailableBadge": "Unavailable",
+	"settings.unsavedDraftsTitle": "Discard unsaved changes?",
+	"settings.unsavedDraftsBody":
+		"You have unapplied edits in one or more settings fields. Leave without applying them?",
+	"settings.unsavedDraftsDiscard": "Discard changes",
+	"bots.pausedBanner":
+		"{name} is currently paused. Start it to resume routines and terminal access (or send a message to wake it).",
+	"bots.pausedBannerStart": "Start bot",
+	"bots.jump.archivedBranchNotice": 'That message is inside the archived branch "{title}".',
+	"bots.jump.unarchiveAndJump": "Unarchive & view",
+	"bots.jump.messageNotFound": "Could not locate that message in the loaded history.",
+	"bots.group.archivedComposerHint": "This war-room is archived. Unarchive it above to send new messages.",
+	"bots.group.clearHistoryBusyHint": "Stop or conclude the active War-Room session before clearing history.",
+	"bots.memory.refNotFound": "Linked memory is not in the current scope or was deleted.",
+	"bots.resetConversationBranchesWarning": "This will also permanently delete {count} branch thread(s) for this bot.",
+	"bots.resetConversationInBranchHint": "To delete only this branch, use the delete button in the branch bar instead.",
 };

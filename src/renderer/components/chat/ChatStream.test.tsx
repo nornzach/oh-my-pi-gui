@@ -1138,4 +1138,73 @@ describe("ChatStream mount pinned tail restoration (#137)", () => {
 			useToastStore.setState({ toasts: [] });
 		}
 	});
+
+	it("renders a read-only offline transcript with notice banner when sidecar is in error and live messages are empty (UX-B02)", async () => {
+		const readOffline = vi.fn(async (sessionPath: string) => ({
+			ok: true,
+			sessionPath,
+			title: "Archived debugging session",
+			cwd: "/deleted/project",
+			messages: [
+				{ id: "m1", role: "user" as const, text: "Why did the build fail?", timestamp: at },
+				{
+					id: "m2",
+					role: "assistant" as const,
+					text: "The workspace directory was renamed.",
+					timestamp: at + 1000,
+				},
+			],
+		}));
+		const winOmp = (globalThis.window as unknown as { omp: Record<string, unknown> }).omp;
+		const prevSessions = winOmp.sessions;
+		winOmp.sessions = { readOffline };
+
+		useTabsStore.setState({
+			activeTabId: "tab-offline",
+			tabs: [
+				{
+					id: "tab-offline",
+					cwd: "/deleted/project",
+					status: "error",
+					errorCode: "missing_workspace",
+					kind: "agent",
+					sessionPath: "/s/deleted.jsonl",
+					unreadDone: false,
+				},
+			],
+		});
+		useSessionStore.setState({
+			sessionId: "",
+			sessionFile: null,
+			cwd: "/deleted/project",
+			status: "error",
+			errorCode: "missing_workspace",
+			transcriptView: null,
+		});
+		useMessagesStore.getState().reset();
+
+		try {
+			await mountStream();
+			await act(async () => {
+				await Promise.resolve();
+			});
+
+			expect(readOffline).toHaveBeenCalledWith("/s/deleted.jsonl");
+			expect(container?.querySelector("[data-offline-transcript]")).not.toBeNull();
+			expect(container?.querySelector("[data-offline-transcript-notice]")?.textContent).toContain(
+				"Read-only transcript — workspace is disconnected",
+			);
+			expect(container?.textContent).toContain("Why did the build fail?");
+			expect(container?.textContent).toContain("The workspace directory was renamed.");
+			expect(container?.querySelector(".omp-empty-canvas")).toBeNull();
+
+			// Recovering the sidecar clears the offline banner cleanly.
+			await act(async () => {
+				useSessionStore.getState().setStatus("ready", "/recovered/project", null);
+			});
+			expect(container?.querySelector("[data-offline-transcript]")).toBeNull();
+		} finally {
+			winOmp.sessions = prevSessions;
+		}
+	});
 });

@@ -341,4 +341,60 @@ describe("RepositoryChanges native git controls", () => {
 		pendingStage.resolve({ ok: true });
 		await flush();
 	});
+
+	it("prevents form submission on CJK IME Enter in the create-branch input (UX-B05)", async () => {
+		const checkout = vi.fn(async () => ({ ok: true }));
+		installMockOmp(async () => ({
+			type: "response",
+			command: "get_git_changes",
+			success: true,
+			data: changes("src/a.ts"),
+		}));
+		const omp = (window as unknown as { omp: Record<string, unknown> }).omp;
+		omp.git = {
+			status: vi.fn(async () => ({
+				isRepo: true,
+				branch: "main",
+				ahead: 0,
+				behind: 0,
+				staged: [],
+				unstaged: [{ path: "src/a.ts", status: "M" }],
+				branches: ["main"],
+				stashes: [],
+			})),
+			stage: vi.fn(async () => ({ ok: true })),
+			unstage: vi.fn(async () => ({ ok: true })),
+			discard: vi.fn(async () => ({ ok: true })),
+			commit: vi.fn(async () => ({ ok: true })),
+			checkout,
+			stash: vi.fn(async () => ({ ok: true })),
+			sync: vi.fn(async () => ({ ok: true })),
+		};
+		await mount();
+
+		const newBranchBtn = queryAll('button[aria-label="New branch"]')[0];
+		if (!newBranchBtn) throw new Error("new branch button missing");
+		await click(newBranchBtn);
+		await flush();
+
+		const branchInput = document.querySelector("form input");
+		expect(branchInput).not.toBeNull();
+		const propsKey = Object.getOwnPropertyNames(branchInput!).find(name => name.startsWith("__reactProps$"));
+		const props = propsKey
+			? (branchInput as unknown as Record<string, { onKeyDown?: (event: Record<string, unknown>) => void }>)[
+					propsKey
+				]
+			: undefined;
+
+		const preventDefault = vi.fn();
+		await act(async () => {
+			props?.onKeyDown?.({
+				key: "Enter",
+				nativeEvent: { isComposing: true },
+				preventDefault,
+			});
+		});
+		expect(preventDefault).toHaveBeenCalledTimes(1);
+		expect(checkout).not.toHaveBeenCalled();
+	});
 });

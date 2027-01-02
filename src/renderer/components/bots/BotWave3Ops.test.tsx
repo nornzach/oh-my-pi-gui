@@ -299,11 +299,6 @@ describe("Wave 3 frontend-ui-ops regressions", () => {
 			setControlValue(document.querySelector<HTMLSelectElement>("#routine-edit-cadence"), "daily");
 			setControlValue(document.querySelector<HTMLInputElement>("[data-routine-timezone]"), "Asia/Tokyo");
 			setControlValue(document.querySelector<HTMLSelectElement>("[data-routine-target-group]"), SQUAD.id);
-			setControlValue(document.querySelector<HTMLInputElement>("[data-routine-model]"), "anthropic/claude-sonnet-4");
-			setControlValue(
-				document.querySelector<HTMLInputElement>("[data-routine-gate-model]"),
-				"anthropic/claude-haiku-4",
-			);
 			setControlValue(document.querySelector<HTMLSelectElement>("[data-routine-misfire]"), "fire_once");
 			setControlValue(
 				document.querySelector<HTMLInputElement>("[data-routine-precheck-cmd]"),
@@ -314,6 +309,23 @@ describe("Wave 3 frontend-ui-ops regressions", () => {
 				'["git","status","--porcelain"]',
 			);
 		});
+		const pickModel = async (triggerSelector: string, modelId: string) => {
+			await act(async () => {
+				document.querySelector<HTMLButtonElement>(triggerSelector)?.click();
+			});
+			const searchInput = document.querySelector<HTMLInputElement>('input[aria-label="Search models"]');
+			await act(async () => {
+				setControlValue(searchInput, modelId);
+			});
+			const optionBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="listbox"] button')).find(b =>
+				b.textContent?.includes(modelId),
+			);
+			await act(async () => {
+				optionBtn?.click();
+			});
+		};
+		await pickModel("[data-routine-model]", "anthropic/claude-sonnet-4");
+		await pickModel("[data-routine-gate-model]", "anthropic/claude-haiku-4");
 		const modalForm = document.querySelector<HTMLFormElement>('[role="dialog"] form');
 		await act(async () => {
 			modalForm?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));

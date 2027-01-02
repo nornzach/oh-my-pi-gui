@@ -19,7 +19,30 @@ import { ConfirmDialog } from "../common";
 
 const MODES: ApprovalMode[] = ["yolo", "write", "always-ask", "always-ask-cached"];
 
-export function ApprovalControl() {
+export function YoloConfirmDialog({
+	open,
+	onCancel,
+	onConfirm,
+}: {
+	open: boolean;
+	onCancel: () => void;
+	onConfirm: () => void;
+}) {
+	const t = useT();
+	return (
+		<ConfirmDialog
+			confirmLabel={t("input.approval.yoloConfirmAction")}
+			message={t("input.approval.yoloConfirmBody")}
+			onCancel={onCancel}
+			onConfirm={onConfirm}
+			open={open}
+			title={t("input.approval.yoloConfirmTitle")}
+			warning={t("input.approval.yoloConfirmWarning")}
+		/>
+	);
+}
+
+export function ApprovalControl({ onRequestYoloConfirm }: { onRequestYoloConfirm?: () => void } = {}) {
 	const t = useT();
 	const mode = useSettingsStore(s => s.approvalMode);
 	const overridden = useSettingsStore(s => s.approvalModeOverridden);
@@ -128,18 +151,16 @@ export function ApprovalControl() {
 				<ChevronDown size={12} className="shrink-0 text-[var(--omp-dim)]" />
 			</button>
 
-			<ConfirmDialog
-				confirmLabel={t("input.approval.yoloConfirmAction")}
-				message={t("input.approval.yoloConfirmBody")}
-				onCancel={() => setPendingYolo(false)}
-				onConfirm={() => {
-					setPendingYolo(false);
-					void setApprovalMode("yolo");
-				}}
-				open={pendingYolo}
-				title={t("input.approval.yoloConfirmTitle")}
-				warning={t("input.approval.yoloConfirmWarning")}
-			/>
+			{!onRequestYoloConfirm && (
+				<YoloConfirmDialog
+					onCancel={() => setPendingYolo(false)}
+					onConfirm={() => {
+						setPendingYolo(false);
+						void setApprovalMode("yolo");
+					}}
+					open={pendingYolo}
+				/>
+			)}
 
 			{mounted && pos
 				? createPortal(
@@ -180,8 +201,12 @@ export function ApprovalControl() {
 											// Dropping to a stricter mode is safe at any time; opening
 											// full access removes every remaining prompt for a session that
 											// may be mid-run, so it asks first.
-											if (option === "yolo" && mode !== "yolo") setPendingYolo(true);
-											else void setApprovalMode(option);
+											if (option === "yolo" && mode !== "yolo") {
+												if (onRequestYoloConfirm) onRequestYoloConfirm();
+												else setPendingYolo(true);
+											} else {
+												void setApprovalMode(option);
+											}
 										}}
 										className="omp-pressable flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--omp-selected-bg)]"
 									>

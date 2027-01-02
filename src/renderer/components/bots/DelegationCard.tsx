@@ -137,6 +137,7 @@ export const DelegationCard = memo(function DelegationCard({
 	const [askBusy, setAskBusy] = useState(false);
 	const askBusyRef = useRef(false);
 	const [askError, setAskError] = useState<string | null>(null);
+	const [actionError, setActionError] = useState<string | null>(null);
 	const activeWorkRef = useRef(delegation.workRef);
 	const mountedRef = useRef(true);
 	activeWorkRef.current = delegation.workRef;
@@ -164,11 +165,13 @@ export const DelegationCard = memo(function DelegationCard({
 		setAskReply("");
 		setAskBusy(false);
 		setAskError(null);
+		setActionError(null);
 		setCancelling(false);
 		setRetrying(false);
 	}, [delegation.id, delegation.workRef]);
 
 	useEffect(() => {
+		setActionError(null);
 		if (delegation.state !== "waiting") {
 			askBusyRef.current = false;
 			setAskReply("");
@@ -187,15 +190,36 @@ export const DelegationCard = memo(function DelegationCard({
 	const targetName = toBot?.name ?? delegation.toBotName ?? delegation.toBotId;
 	const sourceName = fromBot?.name ?? delegation.fromBotName ?? delegation.fromBotId;
 
+	const formatActionFailure = (raw: unknown): string => {
+		const detail =
+			raw instanceof Error
+				? raw.message
+				: typeof raw === "string" && raw.trim()
+					? raw.trim()
+					: t("bots.error.generic");
+		return t("bots.delegation.actionFailed", { error: detail });
+	};
+
 	const handleRetry = () => {
 		if (!canRetry || retrying || retryingRef.current) return;
 		const targetWorkRef = delegation.workRef;
 		retryingRef.current = true;
 		setRetrying(true);
+		setActionError(null);
 		const runRetry = onRetryDelegation ?? storeRetryDelegation;
 		void Promise.resolve()
 			.then(() => runRetry(targetWorkRef))
-			.catch(() => undefined)
+			.then(res => {
+				if (!mountedRef.current || activeWorkRef.current !== targetWorkRef) return;
+				if (res && typeof res === "object" && "ok" in res && (res as { ok?: unknown }).ok === false) {
+					const rawErr = "error" in res ? (res as { error?: unknown }).error : undefined;
+					setActionError(formatActionFailure(rawErr));
+				}
+			})
+			.catch(err => {
+				if (!mountedRef.current || activeWorkRef.current !== targetWorkRef) return;
+				setActionError(formatActionFailure(err));
+			})
 			.finally(() => {
 				if (activeWorkRef.current === targetWorkRef) {
 					retryingRef.current = false;
@@ -209,10 +233,21 @@ export const DelegationCard = memo(function DelegationCard({
 		const targetWorkRef = delegation.workRef;
 		cancellingRef.current = true;
 		setCancelling(true);
+		setActionError(null);
 		const runCancel = onCancelDelegation ?? storeCancelDelegation;
 		void Promise.resolve()
 			.then(() => runCancel(targetWorkRef))
-			.catch(() => undefined)
+			.then(res => {
+				if (!mountedRef.current || activeWorkRef.current !== targetWorkRef) return;
+				if (res && typeof res === "object" && "ok" in res && (res as { ok?: unknown }).ok === false) {
+					const rawErr = "error" in res ? (res as { error?: unknown }).error : undefined;
+					setActionError(formatActionFailure(rawErr));
+				}
+			})
+			.catch(err => {
+				if (!mountedRef.current || activeWorkRef.current !== targetWorkRef) return;
+				setActionError(formatActionFailure(err));
+			})
 			.finally(() => {
 				if (activeWorkRef.current === targetWorkRef) {
 					cancellingRef.current = false;
@@ -488,6 +523,23 @@ export const DelegationCard = memo(function DelegationCard({
 						</>
 					)}
 				</div>
+				{actionError && (
+					<div
+						role="alert"
+						data-bot-delegation-action-error={delegation.workRef}
+						className="mt-1 flex items-center justify-between gap-2 rounded-lg border border-(--omp-error)/30 bg-(--omp-error-dim) px-2.5 py-1 text-omp-xxs text-(--omp-error)"
+					>
+						<span className="min-w-0 flex-1 break-words">{actionError}</span>
+						<button
+							type="button"
+							onClick={() => setActionError(null)}
+							aria-label={t("common.close")}
+							className="shrink-0 rounded p-0.5 hover:bg-(--omp-error)/15"
+						>
+							<X size={10} />
+						</button>
+					</div>
+				)}
 				{inlineAskBackBar}
 				{inlineApprovalBar}
 			</div>
@@ -594,6 +646,23 @@ export const DelegationCard = memo(function DelegationCard({
 			{delegation.result && delegation.state !== "waiting" && (
 				<div className="omp-bot-surface-subtle line-clamp-3 rounded-lg px-2.5 py-1.5 text-omp-xxs text-(--omp-muted)">
 					{delegation.result}
+				</div>
+			)}
+			{actionError && (
+				<div
+					role="alert"
+					data-bot-delegation-action-error={delegation.workRef}
+					className="flex items-center justify-between gap-2 rounded-lg border border-(--omp-error)/30 bg-(--omp-error-dim) px-2.5 py-1 text-omp-xxs text-(--omp-error)"
+				>
+					<span className="min-w-0 flex-1 break-words">{actionError}</span>
+					<button
+						type="button"
+						onClick={() => setActionError(null)}
+						aria-label={t("common.close")}
+						className="shrink-0 rounded p-0.5 hover:bg-(--omp-error)/15"
+					>
+						<X size={10} />
+					</button>
 				</div>
 			)}
 			{inlineAskBackBar}

@@ -15,6 +15,7 @@ import {
 	Monitor,
 	Paperclip,
 	Pencil,
+	Play,
 	Plug,
 	RotateCw,
 	ShieldAlert,
@@ -73,7 +74,7 @@ import { useTabRpc } from "../../lib/tab-rpc";
 import { useBotHostStore } from "../../stores/bot-host";
 import { useInputHistoryStore } from "../../stores/input-history";
 import { useTabsStore } from "../../stores/tabs";
-import { useToastStore } from "../../stores/toast";
+import { toast, useToastStore } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { ConversationNavigator } from "../chat/ConversationNavigator";
 import { StreamingMarkdown } from "../chat/StreamingText";
@@ -1546,6 +1547,7 @@ export function BotChatPanel({
 	const clearUnreadDivider = useBotHostStore(s => s.clearUnreadDivider);
 	const clearJumpToRun = useBotHostStore(s => s.clearJumpToRun);
 	const resetBotSession = useBotHostStore(s => s.resetBotSession);
+	const startBot = useBotHostStore(s => s.startBot);
 	const takeover = useBotHostStore(s => s.takeover);
 	const release = useBotHostStore(s => s.release);
 	const markBriefingRead = useBotHostStore(s => s.markBriefingRead);
@@ -1607,6 +1609,15 @@ export function BotChatPanel({
 	const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 	const [resettingSession, setResettingSession] = useState(false);
 	const resettingSessionRef = useRef(false);
+	const [startingBot, setStartingBot] = useState(false);
+	const startingBotRef = useRef(false);
+	const [archivedJumpBanner, setArchivedJumpBanner] = useState<{
+		threadId: string;
+		title: string | null;
+		runId: string | null;
+		messageId: string | null;
+	} | null>(null);
+	const [unarchivingJump, setUnarchivingJump] = useState(false);
 	const [deleteMessageTargetId, setDeleteMessageTargetId] = useState<string | null>(null);
 	const [deletingMessage, setDeletingMessage] = useState(false);
 	const deletingMessageRef = useRef(false);
@@ -1624,7 +1635,11 @@ export function BotChatPanel({
 	const [pendingJumpTarget, setPendingJumpTarget] = useState<{
 		runId: string | null;
 		messageId: string | null;
+		tick?: number;
 	} | null>(null);
+	const jumpPagesLoadedRef = useRef(0);
+	const jumpAutoPagingRef = useRef(false);
+	const jumpPageReqRef = useRef(0);
 	const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
 	const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
 	const [emptyAvatarHovered, setEmptyAvatarHovered] = useState(false);
@@ -2278,8 +2293,19 @@ export function BotChatPanel({
 		}
 		return null;
 	}, [cleanedMessages, retryTargetRun]);
-	const canRetryFailedRun = Boolean(visibleFailedRun && (visibleFailedRun.routineId || retryableUserMessage));
-	const canRetryCancelledRun = Boolean(visibleCancelledRun && (visibleCancelledRun.routineId || retryableUserMessage));
+	const isRetryableRoutineRun = useCallback(
+		(run: BotRun | null): boolean =>
+			Boolean(run?.routineId && !run.routineId.startsWith("track:") && routines.some(r => r.id === run.routineId)),
+		[routines],
+	);
+	const canRetryFailedRun = Boolean(
+		visibleFailedRun &&
+			(visibleFailedRun.routineId ? isRetryableRoutineRun(visibleFailedRun) : Boolean(retryableUserMessage)),
+	);
+	const canRetryCancelledRun = Boolean(
+		visibleCancelledRun &&
+			(visibleCancelledRun.routineId ? isRetryableRoutineRun(visibleCancelledRun) : Boolean(retryableUserMessage)),
+	);
 
 	const findMatches = useMemo(() => {
 		const needle = findQuery.trim().toLowerCase();
@@ -2419,6 +2445,10 @@ export function BotChatPanel({
 		setFindQuery("");
 		setActiveFindIdx(0);
 		setPendingJumpTarget(null);
+		setArchivedJumpBanner(null);
+		jumpPagesLoadedRef.current = 0;
+		jumpAutoPagingRef.current = false;
+		jumpPageReqRef.current += 1;
 		setHighlightedRunId(null);
 		setHighlightedMessageId(null);
 		pinnedToBottomRef.current = true;
@@ -2447,6 +2477,39 @@ export function BotChatPanel({
 		if (transcriptFilter !== "all") setTranscriptFilter("all");
 		const targetRunId = jumpToRunRequest.runId || null;
 		const targetMessageId = jumpToRunRequest.messageId ?? null;
+		if (jumpToRunRequest.archivedThreadId) {
+			const archivedId = jumpToRunRequest.archivedThreadId;
+			const resolvedTitle =
+				jumpToRunRequest.archivedThreadTitle ?? archivedThreads.find(th => th.id === archivedId)?.title ?? null;
+			setPendingJumpTarget(null);
+			setHighlightedRunId(null);
+			setHighlightedMessageId(null);
+			setArchivedJumpBanner({
+				threadId: archivedId,
+				title: resolvedTitle,
+				runId: targetRunId,
+				messageId: targetMessageId,
+			});
+			clearJumpToRun();
+			if (resolvedTitle === null && typeof listArchivedThreads === "function") {
+				const reqId = ++archivedReqIdRef.current;
+				void listArchivedThreads(bot.id)
+					.then(list => {
+						if (!mountedRef.current || archivedReqIdRef.current !== reqId) return;
+						const next = Array.isArray(list) ? list : [];
+						setArchivedThreads(next);
+						const matched = next.find(th => th.id === archivedId);
+						if (matched?.title) {
+							setArchivedJumpBanner(prev =>
+								prev && prev.threadId === archivedId && !prev.title ? { ...prev, title: matched.title } : prev,
+							);
+						}
+					})
+					.catch(() => undefined);
+			}
+			return;
+		}
+		setArchivedJumpBanner(null);
 		if (targetRunId || targetMessageId) {
 			pinnedToBottomRef.current = false;
 			jumpSuppressAutoPinUntilRef.current = Date.now() + 650;
@@ -2455,12 +2518,24 @@ export function BotChatPanel({
 				if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
 				scrollRafRef.current = 0;
 			}
-			setPendingJumpTarget({ runId: targetRunId, messageId: targetMessageId });
+			jumpPagesLoadedRef.current = 0;
+			jumpAutoPagingRef.current = false;
+			jumpPageReqRef.current += 1;
+			setPendingJumpTarget({ runId: targetRunId, messageId: targetMessageId, tick: 0 });
 			setHighlightedRunId(targetMessageId ? null : targetRunId);
 			setHighlightedMessageId(targetMessageId);
 		}
 		clearJumpToRun();
-	}, [workspaceActive, jumpToRunRequest, bot.id, transcriptFilter, unreadDividerMessageId, clearJumpToRun]);
+	}, [
+		workspaceActive,
+		jumpToRunRequest,
+		bot.id,
+		transcriptFilter,
+		unreadDividerMessageId,
+		archivedThreads,
+		listArchivedThreads,
+		clearJumpToRun,
+	]);
 
 	const effectiveWindowCount = useMemo(() => {
 		let needed = renderedWindowCount;
@@ -2522,6 +2597,7 @@ export function BotChatPanel({
 
 	useEffect(() => {
 		if (!workspaceActive || !pendingJumpTarget) return;
+		const MAX_JUMP_AUTO_PAGES = 10;
 		const findJumpEl = (): HTMLElement | null => {
 			const root = scrollContainerRef.current;
 			if (!root || visibleMessages.length === 0) return null;
@@ -2547,16 +2623,79 @@ export function BotChatPanel({
 		const el = findJumpEl();
 		if (el) {
 			scrollToEl(el);
+			jumpPagesLoadedRef.current = 0;
 			setPendingJumpTarget(null);
-		} else if (messagesLoaded) {
-			const timer = setTimeout(() => {
-				const retryEl = findJumpEl();
-				if (retryEl) scrollToEl(retryEl);
-				setPendingJumpTarget(null);
-			}, 60);
-			return () => clearTimeout(timer);
+			return;
 		}
-	}, [workspaceActive, pendingJumpTarget, messagesLoaded, visibleMessages.length, unreadDividerMessageId]);
+		if (!messagesLoaded) return;
+		if (hasMoreMessages && jumpPagesLoadedRef.current < MAX_JUMP_AUTO_PAGES) {
+			if (jumpAutoPagingRef.current) return;
+			const reqToken = ++jumpPageReqRef.current;
+			const reqScope = `${bot.id}:${activeThreadId ?? ""}`;
+			const targetSnapshot = pendingJumpTarget;
+			jumpAutoPagingRef.current = true;
+			jumpPagesLoadedRef.current += 1;
+			void (async () => {
+				try {
+					const loaded = await (activeThreadId
+						? loadOlderMessages(bot.id, activeThreadId)
+						: loadOlderMessages(bot.id));
+					if (
+						!mountedRef.current ||
+						reqToken !== jumpPageReqRef.current ||
+						prevViewScopeRef.current !== reqScope
+					) {
+						return;
+					}
+					const st = useBotHostStore.getState();
+					const stillHasMore = activeThreadId
+						? Boolean(st.hasMoreMessagesByThread[activeThreadId])
+						: Boolean(st.hasMoreMessagesByBot[bot.id]);
+					if (loaded === 0 || !stillHasMore) {
+						jumpPagesLoadedRef.current = MAX_JUMP_AUTO_PAGES;
+					}
+				} catch {
+					if (reqToken === jumpPageReqRef.current) {
+						jumpPagesLoadedRef.current = MAX_JUMP_AUTO_PAGES;
+					}
+				} finally {
+					if (reqToken === jumpPageReqRef.current) {
+						jumpAutoPagingRef.current = false;
+						if (mountedRef.current && prevViewScopeRef.current === reqScope) {
+							setPendingJumpTarget(prev =>
+								prev && prev.runId === targetSnapshot.runId && prev.messageId === targetSnapshot.messageId
+									? { ...prev, tick: (prev.tick ?? 0) + 1 }
+									: prev,
+							);
+						}
+					}
+				}
+			})();
+			return;
+		}
+		const timer = setTimeout(() => {
+			const retryEl = findJumpEl();
+			if (retryEl) {
+				scrollToEl(retryEl);
+			} else {
+				toast({ variant: "info", message: t("bots.jump.messageNotFound") });
+			}
+			jumpPagesLoadedRef.current = 0;
+			setPendingJumpTarget(null);
+		}, 60);
+		return () => clearTimeout(timer);
+	}, [
+		workspaceActive,
+		pendingJumpTarget,
+		messagesLoaded,
+		visibleMessages.length,
+		unreadDividerMessageId,
+		hasMoreMessages,
+		bot.id,
+		activeThreadId,
+		loadOlderMessages,
+		t,
+	]);
 
 	useEffect(() => {
 		if (!workspaceActive || (!highlightedRunId && !highlightedMessageId)) return;
@@ -3247,10 +3386,13 @@ export function BotChatPanel({
 			setTranscriptFilter(prev => (prev === "routines" ? "all" : prev));
 			jumpSuppressAutoPinUntilRef.current = 0;
 			pinnedToBottomRef.current = true;
+			const previousThreadId = activeThreadId;
+			let createdBranchId: string | null = null;
 			try {
 				let targetThreadId = activeThreadId;
 				if (forkOrigin) {
 					const createdBranch = await createBranch(bot.id, forkOrigin.branchBeforeMessageId);
+					createdBranchId = createdBranch.id;
 					targetThreadId = createdBranch.id;
 				}
 				if (targetThreadId) {
@@ -3272,17 +3414,42 @@ export function BotChatPanel({
 				if (hostChanged) {
 					if (fromComposer) revokeAttachmentBlobUrls(list);
 				} else {
+					let cleanedUpBranch = false;
+					if (createdBranchId) {
+						try {
+							await deleteThread(createdBranchId);
+							cleanedUpBranch = true;
+							const latestActiveThread = useBotHostStore.getState().activeThreadIdByBot[bot.id] ?? null;
+							if (latestActiveThread !== previousThreadId) {
+								await selectThread(bot.id, previousThreadId).catch(() => undefined);
+							}
+						} catch {
+							cleanedUpBranch = false;
+						}
+					}
 					if (fromComposer) {
-						if (forkOrigin && mountedRef.current) setEditForkOrigin(forkOrigin);
-						const existing = currentState.draftsByTarget[targetKey];
+						const postCatchState = useBotHostStore.getState();
+						const restoreTargetKey =
+							createdBranchId && !cleanedUpBranch ? `bot:${bot.id}:thread:${createdBranchId}` : targetKey;
+						if (forkOrigin && (!createdBranchId || cleanedUpBranch) && mountedRef.current) {
+							setEditForkOrigin(forkOrigin);
+						}
+						const existing = postCatchState.draftsByTarget[restoreTargetKey];
 						const mergedText = existing?.text?.trim() ? existing.text : trimmed;
 						const mergedAttachments =
 							existing?.attachments && existing.attachments.length > 0
 								? [...list, ...existing.attachments]
 								: list;
-						setDraft(mergedText);
-						if (mergedAttachments.length > 0) {
-							setTargetDraft(targetKey, { attachments: mergedAttachments });
+						if (restoreTargetKey === targetKey) {
+							setDraft(mergedText);
+							if (mergedAttachments.length > 0) {
+								setTargetDraft(targetKey, { attachments: mergedAttachments });
+							}
+						} else {
+							setTargetDraft(restoreTargetKey, {
+								text: mergedText,
+								...(mergedAttachments.length > 0 ? { attachments: mergedAttachments } : {}),
+							});
 						}
 					}
 					if (mountedRef.current) {
@@ -3305,6 +3472,7 @@ export function BotChatPanel({
 			clearUnreadDivider,
 			compactBotContext,
 			createBranch,
+			deleteThread,
 			editForkOrigin,
 			effectiveActiveRun,
 			handleCancelRun,
@@ -3312,6 +3480,7 @@ export function BotChatPanel({
 			onOpenSideQuestion,
 			recordBriefingSignal,
 			scrollToBottom,
+			selectThread,
 			sendMessage,
 			setDraft,
 			setTargetDraft,
@@ -3518,6 +3687,7 @@ export function BotChatPanel({
 	const handleRetryRun = async (runToRetry: BotRun | null) => {
 		if (!runToRetry || sendingRef.current) return;
 		if (runToRetry.routineId) {
+			if (!isRetryableRoutineRun(runToRetry)) return;
 			sendingRef.current = true;
 			setSending(true);
 			lastSendErrorRef.current = null;
@@ -3538,6 +3708,41 @@ export function BotChatPanel({
 			}).catch(() => undefined);
 		}
 	};
+
+	const handleStartBot = useCallback(async () => {
+		if (startingBotRef.current) return;
+		startingBotRef.current = true;
+		setStartingBot(true);
+		setActionError(null);
+		try {
+			await startBot(bot.id);
+		} catch (err) {
+			if (mountedRef.current) setActionError(botErrorMessage(err));
+		} finally {
+			startingBotRef.current = false;
+			if (mountedRef.current) setStartingBot(false);
+		}
+	}, [bot.id, startBot]);
+
+	const handleUnarchiveAndJump = useCallback(async () => {
+		if (!archivedJumpBanner || unarchivingJump || typeof unarchiveThread !== "function") return;
+		const banner = archivedJumpBanner;
+		setUnarchivingJump(true);
+		setActionError(null);
+		try {
+			const restored = await unarchiveThread(bot.id, banner.threadId);
+			if (!mountedRef.current) return;
+			const targetThreadId = restored?.id ?? banner.threadId;
+			setArchivedThreads(prev => prev.filter(item => item.id !== banner.threadId));
+			setArchivedJumpBanner(null);
+			await selectThread(bot.id, targetThreadId);
+			requestJumpToRun({ kind: "bot", id: bot.id }, banner.runId ?? "", banner.messageId, targetThreadId);
+		} catch (err) {
+			if (mountedRef.current) setActionError(botErrorMessage(err));
+		} finally {
+			if (mountedRef.current) setUnarchivingJump(false);
+		}
+	}, [archivedJumpBanner, bot.id, requestJumpToRun, selectThread, unarchiveThread, unarchivingJump]);
 
 	const handleControlAction = async (action: "takeover" | "release") => {
 		if (controlBusyRef.current) return;
@@ -3864,13 +4069,18 @@ export function BotChatPanel({
 			}
 		};
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (event.key === "Escape") setArchivedPopoverOpen(false);
+			if (isImeKeyEvent(event)) return;
+			if (event.key === "Escape") {
+				event.preventDefault();
+				event.stopPropagation();
+				setArchivedPopoverOpen(false);
+			}
 		};
 		document.addEventListener("mousedown", onMouseDown);
-		document.addEventListener("keydown", onKeyDown);
+		document.addEventListener("keydown", onKeyDown, true);
 		return () => {
 			document.removeEventListener("mousedown", onMouseDown);
-			document.removeEventListener("keydown", onKeyDown);
+			document.removeEventListener("keydown", onKeyDown, true);
 		};
 	}, [archivedPopoverOpen]);
 
@@ -3966,6 +4176,62 @@ export function BotChatPanel({
 					<div className="flex items-center gap-2 rounded-full border border-(--omp-accent)/30 bg-(--omp-bg-elevated) px-4 py-2 text-omp-sm font-medium text-(--omp-accent) shadow-(--omp-shadow-md)">
 						<Paperclip size={15} />
 						<span>{t("bots.dropFilesHint")}</span>
+					</div>
+				</div>
+			)}
+
+			{bot.status === "stopped" && (
+				<div
+					data-bot-paused-banner=""
+					className="flex shrink-0 items-center justify-between gap-2 border-b border-(--omp-warning)/30 bg-(--omp-warning-dim) px-4 py-2 text-omp-xs"
+				>
+					<span className="min-w-0 flex-1 text-(--omp-warning)">{t("bots.pausedBanner")}</span>
+					<Button
+						size="sm"
+						variant="secondary"
+						data-bot-paused-start=""
+						disabled={startingBot}
+						onClick={() => void handleStartBot()}
+					>
+						<Play size={11} className="mr-1" />
+						{t("bots.pausedBannerStart")}
+					</Button>
+				</div>
+			)}
+
+			{archivedJumpBanner && (
+				<div
+					data-bot-archived-jump-banner=""
+					role="status"
+					className="flex shrink-0 items-center justify-between gap-2 border-b border-(--omp-accent)/30 bg-(--omp-accent-dim) px-4 py-2 text-omp-xs text-(--omp-text)"
+				>
+					<span className="min-w-0 flex-1">
+						{t("bots.jump.archivedBranchNotice", {
+							title:
+								archivedJumpBanner.title ??
+								archivedThreads.find(th => th.id === archivedJumpBanner.threadId)?.title ??
+								t("bots.branch.untitled"),
+						})}
+					</span>
+					<div className="flex shrink-0 items-center gap-1.5">
+						<Button
+							size="sm"
+							variant="primary"
+							data-bot-archived-jump-unarchive=""
+							disabled={unarchivingJump}
+							onClick={() => void handleUnarchiveAndJump()}
+						>
+							<ArchiveRestore size={11} className="mr-1" />
+							{t("bots.jump.unarchiveAndJump")}
+						</Button>
+						<button
+							type="button"
+							aria-label={t("common.close")}
+							onClick={() => setArchivedJumpBanner(null)}
+							className="rounded p-1 text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+						>
+							<X size={12} />
+						</button>
 					</div>
 				</div>
 			)}
@@ -5363,7 +5629,25 @@ export function BotChatPanel({
 			<ConfirmDialog
 				open={workspaceActive && confirmResetOpen}
 				title={t("bots.resetConversation")}
-				message={t("bots.resetConversationHint")}
+				message={
+					activeThreadId !== null ? (
+						<div className="space-y-1.5">
+							<p>{t("bots.resetConversationHint")}</p>
+							<p data-bot-reset-in-branch-hint="" className="text-(--omp-text-secondary)">
+								{t("bots.resetConversationInBranchHint")}
+							</p>
+						</div>
+					) : (
+						t("bots.resetConversationHint")
+					)
+				}
+				warning={
+					botThreads.length > 0 ? (
+						<span data-bot-reset-branches-warning="">
+							{t("bots.resetConversationBranchesWarning", { count: botThreads.length })}
+						</span>
+					) : undefined
+				}
 				confirmLabel={t("bots.resetConfirm")}
 				busy={resettingSession}
 				onCancel={() => {

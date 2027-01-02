@@ -1,4 +1,4 @@
-import { ArrowUp, ArrowUpRight, Check, Lock, ShieldAlert, Square, X } from "lucide-react";
+import { ArrowUp, ArrowUpRight, Check, Lock, Play, ShieldAlert, Square, X } from "lucide-react";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { partitionApprovalOptions } from "../../../shared/approval-prompt";
@@ -44,12 +44,15 @@ export function BotTeammateSplitPanel({ bot, onOpenInMain }: BotTeammateSplitPan
 	const shiftEnterToSend = useUiStore(s => s.shiftEnterToSend);
 	const loadMessages = useBotHostStore(s => s.loadMessages);
 	const sendMessage = useBotHostStore(s => s.sendMessage);
+	const startBot = useBotHostStore(s => s.startBot);
 	const cancelRun = useBotHostStore(s => s.cancelRun);
 	const resolveApproval = useBotHostStore(s => s.resolveApproval);
 
 	const [reply, setReply] = useState("");
 	const [sending, setSending] = useState(false);
+	const [startingBot, setStartingBot] = useState(false);
 	const [resolvingApprovals, setResolvingApprovals] = useState<Record<string, boolean>>({});
+	const startingBotRef = useRef(false);
 	const resolvingApprovalsRef = useRef<Set<string>>(new Set());
 	const mountedRef = useRef(true);
 	const scrollRef = useRef<HTMLDivElement>(null);
@@ -184,6 +187,20 @@ export function BotTeammateSplitPanel({ bot, onOpenInMain }: BotTeammateSplitPan
 		}
 	};
 
+	const handleStartBot = async () => {
+		if (startingBotRef.current) return;
+		startingBotRef.current = true;
+		setStartingBot(true);
+		try {
+			await startBot(bot.id);
+		} catch (err) {
+			toast({ variant: "error", title: t("bots.actionFailed"), message: botErrorMessage(err) });
+		} finally {
+			startingBotRef.current = false;
+			if (mountedRef.current) setStartingBot(false);
+		}
+	};
+
 	const handleResolveApproval = async (approvalId: string, approved: boolean, choice?: string) => {
 		if (resolvingApprovalsRef.current.has(approvalId)) return;
 		resolvingApprovalsRef.current.add(approvalId);
@@ -240,6 +257,25 @@ export function BotTeammateSplitPanel({ bot, onOpenInMain }: BotTeammateSplitPan
 					{t("bots.teammate.openMain")}
 				</Button>
 			</div>
+
+			{bot.status === "stopped" && (
+				<div
+					data-bot-paused-banner=""
+					className="flex items-center justify-between gap-2 border-b border-(--omp-warning)/30 bg-(--omp-warning-dim) px-3.5 py-2 text-omp-xs"
+				>
+					<span className="min-w-0 flex-1 text-(--omp-warning)">{t("bots.pausedBanner")}</span>
+					<Button
+						size="sm"
+						variant="secondary"
+						data-bot-paused-start=""
+						disabled={startingBot}
+						onClick={() => void handleStartBot()}
+					>
+						<Play size={11} className="mr-1" />
+						{t("bots.pausedBannerStart")}
+					</Button>
+				</div>
+			)}
 
 			<div ref={scrollRef} className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-3.5 py-3">
 				{visibleMessages.length === 0 && !isWorking && !streamingText && !settledGroupToolSteps ? (

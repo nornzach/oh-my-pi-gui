@@ -63,13 +63,14 @@ import { useTabRpc } from "../../lib/tab-rpc";
 import { reportedReasoningTokens } from "../../lib/thinking";
 import { saveEntryLabel, useEntryLabelsStore } from "../../stores/entry-labels";
 import { useMessagesStore } from "../../stores/messages";
-import { useSessionStore } from "../../stores/session";
-import { useRuntimeTabId } from "../../stores/session-runtime-context";
+import { type SessionStore, useSessionStore } from "../../stores/session";
+import { sessionRuntimeStore, useRuntimeTabId } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 import { toolEntryKey, useToolsStore } from "../../stores/tools";
 import { useUiStore } from "../../stores/ui";
 import { Button } from "../common/Button";
 import { Collapse, CollapseButton } from "../common/Collapse";
+import { ConfirmDialog } from "../common/ConfirmDialog";
 import { CopyButton } from "../common/CopyButton";
 import { FileAttachmentCard } from "../common/FileAttachmentCard";
 import { ZoomableImage } from "../common/ImageViewer";
@@ -1027,6 +1028,9 @@ function UserMessageEditor({
 	);
 }
 
+type PendingInterruptAction =
+	{ kind: "branch" } | { kind: "edit"; draft: string; images: ImageContent[]; audios: AudioContent[] };
+
 /**
  * One finalized message. User messages sit right-aligned; assistant messages
  * render text, thinking, images, and tool cards. Standalone toolResult messages
@@ -1049,6 +1053,7 @@ export const MessageBubble = memo(function MessageBubble({
 	const [branching, setBranching] = useState(false);
 	const branchingRef = useRef(false);
 	const [editing, setEditing] = useState(false);
+	const [pendingInterrupt, setPendingInterrupt] = useState<PendingInterruptAction | null>(null);
 	const [bookmarkEditing, setBookmarkEditing] = useState(false);
 	const [bookmarkDraft, setBookmarkDraft] = useState("");
 	const [bookmarkSaving, setBookmarkSaving] = useState(false);
@@ -1073,6 +1078,7 @@ export const MessageBubble = memo(function MessageBubble({
 			prevMessageKeyRef.current = messageKey;
 			setEditing(false);
 			setBookmarkEditing(false);
+			setPendingInterrupt(null);
 		}
 	}, [messageKey]);
 	const openBookmarkEditor = () => {
@@ -1169,12 +1175,16 @@ export const MessageBubble = memo(function MessageBubble({
 		});
 	};
 
-	const handleBranch = async () => {
+	const isSessionStreaming = (): boolean =>
+		(tabId ? sessionRuntimeStore<SessionStore>(tabId, "session")?.getState().isStreaming : undefined) ??
+		useSessionStore.getState().isStreaming;
+
+	const executeBranch = async () => {
 		if (branchingRef.current || switchPending) return;
 		branchingRef.current = true;
 		setBranching(true);
 		try {
-			const result = await forkSessionFromMessageInNewTab(message, rpc, tabId);
+			const result = await forkSessionFromMessageInNewTab(message, rpc, tabId ?? undefined);
 			if (result === "saved") toast({ variant: "warning", message: t("chat.branchSaved") });
 		} catch (cause) {
 			toast({ variant: "error", title: t("sessionTree.forkFailed"), message: describeError(cause) });
@@ -1182,6 +1192,15 @@ export const MessageBubble = memo(function MessageBubble({
 			branchingRef.current = false;
 			setBranching(false);
 		}
+	};
+
+	const handleBranch = () => {
+		if (branchingRef.current || switchPending) return;
+		if (isSessionStreaming()) {
+			setPendingInterrupt({ kind: "branch" });
+			return;
+		}
+		void executeBranch();
 	};
 
 	const handleEdit = () => {
@@ -1194,7 +1213,7 @@ export const MessageBubble = memo(function MessageBubble({
 		setEditing(false);
 	};
 
-	const handleSubmitEdit = async (draft: string, images: ImageContent[], audios: AudioContent[] = []) => {
+	const executeSubmitEdit = async (draft: string, images: ImageContent[], audios: AudioContent[] = []) => {
 		if (branchingRef.current || switchPending) return;
 		branchingRef.current = true;
 		setBranching(true);
@@ -1212,6 +1231,35 @@ export const MessageBubble = memo(function MessageBubble({
 			setBranching(false);
 		}
 	};
+
+	const handleSubmitEdit = (draft: string, images: ImageContent[], audios: AudioContent[] = []) => {
+		if (branchingRef.current || switchPending) return;
+		if (isSessionStreaming()) {
+			setPendingInterrupt({ kind: "edit", draft, images, audios });
+			return;
+		}
+		void executeSubmitEdit(draft, images, audios);
+	};
+
+	const interruptConfirmDialog = pendingInterrupt !== null && (
+		<ConfirmDialog
+			open
+			title={t("message.interruptStreamingTitle")}
+			message={t("message.interruptStreamingBody")}
+			confirmLabel={t("message.interruptStreamingConfirm")}
+			busy={branching}
+			onCancel={() => setPendingInterrupt(null)}
+			onConfirm={() => {
+				const action = pendingInterrupt;
+				setPendingInterrupt(null);
+				if (action.kind === "branch") {
+					void executeBranch();
+				} else {
+					void executeSubmitEdit(action.draft, action.images, action.audios);
+				}
+			}}
+		/>
+	);
 
 	if (isUser) {
 		const userImages = userMentions.blocks.filter((block): block is ImageContent => block.type === "image");
@@ -1372,7 +1420,7 @@ export const MessageBubble = memo(function MessageBubble({
 									hasAttachments={userImages.length > 0 || userAudios.length > 0}
 									initialText={editableMessageText(message)}
 									onCancel={handleCancelEdit}
-									onSubmit={draft => void handleSubmitEdit(draft, userImages, userAudios)}
+									onSubmit={draft => handleSubmitEdit(draft, userImages, userAudios)}
 									submitting={branching}
 								/>
 							) : readOnly ? (
@@ -1430,7 +1478,7 @@ export const MessageBubble = memo(function MessageBubble({
 							{!readOnly && (
 								<button
 									type="button"
-									onClick={() => void handleBranch()}
+									onClick={handleBranch}
 									disabled={branching || switchPending}
 									aria-label={t("chat.branchFromHere")}
 									title={t("chat.branchFromHere")}
@@ -1442,6 +1490,7 @@ export const MessageBubble = memo(function MessageBubble({
 						</div>
 					</div>
 				)}
+				{interruptConfirmDialog}
 			</div>
 		);
 	}
@@ -1658,7 +1707,7 @@ export const MessageBubble = memo(function MessageBubble({
 							{isAssistant && !readOnly && (
 								<button
 									type="button"
-									onClick={() => void handleBranch()}
+									onClick={handleBranch}
 									disabled={branching || switchPending}
 									aria-label={t("chat.branchFromHere")}
 									title={t("chat.branchFromHere")}
@@ -1671,6 +1720,7 @@ export const MessageBubble = memo(function MessageBubble({
 					</div>
 				)}
 			</div>
+			{interruptConfirmDialog}
 		</div>
 	);
 });

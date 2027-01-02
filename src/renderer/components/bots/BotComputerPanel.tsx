@@ -1067,11 +1067,19 @@ export function BotComputerPanel({ bot, onOpenSettings, onDirtyChange }: BotComp
 			setCreateName("");
 			await refreshDir(currentDir);
 			if (mountedRef.current && scopeSeqRef.current === reqScopeSeq && createdKind === "file") {
-				setSelectedFile(targetPath);
-				setSelectedFileSize(0);
-				setFileContent("");
-				setFileUneditableReason(null);
-				setFileDirty(false);
+				const openCreatedFile = () => {
+					setSelectedFile(targetPath);
+					setSelectedFileSize(0);
+					setFileContent("");
+					setFileUneditableReason(null);
+					setFileDirty(false);
+					replaceImagePreviewUrl(null);
+				};
+				if (fileDirtyRef.current) {
+					setPendingSwitchAction(() => openCreatedFile);
+				} else {
+					openCreatedFile();
+				}
 			}
 		} catch (err) {
 			if (mountedRef.current && scopeSeqRef.current === reqScopeSeq) {
@@ -2216,6 +2224,7 @@ export function BotComputerPanel({ bot, onOpenSettings, onDirtyChange }: BotComp
 							)}
 						</div>
 					</div>
+					<BotActionError message={actionError} onDismiss={() => setActionError(null)} />
 					{screenshotNotice && (
 						<div
 							data-vnc-screenshot-notice=""

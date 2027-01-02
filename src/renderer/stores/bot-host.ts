@@ -1,6 +1,12 @@
 import { create } from "zustand";
 import { buildAutonomySnapshot } from "../../shared/bot-core/autonomy-snapshot";
-import { isSilentBackgroundBotRun, isSilentBackgroundFailureRun } from "../../shared/bot-core/background-runs";
+import {
+	isInternalHandoffUnreadSuppressed,
+	isSilentBackgroundBotRun,
+	isSilentBackgroundFailureRun,
+	isSilentNoopMessageContent,
+	isSilentUnreadBotRun,
+} from "../../shared/bot-core/background-runs";
 import { formatConcludedSessionSummary, isMidSessionGroupMessage } from "../../shared/bot-core/group-war-room";
 import { parseMigrationBundleJson, validateMigrationBundle } from "../../shared/bot-core/migration-bundle";
 import { SHADOW_ADVISOR_TOOL_NAME } from "../../shared/bot-core/shadow-advisor";
@@ -128,6 +134,7 @@ import type {
 	CreateRoutineInput,
 	LocalDockerStatus,
 	LocalHostProfile,
+	MessagingChannelConfigPatch,
 	MessagingChannelKind,
 	MessagingChannelMode,
 	RemoteDeployProgress,
@@ -151,7 +158,7 @@ import type {
 } from "../../shared/bot-protocol";
 import type { CompanionBrainConflict } from "../../shared/companion-bridge-protocol";
 import { inferMcpTransport, isConnectorActive, mergeAuthoritativeConnectorItem } from "../../shared/connector-utils";
-import type { BotOpenDrawer } from "../../shared/ipc-types";
+import type { BotHostCredential, BotOpenDrawer } from "../../shared/ipc-types";
 import { describeError } from "../lib/errors";
 import { translate } from "../lib/i18n";
 import { useBotAttentionStore } from "./bot-attention";
@@ -917,12 +924,25 @@ export interface TriggerBackgroundTrackResult {
 	error?: string;
 }
 
-export type UpdateExecutiveSettingsPatch = Partial<Omit<BotExecutiveSettings, "quietHours" | "activitySources">> & {
+export type UpdateExecutiveSettingsPatch = Partial<
+	Omit<BotExecutiveSettings, "quietHours" | "activitySources" | "messagingChannels">
+> & {
 	quietHours?: Partial<BotQuietHours>;
 	activitySources?: Partial<Omit<ActivitySourcesConfig, "enabledSources">> & {
 		enabledSources?: Partial<Record<ActivitySourceId, boolean>>;
 	};
+	messagingChannels?: MessagingChannelConfigPatch[];
 };
+
+export interface BotJumpToRunRequest {
+	target: BotTarget;
+	runId: string | null;
+	messageId?: string | null;
+	threadId?: string | null;
+	archivedThreadId?: string | null;
+	archivedThreadTitle?: string | null;
+	nonce: number;
+}
 
 interface LocalBotsExecutiveBridge {
 	listBriefings?: (options?: LoadBriefingsOptions) => Promise<BotBriefing[] | { briefings?: BotBriefing[] }>;
@@ -1244,13 +1264,7 @@ export interface BotHostState {
 	uncertainSendsByTarget: Record<string, UncertainSendRecord[]>;
 	lateConfirmedSendsByTarget: Record<string, LateConfirmedSend>;
 	unreadDividerMessageIdByTarget: Record<string, string>;
-	jumpToRunRequest: {
-		target: BotTarget;
-		runId: string | null;
-		messageId?: string | null;
-		threadId?: string | null;
-		nonce: number;
-	} | null;
+	jumpToRunRequest: BotJumpToRunRequest | null;
 	targetSummaries: Record<string, BotTargetSummary>;
 	messagesLoadedByBot: Record<string, boolean>;
 	groupMessagesLoaded: Record<string, boolean>;
@@ -1353,6 +1367,7 @@ export interface BotHostState {
 		},
 	) => Promise<void>;
 	loadSavedRemoteHosts: () => Promise<SavedRemoteHost[]>;
+	saveRemoteHostCredential: (credential: BotHostCredential & { replaceSavedHostId?: string }) => Promise<void>;
 	connectSavedRemoteHost: (id: string) => Promise<void>;
 	cancelHostSwitch: () => void;
 	updateSavedRemoteHost: (id: string, patch: UpdateSavedRemoteHostPatch) => Promise<SavedRemoteHost[]>;
@@ -1406,7 +1421,7 @@ export interface BotHostState {
 	askBotAside: (botId: string, question: string) => Promise<BotAsideSnapshot>;
 	cancelBotAside: (botId: string) => Promise<void>;
 	clearBotAside: (botId: string) => void;
-	promoteAsideToChat: (botId: string) => Promise<void>;
+	promoteAsideToChat: (botId: string, options?: { groupId?: string }) => Promise<{ ok: boolean; error?: string }>;
 	createBranch: (botId: string, branchMessageId: string, title?: string) => Promise<BotThread>;
 	selectThread: (botId: string, threadId: string | null) => Promise<void>;
 	loadThreadMessages: (botId: string, threadId: string) => Promise<void>;
@@ -1416,7 +1431,7 @@ export interface BotHostState {
 	unarchiveThread: (botId: string, threadId: string) => Promise<BotThread | null>;
 	deleteThread: (threadId: string) => Promise<void>;
 	loadMessages: (botId: string) => Promise<void>;
-	loadOlderMessages: (botId: string, threadId?: string | null) => Promise<void>;
+	loadOlderMessages: (botId: string, threadId?: string | null) => Promise<number | void>;
 	sendMessage: (
 		botId: string,
 		content: string,
@@ -1436,7 +1451,7 @@ export interface BotHostState {
 	archiveGroup: (groupId: string, archived: boolean) => Promise<void>;
 	clearGroupMessages: (groupId: string) => Promise<{ ok: boolean; clearedCount: number }>;
 	loadGroupMessages: (groupId: string) => Promise<void>;
-	loadOlderGroupMessages: (groupId: string) => Promise<void>;
+	loadOlderGroupMessages: (groupId: string) => Promise<number | void>;
 	sendGroupMessage: (groupId: string, content: string, attachments?: BotAttachment[]) => Promise<void>;
 	listSkills: (botId?: string) => Promise<BotSkillItem[]>;
 	answerViewCard: (
@@ -2131,6 +2146,7 @@ function computeRosterUnreadCounts(
 	messageUnreadCounts: Record<string, number> | undefined,
 	briefings: readonly BotBriefing[] | undefined,
 	validBotIds?: ReadonlySet<string>,
+	mainBotId?: string | null,
 ): Record<string, number> {
 	const merged: Record<string, number> = {};
 	for (const [key, count] of Object.entries(messageUnreadCounts ?? {})) {
@@ -2138,14 +2154,18 @@ function computeRosterUnreadCounts(
 	}
 	if (briefings && briefings.length > 0) {
 		const unreadBriefingsByBot = new Map<string, number>();
+		const validMainBotId = mainBotId && (!validBotIds || validBotIds.has(mainBotId)) ? mainBotId : null;
 		for (const item of briefings) {
 			if (item.tier !== "silent_log" && item.readAt === null && (!validBotIds || validBotIds.has(item.botId))) {
 				unreadBriefingsByBot.set(item.botId, (unreadBriefingsByBot.get(item.botId) ?? 0) + 1);
+				if (validMainBotId && item.botId !== validMainBotId) {
+					unreadBriefingsByBot.set(validMainBotId, (unreadBriefingsByBot.get(validMainBotId) ?? 0) + 1);
+				}
 			}
 		}
 		for (const [botId, count] of unreadBriefingsByBot) {
 			const key = `bot:${botId}`;
-			merged[key] = Math.max(merged[key] ?? 0, count);
+			merged[key] = (merged[key] ?? 0) + count;
 		}
 	}
 	return merged;
@@ -2255,7 +2275,8 @@ function extractLiveRosterFieldsFromBootstrap(
 			}
 		}
 	}
-	const unreadCounts = computeRosterUnreadCounts(messageUnreadCounts, briefings, botIds);
+	const mainBotId = bots.find(b => b.isMain)?.id ?? null;
+	const unreadCounts = computeRosterUnreadCounts(messageUnreadCounts, briefings, botIds, mainBotId);
 
 	const snapRunIds = Array.isArray(snap.runs) ? new Set(snap.runs.map(r => r.id)) : null;
 	const dismissedFailedRunIds =
@@ -2332,7 +2353,9 @@ export function buildActiveHostCacheEntry(state: BotHostState): MultiHostRosterE
 	const prev = state.hostRostersByKey[activeKey];
 	const messageUnreadCounts: Record<string, number> = { ...state.unreadCounts };
 	const cachedBriefings = state.briefings.slice(0, MAX_MERGED_BRIEFINGS);
-	const mergedUnreadCounts = computeRosterUnreadCounts(messageUnreadCounts, cachedBriefings);
+	const validBotIds = new Set(state.bots.map(b => b.id));
+	const mainBotId = state.bots.find(b => b.isMain)?.id ?? null;
+	const mergedUnreadCounts = computeRosterUnreadCounts(messageUnreadCounts, cachedBriefings, validBotIds, mainBotId);
 	const dismissedFailedRunIds = Object.keys(state.dismissedFailedRunIds);
 	return {
 		hostKey: activeKey,
@@ -2610,13 +2633,7 @@ function emptyTransientHostState() {
 		uncertainSendsByTarget: {} as Record<string, UncertainSendRecord[]>,
 		lateConfirmedSendsByTarget: {} as Record<string, LateConfirmedSend>,
 		unreadDividerMessageIdByTarget: {} as Record<string, string>,
-		jumpToRunRequest: null as {
-			target: BotTarget;
-			runId: string | null;
-			messageId?: string | null;
-			threadId?: string | null;
-			nonce: number;
-		} | null,
+		jumpToRunRequest: null as BotJumpToRunRequest | null,
 		targetSummaries: {} as Record<string, BotTargetSummary>,
 		messagesLoadedByBot: {} as Record<string, boolean>,
 		groupMessagesLoaded: {} as Record<string, boolean>,
@@ -4363,11 +4380,13 @@ export function shouldCountGroupMessageUnread(
 	if (msg.senderKind !== "bot") return false;
 	if (msg.id.startsWith("optimistic:")) return false;
 	if (isHiddenBotStubMessage(msg)) return false;
+	const hasRichPayload = Boolean(msg.viewCard || (msg.attachments && msg.attachments.length > 0));
+	if (!hasRichPayload && isSilentNoopMessageContent(msg.content)) return false;
 	if (isMidSessionGroupMessage(msg, options?.groupSessions)) return false;
 	if (options?.runs && options.runs.length > 0) {
 		if (msg.runId) {
 			const msgRun = options.runs.find(r => r.id === msg.runId);
-			if (msgRun && isSilentBackgroundBotRun(msgRun, options.routines)) {
+			if (msgRun && isSilentUnreadBotRun(msgRun, options.routines)) {
 				return false;
 			}
 		}
@@ -4375,7 +4394,7 @@ export function shouldCountGroupMessageUnread(
 			const session = options.groupSessions.find(s => s.id === msg.sessionId);
 			if (session?.originRunId) {
 				const originRun = options.runs.find(r => r.id === session.originRunId);
-				if (originRun && isSilentBackgroundBotRun(originRun, options.routines)) {
+				if (originRun && isSilentUnreadBotRun(originRun, options.routines)) {
 					return false;
 				}
 			}
@@ -4444,7 +4463,7 @@ export function countGroupUnreadMessages(
 			if (session.status !== "concluded" || session.syncWithOrigin) continue;
 			if (session.originRunId && options.runs) {
 				const originRun = options.runs.find(r => r.id === session.originRunId);
-				if (originRun && isSilentBackgroundBotRun(originRun, options.routines)) continue;
+				if (originRun && isSilentUnreadBotRun(originRun, options.routines)) continue;
 			}
 			if (countedSessionIds.has(session.id)) continue;
 			const sessionTs = session.endedAt ?? session.startedAt;
@@ -4540,25 +4559,14 @@ export function computeBotTotalAttention(
 	for (const group of state.groups ?? []) {
 		if (group.archived) archivedGroupIds.add(group.id);
 	}
-	const unreadBriefingsByBot = new Map<string, number>();
+	for (const [key, count] of Object.entries(state.unreadCounts)) {
+		if (key.startsWith("group:") && archivedGroupIds.has(key.slice(6))) continue;
+		total += count;
+	}
 	for (const briefing of state.briefings ?? []) {
 		if (briefing.readAt === null && briefing.tier !== "silent_log") {
-			unreadBriefingsByBot.set(briefing.botId, (unreadBriefingsByBot.get(briefing.botId) ?? 0) + 1);
+			total += 1;
 		}
-	}
-	const accountedBotIds = new Set<string>();
-	for (const [key, count] of Object.entries(state.unreadCounts)) {
-		if (key.startsWith("bot:")) {
-			const botId = key.slice(4);
-			accountedBotIds.add(botId);
-			total += Math.max(count, unreadBriefingsByBot.get(botId) ?? 0);
-		} else if (key.startsWith("group:") && archivedGroupIds.has(key.slice(6))) {
-		} else {
-			total += count;
-		}
-	}
-	for (const [botId, count] of unreadBriefingsByBot) {
-		if (!accountedBotIds.has(botId)) total += count;
 	}
 	for (const approval of state.approvals) {
 		if (approval.state === "pending" && !(approval.groupId && archivedGroupIds.has(approval.groupId))) {
@@ -5628,7 +5636,14 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					delete nextSummaries[`bot:${event.botId}`];
 					const nextMessageUnread = { ...(entry.messageUnreadCounts ?? entry.unreadCounts ?? {}) };
 					delete nextMessageUnread[`bot:${event.botId}`];
-					const nextUnread = computeRosterUnreadCounts(nextMessageUnread, nextBriefings);
+					const nextBotIds = new Set(nextBots.map(b => b.id));
+					const nextMainBotId = nextBots.find(b => b.isMain)?.id ?? null;
+					const nextUnread = computeRosterUnreadCounts(
+						nextMessageUnread,
+						nextBriefings,
+						nextBotIds,
+						nextMainBotId,
+					);
 					const nextFailed = { ...(entry.failedAttention ?? {}) };
 					delete nextFailed[`bot:${event.botId}`];
 					const nextGroups = entry.groups.map(g => {
@@ -5730,7 +5745,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					delete nextSummaries[gKey];
 					const nextMessageUnread = { ...(entry.messageUnreadCounts ?? entry.unreadCounts ?? {}) };
 					delete nextMessageUnread[gKey];
-					const nextUnread = computeRosterUnreadCounts(nextMessageUnread, entry.briefings);
+					const mainBotId = entry.bots.find(b => b.isMain)?.id ?? null;
+					const nextUnread = computeRosterUnreadCounts(nextMessageUnread, entry.briefings, undefined, mainBotId);
 					const nextFailed = { ...(entry.failedAttention ?? {}) };
 					delete nextFailed[gKey];
 					nextEntry = {
@@ -5784,7 +5800,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					};
 					const nextMessageUnread = { ...(entry.messageUnreadCounts ?? entry.unreadCounts ?? {}) };
 					delete nextMessageUnread[gKey];
-					const nextUnread = computeRosterUnreadCounts(nextMessageUnread, entry.briefings);
+					const mainBotId = entry.bots.find(b => b.isMain)?.id ?? null;
+					const nextUnread = computeRosterUnreadCounts(nextMessageUnread, entry.briefings, undefined, mainBotId);
 					const nextFailed = { ...(entry.failedAttention ?? {}) };
 					delete nextFailed[gKey];
 					nextEntry = {
@@ -5980,27 +5997,31 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const msgRun = event.message.runId
 						? (entry.runs ?? []).find(r => r.id === event.message.runId)
 						: undefined;
-					const isSilentMsg = Boolean(msgRun && isSilentBackgroundBotRun(msgRun, entry.routines));
-					const isInternalHandoff =
-						event.message.source === "handoff" && event.message.workRef !== null && !event.message.senderBotId;
-					const isSyntheticNoRun = event.message.runId === null;
+					const targetBot = entry.bots.find(b => b.id === event.message.botId);
+					const hasRichPayload = Boolean(
+						event.message.viewCard || (event.message.attachments && event.message.attachments.length > 0),
+					);
 					const key = `bot:${event.message.botId}`;
 					const nextMessageUnread = { ...(entry.messageUnreadCounts ?? entry.unreadCounts ?? {}) };
 					const nextFailed = { ...(entry.failedAttention ?? {}) };
 					const nextSummaries = { ...(entry.targetSummaries ?? {}) };
 					const shouldIncrementUnread =
 						event.message.role === "assistant" &&
-						!hiddenStub &&
-						!isSilentMsg &&
-						!isInternalHandoff &&
-						!isSyntheticNoRun;
+						(typeof event.suppressUnread === "boolean"
+							? !event.suppressUnread
+							: !hiddenStub &&
+								(hasRichPayload || !isSilentNoopMessageContent(event.message.content)) &&
+								!(msgRun && isSilentUnreadBotRun(msgRun, entry.routines)) &&
+								!isInternalHandoffUnreadSuppressed(event.message, Boolean(targetBot?.isMain)) &&
+								event.message.runId !== null);
 					if (shouldIncrementUnread) {
 						delete nextFailed[key];
 						if (!markBgUnreadSeen(hostKey, `msg:${event.message.id}`)) {
 							nextMessageUnread[key] = (nextMessageUnread[key] ?? 0) + 1;
 						}
 					}
-					const nextUnread = computeRosterUnreadCounts(nextMessageUnread, entry.briefings);
+					const mainBotId = entry.bots.find(b => b.isMain)?.id ?? null;
+					const nextUnread = computeRosterUnreadCounts(nextMessageUnread, entry.briefings, undefined, mainBotId);
 					if (!hiddenStub) {
 						const prevSummary = entry.targetSummaries?.[key];
 						nextSummaries[key] = {
@@ -6031,9 +6052,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const originRun = groupMsgSession?.originRunId
 						? (entry.runs ?? []).find(r => r.id === groupMsgSession.originRunId)
 						: undefined;
-					const isSilentGroupMsg = Boolean(
-						(groupMsgRun && isSilentBackgroundBotRun(groupMsgRun, entry.routines)) ||
-							(originRun && isSilentBackgroundBotRun(originRun, entry.routines)),
+					const hasGroupRichPayload = Boolean(
+						event.message.viewCard || (event.message.attachments && event.message.attachments.length > 0),
 					);
 					const isSyncWithOriginSession = groupMsgSession?.syncWithOrigin === true;
 					const key = `group:${event.message.groupId}`;
@@ -6041,18 +6061,30 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const nextMessageUnread = { ...(entry.messageUnreadCounts ?? entry.unreadCounts ?? {}) };
 					const nextFailed = { ...(entry.failedAttention ?? {}) };
 					const nextSummaries = { ...(entry.targetSummaries ?? {}) };
-					if (event.message.senderKind === "bot" && !hiddenStub && !isSilentGroupMsg) {
+					const isGroupUnreadSuppressed =
+						typeof event.suppressUnread === "boolean"
+							? event.suppressUnread
+							: hiddenStub ||
+								(!hasGroupRichPayload && isSilentNoopMessageContent(event.message.content)) ||
+								Boolean(
+									(groupMsgRun && isSilentUnreadBotRun(groupMsgRun, entry.routines)) ||
+										(originRun && isSilentUnreadBotRun(originRun, entry.routines)),
+								);
+					const shouldIncrementGroupUnread =
+						typeof event.suppressUnread === "boolean"
+							? !event.suppressUnread && !isArchived
+							: !isGroupUnreadSuppressed &&
+								!isArchived &&
+								!isSyncWithOriginSession &&
+								!isMidSessionGroupMessage(event.message, entry.groupSessions);
+					if (event.message.senderKind === "bot" && !isGroupUnreadSuppressed) {
 						delete nextFailed[key];
-						if (
-							!isArchived &&
-							!isSyncWithOriginSession &&
-							!isMidSessionGroupMessage(event.message, entry.groupSessions) &&
-							!markBgUnreadSeen(hostKey, `gmsg:${event.message.id}`)
-						) {
+						if (shouldIncrementGroupUnread && !markBgUnreadSeen(hostKey, `gmsg:${event.message.id}`)) {
 							nextMessageUnread[key] = (nextMessageUnread[key] ?? 0) + 1;
 						}
 					}
-					const nextUnread = computeRosterUnreadCounts(nextMessageUnread, entry.briefings);
+					const mainBotId = entry.bots.find(b => b.isMain)?.id ?? null;
+					const nextUnread = computeRosterUnreadCounts(nextMessageUnread, entry.briefings, undefined, mainBotId);
 					if (!hiddenStub) {
 						const prevSummary = entry.targetSummaries?.[key];
 						nextSummaries[key] = {
@@ -6079,6 +6111,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						event.type === "briefing.created"
 							? mergeBriefingSummaryIntoTargets(entry.targetSummaries ?? {}, [event.briefing], entry.bots)
 							: entry.targetSummaries;
+					const mainBotId = entry.bots.find(b => b.isMain)?.id ?? null;
 					const baseMessageUnread = entry.messageUnreadCounts
 						? { ...entry.messageUnreadCounts }
 						: (() => {
@@ -6088,16 +6121,21 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 									for (const item of prevBriefings) {
 										if (item.tier !== "silent_log" && item.readAt === null) {
 											prevBriefingCounts.set(item.botId, (prevBriefingCounts.get(item.botId) ?? 0) + 1);
+											if (mainBotId && item.botId !== mainBotId) {
+												prevBriefingCounts.set(mainBotId, (prevBriefingCounts.get(mainBotId) ?? 0) + 1);
+											}
 										}
 									}
 									for (const [bId, cnt] of prevBriefingCounts) {
 										const k = `bot:${bId}`;
-										if ((derived[k] ?? 0) <= cnt) delete derived[k];
+										const remaining = (derived[k] ?? 0) - cnt;
+										if (remaining <= 0) delete derived[k];
+										else derived[k] = remaining;
 									}
 								}
 								return derived;
 							})();
-					const nextUnread = computeRosterUnreadCounts(baseMessageUnread, nextBriefings);
+					const nextUnread = computeRosterUnreadCounts(baseMessageUnread, nextBriefings, undefined, mainBotId);
 					nextEntry = {
 						...entry,
 						briefings: nextBriefings,
@@ -7495,6 +7533,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					break;
 				}
 				let shouldNotify = false;
+				let shouldPersistRead = false;
 				const preview = summarizeBotMessagePreview(event.message);
 				const hiddenStub = isHiddenBotStubMessage(event.message);
 				set(state => {
@@ -7542,9 +7581,19 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					}
 					const msgRun = event.message.runId ? state.runs.find(r => r.id === event.message.runId) : undefined;
 					const isSilentMsg = Boolean(msgRun && isSilentBackgroundBotRun(msgRun, state.routines));
-					const isInternalHandoff =
-						event.message.source === "handoff" && event.message.workRef !== null && !event.message.senderBotId;
-					const isSyntheticNoRun = event.message.runId === null;
+					const targetBot = state.bots.find(b => b.id === event.message.botId);
+					const hasRichPayload = Boolean(
+						event.message.viewCard || (event.message.attachments && event.message.attachments.length > 0),
+					);
+					const isUnreadEligible =
+						event.message.role === "assistant" &&
+						(typeof event.suppressUnread === "boolean"
+							? !event.suppressUnread
+							: !hiddenStub &&
+								(hasRichPayload || !isSilentNoopMessageContent(event.message.content)) &&
+								!(msgRun && isSilentUnreadBotRun(msgRun, state.routines)) &&
+								!isInternalHandoffUnreadSuppressed(event.message, Boolean(targetBot?.isMain)) &&
+								event.message.runId !== null);
 					const otherForegroundDmRunning = state.runs.some(
 						r =>
 							r.botId === event.message.botId &&
@@ -7573,19 +7622,15 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							lastReadAt: activelyViewed ? event.message.createdAt : (prevSummary?.lastReadAt ?? null),
 						};
 					}
-					if (
-						event.message.role === "assistant" &&
-						!alreadyExists &&
-						!hiddenStub &&
-						!isSilentMsg &&
-						!isInternalHandoff &&
-						!isSyntheticNoRun
-					) {
+					if (isUnreadEligible && !alreadyExists) {
 						delete nextFailedAttention[key];
 						if (!activelyViewed) {
 							nextUnread[key] = (nextUnread[key] ?? 0) + 1;
 							shouldNotify = true;
 						}
+					}
+					if (isUnreadEligible && activelyViewed) {
+						shouldPersistRead = true;
 					}
 					const reconciled =
 						event.message.role === "user" && event.message.clientMessageId
@@ -7632,12 +7677,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							target: { kind: "bot", id: event.message.botId },
 							dedupeKey: `bot-msg:${event.message.id}`,
 						});
-					} else if (
-						!hiddenStub &&
-						!isSilentMsgAfter &&
-						event.message.runId !== null &&
-						isTargetActivelyViewed(stAfter.activeTarget, `bot:${event.message.botId}`)
-					) {
+					} else if (shouldPersistRead) {
 						persistMarkRead(`bot:${event.message.botId}`, event.message.createdAt);
 					}
 				}
@@ -8409,9 +8449,13 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			}
 			case "briefing.created": {
 				briefingsReqSeq += 1;
-				const alreadyKnown = get().briefings.some(item => item.id === event.briefing.id);
+				const currentState = get();
+				const alreadyKnown = currentState.briefings.some(item => item.id === event.briefing.id);
 				const key = `bot:${event.briefing.botId}`;
-				const activelyViewed = isTargetActivelyViewed(get().activeTarget, key);
+				const mainBotId = currentState.bots.find(b => b.isMain)?.id ?? null;
+				const activelyViewed =
+					isTargetActivelyViewed(currentState.activeTarget, key) ||
+					Boolean(mainBotId && isTargetActivelyViewed(currentState.activeTarget, `bot:${mainBotId}`));
 				set(state => {
 					const nextBriefings = prependOrUpsertById(state.briefings, event.briefing);
 					const nextSummaries = mergeBriefingSummaryIntoTargets(
@@ -8658,7 +8702,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const originRun = event.session.originRunId
 						? state.runs.find(r => r.id === event.session.originRunId)
 						: undefined;
-					const isSilentSession = Boolean(originRun && isSilentBackgroundBotRun(originRun, state.routines));
+					const isSilentSession = Boolean(originRun && isSilentUnreadBotRun(originRun, state.routines));
 					if (event.session.status === "concluded") {
 						if (event.session.syncWithOrigin) {
 							if (group?.kind === "mission" && viewingOrigin) {
@@ -8770,6 +8814,18 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						(groupMsgRun && isSilentBackgroundBotRun(groupMsgRun, state.routines)) ||
 							(groupSessionOriginRun && isSilentBackgroundBotRun(groupSessionOriginRun, state.routines)),
 					);
+					const hasGroupRichPayload = Boolean(
+						event.message.viewCard || (event.message.attachments && event.message.attachments.length > 0),
+					);
+					const isSilentGroupUnreadMsg =
+						typeof event.suppressUnread === "boolean"
+							? event.suppressUnread
+							: hiddenStub ||
+								(!hasGroupRichPayload && isSilentNoopMessageContent(event.message.content)) ||
+								Boolean(
+									(groupMsgRun && isSilentUnreadBotRun(groupMsgRun, state.routines)) ||
+										(groupSessionOriginRun && isSilentUnreadBotRun(groupSessionOriginRun, state.routines)),
+								);
 					const otherFgGroupRunRunning = Boolean(
 						event.message.senderBotId &&
 							state.runs.some(
@@ -8816,32 +8872,39 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const nextReadAt = activelyViewed
 						? Math.max(prevLastReadAt ?? 0, event.message.createdAt)
 						: prevLastReadAt;
+					const shouldCountGroupUnread =
+						typeof event.suppressUnread === "boolean"
+							? !event.suppressUnread &&
+								!(
+									event.message.stance === "synthesis" &&
+									event.message.sessionId &&
+									notifiedConcludedSessionIds.has(event.message.sessionId)
+								) &&
+								!(
+									typeof prevLastReadAt === "number" &&
+									Number.isFinite(prevLastReadAt) &&
+									event.message.createdAt <= prevLastReadAt
+								)
+							: shouldCountGroupMessageUnread(event.message, prevLastReadAt, {
+									latestUserAt,
+									groupSessions: state.groupSessions,
+									runs: state.runs,
+									routines: state.routines,
+									notifiedConcludedSessionIds,
+								});
 					if (activelyViewed) {
 						delete nextUnread[key];
-						if (event.message.senderKind === "bot" && !hiddenStub && !isSilentGroupMsg && nextReadAt !== null) {
+						if (event.message.senderKind === "bot" && !isSilentGroupUnreadMsg && nextReadAt !== null) {
 							persistReadAt = nextReadAt;
 						}
-					} else if (event.message.senderKind === "bot" && !alreadyExists && !hiddenStub && !isSilentGroupMsg) {
+					} else if (event.message.senderKind === "bot" && !alreadyExists && !isSilentGroupUnreadMsg) {
 						delete nextFailedAttention[key];
-						if (
-							!isArchived &&
-							shouldCountGroupMessageUnread(event.message, prevLastReadAt, {
-								latestUserAt,
-								groupSessions: state.groupSessions,
-								notifiedConcludedSessionIds,
-							})
-						) {
+						if (!isArchived && shouldCountGroupUnread) {
 							nextUnread[key] = (nextUnread[key] ?? 0) + 1;
 							shouldNotify = true;
 						}
 					}
-					if (
-						activelyViewed &&
-						event.message.senderKind === "bot" &&
-						!alreadyExists &&
-						!hiddenStub &&
-						!isSilentGroupMsg
-					) {
+					if (activelyViewed && event.message.senderKind === "bot" && !alreadyExists && !isSilentGroupUnreadMsg) {
 						delete nextFailedAttention[key];
 					}
 					if (!hiddenStub) {
@@ -10757,7 +10820,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					pendingSwitchAbortController = null;
 				}
 				const prevConnectState = get();
-				const outgoingCache = buildActiveHostCacheEntry(prevConnectState);
+				const replacedHostKey = metadata?.replaceSavedHostId ? `remote:${metadata.replaceSavedHostId}` : null;
+				const outgoingCacheRaw = buildActiveHostCacheEntry(prevConnectState);
+				const outgoingCache =
+					outgoingCacheRaw && outgoingCacheRaw.hostKey !== replacedHostKey ? outgoingCacheRaw : null;
 				if (outgoingCache && prevConnectState.connection && outgoingCache.hostKey !== "local") {
 					backgroundHostTokens.set(outgoingCache.hostKey, prevConnectState.connection.token);
 				}
@@ -10769,8 +10835,9 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 								return matched ? `remote:${matched.id}` : `remote:${normalizeHostUrl(normalizedUrl)}`;
 							})();
 				closeBackgroundObserver(targetHostKey);
-				if (metadata?.replaceSavedHostId) {
-					closeBackgroundObserver(`remote:${metadata.replaceSavedHostId}`);
+				if (replacedHostKey) {
+					closeBackgroundObserver(replacedHostKey);
+					backgroundHostTokens.delete(replacedHostKey);
 				}
 				const { abortedUpgrade } = abortInFlightConnectionOps({ preserveUpgrade });
 				closeSocket();
@@ -10789,23 +10856,31 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				});
 				if (gen !== modeSwitchGeneration) return;
 				writePreferredMode(mode);
-				set(state => ({
-					...emptyTransientHostState(),
-					...(outgoingCache
-						? { hostRostersByKey: { ...state.hostRostersByKey, [outgoingCache.hostKey]: outgoingCache } }
-						: {}),
-					hostMode: mode,
-					hostSessionEpoch: state.hostSessionEpoch + 1,
-					connection,
-					activePairingCode: null,
-					connecting: true,
-					connected: false,
-					connectionState: "connecting",
-					...(abortedUpgrade ? { remoteUpgradingHostId: null } : {}),
-					switchingHostId: null,
-					switchingToHostKey: null,
-					error: null,
-				}));
+				set(state => {
+					let nextRosters = state.hostRostersByKey;
+					if (replacedHostKey && replacedHostKey in nextRosters) {
+						nextRosters = { ...nextRosters };
+						delete nextRosters[replacedHostKey];
+					}
+					if (outgoingCache) {
+						nextRosters = { ...nextRosters, [outgoingCache.hostKey]: outgoingCache };
+					}
+					return {
+						...emptyTransientHostState(),
+						...(nextRosters !== state.hostRostersByKey ? { hostRostersByKey: nextRosters } : {}),
+						hostMode: mode,
+						hostSessionEpoch: state.hostSessionEpoch + 1,
+						connection,
+						activePairingCode: null,
+						connecting: true,
+						connected: false,
+						connectionState: "connecting",
+						...(abortedUpgrade ? { remoteUpgradingHostId: null } : {}),
+						switchingHostId: null,
+						switchingToHostKey: null,
+						error: null,
+					};
+				});
 				void get()
 					.loadSavedRemoteHosts()
 					.then(() => {
@@ -10883,6 +10958,28 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			} catch {
 				return get().savedRemoteHosts;
 			}
+		},
+
+		saveRemoteHostCredential: async credential => {
+			const normalizedUrl = normalizeBaseUrl(credential.baseUrl);
+			if (!normalizedUrl) throw new Error(translate("bots.error.enterHostUrl"));
+			if (credential.replaceSavedHostId) {
+				const replacedKey = `remote:${credential.replaceSavedHostId}`;
+				closeBackgroundObserver(replacedKey);
+				backgroundHostTokens.delete(replacedKey);
+				set(state => {
+					if (!(replacedKey in state.hostRostersByKey)) return {};
+					const nextRosters = { ...state.hostRostersByKey };
+					delete nextRosters[replacedKey];
+					return { hostRostersByKey: nextRosters };
+				});
+			}
+			await writeSecureConnection({
+				...credential,
+				baseUrl: normalizedUrl,
+				saveToSavedHosts: credential.saveToSavedHosts ?? true,
+			});
+			await get().loadSavedRemoteHosts();
 		},
 
 		connectSavedRemoteHost: async id => {
@@ -11828,15 +11925,28 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			});
 		},
 
-		promoteAsideToChat: async botId => {
+		promoteAsideToChat: async (botId, options) => {
 			const aside = get().asideByBot[botId];
-			if (!aside) return;
+			if (!aside) return { ok: false, error: "No active side question to promote." };
+			const gen = modeSwitchGeneration;
 			const activeThreadId = get().activeThreadIdByBot[botId] ?? null;
 			const promotedPrompt = aside.answer.trim()
 				? `${aside.question}\n\n> [Side-question context]\n> ${aside.answer.trim().replace(/\n+/g, "\n> ")}`
 				: aside.question;
-			get().clearBotAside(botId);
-			await get().sendMessage(botId, promotedPrompt, undefined, activeThreadId);
+			try {
+				if (options?.groupId) {
+					await get().sendGroupMessage(options.groupId, promotedPrompt);
+				} else {
+					await get().sendMessage(botId, promotedPrompt, undefined, activeThreadId);
+				}
+				if (gen === modeSwitchGeneration && get().asideByBot[botId]?.id === aside.id) {
+					get().clearBotAside(botId);
+				}
+				return { ok: true };
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				return { ok: false, error: message };
+			}
 		},
 
 		loadThreadMessages: async (botId, threadId) => {
@@ -12468,6 +12578,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			const key = targetKey(target);
 			if (key) pendingUnreadDividerByTarget.delete(key);
 			let threadToLoad: { botId: string; threadId: string } | null = null;
+			let archivedToLookup: { botId: string; threadId: string; nonce: number } | null = null;
 			set(state => {
 				const nextDividers =
 					key && key in state.unreadDividerMessageIdByTarget
@@ -12480,19 +12591,35 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				let nextActiveThreadIdByBot = state.activeThreadIdByBot;
 				let nextAside = state.asideByBot;
 				let resolvedThreadId: string | null = null;
+				let archivedThreadId: string | null = null;
+				let archivedThreadTitle: string | null = null;
+				const nonce = ++jumpToRunNonce;
 				if (target.kind === "bot") {
 					const botId = target.id;
-					const activeThreads = state.threadsByBot[botId] ?? [];
+					const knownThreads = state.threadsByBot[botId] ?? [];
+					const activeThreads = knownThreads.filter(th => !th.archived);
 					const activeThreadIdSet = new Set(activeThreads.map(th => th.id));
 					const currentThreadId = state.activeThreadIdByBot[botId] ?? null;
 					let desiredThreadId: string | null | undefined;
+					let missingRequestedThreadId: string | null = null;
 					if (threadId !== undefined) {
-						desiredThreadId = threadId && activeThreadIdSet.has(threadId) ? threadId : null;
+						if (threadId && activeThreadIdSet.has(threadId)) {
+							desiredThreadId = threadId;
+						} else if (threadId) {
+							missingRequestedThreadId = threadId;
+						} else {
+							desiredThreadId = null;
+						}
 					} else if (runId) {
 						const matchedRun = state.runs.find(r => r.id === runId && r.botId === botId && !r.groupId);
 						if (matchedRun) {
-							desiredThreadId =
-								matchedRun.threadId && activeThreadIdSet.has(matchedRun.threadId) ? matchedRun.threadId : null;
+							if (matchedRun.threadId && activeThreadIdSet.has(matchedRun.threadId)) {
+								desiredThreadId = matchedRun.threadId;
+							} else if (matchedRun.threadId) {
+								missingRequestedThreadId = matchedRun.threadId;
+							} else {
+								desiredThreadId = null;
+							}
 						} else {
 							const currentThreadHasRun = Boolean(
 								currentThreadId && state.threadMessages[currentThreadId]?.some(m => m.runId === runId),
@@ -12521,7 +12648,15 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							desiredThreadId = matchingThread ? matchingThread.id : null;
 						}
 					}
-					if (desiredThreadId !== undefined) {
+					if (missingRequestedThreadId) {
+						archivedThreadId = missingRequestedThreadId;
+						const knownArchived = knownThreads.find(th => th.id === missingRequestedThreadId);
+						archivedThreadTitle = knownArchived?.title ?? null;
+						resolvedThreadId = missingRequestedThreadId;
+						if (!archivedThreadTitle) {
+							archivedToLookup = { botId, threadId: missingRequestedThreadId, nonce };
+						}
+					} else if (desiredThreadId !== undefined) {
 						resolvedThreadId = desiredThreadId;
 						if (desiredThreadId !== currentThreadId) {
 							nextActiveThreadIdByBot = { ...state.activeThreadIdByBot, [botId]: desiredThreadId };
@@ -12545,7 +12680,8 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						runId,
 						messageId: messageId ?? null,
 						...(target.kind === "bot" ? { threadId: resolvedThreadId } : {}),
-						nonce: ++jumpToRunNonce,
+						...(archivedThreadId ? { archivedThreadId, archivedThreadTitle } : {}),
+						nonce,
 					},
 				};
 			});
@@ -12553,6 +12689,32 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				const { botId, threadId: tid } = threadToLoad;
 				void get()
 					.loadThreadMessages(botId, tid)
+					.catch(() => undefined);
+			}
+			if (archivedToLookup) {
+				const lookup: { botId: string; threadId: string; nonce: number } = archivedToLookup;
+				const gen = modeSwitchGeneration;
+				void get()
+					.listArchivedThreads(lookup.botId)
+					.then(archivedList => {
+						if (gen !== modeSwitchGeneration) return;
+						const matched = archivedList.find(th => th.id === lookup.threadId);
+						if (!matched) return;
+						set(state => {
+							if (
+								state.jumpToRunRequest?.nonce !== lookup.nonce ||
+								state.jumpToRunRequest.archivedThreadId !== lookup.threadId
+							) {
+								return {};
+							}
+							return {
+								jumpToRunRequest: {
+									...state.jumpToRunRequest,
+									archivedThreadTitle: matched.title ?? null,
+								},
+							};
+						});
+					})
 					.catch(() => undefined);
 			}
 		},
@@ -13232,23 +13394,24 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 		loadOlderMessages: async (botId, threadId) => {
 			const resolvedThreadId = threadId ?? null;
 			const loadingKey = resolvedThreadId ? `thread:${resolvedThreadId}` : `bot:${botId}`;
-			if (get().loadingOlderByTarget[loadingKey]) return;
+			if (get().loadingOlderByTarget[loadingKey]) return 0;
 			const existing = resolvedThreadId
 				? (get().threadMessages[resolvedThreadId] ?? [])
 				: (get().messages[botId] ?? []);
 			const persisted = existing.filter(m => !m.id.startsWith("optimistic:"));
-			if (persisted.length === 0) return;
+			if (persisted.length === 0) return 0;
 			let earliest = Number.POSITIVE_INFINITY;
 			for (const msg of persisted) {
 				if (msg.createdAt < earliest) earliest = msg.createdAt;
 			}
-			if (!Number.isFinite(earliest)) return;
+			if (!Number.isFinite(earliest)) return 0;
 			const gen = modeSwitchGeneration;
 			const botLoadGen = loadMessagesGenByBot.get(botId) ?? 0;
 			const expectedConnection = isRemoteTransport(get()) ? get().connection : null;
 			set(state => ({
 				loadingOlderByTarget: { ...state.loadingOlderByTarget, [loadingKey]: true },
 			}));
+			let loadedCount = 0;
 			try {
 				const bridge = getLocalBotsBridge();
 				const fetchOlderPage = async (beforeTs: number): Promise<BotMessage[]> => {
@@ -13278,7 +13441,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					(loadMessagesGenByBot.get(botId) ?? 0) !== botLoadGen ||
 					(expectedConnection !== null && get().connection !== expectedConnection);
 				let older = await fetchOlderPage(earliest);
-				if (isStale()) return;
+				if (isStale()) return 0;
 				const currentListNow = resolvedThreadId
 					? (get().threadMessages[resolvedThreadId] ?? [])
 					: (get().messages[botId] ?? []);
@@ -13293,7 +13456,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					}
 					if (Number.isFinite(pageMin) && pageMin < earliest) {
 						older = await fetchOlderPage(pageMin);
-						if (isStale()) return;
+						if (isStale()) return 0;
 						const refreshedList = resolvedThreadId
 							? (get().threadMessages[resolvedThreadId] ?? [])
 							: (get().messages[botId] ?? []);
@@ -13310,6 +13473,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						const current = state.threadMessages[resolvedThreadId] ?? [];
 						const seen = new Set(current.map(m => m.id));
 						const dedupedOlder = uniqueOlder.filter(m => !seen.has(m.id));
+						loadedCount = dedupedOlder.length;
 						return {
 							threadMessages: {
 								...state.threadMessages,
@@ -13324,6 +13488,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const current = state.messages[botId] ?? [];
 					const seen = new Set(current.map(m => m.id));
 					const dedupedOlder = uniqueOlder.filter(m => !seen.has(m.id));
+					loadedCount = dedupedOlder.length;
 					return {
 						messages: {
 							...state.messages,
@@ -13335,6 +13500,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						},
 					};
 				});
+				return loadedCount;
 			} finally {
 				set(state => {
 					if (!(loadingKey in state.loadingOlderByTarget)) return {};
@@ -14187,20 +14353,21 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 
 		loadOlderGroupMessages: async groupId => {
 			const loadingKey = `group:${groupId}`;
-			if (get().loadingOlderByTarget[loadingKey]) return;
+			if (get().loadingOlderByTarget[loadingKey]) return 0;
 			const existing = get().groupMessages[groupId] ?? [];
 			const persisted = existing.filter(m => !m.id.startsWith("optimistic:"));
-			if (persisted.length === 0) return;
+			if (persisted.length === 0) return 0;
 			let earliest = Number.POSITIVE_INFINITY;
 			for (const msg of persisted) {
 				if (msg.createdAt < earliest) earliest = msg.createdAt;
 			}
-			if (!Number.isFinite(earliest)) return;
+			if (!Number.isFinite(earliest)) return 0;
 			const gen = modeSwitchGeneration;
 			const groupLoadGen = loadGroupMessagesGenByGroup.get(groupId) ?? 0;
 			set(state => ({
 				loadingOlderByTarget: { ...state.loadingOlderByTarget, [loadingKey]: true },
 			}));
+			let loadedCount = 0;
 			try {
 				const bridge = getLocalBotsBridge();
 				const fetchOlderPage = async (beforeTs: number): Promise<BotGroupMessage[]> => {
@@ -14225,7 +14392,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				};
 				let older = await fetchOlderPage(earliest);
 				if (gen !== modeSwitchGeneration || (loadGroupMessagesGenByGroup.get(groupId) ?? 0) !== groupLoadGen)
-					return;
+					return 0;
 				const currentIds = new Set((get().groupMessages[groupId] ?? []).map(m => m.id));
 				let uniqueOlder = older.filter(m => !currentIds.has(m.id));
 				if (older.length >= GROUP_MESSAGE_PAGE_SIZE && uniqueOlder.length === 0) {
@@ -14236,7 +14403,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					if (Number.isFinite(pageMin) && pageMin < earliest) {
 						older = await fetchOlderPage(pageMin);
 						if (gen !== modeSwitchGeneration || (loadGroupMessagesGenByGroup.get(groupId) ?? 0) !== groupLoadGen)
-							return;
+							return 0;
 						const refreshedIds = new Set((get().groupMessages[groupId] ?? []).map(m => m.id));
 						uniqueOlder = older.filter(m => !refreshedIds.has(m.id));
 					}
@@ -14245,6 +14412,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					const current = state.groupMessages[groupId] ?? [];
 					const seen = new Set(current.map(m => m.id));
 					const dedupedOlder = uniqueOlder.filter(m => !seen.has(m.id));
+					loadedCount = dedupedOlder.length;
 					return {
 						groupMessages: {
 							...state.groupMessages,
@@ -14256,6 +14424,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 						},
 					};
 				});
+				return loadedCount;
 			} finally {
 				set(state => {
 					if (!(loadingKey in state.loadingOlderByTarget)) return {};
@@ -15910,9 +16079,10 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 			}
 			const removedProviders = uniqueNonEmptyStrings(options?.removedProviders);
 			const removedCredentialProviders = uniqueNonEmptyStrings(options?.removedCredentialProviders);
+			const hasExplicitRemovals = removedProviders.length > 0 || removedCredentialProviders.length > 0;
 			let state = get();
-			if (removedProviders.length > 0 || removedCredentialProviders.length > 0) {
-				let savedHosts = state.savedRemoteHosts;
+			let savedHosts = state.savedRemoteHosts;
+			if (hasExplicitRemovals) {
 				if (savedHosts.length === 0) {
 					const listSavedHosts = typeof window !== "undefined" ? window.omp?.botHost?.listSavedHosts : undefined;
 					if (typeof listSavedHosts === "function") {
@@ -15944,7 +16114,12 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					});
 				}
 			}
+			let activeAttemptedBaseUrl: string | null = null;
+			let activeAttemptedHostId: string | null = null;
 			if (isRemoteTransport(state) && state.connection && state.connectionState === "connected") {
+				const activeNormUrl = normalizeHostUrl(state.connection.baseUrl);
+				activeAttemptedBaseUrl = activeNormUrl;
+				activeAttemptedHostId = findMatchingSavedRemoteHost(savedHosts, activeNormUrl)?.id ?? null;
 				if (tryAcquireModelSyncLeaderLease(state.connection.baseUrl)) {
 					await get()
 						.syncModelCatalogToRemote({
@@ -15952,7 +16127,86 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 							removedCredentialProviders,
 							silent: true,
 						})
-						.catch(() => undefined);
+						.catch(() => null);
+				}
+			}
+			// UX-A03: best-effort background removal push to other saved Remote Hosts with stored credentials.
+			if (hasExplicitRemovals && savedHosts.length > 0) {
+				const otherHosts = savedHosts.filter(host => {
+					if (activeAttemptedHostId && host.id === activeAttemptedHostId) return false;
+					const norm = host.baseUrl ? normalizeHostUrl(host.baseUrl) : "";
+					return Boolean(norm) && norm !== activeAttemptedBaseUrl;
+				});
+				if (otherHosts.length > 0) {
+					const exportedSeed =
+						typeof bridge?.exportModelAuthSeed === "function"
+							? await bridge.exportModelAuthSeed().catch(() => null)
+							: null;
+					const selectSavedHost = typeof window !== "undefined" ? window.omp?.botHost?.selectSavedHost : undefined;
+					await Promise.allSettled(
+						otherHosts.map(async host => {
+							const hostKey = `remote:${host.id}`;
+							let token = backgroundHostTokens.get(hostKey) ?? "";
+							let hostBaseUrl = normalizeHostUrl(
+								get().hostRostersByKey[hostKey]?.resolvedBaseUrl ?? host.baseUrl,
+							);
+							if (!token && typeof selectSavedHost === "function") {
+								const selected = await selectSavedHost(host.id, { commit: false }).catch(() => null);
+								if (selected?.token) {
+									token = selected.token;
+									if (selected.baseUrl) hostBaseUrl = normalizeHostUrl(selected.baseUrl);
+								}
+							}
+							if (!token || !hostBaseUrl) return;
+							if (activeAttemptedBaseUrl && hostBaseUrl === activeAttemptedBaseUrl) return;
+							if (!tryAcquireModelSyncLeaderLease(hostBaseUrl)) return;
+							const pendingResolved = readPendingModelRemovals(hostBaseUrl);
+							const origNormUrl = host.baseUrl ? normalizeHostUrl(host.baseUrl) : "";
+							const pendingOrig =
+								origNormUrl && origNormUrl !== hostBaseUrl
+									? readPendingModelRemovals(origNormUrl)
+									: { providers: [], credentialProviders: [] };
+							const hostRemovedProviders = uniqueNonEmptyStrings([
+								...pendingResolved.providers,
+								...pendingOrig.providers,
+								...removedProviders,
+							]);
+							const hostRemovedCreds = uniqueNonEmptyStrings([
+								...pendingResolved.credentialProviders,
+								...pendingOrig.credentialProviders,
+								...removedCredentialProviders,
+							]);
+							if (hostRemovedProviders.length === 0 && hostRemovedCreds.length === 0) return;
+							const res = await apiRequest<BotModelCatalogSyncResult>(
+								{ baseUrl: hostBaseUrl, token },
+								"/api/agent-seed/sync",
+								{
+									method: "POST",
+									timeoutMs: 4_500,
+									alternateBaseUrls: getSavedHostCandidateUrls(host, hostBaseUrl),
+									body: JSON.stringify({
+										agentSeedTarGzBase64: exportedSeed?.base64 ?? "",
+										preferSeed: true,
+										...(hostRemovedProviders.length > 0 ? { removedProviders: hostRemovedProviders } : {}),
+										...(hostRemovedCreds.length > 0 ? { removedCredentialProviders: hostRemovedCreds } : {}),
+										refreshModels: true,
+									}),
+								},
+							);
+							if (res && res.ok !== false) {
+								subtractPendingModelRemovals(hostBaseUrl, {
+									providers: hostRemovedProviders,
+									credentialProviders: hostRemovedCreds,
+								});
+								if (origNormUrl && origNormUrl !== hostBaseUrl) {
+									subtractPendingModelRemovals(origNormUrl, {
+										providers: hostRemovedProviders,
+										credentialProviders: hostRemovedCreds,
+									});
+								}
+							}
+						}),
+					);
 				}
 			}
 		},
@@ -19270,7 +19524,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 				if (typeof bridge.updateExecutiveSettings !== "function") {
 					throw new Error(translate("bots.error.generic"));
 				}
-				raw = await bridge.updateExecutiveSettings(patch as Partial<BotExecutiveSettings>);
+				raw = await bridge.updateExecutiveSettings(patch);
 			} else {
 				const connection = get().connection;
 				if (!connection) throw new Error(translate("bots.error.notConnected"));
@@ -19279,9 +19533,7 @@ export const useBotHostStore = create<BotHostState>((set, get) => {
 					body: JSON.stringify(patch),
 				});
 				if (patch.activitySources && typeof bridge?.updateExecutiveSettings === "function") {
-					void bridge
-						.updateExecutiveSettings({ activitySources: patch.activitySources } as Partial<BotExecutiveSettings>)
-						.catch(() => undefined);
+					void bridge.updateExecutiveSettings({ activitySources: patch.activitySources }).catch(() => undefined);
 				}
 			}
 			const updated = unwrapObjectPayload<BotExecutiveSettings>(raw, ["settings", "executiveSettings"]);

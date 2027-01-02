@@ -20,6 +20,7 @@ import {
 	safeStorage,
 	shell,
 } from "electron";
+import { parseDocument } from "yaml";
 import { BOT_IPC_CONTRACT, type BotIpcCommandKey, type BotIpcHandlerSignature } from "../shared/bot-ipc-contract";
 import type {
 	BotAgentWait,
@@ -83,7 +84,10 @@ import type {
 	IpcHostToolResultPayload,
 	IpcHostToolUpdatePayload,
 	IpcHostUriResultPayload,
+	IpcNotifyModelsChangedPayload,
 	IpcNotifyPayload,
+	IpcOfflineSessionMessage,
+	IpcOfflineSessionReadResult,
 	IpcOpenPathResult,
 	IpcPluginInspectPayload,
 	IpcPrefsGetPayload,
@@ -101,6 +105,8 @@ import type {
 	IpcSetActiveTabPayload,
 	IpcSetTabOrderPayload,
 	IpcSetTabViewPayload,
+	IpcSidebarPrefsBlob,
+	IpcSidebarPrefsPatch,
 	IpcSidecarRestartPayload,
 	IpcSpawnTabPayload,
 	IpcStatsFetchPayload,
@@ -443,6 +449,381 @@ async function isWithinRealRoot(root: string, target: string): Promise<boolean> 
 
 interface PrefsSchema {
 	[key: string]: unknown;
+}
+
+const MAX_SIDEBAR_RECENT_WORKSPACES = 100;
+const MAX_OFFLINE_SESSION_READ_BYTES = 4 * 1024 * 1024;
+const MAX_OFFLINE_SESSION_MESSAGES = 500;
+
+function normalizeSidebarTag(raw: string): string {
+	return raw.trim().toLowerCase().replace(/\s+/g, "-").slice(0, 24);
+}
+
+function normalizeSidebarPrefsBlob(raw: unknown): IpcSidebarPrefsBlob {
+	const rec = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+	const uniqueStrings = (value: unknown): string[] =>
+		Array.isArray(value)
+			? [...new Set(value.filter((item): item is string => typeof item === "string" && item.length > 0))]
+			: [];
+
+	const groupAliases: Record<string, string> = {};
+	if (rec.groupAliases && typeof rec.groupAliases === "object" && !Array.isArray(rec.groupAliases)) {
+		for (const [k, v] of Object.entries(rec.groupAliases as Record<string, unknown>)) {
+			if (k && typeof v === "string" && v.trim()) groupAliases[k] = v.trim();
+		}
+	}
+
+	const sessionTags: Record<string, string[]> = {};
+	if (rec.sessionTags && typeof rec.sessionTags === "object" && !Array.isArray(rec.sessionTags)) {
+		for (const [k, v] of Object.entries(rec.sessionTags as Record<string, unknown>)) {
+			if (!k || !Array.isArray(v)) continue;
+			const clean = [
+				...new Set(
+					v
+						.filter((t): t is string => typeof t === "string")
+						.map(normalizeSidebarTag)
+						.filter(Boolean),
+				),
+			];
+			if (clean.length > 0) sessionTags[k] = clean;
+		}
+	}
+
+	const workspaceLastUsed: Record<string, number> = {};
+	if (rec.workspaceLastUsed && typeof rec.workspaceLastUsed === "object" && !Array.isArray(rec.workspaceLastUsed)) {
+		for (const [k, v] of Object.entries(rec.workspaceLastUsed as Record<string, unknown>)) {
+			if (k && typeof v === "number" && Number.isFinite(v) && v > 0) {
+				workspaceLastUsed[k] = v;
+			}
+		}
+	}
+
+	return {
+		registeredWorkspaces: uniqueStrings(rec.registeredWorkspaces),
+		pinnedGroups: uniqueStrings(rec.pinnedGroups),
+		pinnedSessions: uniqueStrings(rec.pinnedSessions),
+		pinnedNavIds: Array.isArray(rec.pinnedNavIds) ? uniqueStrings(rec.pinnedNavIds) : null,
+		archivedSessions: uniqueStrings(rec.archivedSessions),
+		groupAliases,
+		sessionTags,
+		workspaceLastUsed,
+		workspaceSort: rec.workspaceSort === "name" ? "name" : "recent",
+	};
+}
+
+function applySidebarPrefsPatch(current: IpcSidebarPrefsBlob, patch: IpcSidebarPrefsPatch): IpcSidebarPrefsBlob {
+	switch (patch.op) {
+		case "addWorkspace": {
+			const cwd = typeof patch.cwd === "string" ? patch.cwd : "";
+			if (!cwd || current.registeredWorkspaces.includes(cwd)) return current;
+			return { ...current, registeredWorkspaces: [...current.registeredWorkspaces, cwd] };
+		}
+		case "removeWorkspace": {
+			const cwd = typeof patch.cwd === "string" ? patch.cwd : "";
+			if (!cwd) return current;
+			const groupAliases = { ...current.groupAliases };
+			delete groupAliases[cwd];
+			return {
+				...current,
+				registeredWorkspaces: current.registeredWorkspaces.filter(item => item !== cwd),
+				pinnedGroups: current.pinnedGroups.filter(item => item !== cwd),
+				groupAliases,
+			};
+		}
+		case "toggleGroupPin": {
+			const cwd = typeof patch.cwd === "string" ? patch.cwd : "";
+			if (!cwd) return current;
+			return {
+				...current,
+				pinnedGroups: current.pinnedGroups.includes(cwd)
+					? current.pinnedGroups.filter(item => item !== cwd)
+					: [...current.pinnedGroups, cwd],
+			};
+		}
+		case "toggleSessionPin": {
+			const sessionPath = typeof patch.path === "string" ? patch.path : "";
+			if (!sessionPath) return current;
+			return {
+				...current,
+				pinnedSessions: current.pinnedSessions.includes(sessionPath)
+					? current.pinnedSessions.filter(item => item !== sessionPath)
+					: [...current.pinnedSessions, sessionPath],
+			};
+		}
+		case "toggleSessionTag": {
+			const sessionPath = typeof patch.path === "string" ? patch.path : "";
+			const tag = typeof patch.tag === "string" ? normalizeSidebarTag(patch.tag) : "";
+			if (!sessionPath || !tag) return current;
+			const existing = current.sessionTags[sessionPath] ?? [];
+			const nextTags = existing.includes(tag) ? existing.filter(t => t !== tag) : [...existing, tag];
+			const sessionTags = { ...current.sessionTags };
+			if (nextTags.length > 0) sessionTags[sessionPath] = nextTags;
+			else delete sessionTags[sessionPath];
+			return { ...current, sessionTags };
+		}
+		case "setSessionTags": {
+			const sessionPath = typeof patch.path === "string" ? patch.path : "";
+			if (!sessionPath || !Array.isArray(patch.tags)) return current;
+			const clean = [
+				...new Set(
+					patch.tags
+						.filter((t): t is string => typeof t === "string")
+						.map(normalizeSidebarTag)
+						.filter(Boolean),
+				),
+			];
+			const sessionTags = { ...current.sessionTags };
+			if (clean.length > 0) sessionTags[sessionPath] = clean;
+			else delete sessionTags[sessionPath];
+			return { ...current, sessionTags };
+		}
+		case "setSessionsArchived": {
+			if (!Array.isArray(patch.paths)) return current;
+			const changed = new Set(patch.paths.filter((p): p is string => typeof p === "string" && p.length > 0));
+			if (changed.size === 0) return current;
+			const rest = current.archivedSessions.filter(item => !changed.has(item));
+			return { ...current, archivedSessions: patch.archived ? [...rest, ...changed] : rest };
+		}
+		case "forgetSessions": {
+			if (!Array.isArray(patch.paths)) return current;
+			const gone = new Set(patch.paths.filter((p): p is string => typeof p === "string" && p.length > 0));
+			if (gone.size === 0) return current;
+			const sessionTags = { ...current.sessionTags };
+			for (const p of gone) delete sessionTags[p];
+			return {
+				...current,
+				pinnedSessions: current.pinnedSessions.filter(item => !gone.has(item)),
+				archivedSessions: current.archivedSessions.filter(item => !gone.has(item)),
+				sessionTags,
+			};
+		}
+		case "inheritSessions": {
+			if (!patch.heirs || typeof patch.heirs !== "object" || Array.isArray(patch.heirs)) return current;
+			const heirs = new Map<string, string>();
+			for (const [oldPath, newPath] of Object.entries(patch.heirs)) {
+				if (oldPath && typeof newPath === "string" && newPath) heirs.set(oldPath, newPath);
+			}
+			if (heirs.size === 0) return current;
+			const remap = (list: readonly string[]) => [...new Set(list.map(item => heirs.get(item) ?? item))];
+			const sessionTags = { ...current.sessionTags };
+			for (const [oldPath, newPath] of heirs.entries()) {
+				const moved = sessionTags[oldPath];
+				if (!moved) continue;
+				sessionTags[newPath] = [...new Set([...(sessionTags[newPath] ?? []), ...moved])];
+				delete sessionTags[oldPath];
+			}
+			return {
+				...current,
+				pinnedSessions: remap(current.pinnedSessions),
+				archivedSessions: remap(current.archivedSessions),
+				sessionTags,
+			};
+		}
+		case "setGroupAlias": {
+			const cwd = typeof patch.cwd === "string" ? patch.cwd : "";
+			if (!cwd) return current;
+			const groupAliases = { ...current.groupAliases };
+			if (typeof patch.alias === "string" && patch.alias.trim()) groupAliases[cwd] = patch.alias.trim();
+			else delete groupAliases[cwd];
+			return { ...current, groupAliases };
+		}
+		case "setWorkspaceSort":
+			return { ...current, workspaceSort: patch.sort === "name" ? "name" : "recent" };
+		case "setPinnedNavIds":
+			return {
+				...current,
+				pinnedNavIds: Array.isArray(patch.ids)
+					? [...new Set(patch.ids.filter((id): id is string => typeof id === "string" && id.length > 0))]
+					: null,
+			};
+		case "touchWorkspace": {
+			const cwd = typeof patch.cwd === "string" ? patch.cwd : "";
+			if (!cwd) return current;
+			let latest = 0;
+			for (const v of Object.values(current.workspaceLastUsed)) latest = Math.max(latest, v);
+			const requested =
+				typeof patch.timestamp === "number" && Number.isFinite(patch.timestamp) && patch.timestamp > 0
+					? patch.timestamp
+					: Date.now();
+			const ts = Math.max(requested, latest + 1);
+			const entries = Object.entries({ ...current.workspaceLastUsed, [cwd]: ts })
+				.sort((a, b) => b[1] - a[1])
+				.slice(0, MAX_SIDEBAR_RECENT_WORKSPACES);
+			return { ...current, workspaceLastUsed: Object.fromEntries(entries) };
+		}
+		default:
+			throw new Error("Invalid sidebar preference patch operation");
+	}
+}
+
+function extractModelsYamlProviderIds(rawYaml: string): Set<string> {
+	const ids = new Set<string>();
+	if (!rawYaml.trim()) return ids;
+	try {
+		const doc = parseDocument(rawYaml);
+		if (doc.errors.length > 0) return ids;
+		const js = doc.toJS();
+		if (js && typeof js === "object" && !Array.isArray(js)) {
+			const providers = (js as Record<string, unknown>).providers;
+			if (providers && typeof providers === "object" && !Array.isArray(providers)) {
+				for (const key of Object.keys(providers)) {
+					if (key.trim()) ids.add(key.trim());
+				}
+			}
+		}
+	} catch {
+		// ignore malformed YAML during watcher diff
+	}
+	return ids;
+}
+
+function extractOfflineMessageText(content: unknown): string {
+	if (typeof content === "string") return content.trim();
+	if (!Array.isArray(content)) return "";
+	const parts: string[] = [];
+	for (const block of content) {
+		if (!block || typeof block !== "object") continue;
+		const rec = block as Record<string, unknown>;
+		if (rec.type === "text" && typeof rec.text === "string" && rec.text.trim()) {
+			parts.push(rec.text.trim());
+		} else if (rec.type === "toolCall" && typeof rec.name === "string") {
+			parts.push(`[Tool: ${rec.name}]`);
+		}
+	}
+	return parts.join("\n\n").trim();
+}
+
+async function readOfflineSessionFile(sessionsDir: string, sessionPath: string): Promise<IpcOfflineSessionReadResult> {
+	if (typeof sessionPath !== "string" || !sessionPath.endsWith(".jsonl")) {
+		return { ok: false, sessionPath: String(sessionPath ?? ""), messages: [], error: "Invalid session path" };
+	}
+	const allowed = await isWithinRealRoot(sessionsDir, sessionPath);
+	if (!allowed) {
+		return { ok: false, sessionPath, messages: [], error: "Session path escapes sessions directory" };
+	}
+	try {
+		const st = await fsp.stat(sessionPath);
+		if (!st.isFile()) {
+			return { ok: false, sessionPath, messages: [], error: "Session path is not a file" };
+		}
+		const truncated = st.size > MAX_OFFLINE_SESSION_READ_BYTES;
+		const readBytes = Math.min(st.size, MAX_OFFLINE_SESSION_READ_BYTES);
+		const fh = await fsp.open(sessionPath, "r");
+		let raw = "";
+		try {
+			const buf = Buffer.alloc(readBytes);
+			await fh.read(buf, 0, readBytes, 0);
+			raw = buf.toString("utf8");
+		} finally {
+			await fh.close();
+		}
+
+		let sessionId: string | undefined;
+		let title: string | null = null;
+		let cwd: string | undefined;
+		const messages: IpcOfflineSessionMessage[] = [];
+		const lines = raw.split(/\r?\n/);
+
+		for (let i = 0; i < lines.length; i++) {
+			const trimmed = lines[i]?.trim();
+			if (trimmed?.charCodeAt(0) !== 123) continue;
+			let entry: Record<string, unknown>;
+			try {
+				entry = JSON.parse(trimmed) as Record<string, unknown>;
+			} catch {
+				continue;
+			}
+			const type = entry.type;
+			if (type === "session") {
+				if (typeof entry.id === "string" && entry.id) sessionId = entry.id;
+				if (typeof entry.cwd === "string" && entry.cwd) cwd = entry.cwd;
+				if (typeof entry.title === "string" && entry.title.trim()) title = entry.title.trim();
+				continue;
+			}
+			if ((type === "title_change" || type === "title") && typeof entry.title === "string" && entry.title.trim()) {
+				title = entry.title.trim();
+				continue;
+			}
+			if (type === "message") {
+				const msg =
+					entry.message && typeof entry.message === "object" ? (entry.message as Record<string, unknown>) : null;
+				if (!msg) continue;
+				const role = msg.role === "user" || msg.role === "assistant" ? msg.role : null;
+				if (!role) continue;
+				const text = extractOfflineMessageText(msg.content);
+				if (!text) continue;
+				const tsRaw = entry.timestamp ?? msg.timestamp;
+				const ts =
+					typeof tsRaw === "number" && Number.isFinite(tsRaw)
+						? tsRaw
+						: typeof tsRaw === "string" && Number.isFinite(Date.parse(tsRaw))
+							? Date.parse(tsRaw)
+							: undefined;
+				messages.push({
+					id: typeof entry.id === "string" && entry.id ? entry.id : `line-${i}`,
+					role,
+					text,
+					...(ts !== undefined ? { timestamp: ts } : {}),
+				});
+			} else if (type === "branch_summary" && typeof entry.summary === "string" && entry.summary.trim()) {
+				messages.push({
+					id: typeof entry.id === "string" && entry.id ? entry.id : `line-${i}`,
+					role: "system",
+					text: entry.summary.trim(),
+				});
+			}
+		}
+
+		const clipped = messages.length > MAX_OFFLINE_SESSION_MESSAGES;
+		return {
+			ok: true,
+			sessionPath,
+			...(sessionId ? { sessionId } : {}),
+			title,
+			...(cwd ? { cwd } : {}),
+			messages: clipped ? messages.slice(-MAX_OFFLINE_SESSION_MESSAGES) : messages,
+			...(truncated || clipped ? { truncated: true } : {}),
+		};
+	} catch (err) {
+		return {
+			ok: false,
+			sessionPath,
+			messages: [],
+			error: err instanceof Error ? err.message : String(err),
+		};
+	}
+}
+
+async function appendOfflineSessionRename(sessionsDir: string, sessionPath: string, name: string): Promise<void> {
+	const allowed = await isWithinRealRoot(sessionsDir, sessionPath);
+	if (!allowed) {
+		throw new Error("Session path escapes sessions directory");
+	}
+	const st = await fsp.stat(sessionPath);
+	if (!st.isFile()) {
+		throw new Error("Session not found");
+	}
+	const entry = {
+		type: "title_change",
+		id: randomUUID().slice(0, 8),
+		parentId: null,
+		timestamp: new Date().toISOString(),
+		title: name,
+		source: "user",
+		trigger: "external-rename",
+	};
+	let prefix = "";
+	if (st.size > 0) {
+		const fh = await fsp.open(sessionPath, "r");
+		try {
+			const lastByte = Buffer.alloc(1);
+			await fh.read(lastByte, 0, 1, st.size - 1);
+			if (lastByte[0] !== 0x0a) prefix = "\n";
+		} finally {
+			await fh.close();
+		}
+	}
+	await fsp.appendFile(sessionPath, `${prefix}${JSON.stringify(entry)}\n`, "utf8");
 }
 
 // ============================================================================
@@ -801,22 +1182,42 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 	let modelsWatchDebounce: NodeJS.Timeout | null = null;
 	let authWatchDebounce: NodeJS.Timeout | null = null;
 	let lastWatchedModelsContent: string | null = null;
+	let lastWatchedModelsProviders = new Set<string>();
 	let lastWatchedAuthDigest: string | null | undefined;
-	const readWatchedModelsContent = (): string | null => {
-		const file = modelsPath();
-		if (!existsSync(file)) return null;
-		try {
-			return `${file}\0${readFileSync(file, "utf8")}`;
-		} catch {
-			return null;
+	/** Cache of provider.id → provider.storeCredentialsAs learned from get_providers RPC responses (UX-A03). */
+	const providerCredentialTargets = new Map<string, string>();
+	const readWatchedModelsState = (): { content: string | null; providers: Set<string> } => {
+		const dir = path.dirname(modelsPath());
+		const ymlFile = path.join(dir, "models.yml");
+		const yamlFile = path.join(dir, "models.yaml");
+		const parts: string[] = [];
+		const providers = new Set<string>();
+		for (const candidate of [ymlFile, yamlFile]) {
+			if (!existsSync(candidate)) continue;
+			try {
+				const raw = readFileSync(candidate, "utf8");
+				parts.push(`${candidate}\0${raw}`);
+				for (const id of extractModelsYamlProviderIds(raw)) providers.add(id);
+			} catch {
+				// ignore transient read failure
+			}
 		}
+		return {
+			content: parts.length > 0 ? parts.join("\0\0") : null,
+			providers,
+		};
+	};
+	const syncWatchedModelsState = (): void => {
+		const next = readWatchedModelsState();
+		lastWatchedModelsContent = next.content;
+		lastWatchedModelsProviders = next.providers;
 	};
 	const ensureModelsFileWatcher = (): void => {
 		if (modelsConfigWatcher) return;
 		const file = modelsPath();
 		const dir = path.dirname(file);
 		if (!existsSync(dir)) return;
-		lastWatchedModelsContent = readWatchedModelsContent();
+		syncWatchedModelsState();
 		lastWatchedAuthDigest = readAuthCredentialsDigest(dir);
 		try {
 			modelsConfigWatcher = watch(dir, { persistent: false }, (_eventType, filename) => {
@@ -828,10 +1229,16 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 					if (modelsWatchDebounce) clearTimeout(modelsWatchDebounce);
 					modelsWatchDebounce = setTimeout(() => {
 						modelsWatchDebounce = null;
-						const nextContent = readWatchedModelsContent();
-						if (nextContent === lastWatchedModelsContent) return;
-						lastWatchedModelsContent = nextContent;
-						notifyModelsConfigChanged({ reason: "models-config" });
+						const nextState = readWatchedModelsState();
+						if (nextState.content === lastWatchedModelsContent) return;
+						const removedProviders = [...lastWatchedModelsProviders].filter(id => !nextState.providers.has(id));
+						lastWatchedModelsContent = nextState.content;
+						lastWatchedModelsProviders = nextState.providers;
+						if (removedProviders.length > 0) {
+							notifyModelsConfigChanged({ reason: "provider-deleted", removedProviders });
+						} else {
+							notifyModelsConfigChanged({ reason: "models-config" });
+						}
 					}, 900);
 					modelsWatchDebounce.unref?.();
 				}
@@ -2828,6 +3235,23 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			ensureModelsFileWatcher();
 			if (response.success) {
 				const cmdType = cmd.type as string;
+				if (cmdType === "get_providers" && response.data && typeof response.data === "object") {
+					const providers = (response.data as { providers?: unknown }).providers;
+					if (Array.isArray(providers)) {
+						for (const entry of providers) {
+							if (!entry || typeof entry !== "object") continue;
+							const rec = entry as { id?: unknown; storeCredentialsAs?: unknown };
+							if (
+								typeof rec.id === "string" &&
+								rec.id.trim() &&
+								typeof rec.storeCredentialsAs === "string" &&
+								rec.storeCredentialsAs.trim()
+							) {
+								providerCredentialTargets.set(rec.id.trim(), rec.storeCredentialsAs.trim());
+							}
+						}
+					}
+				}
 				if (
 					cmdType === "login" ||
 					cmdType === "set_api_key" ||
@@ -2835,25 +3259,38 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 					cmdType === "delete_api_key"
 				) {
 					syncWatchedAuthDigest();
-					const rawProvider =
-						"providerId" in cmd && typeof (cmd as { providerId?: unknown }).providerId === "string"
-							? (cmd as { providerId: string }).providerId.trim()
-							: "provider" in cmd && typeof (cmd as { provider?: unknown }).provider === "string"
-								? (cmd as { provider: string }).provider.trim()
-								: "";
-					const isClearingApiKey =
-						cmdType === "set_api_key" &&
-						"apiKey" in cmd &&
-						typeof (cmd as { apiKey?: unknown }).apiKey === "string" &&
-						!(cmd as { apiKey: string }).apiKey.trim();
-					const removedProvider =
-						(cmdType === "logout" || cmdType === "delete_api_key" || isClearingApiKey) && rawProvider
-							? rawProvider
-							: undefined;
-					notifyModelsConfigChanged({
-						reason: "credentials",
-						...(removedProvider ? { removedCredentialProviders: [removedProvider] } : {}),
-					});
+					if (payload.suppressBroadcast !== true) {
+						const rawProvider =
+							"providerId" in cmd && typeof (cmd as { providerId?: unknown }).providerId === "string"
+								? (cmd as { providerId: string }).providerId.trim()
+								: "provider" in cmd && typeof (cmd as { provider?: unknown }).provider === "string"
+									? (cmd as { provider: string }).provider.trim()
+									: "";
+						const isClearingApiKey =
+							cmdType === "set_api_key" &&
+							"apiKey" in cmd &&
+							typeof (cmd as { apiKey?: unknown }).apiKey === "string" &&
+							!(cmd as { apiKey: string }).apiKey.trim();
+						const isRemoval = cmdType === "logout" || cmdType === "delete_api_key" || isClearingApiKey;
+						const removedSet = new Set<string>();
+						if (isRemoval) {
+							if (rawProvider) removedSet.add(rawProvider);
+							const mappedTarget = rawProvider ? providerCredentialTargets.get(rawProvider) : undefined;
+							if (mappedTarget) removedSet.add(mappedTarget);
+							if (typeof payload.credentialTarget === "string" && payload.credentialTarget.trim()) {
+								removedSet.add(payload.credentialTarget.trim());
+							}
+							if (Array.isArray(payload.removedCredentialProviders)) {
+								for (const p of payload.removedCredentialProviders) {
+									if (typeof p === "string" && p.trim()) removedSet.add(p.trim());
+								}
+							}
+						}
+						notifyModelsConfigChanged({
+							reason: "credentials",
+							...(removedSet.size > 0 ? { removedCredentialProviders: [...removedSet] } : {}),
+						});
+					}
 				}
 			}
 			// F-OWN registration points carried by this passthrough: a successful
@@ -3074,10 +3511,25 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		let response = liveOwner ? await sidecarPool.commandForIdleSession(payload.sessionPath, command) : null;
 		if (!liveOwner) {
 			const caller = sidecarFor(deps, event);
-			if (caller?.status === "ready" && caller.rpcClient) response = await caller.rpcClient.command(command);
+			const readySidecar =
+				caller?.status === "ready" && caller.rpcClient ? caller : (sidecarPool.anyReadySidecar?.() ?? null);
+			if (readySidecar?.rpcClient) {
+				response = await readySidecar.rpcClient.command(command);
+			} else {
+				// UX-B02: When no live sidecar is ready anywhere (e.g. active tab's workspace
+				// directory was deleted), safely append Core's canonical `title_change` entry
+				// directly on disk so renaming unrelated past sessions never fails.
+				await appendOfflineSessionRename(sessionIndex.sessionsDir, payload.sessionPath, name);
+				sessionIndex.onChange?.();
+				return;
+			}
 		}
 		if (!response) throw new Error(liveOwner ? "Session is currently running" : "Sidecar not connected");
 		if (!response.success) throw new Error(response.error);
+	});
+
+	ipcMain.handle(IPC_COMMANDS.SESSIONS_READ_OFFLINE, async (_event, payload: { sessionPath?: string }) => {
+		return readOfflineSessionFile(sessionIndex.sessionsDir, payload?.sessionPath ?? "");
 	});
 
 	// Open a session (or a fresh project window) in a NEW parallel window with
@@ -3846,6 +4298,14 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		return prefsStore.store;
 	});
 
+	const broadcastSidebarPrefs = (blob: IpcSidebarPrefsBlob, excludeSender?: Electron.WebContents): void => {
+		for (const window of BrowserWindow.getAllWindows()) {
+			if (window.webContents !== excludeSender && !window.isDestroyed() && !window.webContents.isDestroyed()) {
+				window.webContents.send(IPC_EVENTS.SIDEBAR_PREFS_CHANGED, blob);
+			}
+		}
+	};
+
 	ipcMain.handle(IPC_COMMANDS.PREFS_SET, (event, payload: IpcPrefsSetPayload) => {
 		if (typeof payload?.key !== "string" || payload.key.length === 0) {
 			throw new Error("Invalid preference key");
@@ -3859,6 +4319,9 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			const liveLocalBots: Wave2LocalBotRuntime | null =
 				deps.getLocalBots?.() ?? resolvedLocalBots ?? deps.localBots ?? null;
 			void liveLocalBots?.recycleSidecarsOnProxyChange?.().catch(() => undefined);
+		}
+		if (payload.key === "sidebar") {
+			broadcastSidebarPrefs(normalizeSidebarPrefsBlob(payload.value), event.sender);
 		}
 		if (payload.key === "language" && isLanguage(payload.value)) {
 			deps.getLocalBots?.()?.syncLanguage(payload.value);
@@ -3882,6 +4345,17 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 				}
 			}
 		}
+	});
+
+	ipcMain.handle(IPC_COMMANDS.PREFS_PATCH_SIDEBAR, (event, patch: IpcSidebarPrefsPatch) => {
+		if (!patch || typeof patch !== "object" || typeof (patch as { op?: unknown }).op !== "string") {
+			throw new Error("Invalid sidebar preference patch");
+		}
+		const current = normalizeSidebarPrefsBlob(prefsStore.get("sidebar"));
+		const next = applySidebarPrefsPatch(current, patch);
+		prefsStore.set("sidebar", next);
+		broadcastSidebarPrefs(next, event.sender);
+		return next;
 	});
 
 	ipcMain.handle(IPC_COMMANDS.PREFS_WINDOW_TOGGLE_STATUS, () => windowToggleStatus());
@@ -4013,7 +4487,12 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 			sidecarPool.refreshSpare();
 		}
 		if (result.importedCounts.credentials > 0) {
+			syncWatchedModelsState();
+			syncWatchedAuthDigest();
 			notifyModelsConfigChanged({ reason: "credentials" });
+		}
+		if (result.appliedSidebarPortable || result.appliedWorkspaces) {
+			broadcastSidebarPrefs(normalizeSidebarPrefsBlob(prefsStore.get("sidebar")));
 		}
 		let menuRebuilt = false;
 		if (isLanguage(result.appliedGuiPrefs.language)) {
@@ -4111,7 +4590,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 
 	ipcMain.handle(IPC_COMMANDS.MODELS_PROVIDER_UPSERT, async (_event, input: CustomProviderInput) => {
 		const res = await upsertModelsProvider(input);
-		lastWatchedModelsContent = readWatchedModelsContent();
+		syncWatchedModelsState();
 		ensureModelsFileWatcher();
 		notifyModelsConfigChanged({ reason: "models-config" });
 		return res;
@@ -4119,7 +4598,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 
 	ipcMain.handle(IPC_COMMANDS.MODELS_PROVIDER_DELETE, async (_event, id: string) => {
 		const res = await deleteModelsProvider(id);
-		lastWatchedModelsContent = readWatchedModelsContent();
+		syncWatchedModelsState();
 		ensureModelsFileWatcher();
 		notifyModelsConfigChanged({ reason: "provider-deleted", removedProviders: id?.trim() ? [id.trim()] : undefined });
 		return res;
@@ -4131,7 +4610,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 
 	ipcMain.handle(IPC_COMMANDS.MODELS_IMAGE_BUDGET_SET, async (_event, value: number | "off" | null) => {
 		const res = await setFallbackImageCountBudget(value);
-		lastWatchedModelsContent = readWatchedModelsContent();
+		syncWatchedModelsState();
 		ensureModelsFileWatcher();
 		notifyModelsConfigChanged({ reason: "models-config" });
 		return res;
@@ -4146,7 +4625,7 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 		if (!existsSync(file)) {
 			await fsp.mkdir(path.dirname(file), { recursive: true });
 			await fsp.writeFile(file, "# Custom model providers.\nproviders: {}\n", "utf8");
-			lastWatchedModelsContent = readWatchedModelsContent();
+			syncWatchedModelsState();
 		}
 		ensureModelsFileWatcher();
 		const editor = readConfigEditor(prefsStore.get(CONFIG_EDITOR_PREF));
@@ -4156,6 +4635,31 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 				: (await shell.openPath(file)) === "";
 		if (!opened) shell.showItemInFolder(file);
 		return { path: file, opened };
+	});
+
+	ipcMain.handle(IPC_COMMANDS.MODELS_NOTIFY_CREDENTIALS_CHANGED, (_event, payload?: IpcNotifyModelsChangedPayload) => {
+		syncWatchedAuthDigest();
+		syncWatchedModelsState();
+		const reason =
+			payload?.reason === "models-config" ||
+			payload?.reason === "provider-deleted" ||
+			payload?.reason === "credentials"
+				? payload.reason
+				: "credentials";
+		const cleanStrings = (raw: unknown): string[] | undefined => {
+			if (!Array.isArray(raw)) return undefined;
+			const items = [
+				...new Set(raw.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map(v => v.trim())),
+			];
+			return items.length > 0 ? items : undefined;
+		};
+		const removedProviders = cleanStrings(payload?.removedProviders);
+		const removedCredentialProviders = cleanStrings(payload?.removedCredentialProviders);
+		notifyModelsConfigChanged({
+			reason,
+			...(removedProviders ? { removedProviders } : {}),
+			...(removedCredentialProviders ? { removedCredentialProviders } : {}),
+		});
 	});
 
 	// Workspace filesystem — node:fs against the calling window's cwd; works
@@ -4494,7 +4998,11 @@ export function registerIpcHandlers(deps: IpcDeps): void {
 
 	ipcMain.handle(IPC_COMMANDS.SIDECAR_STATUS_GET, event => {
 		const sidecar = sidecarFor(deps, event);
-		return { status: sidecar?.status ?? "starting", cwd: cwdFor(deps, event) ?? "" };
+		return {
+			status: sidecar?.status ?? "starting",
+			cwd: cwdFor(deps, event) ?? "",
+			...(sidecar?.errorCode ? { errorCode: sidecar.errorCode } : {}),
+		};
 	});
 
 	ipcMain.handle(IPC_COMMANDS.SIDECAR_PROXY_WARNINGS, () => deps.proxyWarnings());

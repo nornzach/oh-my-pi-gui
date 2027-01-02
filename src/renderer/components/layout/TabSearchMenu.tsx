@@ -12,6 +12,7 @@ import { useT } from "../../lib/i18n";
 import { isImeKeyEvent } from "../../lib/ime";
 import { onEscape } from "../../lib/keymap";
 import type { SplitAxis } from "../../stores/tabs";
+import { isTopmostFloatingLayer, registerFloatingLayer } from "../common/dialog-layer";
 
 export interface TabSearchEntry {
 	/** The tab a pick selects. */
@@ -71,13 +72,26 @@ export function TabSearchMenu({
 	onCloseRef.current = onClose;
 	useEffect(() => {
 		const restore = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+		const unregister = registerFloatingLayer(menuRef.current, trigger ?? null, () => onCloseRef.current());
 		const onDown = (event: PointerEvent) => {
 			const target = event.target as globalThis.Node | null;
 			if (!menuRef.current?.contains(target) && !trigger?.contains(target)) onCloseRef.current();
 		};
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.defaultPrevented || isImeKeyEvent(event) || event.key !== "Escape") return;
+			if (!isTopmostFloatingLayer(menuRef.current)) return;
+			event.preventDefault();
+			event.stopImmediatePropagation();
+			event.stopPropagation();
+			restoreFocusOnUnmountRef.current = true;
+			onCloseRef.current();
+		};
 		document.addEventListener("pointerdown", onDown);
+		document.addEventListener("keydown", onKeyDown, true);
 		return () => {
+			unregister();
 			document.removeEventListener("pointerdown", onDown);
+			document.removeEventListener("keydown", onKeyDown, true);
 			if (restoreFocusOnUnmountRef.current && restore?.isConnected) restore.focus();
 		};
 	}, [trigger]);
@@ -106,11 +120,14 @@ export function TabSearchMenu({
 			aria-label={title ?? t("tabs.allTabs")}
 			style={{ left: pos.left, top: pos.top }}
 			onKeyDown={event => {
-				if (isImeKeyEvent(event)) return;
+				if (event.defaultPrevented || isImeKeyEvent(event)) return;
 				// Escape closes the list, and the list owns it: unclaimed, App
 				// would abort the focused session's run.
-				if (onEscape(event, closeWithRestore)) {
-					event.stopPropagation();
+				if (event.key === "Escape") {
+					if (!isTopmostFloatingLayer(menuRef.current)) return;
+					if (onEscape(event, closeWithRestore)) {
+						event.stopPropagation();
+					}
 					return;
 				}
 				if (event.key === "Tab") {

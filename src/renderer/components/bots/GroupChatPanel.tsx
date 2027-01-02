@@ -70,7 +70,7 @@ import { useTabRpc } from "../../lib/tab-rpc";
 import { useBotHostStore } from "../../stores/bot-host";
 import { useInputHistoryStore } from "../../stores/input-history";
 import { useTabsStore } from "../../stores/tabs";
-import { useToastStore } from "../../stores/toast";
+import { toast, useToastStore } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { ConversationNavigator } from "../chat/ConversationNavigator";
 import { StreamingMarkdown } from "../chat/StreamingText";
@@ -633,10 +633,11 @@ interface GroupMessageRowProps {
 	msgSteps: BotToolStep[];
 	retryPrompt: BotGroupMessage | null;
 	sending: boolean;
+	archived?: boolean;
 	onQuote: (quoteMarkdown: string, mentionName?: string) => void;
 	onEdit: (text: string) => void;
 	onRetryBotMessage: (prompt: BotGroupMessage, botName?: string) => void;
-	onViewCardAction: (messageId: string, value: string, options?: { dismissed?: boolean }) => Promise<void>;
+	onViewCardAction: (messageId: string, value: string, options?: { dismissed?: boolean }) => Promise<void | boolean>;
 	onInspectTeammate?: (botId: string) => void;
 }
 
@@ -653,6 +654,7 @@ const GroupMessageRow = memo(function GroupMessageRow({
 	msgSteps,
 	retryPrompt,
 	sending,
+	archived = false,
 	onQuote,
 	onEdit,
 	onRetryBotMessage,
@@ -724,9 +726,9 @@ const GroupMessageRow = memo(function GroupMessageRow({
 					<BotMessageActionBar
 						content={msg.content}
 						align="end"
-						disabled={sending}
-						onQuote={handleUserQuote}
-						onEdit={handleEdit}
+						disabled={sending || archived}
+						onQuote={archived ? undefined : handleUserQuote}
+						onEdit={archived ? undefined : handleEdit}
 					/>
 					{!showTimeGap && (
 						<GroupRelativeTime ts={msg.createdAt} className="text-omp-xxs tabular-nums text-(--omp-dim)" />
@@ -774,19 +776,24 @@ const GroupMessageRow = memo(function GroupMessageRow({
 					</div>
 				)}
 				{msg.viewCard && (
-					<BotViewCardRenderer
-						key={msg.viewCard.id}
-						card={msg.viewCard}
-						botId={attachmentBotId}
-						hideConnectorOAuthBar
-						onAction={handleCardAction}
-					/>
+					<div
+						className={archived ? "pointer-events-none opacity-65" : undefined}
+						aria-disabled={archived || undefined}
+					>
+						<BotViewCardRenderer
+							key={msg.viewCard.id}
+							card={msg.viewCard}
+							botId={attachmentBotId}
+							hideConnectorOAuthBar
+							onAction={handleCardAction}
+						/>
+					</div>
 				)}
 				<BotMessageActionBar
 					content={msg.content}
-					disabled={sending}
-					onQuote={handleBotQuote}
-					onRetry={retryPrompt ? handleRetry : undefined}
+					disabled={sending || archived}
+					onQuote={archived ? undefined : handleBotQuote}
+					onRetry={!archived && retryPrompt ? handleRetry : undefined}
 				/>
 			</div>
 		);
@@ -861,19 +868,24 @@ const GroupMessageRow = memo(function GroupMessageRow({
 					</div>
 				)}
 				{msg.viewCard && (
-					<BotViewCardRenderer
-						key={msg.viewCard.id}
-						card={msg.viewCard}
-						botId={attachmentBotId}
-						hideConnectorOAuthBar
-						onAction={handleCardAction}
-					/>
+					<div
+						className={archived ? "pointer-events-none opacity-65" : undefined}
+						aria-disabled={archived || undefined}
+					>
+						<BotViewCardRenderer
+							key={msg.viewCard.id}
+							card={msg.viewCard}
+							botId={attachmentBotId}
+							hideConnectorOAuthBar
+							onAction={handleCardAction}
+						/>
+					</div>
 				)}
 				<BotMessageActionBar
 					content={msg.content}
-					disabled={sending}
-					onQuote={handleBotQuote}
-					onRetry={retryPrompt ? handleRetry : undefined}
+					disabled={sending || archived}
+					onQuote={archived ? undefined : handleBotQuote}
+					onRetry={!archived && retryPrompt ? handleRetry : undefined}
 				/>
 			</div>
 		</div>
@@ -1114,10 +1126,11 @@ const GroupComposerInput = memo(function GroupComposerInput({
 	};
 
 	const handleSend = useCallback(() => {
+		if (group.archived) return;
 		const liveDraft = flushDraft();
 		setMentionState(null);
 		return onSendGroupContent(liveDraft, undefined, { fromComposer: true }).catch(() => undefined);
-	}, [flushDraft, onSendGroupContent]);
+	}, [flushDraft, group.archived, onSendGroupContent]);
 
 	const { dictation, canDictate } = useBotDictation({
 		rpc,
@@ -1315,16 +1328,18 @@ const GroupComposerInput = memo(function GroupComposerInput({
 					/>
 					<button
 						type="button"
+						disabled={group.archived}
 						aria-label={t("bots.attachFiles")}
 						title={t("bots.attachFiles")}
 						onClick={() => fileInputRef.current?.click()}
-						className="omp-bot-row omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full text-(--omp-muted) hover:text-(--omp-text)"
+						className="omp-bot-row omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full text-(--omp-muted) hover:text-(--omp-text) disabled:cursor-not-allowed disabled:opacity-40"
 					>
 						<Paperclip size={16} />
 					</button>
 					{primaryGroupBotId && (
 						<button
 							type="button"
+							disabled={group.archived}
 							data-bot-connector-trigger=""
 							aria-label={t("bots.connectors.popoverTitle")}
 							aria-expanded={connectorsOpen}
@@ -1340,7 +1355,7 @@ const GroupComposerInput = memo(function GroupComposerInput({
 								});
 							}}
 							className={cx(
-								"omp-bot-row omp-pressable relative flex size-9 shrink-0 items-center justify-center rounded-full",
+								"omp-bot-row omp-pressable relative flex size-9 shrink-0 items-center justify-center rounded-full disabled:cursor-not-allowed disabled:opacity-40",
 								connectorsOpen
 									? "omp-bot-row-active text-(--omp-accent)"
 									: "text-(--omp-muted) hover:text-(--omp-text)",
@@ -1356,8 +1371,17 @@ const GroupComposerInput = memo(function GroupComposerInput({
 						ref={textareaRef}
 						rows={1}
 						value={draft}
-						placeholder={t("bots.groupMessagePlaceholder", { name: group.name })}
-						aria-label={t("bots.groupMessagePlaceholder", { name: group.name })}
+						disabled={group.archived}
+						placeholder={
+							group.archived
+								? t("bots.group.archivedComposerHint")
+								: t("bots.groupMessagePlaceholder", { name: group.name })
+						}
+						aria-label={
+							group.archived
+								? t("bots.group.archivedComposerHint")
+								: t("bots.groupMessagePlaceholder", { name: group.name })
+						}
 						aria-expanded={
 							(slashOpen && slashItems.length > 0) || mentionCandidates.length > 0 ? true : undefined
 						}
@@ -1492,11 +1516,12 @@ const GroupComposerInput = memo(function GroupComposerInput({
 					{canDictate && (
 						<button
 							type="button"
+							disabled={group.archived}
 							aria-label={t("voice.dictation.region")}
 							title={t("voice.dictation.region")}
 							aria-pressed={dictation.view !== null}
 							onClick={dictation.toggle}
-							className={`omp-bot-row omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full ${
+							className={`omp-bot-row omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full disabled:cursor-not-allowed disabled:opacity-40 ${
 								dictation.view !== null
 									? "bg-(--omp-error-dim) text-(--omp-error)"
 									: "text-(--omp-muted) hover:text-(--omp-text)"
@@ -1533,10 +1558,10 @@ const GroupComposerInput = memo(function GroupComposerInput({
 							<button
 								type="button"
 								aria-label={t("bots.send")}
-								disabled={!hasDraftOrFiles || sending}
+								disabled={group.archived || !hasDraftOrFiles || sending}
 								onClick={() => void handleSend()}
 								className={`omp-pressable flex size-9 shrink-0 items-center justify-center rounded-full transition-[background-color,color,filter,transform] duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--omp-accent) ${
-									hasDraftOrFiles && !sending
+									!group.archived && hasDraftOrFiles && !sending
 										? "bg-(--omp-accent) text-(--omp-bg-primary) shadow-(--omp-shadow-sm) hover:brightness-110"
 										: "cursor-not-allowed bg-(--omp-selected-bg) text-(--omp-dim)"
 								}`}
@@ -1546,6 +1571,14 @@ const GroupComposerInput = memo(function GroupComposerInput({
 						</>
 					)}
 				</div>
+				{group.archived && (
+					<div
+						data-group-archived-composer-hint=""
+						className="border-t border-(--omp-border-muted)/55 px-3 py-1.5 text-omp-xxs text-(--omp-muted)"
+					>
+						{t("bots.group.archivedComposerHint")}
+					</div>
+				)}
 				<div className="flex flex-wrap items-center justify-between gap-1 border-t border-(--omp-border-muted)/55 px-2.5 py-1.5 text-omp-xxs">
 					<button
 						type="button"
@@ -1799,7 +1832,11 @@ export function GroupChatPanel({
 	const [pendingJumpTarget, setPendingJumpTarget] = useState<{
 		runId: string | null;
 		messageId: string | null;
+		tick?: number;
 	} | null>(null);
+	const jumpPagesLoadedRef = useRef(0);
+	const jumpAutoPagingRef = useRef(false);
+	const jumpPageReqRef = useRef(0);
 	const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
 	const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
 
@@ -3041,7 +3078,10 @@ export function GroupChatPanel({
 				if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
 				scrollRafRef.current = 0;
 			}
-			setPendingJumpTarget({ runId: targetRunId, messageId: targetMessageId });
+			jumpPagesLoadedRef.current = 0;
+			jumpAutoPagingRef.current = false;
+			jumpPageReqRef.current += 1;
+			setPendingJumpTarget({ runId: targetRunId, messageId: targetMessageId, tick: 0 });
 			setHighlightedRunId(targetMessageId ? null : targetRunId);
 			setHighlightedMessageId(targetMessageId);
 		}
@@ -3050,6 +3090,7 @@ export function GroupChatPanel({
 
 	useEffect(() => {
 		if (!workspaceActive || !pendingJumpTarget) return;
+		const MAX_JUMP_AUTO_PAGES = 10;
 		const findJumpEl = (): HTMLElement | null => {
 			const root = scrollContainerRef.current;
 			if (!root || visibleGroupMsgs.length === 0) return null;
@@ -3077,16 +3118,67 @@ export function GroupChatPanel({
 		const el = findJumpEl();
 		if (el) {
 			scrollToEl(el);
+			jumpPagesLoadedRef.current = 0;
 			setPendingJumpTarget(null);
-		} else if (groupMessagesLoaded) {
-			const timer = setTimeout(() => {
-				const retryEl = findJumpEl();
-				if (retryEl) scrollToEl(retryEl);
-				setPendingJumpTarget(null);
-			}, 60);
-			return () => clearTimeout(timer);
+			return;
 		}
-	}, [workspaceActive, pendingJumpTarget, groupMessagesLoaded, visibleGroupMsgs.length, unreadDividerMessageId]);
+		if (!groupMessagesLoaded) return;
+		if (hasMoreGroupMessages && jumpPagesLoadedRef.current < MAX_JUMP_AUTO_PAGES) {
+			if (jumpAutoPagingRef.current) return;
+			const reqToken = ++jumpPageReqRef.current;
+			const reqGroupId = group.id;
+			const targetSnapshot = pendingJumpTarget;
+			jumpAutoPagingRef.current = true;
+			jumpPagesLoadedRef.current += 1;
+			void (async () => {
+				try {
+					const loaded = await loadOlderGroupMessages(reqGroupId);
+					if (!mountedRef.current || reqToken !== jumpPageReqRef.current) return;
+					const stillHasMore = Boolean(useBotHostStore.getState().hasMoreGroupMessages[reqGroupId]);
+					if (loaded === 0 || !stillHasMore) {
+						jumpPagesLoadedRef.current = MAX_JUMP_AUTO_PAGES;
+					}
+				} catch {
+					if (reqToken === jumpPageReqRef.current) {
+						jumpPagesLoadedRef.current = MAX_JUMP_AUTO_PAGES;
+					}
+				} finally {
+					if (reqToken === jumpPageReqRef.current) {
+						jumpAutoPagingRef.current = false;
+						if (mountedRef.current) {
+							setPendingJumpTarget(prev =>
+								prev && prev.runId === targetSnapshot.runId && prev.messageId === targetSnapshot.messageId
+									? { ...prev, tick: (prev.tick ?? 0) + 1 }
+									: prev,
+							);
+						}
+					}
+				}
+			})();
+			return;
+		}
+		const timer = setTimeout(() => {
+			const retryEl = findJumpEl();
+			if (retryEl) {
+				scrollToEl(retryEl);
+			} else {
+				toast({ variant: "info", message: t("bots.jump.messageNotFound") });
+			}
+			jumpPagesLoadedRef.current = 0;
+			setPendingJumpTarget(null);
+		}, 60);
+		return () => clearTimeout(timer);
+	}, [
+		workspaceActive,
+		pendingJumpTarget,
+		groupMessagesLoaded,
+		visibleGroupMsgs.length,
+		unreadDividerMessageId,
+		hasMoreGroupMessages,
+		group.id,
+		loadOlderGroupMessages,
+		t,
+	]);
 
 	useEffect(() => {
 		if (!workspaceActive || (!highlightedRunId && !highlightedMessageId)) return;
@@ -3200,15 +3292,17 @@ export function GroupChatPanel({
 
 	const handlePaste = useCallback(
 		(event: ClipboardEvent<HTMLTextAreaElement>) => {
+			if (group.archived) return;
 			const files = extractClipboardFiles(event.clipboardData);
 			if (files.length === 0) return;
 			event.preventDefault();
 			void attachFiles(files);
 		},
-		[attachFiles],
+		[attachFiles, group.archived],
 	);
 
 	const handleDragEnter = (event: DragEvent<HTMLElement>) => {
+		if (group.archived) return;
 		if (!event.dataTransfer?.types?.includes("Files")) return;
 		event.preventDefault();
 		dragDepthRef.current += 1;
@@ -3216,12 +3310,14 @@ export function GroupChatPanel({
 	};
 
 	const handleDragOver = (event: DragEvent<HTMLElement>) => {
+		if (group.archived) return;
 		if (!event.dataTransfer?.types?.includes("Files")) return;
 		event.preventDefault();
 		event.dataTransfer.dropEffect = "copy";
 	};
 
 	const handleDragLeave = (event: DragEvent<HTMLElement>) => {
+		if (group.archived) return;
 		if (!event.dataTransfer?.types?.includes("Files")) return;
 		event.preventDefault();
 		dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
@@ -3229,6 +3325,7 @@ export function GroupChatPanel({
 	};
 
 	const handleDrop = (event: DragEvent<HTMLElement>) => {
+		if (group.archived) return;
 		if (!event.dataTransfer?.files || event.dataTransfer.files.length === 0) return;
 		event.preventDefault();
 		dragDepthRef.current = 0;
@@ -3357,6 +3454,7 @@ export function GroupChatPanel({
 
 	const handleConfirmClearHistory = useCallback(async () => {
 		if (clearingHistoryRef.current) return;
+		if (activeSession && (activeSession.status === "running" || activeSession.status === "paused")) return;
 		clearingHistoryRef.current = true;
 		setClearingHistory(true);
 		setActionError(null);
@@ -3383,13 +3481,14 @@ export function GroupChatPanel({
 			clearingHistoryRef.current = false;
 			if (mountedRef.current) setClearingHistory(false);
 		}
-	}, [clearGroupMessages, group.id, group.name, t]);
+	}, [activeSession, clearGroupMessages, group.id, group.name, t]);
 
 	const sendGroupContent = useCallback(
 		async (text: string, attachmentsToSend?: BotAttachment[], options?: { fromComposer?: boolean }) => {
+			if (group.archived) return;
 			const fromComposer = options?.fromComposer ?? attachmentsToSend === undefined;
 			if (fromComposer && composerSendingRef.current) return;
-			const trimmed = text.trim();
+			let trimmed = text.trim();
 			const startState = useBotHostStore.getState();
 			const startHostMode = startState.hostMode;
 			const startHostUrl = startState.connection?.baseUrl ?? null;
@@ -3448,6 +3547,12 @@ export function GroupChatPanel({
 					window.dispatchEvent(new CustomEvent("omp:bots-export", { detail: { format } }));
 					return;
 				}
+				if (/^\/compact(?:\s+|$)/i.test(trimmed)) {
+					const customInstructions = trimmed.replace(/^\/compact\s*/i, "").trim() || undefined;
+					trimmed = customInstructions
+						? `${t("bots.slash.compactPrompt")}\n${customInstructions}`
+						: t("bots.slash.compactPrompt");
+				}
 			}
 			if (fromComposer) composerSendingRef.current = true;
 			sendingCountRef.current += 1;
@@ -3498,6 +3603,7 @@ export function GroupChatPanel({
 		[
 			clearTargetDraft,
 			clearUnreadDivider,
+			group.archived,
 			group.id,
 			handleStopGroupRuns,
 			onOpenDrawer,
@@ -3507,6 +3613,7 @@ export function GroupChatPanel({
 			sendGroupMessage,
 			setDraft,
 			setTargetDraft,
+			t,
 			targetKey,
 		],
 	);
@@ -3580,6 +3687,7 @@ export function GroupChatPanel({
 
 	const handleViewCardAction = useCallback(
 		async (messageId: string, value: string, options?: { dismissed?: boolean }) => {
+			if (group.archived) return false;
 			const state = useBotHostStore.getState();
 			const isDisconnected =
 				state.hostMode !== "local" && (!state.connection || state.connectionState !== "connected");
@@ -3612,7 +3720,7 @@ export function GroupChatPanel({
 				throw new Error("View card answer failed.");
 			}
 		},
-		[answerViewCard, botById, group.id, ownerBotId, sendGroupContent, t],
+		[answerViewCard, botById, group.archived, group.id, ownerBotId, sendGroupContent, t],
 	);
 
 	const handleCancelMemberRun = useCallback(
@@ -3809,19 +3917,31 @@ export function GroupChatPanel({
 									<span>{t("bots.groupSession.startButton")}</span>
 								</button>
 							)}
-							{messages.length > 0 && (
-								<button
-									type="button"
-									data-group-clear-history=""
-									title={t("bots.group.clearHistory")}
-									aria-label={t("bots.group.clearHistory")}
-									onClick={() => setConfirmClearHistoryOpen(true)}
-									className="omp-bot-surface-subtle inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-omp-xxs text-(--omp-muted) transition-colors hover:border-(--omp-error)/40 hover:text-(--omp-error)"
-								>
-									<Trash2 size={11} className="shrink-0" />
-									<span className="hidden sm:inline">{t("bots.group.clearHistory")}</span>
-								</button>
-							)}
+							{messages.length > 0 &&
+								(() => {
+									const clearHistoryBlocked = Boolean(
+										activeSession &&
+											(activeSession.status === "running" || activeSession.status === "paused"),
+									);
+									return (
+										<button
+											type="button"
+											data-group-clear-history=""
+											disabled={clearHistoryBlocked}
+											title={
+												clearHistoryBlocked
+													? t("bots.group.clearHistoryBusyHint")
+													: t("bots.group.clearHistory")
+											}
+											aria-label={t("bots.group.clearHistory")}
+											onClick={() => setConfirmClearHistoryOpen(true)}
+											className="omp-bot-surface-subtle inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-omp-xxs text-(--omp-muted) transition-colors hover:border-(--omp-error)/40 hover:text-(--omp-error) disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:border-(--omp-border-muted) disabled:hover:text-(--omp-muted)"
+										>
+											<Trash2 size={11} className="shrink-0" />
+											<span className="hidden sm:inline">{t("bots.group.clearHistory")}</span>
+										</button>
+									);
+								})()}
 							{ownerBot && (
 								<div ref={ownerMenuRef} className="relative shrink-0">
 									{canReassignOwner ? (
@@ -4519,6 +4639,7 @@ export function GroupChatPanel({
 												msgSteps={visibleMsgSteps}
 												retryPrompt={promptByGroupMsgId.get(msg.id) ?? null}
 												sending={sending}
+												archived={Boolean(group.archived)}
 												onQuote={handleQuoteInsert}
 												onEdit={handleEditResend}
 												onRetryBotMessage={handleRetryBotMessage}

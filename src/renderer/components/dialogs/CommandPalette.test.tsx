@@ -15,6 +15,8 @@ import { I18nProvider, translate } from "../../lib/i18n";
 import { useSessionStore } from "../../stores/session";
 import { useTabsStore } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
+import { TabSearchMenu } from "../layout/TabSearchMenu";
+import { TokenMeterPopover } from "../layout/TokenMeterPopover";
 import { CommandPalette } from "./CommandPalette";
 
 const { document, window, Event, CustomEvent, HTMLElement, Node } = parseHTML("<html><body></body></html>");
@@ -115,7 +117,9 @@ async function mount(): Promise<void> {
 }
 
 function rows(): TestElement[] {
-	return container.querySelectorAll("button").filter(row => row.getAttribute("data-palette-index") !== null);
+	return (document.body as unknown as TestElement)
+		.querySelectorAll("button")
+		.filter(row => row.getAttribute("data-palette-index") !== null);
 }
 
 function rowByLabel(label: string): TestElement {
@@ -231,18 +235,18 @@ describe("sidecar command fetch failure", () => {
 		seedTab("agent");
 		await mount();
 
-		const alert = container.querySelector('[role="alert"]');
+		const alert = (document.body as unknown as TestElement).querySelector('[role="alert"]');
 		expect(alert?.textContent).toBe(translate("palette.commandsFailed"));
 		expect(alert?.getAttribute("title")).toBe("The agent is still starting. Try again in a moment.");
 
-		const retry = container
+		const retry = (document.body as unknown as TestElement)
 			.querySelectorAll("button")
 			.find(button => button.textContent?.trim() === translate("common.retry"));
 		if (!retry) throw new Error("retry button not found");
 		await click(retry);
 
 		expect(rpc.getAvailableCommands).toHaveBeenCalledTimes(2);
-		expect(container.querySelector('[role="alert"]')).toBeNull();
+		expect((document.body as unknown as TestElement).querySelector('[role="alert"]')).toBeNull();
 	});
 });
 
@@ -251,7 +255,9 @@ describe("clickable esc chip", () => {
 		seedTab("agent");
 		await mount();
 
-		const escClose = container.querySelector(`button[aria-label="${translate("common.close")}"]`);
+		const escClose = (document.body as unknown as TestElement).querySelector(
+			`button[aria-label="${translate("common.close")}"]`,
+		);
 		expect(escClose?.textContent).toBe("esc");
 		if (!escClose) throw new Error("esc close button not found");
 		await click(escClose);
@@ -266,7 +272,7 @@ describe("keyboard navigation edge cases", () => {
 		const allRows = rows();
 		const hasUnavailable = allRows.some(row => row.getAttribute("data-command-kind") === "unavailable");
 		expect(hasUnavailable).toBe(true);
-		const input = container.querySelector("input")!;
+		const input = (document.body as unknown as TestElement).querySelector("input")!;
 		for (let i = 0; i < allRows.length; i++) {
 			const idx = selectedIndex();
 			expect(idx).toBeGreaterThan(-1);
@@ -279,7 +285,8 @@ describe("keyboard navigation edge cases", () => {
 		seedTab("agent");
 		await mount();
 		await click(rowByLabel(translate("cmd.security")));
-		const input = container.querySelector("input") as unknown as HTMLInputElement & TestElement;
+		const input = (document.body as unknown as TestElement).querySelector("input") as unknown as HTMLInputElement &
+			TestElement;
 		const record = input as unknown as Record<string, unknown>;
 		const propsKey = Object.getOwnPropertyNames(record).find(key => key.startsWith("__reactProps$"));
 		const props = propsKey ? (record[propsKey] as { onChange?: (event: object) => void }) : undefined;
@@ -351,7 +358,8 @@ describe("keyboard navigation edge cases", () => {
 		expect(lastHelloIcon.getAttribute("class") ?? "").toContain("opacity-0");
 
 		// Narrow the query to `/hello` so it becomes the active row; SVG count stays identical and flips to opacity-100.
-		const input = container.querySelector("input") as unknown as HTMLInputElement & TestElement;
+		const input = (document.body as unknown as TestElement).querySelector("input") as unknown as HTMLInputElement &
+			TestElement;
 		const record = input as unknown as Record<string, unknown>;
 		const propsKey = Object.getOwnPropertyNames(record).find(key => key.startsWith("__reactProps$"));
 		const props = propsKey ? (record[propsKey] as { onChange?: (event: object) => void }) : undefined;
@@ -364,5 +372,64 @@ describe("keyboard navigation edge cases", () => {
 		const activeSvgs = activeRow.querySelectorAll("svg");
 		expect(activeSvgs.length).toBe(helloSvgs.length);
 		expect(activeSvgs[activeSvgs.length - 1]?.getAttribute("class") ?? "").toContain("opacity-100");
+	});
+
+	it("portals to document.body and never deadlocks Escape when TabSearchMenu or TokenMeterPopover is open (UX-B03)", async () => {
+		seedTab("agent");
+		const onTabMenuClose = vi.fn();
+		const onMeterClose = vi.fn();
+		container = document.createElement("div") as unknown as TestElement;
+		document.body.appendChild(container as unknown as Node);
+		root = createRoot(container as unknown as Element);
+
+		// Open TabSearchMenu and TokenMeterPopover first (both portal [role="dialog"] to document.body).
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<TabSearchMenu
+						x={20}
+						y={40}
+						entries={[{ tabId: "t-agent", labels: ["Alpha"], detail: "repo", current: true }]}
+						onPick={() => {}}
+						onClose={onTabMenuClose}
+					/>
+					<TokenMeterPopover
+						anchor={{ x: 8, y: 40 }}
+						isStreaming={false}
+						messages={[]}
+						onClose={onMeterClose}
+						stats={null}
+					/>
+					<CommandPalette />
+				</I18nProvider>,
+			);
+		});
+		await flush();
+
+		// Open CommandPalette above the floating popovers.
+		await act(async () => {
+			useUiStore.setState({ commandPaletteOpen: true });
+		});
+		await flush();
+
+		// CommandPalette renders as a body portal (not inside `#root` container) and auto-dismisses floating popovers.
+		expect(container.querySelector(".omp-dialog-overlay")).toBeNull();
+		expect((document.body as unknown as TestElement).querySelector(".omp-dialog-overlay")).not.toBeNull();
+		expect(onTabMenuClose).toHaveBeenCalledTimes(1);
+		expect(onMeterClose).toHaveBeenCalledTimes(1);
+
+		// Even if the floating popovers remain mounted (stub onClose), Escape closes CommandPalette cleanly without deadlocking!
+		const esc = new Event("keydown", { bubbles: true, cancelable: true });
+		Object.defineProperty(esc, "key", { value: "Escape", configurable: true });
+		await dispatch(document.body as unknown as TestElement, esc);
+		expect(useUiStore.getState().commandPaletteOpen).toBe(false);
+		expect(onTabMenuClose).toHaveBeenCalledTimes(1);
+		expect(onMeterClose).toHaveBeenCalledTimes(1);
+
+		// Once CommandPalette is gone, the next Escape closes the topmost floating popover (TokenMeterPopover).
+		const esc2 = new Event("keydown", { bubbles: true, cancelable: true });
+		Object.defineProperty(esc2, "key", { value: "Escape", configurable: true });
+		await dispatch(document.body as unknown as TestElement, esc2);
+		expect(onMeterClose).toHaveBeenCalledTimes(2);
 	});
 });

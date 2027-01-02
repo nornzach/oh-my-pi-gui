@@ -686,6 +686,7 @@ describe("Wave 4 Ops UI Deliverables", () => {
 			setControlValue(document.querySelector<HTMLSelectElement>("[data-channel-domain]"), "lark");
 			setControlValue(document.querySelector<HTMLInputElement>("[data-channel-app-id]"), "cli_abc123");
 			setControlValue(document.querySelector<HTMLInputElement>("[data-channel-app-secret]"), "sec_xyz789");
+			setControlValue(document.querySelector<HTMLInputElement>("[data-channel-allowed-channels]"), "oc_room1");
 		});
 		await act(async () => {
 			submitForm(document.querySelector<HTMLFormElement>("[data-executive-add-channel-form]"));
@@ -701,6 +702,7 @@ describe("Wave 4 Ops UI Deliverables", () => {
 			domain: "lark",
 			appId: "cli_abc123",
 			appSecret: "sec_xyz789",
+			allowedChannelIds: ["oc_room1"],
 		});
 
 		// Re-open Add Channel -> test Discord Gateway WS with custom intents

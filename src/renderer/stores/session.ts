@@ -1,5 +1,6 @@
 import type { VirtualItem } from "@tanstack/react-virtual";
 import { createStore } from "zustand/vanilla";
+import type { SidecarErrorCode } from "../../shared/ipc-types";
 import type { DroppedProxy } from "../../shared/proxy";
 import type {
 	ActiveModelPreset,
@@ -80,6 +81,8 @@ export interface SessionStore {
 	manualMaintenance: ManualMaintenance | null;
 	cacheWarming: (CacheWarmingContext & { outcome?: "hit" | "miss" | "error" | "aborted"; cost?: number }) | null;
 	status: SidecarStatus;
+	/** Structured error code when sidecar fails to start (e.g. "missing_workspace"; UX-B02). */
+	errorCode: SidecarErrorCode | null;
 	contextUsage: ContextUsage | null;
 	/** Authoritative auto-compaction & speculation positions; null when off or unknown. */
 	compactionBoundaries: CompactionBoundaries | null;
@@ -140,7 +143,7 @@ export interface SessionStore {
 	availableCommandsLoaded: boolean;
 	setAvailableCommands: (commands: AvailableCommand[]) => void;
 	setFromState: (state: RpcSessionState) => void;
-	setStatus: (status: SidecarStatus, cwd: string) => void;
+	setStatus: (status: SidecarStatus, cwd: string, errorCode?: SidecarErrorCode | null) => void;
 	reset: () => void;
 }
 
@@ -165,6 +168,7 @@ const initialState = {
 	manualMaintenance: null,
 	cacheWarming: null,
 	status: "starting" as SidecarStatus,
+	errorCode: null as SidecarErrorCode | null,
 	contextUsage: null,
 	compactionBoundaries: null as CompactionBoundaries | null,
 	modelPresets: null as ModelPresetsState | null,
@@ -304,14 +308,15 @@ export const createSessionStore = () => {
 							: {}),
 				};
 			}),
-		setStatus: (status, cwd) =>
-			set({
+		setStatus: (status, cwd, errorCode) =>
+			set(current => ({
 				status,
 				cwd,
+				errorCode: errorCode !== undefined ? errorCode : status === "error" ? current.errorCode : null,
 				...(status === "error" || status === "exited" || status === "restarting"
 					? { isStreaming: false, awaitingModelSince: null, isCompacting: false, compactionInfo: null }
 					: {}),
-			}),
+			})),
 		reset: () => {
 			liveEventVersion = 0;
 			set(initialState);

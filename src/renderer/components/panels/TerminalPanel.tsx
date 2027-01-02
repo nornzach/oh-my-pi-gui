@@ -57,6 +57,9 @@ import { PanelEmpty } from "./workspace-ui";
 
 /** Tabs that already got their first shell, so closing every terminal does not spawn another. */
 const autoOpenedTabs = new Set<string>();
+/** Remember the shell executable used to spawn each terminal so Restart re-spawns the same shell. */
+const shellPathsByTerminal = new Map<string, string>();
+const terminalShellKey = (tabId: string, terminalId: string) => `${tabId}\u0000${terminalId}`;
 
 function isWindowsPath(filePath: string): boolean {
 	return /^[a-zA-Z]:[\\/]/.test(filePath);
@@ -407,11 +410,13 @@ export function TerminalPanel() {
 		return [];
 	}, []);
 
-	// Clear stale errors and transient menus when switching tabs.
-	// biome-ignore lint/correctness/useExhaustiveDependencies: error belongs to the tab that failed to open a shell.
+	// Clear stale errors, transient menus, and pending switch modals when switching tabs (UX-B09).
+	// biome-ignore lint/correctness/useExhaustiveDependencies: state belongs to the tab that opened it.
 	useEffect(() => {
 		setError(null);
 		setChipMenu(null);
+		setShellMenu(null);
+		setPendingSwitch(null);
 	}, [tabId]);
 
 	const startShell = useCallback(
@@ -425,7 +430,10 @@ export function TerminalPanel() {
 			try {
 				savedDefault = explicitShell === undefined ? await ensureDefaultTerminalShellLoaded() : null;
 				const requestedShell = explicitShell ?? savedDefault ?? undefined;
-				await openTerminal(originTabId, requestedShell ? { shell: requestedShell } : undefined);
+				const openedId = await openTerminal(originTabId, requestedShell ? { shell: requestedShell } : undefined);
+				if (openedId && requestedShell) {
+					shellPathsByTerminal.set(terminalShellKey(originTabId, openedId), requestedShell);
+				}
 			} catch (err) {
 				// If a previously saved default shell was uninstalled, fall back cleanly to the system shell.
 				if (explicitShell === undefined && savedDefault && /not found|not executable/i.test(describeError(err))) {
@@ -489,7 +497,11 @@ export function TerminalPanel() {
 		setOpeningTabs(new Set(openingTabsRef.current));
 		setError(null);
 		try {
-			await switchTerminalShell(targetTabId, terminalId, shellPath);
+			const replacementId = await switchTerminalShell(targetTabId, terminalId, shellPath);
+			if (replacementId) {
+				shellPathsByTerminal.delete(terminalShellKey(targetTabId, terminalId));
+				shellPathsByTerminal.set(terminalShellKey(targetTabId, replacementId), shellPath);
+			}
 		} catch (err) {
 			if (activeTabIdRef.current === targetTabId) setError(describeError(err));
 		} finally {
@@ -497,6 +509,72 @@ export function TerminalPanel() {
 			setOpeningTabs(new Set(openingTabsRef.current));
 		}
 	}, []);
+
+	const restartShell = useCallback(
+		async (terminal: RpcTerminalInfo): Promise<void> => {
+			if (!tabId || !sidecarUp || terminal.kind !== "shell" || openingTabsRef.current.has(tabId)) return;
+			const originTabId = tabId;
+			openingTabsRef.current.add(originTabId);
+			setOpeningTabs(new Set(openingTabsRef.current));
+			setError(null);
+			const oldKey = terminalShellKey(originTabId, terminal.terminalId);
+			const recordedShell = shellPathsByTerminal.get(oldKey);
+			const titleMatchedShell =
+				recordedShell ??
+				shellOptions.find(
+					option =>
+						sameShellPath(option.path, terminal.title) ||
+						shellBaseName(option.path).toLowerCase() === terminal.title.toLowerCase(),
+				)?.path;
+			let savedDefault: string | null = null;
+			try {
+				savedDefault = titleMatchedShell === undefined ? await ensureDefaultTerminalShellLoaded() : null;
+				const requestedShell = titleMatchedShell ?? savedDefault ?? undefined;
+				let replacementId: string | null = null;
+				let effectiveShell = requestedShell;
+				try {
+					replacementId = await openTerminal(originTabId, {
+						cols: terminal.cols,
+						rows: terminal.rows,
+						cwd: terminal.cwd,
+						...(requestedShell ? { shell: requestedShell } : {}),
+					});
+				} catch (err) {
+					if (
+						titleMatchedShell === undefined &&
+						savedDefault &&
+						/not found|not executable/i.test(describeError(err))
+					) {
+						toast({
+							variant: "warning",
+							message: t("terminal.shellDefaultFallback", { shell: shellBaseName(savedDefault) }),
+						});
+						effectiveShell = undefined;
+						replacementId = await openTerminal(originTabId, {
+							cols: terminal.cols,
+							rows: terminal.rows,
+							cwd: terminal.cwd,
+						});
+					} else {
+						throw err;
+					}
+				}
+				if (replacementId) {
+					shellPathsByTerminal.delete(oldKey);
+					if (effectiveShell) {
+						shellPathsByTerminal.set(terminalShellKey(originTabId, replacementId), effectiveShell);
+					}
+					await closeTerminal(originTabId, terminal.terminalId);
+				}
+			} catch (err) {
+				if (activeTabIdRef.current === originTabId) setError(describeError(err));
+			} finally {
+				openingTabsRef.current.delete(originTabId);
+				setOpeningTabs(new Set(openingTabsRef.current));
+			}
+		},
+		[shellOptions, sidecarUp, t, tabId],
+	);
 
 	const requestSwitchShell = useCallback(
 		(terminal: RpcTerminalInfo, shellPath: string, label: string) => {
@@ -550,6 +628,7 @@ export function TerminalPanel() {
 			dividerBefore: items.length > 0,
 			onSelect: () => {
 				setChipMenu(null);
+				shellPathsByTerminal.delete(terminalShellKey(tabId, terminal.terminalId));
 				void closeTerminal(tabId, terminal.terminalId);
 			},
 		});
@@ -731,7 +810,10 @@ export function TerminalPanel() {
 							terminal={terminal}
 							active={terminal.terminalId === activeId}
 							onSelect={() => setActiveTerminal(tabId, terminal.terminalId)}
-							onClose={() => void closeTerminal(tabId, terminal.terminalId)}
+							onClose={() => {
+								shellPathsByTerminal.delete(terminalShellKey(tabId, terminal.terminalId));
+								void closeTerminal(tabId, terminal.terminalId);
+							}}
 							onContextMenu={event => {
 								event.preventDefault();
 								setShellMenu(null);
@@ -917,6 +999,46 @@ export function TerminalPanel() {
 					</p>
 				)
 			)}
+			{active && !active.running && (
+				<div
+					role="status"
+					data-terminal-exited-bar=""
+					className="flex shrink-0 items-center justify-between gap-2 border-b border-(--omp-border-muted) bg-(--omp-warning-dim) px-3 py-1.5 text-omp-xs text-(--omp-text)"
+				>
+					<span className="min-w-0 truncate">
+						{t("terminal.exitedNotice")}
+						{active.exitCode !== undefined && (
+							<span className="ml-1 font-mono text-(--omp-muted)">({active.exitCode})</span>
+						)}
+					</span>
+					<div className="flex shrink-0 items-center gap-1.5">
+						{active.kind === "shell" && (
+							<Button
+								size="sm"
+								variant="secondary"
+								data-terminal-restart=""
+								disabled={!sidecarUp || opening}
+								icon={<RotateCcw size={12} />}
+								onClick={() => void restartShell(active)}
+							>
+								{t("terminal.restartShell")}
+							</Button>
+						)}
+						<Button
+							size="sm"
+							variant="ghost"
+							data-terminal-exited-close=""
+							onClick={() => {
+								if (!tabId) return;
+								shellPathsByTerminal.delete(terminalShellKey(tabId, active.terminalId));
+								void closeTerminal(tabId, active.terminalId);
+							}}
+						>
+							{t("terminal.closeTab")}
+						</Button>
+					</div>
+				</div>
+			)}
 			{error && (
 				<p className="shrink-0 border-b border-(--omp-border-muted) bg-(--omp-error-dim) px-3 py-1.5 text-omp-xs text-(--omp-error)">
 					{t("terminal.openFailed", { error })}
@@ -1000,6 +1122,7 @@ export function TerminalPanel() {
 								onClick={() => {
 									const target = pendingSwitch;
 									setPendingSwitch(null);
+									if (target.tabId !== activeTabIdRef.current) return;
 									void performSwitchShell(target.tabId, target.terminalId, target.shellPath);
 								}}
 							>

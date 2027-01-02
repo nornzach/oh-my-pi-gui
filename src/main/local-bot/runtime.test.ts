@@ -28,7 +28,14 @@ import {
 	type LocalBotSidecarSpec,
 	toChannelManagerConfig,
 } from "./runtime";
-import { isSensitiveAttachPath, normalizeSituationalBriefForHash } from "./runtime-helpers";
+import {
+	computeLocalGroupMessageSuppressUnread,
+	computeLocalMessageSuppressUnread,
+	isSensitiveAttachPath,
+	normalizeSituationalBriefForHash,
+	resolveInheritedChildModelConfig,
+	resolveSilentChildRoutineId,
+} from "./runtime-helpers";
 import { LocalBotStore } from "./store";
 
 const execFileAsync = promisify(execFile);
@@ -19974,4 +19981,1224 @@ describe("LocalBotRuntime", () => {
 		await rpcPromise;
 		expect(sidecar1.status).toBe("exited");
 	}, 20_000);
+
+	it("Bug #2 (401 sub-bot parity): sub-bots inherit parent fallbackModels & post-failover working model across createBot, create_bot, swarm_fanout, and legacy delegation", async () => {
+		// 1. Pure helper matrix for resolveInheritedChildModelConfig
+		expect(
+			resolveInheritedChildModelConfig({
+				parentBot: {
+					model: "stepfun/broken",
+					fallbackModels: [
+						"openai/gpt-5.4-mini",
+						"stepfun/broken",
+						"anthropic/claude-haiku-4-5",
+						"openai/gpt-5.4-mini",
+					],
+				},
+			}),
+		).toEqual({
+			model: "stepfun/broken",
+			fallbackModels: ["openai/gpt-5.4-mini", "anthropic/claude-haiku-4-5"],
+		});
+		expect(
+			resolveInheritedChildModelConfig({
+				explicitModel: "openai/gpt-5.4-mini",
+				parentBot: {
+					model: "stepfun/broken",
+					fallbackModels: ["openai/gpt-5.4-mini", "anthropic/claude-haiku-4-5"],
+				},
+			}),
+		).toEqual({
+			model: "openai/gpt-5.4-mini",
+			fallbackModels: ["anthropic/claude-haiku-4-5"],
+		});
+		expect(
+			resolveInheritedChildModelConfig({
+				parentBot: {
+					model: "stepfun/broken",
+					fallbackModels: ["bad/fb1", "working/fb2", "backup/fb3"],
+				},
+				parentActiveFailoverModel: "working/fb2",
+			}),
+		).toEqual({
+			model: "working/fb2",
+			fallbackModels: ["backup/fb3", "bad/fb1"],
+		});
+		expect(
+			resolveInheritedChildModelConfig({
+				explicitModel: "custom/model-x",
+				parentBot: {
+					model: "stepfun/broken",
+					fallbackModels: ["bad/fb1", "working/fb2", "backup/fb3"],
+				},
+				parentActiveFailoverModel: "working/fb2",
+			}),
+		).toEqual({
+			model: "custom/model-x",
+			fallbackModels: ["working/fb2", "backup/fb3", "bad/fb1"],
+		});
+		expect(
+			resolveInheritedChildModelConfig({
+				parentBot: {
+					model: "stepfun/broken",
+					fallbackModels: ["working/only-fb"],
+				},
+				parentActiveFailoverModel: "working/only-fb",
+			}),
+		).toEqual({
+			model: "working/only-fb",
+			fallbackModels: [],
+		});
+		expect(
+			resolveInheritedChildModelConfig({
+				explicitFallbackModels: [],
+				parentBot: {
+					model: "stepfun/broken",
+					fallbackModels: ["openai/gpt-5.4-mini"],
+				},
+				parentActiveFailoverModel: "openai/gpt-5.4-mini",
+			}),
+		).toEqual({
+			model: "openai/gpt-5.4-mini",
+			fallbackModels: [],
+		});
+		expect(
+			resolveInheritedChildModelConfig({
+				parentBot: {
+					model: "stepfun/broken",
+					fallbackModels: ["openai/gpt-5.4-mini", "anthropic/claude-haiku-4-5"],
+				},
+				templateBot: {
+					model: "stepfun/broken",
+				},
+				parentActiveFailoverModel: "openai/gpt-5.4-mini",
+			}),
+		).toEqual({
+			model: "openai/gpt-5.4-mini",
+			fallbackModels: ["anthropic/claude-haiku-4-5"],
+		});
+		expect(
+			resolveInheritedChildModelConfig({
+				parentBot: {
+					model: "stepfun/broken",
+					fallbackModels: ["openai/gpt-5.4-mini"],
+				},
+				templateBot: {
+					model: "anthropic/claude-sonnet-4-6",
+					fallbackModels: ["anthropic/claude-haiku-4-5"],
+				},
+				parentActiveFailoverModel: "openai/gpt-5.4-mini",
+			}),
+		).toEqual({
+			model: "anthropic/claude-sonnet-4-6",
+			fallbackModels: ["anthropic/claude-haiku-4-5", "openai/gpt-5.4-mini"],
+		});
+
+		// 2. End-to-end LocalBotRuntime verification
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-bot-bug2-fallback-"));
+		const workRoot = path.join(rootDir, "work");
+		const sessionRoot = path.join(rootDir, "sessions");
+		const memoryRoot = path.join(rootDir, "memory");
+		const store = new LocalBotStore(path.join(rootDir, "bots.db"));
+		const events: BotEvent[] = [];
+		const toolResults = new Map<string, { text: string; isError?: boolean }>();
+		const sidecarModelByInstance = new WeakMap<FakeSidecar, string>();
+		const promptModelsByBotName = new Map<string, string[]>();
+		const bootedModelByBotName = new Map<string, string>();
+		let failSubBotStepfunOk = false;
+
+		const extractFlag = (spec: LocalBotSidecarSpec, flagName: string): string => {
+			const idx = spec.flags.indexOf(flagName);
+			return idx >= 0 && typeof spec.flags[idx + 1] === "string" ? spec.flags[idx + 1]! : "";
+		};
+		const findBotForSpec = (spec: LocalBotSidecarSpec) => {
+			const sessionDir = extractFlag(spec, "--session-dir");
+			return (
+				store
+					.listBots()
+					.find(b => (sessionDir.length > 0 && sessionDir.includes(b.id)) || spec.cwd.includes(b.id)) ??
+				(spec.cwd.endsWith(`${path.sep}chief`) ? store.listBots().find(b => b.isMain) : undefined)
+			);
+		};
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot,
+			sessionRoot,
+			memoryRoot,
+			autoBootstrapExecutiveRoutines: false,
+			maxRunRetries: 0,
+			retryBaseDelayMs: 5,
+			modelCooldownMs: 60_000,
+			ephemeralRetireGraceMs: 25,
+			createSidecar: spec => {
+				const bootModel = extractFlag(spec, "--model");
+				const sc = new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type === "get_state") {
+						const cur = sidecarModelByInstance.get(sidecar) ?? bootModel;
+						const slash = cur.indexOf("/");
+						return {
+							data: {
+								model:
+									slash > 0
+										? { provider: cur.slice(0, slash), id: cur.slice(slash + 1) }
+										: { provider: "stepfun", id: "default" },
+							},
+						};
+					}
+					if (cmd.type === "set_model") {
+						const provider = String(cmd.provider ?? "");
+						const modelId = String(cmd.modelId ?? "");
+						sidecarModelByInstance.set(sidecar, `${provider}/${modelId}`);
+						return { data: { ok: true } };
+					}
+					if (cmd.type === "prompt") {
+						const curModel = sidecarModelByInstance.get(sidecar) ?? bootModel;
+						const msg = String(cmd.message ?? "");
+						const matchedBot = findBotForSpec(spec);
+						const botLabel = matchedBot?.name ?? "unknown";
+						const hist = promptModelsByBotName.get(botLabel) ?? [];
+						hist.push(curModel);
+						promptModelsByBotName.set(botLabel, hist);
+
+						// Simulate HTTP 401 whenever any bot attempts `stepfun/broken`, OR when a sub-bot tries `stepfun/ok` during pre-failover test.
+						if (
+							curModel === "stepfun/broken" ||
+							(failSubBotStepfunOk && !matchedBot?.isMain && curModel === "stepfun/ok")
+						) {
+							queueMicrotask(() => {
+								sidecar.emit("frame", {
+									type: "prompt_result",
+									id: cmd.id,
+									status: "failed",
+									error: { message: "401 Unauthorized: invalid API key for stepfun" },
+								});
+							});
+							return;
+						}
+
+						if (msg.includes("PHASE_1_NORMAL_SPAWN")) {
+							let step = 0;
+							const origSend = sidecar.sendSideChannel.bind(sidecar);
+							sidecar.sendSideChannel = payload => {
+								origSend(payload);
+								const rec = payload as {
+									type?: string;
+									id?: string;
+									result?: { content?: Array<{ text?: string }> };
+									isError?: boolean;
+								};
+								if (rec.type === "host_tool_result" && rec.id) {
+									toolResults.set(rec.id, {
+										text: rec.result?.content?.[0]?.text ?? "",
+										isError: rec.isError,
+									});
+									step += 1;
+									if (step === 1) {
+										queueMicrotask(() => {
+											sidecar.emitHostToolCall({
+												type: "host_tool_call",
+												id: "ht-p1-swarm",
+												toolCallId: "ht-p1-swarm",
+												toolName: "swarm_fanout",
+												arguments: {
+													auto_retire: false,
+													on_complete: "wake_all",
+													tasks: [{ name: "NormalSwarm", goal: "NORMAL_SWARM_TASK" }],
+												},
+											});
+										});
+									} else if (step === 2) {
+										queueMicrotask(() => {
+											sidecar.emit("events", [
+												{
+													type: "message_end",
+													message: {
+														role: "assistant",
+														content: [{ type: "text", text: "Phase 1 dispatched" }],
+													},
+												},
+											]);
+											sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+										});
+									}
+								}
+							};
+							queueMicrotask(() => {
+								sidecar.emitHostToolCall({
+									type: "host_tool_call",
+									id: "ht-p1-create",
+									toolCallId: "ht-p1-create",
+									toolName: "create_bot",
+									arguments: { name: "NormalSub", instructions: "Assist Chief" },
+								});
+							});
+							return;
+						}
+
+						if (msg.includes("PHASE_2_POST_FAILOVER")) {
+							let step = 0;
+							const origSend = sidecar.sendSideChannel.bind(sidecar);
+							sidecar.sendSideChannel = payload => {
+								origSend(payload);
+								const rec = payload as {
+									type?: string;
+									id?: string;
+									result?: { content?: Array<{ text?: string }> };
+									isError?: boolean;
+								};
+								if (rec.type === "host_tool_result" && rec.id) {
+									toolResults.set(rec.id, {
+										text: rec.result?.content?.[0]?.text ?? "",
+										isError: rec.isError,
+									});
+									step += 1;
+									if (step === 1) {
+										queueMicrotask(() => {
+											sidecar.emitHostToolCall({
+												type: "host_tool_call",
+												id: "ht-p2-create-explicit",
+												toolCallId: "ht-p2-create-explicit",
+												toolName: "create_bot",
+												arguments: {
+													name: "PostFailoverExplicit",
+													instructions: "Use haiku",
+													model: "anthropic/claude-haiku-4-5",
+												},
+											});
+										});
+									} else if (step === 2) {
+										queueMicrotask(() => {
+											sidecar.emitHostToolCall({
+												type: "host_tool_call",
+												id: "ht-p2-create-optout",
+												toolCallId: "ht-p2-create-optout",
+												toolName: "create_bot",
+												arguments: {
+													name: "PostFailoverOptOut",
+													instructions: "No fallbacks",
+													fallbackModels: [],
+												},
+											});
+										});
+									} else if (step === 3) {
+										queueMicrotask(() => {
+											sidecar.emitHostToolCall({
+												type: "host_tool_call",
+												id: "ht-p2-delegate-legacy",
+												toolCallId: "ht-p2-delegate-legacy",
+												toolName: "delegate_work",
+												arguments: {
+													to: "LegacyNoFallbacks",
+													goal: "LEGACY_DELEGATED_TASK",
+												},
+											});
+										});
+									} else if (step === 4) {
+										queueMicrotask(() => {
+											sidecar.emitHostToolCall({
+												type: "host_tool_call",
+												id: "ht-p2-swarm",
+												toolCallId: "ht-p2-swarm",
+												toolName: "swarm_fanout",
+												arguments: {
+													auto_retire: true,
+													on_complete: "wake_all",
+													tasks: [
+														{ name: "FailoverSwarmA", goal: "SWARM_A_TASK" },
+														{
+															name: "FailoverSwarmB",
+															model: "anthropic/claude-haiku-4-5",
+															goal: "SWARM_B_TASK",
+														},
+													],
+												},
+											});
+										});
+									} else if (step === 5) {
+										queueMicrotask(() => {
+											sidecar.emit("events", [
+												{
+													type: "message_end",
+													message: {
+														role: "assistant",
+														content: [{ type: "text", text: "Phase 2 completed" }],
+													},
+												},
+											]);
+											sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+										});
+									}
+								}
+							};
+							queueMicrotask(() => {
+								sidecar.emitHostToolCall({
+									type: "host_tool_call",
+									id: "ht-p2-create-inherited",
+									toolCallId: "ht-p2-create-inherited",
+									toolName: "create_bot",
+									arguments: { name: "PostFailoverSub", instructions: "Inherit failover model" },
+								});
+							});
+							return;
+						}
+
+						// Default completion for sub-bot tasks and swarm wakeup synthesis turns.
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: `Done on ${curModel}` }] },
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+					}
+				});
+				sidecarModelByInstance.set(sc, bootModel);
+				const matchedBot = findBotForSpec(spec);
+				if (matchedBot) bootedModelByBotName.set(matchedBot.name, bootModel);
+				return sc;
+			},
+			emit: ev => events.push(ev),
+		});
+
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		runtime.updateBot(chief.id, {
+			model: "stepfun/ok",
+			fallbackModels: ["openai/gpt-5.4-mini", "anthropic/claude-haiku-4-5"],
+		});
+
+		// 2a. Direct runtime.createBot (GUI + Create Bot path) inherits Chief's fallbackModels without self-duplicates,
+		//     while honoring explicit `fallbackModels: []`.
+		const uiSub = runtime.createBot({ name: "UiSub", model: "stepfun/ok", instructions: "UI created" });
+		expect(uiSub.fallbackModels).toEqual(["openai/gpt-5.4-mini", "anthropic/claude-haiku-4-5"]);
+		const uiSelf = runtime.createBot({
+			name: "UiSelfModel",
+			model: "openai/gpt-5.4-mini",
+			instructions: "Matches fallback",
+		});
+		expect(uiSelf.fallbackModels).toEqual(["anthropic/claude-haiku-4-5"]);
+		const legacyNoFallbacks = runtime.createBot({
+			name: "LegacyNoFallbacks",
+			model: "stepfun/broken",
+			fallbackModels: [],
+			instructions: "Pre-existing legacy sub-bot",
+		});
+		expect(legacyNoFallbacks.fallbackModels).toBeUndefined();
+
+		// 2b. Pre-failover: create_bot + swarm_fanout inherit Chief's fallbackModels; when NormalSwarm hits 401 on
+		//     stepfun/ok, it automatically fails over to openai/gpt-5.4-mini instead of dying!
+		failSubBotStepfunOk = true;
+		const run1 = await runtime.sendMessage(chief.id, "PHASE_1_NORMAL_SPAWN");
+		await vi.waitFor(() => expect(store.getRun(run1.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		const normalSub = store.listBots().find(b => b.name === "NormalSub");
+		expect(normalSub?.model).toBe("stepfun/ok");
+		expect(normalSub?.fallbackModels).toEqual(["openai/gpt-5.4-mini", "anthropic/claude-haiku-4-5"]);
+
+		const normalSwarm = store.listBots().find(b => b.name === "NormalSwarm");
+		expect(normalSwarm?.model).toBe("stepfun/ok");
+		expect(normalSwarm?.fallbackModels).toEqual(["openai/gpt-5.4-mini", "anthropic/claude-haiku-4-5"]);
+		await vi.waitFor(
+			() => {
+				expect(promptModelsByBotName.get("NormalSwarm")).toEqual(["stepfun/ok", "openai/gpt-5.4-mini"]);
+			},
+			{ timeout: 5_000 },
+		);
+		await vi.waitFor(
+			() => {
+				expect(store.listActiveRuns().length).toBe(0);
+			},
+			{ timeout: 5_000 },
+		);
+
+		// 2c. Post-failover: Chief's primary `stepfun/broken` returns 401 -> Chief fails over to `openai/gpt-5.4-mini`.
+		//     Every sub-bot created/spawned without an explicit model inherits `openai/gpt-5.4-mini` as its primary
+		//     (with remaining `["anthropic/claude-haiku-4-5"]` as fallbacks), never slamming into `stepfun/broken`!
+		failSubBotStepfunOk = false;
+		runtime.updateBot(chief.id, {
+			model: "stepfun/broken",
+			fallbackModels: ["openai/gpt-5.4-mini", "anthropic/claude-haiku-4-5"],
+		});
+		const run2 = await runtime.sendMessage(chief.id, "PHASE_2_POST_FAILOVER");
+		await vi.waitFor(() => expect(store.getRun(run2.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+
+		const postFailoverSub = store.listBots().find(b => b.name === "PostFailoverSub");
+		expect(postFailoverSub?.model).toBe("openai/gpt-5.4-mini");
+		expect(postFailoverSub?.fallbackModels).toEqual(["anthropic/claude-haiku-4-5"]);
+
+		const postFailoverExplicit = store.listBots().find(b => b.name === "PostFailoverExplicit");
+		expect(postFailoverExplicit?.model).toBe("anthropic/claude-haiku-4-5");
+		expect(postFailoverExplicit?.fallbackModels).toEqual(["openai/gpt-5.4-mini"]);
+
+		const postFailoverOptOut = store.listBots().find(b => b.name === "PostFailoverOptOut");
+		expect(postFailoverOptOut?.model).toBe("openai/gpt-5.4-mini");
+		expect(postFailoverOptOut?.fallbackModels).toBeUndefined();
+
+		// Legacy pre-existing sub-bot with no fallbacks ran on Chief's working failover model without mutating DB model.
+		expect(toolResults.get("ht-p2-delegate-legacy")?.isError).toBeFalsy();
+		expect(toolResults.get("ht-p2-delegate-legacy")?.text).toContain("Done on openai/gpt-5.4-mini");
+		expect(promptModelsByBotName.get("LegacyNoFallbacks")).toEqual(["openai/gpt-5.4-mini"]);
+		expect(store.getBot(legacyNoFallbacks.id)?.model).toBe("stepfun/broken");
+
+		// Ephemeral swarm_fanout workers booted directly on the working failover model / explicit model (ZERO 401s!).
+		await vi.waitFor(
+			() => {
+				expect(promptModelsByBotName.get("FailoverSwarmA")).toEqual(["openai/gpt-5.4-mini"]);
+				expect(promptModelsByBotName.get("FailoverSwarmB")).toEqual(["anthropic/claude-haiku-4-5"]);
+			},
+			{ timeout: 5_000 },
+		);
+		expect(bootedModelByBotName.get("FailoverSwarmA")).toBe("openai/gpt-5.4-mini");
+		expect(bootedModelByBotName.get("FailoverSwarmB")).toBe("anthropic/claude-haiku-4-5");
+		// Verify FailoverSwarmA & FailoverSwarmB received the exact expected fallbackModels on bot.created events
+		// (before auto_retire deletes ephemeral workers).
+		const swarmACreated = events.find(e => e.type === "bot.created" && e.bot.name === "FailoverSwarmA");
+		const swarmBCreated = events.find(e => e.type === "bot.created" && e.bot.name === "FailoverSwarmB");
+		expect(swarmACreated?.type === "bot.created" ? swarmACreated.bot.model : null).toBe("openai/gpt-5.4-mini");
+		expect(swarmACreated?.type === "bot.created" ? swarmACreated.bot.fallbackModels : null).toEqual([
+			"anthropic/claude-haiku-4-5",
+		]);
+		expect(swarmBCreated?.type === "bot.created" ? swarmBCreated.bot.model : null).toBe("anthropic/claude-haiku-4-5");
+		expect(swarmBCreated?.type === "bot.created" ? swarmBCreated.bot.fallbackModels : null).toEqual([
+			"openai/gpt-5.4-mini",
+		]);
+		await vi.waitFor(() => expect(store.listActiveRuns().length).toBe(0), { timeout: 5_000 });
+	}, 20_000);
+
+	it("Wave 5 Stage 1 (UX-C03, UX-D02, UX-D09, UX-D13): rejects spend caps < $0.01, auto-restores stopped bot on DM, auto-unarchives group on human send, and blocks clearGroupMessages during running/paused War-Room", async () => {
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-bot-wave5-s1-"));
+		const workRoot = path.join(rootDir, "work");
+		const sessionRoot = path.join(rootDir, "sessions");
+		const memoryRoot = path.join(rootDir, "memory");
+		const store = new LocalBotStore(path.join(rootDir, "bots.db"));
+		const events: BotEvent[] = [];
+		const holdWarRoomTurn = Promise.withResolvers<void>();
+		let warRoomTurnStarted = false;
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot,
+			sessionRoot,
+			memoryRoot,
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec =>
+				new FakeSidecar(spec, async (sidecar, cmd) => {
+					if (cmd.type === "prompt") {
+						const msg = String(cmd.message ?? "");
+						if (msg.includes("WAR_ROOM_HOLD_TOPIC")) {
+							warRoomTurnStarted = true;
+							await holdWarRoomTurn.promise;
+						}
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "OK" }] },
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+					}
+				}),
+			emit: ev => events.push(ev),
+		});
+
+		cleanups.push(async () => {
+			holdWarRoomTurn.resolve();
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		const worker = runtime.createBot({ name: "PausedWorker", instructions: "Help" });
+
+		// 1. UX-C03: Host-wide spend caps reject < $0.01 (0, negative, sub-cent) while accepting >= $0.01 and null.
+		expect(() => runtime.updateWorkspaceSettings({ dailySpendCapUsd: 0 })).toThrow(/dailySpendCapUsd.*0\.01/);
+		expect(() => runtime.updateWorkspaceSettings({ monthlySpendCapUsd: 0 })).toThrow(/monthlySpendCapUsd.*0\.01/);
+		expect(() => runtime.updateWorkspaceSettings({ dailySpendCapUsd: -2 })).toThrow(/dailySpendCapUsd.*0\.01/);
+		expect(() => runtime.updateWorkspaceSettings({ monthlySpendCapUsd: 0.004 })).toThrow(/monthlySpendCapUsd.*0\.01/);
+		const validCaps = runtime.updateWorkspaceSettings({ dailySpendCapUsd: 0.01, monthlySpendCapUsd: 5 });
+		expect(validCaps.dailySpendCapUsd).toBe(0.01);
+		expect(validCaps.monthlySpendCapUsd).toBe(5);
+		const clearedCaps = runtime.updateWorkspaceSettings({ dailySpendCapUsd: null, monthlySpendCapUsd: null });
+		expect(clearedCaps.dailySpendCapUsd).toBeUndefined();
+		expect(clearedCaps.monthlySpendCapUsd).toBeUndefined();
+
+		// 2. UX-D02: Explicit human DM sendMessage auto-restores stopped bot -> ready (persisted + broadcasted).
+		await runtime.stopBot(worker.id);
+		expect(store.getBot(worker.id)?.status).toBe("stopped");
+		await expect(runtime.sendMessage(worker.id, "   ")).rejects.toThrow(/Message or attachment is required/);
+		expect(store.getBot(worker.id)?.status).toBe("stopped");
+
+		const eventCursorBeforeDm = events.length;
+		const wakeRun = await runtime.sendMessage(worker.id, "Hello paused worker");
+		expect(store.getBot(worker.id)?.status).toBe("ready");
+		expect(
+			events
+				.slice(eventCursorBeforeDm)
+				.some(e => e.type === "bot.updated" && e.bot.id === worker.id && e.bot.status === "ready"),
+		).toBe(true);
+		await vi.waitFor(() => expect(store.getRun(wakeRun.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+
+		// 3. UX-D09: Explicit human sendGroupMessage auto-unarchives an archived group (persisted + broadcasted).
+		const group = runtime.createGroup({
+			name: "Archived War-Room",
+			memberIds: [chief.id, worker.id],
+			adminBotId: chief.id,
+			mode: "admin",
+		});
+		runtime.archiveGroup(group.id, true);
+		expect(store.getGroup(group.id)?.archived).toBe(true);
+		await expect(runtime.sendGroupMessage(group.id, "   ")).rejects.toThrow(/Message or attachment is required/);
+		expect(store.getGroup(group.id)?.archived).toBe(true);
+
+		const eventCursorBeforeGroup = events.length;
+		const reopenedMsg = await runtime.sendGroupMessage(group.id, "Reopen archived group");
+		expect(reopenedMsg.content).toBe("Reopen archived group");
+		expect(store.getGroup(group.id)?.archived).toBe(false);
+		expect(
+			events
+				.slice(eventCursorBeforeGroup)
+				.some(e => e.type === "group.updated" && e.group.id === group.id && e.group.archived === false),
+		).toBe(true);
+		await vi.waitFor(() => expect(store.listActiveRuns().length).toBe(0), { timeout: 5_000 });
+
+		// 4. UX-D13: clearGroupMessages rejects while a War-Room session is running or paused, and succeeds after conclusion.
+		const session = await runtime.startGroupSession(group.id, {
+			topic: "WAR_ROOM_HOLD_TOPIC",
+			maxRounds: 2,
+		});
+		await vi.waitFor(() => expect(warRoomTurnStarted).toBe(true), { timeout: 5_000 });
+		await expect(runtime.clearGroupMessages(group.id)).rejects.toThrow(
+			"Cannot clear group history while a War-Room session is active or paused.",
+		);
+		expect(store.listGroupMessages(group.id).length).toBeGreaterThan(0);
+
+		const paused = await runtime.pauseGroupSession(group.id, session.id);
+		expect(paused?.status).toBe("paused");
+		holdWarRoomTurn.resolve();
+		await expect(runtime.clearGroupMessages(group.id)).rejects.toThrow(
+			"Cannot clear group history while a War-Room session is active or paused.",
+		);
+		expect(store.listGroupMessages(group.id).length).toBeGreaterThan(0);
+
+		await runtime.cancelGroupSession(session.id);
+		await vi.waitFor(() => expect(store.getActiveGroupSession(group.id)).toBeNull(), { timeout: 5_000 });
+		const cleared = await runtime.clearGroupMessages(group.id);
+		expect(cleared.ok).toBe(true);
+		expect(cleared.clearedCount).toBeGreaterThan(0);
+		expect(store.listGroupMessages(group.id)).toHaveLength(0);
+	}, 20_000);
+
+	it("Wave 6 Stage B: stamps authoritative suppressUnread on message/group events, counts custom routines & sub-bot upward reports to Chief, and keeps T3/heartbeat/worker-internal/companion silent", async () => {
+		// 1. Pure helper unit checks
+		expect(resolveSilentChildRoutineId(false, false, "rt-custom")).toBeNull();
+		expect(resolveSilentChildRoutineId(true, true, "track:proactive_exec")).toBe("track:proactive_exec");
+		expect(resolveSilentChildRoutineId(true, true, "rt-hb")).toBe("track:background");
+		expect(resolveSilentChildRoutineId(true, false, "rt-custom")).toBe("rt-custom");
+		expect(resolveSilentChildRoutineId(true, false, null, "rt-fallback")).toBe("rt-fallback");
+
+		expect(
+			computeLocalMessageSuppressUnread({
+				message: {
+					id: "m1",
+					botId: "chief",
+					role: "assistant",
+					content: "Substantive report",
+					runId: "r1",
+					source: "handoff",
+					workRef: "W1",
+					createdAt: 1,
+				},
+				targetBotIsMain: true,
+				run: { trigger: "routine", routineId: "rt-1", groupId: null },
+				routine: { id: "rt-1", track: "custom", mode: "full", suppressNoop: true, targetGroupId: null },
+			}),
+		).toBe(false);
+		expect(
+			computeLocalMessageSuppressUnread({
+				message: {
+					id: "m2",
+					botId: "worker",
+					role: "assistant",
+					content: "Worker handoff",
+					runId: "r2",
+					source: "handoff",
+					workRef: "W1",
+					createdAt: 1,
+				},
+				targetBotIsMain: false,
+				run: { trigger: "routine", routineId: "rt-1", groupId: null },
+				routine: { id: "rt-1", track: "custom", mode: "full", suppressNoop: true, targetGroupId: null },
+			}),
+		).toBe(true);
+		expect(
+			computeLocalGroupMessageSuppressUnread({
+				message: {
+					id: "gm1",
+					groupId: "g1",
+					senderKind: "bot",
+					senderBotId: "worker",
+					content: "Group digest ready",
+					mentions: [],
+					intent: "visible",
+					runId: "r3",
+					createdAt: 1,
+				},
+				run: { trigger: "routine", routineId: "rt-1", groupId: "g1" },
+				routine: { id: "rt-1", track: "custom", mode: "full", suppressNoop: true, targetGroupId: "g1" },
+			}),
+		).toBe(false);
+		expect(
+			computeLocalGroupMessageSuppressUnread({
+				message: {
+					id: "gm2",
+					groupId: "g1",
+					senderKind: "bot",
+					senderBotId: "worker",
+					content: "[HEARTBEAT_OK]",
+					mentions: [],
+					intent: "visible",
+					runId: "r3",
+					createdAt: 1,
+				},
+				run: { trigger: "routine", routineId: "rt-1", groupId: "g1" },
+				routine: { id: "rt-1", track: "custom", mode: "full", suppressNoop: true, targetGroupId: "g1" },
+			}),
+		).toBe(true);
+
+		// 2. End-to-end LocalBotRuntime verification
+		const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-local-bot-wave6-unread-"));
+		const workRoot = path.join(rootDir, "work");
+		const sessionRoot = path.join(rootDir, "sessions");
+		const memoryRoot = path.join(rootDir, "memory");
+		const store = new LocalBotStore(path.join(rootDir, "bots.db"));
+		const events: BotEvent[] = [];
+
+		const runtime = new LocalBotRuntime({
+			store,
+			workRoot,
+			sessionRoot,
+			memoryRoot,
+			autoBootstrapExecutiveRoutines: false,
+			swarmCoalesceMs: 10,
+			ephemeralRetireGraceMs: 25,
+			createSidecar: spec =>
+				new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type !== "prompt") return;
+					const msg = String(cmd.message ?? "");
+					if (msg.includes("W6_CHIEF_CUSTOM_ROUTINE")) {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: {
+										role: "assistant",
+										content: [{ type: "text", text: "Chief daily revenue brief: +15%." }],
+									},
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+						return;
+					}
+					if (msg.includes("W6_SUB_DELEGATE_TO_CHIEF")) {
+						const origSend = sidecar.sendSideChannel.bind(sidecar);
+						sidecar.sendSideChannel = payload => {
+							origSend(payload);
+							const rec = payload as { type?: string; id?: string };
+							if (rec.type === "host_tool_result" && rec.id === "ht-w6-upward") {
+								queueMicrotask(() => {
+									sidecar.emit("events", [
+										{
+											type: "message_end",
+											message: { role: "assistant", content: [{ type: "text", text: "[HEARTBEAT_OK]" }] },
+										},
+									]);
+									sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+								});
+							}
+						};
+						queueMicrotask(() => {
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "ht-w6-upward",
+								toolCallId: "ht-w6-upward",
+								toolName: "delegate_work",
+								arguments: {
+									to: "Chief",
+									goal: "W6_CHIEF_UPWARD_DELIVERY",
+								},
+							});
+						});
+						return;
+					}
+					if (msg.includes("W6_CHIEF_UPWARD_DELIVERY")) {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: {
+										role: "assistant",
+										content: [{ type: "text", text: "Escalation acknowledged for user review." }],
+									},
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+						return;
+					}
+					if (msg.includes("W6_CHIEF_DELEGATE_TO_WORKER")) {
+						const origSend = sidecar.sendSideChannel.bind(sidecar);
+						sidecar.sendSideChannel = payload => {
+							origSend(payload);
+							const rec = payload as { type?: string; id?: string };
+							if (rec.type === "host_tool_result" && rec.id === "ht-w6-downward") {
+								queueMicrotask(() => {
+									sidecar.emit("events", [
+										{
+											type: "message_end",
+											message: {
+												role: "assistant",
+												content: [{ type: "text", text: "Chief synthesized worker output." }],
+											},
+										},
+									]);
+									sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+								});
+							}
+						};
+						queueMicrotask(() => {
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "ht-w6-downward",
+								toolCallId: "ht-w6-downward",
+								toolName: "delegate_work",
+								arguments: {
+									to: "Analyst",
+									goal: "W6_WORKER_INTERNAL_TASK",
+								},
+							});
+						});
+						return;
+					}
+					if (msg.includes("W6_WORKER_INTERNAL_TASK")) {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: {
+										role: "assistant",
+										content: [{ type: "text", text: "Internal worker calculation complete." }],
+									},
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+						return;
+					}
+					if (msg.includes("W6_T3_SILENT_TRACK")) {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: {
+										role: "assistant",
+										content: [{ type: "text", text: "Background T3 note that must stay silent." }],
+									},
+								},
+							]);
+							sidecar.emit("frame", {
+								type: "prompt_result",
+								id: cmd.id,
+								status: "completed",
+								sessionSettled: true,
+							});
+						});
+						return;
+					}
+					if (msg.includes("W6_HEARTBEAT_MODE")) {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: {
+										role: "assistant",
+										content: [{ type: "text", text: "Heartbeat routine note that must stay silent." }],
+									},
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+						return;
+					}
+					if (msg.includes("W6_CUSTOM_SWARM_ROUTINE")) {
+						const origSend = sidecar.sendSideChannel.bind(sidecar);
+						sidecar.sendSideChannel = payload => {
+							origSend(payload);
+							const rec = payload as { type?: string; id?: string };
+							if (rec.type === "host_tool_result" && rec.id === "ht-w6-swarm") {
+								queueMicrotask(() => {
+									sidecar.emit("events", [
+										{
+											type: "message_end",
+											message: { role: "assistant", content: [{ type: "text", text: "[HEARTBEAT_OK]" }] },
+										},
+									]);
+									sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+								});
+							}
+						};
+						queueMicrotask(() => {
+							sidecar.emitHostToolCall({
+								type: "host_tool_call",
+								id: "ht-w6-swarm",
+								toolCallId: "ht-w6-swarm",
+								toolName: "swarm_fanout",
+								arguments: {
+									auto_retire: true,
+									on_complete: "wake_all",
+									tasks: [{ name: "SwarmScout", goal: "W6_SWARM_WORKER_GOAL" }],
+								},
+							});
+						});
+						return;
+					}
+					if (msg.includes("[Swarm Wave Complete") || msg.includes("[Swarm Wave Update")) {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: {
+										role: "assistant",
+										content: [{ type: "text", text: "Chief final swarm synthesis for user." }],
+									},
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+						return;
+					}
+					if (msg.includes("W6_SWARM_WORKER_GOAL")) {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: { role: "assistant", content: [{ type: "text", text: "Scout data collected." }] },
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+						return;
+					}
+					if (msg.includes("W6_GROUP_CUSTOM_ROUTINE")) {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: {
+										role: "assistant",
+										content: [{ type: "text", text: "Group custom routine update ready." }],
+									},
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+						return;
+					}
+					queueMicrotask(() => {
+						sidecar.emit("events", [
+							{
+								type: "message_end",
+								message: { role: "assistant", content: [{ type: "text", text: "OK" }] },
+							},
+						]);
+						sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+					});
+				}),
+			emit: ev => events.push(ev),
+		});
+
+		cleanups.push(async () => {
+			await runtime.dispose();
+			store.close();
+			await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		});
+
+		await runtime.init();
+		runtime.updateWorkspaceSettings({ promptSuggestionsEnabled: false });
+		const chief = runtime.getBootstrap().bots[0]!;
+		const analyst = runtime.createBot({ name: "Analyst", instructions: "Analyze metrics" });
+		const opsGroup = runtime.createGroup({
+			name: "Ops Digest",
+			memberIds: [chief.id, analyst.id],
+			adminBotId: chief.id,
+			mode: "admin",
+		});
+
+		// Mark all targets read at baseline.
+		const markAllReadNow = () => {
+			const ts = Date.now() + 1;
+			store.markTargetRead(`bot:${chief.id}`, ts);
+			store.markTargetRead(`bot:${analyst.id}`, ts);
+			store.markTargetRead(`group:${opsGroup.id}`, ts);
+		};
+		markAllReadNow();
+
+		// 2a. Custom non-heartbeat scheduled routine on Chief -> suppressUnread: false & Chief unreadCount = 1.
+		const chiefCustomRoutine = runtime.createRoutine({
+			botId: chief.id,
+			name: "Daily Chief Brief",
+			prompt: "W6_CHIEF_CUSTOM_ROUTINE",
+			schedule: { kind: "interval", everyMs: 3_600_000, anchor: Date.now() },
+			mode: "full",
+			track: "custom",
+			suppressNoop: true,
+		});
+		const cursorA = events.length;
+		const rA = await runtime.runRoutine(chiefCustomRoutine);
+		await vi.waitFor(() => expect(store.getRun(rA.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		const msgEvA = events
+			.slice(cursorA)
+			.find(e => e.type === "message.created" && e.message.botId === chief.id && e.message.role === "assistant");
+		expect(msgEvA?.type === "message.created" ? msgEvA.suppressUnread : null).toBe(false);
+		expect(store.listTargetSummaries()[`bot:${chief.id}`]?.unreadCount).toBe(1);
+
+		// 2b. Sub-bot custom routine delegates upward to Chief -> Chief unreadCount = 1 & suppressUnread: false
+		//     (preserves custom routineId instead of overwriting with track:background).
+		markAllReadNow();
+		const subUpwardRoutine = runtime.createRoutine({
+			botId: analyst.id,
+			name: "Sub Upward Digest",
+			prompt: "W6_SUB_DELEGATE_TO_CHIEF",
+			schedule: { kind: "interval", everyMs: 3_600_000, anchor: Date.now() },
+			mode: "full",
+			track: "custom",
+			suppressNoop: true,
+		});
+		const cursorB = events.length;
+		const rB = await runtime.runRoutine(subUpwardRoutine);
+		await vi.waitFor(() => expect(store.getRun(rB.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		const chiefUpwardEv = events
+			.slice(cursorB)
+			.find(e => e.type === "message.created" && e.message.botId === chief.id && e.message.role === "assistant");
+		expect(chiefUpwardEv?.type === "message.created" ? chiefUpwardEv.suppressUnread : null).toBe(false);
+		const chiefUpwardRun =
+			chiefUpwardEv?.type === "message.created" && chiefUpwardEv.message.runId
+				? store.getRun(chiefUpwardEv.message.runId)
+				: null;
+		expect(chiefUpwardRun?.routineId).toBe(subUpwardRoutine.id);
+		expect(store.listTargetSummaries()[`bot:${chief.id}`]?.unreadCount).toBe(1);
+		expect(store.listTargetSummaries()[`bot:${analyst.id}`]?.unreadCount).toBe(0);
+
+		// 2c. Downward delegation Chief -> Analyst stays silent on Analyst (internal worker handoff = 0),
+		//     while Chief's own reply increments Chief's unreadCount = 1.
+		markAllReadNow();
+		const cursorC = events.length;
+		const rC = await runtime.sendMessage(chief.id, "W6_CHIEF_DELEGATE_TO_WORKER");
+		await vi.waitFor(() => expect(store.getRun(rC.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		const workerInternalEv = events
+			.slice(cursorC)
+			.find(e => e.type === "message.created" && e.message.botId === analyst.id && e.message.role === "assistant");
+		expect(workerInternalEv?.type === "message.created" ? workerInternalEv.suppressUnread : null).toBe(true);
+		expect(store.listTargetSummaries()[`bot:${analyst.id}`]?.unreadCount).toBe(0);
+		expect(store.listTargetSummaries()[`bot:${chief.id}`]?.unreadCount).toBe(1);
+
+		// 2d. T3 track:proactive_exec and mode='heartbeat' routines stay 100% silent (suppressUnread: true, unreadCount = 0).
+		markAllReadNow();
+		const t3Routine = runtime.createRoutine({
+			botId: chief.id,
+			name: "T3 Proactive",
+			prompt: "W6_T3_SILENT_TRACK",
+			schedule: { kind: "interval", everyMs: 3_600_000, anchor: Date.now() },
+			mode: "full",
+			track: "proactive_exec",
+			suppressNoop: false,
+		});
+		const hbRoutine = runtime.createRoutine({
+			botId: chief.id,
+			name: "Quiet HB",
+			prompt: "W6_HEARTBEAT_MODE",
+			schedule: { kind: "interval", everyMs: 3_600_000, anchor: Date.now() },
+			mode: "heartbeat",
+			track: "custom",
+			suppressNoop: false,
+		});
+		const cursorD = events.length;
+		const rT3 = await runtime.runRoutine(t3Routine);
+		await vi.waitFor(() => expect(store.getRun(rT3.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		const rHb = await runtime.runRoutine(hbRoutine);
+		await vi.waitFor(() => expect(store.getRun(rHb.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		const silentEvs = events
+			.slice(cursorD)
+			.filter(e => e.type === "message.created" && e.message.botId === chief.id && e.message.role === "assistant");
+		expect(silentEvs.length).toBeGreaterThanOrEqual(2);
+		for (const ev of silentEvs) {
+			expect(ev.type === "message.created" ? ev.suppressUnread : null).toBe(true);
+		}
+		expect(store.listTargetSummaries()[`bot:${chief.id}`]?.unreadCount).toBe(0);
+
+		// 2e. Custom non-heartbeat routine with swarm_fanout(wake_all): Chief's swarm wave wake preserves
+		//     custom routineId, emits suppressUnread: false, and bumps Chief's unreadCount = 1.
+		markAllReadNow();
+		const swarmRoutine = runtime.createRoutine({
+			botId: chief.id,
+			name: "Custom Swarm Digest",
+			prompt: "W6_CUSTOM_SWARM_ROUTINE",
+			schedule: { kind: "interval", everyMs: 3_600_000, anchor: Date.now() },
+			mode: "full",
+			track: "custom",
+			suppressNoop: true,
+		});
+		const cursorE = events.length;
+		const rE = await runtime.runRoutine(swarmRoutine);
+		await vi.waitFor(() => expect(store.getRun(rE.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		await vi.waitFor(
+			() =>
+				expect(
+					events
+						.slice(cursorE)
+						.some(
+							e =>
+								e.type === "message.created" &&
+								e.message.botId === chief.id &&
+								e.message.content.includes("Chief final swarm synthesis for user."),
+						),
+				).toBe(true),
+			{ timeout: 5_000 },
+		);
+		const swarmSynthEv = events
+			.slice(cursorE)
+			.find(
+				e =>
+					e.type === "message.created" &&
+					e.message.botId === chief.id &&
+					e.message.content.includes("Chief final swarm synthesis for user."),
+			);
+		expect(swarmSynthEv?.type === "message.created" ? swarmSynthEv.suppressUnread : null).toBe(false);
+		expect(store.listTargetSummaries()[`bot:${chief.id}`]?.unreadCount).toBe(1);
+
+		// 2f. Custom non-heartbeat group routine emits group.message.created with suppressUnread: false & group unreadCount = 1.
+		markAllReadNow();
+		const groupRoutine = runtime.createRoutine({
+			botId: analyst.id,
+			name: "Ops Group Digest",
+			prompt: "W6_GROUP_CUSTOM_ROUTINE",
+			schedule: { kind: "interval", everyMs: 3_600_000, anchor: Date.now() },
+			mode: "full",
+			track: "custom",
+			suppressNoop: true,
+			targetGroupId: opsGroup.id,
+		});
+		const cursorF = events.length;
+		const rF = await runtime.runRoutine(groupRoutine);
+		await vi.waitFor(() => expect(store.getRun(rF.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		const groupEv = events
+			.slice(cursorF)
+			.find(
+				e =>
+					e.type === "group.message.created" &&
+					e.message.groupId === opsGroup.id &&
+					e.message.senderKind === "bot",
+			);
+		expect(groupEv?.type === "group.message.created" ? groupEv.suppressUnread : null).toBe(false);
+		expect(store.listTargetSummaries()[`group:${opsGroup.id}`]?.unreadCount).toBe(1);
+
+		// 2g. Wave 6 Stage C.5 (#234 #1): Crash-recovered wait-wake carrying a custom routineId must NOT inherit
+		//     the routine's modelOverride/precheckCommand/routineSnapshot and must NOT spuriously re-wake routine waits.
+		const analystTrackedRoutine = runtime.createRoutine({
+			botId: analyst.id,
+			name: "Analyst Scoped Routine",
+			prompt: "Check analyst alerts",
+			schedule: { kind: "interval", everyMs: 3_600_000, anchor: Date.now() },
+			mode: "full",
+			track: "custom",
+			suppressNoop: true,
+			model: "special/sub-only-model",
+			precheckCommand: "false",
+		});
+		const openLinkedWait = store.createAgentWait({
+			botId: chief.id,
+			originRunId: rA.id,
+			requestSummary: "Wait on next analyst cycle",
+			note: "Should stay open until direct routine finishes",
+			wakeSource: "routine",
+			routineId: analystTrackedRoutine.id,
+			expiresAt: Date.now() + 3_600_000,
+		});
+		const persistedWaitRun = store.createRun(chief.id, "routine", analystTrackedRoutine.id, null);
+		store.saveQueuedRun({
+			runId: persistedWaitRun.id,
+			botId: chief.id,
+			prompt: `[Async Wait Woken — routine "Analyst Scoped Routine" (wait_id: w-recovered)]\nResume parked task`,
+			source: "routine",
+			routineName: "Wait: Analyst Scoped Routine",
+			groupId: null,
+			threadId: null,
+			depth: 0,
+			rootKey: "rk-wait-recover",
+			scheduledFor: null,
+			suppressNoop: true,
+			createdAt: Date.now(),
+		});
+		await runtime.dispose();
+
+		const recoveredEvents: BotEvent[] = [];
+		const recoveredSetModels: string[] = [];
+		const recoveredRuntime = new LocalBotRuntime({
+			store,
+			workRoot,
+			sessionRoot,
+			memoryRoot,
+			autoBootstrapExecutiveRoutines: false,
+			createSidecar: spec =>
+				new FakeSidecar(spec, (sidecar, cmd) => {
+					if (cmd.type === "set_model") {
+						recoveredSetModels.push(`${String(cmd.provider ?? "")}/${String(cmd.modelId ?? "")}`);
+						return { data: { ok: true } };
+					}
+					if (cmd.type === "prompt") {
+						queueMicrotask(() => {
+							sidecar.emit("events", [
+								{
+									type: "message_end",
+									message: {
+										role: "assistant",
+										content: [{ type: "text", text: "Recovered wait wake finished cleanly." }],
+									},
+								},
+							]);
+							sidecar.emit("frame", { type: "prompt_result", id: cmd.id, status: "completed" });
+						});
+					}
+				}),
+			emit: ev => recoveredEvents.push(ev),
+		});
+		cleanups.push(async () => {
+			await recoveredRuntime.dispose();
+		});
+		await recoveredRuntime.init();
+		await vi.waitFor(() => expect(store.getRun(persistedWaitRun.id)?.state).toBe("succeeded"), { timeout: 5_000 });
+		expect(recoveredSetModels).not.toContain("special/sub-only-model");
+		expect(store.getAgentWait(openLinkedWait.id)?.status).toBe("open");
+		const recoveredMsgEv = recoveredEvents.find(
+			e =>
+				e.type === "message.created" &&
+				e.message.botId === chief.id &&
+				e.message.content.includes("Recovered wait wake finished cleanly."),
+		);
+		expect(recoveredMsgEv?.type === "message.created" ? recoveredMsgEv.suppressUnread : null).toBe(false);
+	}, 25_000);
 });

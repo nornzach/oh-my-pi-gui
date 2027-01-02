@@ -180,4 +180,39 @@ describe("DefaultModelSetting (#101)", () => {
 		expect(inheritOptions).toHaveLength(1);
 		expect(inheritOptions[0]?.textContent).not.toContain("input.thinking.name.inherit");
 	});
+
+	it("UX-A07b: restricts default model dropdown strictly to role candidates without free-text custom value option", async () => {
+		useSessionStore.setState({ status: "ready", sessionId: "s-strict" });
+		container = document.createElement("div") as unknown as HTMLElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<DefaultModelSetting />
+				</I18nProvider>,
+			);
+		});
+
+		const trigger = container.querySelector("button[aria-haspopup='listbox']") as unknown as HTMLElement;
+		await act(async () => trigger.click());
+		const search = document.querySelector("input") as HTMLInputElement | null;
+		expect(search).not.toBeNull();
+		await act(async () => {
+			if (search) {
+				const reactPropsKey = Object.getOwnPropertyNames(search).find(k => k.startsWith("__reactProps$"));
+				const props = reactPropsKey
+					? ((search as unknown as Record<string, unknown>)[reactPropsKey] as {
+							onChange?: (e: { target: { value: string } }) => void;
+						})
+					: undefined;
+				search.value = "made-up/custom-model";
+				props?.onChange?.({ target: { value: "made-up/custom-model" } });
+			}
+		});
+		const listbox = document.querySelector("[role='listbox']");
+		expect(listbox?.querySelectorAll("[role='option']")).toHaveLength(0);
+		expect(listbox?.textContent ?? "").toContain("No models match");
+	});
 });

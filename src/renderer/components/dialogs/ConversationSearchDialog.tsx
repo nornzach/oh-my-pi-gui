@@ -23,6 +23,7 @@ import {
 	useRef,
 	useState,
 } from "react";
+import { createPortal } from "react-dom";
 import type {
 	ConversationSearchResponse,
 	ConversationSearchResult,
@@ -363,6 +364,7 @@ function SearchPanel() {
 				return;
 			}
 			case "Escape":
+				if (!isTopmostDialog(dialogRef.current)) return;
 				if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
 				if (hasBlockingPopup(dialogRef.current)) return;
 				event.preventDefault();
@@ -558,7 +560,7 @@ function SearchPanel() {
 		"flex h-6 w-6 shrink-0 items-center justify-center rounded border border-(--omp-border-muted) text-(--omp-dim) transition-colors hover:text-(--omp-text)";
 	const activeOption = "border-(--omp-border-accent) bg-(--omp-selected-bg) text-(--omp-accent)";
 	const shortcutMod = isMac ? "⌘" : "Ctrl";
-	return (
+	return createPortal(
 		<div
 			className={`omp-dialog-overlay omp-fade-in fixed inset-0 ${DIALOG_OVERLAY_Z} flex items-start justify-center bg-[var(--omp-overlay-bg)] p-4 pt-[12dvh]`}
 			onMouseDown={event => {
@@ -698,7 +700,8 @@ function SearchPanel() {
 					</span>
 				</div>
 			</div>
-		</div>
+		</div>,
+		document.body,
 	);
 }
 

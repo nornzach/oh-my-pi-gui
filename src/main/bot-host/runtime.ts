@@ -12,7 +12,12 @@ import {
 	resolveApprovalChoice,
 } from "../../shared/approval-prompt";
 import { AUTONOMY_TOOL_NAMES, buildAutonomySnapshot } from "../../shared/bot-core/autonomy-snapshot";
-import { isSilentBackgroundBotRun } from "../../shared/bot-core/background-runs";
+import {
+	isInternalHandoffUnreadSuppressed,
+	isSilentBackgroundBotRun,
+	isSilentNoopMessageContent,
+	isSilentUnreadBotRun,
+} from "../../shared/bot-core/background-runs";
 import { BotLab, type BotLabRunScriptResult } from "../../shared/bot-core/bot-lab";
 import { BotBrainFs, isCoreBrainPromptFile } from "../../shared/bot-core/brain-fs";
 import { parseBrowserPageRef } from "../../shared/bot-core/browser-secret-bubble";
@@ -178,6 +183,7 @@ import {
 import { BotRunUsageAccumulator, extractSessionStatsSample, isHeartbeatNoopReply } from "../../shared/bot-core/usage";
 import { HOST_CAPABILITIES, HOST_PROTOCOL_VERSION } from "../../shared/bot-host-version";
 import { type MentionableMember, parseGroupMentions } from "../../shared/bot-mentions";
+import { isHiddenBotStubMessage } from "../../shared/bot-message-preview";
 import { findPresetById } from "../../shared/bot-presets";
 import {
 	ACTIVITY_SOURCE_IDS,
@@ -1041,6 +1047,7 @@ interface ActiveRun {
 	layer1RetryExhausted?: boolean;
 	lastAutoRetryFailure?: string | null;
 	modelOverride?: string | null;
+	failoverActiveModel?: string | null;
 	shortCircuitedRetryError?: string | null;
 	shortCircuitAbortSent?: boolean;
 	suppressWaveNoop?: boolean;
@@ -1054,6 +1061,7 @@ interface ActiveRun {
 	taintProvenance?: string | null;
 	mcpGrantId?: string | null;
 	isManualTrigger?: boolean;
+	isWaitWake?: boolean;
 	originChannel?: { channelId: string; chatId: string } | null;
 	preApprovedAction?: PreApprovedActionGrant | null;
 	speculativeWorktree?: { path: string; branch: string; baseCwd: string; baseHeadSha?: string | null } | null;
@@ -1109,6 +1117,7 @@ interface QueuedRun {
 	taintProvenance?: string | null;
 	mcpGrantId?: string | null;
 	isManualTrigger?: boolean;
+	isWaitWake?: boolean;
 	originChannel?: { channelId: string; chatId: string } | null;
 	preApprovedAction?: PreApprovedActionGrant | null;
 	speculativeWorktreeOverride?: { path: string; branch: string; baseCwd: string; baseHeadSha?: string | null } | null;
@@ -1151,6 +1160,7 @@ interface SwarmWakeParentContext {
 	mcpGrantId: string | null;
 	originChannel: { channelId: string; chatId: string } | null;
 	silentParent: boolean;
+	silentUnreadParent: boolean;
 	routineId: string | null;
 	routineName: string | null;
 	depth: number;
@@ -1383,7 +1393,8 @@ export interface BrowserSecretInjector {
 export class BotRuntime {
 	readonly #store: BotStore;
 	readonly #supervisor: BotHostSupervisor;
-	readonly #events: BotEventBus;
+	readonly #eventBus: BotEventBus;
+	readonly #events: { emit: (event: BotEvent) => SequencedBotEvent };
 	readonly #dataDir: string;
 	readonly #agentDir: string;
 	readonly #ephemeralDataDir: string | null;
@@ -1634,7 +1645,10 @@ export class BotRuntime {
 	constructor(store: BotStore, supervisor: BotHostSupervisor, events: BotEventBus, options?: BotRuntimeOptions) {
 		this.#store = store;
 		this.#supervisor = supervisor;
-		this.#events = events;
+		this.#eventBus = events;
+		this.#events = {
+			emit: event => this.#emitEvent(event),
+		};
 		this.#browserSecretInjector = options?.browserSecretInjector;
 		if (options?.dataDir?.trim()) {
 			this.#dataDir = options.dataDir.trim();
@@ -2935,13 +2949,73 @@ export class BotRuntime {
 		}
 	}
 
+	#emitEvent(event: BotEvent): SequencedBotEvent {
+		if (event.type === "message.created" && event.suppressUnread === undefined) {
+			return this.#eventBus.emit({
+				...event,
+				suppressUnread: this.#computeMessageSuppressUnread(event.message),
+			});
+		}
+		if (event.type === "group.message.created" && event.suppressUnread === undefined) {
+			return this.#eventBus.emit({
+				...event,
+				suppressUnread: this.#computeGroupMessageSuppressUnread(event.message),
+			});
+		}
+		return this.#eventBus.emit(event);
+	}
+
+	#computeMessageSuppressUnread(message: BotMessage): boolean {
+		if (message.role !== "assistant") return true;
+		if (message.threadId) return true;
+		if (!message.runId) return true;
+		const hasMediaOrCard =
+			Boolean(message.viewCard) || Boolean(message.attachments && message.attachments.length > 0);
+		if (!hasMediaOrCard && (isHiddenBotStubMessage(message) || isSilentNoopMessageContent(message.content))) {
+			return true;
+		}
+		const targetBot = this.#store.getBot(message.botId);
+		if (isInternalHandoffUnreadSuppressed(message, Boolean(targetBot?.isMain))) {
+			return true;
+		}
+		const run = this.#store.getRun(message.runId);
+		return this.#isSilentUnreadRun(run);
+	}
+
+	#computeGroupMessageSuppressUnread(message: BotGroupMessage): boolean {
+		if (message.senderKind !== "bot") return true;
+		if (message.sessionId && message.stance !== "synthesis") return true;
+		const session = message.sessionId ? this.#store.getGroupSession(message.sessionId) : null;
+		if (session?.syncWithOrigin) return true;
+		const hasMediaOrCard =
+			Boolean(message.viewCard) || Boolean(message.attachments && message.attachments.length > 0);
+		if (!hasMediaOrCard && (isHiddenBotStubMessage(message) || isSilentNoopMessageContent(message.content))) {
+			return true;
+		}
+		const run = message.runId ? this.#store.getRun(message.runId) : null;
+		if (this.#isSilentUnreadRun(run)) return true;
+		const originRun = session?.originRunId ? this.#store.getRun(session.originRunId) : null;
+		if (this.#isSilentUnreadRun(originRun)) return true;
+		return false;
+	}
+
 	get events(): BotEventBus {
-		return this.#events;
+		return this.#eventBus;
 	}
 
 	async createBot(input: CreateBotInput): Promise<BotProfile> {
 		if (input.engine && input.engine !== "omp") throw new Error("Only the omp engine is available.");
-		const bot = this.#store.createBot(input);
+		let effectiveInput = input;
+		if (input.fallbackModels === undefined && input.parentBotId) {
+			const parent = this.#store.getBot(input.parentBotId);
+			if (parent?.fallbackModels && parent.fallbackModels.length > 0) {
+				const inherited = normalizeFallbackModels(parent.fallbackModels, input.model);
+				if (inherited.length > 0) {
+					effectiveInput = { ...input, fallbackModels: inherited };
+				}
+			}
+		}
+		const bot = this.#store.createBot(effectiveInput);
 		this.#events.emit({ type: "bot.created", bot });
 		this.#recordAudit(bot.id, "bot.create", "info", bot.name);
 		void this.#provision(bot);
@@ -2961,7 +3035,7 @@ export class BotRuntime {
 			updated.autonomyTrack !== previous.autonomyTrack ||
 			updated.computerEnabled !== previous.computerEnabled ||
 			updated.containerProfile !== previous.containerProfile ||
-			updated.workDir !== previous.workDir ||
+			(this.#hostBackend === "native" && updated.workDir !== previous.workDir) ||
 			updated.trustZone !== previous.trustZone;
 		const modelChanged = updated.model !== previous.model;
 		const thinkingChanged = (updated.thinkingLevel ?? null) !== (previous.thinkingLevel ?? null);
@@ -4736,17 +4810,27 @@ export class BotRuntime {
 					const queue = this.#queues.get(run.botId) ?? [];
 					const routine = run.routineId ? this.#store.getRoutine(run.routineId) : null;
 					const restoredMcpGrantId = this.#store.getRunMcpGrantId(run.id);
+					const isRecoveredWaitWake =
+						persisted.scheduledFor == null &&
+						(persisted.prompt.startsWith("[Persistent Wait ") || persisted.prompt.startsWith("[Async Wait "));
+					const directRecoveredRoutine =
+						routine &&
+						persisted.source === "routine" &&
+						!persisted.workRef &&
+						!isRecoveredWaitWake &&
+						routine.botId === run.botId
+							? routine
+							: null;
 					const restoredSuppressNoop =
 						typeof persisted.suppressNoop === "boolean"
 							? persisted.suppressNoop
-							: routine
-								? routine.mode === "heartbeat" ||
-									routine.track === "heartbeat" ||
-									(routine.targetGroupId ? (routine.suppressNoop ?? true) : routine.suppressNoop === true)
-								: Boolean(
-										run.routineId?.startsWith("track:") ||
-											(run.trigger === "routine" && persisted.source === "routine"),
-									);
+							: directRecoveredRoutine
+								? directRecoveredRoutine.mode === "heartbeat" ||
+									directRecoveredRoutine.track === "heartbeat" ||
+									(directRecoveredRoutine.targetGroupId
+										? (directRecoveredRoutine.suppressNoop ?? true)
+										: directRecoveredRoutine.suppressNoop === true)
+								: Boolean(run.routineId?.startsWith("track:") || run.trigger === "routine");
 					const item: QueuedRun = {
 						run,
 						prompt: persisted.prompt,
@@ -4758,6 +4842,7 @@ export class BotRuntime {
 						workRef: persisted.workRef,
 						scheduledFor: persisted.scheduledFor,
 						suppressNoop: restoredSuppressNoop,
+						...(isRecoveredWaitWake ? { isWaitWake: true } : {}),
 						mcpGrantId: restoredMcpGrantId,
 						...(restoredMcpGrantId
 							? {
@@ -4765,14 +4850,15 @@ export class BotRuntime {
 									taintProvenance: `mcp:${restoredMcpGrantId}:recovered`,
 								}
 							: {}),
-						...(routine
+						...(directRecoveredRoutine
 							? {
-									modelOverride: routine.gateModel?.trim() || routine.model?.trim() || null,
+									modelOverride:
+										directRecoveredRoutine.gateModel?.trim() || directRecoveredRoutine.model?.trim() || null,
 									...(run.trigger === "routine"
 										? {
-												precheckCommand: routine.precheckCommand?.trim() || null,
-												precheckArgv: routine.precheckArgv ?? null,
-												routineSnapshot: routine,
+												precheckCommand: directRecoveredRoutine.precheckCommand?.trim() || null,
+												precheckArgv: directRecoveredRoutine.precheckArgv ?? null,
+												routineSnapshot: directRecoveredRoutine,
 											}
 										: {}),
 								}
@@ -7704,6 +7790,10 @@ export class BotRuntime {
 		if (!trimmed && (!attachments || attachments.length === 0)) {
 			throw new Error("Message or attachment is required.");
 		}
+		// UX-D09: Explicit human send into an archived group automatically unarchives it so replies are never buried.
+		if (group.archived) {
+			this.archiveGroup(groupId, false);
+		}
 		this.#cancelAllPhoenixForGroup(groupId);
 
 		const initialHybridMentions = this.#resolveHybridGroupMentions(trimmed, groupId, members);
@@ -8171,6 +8261,7 @@ export class BotRuntime {
 			taintProvenance?: string | null;
 			mcpGrantId?: string | null;
 			isManualTrigger?: boolean;
+			isWaitWake?: boolean;
 			originChannel?: { channelId: string; chatId: string } | null;
 			preApprovedAction?: PreApprovedActionGrant | null;
 			speculativeWorktreeOverride?: {
@@ -8245,6 +8336,7 @@ export class BotRuntime {
 			taintProvenance?: string | null;
 			mcpGrantId?: string | null;
 			isManualTrigger?: boolean;
+			isWaitWake?: boolean;
 			originChannel?: { channelId: string; chatId: string } | null;
 			preApprovedAction?: PreApprovedActionGrant | null;
 			speculativeWorktreeOverride?: {
@@ -8361,6 +8453,7 @@ export class BotRuntime {
 			taintProvenance: extra?.taintProvenance ?? null,
 			mcpGrantId: extra?.mcpGrantId ?? null,
 			isManualTrigger: extra?.isManualTrigger === true,
+			...(extra?.isWaitWake === true ? { isWaitWake: true } : {}),
 			originChannel: extra?.originChannel ?? null,
 			preApprovedAction: extra?.preApprovedAction ?? null,
 			speculativeWorktreeOverride: extra?.speculativeWorktreeOverride ?? null,
@@ -8959,10 +9052,15 @@ export class BotRuntime {
 						(continuationRetries > 0 || dropInlineImagesForNextAttempt) && next.images
 							? { ...next, images: undefined }
 							: next;
+					const failoverActiveModel =
+						activeModel && activeModel !== currentPrimaryKey && !isDefaultPrimaryModelKey(activeModel)
+							? activeModel
+							: null;
 					await this.#execute(bot, next.run.id, activePrompt, execMeta, {
 						...(effectivePreserveSession ? { preserveSession: true } : {}),
 						...(useForceFreshSession ? { forceFreshSession: true } : {}),
 						modelOverride: effectiveModelOverride,
+						failoverActiveModel,
 						...(continuationRetries > 0 ||
 						sessionHealCount > 0 ||
 						failoverSwitches > 0 ||
@@ -9347,7 +9445,14 @@ export class BotRuntime {
 				if (usageSnap.costUsd > 0) {
 					this.#evaluatePostRunBudgetAlerts(botId, usageSnap.costUsd);
 				}
-				if (next.run.routineId && current?.state === "succeeded") {
+				const isDirectRoutineExecution = Boolean(
+					next.run.routineId &&
+						next.source === "routine" &&
+						!next.isWaitWake &&
+						!next.workRef &&
+						(next.routineSnapshot != null || next.scheduledFor != null),
+				);
+				if (isDirectRoutineExecution && next.run.routineId && current?.state === "succeeded") {
 					const routineBefore = this.#store.getRoutine(next.run.routineId);
 					const prevFailures = this.#store.getRoutineConsecutiveFailures(next.run.routineId);
 					if (next.scheduledFor != null) {
@@ -9393,7 +9498,7 @@ export class BotRuntime {
 				}
 				const replyText = this.#lastAssistantTexts.get(next.run.id) ?? "";
 				const suppressedNoop = next.suppressNoop === true && isHeartbeatNoopReply(replyText);
-				if (next.run.routineId && current?.state === "succeeded" && !suppressedNoop) {
+				if (isDirectRoutineExecution && next.run.routineId && current?.state === "succeeded" && !suppressedNoop) {
 					const linkedWaits = this.#store.findOpenWaitsByRoutine(next.run.routineId);
 					if (linkedWaits.length > 0) {
 						const routineTaintLevel = this.#getRunTaintLevel(next.run.id);
@@ -9851,11 +9956,16 @@ export class BotRuntime {
 						activeModel === bot.model.trim()
 							? null
 							: activeModel;
+					const failoverActiveModel =
+						activeModel && activeModel !== currentPrimaryKey && !isDefaultPrimaryModelKey(activeModel)
+							? activeModel
+							: null;
 					await this.#execute(bot, next.run.id, activePrompt, execMeta, {
 						parallelBranch: true,
 						...(preserveSessionForNextAttempt ? { preserveSession: true } : {}),
 						...(useForceFreshSession ? { forceFreshSession: true } : {}),
 						modelOverride: effectiveModelOverride,
+						failoverActiveModel,
 						...(continuationRetries > 0 ||
 						sessionHealCount > 0 ||
 						failoverSwitches > 0 ||
@@ -12831,6 +12941,7 @@ export class BotRuntime {
 		label: string,
 		options?: {
 			skipIfOriginSilent?: boolean;
+			triggeringRoutineId?: string | null;
 			initialTaintLevel?: BotTaintLevel;
 			taintProvenance?: string | null;
 		},
@@ -12840,18 +12951,31 @@ export class BotRuntime {
 			return null;
 		}
 		const originRun = wait.originRunId ? this.#store.getRun(wait.originRunId) : null;
+		const originRoutine = originRun?.routineId ? this.#store.getRoutine(originRun.routineId) : null;
 		const originWasSilent = Boolean(
-			originRun && isSilentBackgroundBotRun(originRun, this.#store.listRoutines(wait.botId)),
+			originRun && isSilentBackgroundBotRun(originRun, originRoutine ? [originRoutine] : undefined),
 		);
+		const originWasSilentUnread = Boolean(originRun && this.#isSilentUnreadRun(originRun));
 		if (options?.skipIfOriginSilent && originWasSilent) {
 			return null;
 		}
 		const targetGroupId = wait.groupId && this.#store.getGroup(wait.groupId) ? wait.groupId : null;
+		const preferredRoutineId =
+			originRun?.routineId && !originRun.routineId.startsWith("track:")
+				? originRun.routineId
+				: options?.triggeringRoutineId && !options.triggeringRoutineId.startsWith("track:")
+					? options.triggeringRoutineId
+					: (originRun?.routineId ?? null);
+		const childRoutineId = this.#resolvePropagatedChildRoutineId(
+			originWasSilent,
+			originWasSilentUnread,
+			preferredRoutineId,
+		);
 		const run = await this.#enqueue(
 			bot.id,
 			prompt,
 			originWasSilent ? "routine" : "manual",
-			originWasSilent ? (originRun?.routineId ?? "track:background") : null,
+			childRoutineId,
 			"queue",
 			originWasSilent ? "routine" : "manual",
 			label,
@@ -12862,6 +12986,7 @@ export class BotRuntime {
 			{
 				suppressNoop: originWasSilent,
 				isManualTrigger: !originWasSilent,
+				isWaitWake: true,
 				...(options?.initialTaintLevel && options.initialTaintLevel !== "none"
 					? {
 							initialTaintLevel: options.initialTaintLevel,
@@ -12988,17 +13113,15 @@ export class BotRuntime {
 					routineName,
 					payload: routineOutput.trim() || undefined,
 				});
-				const runId = await this.#enqueueWaitContinuation(
-					woken,
-					prompt,
-					routineName || "Wait Routine",
-					routineTaintLevel === "external_untrusted"
+				const runId = await this.#enqueueWaitContinuation(woken, prompt, routineName || "Wait Routine", {
+					triggeringRoutineId: routineId,
+					...(routineTaintLevel === "external_untrusted"
 						? {
-								initialTaintLevel: "external_untrusted",
+								initialTaintLevel: "external_untrusted" as const,
 								taintProvenance: `wait_routine:${routineId}:${triggeringRunId}`,
 							}
-						: undefined,
-				).catch(() => null);
+						: {}),
+				}).catch(() => null);
 				this.#recordAudit(
 					woken.botId,
 					"wait.woken",
@@ -14480,6 +14603,7 @@ export class BotRuntime {
 			preserveSession?: boolean;
 			forceFreshSession?: boolean;
 			modelOverride?: string | null;
+			failoverActiveModel?: string | null;
 			originalPrompt?: string;
 		},
 	): Promise<void> {
@@ -14738,6 +14862,12 @@ export class BotRuntime {
 		const holdDraftForAdvisor = shadowAdvisorCandidate && !meta?.groupId;
 		const effectiveModelOverride =
 			options?.modelOverride !== undefined ? options.modelOverride : (meta?.modelOverride ?? null);
+		const resolvedFailoverActiveModel =
+			options?.failoverActiveModel !== undefined
+				? options.failoverActiveModel
+				: options?.modelOverride && options.modelOverride !== meta?.modelOverride
+					? (options?.modelOverride ?? null)
+					: null;
 
 		const activeRun: ActiveRun = {
 			runId,
@@ -14756,6 +14886,7 @@ export class BotRuntime {
 			isPhoenixResurrection: meta?.isPhoenixResurrection === true,
 			suppressWaveNoop: meta?.suppressWaveNoop === true,
 			modelOverride: effectiveModelOverride,
+			failoverActiveModel: resolvedFailoverActiveModel,
 			shortCircuitedRetryError: null,
 			shortCircuitAbortSent: false,
 			pendingStepIdsByTool: new Map(),
@@ -17944,17 +18075,14 @@ export class BotRuntime {
 											? undefined
 											: parseExecutionModeArg(args, target.workDir ?? this.workspaceDirFor(target.id));
 									const silentParent = this.#isSilentActiveRun(active, liveActor.id);
+									const silentUnreadParent = this.#isSilentUnreadActiveRun(active);
 									const replyWaiter = Promise.withResolvers<string>();
 									replyWaiter.promise.catch(() => {});
 									const run = await this.#enqueue(
 										target.id,
 										prompt,
 										silentParent ? "routine" : "message",
-										silentParent
-											? active.routineId?.startsWith("track:")
-												? active.routineId
-												: "track:background"
-											: null,
+										this.#resolvePropagatedChildRoutineId(silentParent, silentUnreadParent, active.routineId),
 										"queue",
 										"handoff",
 										silentParent ? active.routineName : null,
@@ -18703,6 +18831,7 @@ export class BotRuntime {
 			mcpGrantId: active.mcpGrantId ?? this.#store.getRunMcpGrantId(active.runId) ?? null,
 			originChannel: active.originChannel ?? null,
 			silentParent: this.#isSilentActiveRun(active, bot.id),
+			silentUnreadParent: this.#isSilentUnreadActiveRun(active),
 			routineId: active.routineId ?? null,
 			routineName: active.routineName ?? null,
 			depth: active.depth,
@@ -18972,11 +19101,11 @@ export class BotRuntime {
 				parentContext.fromBotId,
 				wakePrompt,
 				"message",
-				parentContext.silentParent
-					? parentContext.routineId?.startsWith("track:")
-						? parentContext.routineId
-						: "track:background"
-					: null,
+				this.#resolvePropagatedChildRoutineId(
+					parentContext.silentParent,
+					parentContext.silentUnreadParent,
+					parentContext.routineId,
+				),
 				"queue",
 				"handoff",
 				parentContext.silentParent ? parentContext.routineName : null,
@@ -19425,12 +19554,13 @@ export class BotRuntime {
 					? `${teamGroupBlock}[Delegated Work #${delegation.workRef} from ${bot.name} — Ownership Transferred to ${target.name}]\nYou are now the responsible owner for converging this task.\n\n${goal}`
 					: `${teamGroupBlock}[Delegated Work #${delegation.workRef} from ${bot.name}]\n${goal}`;
 			const silentParent = this.#isSilentActiveRun(active, bot.id);
+			const silentUnreadParent = this.#isSilentUnreadActiveRun(active);
 			const parentMcpGrantId = active.mcpGrantId ?? this.#store.getRunMcpGrantId(active.runId);
 			const run = await this.#enqueue(
 				target.id,
 				handoffPrompt,
 				silentParent ? "routine" : "message",
-				silentParent ? (active.routineId?.startsWith("track:") ? active.routineId : "track:background") : null,
+				this.#resolvePropagatedChildRoutineId(silentParent, silentUnreadParent, active.routineId),
 				"queue",
 				"handoff",
 				silentParent ? active.routineName : null,
@@ -19761,11 +19891,7 @@ export class BotRuntime {
 							entry.fromBotId,
 							recoveryPrompt,
 							"message",
-							silentParent
-								? active.routineId?.startsWith("track:")
-									? active.routineId
-									: "track:background"
-								: null,
+							this.#resolvePropagatedChildRoutineId(silentParent, silentUnreadParent, active.routineId),
 							"queue",
 							"handoff",
 							silentParent ? active.routineName : null,
@@ -21602,6 +21728,8 @@ export class BotRuntime {
 							task: ParsedSwarmFanoutTask;
 							parsedBot: ParsedCreateBotToolArgs;
 							rawCreateArgs: Record<string, unknown>;
+							hasExplicitModel: boolean;
+							templateBot?: BotProfile | null;
 							serialized: boolean;
 					  };
 				const plannedTasks: PlannedSwarmTask[] = [];
@@ -21670,6 +21798,8 @@ export class BotRuntime {
 								task,
 								parsedBot: parsedTwin,
 								rawCreateArgs: twinRawArgs,
+								hasExplicitModel: task.model !== undefined,
+								templateBot: existingBot,
 								serialized: false,
 							});
 						} else {
@@ -21698,7 +21828,15 @@ export class BotRuntime {
 							hostMode: "remote",
 							workspaceDefaultApprovalMode: workspaceDefault,
 						});
-						plannedTasks.push({ kind: "spawn", task, parsedBot, rawCreateArgs, serialized: false });
+						plannedTasks.push({
+							kind: "spawn",
+							task,
+							parsedBot,
+							rawCreateArgs,
+							hasExplicitModel: task.model !== undefined,
+							templateBot: null,
+							serialized: false,
+						});
 					}
 				}
 
@@ -21832,11 +21970,21 @@ export class BotRuntime {
 						// P2-29: Never silently fall back to the Chief preset on unknown or "chief" archetype strings.
 						const rawPreset = plan.parsedBot.archetype ? findPresetById(plan.parsedBot.archetype) : undefined;
 						const archetypePreset = rawPreset && rawPreset.id !== "chief" ? rawPreset : undefined;
+						const freshParentForSpawn = this.#store.getBot(liveActor.id) ?? liveActor;
+						const inheritedModels = this.#resolveInheritedSubBotModels({
+							parentBot: freshParentForSpawn,
+							active,
+							...(plan.hasExplicitModel ? { explicitModel: plan.parsedBot.model } : {}),
+							templateBot: plan.templateBot ?? null,
+						});
 						const created = await this.createBot({
 							name: uniqueName,
 							role: plan.parsedBot.role || archetypePreset?.defaultRole.en,
 							instructions: plan.parsedBot.instructions || archetypePreset?.instructions.en || "",
-							model: plan.parsedBot.model,
+							model: inheritedModels.model,
+							...(inheritedModels.fallbackModels !== undefined
+								? { fallbackModels: inheritedModels.fallbackModels }
+								: {}),
 							avatarShape: plan.parsedBot.avatarShape ?? archetypePreset?.avatarShape,
 							avatarColor: plan.parsedBot.avatarColor ?? archetypePreset?.avatarColor,
 							approvalMode: plan.parsedBot.approvalMode,
@@ -22724,13 +22872,14 @@ export class BotRuntime {
 							hasUntrustedData ? "external_untrusted" : "none",
 						);
 						const silentParent = this.#isSilentActiveRun(active, liveActor.id);
+						const silentUnreadParent = this.#isSilentUnreadActiveRun(active);
 						const parentMcpGrantId = active.mcpGrantId ?? this.#store.getRunMcpGrantId(active.runId);
 						const childTrigger: BotRun["trigger"] = silentParent ? "routine" : "message";
-						const childRoutineId = silentParent
-							? active.routineId?.startsWith("track:")
-								? active.routineId
-								: "track:background"
-							: null;
+						const childRoutineId = this.#resolvePropagatedChildRoutineId(
+							silentParent,
+							silentUnreadParent,
+							active.routineId,
+						);
 						const wakeWaiter = Promise.withResolvers<string>();
 						void wakeWaiter.promise.catch(() => undefined);
 						try {
@@ -22971,12 +23120,13 @@ export class BotRuntime {
 					hasUntrustedData ? "external_untrusted" : "none",
 				);
 				const silentParent = this.#isSilentActiveRun(active, liveActor.id);
+				const silentUnreadParent = this.#isSilentUnreadActiveRun(active);
 				const childTrigger: BotRun["trigger"] = silentParent ? "routine" : "message";
-				const childRoutineId = silentParent
-					? active.routineId?.startsWith("track:")
-						? active.routineId
-						: "track:background"
-					: null;
+				const childRoutineId = this.#resolvePropagatedChildRoutineId(
+					silentParent,
+					silentUnreadParent,
+					active.routineId,
+				);
 				const replyWaiter = Promise.withResolvers<string>();
 				void replyWaiter.promise.catch(() => undefined);
 				let targetRun: BotRun;
@@ -23489,12 +23639,21 @@ export class BotRuntime {
 				}
 				const rawPreset = parsed.archetype ? findPresetById(parsed.archetype) : undefined;
 				const archetypePreset = rawPreset && rawPreset.id !== "chief" ? rawPreset : undefined;
+				const freshParentForCreate = this.#store.getBot(liveActor.id) ?? liveActor;
+				const inheritedModels = this.#resolveInheritedSubBotModels({
+					parentBot: freshParentForCreate,
+					active,
+					...(args.model !== undefined ? { explicitModel: parsed.model } : {}),
+					...(args.fallbackModels !== undefined ? { explicitFallbackModels: parsed.fallbackModels } : {}),
+				});
 				const created = await this.createBot({
 					name: parsed.name,
 					role: parsed.role || archetypePreset?.defaultRole.en,
 					instructions: parsed.instructions || archetypePreset?.instructions.en || "",
-					model: parsed.model,
-					...(parsed.fallbackModels !== undefined ? { fallbackModels: parsed.fallbackModels } : {}),
+					model: inheritedModels.model,
+					...(inheritedModels.fallbackModels !== undefined
+						? { fallbackModels: inheritedModels.fallbackModels }
+						: {}),
 					avatarShape: parsed.avatarShape ?? archetypePreset?.avatarShape,
 					avatarColor: parsed.avatarColor ?? archetypePreset?.avatarColor,
 					approvalMode: parsed.approvalMode,
@@ -24147,17 +24306,14 @@ export class BotRuntime {
 									hasUntrustedData ? "external_untrusted" : "none",
 								);
 								const silentParent = this.#isSilentActiveRun(active, liveActor.id);
+								const silentUnreadParent = this.#isSilentUnreadActiveRun(active);
 								const replyWaiter = Promise.withResolvers<string>();
 								void replyWaiter.promise.catch(() => undefined);
 								const run = await this.#enqueue(
 									target.id,
 									triggerPrompt,
 									silentParent ? "routine" : "message",
-									silentParent
-										? active.routineId?.startsWith("track:")
-											? active.routineId
-											: "track:background"
-										: null,
+									this.#resolvePropagatedChildRoutineId(silentParent, silentUnreadParent, active.routineId),
 									"queue",
 									"handoff",
 									silentParent ? active.routineName : null,
@@ -24503,17 +24659,14 @@ export class BotRuntime {
 									hasUntrustedData ? "external_untrusted" : "none",
 								);
 								const silentParent = this.#isSilentActiveRun(active, liveActor.id);
+								const silentUnreadParent = this.#isSilentUnreadActiveRun(active);
 								const replyWaiter = Promise.withResolvers<string>();
 								void replyWaiter.promise.catch(() => undefined);
 								const run = await this.#enqueue(
 									target.id,
 									triggerPrompt,
 									silentParent ? "routine" : "message",
-									silentParent
-										? active.routineId?.startsWith("track:")
-											? active.routineId
-											: "track:background"
-										: null,
+									this.#resolvePropagatedChildRoutineId(silentParent, silentUnreadParent, active.routineId),
 									"queue",
 									"handoff",
 									silentParent ? active.routineName : null,
@@ -27776,7 +27929,7 @@ export class BotRuntime {
 				bundle.workspaceSettings.dailySpendCapUsd === null ||
 				(typeof bundle.workspaceSettings.dailySpendCapUsd === "number" &&
 					Number.isFinite(bundle.workspaceSettings.dailySpendCapUsd) &&
-					bundle.workspaceSettings.dailySpendCapUsd >= 0)
+					bundle.workspaceSettings.dailySpendCapUsd >= 0.01)
 			) {
 				wsPatch.dailySpendCapUsd = bundle.workspaceSettings.dailySpendCapUsd;
 			}
@@ -27784,7 +27937,7 @@ export class BotRuntime {
 				bundle.workspaceSettings.monthlySpendCapUsd === null ||
 				(typeof bundle.workspaceSettings.monthlySpendCapUsd === "number" &&
 					Number.isFinite(bundle.workspaceSettings.monthlySpendCapUsd) &&
-					bundle.workspaceSettings.monthlySpendCapUsd >= 0)
+					bundle.workspaceSettings.monthlySpendCapUsd >= 0.01)
 			) {
 				wsPatch.monthlySpendCapUsd = bundle.workspaceSettings.monthlySpendCapUsd;
 			}
@@ -29289,9 +29442,11 @@ export class BotRuntime {
 	async #probeDockerWorkspaceHasGitRepo(bots: readonly BotProfile[]): Promise<boolean> {
 		const activeBots = bots.filter(b => b.status !== "stopped");
 		for (const bot of activeBots) {
-			const cwd = bot.workDir?.trim() || "/data/workspace";
+			// UX-C04: Docker containers always execute in /data/workspace (never probe host paths inside containers).
 			const res = await this.#supervisor
-				.command(bot.id, ["git", "-C", cwd, "rev-parse", "--git-dir"], undefined, { timeoutMs: 3_000 })
+				.command(bot.id, ["git", "-C", "/data/workspace", "rev-parse", "--git-dir"], undefined, {
+					timeoutMs: 3_000,
+				})
 				.catch(() => null);
 			if (res?.exitCode === 0 && res.stdout.trim()) {
 				return true;
@@ -30188,14 +30343,41 @@ export class BotRuntime {
 		}
 	}
 
-	#isSilentActiveRun(active: ActiveRun, botId: string): boolean {
+	#isSilentActiveRun(active: ActiveRun, _botId: string): boolean {
+		const routine = active.routineId ? this.#store.getRoutine(active.routineId) : null;
 		return Boolean(
 			active.suppressNoop ||
 				isSilentBackgroundBotRun(
 					{ trigger: active.trigger, routineId: active.routineId, groupId: active.groupId },
-					this.#store.listRoutines(botId),
+					routine ? [routine] : undefined,
 				),
 		);
+	}
+
+	#isSilentUnreadRun(run: Pick<BotRun, "routineId" | "trigger" | "groupId"> | null | undefined): boolean {
+		if (!run) return false;
+		const routine = run.routineId ? this.#store.getRoutine(run.routineId) : null;
+		return isSilentUnreadBotRun(run, routine ? [routine] : undefined);
+	}
+
+	#isSilentUnreadActiveRun(active: ActiveRun): boolean {
+		return this.#isSilentUnreadRun({
+			trigger: active.trigger,
+			routineId: active.routineId,
+			groupId: active.groupId,
+		});
+	}
+
+	#resolvePropagatedChildRoutineId(
+		silentChrome: boolean,
+		silentUnread: boolean,
+		routineId: string | null | undefined,
+	): string | null {
+		if (!silentChrome) return null;
+		if (!silentUnread && routineId && !routineId.startsWith("track:")) {
+			return routineId;
+		}
+		return routineId?.startsWith("track:") ? routineId : "track:background";
 	}
 
 	async triggerBackgroundTrack(botId: string, track: Exclude<BotRoutineTrack, "custom">): Promise<BotRun> {
@@ -30850,6 +31032,11 @@ export class BotRuntime {
 	clearGroupMessages(groupId: string): { ok: true; clearedCount: number } {
 		const group = this.#store.getGroup(groupId);
 		if (!group) throw new Error("Group not found.");
+		// UX-D13: Refuse clearing group history while a War-Room session is running or paused.
+		const activeSession = this.#store.getActiveGroupSession(groupId);
+		if (activeSession || this.#activeGroupSessions.has(groupId)) {
+			throw new RequestBodyError("Cannot clear group history while a War-Room session is active or paused.", 409);
+		}
 		const clearedCount = this.#store.clearGroupMessages(groupId);
 		this.#events.emit({ type: "group.messages.cleared", groupId, clearedCount });
 		const chief = this.#store.listBots().find(b => b.isMain);
@@ -31579,6 +31766,45 @@ export class BotRuntime {
 				this.#inboundCompanionInvokes.delete(params.invokeKey);
 			}
 		}
+	}
+
+	#resolveInheritedSubBotModels(params: {
+		parentBot: BotProfile;
+		active: ActiveRun;
+		explicitModel?: string;
+		explicitFallbackModels?: readonly string[];
+		templateBot?: BotProfile | null;
+	}): { model: string; fallbackModels?: string[] } {
+		const hasExplicitModel = params.explicitModel !== undefined;
+		const failoverModel = params.active.failoverActiveModel?.trim() || "";
+		const templateBot = params.templateBot ?? null;
+		const parentPrimary = params.parentBot.model.trim();
+
+		let model: string;
+		if (hasExplicitModel) {
+			model = params.explicitModel!.trim();
+		} else if (templateBot) {
+			const templatePrimary = templateBot.model.trim();
+			model = failoverModel && templatePrimary === parentPrimary ? failoverModel : templatePrimary;
+		} else {
+			model = failoverModel || parentPrimary;
+		}
+
+		if (params.explicitFallbackModels !== undefined) {
+			return {
+				model,
+				fallbackModels: normalizeFallbackModels(params.explicitFallbackModels, model),
+			};
+		}
+
+		const candidateFallbacks = templateBot
+			? [...(templateBot.fallbackModels ?? []), ...(params.parentBot.fallbackModels ?? [])]
+			: (params.parentBot.fallbackModels ?? []);
+		const inheritedFallbacks = normalizeFallbackModels(candidateFallbacks, model);
+		return {
+			model,
+			...(inheritedFallbacks.length > 0 ? { fallbackModels: inheritedFallbacks } : {}),
+		};
 	}
 
 	async #cancelInboundCompanionBotInvoke(invokeKey: string): Promise<boolean> {

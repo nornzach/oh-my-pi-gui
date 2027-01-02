@@ -211,6 +211,7 @@ export function formatPlatformShortcutText(text: string, platform: ShortcutPlatf
 interface EscapeCapable {
 	key: string;
 	keyCode?: number;
+	defaultPrevented?: boolean;
 	isComposing?: boolean;
 	nativeEvent?: { isComposing?: boolean };
 	preventDefault(): void;
@@ -222,6 +223,7 @@ interface EscapeCapable {
  * that closes on Escape must consume it or the running agent dies with it.
  */
 export function onEscape(event: EscapeCapable, dismiss: () => void): boolean {
+	if (event.defaultPrevented) return false;
 	if (isImeKeyEvent(event)) return false;
 	if (event.key !== "Escape") return false;
 	event.preventDefault();

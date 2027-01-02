@@ -23,6 +23,7 @@ import type {
 	IpcTabWorktree,
 	SessionInfo,
 	SessionKind,
+	SidecarErrorCode,
 	TabStatus,
 } from "../../shared/ipc-types";
 import type { ExtensionUIRequest, RpcResponse, RpcSessionState } from "../../shared/rpc-types";
@@ -77,6 +78,8 @@ export interface SessionTab {
 	folderTabId?: string;
 	cwd: string;
 	status: TabStatus;
+	/** Structured error code when this tab's sidecar failed (e.g. "missing_workspace"; UX-B02). */
+	errorCode?: SidecarErrorCode | null;
 	/** Automatic transcript compaction is in flight in this tab's sidecar. */
 	compacting?: boolean;
 	backgroundCompacting?: boolean;
@@ -472,6 +475,8 @@ export interface TabsStore {
 	moveTab: (id: string, targetId: string, side: TabDropSide) => void;
 	/** Close a tab (keeps ≥1). Closing the active tab activates its neighbor first. */
 	closeTab: (id: string) => Promise<void>;
+	/** Recover an errored/missing-workspace tab by pointing its sidecar to `newCwd` (UX-B02). */
+	relocateTabCwd: (tabId: string, newCwd: string) => Promise<boolean>;
 	/** Merge a TAB_STATUS push: upsert the entry, stamp unreadDone when a
 	 * background run settles (running → ready while not active). */
 	applyTabStatus: (payload: IpcTabStatusPayload) => void;
@@ -681,6 +686,7 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 					folderTabId: info.folderTabId,
 					cwd: info.cwd || existing?.cwd || "",
 					status: info.status,
+					errorCode: info.status === "error" ? (info.errorCode ?? existing?.errorCode ?? null) : null,
 					compacting: info.compacting ?? existing?.compacting ?? false,
 					backgroundCompacting: info.backgroundCompacting ?? existing?.backgroundCompacting ?? false,
 					kind: info.kind ?? existing?.kind ?? "agent",
@@ -712,6 +718,11 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 				};
 				if (!tabAwaitsTranscript(nextTab)) {
 					sessionRuntimeStore<MessagesStore>(info.tabId, "messages")?.getState().markTranscriptHydrated();
+				}
+				if (nextTab.status === "error") {
+					sessionRuntimeStore<SessionStore>(info.tabId, "session")
+						?.getState()
+						.setStatus("error", nextTab.cwd, nextTab.errorCode ?? null);
 				}
 				merged.push(nextTab);
 			}
@@ -761,6 +772,29 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 		const activeTabId = get().activeTabId;
 		setFocusedSessionRuntime(activeTabId);
 		if (activeTabId) {
+			const activeTabNow = get().tabs.find(entry => entry.id === activeTabId);
+			if (
+				activeTabNow?.status === "error" &&
+				!activeTabNow.errorCode &&
+				typeof window.omp.sidecar?.getStatus === "function"
+			) {
+				void window.omp.sidecar
+					.getStatus()
+					.then(sidecarStatus => {
+						if (!sidecarStatus?.errorCode || isTabClosed(activeTabId)) return;
+						set(state => ({
+							tabs: state.tabs.map(tab =>
+								tab.id === activeTabId && tab.status === "error"
+									? { ...tab, errorCode: sidecarStatus.errorCode }
+									: tab,
+							),
+						}));
+						sessionRuntimeStore<SessionStore>(activeTabId, "session")
+							?.getState()
+							.setStatus("error", sidecarStatus.cwd || activeTabNow.cwd, sidecarStatus.errorCode);
+					})
+					.catch(() => undefined);
+			}
 			try {
 				const visible = visibleTabIds(get());
 				const routed = await routeTabView(activeTabId, visible, get().groups);
@@ -1185,6 +1219,39 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 			}
 		},
 
+		relocateTabCwd: async (tabId, newCwd) => {
+			const trimmed = newCwd.trim();
+			if (!trimmed || isTabClosed(tabId) || isTabClosing(tabId)) return false;
+			const target = get().tabs.find(tab => tab.id === tabId);
+			if (!target) return false;
+			if (get().activeTabId !== tabId) {
+				await get().switchTab(tabId);
+			}
+			if (isTabClosed(tabId) || isTabClosing(tabId) || get().activeTabId !== tabId) return false;
+			const setProject = window.omp.sidecar?.setProject;
+			if (typeof setProject !== "function") return false;
+			let ok = false;
+			try {
+				ok = await setProject(trimmed);
+			} catch {
+				return false;
+			}
+			if (!ok || isTabClosed(tabId)) return false;
+			set(state => ({
+				tabs: state.tabs.map(tab =>
+					tab.id === tabId ? { ...tab, cwd: trimmed, status: "restarting", errorCode: null } : tab,
+				),
+			}));
+			const session = sessionRuntimeStore<SessionStore>(tabId, "session");
+			if (session) {
+				session.getState().setStatus("restarting", trimmed, null);
+			} else if (get().activeTabId === tabId) {
+				useSessionStore.getState().setStatus("restarting", trimmed, null);
+			}
+			sessionRuntimeStore<ModelStore>(tabId, "model")?.getState().bindWorkspaceCwd(trimmed);
+			return true;
+		},
+
 		applyTabStatus: payload => {
 			if (isTabClosed(payload.tabId) || isTabClosing(payload.tabId)) return;
 			const state = get();
@@ -1228,6 +1295,8 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 				payload.status === "ready" &&
 				!sessionChanged;
 			let nextTabSnapshot: SessionTab | undefined;
+			const nextErrorCode: SidecarErrorCode | null =
+				payload.status === "error" ? (payload.errorCode ?? previous?.errorCode ?? null) : null;
 			set(current => {
 				const index = current.tabs.findIndex(tab => tab.id === payload.tabId);
 				const next: SessionTab = {
@@ -1235,6 +1304,7 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 					folderTabId: payload.folderTabId,
 					cwd: resolvedCwd,
 					status: payload.status,
+					errorCode: nextErrorCode,
 					compacting: payload.compacting ?? previous?.compacting ?? false,
 					backgroundCompacting: payload.backgroundCompacting ?? previous?.backgroundCompacting ?? false,
 					kind: payload.kind ?? previous?.kind ?? "agent",
@@ -1296,7 +1366,9 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 			}
 			const session = sessionRuntimeStore<SessionStore>(payload.tabId, "session");
 			if (session) {
-				session.getState().setStatus(payload.status === "running" ? "ready" : payload.status, payload.cwd);
+				session
+					.getState()
+					.setStatus(payload.status === "running" ? "ready" : payload.status, payload.cwd, nextErrorCode);
 				session.setState({
 					isStreaming: payload.status === "running",
 					isCompacting: payload.compacting ?? session.getState().isCompacting,
@@ -1305,7 +1377,9 @@ export const useTabsStore = create<TabsStore>()((set, get) => {
 					...(payload.retry !== undefined ? { retryInfo: payload.retry } : {}),
 				});
 			} else if (active) {
-				useSessionStore.getState().setStatus(payload.status === "running" ? "ready" : payload.status, payload.cwd);
+				useSessionStore
+					.getState()
+					.setStatus(payload.status === "running" ? "ready" : payload.status, payload.cwd, nextErrorCode);
 				useSessionStore.setState({ isStreaming: payload.status === "running" });
 			}
 			if (

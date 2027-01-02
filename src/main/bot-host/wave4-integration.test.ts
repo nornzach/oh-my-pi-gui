@@ -31,10 +31,12 @@ class FakeExecConnection implements ExecSession {
 	readonly #controller: FakeExecSession;
 	readonly #toolWaiters = new Map<string, (res: { text: string; isError: boolean }) => void>();
 	#toolSeq = 0;
+	currentModel: string;
 
-	constructor(controller: FakeExecSession, onFrame: (frame: Record<string, unknown>) => void) {
+	constructor(controller: FakeExecSession, onFrame: (frame: Record<string, unknown>) => void, initialModel = "") {
 		this.#controller = controller;
 		this.#onFrame = onFrame;
+		this.currentModel = initialModel;
 		queueMicrotask(() => onFrame({ type: "ready" }));
 	}
 
@@ -62,6 +64,15 @@ class FakeExecConnection implements ExecSession {
 				const text = result?.content?.map(part => part.text ?? "").join("") ?? "";
 				resolve({ text, isError: rec.isError === true });
 			}
+			return;
+		}
+		if (type === "set_model" && id) {
+			const provider = typeof rec.provider === "string" ? rec.provider : "";
+			const modelId = typeof rec.modelId === "string" ? rec.modelId : "";
+			if (provider && modelId) {
+				this.currentModel = `${provider}/${modelId}`;
+			}
+			queueMicrotask(() => this.emit({ type: "response", id, success: true, data: {} }));
 			return;
 		}
 		if (type === "get_state" && id) {
@@ -119,8 +130,8 @@ class FakeExecSession {
 	readonly receivedPrompts: string[] = [];
 	closeCount = 0;
 
-	spawnConnection(onFrame: (frame: Record<string, unknown>) => void): FakeExecConnection {
-		return new FakeExecConnection(this, onFrame);
+	spawnConnection(onFrame: (frame: Record<string, unknown>) => void, initialModel = ""): FakeExecConnection {
+		return new FakeExecConnection(this, onFrame, initialModel);
 	}
 }
 
@@ -163,7 +174,7 @@ function createHybridNativeSupervisor(
 		fetchVncAsset: (botId, assetPath) => nativeSup.fetchVncAsset(botId, assetPath),
 		openVncSocket: botId => nativeSup.openVncSocket(botId),
 		openTerminal: (botId, opts, cbs) => nativeSup.openTerminal(botId, opts, cbs),
-		connectExec: async (bot, _token, onFrame) => getSession(bot.id).spawnConnection(onFrame),
+		connectExec: async (bot, _token, onFrame) => getSession(bot.id).spawnConnection(onFrame, bot.model),
 		dispose: () => nativeSup.dispose(),
 	};
 	return { supervisor, nativeSup };
@@ -831,5 +842,386 @@ describe("Wave 4 live loopback BotHostServer integration", () => {
 		expect(nestedSweep.deletedSessions).toBeGreaterThanOrEqual(1);
 		expect(fs.existsSync(nestedOld)).toBe(false);
 		expect(fs.existsSync(nestedActive)).toBe(true);
+	});
+
+	test("Bug #2 parity: sub-bots created via create_bot and swarm_fanout inherit parent fallbackModels and post-failover active working model", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-w4-failover-inherit-"));
+		const store = new BotStore(path.join(tmpDir, "bot-host.db"));
+		const events = new BotEventBus();
+		const sessions = new Map<string, FakeExecSession>();
+		const getSession = (botId: string): FakeExecSession => {
+			let s = sessions.get(botId);
+			if (!s) {
+				s = new FakeExecSession();
+				sessions.set(botId, s);
+			}
+			return s;
+		};
+
+		const { supervisor, nativeSup } = createHybridNativeSupervisor(tmpDir, getSession);
+		const runtime = new BotRuntime(store, supervisor, events, {
+			hostBackend: "native",
+			dataDir: tmpDir,
+			forkOmpRpcSupported: false,
+			modelCooldownMs: 60_000,
+		});
+		cleanups.push(async () => {
+			await runtime.dispose();
+			await nativeSup.dispose();
+			store.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		});
+
+		const chief = store.ensureChiefBot();
+		store.updateBot(chief.id, {
+			status: "ready",
+			model: "stepfun/broken-401",
+			fallbackModels: ["anthropic/claude-sonnet-4-6", "openai/gpt-4o", "anthropic/claude-sonnet-4-6"],
+		});
+
+		// 1) Pre-failover inheritance: inherits parent fallbackModels (deduplicated, excluding own primary)
+		// and respects explicit fallbackModels: [] opt-out.
+		type ToolResult = { text: string; isError: boolean };
+		const preBox: { inherited?: ToolResult; explicit?: ToolResult; optOut?: ToolResult } = {};
+		getSession(chief.id).onPrompt = async (_prompt, conn) => {
+			preBox.inherited = await conn.invokeHostTool("create_bot", {
+				name: "PreFailoverWorker",
+				role: "Worker",
+				instructions: "Do work",
+			});
+			preBox.explicit = await conn.invokeHostTool("create_bot", {
+				name: "ExplicitModelWorker",
+				role: "Worker",
+				instructions: "Do work",
+				model: "openai/gpt-4o",
+			});
+			preBox.optOut = await conn.invokeHostTool("create_bot", {
+				name: "OptOutWorker",
+				role: "Worker",
+				instructions: "Do work",
+				fallbackModels: [],
+			});
+			return "Created pre-failover workers";
+		};
+		const preRun = await runtime.sendMessage(chief.id, "Spawn pre-failover workers");
+		await waitUntil(() => store.getRun(preRun.id)?.state === "succeeded", 4_000, "pre-failover run");
+		expect(preBox.inherited?.isError).toBe(false);
+		expect(preBox.explicit?.isError).toBe(false);
+		expect(preBox.optOut?.isError).toBe(false);
+
+		const preWorker = store.listBots().find(b => b.name === "PreFailoverWorker");
+		expect(preWorker?.model).toBe("stepfun/broken-401");
+		expect(preWorker?.fallbackModels).toEqual(["anthropic/claude-sonnet-4-6", "openai/gpt-4o"]);
+
+		const explicitWorker = store.listBots().find(b => b.name === "ExplicitModelWorker");
+		expect(explicitWorker?.model).toBe("openai/gpt-4o");
+		expect(explicitWorker?.fallbackModels).toEqual(["anthropic/claude-sonnet-4-6"]);
+
+		const optOutWorker = store.listBots().find(b => b.name === "OptOutWorker");
+		expect(optOutWorker?.model).toBe("stepfun/broken-401");
+		expect(optOutWorker?.fallbackModels ?? []).toEqual([]);
+
+		// 2) Real HTTP 401 on Chief primary -> fails over to anthropic/claude-sonnet-4-6 ->
+		// both create_bot and swarm_fanout (fresh workers + twin clones) inherit the active working model
+		// and remaining backup fallbacks instead of slamming into broken stepfun/broken-401!
+		const postBox: { created?: ToolResult; swarm?: ToolResult } = {};
+		const observedWorkerModels = new Map<string, string[]>();
+		getSession(chief.id).onPrompt = async (_prompt, conn) => {
+			if (conn.currentModel === "stepfun/broken-401") {
+				throw new Error("HTTP 401 Unauthorized: invalid stepfun API key");
+			}
+			postBox.created = await conn.invokeHostTool("create_bot", {
+				name: "PostFailoverPersistent",
+				role: "Engineer",
+				instructions: "Build cleanly",
+			});
+			postBox.swarm = await conn.invokeHostTool("swarm_fanout", {
+				tasks: [
+					{ name: "SwarmInherited", goal: "Task on working fallback model" },
+					{ name: "SwarmExplicit", model: "openai/gpt-4o", goal: "Task on explicit model" },
+				],
+				on_complete: "none",
+				auto_retire: false,
+			});
+			return `Done on ${conn.currentModel}`;
+		};
+
+		// Register default handler for spawned swarm workers to fail if they ever touch stepfun/broken-401
+		const origConnectExec = supervisor.connectExec;
+		supervisor.connectExec = async (bot, token, onFrame, onClose, extraEnv) => {
+			if (bot.id !== chief.id) {
+				getSession(bot.id).onPrompt = async (_prompt, conn) => {
+					const list = observedWorkerModels.get(bot.name) ?? [];
+					list.push(conn.currentModel);
+					observedWorkerModels.set(bot.name, list);
+					if (conn.currentModel === "stepfun/broken-401") {
+						throw new Error("HTTP 401 Unauthorized: sub-bot hit broken primary!");
+					}
+					return `Sub-bot ${bot.name} succeeded on ${conn.currentModel}`;
+				};
+			}
+			return await origConnectExec(bot, token, onFrame, onClose, extraEnv);
+		};
+
+		const failoverRun = await runtime.sendMessage(chief.id, "Trigger 401 failover and spawn sub-bots");
+		await waitUntil(() => store.getRun(failoverRun.id)?.state === "succeeded", 5_000, "chief failover run");
+		expect(postBox.created?.isError).toBe(false);
+		expect(postBox.swarm?.isError).toBe(false);
+
+		const postPersistent = store.listBots().find(b => b.name === "PostFailoverPersistent");
+		expect(postPersistent?.model).toBe("anthropic/claude-sonnet-4-6");
+		expect(postPersistent?.fallbackModels).toEqual(["openai/gpt-4o"]);
+
+		const swarmInherited = store.listBots().find(b => b.name === "SwarmInherited");
+		expect(swarmInherited?.model).toBe("anthropic/claude-sonnet-4-6");
+		expect(swarmInherited?.fallbackModels).toEqual(["openai/gpt-4o"]);
+
+		const swarmExplicit = store.listBots().find(b => b.name === "SwarmExplicit");
+		expect(swarmExplicit?.model).toBe("openai/gpt-4o");
+		expect(swarmExplicit?.fallbackModels).toEqual(["anthropic/claude-sonnet-4-6"]);
+
+		// Verify spawned swarm workers completed cleanly without ever hitting 401!
+		await waitUntil(
+			() =>
+				store.listRuns(swarmInherited!.id).some(r => r.state === "succeeded") &&
+				store.listRuns(swarmExplicit!.id).some(r => r.state === "succeeded"),
+			5_000,
+			"spawned swarm workers succeeded",
+		);
+		expect(observedWorkerModels.get("SwarmInherited")).toEqual(["anthropic/claude-sonnet-4-6"]);
+		expect(observedWorkerModels.get("SwarmExplicit")).toEqual(["openai/gpt-4o"]);
+
+		// 3) Subsequent Chief run while stepfun/broken-401 is still in cooldown pre-emptively uses
+		// anthropic/claude-sonnet-4-6 and still propagates that active working model to newly spawned sub-bots.
+		const cooldownBox: { created?: ToolResult } = {};
+		getSession(chief.id).onPrompt = async (_prompt, conn) => {
+			if (conn.currentModel === "stepfun/broken-401") {
+				throw new Error("Should not have tried cooled-down primary");
+			}
+			cooldownBox.created = await conn.invokeHostTool("create_bot", {
+				name: "CooldownWorker",
+				role: "Helper",
+				instructions: "Assist",
+			});
+			return `Cooldown ok on ${conn.currentModel}`;
+		};
+		const cooldownRun = await runtime.sendMessage(chief.id, "Spawn while primary is cooling down");
+		await waitUntil(() => store.getRun(cooldownRun.id)?.state === "succeeded", 4_000, "cooldown run");
+		expect(cooldownBox.created?.isError).toBe(false);
+
+		const cooldownWorker = store.listBots().find(b => b.name === "CooldownWorker");
+		expect(cooldownWorker?.model).toBe("anthropic/claude-sonnet-4-6");
+		expect(cooldownWorker?.fallbackModels).toEqual(["openai/gpt-4o"]);
+	});
+
+	test("Wave 5 UX-C02/C03/C04/D09/D13: clear channel filters, reject $0 spend cap, validate Native workDir & isolate Docker workDir, auto-unarchive group on human send, and 409 clearGroupMessages during active/paused War-Room", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-w5-ux-"));
+		const store = new BotStore(path.join(tmpDir, "bot-host.db"));
+		const events = new BotEventBus();
+		const emitted: BotEvent[] = [];
+		events.subscribe(ev => emitted.push(ev));
+		const sessions = new Map<string, FakeExecSession>();
+		const getSession = (botId: string): FakeExecSession => {
+			let s = sessions.get(botId);
+			if (!s) {
+				s = new FakeExecSession();
+				sessions.set(botId, s);
+			}
+			return s;
+		};
+
+		const { supervisor, nativeSup } = createHybridNativeSupervisor(tmpDir, getSession);
+		const runtime = new BotRuntime(store, supervisor, events, {
+			hostBackend: "native",
+			dataDir: tmpDir,
+			forkOmpRpcSupported: false,
+		});
+		const host = new BotHostServer(store, runtime);
+		const httpServer = host.start(0, "127.0.0.1");
+		cleanups.push(async () => {
+			host.stop();
+			await runtime.dispose();
+			await nativeSup.dispose();
+			store.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		});
+
+		const baseUrl = `http://127.0.0.1:${httpServer.port}`;
+		const headers = {
+			authorization: `Bearer ${host.pairing.token}`,
+			"content-type": "application/json",
+		};
+		const chief = store.ensureChiefBot();
+		store.updateBot(chief.id, { status: "ready" });
+
+		// --- UX-C02: PUT /api/executive-settings clears channel filters/allowlists/minTier/intents cleanly ---
+		const setCh = await fetch(`${baseUrl}/api/executive-settings`, {
+			method: "PUT",
+			headers,
+			body: JSON.stringify({
+				messagingChannels: [
+					{
+						id: "disc-w5",
+						kind: "discord",
+						name: "W5 Discord",
+						enabled: false,
+						mode: "gateway",
+						botToken: "disc-tok",
+						intents: 37376,
+						botIds: [chief.id],
+						eventTypes: ["approval"],
+						minTier: "proactive",
+						allowedChannelIds: ["C1"],
+						allowedUserIds: ["U1"],
+					},
+				],
+			}),
+		});
+		expect(setCh.status).toBe(200);
+		const clearCh = await fetch(`${baseUrl}/api/executive-settings`, {
+			method: "PUT",
+			headers,
+			body: JSON.stringify({
+				messagingChannels: [
+					{
+						id: "disc-w5",
+						kind: "discord",
+						name: "W5 Discord",
+						enabled: false,
+						mode: "gateway",
+						intents: null,
+						botIds: [],
+						eventTypes: [],
+						minTier: null,
+						allowedChannelIds: [],
+						allowedUserIds: [],
+					},
+				],
+			}),
+		});
+		expect(clearCh.status).toBe(200);
+		const clearedSettings = (await clearCh.json()) as { settings: BotExecutiveSettings };
+		const discAfter = clearedSettings.settings.messagingChannels.find(c => c.id === "disc-w5");
+		expect(discAfter?.intents).toBeUndefined();
+		expect(discAfter?.botIds).toBeUndefined();
+		expect(discAfter?.eventTypes).toBeUndefined();
+		expect(discAfter?.minTier).toBeUndefined();
+		expect(discAfter?.allowedChannelIds).toBeUndefined();
+		expect(discAfter?.allowedUserIds).toBeUndefined();
+
+		// --- UX-C03: PATCH /api/workspace-settings rejects 0 spend cap with 400 ---
+		const zeroCap = await fetch(`${baseUrl}/api/workspace-settings`, {
+			method: "PATCH",
+			headers,
+			body: JSON.stringify({ dailySpendCapUsd: 0 }),
+		});
+		expect(zeroCap.status).toBe(400);
+
+		// --- UX-C04 (Native): POST/PATCH bots & groups reject relative / '~' / root workDir with HTTP 400 ---
+		const validNativeDir = path.join(tmpDir, "valid-project");
+		fs.mkdirSync(validNativeDir, { recursive: true });
+
+		for (const badDir of ["relative/path", "~", "/"]) {
+			const badBot = await fetch(`${baseUrl}/api/bots`, {
+				method: "POST",
+				headers,
+				body: JSON.stringify({ name: "BadDirBot", workDir: badDir }),
+			});
+			expect(badBot.status).toBe(400);
+
+			const badPatch = await fetch(`${baseUrl}/api/bots/${chief.id}`, {
+				method: "PATCH",
+				headers,
+				body: JSON.stringify({ workDir: badDir }),
+			});
+			expect(badPatch.status).toBe(400);
+
+			const badGrp = await fetch(`${baseUrl}/api/groups`, {
+				method: "POST",
+				headers,
+				body: JSON.stringify({ name: "BadDirGroup", memberIds: [chief.id], workDir: badDir }),
+			});
+			expect(badGrp.status).toBe(400);
+		}
+		const okBot = await fetch(`${baseUrl}/api/bots`, {
+			method: "POST",
+			headers,
+			body: JSON.stringify({ name: "GoodDirBot", workDir: validNativeDir }),
+		});
+		expect(okBot.status).toBe(201);
+
+		// --- UX-C04 (Docker): updateBot({ workDir }) does NOT recycle warm session on Docker backend ---
+		const dockerSessions = new Map<string, FakeExecSession>();
+		const getDockerSession = (botId: string): FakeExecSession => {
+			let s = dockerSessions.get(botId);
+			if (!s) {
+				s = new FakeExecSession();
+				dockerSessions.set(botId, s);
+			}
+			return s;
+		};
+		const dockerSup: BotHostSupervisor = {
+			...supervisor,
+			backend: "docker",
+			connectExec: async (bot, _token, onFrame) => getDockerSession(bot.id).spawnConnection(onFrame, bot.model),
+		};
+		const dockerStore = new BotStore(path.join(tmpDir, "docker-c04.db"));
+		const dockerRuntime = new BotRuntime(dockerStore, dockerSup, new BotEventBus(), {
+			hostBackend: "docker",
+			dataDir: path.join(tmpDir, "docker-c04-data"),
+			forkOmpRpcSupported: false,
+		});
+		cleanups.push(async () => {
+			await dockerRuntime.dispose();
+			dockerStore.close();
+		});
+		const dChief = dockerStore.ensureChiefBot();
+		dockerStore.updateBot(dChief.id, { status: "ready" });
+		getDockerSession(dChief.id).onPrompt = async () => "Warm";
+		const dWarm = await dockerRuntime.sendMessage(dChief.id, "Warm docker session");
+		await waitUntil(() => dockerStore.getRun(dWarm.id)?.state === "succeeded", 4_000, "docker warm");
+		const closesBefore = getDockerSession(dChief.id).closeCount;
+		await dockerRuntime.updateBot(dChief.id, { workDir: "/Users/zach/host-only-repo" });
+		expect(getDockerSession(dChief.id).closeCount).toBe(closesBefore);
+
+		// --- UX-D09: Explicit human message to archived group auto-unarchives it ---
+		const grp = runtime.createGroup({ name: "Archived Team", memberIds: [chief.id] });
+		runtime.archiveGroup(grp.id, true);
+		expect(store.getGroup(grp.id)?.archived).toBe(true);
+		getSession(chief.id).onPrompt = async () => "Back online!";
+		const sendArchRes = await fetch(`${baseUrl}/api/groups/${grp.id}/messages`, {
+			method: "POST",
+			headers,
+			body: JSON.stringify({ content: "Wake up team" }),
+		});
+		expect(sendArchRes.status).toBe(201);
+		expect(store.getGroup(grp.id)?.archived).toBe(false);
+		expect(emitted.some(e => e.type === "group.updated" && e.group.id === grp.id && e.group.archived === false)).toBe(
+			true,
+		);
+
+		// --- UX-D13: POST /api/groups/:id/clear returns HTTP 409 while War-Room is running or paused ---
+		const pausedSess = store.createGroupSession({
+			groupId: grp.id,
+			groupName: grp.name,
+			topic: "Active discussion",
+			participantIds: [chief.id],
+			status: "paused",
+			maxRounds: 3,
+		});
+		const clearBlockedRes = await fetch(`${baseUrl}/api/groups/${grp.id}/clear`, {
+			method: "POST",
+			headers,
+		});
+		expect(clearBlockedRes.status).toBe(409);
+		expect(store.listGroupMessages(grp.id).length).toBeGreaterThan(0);
+
+		store.updateGroupSession(pausedSess.id, { status: "concluded", endedAt: Date.now() });
+		const clearOkRes = await fetch(`${baseUrl}/api/groups/${grp.id}/clear`, {
+			method: "POST",
+			headers,
+		});
+		expect(clearOkRes.status).toBe(200);
+		expect(store.listGroupMessages(grp.id).length).toBe(0);
 	});
 });

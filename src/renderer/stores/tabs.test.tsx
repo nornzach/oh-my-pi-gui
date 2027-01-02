@@ -1765,6 +1765,108 @@ describe("tab runtime lifecycle guards", () => {
 	});
 });
 
+describe("UX-B02 missing_workspace errorCode propagation & relocateTabCwd", () => {
+	it("propagates errorCode from GET_TABS, SIDECAR_STATUS_GET fallback, and TAB_STATUS, and clears it on recovery", async () => {
+		const getStatus = vi.fn(async () => ({
+			status: "error" as const,
+			cwd: "/deleted/project",
+			errorCode: "missing_workspace" as const,
+		}));
+		(window as unknown as { omp: MockOmp & { sidecar?: { getStatus?: typeof getStatus } } }).omp.sidecar = {
+			getStatus,
+		};
+
+		// 1. GET_TABS with errorCode: "missing_workspace" propagates onto tab + SessionStore.
+		omp.tabs.list.mockResolvedValueOnce([
+			{
+				...tabInfo("t-missing", "/deleted/project", "error"),
+				errorCode: "missing_workspace",
+				active: true,
+			},
+		]);
+		await useTabsStore.getState().reconcileTabs();
+		expect(useTabsStore.getState().tabs[0]?.errorCode).toBe("missing_workspace");
+		expect(sessionRuntimeStore<SessionStore>("t-missing", "session")?.getState().errorCode).toBe("missing_workspace");
+		expect(useSessionStore.getState().errorCode).toBe("missing_workspace");
+
+		// 2. Two-arg SessionStore.setStatus("error", cwd) (e.g. from use-rpc-events) preserves errorCode.
+		useSessionStore.getState().setStatus("error", "/deleted/project");
+		expect(useSessionStore.getState().errorCode).toBe("missing_workspace");
+
+		// 3. Transitioning to "ready" clears errorCode on both tab and SessionStore.
+		useTabsStore.getState().applyTabStatus({
+			kind: "agent",
+			tabId: "t-missing",
+			cwd: "/deleted/project",
+			status: "ready",
+		});
+		expect(useTabsStore.getState().tabs[0]?.errorCode).toBeNull();
+		expect(useSessionStore.getState().errorCode).toBeNull();
+
+		// 4. applyTabStatus with errorCode: "missing_workspace" sets it again cleanly.
+		useTabsStore.getState().applyTabStatus({
+			kind: "agent",
+			tabId: "t-missing",
+			cwd: "/deleted/project",
+			status: "error",
+			errorCode: "missing_workspace",
+		});
+		expect(useTabsStore.getState().tabs[0]?.errorCode).toBe("missing_workspace");
+		expect(useSessionStore.getState().errorCode).toBe("missing_workspace");
+
+		// 5. Fallback to SIDECAR_STATUS_GET when GET_TABS returns an errored active tab without errorCode.
+		useTabsStore.getState().reset();
+		omp.tabs.list.mockResolvedValueOnce([{ ...tabInfo("t-fallback", "/deleted/project", "error"), active: true }]);
+		await useTabsStore.getState().reconcileTabs();
+		await vi.waitFor(() => {
+			expect(getStatus).toHaveBeenCalledOnce();
+			expect(useTabsStore.getState().tabs[0]?.errorCode).toBe("missing_workspace");
+			expect(useSessionStore.getState().errorCode).toBe("missing_workspace");
+		});
+	});
+
+	it("relocateTabCwd switches to target tab, calls sidecar.setProject, clears errorCode, and marks restarting", async () => {
+		seedTabs("t0");
+		useTabsStore.getState().applyTabStatus({
+			kind: "agent",
+			tabId: "t1",
+			cwd: "/gone/dir",
+			status: "error",
+			errorCode: "missing_workspace",
+		});
+		const setProject = vi.fn(async (_cwd: string) => true);
+		(window as unknown as { omp: MockOmp & { sidecar?: { setProject?: typeof setProject } } }).omp.sidecar = {
+			setProject,
+		};
+
+		// Empty cwd is rejected cleanly.
+		expect(await useTabsStore.getState().relocateTabCwd("t1", "   ")).toBe(false);
+		expect(setProject).not.toHaveBeenCalled();
+
+		// Relocating inactive errored tab t1 switches to t1, calls setProject, updates cwd & clears errorCode.
+		const okResult = await useTabsStore.getState().relocateTabCwd("t1", "  /restored/dir  ");
+		expect(okResult).toBe(true);
+		expect(useTabsStore.getState().activeTabId).toBe("t1");
+		expect(setProject).toHaveBeenCalledWith("/restored/dir");
+		const relocated = useTabsStore.getState().tabs.find(tab => tab.id === "t1");
+		expect(relocated).toMatchObject({
+			cwd: "/restored/dir",
+			status: "restarting",
+			errorCode: null,
+		});
+		expect(useSessionStore.getState()).toMatchObject({
+			cwd: "/restored/dir",
+			status: "restarting",
+			errorCode: null,
+		});
+
+		// Rejected setProject returns false without mutating cwd.
+		setProject.mockResolvedValueOnce(false);
+		expect(await useTabsStore.getState().relocateTabCwd("t1", "/bad/dir")).toBe(false);
+		expect(useTabsStore.getState().tabs.find(tab => tab.id === "t1")?.cwd).toBe("/restored/dir");
+	});
+});
+
 function messageText(message: AgentMessage): string {
 	const content = message.content;
 	if (!Array.isArray(content)) return "";

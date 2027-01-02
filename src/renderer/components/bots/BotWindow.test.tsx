@@ -739,6 +739,19 @@ describe("BotWindow", () => {
 		// When the latest failed run is a routine, Retry calls runRoutine(routineId) instead of sendMessage.
 		await act(async () => {
 			useBotHostStore.setState({
+				routines: [
+					{
+						id: "routine-99",
+						botId: "bot-1",
+						name: "Daily Digest",
+						prompt: "Summarize updates",
+						schedule: { kind: "cron", expr: "0 9 * * *", tz: "UTC" },
+						enabled: true,
+						nextRunAt: null,
+						createdAt: day2Early,
+						updatedAt: day2Early,
+					},
+				],
 				runs: [
 					{
 						...makeRun("run-routine-fail", "failed", day2Early + 10_000),

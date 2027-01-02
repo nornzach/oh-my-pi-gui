@@ -4494,4 +4494,297 @@ describe("bot-host store remote upgrade & migration flows", () => {
 			useBotHostStore.getState().disconnect();
 		}
 	});
+
+	it("Wave 5 UX-A03: pushes explicit provider/credential removals in background to other saved Remote Hosts, skipping active host and retaining failed pending removals", async () => {
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		const origLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+		const storage = new Map<string, string>();
+		(globalThis as Record<string, unknown>).localStorage = {
+			getItem: (k: string) => storage.get(k) ?? null,
+			setItem: (k: string, v: string) => storage.set(k, v),
+			removeItem: (k: string) => storage.delete(k),
+		};
+
+		const activeUrl = "https://active-a03.example.com";
+		const healthyOtherUrl = "https://peer-ok.example.com";
+		const offlineOtherUrl = "https://peer-down.example.com";
+
+		const selectSavedHost = vi.fn(async (id: string, opts?: { commit?: boolean }) => {
+			expect(opts).toEqual({ commit: false });
+			if (id === "h-ok") {
+				return { baseUrl: healthyOtherUrl, token: "tok-peer-ok" };
+			}
+			if (id === "h-down") {
+				return { baseUrl: offlineOtherUrl, token: "tok-peer-down" };
+			}
+			return null;
+		});
+		const exportModelAuthSeed = vi.fn(async () => ({
+			base64: "seed-a03-b64",
+			hash: "hash-a03",
+			warnings: [],
+			skippedSealedProviders: [],
+			customProviders: [],
+			credentialProviders: [],
+			authJsonProviders: [],
+		}));
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: { exportModelAuthSeed },
+				botHost: { selectSavedHost },
+			},
+		};
+
+		const syncCalls: Array<{ url: string; auth: string | null; body: Record<string, unknown> }> = [];
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const headers = new Headers(init?.headers);
+			const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+			syncCalls.push({ url, auth: headers.get("authorization"), body });
+
+			if (url === `${activeUrl}/api/agent-seed/sync`) {
+				return new Response(JSON.stringify({ ok: true, applied: true, modelsCount: 1, models: [], warnings: [] }), {
+					status: 200,
+				});
+			}
+			if (url === `${healthyOtherUrl}/api/agent-seed/sync`) {
+				return new Response(JSON.stringify({ ok: true, applied: true, modelsCount: 1, models: [], warnings: [] }), {
+					status: 200,
+				});
+			}
+			if (url === `${offlineOtherUrl}/api/agent-seed/sync`) {
+				throw new TypeError("Failed to fetch");
+			}
+			throw new Error(`Unexpected fetch ${url}`);
+		}) as unknown as typeof fetch;
+
+		try {
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: activeUrl, token: "tok-active" },
+				hostCapabilities: ["model-catalog-sync"],
+				savedRemoteHosts: [
+					{ id: "h-active", name: "Active", baseUrl: activeUrl, lastConnectedAt: 3 },
+					{ id: "h-ok", name: "Peer OK", baseUrl: healthyOtherUrl, lastConnectedAt: 2 },
+					{ id: "h-down", name: "Peer Down", baseUrl: offlineOtherUrl, lastConnectedAt: 1 },
+				],
+			});
+
+			await useBotHostStore.getState().notifyLocalModelsChanged({
+				removedProviders: ["custom-proxy"],
+				removedCredentialProviders: ["openai"],
+				skipLocalRefresh: true,
+			});
+
+			// Active host synced ONCE (not duplicated by background loop), both peers attempted.
+			const activeHits = syncCalls.filter(c => c.url === `${activeUrl}/api/agent-seed/sync`);
+			const okPeerHits = syncCalls.filter(c => c.url === `${healthyOtherUrl}/api/agent-seed/sync`);
+			const downPeerHits = syncCalls.filter(c => c.url === `${offlineOtherUrl}/api/agent-seed/sync`);
+			expect(activeHits).toHaveLength(1);
+			expect(okPeerHits).toHaveLength(1);
+			expect(downPeerHits).toHaveLength(1);
+
+			expect(okPeerHits[0]?.auth).toBe("Bearer tok-peer-ok");
+			expect(okPeerHits[0]?.body).toMatchObject({
+				agentSeedTarGzBase64: "seed-a03-b64",
+				removedProviders: ["custom-proxy"],
+				removedCredentialProviders: ["openai"],
+				refreshModels: true,
+			});
+
+			// Pending removals cleared on succeeded hosts, retained on unreachable host!
+			expect(storage.get(`omp.botHost.pendingModelRemovals.v1:${activeUrl}`)).toBeUndefined();
+			expect(storage.get(`omp.botHost.pendingModelRemovals.v1:${healthyOtherUrl}`)).toBeUndefined();
+			expect(JSON.parse(storage.get(`omp.botHost.pendingModelRemovals.v1:${offlineOtherUrl}`) ?? "{}")).toEqual({
+				providers: ["custom-proxy"],
+				credentialProviders: ["openai"],
+			});
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = origWindow;
+			(globalThis as Record<string, unknown>).localStorage = origLocalStorage;
+		}
+	});
+
+	it("Wave 5 UX-C02 & UX-C11: preserves channel clear sentinels on Remote PUT /api/executive-settings and threads replaceSavedHostId cleanly through connect and saveRemoteHostCredential", async () => {
+		const origWindow = (globalThis as Record<string, unknown>).window;
+		const setCredential = vi.fn(async () => {});
+		const listSavedHosts = vi.fn(async () => [
+			{
+				id: "h-repaired",
+				name: "Repaired Box",
+				baseUrl: "https://new-url.example.com",
+				lastConnectedAt: 20,
+			},
+		]);
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				botHost: {
+					setCredential,
+					listSavedHosts,
+					clearCredential: vi.fn(async () => {}),
+				},
+			},
+		};
+
+		const sentBodies: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const method = init?.method ?? "GET";
+			const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+			sentBodies.push({ url, method, body });
+			if (url.endsWith("/api/executive-settings") && method === "PUT") {
+				return new Response(
+					JSON.stringify({
+						settings: {
+							quietHours: { enabled: false, startHour: 22, endHour: 8, timezone: "UTC" },
+							messagingChannels: [],
+							activitySources: { enabledSources: {} },
+						},
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.endsWith("/api/pair")) {
+				return new Response(JSON.stringify({ token: "paired-tok-new" }), { status: 200 });
+			}
+			if (url.endsWith("/api/events")) {
+				return new Response(JSON.stringify({ ticket: "ws-ticket-c11" }), { status: 200 });
+			}
+			if (url.endsWith("/api/bootstrap")) {
+				return new Response(
+					JSON.stringify({
+						bots: [],
+						groups: [],
+						routines: [],
+						routineProposals: [],
+						runs: [],
+						approvals: [],
+						audit: [],
+						latestSeq: 1,
+					}),
+					{ status: 200 },
+				);
+			}
+			return new Response(JSON.stringify({}), { status: 200 });
+		}) as unknown as typeof fetch;
+
+		try {
+			// 1. UX-C02: Remote PUT /api/executive-settings keeps explicit clear sentinels ([], null, "").
+			useBotHostStore.setState({
+				hostMode: "remote",
+				connected: true,
+				connectionState: "connected",
+				connection: { baseUrl: "https://remote-c02.example.com", token: "tok-c02" },
+			});
+			await useBotHostStore.getState().updateExecutiveSettings({
+				messagingChannels: [
+					{
+						id: "ch-tg",
+						kind: "telegram",
+						name: "Telegram Ops",
+						enabled: true,
+						mode: "webhook",
+						allowedChatIds: [],
+						botToken: null,
+						webhookUrl: "",
+						updatedAt: 2000,
+					},
+				],
+			});
+			const putCall = sentBodies.find(c => c.url.endsWith("/api/executive-settings") && c.method === "PUT");
+			expect(putCall?.body).toEqual({
+				messagingChannels: [
+					{
+						id: "ch-tg",
+						kind: "telegram",
+						name: "Telegram Ops",
+						enabled: true,
+						mode: "webhook",
+						allowedChatIds: [],
+						botToken: null,
+						webhookUrl: "",
+						updatedAt: 2000,
+					},
+				],
+			});
+
+			// 2. UX-C11: saveRemoteHostCredential clears old host roster cache, forwards replaceSavedHostId, and reloads saved hosts.
+			useBotHostStore.setState({
+				hostRostersByKey: {
+					"remote:h-old": {
+						hostKey: "remote:h-old",
+						status: "offline",
+						latencyMs: null,
+						appVersion: null,
+						gitCommit: null,
+						hostVersion: null,
+						backend: "native",
+						capabilities: [],
+						canSelfUpgrade: false,
+						bots: [],
+						groups: [],
+						loadedAt: 1,
+						error: null,
+					},
+				},
+			});
+			await useBotHostStore.getState().saveRemoteHostCredential({
+				baseUrl: "https://new-url.example.com/",
+				token: "tok-repaired",
+				name: "Repaired Box",
+				replaceSavedHostId: "h-old",
+			});
+			expect(setCredential).toHaveBeenCalledWith(
+				expect.objectContaining({
+					baseUrl: "https://new-url.example.com",
+					token: "tok-repaired",
+					replaceSavedHostId: "h-old",
+					saveToSavedHosts: true,
+				}),
+			);
+			expect(useBotHostStore.getState().hostRostersByKey["remote:h-old"]).toBeUndefined();
+			expect(listSavedHosts).toHaveBeenCalled();
+
+			// 3. UX-C11: connect(..., { replaceSavedHostId }) drops replaced host roster cache and forwards replaceSavedHostId.
+			setCredential.mockClear();
+			useBotHostStore.setState({
+				hostRostersByKey: {
+					"remote:h-old-2": {
+						hostKey: "remote:h-old-2",
+						status: "online",
+						latencyMs: 12,
+						appVersion: null,
+						gitCommit: null,
+						hostVersion: null,
+						backend: "native",
+						capabilities: [],
+						canSelfUpgrade: false,
+						bots: [],
+						groups: [],
+						loadedAt: 2,
+						error: null,
+					},
+				},
+			});
+			await useBotHostStore.getState().connect("https://new-url.example.com", "654321", "remote", {
+				replaceSavedHostId: "h-old-2",
+				name: "Repaired 2",
+			});
+			expect(setCredential).toHaveBeenCalledWith(
+				expect.objectContaining({
+					baseUrl: "https://new-url.example.com",
+					token: "paired-tok-new",
+					replaceSavedHostId: "h-old-2",
+				}),
+			);
+			expect(useBotHostStore.getState().hostRostersByKey["remote:h-old-2"]).toBeUndefined();
+		} finally {
+			useBotHostStore.getState().disconnect();
+			(globalThis as Record<string, unknown>).window = origWindow;
+		}
+	});
 });

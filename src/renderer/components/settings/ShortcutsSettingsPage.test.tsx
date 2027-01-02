@@ -139,4 +139,27 @@ describe("ShortcutsSettingsPage", () => {
 		await mount();
 		expect(document.body.textContent).toContain("Another app is already using these keys");
 	});
+
+	it("UX-A09: ignores CJK IME composition events while recording a shortcut without swallowing them", async () => {
+		await mount();
+		await click(byLabel("Change the shortcut for “Retry last turn”"));
+		const imeEvent = Object.assign(new Event("keydown", { cancelable: true }), {
+			key: "Process",
+			code: "KeyR",
+			keyCode: 229,
+			isComposing: true,
+			altKey: false,
+			ctrlKey: false,
+			metaKey: false,
+			shiftKey: false,
+		});
+		const preventSpy = vi.spyOn(imeEvent, "preventDefault");
+		await act(async () => {
+			window.dispatchEvent(imeEvent);
+		});
+		await flush();
+		expect(preventSpy).not.toHaveBeenCalled();
+		expect(lastSaved("keymapOverrides")).toBeUndefined();
+		expect(document.body.textContent).toContain("Press the new chord…");
+	});
 });

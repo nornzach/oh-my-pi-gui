@@ -189,7 +189,13 @@ async function importAuthCredentials(
 	let inTransaction = false;
 	try {
 		db.exec("PRAGMA busy_timeout = 5000;");
+		try {
+			db.exec("PRAGMA journal_mode = WAL;");
+		} catch {
+			// ignore WAL pragma failure on restricted filesystems
+		}
 		db.exec(`
+			CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY);
 			CREATE TABLE IF NOT EXISTS auth_credentials (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
 				provider TEXT NOT NULL,
@@ -281,6 +287,17 @@ async function importAuthCredentials(
 				imported += 1;
 				continue;
 			}
+			// UX-A06: Match bot-host/agent-seed's anonymous same-type update rule so importing a
+			// rotated API key updates the existing anonymous (`identity_key IS NULL`) row in place
+			// instead of inserting a duplicate active row alongside the dead key.
+			if (!identityKey) {
+				const anonymousSameType = existingRows.find(row => row.identity_key === null);
+				if (anonymousSameType) {
+					updateExisting.run(cred.data, anonymousSameType.id);
+					imported += 1;
+					continue;
+				}
+			}
 			insertRow.run(cred.provider, cred.credentialType, cred.data, identityKey);
 			imported += 1;
 		}
@@ -323,17 +340,51 @@ async function mergeModelsYaml(agentDir: string, rawYaml: string, skipped: Trans
 		return false;
 	}
 
-	const targetFile = modelsFilePath(agentDir);
-	const existingText = await readOptionalText(targetFile, MAX_MODELS_YML_BYTES);
-	if (!existingText) {
-		await writeTextAtomically(targetFile, `${rawYaml.trimEnd()}\n`, 0o600);
+	const canonicalFile = path.join(agentDir, "models.yml");
+	const legacyFile = path.join(agentDir, "models.yaml");
+	const [canonicalText, legacyText] = await Promise.all([
+		readOptionalText(canonicalFile, MAX_MODELS_YML_BYTES),
+		readOptionalText(legacyFile, MAX_MODELS_YML_BYTES),
+	]);
+	const primaryText = canonicalText ?? legacyText;
+	const cleanupLegacy = async (): Promise<void> => {
+		if (existsSync(legacyFile)) {
+			await fs.rm(legacyFile, { force: true }).catch(() => {});
+		}
+	};
+
+	if (!primaryText) {
+		await writeTextAtomically(canonicalFile, `${rawYaml.trimEnd()}\n`, 0o600);
+		await cleanupLegacy();
 		return true;
 	}
 
-	const existingDoc = parseDocument(existingText);
+	const existingDoc = parseDocument(primaryText);
 	if (existingDoc.errors.length > 0 || !isMap(existingDoc.contents)) {
-		await writeTextAtomically(targetFile, `${rawYaml.trimEnd()}\n`, 0o600);
+		await writeTextAtomically(canonicalFile, `${rawYaml.trimEnd()}\n`, 0o600);
+		await cleanupLegacy();
 		return true;
+	}
+
+	// UX-A06 / UX-A02: Fold missing entries from legacy models.yaml under canonical models.yml before merging incoming bundle.
+	if (canonicalText && legacyText) {
+		const legacyDoc = parseDocument(legacyText);
+		if (legacyDoc.errors.length === 0) {
+			const legacyJs = legacyDoc.toJS();
+			if (isPlainObject(legacyJs) && isPlainObject(legacyJs.providers)) {
+				let providersNode = existingDoc.get("providers", true);
+				if (!isMap(providersNode)) {
+					existingDoc.set("providers", existingDoc.createNode({}));
+					providersNode = existingDoc.get("providers", true);
+				}
+				if (isMap(providersNode)) {
+					for (const [providerId, providerConfig] of Object.entries(legacyJs.providers)) {
+						if (!isSafeRecordKey(providerId) || providersNode.has(providerId)) continue;
+						providersNode.set(providerId, existingDoc.createNode(providerConfig));
+					}
+				}
+			}
+		}
 	}
 
 	// Merge providers map while preserving existing providers not present in the imported file.
@@ -355,7 +406,8 @@ async function mergeModelsYaml(agentDir: string, rawYaml: string, skipped: Trans
 		existingDoc.set(key, existingDoc.createNode(value));
 	}
 
-	await writeTextAtomically(targetFile, existingDoc.toString(), 0o600);
+	await writeTextAtomically(canonicalFile, existingDoc.toString(), 0o600);
+	await cleanupLegacy();
 	return true;
 }
 

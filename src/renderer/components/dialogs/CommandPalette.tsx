@@ -8,6 +8,7 @@ import { useRuntimeTabId } from "../../stores/session-runtime-context";
 
 import { Check, ChevronRight, CornerDownLeft, History, Search, X } from "lucide-react";
 import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { AvailableCommand } from "../../../shared/rpc-types";
 import { hydrateSession, hydrateTabSession } from "../../hooks/use-rpc-events";
 import { newSessionNow } from "../../hooks/use-session-switch";
@@ -577,6 +578,7 @@ function CommandPaletteOpen({ open }: { open: boolean }) {
 				break;
 			}
 			case "Escape":
+				if (!isTopmostDialog(dialogRef.current)) break;
 				if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) break;
 				if (hasBlockingPopup(dialogRef.current)) break;
 				event.preventDefault();
@@ -682,7 +684,7 @@ function CommandPaletteOpen({ open }: { open: boolean }) {
 		);
 	};
 
-	return (
+	return createPortal(
 		<div
 			className={`omp-dialog-overlay omp-fade-in fixed inset-0 ${DIALOG_OVERLAY_Z} flex items-start justify-center bg-[var(--omp-overlay-bg)] p-4 pt-[12dvh]`}
 			onMouseDown={event => {
@@ -786,6 +788,7 @@ function CommandPaletteOpen({ open }: { open: boolean }) {
 					)}
 				</div>
 			</div>
-		</div>
+		</div>,
+		document.body,
 	);
 }

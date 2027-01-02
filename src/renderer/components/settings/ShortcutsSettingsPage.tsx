@@ -12,6 +12,7 @@ import type { IpcWindowToggleStatus } from "../../../shared/ipc-types";
 import { saveGuiPreference } from "../../lib/display-preferences";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import {
 	actionChords,
 	type BuiltInShortcut,
@@ -109,6 +110,7 @@ export function ShortcutsSettingsPage() {
 		const entry = shortcutEntry(recording.id);
 		if (!entry) return;
 		const onKey = (event: KeyboardEvent) => {
+			if (isImeKeyEvent(event)) return;
 			event.preventDefault();
 			event.stopPropagation();
 			if (event.key === "Escape") {

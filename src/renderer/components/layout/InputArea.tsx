@@ -100,12 +100,19 @@ import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { AttachmentAnnotator } from "../common/AttachmentAnnotator";
 import { ContextMenu, type ContextMenuAnchor } from "../common/ContextMenu";
-import { COLUMN_SLIDEUP_Z, hasBlockingPopup, isTopmostDialog, registerDialogLayer } from "../common/dialog-layer";
+import {
+	COLUMN_SLIDEUP_Z,
+	hasBlockingPopup,
+	isTopmostDialog,
+	isTopmostFloatingLayer,
+	registerDialogLayer,
+	registerFloatingLayer,
+} from "../common/dialog-layer";
 import { FileAttachmentCard } from "../common/FileAttachmentCard";
 import { ZoomableImage } from "../common/ImageViewer";
 import { Kbd } from "../common/Kbd";
 import { AdvisorBadge } from "./AdvisorBadge";
-import { ApprovalControl } from "./ApprovalControl";
+import { ApprovalControl, YoloConfirmDialog } from "./ApprovalControl";
 import { ChatContextBar } from "./ChatContextBar";
 import { ComposerModes } from "./ComposerModes";
 import { ComposerPasteChips } from "./ComposerPasteChips";
@@ -114,19 +121,7 @@ import { ContextStrategyBar } from "./ContextStrategyBar";
 import { CurrentWorkspaceControl } from "./CurrentWorkspaceControl";
 import { DictationStrip } from "./DictationStrip";
 import { HistorySearchOverlay } from "./HistorySearchOverlay";
-import {
-	AudioTooLargeError,
-	audioBase64ToBytes,
-	fileToAudio,
-	fileToImage,
-	isAudioFilePath,
-	isInlineAudio,
-	listMentionFiles,
-	MAX_INLINE_AUDIO_BYTES,
-	MAX_TOTAL_INLINE_AUDIO_BYTES,
-	mentionFileCache,
-	stageInlineAudios,
-} from "./input-area-utils";
+import { audioBase64ToBytes, isAudioFilePath, listMentionFiles, mentionFileCache } from "./input-area-utils";
 import { enabledMagicKeywords } from "./magic-keywords";
 import { ThinkingControl } from "./ThinkingControl";
 import {
@@ -576,23 +571,34 @@ export function InputArea() {
 
 	useEffect(() => {
 		if (!runSettingsOpen) return;
-		const onDown = (event: PointerEvent) => {
-			const target = event.target as Node;
+		const onOutsideClick = (event: MouseEvent) => {
+			const target = event.target as Node | null;
+			if (!target) return;
 			if (runSettingsTriggerRef.current?.contains(target) || runSettingsMenuRef.current?.contains(target)) return;
+			const targetEl = target as Partial<Element>;
+			if (
+				typeof targetEl.closest === "function" &&
+				targetEl.closest('[role="menu"], [role="dialog"], .omp-dialog-overlay, [data-yields-to-dialog]')
+			) {
+				return;
+			}
 			setRunSettingsOpen(false);
 		};
 		const onKey = (event: globalThis.KeyboardEvent) => {
 			if (document.querySelector('[role="dialog"]')) return;
+			if (Array.from(document.querySelectorAll('[role="menu"]')).some(el => el !== runSettingsMenuRef.current)) {
+				return;
+			}
 			onEscape(event, () => setRunSettingsOpen(false));
 		};
 		// Close on click rather than pointerdown. The controls inside this menu
 		// open their own body-level portals; closing on the nested option's
 		// pointerdown unmounted its React handler before the following click could
 		// dispatch the selected value.
-		document.addEventListener("click", onDown);
+		document.addEventListener("click", onOutsideClick);
 		document.addEventListener("keydown", onKey);
 		return () => {
-			document.removeEventListener("click", onDown);
+			document.removeEventListener("click", onOutsideClick);
 			document.removeEventListener("keydown", onKey);
 		};
 	}, [runSettingsOpen]);
@@ -628,23 +634,33 @@ export function InputArea() {
 		};
 	}, [scheduleOpen]);
 
+	const scheduleRendered = scheduleOpen && schedulePos !== null;
 	useEffect(() => {
-		if (!scheduleOpen) return;
+		if (!scheduleRendered) return;
+		const unregister = registerFloatingLayer(schedulePopoverRef.current, scheduleTriggerRef.current, () =>
+			setScheduleOpen(false),
+		);
 		const onDown = (event: PointerEvent) => {
 			const target = event.target as Node;
 			if (scheduleTriggerRef.current?.contains(target) || schedulePopoverRef.current?.contains(target)) return;
 			setScheduleOpen(false);
 		};
 		const onKey = (event: globalThis.KeyboardEvent) => {
-			onEscape(event, () => setScheduleOpen(false));
+			if (event.defaultPrevented || isImeKeyEvent(event) || event.key !== "Escape") return;
+			if (schedulePopoverRef.current && !isTopmostFloatingLayer(schedulePopoverRef.current)) return;
+			if (onEscape(event, () => setScheduleOpen(false))) {
+				event.stopImmediatePropagation();
+				event.stopPropagation();
+			}
 		};
 		document.addEventListener("pointerdown", onDown);
-		document.addEventListener("keydown", onKey);
+		document.addEventListener("keydown", onKey, true);
 		return () => {
+			unregister();
 			document.removeEventListener("pointerdown", onDown);
-			document.removeEventListener("keydown", onKey);
+			document.removeEventListener("keydown", onKey, true);
 		};
-	}, [scheduleOpen]);
+	}, [scheduleRendered]);
 
 	const submitSchedule = async (when: string) => {
 		if (scheduleSubmitting || !routeReady || collabReadOnly || status !== "ready") return;
@@ -1559,43 +1575,9 @@ export function InputArea() {
 	const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
 		if (collabReadOnly) return;
 		const incomingFiles = Array.from(e.clipboardData.files);
-		const pastedImages = incomingFiles.filter(f => f.type.startsWith("image/"));
-		const pastedAudios = incomingFiles.filter(f => isInlineAudio(f));
-		if (pastedImages.length > 0 || pastedAudios.length > 0) {
+		if (incomingFiles.length > 0) {
 			e.preventDefault();
-			if (pastedImages.length > 0) {
-				void Promise.allSettled(pastedImages.map(fileToImage)).then(results => {
-					const pasted = results.flatMap(result => (result.status === "fulfilled" ? [result.value] : []));
-					if (pasted.length > 0) setImages(prev => [...prev, ...pasted]);
-					if (pasted.length < results.length) {
-						toast({ variant: "warning", message: t("input.attachmentFailed") });
-					}
-				});
-			}
-			if (pastedAudios.length > 0) {
-				void Promise.allSettled(pastedAudios.map(fileToAudio)).then(results => {
-					const fulfilled = results.flatMap(result => (result.status === "fulfilled" ? [result.value] : []));
-					const rejected = results.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
-					const hadTooLargeFile = rejected.some(reason => reason instanceof AudioTooLargeError);
-					const hadOtherError = rejected.some(reason => !(reason instanceof AudioTooLargeError));
-					let exceededTotalLimit = false;
-					if (fulfilled.length > 0) {
-						setAudios(prev => {
-							const staged = stageInlineAudios(prev, fulfilled);
-							exceededTotalLimit = staged.exceededTotalLimit;
-							return staged.added.length > 0 ? [...prev, ...staged.added] : prev;
-						});
-					}
-					if (hadTooLargeFile || exceededTotalLimit) {
-						const maxMb = Math.round(
-							(exceededTotalLimit && !hadTooLargeFile ? MAX_TOTAL_INLINE_AUDIO_BYTES : MAX_INLINE_AUDIO_BYTES) /
-								(1024 * 1024),
-						);
-						toast({ variant: "warning", message: t("input.audioTooLarge", { maxMb }) });
-					}
-					if (hadOtherError) toast({ variant: "warning", message: t("input.attachmentFailed") });
-				});
-			}
+			attachFiles(incomingFiles);
 			return;
 		}
 		// Large TEXT paste (TUI editor.ts:1996-2044 parity): sanitize, then collapse
@@ -2569,7 +2551,7 @@ export function InputArea() {
 											createPortal(
 												<div
 													ref={schedulePopoverRef}
-													role="dialog"
+													role={scheduleClosing ? "presentation" : "dialog"}
 													aria-label={t("schedule.title")}
 													aria-hidden={scheduleClosing || undefined}
 													inert={scheduleClosing}
@@ -2800,6 +2782,9 @@ const ComposerRunControls = memo(function ComposerRunControls({
 	status,
 }: ComposerRunControlsProps) {
 	const t = useT();
+	const setApprovalMode = useSettingsStore(s => s.setApprovalMode);
+	const [pendingYoloConfirm, setPendingYoloConfirm] = useState(false);
+	const requestYoloConfirm = useCallback(() => setPendingYoloConfirm(true), []);
 	return (
 		<>
 			{!isChat && (
@@ -2866,7 +2851,7 @@ const ComposerRunControls = memo(function ComposerRunControls({
 							>
 								<ThinkingControl />
 								<FastModeControl menuItem />
-								{!isChat && <ApprovalControl />}
+								{!isChat && <ApprovalControl onRequestYoloConfirm={requestYoloConfirm} />}
 								{!isChat && <ComposerModes />}
 							</div>,
 							document.body,
@@ -2876,10 +2861,18 @@ const ComposerRunControls = memo(function ComposerRunControls({
 				<div data-run-settings-inline inert={collabReadOnly} className="flex shrink-0 items-center gap-0.5">
 					<ThinkingControl />
 					<FastModeControl />
-					{!isChat && <ApprovalControl />}
+					{!isChat && <ApprovalControl onRequestYoloConfirm={requestYoloConfirm} />}
 					{!isChat && <ComposerModes />}
 				</div>
 			)}
+			<YoloConfirmDialog
+				onCancel={() => setPendingYoloConfirm(false)}
+				onConfirm={() => {
+					setPendingYoloConfirm(false);
+					void setApprovalMode("yolo");
+				}}
+				open={pendingYoloConfirm && !collabReadOnly && !isChat}
+			/>
 		</>
 	);
 });

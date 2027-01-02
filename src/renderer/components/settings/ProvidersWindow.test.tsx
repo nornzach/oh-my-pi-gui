@@ -847,4 +847,194 @@ describe("ProvidersWindow", () => {
 			.join("\n");
 		expect(toastMessages).toContain("Anthropic (Claude)");
 	});
+
+	it("UX-A01: shows Override badge, Edit override, and Reset override with confirmation for built-in models.yml overrides", async () => {
+		const builtinOverride = config("openai", true);
+		listProviders.mockResolvedValue([builtinOverride]);
+		const deleteProvider = vi.fn(async () => {});
+		const notifyCredentialsChanged = vi.fn(async () => {});
+		const omp = (window as unknown as { omp: { models: Record<string, unknown> } }).omp;
+		omp.models.deleteProvider = deleteProvider;
+		omp.models.notifyCredentialsChanged = notifyCredentialsChanged;
+		getProviders.mockResolvedValue(
+			providersResponse(
+				snapshot(
+					[row("openai", { name: "OpenAI", authenticated: true, authKind: "apikey", loginAvailable: false })],
+					{
+						generation: 10,
+					},
+				),
+			),
+		);
+		useSessionStore.setState({ status: "ready" });
+		useUiStore.getState().openProviders();
+		try {
+			await mountWindow();
+			expect(document.body.querySelector("[data-provider-override-badge]")).not.toBeNull();
+			expect(document.body.querySelector('[data-provider-edit-override="openai"]')).not.toBeNull();
+			const resetBtn = document.body.querySelector<HTMLButtonElement>('[data-provider-reset-override="openai"]');
+			expect(resetBtn).not.toBeNull();
+
+			await act(async () => {
+				resetBtn?.click();
+			});
+			expect(text()).toContain(translate("providers.resetOverrideTitle", { provider: "OpenAI" }));
+			const resetConfirmButtons = Array.from(document.body.querySelectorAll("button")).filter(
+				button => (button.textContent ?? "").trim() === translate("providers.resetOverride"),
+			) as HTMLButtonElement[];
+			const confirmBtn = resetConfirmButtons[resetConfirmButtons.length - 1];
+			await act(async () => {
+				confirmBtn?.click();
+				await Promise.resolve();
+			});
+			expect(deleteProvider).toHaveBeenCalledWith("openai");
+		} finally {
+			delete omp.models.deleteProvider;
+			delete omp.models.notifyCredentialsChanged;
+		}
+	});
+
+	it("UX-A03 & UX-A05: resolves apiKey edit action for built-in API-key providers and hides Logout on env-managed auth", () => {
+		const apiKeyBuiltIn = row("deepseek", {
+			authenticated: true,
+			loginAvailable: false,
+			apiKeyLogin: true,
+			authKind: "apikey",
+		});
+		expect(resolveProviderEditAction(apiKeyBuiltIn, [])).toEqual({ kind: "apiKey" });
+
+		const envHtml = renderToStaticMarkup(
+			<ProviderRow
+				busy={false}
+				customConfigs={[]}
+				onApiKey={() => {}}
+				onEdit={() => {}}
+				onLogin={() => {}}
+				onLogout={() => {}}
+				provider={row("openai", { authenticated: true, authKind: "env", loginAvailable: false })}
+				t={t}
+			/>,
+		);
+		expect(envHtml).toContain("data-provider-env-hint");
+		expect(envHtml).not.toContain("providers.logout");
+	});
+
+	it("UX-A04: reports no-stored-accounts toast when logout has 0 accounts and coalesces multi-account logout broadcasts", async () => {
+		getProviders.mockResolvedValue(
+			providersResponse(
+				snapshot([row("anthropic", { name: "Anthropic", authenticated: true, authKind: "oauth" })], {
+					generation: 11,
+				}),
+			),
+		);
+		getLogoutAccounts.mockResolvedValueOnce({
+			type: "response",
+			command: "get_logout_accounts",
+			success: true,
+			data: { accounts: [] },
+		});
+		useSessionStore.setState({ status: "ready" });
+		useUiStore.getState().openProviders();
+		await mountWindow();
+
+		const logoutBtn = buttonWithLabel(translate("providers.logout"));
+		expect(logoutBtn).toBeDefined();
+		const confirmLogoutBtn = () => buttonWithLabel(translate("providers.logoutConfirm"));
+		await act(async () => {
+			logoutBtn?.click();
+		});
+		await act(async () => {
+			confirmLogoutBtn()?.click();
+			await Promise.resolve();
+		});
+		expect(logout).not.toHaveBeenCalled();
+		expect(
+			useToastStore
+				.getState()
+				.toasts.some(
+					entry => entry.message === translate("providers.logoutNoStoredAccounts", { provider: "Anthropic" }),
+				),
+		).toBe(true);
+
+		// Multi-account logout suppresses per-account broadcast and emits a single notifyCredentialsChanged call.
+		const commandWithOptions = vi.fn(async (_cmd: unknown, _opts?: Record<string, unknown>) => ({
+			type: "response",
+			command: "logout",
+			success: true,
+		}));
+		const notifyCredentialsChanged = vi.fn(async (_payload?: Record<string, unknown>) => {});
+		const omp = (window as unknown as { omp: { rpc: Record<string, unknown>; models: Record<string, unknown> } }).omp;
+		omp.rpc.commandWithOptions = commandWithOptions;
+		omp.models.notifyCredentialsChanged = notifyCredentialsChanged;
+		getLogoutAccounts.mockResolvedValueOnce({
+			type: "response",
+			command: "get_logout_accounts",
+			success: true,
+			data: {
+				accounts: [
+					{ credentialId: 1, provider: "anthropic", label: "a1", detail: "", type: "oauth", active: true },
+					{ credentialId: 2, provider: "anthropic", label: "a2", detail: "", type: "oauth", active: false },
+				],
+			},
+		});
+		try {
+			await act(async () => {
+				buttonWithLabel(translate("providers.logout"))?.click();
+			});
+			await act(async () => {
+				confirmLogoutBtn()?.click();
+				await Promise.resolve();
+			});
+			expect(commandWithOptions).toHaveBeenCalledTimes(2);
+			for (const call of commandWithOptions.mock.calls) {
+				expect(call[1]).toMatchObject({ suppressBroadcast: true });
+			}
+			expect(notifyCredentialsChanged).toHaveBeenCalledTimes(1);
+			expect(notifyCredentialsChanged).toHaveBeenCalledWith(
+				expect.objectContaining({ removedCredentialProviders: ["anthropic"] }),
+			);
+
+			// Partial multi-account logout failure (account 1 succeeds, account 2 fails) still refreshes
+			// local providers and emits credentials sync WITHOUT removedCredentialProviders (#214).
+			commandWithOptions.mockReset();
+			notifyCredentialsChanged.mockReset();
+			getProviders.mockClear();
+			commandWithOptions
+				.mockResolvedValueOnce({ type: "response", command: "logout", success: true })
+				.mockResolvedValueOnce({
+					type: "response",
+					command: "logout",
+					success: false,
+					error: "locked",
+				} as unknown as {
+					type: string;
+					command: string;
+					success: boolean;
+				});
+			getLogoutAccounts.mockResolvedValueOnce({
+				type: "response",
+				command: "get_logout_accounts",
+				success: true,
+				data: {
+					accounts: [
+						{ credentialId: 1, provider: "anthropic", label: "a1", detail: "", type: "oauth", active: true },
+						{ credentialId: 2, provider: "anthropic", label: "a2", detail: "", type: "oauth", active: false },
+					],
+				},
+			});
+			await act(async () => {
+				buttonWithLabel(translate("providers.logout"))?.click();
+			});
+			await act(async () => {
+				confirmLogoutBtn()?.click();
+				await Promise.resolve();
+			});
+			expect(notifyCredentialsChanged).toHaveBeenCalledTimes(1);
+			expect(notifyCredentialsChanged).toHaveBeenCalledWith({ reason: "credentials" });
+			expect(getProviders).toHaveBeenCalled();
+		} finally {
+			delete omp.rpc.commandWithOptions;
+			delete omp.models.notifyCredentialsChanged;
+		}
+	});
 });

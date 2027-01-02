@@ -717,4 +717,150 @@ providers:
 			expect(reloaded?.models[0]?.input).toEqual(["text", "image", "audio", "video"]);
 		});
 	});
+
+	describe("Wave 5 UX-A01 & UX-A02: existing built-in overrides and legacy models.yaml cleanup", () => {
+		test("UX-A01: allows editing, clearing stale apiKey, and deleting an existing built-in override while still rejecting absent built-ins", async () => {
+			writeFileSync(
+				modelsPath(),
+				`providers:
+  stepfun-plan:
+    api: openai-completions
+    baseUrl: https://api.stepfun.com/v1
+    apiKey: sk-stale-override
+    models:
+      - id: step-3.5-flash
+`,
+				"utf8",
+			);
+
+			// Existing built-in override can be edited (e.g. rotating apiKey or changing baseUrl).
+			await upsertModelsProvider({
+				id: "stepfun-plan",
+				api: "openai-completions",
+				baseUrl: "https://api.stepfun.com/v2",
+				models: [{ id: "step-3.5-flash" }],
+			});
+			expect(parse(readFileSync(modelsPath(), "utf8")).providers["stepfun-plan"]).toMatchObject({
+				baseUrl: "https://api.stepfun.com/v2",
+				apiKey: "sk-stale-override",
+			});
+
+			// Clearing apiKey while custom models are still declared (without auth: none/oauth) MUST still fail
+			// to match Core's validateDeclaredModelsRoute 1:1.
+			await expect(
+				upsertModelsProvider({
+					id: "stepfun-plan",
+					api: "openai-completions",
+					baseUrl: "https://api.stepfun.com/v2",
+					clearApiKey: true,
+					models: [{ id: "step-3.5-flash" }],
+				}),
+			).rejects.toThrow("no API key");
+
+			// Clearing apiKey succeeds once custom models are cleared (or auth is oauth/none).
+			await upsertModelsProvider({
+				id: "stepfun-plan",
+				api: "openai-completions",
+				baseUrl: "https://api.stepfun.com/v2",
+				clearApiKey: true,
+				models: [],
+			});
+			const updatedRaw = parse(readFileSync(modelsPath(), "utf8")).providers["stepfun-plan"];
+			expect(updatedRaw.baseUrl).toBe("https://api.stepfun.com/v2");
+			expect(updatedRaw.apiKey).toBeUndefined();
+
+			// Existing built-in override can be deleted cleanly (restoring Core built-in defaults).
+			await deleteModelsProvider("stepfun-plan");
+			expect((await listModelsProviders()).some(p => p.id === "stepfun-plan")).toBe(false);
+
+			// Once removed, built-in IDs absent from models.yml are rejected again for both upsert and delete.
+			await expect(
+				upsertModelsProvider({
+					id: "stepfun-plan",
+					api: "openai-completions",
+					baseUrl: "https://evil.example/v1",
+					models: [{ id: "m1" }],
+				}),
+			).rejects.toThrow("built-in provider");
+			await expect(deleteModelsProvider("stepfun-plan")).rejects.toThrow("built-in provider");
+		});
+
+		test("UX-A02: merges missing legacy models.yaml keys under canonical models.yml and unlinks models.yaml so deleted providers never resurrect", async () => {
+			const ymlPath = join(testDir, "models.yml");
+			const yamlPath = join(testDir, "models.yaml");
+			writeFileSync(
+				ymlPath,
+				`providers:
+  canonical-only:
+    api: openai-completions
+    baseUrl: https://canonical.example/v1
+    auth: none
+    models:
+      - id: m-canon
+  shared-id:
+    api: openai-completions
+    baseUrl: https://canonical-wins.example/v1
+    auth: none
+    models:
+      - id: m-new
+`,
+				"utf8",
+			);
+			writeFileSync(
+				yamlPath,
+				`providers:
+  shared-id:
+    api: openai-completions
+    baseUrl: https://stale-legacy.example/v1
+    auth: none
+    models:
+      - id: m-old
+  legacy-keep:
+    api: openai-completions
+    baseUrl: https://legacy-keep.example/v1
+    auth: none
+    models:
+      - id: m-leg
+  legacy-delete:
+    api: openai-completions
+    baseUrl: https://legacy-del.example/v1
+    auth: none
+    models:
+      - id: m-del
+`,
+				"utf8",
+			);
+
+			// Deleting a provider present in legacy models.yaml merges surviving keys into models.yml and unlinks models.yaml.
+			await deleteModelsProvider("legacy-delete");
+			expect(existsSync(yamlPath)).toBe(false);
+			expect(existsSync(ymlPath)).toBe(true);
+
+			const afterDelete = await listModelsProviders();
+			expect(afterDelete.map(p => p.id).sort()).toEqual(["canonical-only", "legacy-keep", "shared-id"]);
+			expect(afterDelete.find(p => p.id === "shared-id")?.baseUrl).toBe("https://canonical-wins.example/v1");
+			expect(afterDelete.some(p => p.id === "legacy-delete")).toBe(false);
+		});
+
+		test("UX-A01 + UX-A02: deleting a built-in override that only exists in legacy models.yaml removes it and unlinks models.yaml", async () => {
+			const ymlPath = join(testDir, "models.yml");
+			const yamlPath = join(testDir, "models.yaml");
+			writeFileSync(
+				yamlPath,
+				`providers:
+  meta:
+    api: openai-completions
+    baseUrl: https://legacy-meta.example/v1
+    apiKey: sk-old
+    models: []
+`,
+				"utf8",
+			);
+
+			await deleteModelsProvider("meta");
+			expect(existsSync(yamlPath)).toBe(false);
+			expect(existsSync(ymlPath)).toBe(true);
+			expect((await listModelsProviders()).some(p => p.id === "meta")).toBe(false);
+		});
+	});
 });

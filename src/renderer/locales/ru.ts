@@ -7206,9 +7206,10 @@ export const ru: Record<string, string> = {
 	"bots.executive.channels.domain.feishu": "Feishu Китай (open.feishu.cn)",
 	"bots.executive.channels.domain.lark": "Lark глобальный (open.larksuite.com)",
 	"bots.executive.channels.allowedChannelIds": "Разрешённые ID каналов / чатов",
-	"bots.executive.channels.allowedChannelIdsPlaceholder": "ID каналов или чатов через запятую (пусто = любые)",
+	"bots.executive.channels.allowedChannelIdsPlaceholder":
+		"ID каналов/чатов через запятую (нужно для исходящих уведомлений)",
 	"bots.executive.channels.allowedUserIds": "Разрешённые ID пользователей",
-	"bots.executive.channels.allowedUserIdsPlaceholder": "ID пользователей через запятую (пусто = любые)",
+	"bots.executive.channels.allowedUserIdsPlaceholder": "ID пользователей через запятую (или укажите ID каналов выше)",
 	"bots.executive.channels.intents": "Битовая маска Gateway intents (необяз.)",
 	"bots.executive.channels.intentsPlaceholder": "37376 (по умолчанию)",
 	"bots.doctor.title": "Диагностика и самовосстановление",
@@ -7256,4 +7257,79 @@ export const ru: Record<string, string> = {
 	"bots.memory.trust.trusted_local": "Локальное",
 	"bots.memory.trust.untrusted_external": "Внешнее",
 	"bots.voice.sttUnavailable": "Голосовой ввод требует активной вкладки кода или распознавания речи браузера.",
+	"bots.executive.channels.allowlistRequired":
+		"Необходимо указать хотя бы один разрешённый ID канала/чата или пользователя (блокировка по умолчанию).",
+	"bots.executive.channels.allowlistMisconfigured": "Требуется белый список",
+	"bots.executive.channels.allowlistMisconfiguredHint":
+		"Не заданы разрешённые ID каналов или пользователей — входящие сообщения отбрасываются, а исходящие отправки не пройдут.",
+	"bots.executive.channels.outboundChannelNote":
+		"Заданы только ID пользователей; укажите хотя бы один ID канала/чата для проактивных исходящих уведомлений.",
+	"bots.spendCap.minError": "Лимит расходов должен быть не меньше $0.01 (оставьте пустым для снятия лимита).",
+	"bots.workDir.dockerFixedHint":
+		"Хосты Docker всегда работают в /data/workspace; локальные пути хоста не используются.",
+	"bots.settings.unsavedBarHint": "Есть несохранённые изменения настроек бота.",
+	"bots.settings.discardChanges": "Отменить изменения",
+	"bots.settings.advancedBotHeading": "Расширенные настройки бота (нужно сохранить)",
+	"bots.settings.hostDisplayHeading": "Параметры хоста и отображения (автосохранение)",
+	"bots.vault.clearToken": "Очистить сохранённый токен",
+	"bots.vault.clearTokenQueued": "Сохранённый токен будет удалён при сохранении.",
+	"bots.vault.enabledUnavailable":
+		"Включено, но CLI недоступен или не выполнен вход — исправьте ошибку ниже для работы хранилища.",
+	"bots.autonomy.loadingExecutiveSettings": "Загрузка параметров автономности…",
+	"bots.delegation.actionFailed": "Ошибка действия: {error}",
+	"bots.settings.approvalTimeoutHint": "30–86400 с (пусто = 600 с по умолчанию).",
+	"bots.settings.approvalTimeoutRangeError": "Таймаут подтверждения должен быть от 30 до 86400 секунд (или пусто).",
+	"bots.savedHostRepairingBanner":
+		"Восстановление сохранённого хоста «{name}» — вставьте токен сопряжения или обновите URL ниже для замены.",
+	"bots.savedHostRepairCancel": "Отменить восстановление",
+	"sidecar.missingWorkspaceHint":
+		"Эта папка больше не существует на диске. Выберите другую папку для восстановления вкладки.",
+	"sidecar.chooseFolder": "Выбрать папку…",
+	"sidecar.offlineTranscriptNotice":
+		"История только для чтения — рабочая область отключена. Выберите папку или перезапустите.",
+	"sidebar.removeWorkspace": "Удалить рабочую область",
+	"agent.parentAwaitingApproval": "Основная сессия ожидает вашего ответа",
+	"agent.returnToParent": "Вернуться к диалогу",
+	"terminal.exitedNotice": "Оболочка завершила работу",
+	"terminal.restartShell": "Перезапустить оболочку",
+	"terminal.closeTab": "Закрыть",
+	"sessionTree.busyStreamingHint": "Дождитесь завершения текущего ответа перед переключением веток.",
+	"message.interruptStreamingTitle": "Прервать активный ответ?",
+	"message.interruptStreamingBody":
+		"Агент ещё отвечает. Редактирование или ветвление от этого сообщения остановит текущий запуск.",
+	"message.interruptStreamingConfirm": "Остановить и продолжить",
+	"providers.badge.override": "Переопределение models.yml",
+	"providers.editOverride": "Изменить переопределение",
+	"providers.resetOverride": "Сбросить переопределение",
+	"providers.resetOverrideTitle": "Сбросить переопределение {provider}?",
+	"providers.resetOverrideBody":
+		"Удалит пользовательскую запись models.yml для {provider} и восстановит встроенные настройки по умолчанию.",
+	"providers.resetOverrideDone": "Переопределение models.yml для {provider} удалено.",
+	"providers.envManagedHint": "Управляется переменной окружения — удалите её в оболочке для выхода.",
+	"providers.logoutNoStoredAccounts":
+		"Сохранённые учётные данные для {provider} не найдены. Если авторизация задана через переменную среды или models.yml, удалите её там.",
+	"providers.updateApiKey": "Обновить API-ключ для {provider}",
+	"providerCfg.list.resetToBuiltin": "Сбросить к встроенному",
+	"providerCfg.form.builtinOverrideNotice":
+		"Эта запись в models.yml переопределяет встроенного провайдера. Вы можете изменить параметры, удалить API-ключ или сбросить к встроенным настройкам.",
+	"providerCfg.delete.resetTitle": "Сбросить переопределение встроенного провайдера?",
+	"providerCfg.delete.resetBody":
+		"Удалить переопределение models.yml для «{id}» и вернуть встроенные значения по умолчанию? Сохранённые учётные данные OAuth/API сохранятся.",
+	"providerCfg.delete.resetConfirm": "Сбросить к встроенному",
+	"modelRoles.unavailableBadge": "Недоступна",
+	"settings.unsavedDraftsTitle": "Отменить несохранённые изменения?",
+	"settings.unsavedDraftsBody":
+		"В одном или нескольких полях настроек есть неприменённые правки. Выйти без применения?",
+	"settings.unsavedDraftsDiscard": "Отменить правки",
+	"bots.pausedBanner":
+		"{name} сейчас на паузе. Запустите бота для возобновления задач и терминала (или отправьте сообщение для пробуждения).",
+	"bots.pausedBannerStart": "Запустить бота",
+	"bots.jump.archivedBranchNotice": "Это сообщение находится в архивной ветке «{title}».",
+	"bots.jump.unarchiveAndJump": "Разархивировать и перейти",
+	"bots.jump.messageNotFound": "Не удалось найти это сообщение в загруженной истории.",
+	"bots.group.archivedComposerHint": "Эта группа в архиве. Разархивируйте её выше, чтобы отправлять сообщения.",
+	"bots.group.clearHistoryBusyHint": "Остановите или завершите активный круглый стол перед очисткой истории.",
+	"bots.memory.refNotFound": "Связанная запись памяти не найдена в текущей области или удалена.",
+	"bots.resetConversationBranchesWarning": "Это также безвозвратно удалит ветки этого бота ({count}).",
+	"bots.resetConversationInBranchHint": "Чтобы удалить только текущую ветку, нажмите кнопку удаления на панели веток.",
 };

@@ -10,11 +10,13 @@ import { act, useLayoutEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
-import type { SettingEntry } from "../../../shared/rpc-types";
+import type { SettingEntry, SettingsSchemaResult } from "../../../shared/rpc-types";
 import { I18nProvider, translate } from "../../lib/i18n";
 import { useCustomProvidersStore, useModelStore } from "../../stores/model";
 import { useSessionStore } from "../../stores/session";
 import { setFocusedSessionRuntime } from "../../stores/session-runtime-context";
+import { useSettingsRestartStore } from "../../stores/settings-restart";
+import { useTabsStore } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
 import { DIALOG_OVERLAY_Z } from "../common/dialog-layer";
 import { Toggle } from "./editors/Toggle";
@@ -907,6 +909,156 @@ describe("SettingsWindow", () => {
 				providerConfigEdit: "new",
 			});
 		} finally {
+			if (root) {
+				await act(async () => {
+					root!.unmount();
+				});
+			}
+			dom.document.body.innerHTML = "";
+			useSessionStore.getState().reset();
+			for (const key of savedKeys) {
+				const descriptor = saved.get(key);
+				if (descriptor) Object.defineProperty(globals, key, descriptor);
+				else delete globals[key];
+			}
+		}
+	});
+
+	it("UX-A08: guards unsaved schema drafts on tab switch/close and records pending proxy restarts on other open tabs", async () => {
+		const dom = parseHTML("<html><body></body></html>");
+		const globals = globalThis as unknown as Record<string, unknown>;
+		const savedKeys = ["document", "window", "HTMLElement", "Element", "Node", "Event", "IS_REACT_ACT_ENVIRONMENT"];
+		const saved = new Map<string, PropertyDescriptor | undefined>();
+		for (const key of savedKeys) saved.set(key, Object.getOwnPropertyDescriptor(globals, key));
+		globals.document = dom.document;
+		globals.window = dom.window;
+		globals.HTMLElement = dom.HTMLElement;
+		globals.Element = dom.Element;
+		globals.Node = dom.Node;
+		globals.Event = dom.Event;
+		globals.IS_REACT_ACT_ENVIRONMENT = true;
+
+		const promptEntry: SettingEntry = {
+			path: "chat.systemPrompt",
+			type: "string",
+			tab: "chat",
+			label: "System prompt",
+			value: "initial",
+			default: "",
+		};
+		const schemaResult: SettingsSchemaResult = {
+			tabs: [{ id: "chat", label: "Chat", groups: [] }],
+			entries: [promptEntry],
+		};
+		const mockOmp = {
+			platform: "darwin",
+			rpc: {
+				getSettingsSchema: vi.fn(async () => ({ success: true, data: schemaResult })),
+				getSettings: vi.fn(async () => ({ success: true, data: { values: { "chat.systemPrompt": "initial" } } })),
+				setSetting: vi.fn(async () => ({ success: true, data: { value: "edited" } })),
+				getProviders: vi.fn(async () => ({ success: true, data: { providers: [], models: [] } })),
+				getModelRoles: vi.fn(async () => ({ success: true, data: { roles: [] } })),
+				getAvailableModels: vi.fn(async () => ({ success: true, data: { models: [] } })),
+			},
+			models: { listProviders: vi.fn(async () => []) },
+			events: {
+				onConfigUpdate: vi.fn(() => () => {}),
+				onTabSidecarStatus: vi.fn(() => () => {}),
+			},
+			prefs: {
+				get: vi.fn(async () => null),
+				set: vi.fn(async () => {}),
+				updateLaunchProfile: vi.fn(async () => ({})),
+			},
+			system: { gpuStatus: vi.fn(async () => null) },
+			sidecar: { restart: vi.fn(async () => {}) },
+		};
+		(dom.window as unknown as { omp: typeof mockOmp }).omp = mockOmp;
+
+		const container = dom.document.createElement("div");
+		dom.document.body.appendChild(container);
+		let root: Root | null = null;
+		const flush = async () => {
+			await act(async () => {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				setTimeout(resolve, 0);
+				await promise;
+			});
+		};
+		const prevTabs = useTabsStore.getState().tabs;
+		try {
+			useTabsStore.setState({
+				tabs: [
+					{ id: "tab-bg-1", cwd: "/repo-a", status: "ready", kind: "agent", unreadDone: false },
+					{ id: "tab-bg-2", cwd: "/repo-b", status: "ready", kind: "agent", unreadDone: false },
+				],
+			});
+			useSessionStore.setState({ status: "ready", cwd: "/work/dirty-guard" });
+			useUiStore.setState({ settingsOpen: true, settingsTab: "chat", botsOpen: false });
+
+			root = createRoot(container as unknown as Element);
+			await act(async () => {
+				root!.render(
+					<I18nProvider>
+						<SettingsWindow />
+					</I18nProvider>,
+				);
+			});
+			await flush();
+
+			// Edit explicit-Apply prompt textarea so SchemaSettingRow becomes dirty.
+			const textarea = dom.document.body.querySelector("textarea") as HTMLTextAreaElement | null;
+			expect(textarea).not.toBeNull();
+			await act(async () => {
+				const reactPropsKey = Object.getOwnPropertyNames(textarea).find(k => k.startsWith("__reactProps$"));
+				const props = reactPropsKey
+					? ((textarea as unknown as Record<string, unknown>)[reactPropsKey] as {
+							onChange?: (e: { target: { value: string } }) => void;
+						})
+					: undefined;
+				props?.onChange?.({ target: { value: "unsaved prompt draft" } });
+			});
+			await flush();
+
+			// Attempting to switch to another tab prompts unsaved drafts ConfirmDialog.
+			const navBtn = [...dom.document.body.querySelectorAll("button.settings-nav-item")].find(el =>
+				(el.textContent ?? "").includes(translate("settings.tabs.advanced")),
+			) as HTMLButtonElement | undefined;
+			expect(navBtn).toBeDefined();
+			await act(async () => {
+				navBtn?.click();
+			});
+			await flush();
+			expect(dom.document.body.textContent).toContain(translate("settings.unsavedDraftsTitle"));
+
+			// Confirming Discard switches to Advanced tab cleanly.
+			const discardBtn = [...dom.document.body.querySelectorAll("button")].find(
+				el => (el.textContent ?? "").trim() === translate("settings.unsavedDraftsDiscard"),
+			) as HTMLButtonElement | undefined;
+			expect(discardBtn).toBeDefined();
+			await act(async () => {
+				discardBtn?.click();
+			});
+			await flush();
+			expect(dom.document.body.querySelector("h1")?.textContent?.trim()).toBe(translate("settings.tabs.advanced"));
+
+			// Toggle proxy bypass in Advanced tab -> other open tabs get pending restart notice.
+			const proxySection = dom.document.body.querySelector("#setting-gui-proxy");
+			const proxyDirectSwitch = proxySection?.querySelector('button[role="switch"]') as HTMLButtonElement | null;
+			expect(proxyDirectSwitch).not.toBeNull();
+			await act(async () => {
+				proxyDirectSwitch?.click();
+			});
+			await flush();
+			expect(
+				(useSettingsRestartStore.getState().byTab["tab-bg-1"] ?? []).some(item => item.path === "proxyDirect"),
+			).toBe(true);
+			expect(
+				(useSettingsRestartStore.getState().byTab["tab-bg-2"] ?? []).some(item => item.path === "proxyDirect"),
+			).toBe(true);
+		} finally {
+			useSettingsRestartStore.setState({ byTab: {} });
+			useTabsStore.setState({ tabs: prevTabs });
 			if (root) {
 				await act(async () => {
 					root!.unmount();

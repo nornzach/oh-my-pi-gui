@@ -54,6 +54,8 @@ import { MarkdownRenderer } from "../../lib/markdown";
 import { createTabRpc, focusedTabRpc } from "../../lib/tab-rpc";
 import {
 	commandForExtensionRequest,
+	forgetFormDraft,
+	type QueuedExtensionUIRequest,
 	removeExtensionRequest,
 	useAllPendingRequests,
 	useExtensionUiStore,
@@ -87,31 +89,47 @@ const NON_DIALOG_METHODS = new Set([
 	"cancel",
 ]);
 
-export function useCountdown(request: ExtensionUIRequest | null): number | null {
-	const requestId = request?.id ?? null;
-	const timeout =
-		request && request.method === "select"
-			? request.timeout
-			: request && request.method === "confirm"
-				? request.timeout
-				: request &&
-						(request.method === "input" ||
-							request.method === "askDialog" ||
-							request.method === "ask" ||
-							request.method === "form" ||
-							request.method === "searchSelect")
-					? request.timeout
-					: undefined;
-	// Remaining time is derived PER REQUEST at render: a state-only countdown
-	// leaked the previous request's last value (0ms) into the next commit,
-	// whose auto-cancel effect then answered the new request as timed out
-	// before the reset could render.
-	const [, setTick] = useState(0);
-	const startedAtRef = useRef<{ id: string | null; at: number }>({ id: null, at: 0 });
-	if (startedAtRef.current.id !== requestId) {
-		startedAtRef.current = { id: requestId, at: Date.now() };
+const MAX_TIMEOUT_DELAY_MS = 2_147_483_647;
+const fallbackReceivedAt = new WeakMap<ExtensionUIRequest, number>();
+const settledRequests = new WeakSet<ExtensionUIRequest>();
+let latestPendingRequests: readonly QueuedExtensionUIRequest[] = [];
+
+export function requestTimeoutMs(request: ExtensionUIRequest | null | undefined): number | undefined {
+	if (!request) return undefined;
+	switch (request.method) {
+		case "select":
+		case "confirm":
+		case "input":
+		case "askDialog":
+		case "ask":
+		case "form":
+		case "searchSelect":
+			return typeof request.timeout === "number" && Number.isFinite(request.timeout) ? request.timeout : undefined;
+		default:
+			return undefined;
 	}
-	const startedAt = startedAtRef.current.at;
+}
+
+/**
+ * Receipt timestamp for a pending request: prefers the store-stamped `receivedAt`
+ * and falls back to a stable per-request-object timestamp so unmount/remount
+ * cycles (e.g. switching tabs away and back) never reset the countdown.
+ */
+export function requestReceivedAt(request: QueuedExtensionUIRequest): number {
+	if (typeof request.receivedAt === "number" && Number.isFinite(request.receivedAt)) {
+		return request.receivedAt;
+	}
+	let at = fallbackReceivedAt.get(request);
+	if (at === undefined) {
+		at = Date.now();
+		fallbackReceivedAt.set(request, at);
+	}
+	return at;
+}
+
+export function useCountdown(request: QueuedExtensionUIRequest | null): number | null {
+	const timeout = requestTimeoutMs(request);
+	const [, setTick] = useState(0);
 
 	useEffect(() => {
 		if (timeout === undefined) return;
@@ -119,9 +137,9 @@ export function useCountdown(request: ExtensionUIRequest | null): number | null 
 		return () => clearInterval(timer);
 	}, [timeout]);
 
-	if (timeout === undefined) return null;
-	const remaining = Math.max(0, timeout - (Date.now() - startedAt));
-	return remaining;
+	if (!request || timeout === undefined) return null;
+	const startedAt = requestReceivedAt(request);
+	return Math.max(0, startedAt + timeout - Date.now());
 }
 
 export function TimeoutFooter({ remaining }: { remaining: number | null }) {
@@ -844,8 +862,19 @@ type ExtensionResponse =
 	| { cancelled: true; timedOut?: boolean };
 
 export function answerExtensionRequest(id: string, response: ExtensionResponse): void {
+	for (const req of latestPendingRequests) {
+		if (req.id === id) settledRequests.add(req);
+	}
 	window.omp.ui.respondExtensionUi({ type: "extension_ui_response", id, ...response });
 	removeExtensionRequest(id);
+}
+
+/** Auto-cancel a timed-out request at most once per queued request object. */
+export function expireExtensionRequest(request: QueuedExtensionUIRequest): void {
+	if (settledRequests.has(request)) return;
+	settledRequests.add(request);
+	if (request.method === "form") forgetFormDraft(request.id);
+	answerExtensionRequest(request.id, { cancelled: true, timedOut: true });
 }
 
 /**
@@ -1183,9 +1212,10 @@ function ActiveDialog({
 	}
 }
 
-export type InlineAskRequest = Extract<ExtensionUIRequest, { method: "form" | "ask" | "askDialog" }>;
+export type InlineAskRequest = Extract<QueuedExtensionUIRequest, { method: "form" | "ask" | "askDialog" }>;
+export type QueuedApprovalRequest = ApprovalSelect & { receivedAt?: number };
 
-export function isInlineAskRequest(request: ExtensionUIRequest): request is InlineAskRequest {
+export function isInlineAskRequest(request: QueuedExtensionUIRequest): request is InlineAskRequest {
 	return request.method === "form" || request.method === "ask" || request.method === "askDialog";
 }
 
@@ -1219,9 +1249,11 @@ export function useInlineAskRequest(): InlineAskRequest | undefined {
 }
 
 /** When inline approval is enabled, every tool/Bash approval stays in its own tab's conversation (#125). */
-export function useInlineApprovalRequest(): ApprovalSelect | undefined {
+export function useInlineApprovalRequest(): QueuedApprovalRequest | undefined {
 	const approvalInline = useUiStore(state => state.approvalInline);
-	const request = useExtensionUiStore(state => state.pendingRequests.find(isApprovalRequest));
+	const request = useExtensionUiStore(state =>
+		state.pendingRequests.find((req): req is QueuedApprovalRequest => isApprovalRequest(req)),
+	);
 	return approvalInline ? request : undefined;
 }
 
@@ -1232,6 +1264,9 @@ export function ExtensionDialog() {
 	// `approvalInline` is on, matching requests stay parked in their own tab's
 	// inline card instead of popping a modal over Settings or another tab (#78, #125).
 	const pending = useAllPendingRequests();
+	latestPendingRequests = pending;
+	const latestPendingRef = useRef(pending);
+	latestPendingRef.current = pending;
 	const focusedPending = useExtensionUiStore(state => state.pendingRequests);
 	const askInline = useUiStore(state => state.askInline);
 	const approvalInline = useUiStore(state => state.approvalInline);
@@ -1292,17 +1327,43 @@ export function ExtensionDialog() {
 		}
 	}, [focusedPending]);
 
-	// Timeout: auto-cancel with timedOut marker.
+	// Enforce deadlines for ALL pending blocking requests (modal, inline-suppressed,
+	// and background-tab alike) in one always-mounted effect so unmounted inline
+	// cards still auto-cancel on schedule (UX-B06).
 	useEffect(() => {
-		if (!request || remaining === null || remaining > 0) return;
-		window.omp.ui.respondExtensionUi({
-			type: "extension_ui_response",
-			id: request.id,
-			cancelled: true,
-			timedOut: true,
-		});
-		removeExtensionRequest(request.id);
-	}, [request, remaining]);
+		const timed: Array<{ req: QueuedExtensionUIRequest; deadline: number }> = [];
+		for (const req of pending) {
+			if (NON_DIALOG_METHODS.has(req.method)) continue;
+			const timeoutMs = requestTimeoutMs(req);
+			if (timeoutMs === undefined) continue;
+			timed.push({ req, deadline: requestReceivedAt(req) + timeoutMs });
+		}
+		if (timed.length === 0) return;
+
+		let cancelTimer: (() => void) | null = null;
+		const schedule = () => {
+			cancelTimer = null;
+			const now = Date.now();
+			let nextDelay: number | null = null;
+			for (const { req, deadline } of timed) {
+				if (settledRequests.has(req) || !latestPendingRef.current.includes(req)) continue;
+				const delay = deadline - now;
+				if (delay <= 0) {
+					expireExtensionRequest(req);
+				} else if (nextDelay === null || delay < nextDelay) {
+					nextDelay = delay;
+				}
+			}
+			if (nextDelay !== null) {
+				const id = setTimeout(schedule, Math.min(nextDelay, MAX_TIMEOUT_DELAY_MS));
+				cancelTimer = () => clearTimeout(id);
+			}
+		};
+		schedule();
+		return () => {
+			cancelTimer?.();
+		};
+	}, [pending]);
 
 	return <>{request && <ActiveDialog codePrompt={codePrompt} remaining={remaining} request={request} />}</>;
 }

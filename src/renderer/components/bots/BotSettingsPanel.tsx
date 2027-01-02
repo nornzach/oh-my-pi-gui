@@ -248,7 +248,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 			draftModel !== (synced.model ?? "") ||
 			!sameStringList(draftFallbacks, syncedFallbacks) ||
 			botThinkingLevel !== syncedThinking ||
-			botWorkDir.trim() !== syncedWorkDir ||
+			(!isDockerHost && botWorkDir.trim() !== syncedWorkDir) ||
 			botActMode !== syncedActMode ||
 			botApprovalTimeoutSec.trim() !== syncedApprovalTimeout ||
 			botApprovalMode !== normalizeBotApprovalDraft(synced.approvalMode) ||
@@ -568,12 +568,22 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 		return (
 			groupName !== synced.name ||
 			groupNotice !== synced.notice ||
-			groupWorkDir.trim() !== (synced.workDir ?? "") ||
+			(!isDockerHost && groupWorkDir.trim() !== (synced.workDir ?? "")) ||
 			groupMode !== synced.mode ||
 			!sameMembers ||
 			expectedAdmin !== currentAdmin
 		);
-	}, [activeGroup, groupName, groupNotice, groupWorkDir, groupMode, groupMembers, groupAdminBotId, syncedGroupRev]);
+	}, [
+		activeGroup,
+		groupName,
+		groupNotice,
+		groupWorkDir,
+		groupMode,
+		groupMembers,
+		groupAdminBotId,
+		syncedGroupRev,
+		isDockerHost,
+	]);
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: sync group drafts when switching groups
 	useEffect(() => {
@@ -720,9 +730,19 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 			return false;
 		}
 		const parsedTimeoutRaw = botApprovalTimeoutSec.trim();
-		const parsedTimeout = parsedTimeoutRaw ? Number.parseInt(parsedTimeoutRaw, 10) : 600;
-		const resolvedApprovalTimeoutSec =
-			Number.isFinite(parsedTimeout) && parsedTimeout >= 0 ? Math.min(86400, parsedTimeout) : 600;
+		let resolvedApprovalTimeoutSec = 600;
+		if (parsedTimeoutRaw) {
+			if (!/^\d+$/.test(parsedTimeoutRaw)) {
+				setSettingsError(t("bots.settings.approvalTimeoutRangeError"));
+				return false;
+			}
+			const parsedTimeout = Number.parseInt(parsedTimeoutRaw, 10);
+			if (!Number.isFinite(parsedTimeout) || parsedTimeout < 30 || parsedTimeout > 86400) {
+				setSettingsError(t("bots.settings.approvalTimeoutRangeError"));
+				return false;
+			}
+			resolvedApprovalTimeoutSec = parsedTimeout;
+		}
 		const targetBotId = activeBot.id;
 		botSavingRef.current = true;
 		setSavingBotId(targetBotId);
@@ -744,7 +764,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 				model: resolvedModel,
 				fallbackModels: resolvedFallbackModels,
 				...(thinkingLevelChanged ? { thinkingLevel: botThinkingLevel || null } : {}),
-				...(workDirChanged ? { workDir: botWorkDir.trim() || null } : {}),
+				...(!isDockerHost && workDirChanged ? { workDir: botWorkDir.trim() || null } : {}),
 				...(actModeChanged ? { actMode: botActMode } : {}),
 				...(timeoutChanged ? { approvalTimeoutSec: resolvedApprovalTimeoutSec } : {}),
 				approvalMode: botApprovalMode,
@@ -831,7 +851,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 			const updated = await updateGroup(targetGroupId, {
 				name: groupName.trim(),
 				notice: groupNotice.trim(),
-				...(groupWorkDirChanged ? { workDir: groupWorkDir.trim() || null } : {}),
+				...(!isDockerHost && groupWorkDirChanged ? { workDir: groupWorkDir.trim() || null } : {}),
 				mode: groupMode,
 				memberIds: groupMembers,
 				adminBotId: nextCoordinatorId,
@@ -892,6 +912,49 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 			togglingBotStatusRef.current = false;
 			if (mountedRef.current) setTogglingBotStatus(false);
 		}
+	};
+
+	const handleDiscardBot = () => {
+		const synced = syncedBotRef.current;
+		if (!synced) return;
+		setBotName(synced.name);
+		setBotRole(synced.role ?? "");
+		setBotShape(synced.avatarShape ?? AVATAR_PRESETS[0]?.id ?? "squircle");
+		setBotColor(synced.avatarColor ?? AVATAR_COLORS[0] ?? "#4F7DF3");
+		setBotModel(synced.model ?? "");
+		setBotFallbackModels(normalizeFallbackModels(synced.fallbackModels, synced.model ?? ""));
+		setBotThinkingLevel(synced.thinkingLevel ?? "");
+		setBotWorkDir(synced.workDir ?? "");
+		setBotActMode(synced.actMode ?? "auto");
+		setBotApprovalTimeoutSec(synced.approvalTimeoutSec != null ? String(synced.approvalTimeoutSec) : "600");
+		setBotApprovalMode(normalizeBotApprovalDraft(synced.approvalMode));
+		setBotTrustZone(normalizeTrustZoneDraft(synced));
+		setBotComputerEnabled(Boolean(synced.computerEnabled));
+		setBotComputerTakeover(synced.computerTakeover ?? "fallback");
+		setBotCrossInstance(Boolean(synced.crossInstance));
+		const syncedProfile: BotContainerProfile = synced.containerProfile === "headless" ? "headless" : "desktop";
+		setBotContainerProfile(syncedProfile);
+		setBotContainerQuota(
+			`${synced.containerCpus ?? (syncedProfile === "headless" ? 1 : 2)}-${synced.containerMemoryMb ?? (syncedProfile === "headless" ? 1024 : 4096)}`,
+		);
+		setBotDailyBudgetUsd(synced.dailyBudgetUsd != null ? String(synced.dailyBudgetUsd) : "");
+		setBotMaxRunCostUsd(synced.maxRunCostUsd != null ? String(synced.maxRunCostUsd) : "");
+		setBotInstructions(synced.instructions ?? "");
+		setSettingsError(null);
+	};
+
+	const handleDiscardGroup = () => {
+		const synced = syncedGroupRef.current;
+		if (!synced) return;
+		setGroupName(synced.name);
+		setGroupNotice(synced.notice);
+		setGroupWorkDir(synced.workDir ?? "");
+		setGroupMode(synced.mode);
+		setGroupMembership({
+			memberIds: synced.memberIds,
+			adminBotId: resolvePreferredGroupAdmin(synced.memberIds, synced.ownerBotId ?? synced.adminBotId),
+		});
+		setSettingsError(null);
 	};
 
 	const handlePromoteEphemeral = async () => {
@@ -1474,20 +1537,33 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 								onChange={event => setGroupNotice(event.target.value)}
 							/>
 						</div>
-						<div className="flex flex-col gap-1 text-omp-xxs">
-							<label htmlFor={`${fieldId}-group-workdir`} className="text-(--omp-muted)">
-								{t("bots.settings.workDir")}
-							</label>
-							<Input
-								id={`${fieldId}-group-workdir`}
-								data-group-workdir=""
-								compact
-								value={groupWorkDir}
-								onChange={event => setGroupWorkDir(event.target.value)}
-								placeholder={t("bots.settings.workDirPlaceholder")}
-								className="font-mono"
-							/>
-						</div>
+						{isDockerHost ? (
+							<div
+								data-group-workdir-docker-fixed=""
+								className="flex flex-col gap-1 rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-2 text-omp-xxs"
+							>
+								<div className="flex items-center justify-between gap-2">
+									<span className="text-(--omp-muted)">{t("bots.settings.workDir")}</span>
+									<code className="font-mono text-(--omp-text-secondary)">/data/workspace</code>
+								</div>
+								<span className="leading-snug text-(--omp-dim)">{t("bots.workDir.dockerFixedHint")}</span>
+							</div>
+						) : (
+							<div className="flex flex-col gap-1 text-omp-xxs">
+								<label htmlFor={`${fieldId}-group-workdir`} className="text-(--omp-muted)">
+									{t("bots.settings.workDir")}
+								</label>
+								<Input
+									id={`${fieldId}-group-workdir`}
+									data-group-workdir=""
+									compact
+									value={groupWorkDir}
+									onChange={event => setGroupWorkDir(event.target.value)}
+									placeholder={t("bots.settings.workDirPlaceholder")}
+									className="font-mono"
+								/>
+							</div>
+						)}
 						<label className="flex flex-col gap-1 text-omp-xxs">
 							<span className="text-(--omp-muted)">{t("bots.dispatchMode")}</span>
 							<select
@@ -1597,20 +1673,39 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 				<div className="flex flex-col gap-3 p-3">
 					{activeBot && (
 						<>
-							<div className="flex flex-col gap-1 text-omp-xxs">
-								<label htmlFor={`${fieldId}-bot-workdir`} className="text-(--omp-muted)">
-									{t("bots.settings.workDir")}
-								</label>
-								<Input
-									id={`${fieldId}-bot-workdir`}
-									data-bot-workdir-input=""
-									fieldSize="xs"
-									value={botWorkDir}
-									onChange={event => setBotWorkDir(event.target.value)}
-									placeholder={t("bots.settings.workDirPlaceholder")}
-									className="min-h-8 font-mono"
-								/>
+							<div
+								data-bot-advanced-heading=""
+								className="text-omp-xxs font-semibold uppercase tracking-wide text-(--omp-muted)"
+							>
+								{t("bots.settings.advancedBotHeading")}
 							</div>
+							{isDockerHost ? (
+								<div
+									data-bot-workdir-docker-fixed=""
+									className="flex flex-col gap-1 rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-2 text-omp-xxs"
+								>
+									<div className="flex items-center justify-between gap-2">
+										<span className="text-(--omp-muted)">{t("bots.settings.workDir")}</span>
+										<code className="font-mono text-(--omp-text-secondary)">/data/workspace</code>
+									</div>
+									<span className="leading-snug text-(--omp-dim)">{t("bots.workDir.dockerFixedHint")}</span>
+								</div>
+							) : (
+								<div className="flex flex-col gap-1 text-omp-xxs">
+									<label htmlFor={`${fieldId}-bot-workdir`} className="text-(--omp-muted)">
+										{t("bots.settings.workDir")}
+									</label>
+									<Input
+										id={`${fieldId}-bot-workdir`}
+										data-bot-workdir-input=""
+										fieldSize="xs"
+										value={botWorkDir}
+										onChange={event => setBotWorkDir(event.target.value)}
+										placeholder={t("bots.settings.workDirPlaceholder")}
+										className="min-h-8 font-mono"
+									/>
+								</div>
+							)}
 
 							<div className="grid grid-cols-1 gap-2 @[420px]:grid-cols-2">
 								<label className="flex min-w-0 flex-col gap-1 text-omp-xxs">
@@ -1635,7 +1730,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 										data-bot-approval-timeout=""
 										fieldSize="xs"
 										type="number"
-										min={0}
+										min={30}
 										max={86400}
 										step={10}
 										value={botApprovalTimeoutSec}
@@ -1643,6 +1738,9 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 										placeholder="600"
 										className="min-h-8"
 									/>
+									<span className="leading-snug text-(--omp-dim)">
+										{t("bots.settings.approvalTimeoutHint")}
+									</span>
 								</div>
 							</div>
 
@@ -1800,6 +1898,13 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 						</>
 					)}
 
+					<div
+						data-host-display-heading=""
+						className="text-omp-xxs font-semibold uppercase tracking-wide text-(--omp-muted)"
+					>
+						{t("bots.settings.hostDisplayHeading")}
+					</div>
+
 					<label className="flex flex-col gap-1 text-omp-xxs">
 						<span className="font-medium text-(--omp-text)">{t("bots.settings.globalApprovalPolicy")}</span>
 						<select
@@ -1901,7 +2006,7 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 						</select>
 					</label>
 
-					{activeBot?.workDir && (
+					{!isDockerHost && activeBot?.workDir && (
 						<div className="truncate font-mono text-omp-xxs text-(--omp-dim)" title={activeBot.workDir}>
 							{activeBot.workDir.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~")}
 						</div>
@@ -1931,6 +2036,51 @@ export function BotSettingsPanel({ activeBot, activeGroup, onOpenHostSettings, o
 					</div>
 					<ChevronRight size={13} className="shrink-0 text-(--omp-muted)" />
 				</button>
+			)}
+
+			{((isDirty && activeBot) || (groupIsDirty && activeGroup)) && (
+				<div
+					data-bot-unsaved-sticky-bar=""
+					className="sticky bottom-0 z-10 -mx-3 -mb-3 mt-auto flex items-center justify-between gap-2 border-t border-(--omp-warning)/35 bg-(--omp-panel-bg)/95 px-3 py-2 backdrop-blur-xs"
+				>
+					<span className="min-w-0 truncate text-omp-xxs font-medium text-(--omp-warning)">
+						{t("bots.settings.unsavedBarHint")}
+					</span>
+					<div className="flex shrink-0 items-center gap-1.5">
+						<Button
+							type="button"
+							size="sm"
+							variant="ghost"
+							data-bot-discard-changes=""
+							disabled={botSaving || groupSaving}
+							onClick={() => {
+								if (isDirty && activeBot) handleDiscardBot();
+								if (groupIsDirty && activeGroup) handleDiscardGroup();
+							}}
+						>
+							{t("bots.settings.discardChanges")}
+						</Button>
+						<Button
+							type="button"
+							size="sm"
+							variant="primary"
+							data-bot-sticky-save=""
+							disabled={
+								isRemoteDisconnected ||
+								(isDirty && activeBot ? botSaving || !botName.trim() : false) ||
+								(groupIsDirty && activeGroup
+									? groupSaving || !groupName.trim() || groupMembers.length === 0
+									: false)
+							}
+							onClick={() => {
+								if (isDirty && activeBot) void handleSaveBot();
+								if (groupIsDirty && activeGroup) void handleSaveGroup();
+							}}
+						>
+							{t("common.save")}
+						</Button>
+					</div>
+				</div>
 			)}
 
 			{activeBot && (

@@ -2,7 +2,7 @@ import { parseHTML } from "linkedom";
 import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BotGroup, BotProfile, BotRoutineProposal, BotRun } from "../../../shared/bot-protocol";
+import type { BotBriefing, BotGroup, BotProfile, BotRoutineProposal, BotRun } from "../../../shared/bot-protocol";
 import { I18nProvider } from "../../lib/i18n";
 import { useBotHostStore } from "../../stores/bot-host";
 import { BotRosterSidebar } from "./BotRosterSidebar";
@@ -1664,5 +1664,70 @@ describe("BotRosterSidebar", () => {
 		await click(hostAPill);
 		expect(cancelHostSwitch).toHaveBeenCalledTimes(1);
 		expect(useBotHostStore.getState().switchingToHostKey).toBeNull();
+	});
+
+	it("rolls unread non-silent_log sub-bot briefings onto both sub-bot and Chief rows, sums with DM unread, and clears when read", async () => {
+		const now = Date.now();
+		const chief = makeBot({ id: "chief-1", name: "Chief", isMain: true });
+		const worker = makeBot({ id: "bot-sub", name: "Analyst", role: "Data" });
+		const subBriefing: BotBriefing = {
+			id: "br-sub-1",
+			botId: worker.id,
+			tier: "digest",
+			title: "Daily revenue summary",
+			summary: "Revenue up 12%",
+			bodyMd: "Revenue up 12%",
+			topicTags: [],
+			deliveredAt: now,
+			readAt: null,
+			rating: 0,
+			createdAt: now,
+		};
+		const silentBriefing: BotBriefing = {
+			id: "br-silent-1",
+			botId: worker.id,
+			tier: "silent_log",
+			title: "Internal housekeeping",
+			summary: "Compacted index",
+			bodyMd: "Compacted index",
+			topicTags: [],
+			deliveredAt: now,
+			readAt: null,
+			rating: 0,
+			createdAt: now,
+		};
+
+		useBotHostStore.setState({
+			...initialBotState,
+			hostMode: "local",
+			connectionState: "connected",
+			connected: true,
+			bots: [chief, worker],
+			activeTarget: { kind: "bot", id: worker.id },
+			activeBotId: worker.id,
+			unreadCounts: { "bot:chief-1": 2 },
+			briefings: [subBriefing, silentBriefing],
+		});
+
+		await mount(<BotRosterSidebar onOpenCreateBot={vi.fn()} onOpenCreateGroup={vi.fn()} onOpenSettings={vi.fn()} />);
+
+		// Sub-bot row shows 1 (only non-silent_log briefing); Chief row shows 2 DM unread + 1 rolled-up sub-bot briefing = 3.
+		expect(document.querySelector('[data-bot-unread-badge="bot-sub"]')?.textContent?.trim()).toBe("1");
+		expect(document.querySelector('[data-bot-unread-badge="chief-1"]')?.textContent?.trim()).toBe("3");
+
+		// Marking the sub-bot briefing read clears sub-bot badge and reduces Chief's badge back to 2 (DM unread only).
+		await act(async () => {
+			useBotHostStore.setState({
+				briefings: [{ ...subBriefing, readAt: now + 1000 }, silentBriefing],
+			});
+		});
+		expect(document.querySelector('[data-bot-unread-badge="bot-sub"]')).toBeNull();
+		expect(document.querySelector('[data-bot-unread-badge="chief-1"]')?.textContent?.trim()).toBe("2");
+
+		// Clearing Chief's DM unread removes Chief's badge completely.
+		await act(async () => {
+			useBotHostStore.setState({ unreadCounts: {} });
+		});
+		expect(document.querySelector('[data-bot-unread-badge="chief-1"]')).toBeNull();
 	});
 });

@@ -513,7 +513,7 @@ describe("Sidebar menus and pinned ordering", () => {
 		}
 	});
 
-	it("right-click on a workspace header opens the agent-only 6-item group menu", async () => {
+	it("right-click on a workspace header opens the agent-only 7-item group menu including Remove workspace (UX-B02)", async () => {
 		installMockOmp(LIST);
 		seedStores();
 		await mount(<Sidebar />);
@@ -529,9 +529,37 @@ describe("Sidebar menus and pinned ordering", () => {
 		expect(labels.some(label => label.includes("Edit project"))).toBe(true);
 		expect(labels.some(label => label.includes("Select sessions"))).toBe(true);
 		expect(labels.some(label => label.includes("Pin to top"))).toBe(true);
+		expect(labels.some(label => label.includes("Remove workspace"))).toBe(true);
 		expect(labels.some(label => label.includes("Delete"))).toBe(true);
 		expect(labels.some(label => label.includes("Remove project from list"))).toBe(false);
-		expect(labels).toHaveLength(6);
+		expect(labels).toHaveLength(7);
+	});
+
+	it("removes a workspace entry/pin without deleting session files on disk when sessions exist (UX-B02)", async () => {
+		const omp = installMockOmp(LIST);
+		seedStores();
+		await mount(<Sidebar />);
+		await act(async () => {
+			await useSidebarPrefs.getState().addWorkspace("/work/alpha");
+			await useSidebarPrefs.getState().toggleGroupPin("/work/alpha");
+			await useSidebarPrefs.getState().setGroupAlias("/work/alpha", "Alpha Custom");
+		});
+		await flush();
+
+		const header = container.querySelector('[data-workspace-group="/work/alpha"]');
+		expect(header).not.toBeNull();
+		await fire(header as unknown as TestElement, "onContextMenu");
+
+		const removeItem = [...document.body.querySelectorAll('[role="menu"] button')].find(
+			button => (button.textContent ?? "").trim() === "Remove workspace",
+		);
+		expect(removeItem).toBeDefined();
+		await fire(removeItem as Element, "onClick");
+
+		expect(useSidebarPrefs.getState().registeredWorkspaces).not.toContain("/work/alpha");
+		expect(useSidebarPrefs.getState().pinnedGroups).not.toContain("/work/alpha");
+		expect(useSidebarPrefs.getState().groupAliases["/work/alpha"]).toBeUndefined();
+		expect(omp.sessions.delete).not.toHaveBeenCalled();
 	});
 
 	it("removes an empty registered project from the list instead of offering a dead delete (#76)", async () => {

@@ -490,7 +490,13 @@ function canBrowseInPlace(tab: SessionTab, session: SessionInfo): boolean {
 		return false;
 	if (session.cwd !== state.cwd && session.cwd !== tab.cwd) return false;
 	const composer = useComposerStore.getState();
-	if (composer.sending || composer.draft.trim() !== "" || composer.images.length > 0 || composer.files.length > 0)
+	if (
+		composer.sending ||
+		composer.draft.trim() !== "" ||
+		composer.images.length > 0 ||
+		composer.files.length > 0 ||
+		composer.audios.length > 0
+	)
 		return false;
 	if (tab.browsing) return true;
 	// Blank: hydrated (it has an id) with nothing in its transcript.

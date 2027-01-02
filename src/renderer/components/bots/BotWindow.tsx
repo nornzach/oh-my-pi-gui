@@ -22,7 +22,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { isSilentBackgroundBotRun, isSilentBackgroundFailureRun } from "../../../shared/bot-core/background-runs";
 import { findMatchingSavedRemoteHost } from "../../../shared/bot-host-url";
-import type { BotGroup, BotProfile, BotRoutine, BotRun } from "../../../shared/bot-protocol";
+import type { BotGroup, BotProfile, BotRoutine, BotRun, BotThread } from "../../../shared/bot-protocol";
 import { useOverlayPresence } from "../../hooks/use-overlay-presence";
 import { type BotExportFormat, exportActiveBotTarget } from "../../lib/bot-export";
 import { cx } from "../../lib/format";
@@ -63,6 +63,7 @@ export interface BotWindowProps {
 }
 
 const EMPTY_RUNS: BotRun[] = [];
+const EMPTY_THREADS: BotThread[] = [];
 const EMPTY_ROUTINES: BotRoutine[] = [];
 const EMPTY_TRUE_MAP: Record<string, true> = {};
 
@@ -755,6 +756,11 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 		return (id ? bots.find(b => b.id === id) : undefined) ?? bots[0] ?? null;
 	}, [activeGroup, activeTarget, activeBotId, bots]);
 
+	const activeBotThreads = useBotHostStore(s =>
+		activeBot ? (s.threadsByBot[activeBot.id] ?? EMPTY_THREADS) : EMPTY_THREADS,
+	);
+	const activeBotThreadId = useBotHostStore(s => (activeBot ? (s.activeThreadIdByBot[activeBot.id] ?? null) : null));
+
 	const activeGroupMembers = useMemo(
 		() => (activeGroup ? bots.filter(b => activeGroup.memberIds.includes(b.id)) : []),
 		[activeGroup, bots],
@@ -832,13 +838,18 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 			}
 		};
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (event.key === "Escape") setExportMenuOpen(false);
+			if (isImeKeyEvent(event)) return;
+			if (event.key === "Escape") {
+				event.preventDefault();
+				event.stopPropagation();
+				setExportMenuOpen(false);
+			}
 		};
 		document.addEventListener("mousedown", onMouseDown);
-		document.addEventListener("keydown", onKeyDown);
+		document.addEventListener("keydown", onKeyDown, true);
 		return () => {
 			document.removeEventListener("mousedown", onMouseDown);
-			document.removeEventListener("keydown", onKeyDown);
+			document.removeEventListener("keydown", onKeyDown, true);
 		};
 	}, [exportMenuOpen]);
 	const handleInspectTeammate = useCallback(
@@ -1033,6 +1044,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 				}
 			}
 			if (event.key !== "Escape" || event.defaultPrevented) return;
+			if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
 			if (document.querySelector('[role="dialog"]')) return;
 			if (effectiveDrawerTab) {
 				event.preventDefault();
@@ -1152,6 +1164,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 			if (!isTopmostDialog(container)) return;
 			if (event.key === "Escape") {
 				if (event.defaultPrevented) return;
+				if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
 				event.preventDefault();
 				event.stopPropagation();
 				openDrawer(null);
@@ -1625,6 +1638,7 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 											<BotSideQuestionPanel
 												key={`${executiveConnectionKey}:aside:${asideTargetBot.id}`}
 												bot={asideTargetBot}
+												groupId={activeGroup?.id ?? null}
 												initialQuestion={sideQuestionSeed}
 												onClose={() => openDrawer(null)}
 											/>
@@ -1741,12 +1755,32 @@ export function BotWindow({ active = true }: BotWindowProps = {}) {
 					<ConfirmDialog
 						open={active && confirmReset && Boolean(activeBot)}
 						title={t("bots.resetConversation")}
-						message={t("bots.resetConversationHint")}
+						message={
+							activeBotThreadId !== null ? (
+								<div className="space-y-1.5">
+									<p>{t("bots.resetConversationHint")}</p>
+									<p data-bot-reset-in-branch-hint="" className="text-(--omp-text-secondary)">
+										{t("bots.resetConversationInBranchHint")}
+									</p>
+								</div>
+							) : (
+								t("bots.resetConversationHint")
+							)
+						}
 						warning={
-							resetError ? (
-								<span role="alert" data-bot-action-error="" className="text-(--omp-error)">
-									{resetError}
-								</span>
+							resetError || activeBotThreads.length > 0 ? (
+								<div className="space-y-1">
+									{activeBotThreads.length > 0 && (
+										<p data-bot-reset-branches-warning="">
+											{t("bots.resetConversationBranchesWarning", { count: activeBotThreads.length })}
+										</p>
+									)}
+									{resetError && (
+										<span role="alert" data-bot-action-error="" className="block text-(--omp-error)">
+											{resetError}
+										</span>
+									)}
+								</div>
 							) : undefined
 						}
 						confirmLabel={t("bots.resetConfirm")}

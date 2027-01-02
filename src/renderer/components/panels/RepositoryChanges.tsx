@@ -444,7 +444,10 @@ export function RepositoryChanges({ split = false }: { split?: boolean }) {
 								value={newBranchName}
 								onChange={event => setNewBranchName(event.target.value)}
 								onKeyDown={event => {
-									if (isImeKeyEvent(event)) return;
+									if (isImeKeyEvent(event)) {
+										if (event.key === "Enter") event.preventDefault();
+										return;
+									}
 									if (event.key === "Escape") {
 										event.preventDefault();
 										event.stopPropagation();
@@ -474,7 +477,10 @@ export function RepositoryChanges({ split = false }: { split?: boolean }) {
 									disabled={gitBusy !== null}
 									onChange={event => setCommitMessage(event.target.value)}
 									onKeyDown={event => {
-										if (isImeKeyEvent(event)) return;
+										if (isImeKeyEvent(event)) {
+											if (event.key === "Enter") event.preventDefault();
+											return;
+										}
 										if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
 											event.preventDefault();
 											void handleCommit();

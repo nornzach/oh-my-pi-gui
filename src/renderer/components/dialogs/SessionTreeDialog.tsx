@@ -188,6 +188,7 @@ function SessionTreeDialogOpen({ open }: { open: boolean }) {
 	const sessionName = useSessionStore(state => state.sessionName);
 	const sessionId = useSessionStore(state => state.sessionId);
 	const sidecarReady = useSessionStore(state => state.status) === "ready";
+	const isStreaming = useSessionStore(state => state.isStreaming);
 	const sessionKey = sessionTreeCacheKey(tabId, sessionId);
 	const initialCached = sidecarReady ? (sessionTreeSwrCache.get(sessionKey) ?? null) : null;
 
@@ -551,6 +552,10 @@ function SessionTreeDialogOpen({ open }: { open: boolean }) {
 	// text restores into the composer, and a hook veto is not a failure.
 	const switchToLeaf = async (entryId: string, summarize = false) => {
 		if (!sidecarReady || branchingRef.current !== null || branching !== null) return;
+		if (isStreaming) {
+			toast({ variant: "info", message: t("sessionTree.busyStreamingHint") });
+			return;
+		}
 		const gen = openGenRef.current;
 		branchingRef.current = entryId;
 		setBranching(entryId);
@@ -708,10 +713,10 @@ function SessionTreeDialogOpen({ open }: { open: boolean }) {
 	};
 
 	// Latest-value refs for the keyboard handler (registered once per open).
-	const keyboardContextRef = useRef({ selectedId, filteredEntries, model, nodeById, branching });
+	const keyboardContextRef = useRef({ selectedId, filteredEntries, model, nodeById, branching, isStreaming });
 	const labelActionsRef = useRef({ switchToLeaf, startLabelEdit });
 	useEffect(() => {
-		keyboardContextRef.current = { selectedId, filteredEntries, model, nodeById, branching };
+		keyboardContextRef.current = { selectedId, filteredEntries, model, nodeById, branching, isStreaming };
 		labelActionsRef.current = { switchToLeaf, startLabelEdit };
 	});
 
@@ -763,7 +768,7 @@ function SessionTreeDialogOpen({ open }: { open: boolean }) {
 				setSelectedId(entryId);
 				ensureNodeVisible(entryId);
 			} else if (event.key === "Enter") {
-				if (tag === "BUTTON" || !context.selectedId || context.branching !== null) return;
+				if (tag === "BUTTON" || !context.selectedId || context.branching !== null || context.isStreaming) return;
 				event.preventDefault();
 				void labelActionsRef.current.switchToLeaf(context.selectedId, event.shiftKey);
 			} else if (event.key === "l" || event.key === "L") {
@@ -885,6 +890,15 @@ function SessionTreeDialogOpen({ open }: { open: boolean }) {
 						</span>
 					)}
 				</div>
+				{isStreaming && (
+					<div
+						role="status"
+						data-session-tree-busy=""
+						className="shrink-0 border-b border-(--omp-border-muted) bg-(--omp-warning-dim) px-4 py-1.5 text-omp-xs text-(--omp-text)"
+					>
+						{t("sessionTree.busyStreamingHint")}
+					</div>
+				)}
 				{error ? (
 					<div className="flex flex-1 flex-col items-center justify-center gap-2 text-center">
 						<p role="alert" className="text-omp-xs text-[var(--omp-error)]">
@@ -1058,7 +1072,10 @@ function SessionTreeDialogOpen({ open }: { open: boolean }) {
 								className="min-w-0 flex-1 rounded border border-(--omp-input-focus-border) bg-(--omp-input-bg) px-2 py-1 text-omp-xs text-(--omp-text) outline-none"
 								onChange={event => setLabelDraft(event.target.value)}
 								onKeyDown={event => {
-									if (isImeKeyEvent(event)) return;
+									if (isImeKeyEvent(event)) {
+										if (event.key === "Enter") event.preventDefault();
+										return;
+									}
 									if (event.key === "Enter") {
 										event.preventDefault();
 										void commitLabelEdit();
@@ -1111,21 +1128,39 @@ function SessionTreeDialogOpen({ open }: { open: boolean }) {
 										className="mt-1 flex gap-2"
 										onSubmit={event => {
 											event.preventDefault();
+											if (isStreaming) return;
 											void switchToLeaf(selectedEntry.entryId, true);
 										}}
 									>
 										<input
-											className="min-w-0 flex-1 bg-transparent text-omp-sm"
+											className="min-w-0 flex-1 bg-transparent text-omp-sm disabled:cursor-not-allowed disabled:opacity-50"
 											aria-label={t("parity.summaryFocus")}
-											disabled={!sidecarReady || branching !== null}
+											disabled={!sidecarReady || isStreaming || branching !== null}
 											placeholder={t("parity.summaryFocus")}
+											title={
+												isStreaming
+													? t("sessionTree.busyStreamingHint")
+													: !sidecarReady
+														? t("sessionTree.notConnected")
+														: undefined
+											}
 											value={summaryInstructions}
 											onChange={event => setSummaryInstructions(event.target.value)}
+											onKeyDown={event => {
+												if (event.key === "Enter" && isImeKeyEvent(event)) event.preventDefault();
+											}}
 										/>
 										<button
-											disabled={!sidecarReady || branching !== null}
+											disabled={!sidecarReady || isStreaming || branching !== null}
+											title={
+												isStreaming
+													? t("sessionTree.busyStreamingHint")
+													: !sidecarReady
+														? t("sessionTree.notConnected")
+														: undefined
+											}
 											type="submit"
-											className="text-omp-sm text-(--omp-link)"
+											className="text-omp-sm text-(--omp-link) disabled:cursor-not-allowed disabled:opacity-50"
 										>
 											{t("parity.summarySwitch")}
 										</button>

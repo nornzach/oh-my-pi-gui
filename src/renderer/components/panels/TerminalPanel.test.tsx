@@ -414,4 +414,174 @@ describe("TerminalPanel shell selector (#157)", () => {
 				),
 		).toBe(true);
 	});
+
+	it("renders exited-shell recovery bar with Restart shell and Close actions when the active shell exits (UX-B09)", async () => {
+		const tabId = "tab-exited-recovery";
+		useTabsStore.setState({
+			tabs: [{ id: tabId, cwd: "D:\\repo", status: "ready", kind: "agent", unreadDone: false }],
+			activeTabId: tabId,
+		});
+		const initialTerm: RpcTerminalInfo = {
+			terminalId: "t-initial-running",
+			kind: "shell",
+			title: "cmd.exe",
+			cwd: "D:\\repo",
+			cols: 80,
+			rows: 24,
+			running: true,
+		};
+		listedTerminals = [initialTerm];
+		handleTerminalFrame(tabId, { type: "terminal_opened", terminal: initialTerm });
+		await mount();
+		commandForTab.mockClear();
+
+		// Open a Git Bash shell explicitly so TerminalPanel records its executable path.
+		const trigger = document.querySelector("[data-terminal-shell-menu-trigger]");
+		await act(async () => {
+			reactProp<() => void>(trigger, "onClick")?.();
+		});
+		await flush();
+		const bashOption = [...document.querySelectorAll("[data-terminal-shell-option]")].find(
+			el => el.getAttribute("data-terminal-shell-option") === "D:\\Program Files\\Git\\bin\\bash.exe",
+		);
+		await act(async () => {
+			reactProp<() => void>(bashOption ?? null, "onClick")?.();
+		});
+		await flush();
+		const openedId = useTerminalsStore.getState().byTab[tabId]?.activeId;
+		expect(openedId).toBeTruthy();
+		commandForTab.mockClear();
+
+		// Shell exits -> exited recovery bar appears with Restart shell & Close buttons.
+		await act(async () => {
+			handleTerminalFrame(tabId, {
+				type: "terminal_exit",
+				terminalId: openedId!,
+				exitCode: 1,
+				cancelled: false,
+				timedOut: false,
+			});
+		});
+		await flush();
+		const exitedBar = document.querySelector("[data-terminal-exited-bar]");
+		expect(exitedBar).not.toBeNull();
+		expect(exitedBar?.textContent).toContain(translate("terminal.exitedNotice"));
+
+		// Clicking Restart shell re-spawns the SAME shell in the same cwd and closes the dead chip.
+		const restartBtn = document.querySelector("[data-terminal-restart]");
+		expect(restartBtn?.textContent).toContain(translate("terminal.restartShell"));
+		await act(async () => {
+			reactProp<() => void>(restartBtn, "onClick")?.();
+		});
+		await flush();
+
+		expect(commandForTab).toHaveBeenCalledWith(tabId, {
+			type: "terminal_open",
+			cols: 80,
+			rows: 24,
+			cwd: "D:\\repo",
+			shell: "D:\\Program Files\\Git\\bin\\bash.exe",
+		});
+		expect(commandForTab).toHaveBeenCalledWith(tabId, {
+			type: "terminal_close",
+			terminalId: openedId!,
+		});
+
+		// Exit the replacement shell and click Close in the exited bar -> closes the terminal.
+		const replacementId = useTerminalsStore.getState().byTab[tabId]?.activeId;
+		expect(replacementId).toBeTruthy();
+		expect(replacementId).not.toBe(openedId);
+		commandForTab.mockClear();
+		await act(async () => {
+			handleTerminalFrame(tabId, {
+				type: "terminal_exit",
+				terminalId: replacementId!,
+				exitCode: 0,
+				cancelled: false,
+				timedOut: false,
+			});
+		});
+		await flush();
+		const closeBtn = document.querySelector("[data-terminal-exited-close]");
+		expect(closeBtn?.textContent).toContain(translate("terminal.closeTab"));
+		await act(async () => {
+			reactProp<() => void>(closeBtn, "onClick")?.();
+		});
+		await flush();
+		expect(commandForTab).toHaveBeenCalledWith(tabId, {
+			type: "terminal_close",
+			terminalId: replacementId!,
+		});
+	});
+
+	it("clears pendingSwitch confirmation modal when activeTabId changes so confirming never mutates the old tab (UX-B09)", async () => {
+		const tabA = "tab-switch-a";
+		const tabB = "tab-switch-b";
+		useTabsStore.setState({
+			tabs: [
+				{ id: tabA, cwd: "D:\\repo-a", status: "ready", kind: "agent", unreadDone: false },
+				{ id: tabB, cwd: "D:\\repo-b", status: "ready", kind: "agent", unreadDone: false },
+			],
+			activeTabId: tabA,
+		});
+		const termA: RpcTerminalInfo = {
+			terminalId: "t-a-1",
+			kind: "shell",
+			title: "cmd.exe",
+			cwd: "D:\\repo-a",
+			cols: 80,
+			rows: 24,
+			running: true,
+		};
+		const termB: RpcTerminalInfo = {
+			terminalId: "t-b-1",
+			kind: "shell",
+			title: "cmd.exe",
+			cwd: "D:\\repo-b",
+			cols: 80,
+			rows: 24,
+			running: true,
+		};
+		listedTerminals = [termA];
+		handleTerminalFrame(tabA, { type: "terminal_opened", terminal: termA });
+		handleTerminalFrame(tabB, { type: "terminal_opened", terminal: termB });
+		await mount();
+		commandForTab.mockClear();
+
+		// Open context menu on Tab A's running shell and trigger shell switch -> confirmation modal opens.
+		const chipA = document.querySelector('[data-terminal-chip="t-a-1"]');
+		await act(async () => {
+			reactProp<(e: { preventDefault: () => void; clientX: number; clientY: number }) => void>(
+				chipA,
+				"onContextMenu",
+			)?.({ preventDefault: () => {}, clientX: 20, clientY: 20 });
+		});
+		await flush();
+		const switchItem = [...document.querySelectorAll('button[role="menuitem"]')].find(btn =>
+			btn.textContent?.includes(translate("terminal.switchShell", { shell: "PowerShell 7" })),
+		);
+		await act(async () => {
+			reactProp<() => void>(switchItem ?? null, "onClick")?.();
+		});
+		await flush();
+		expect(document.querySelector("[data-terminal-switch-confirm]")).not.toBeNull();
+
+		// Switch to Tab B while the confirm modal is open -> modal closes immediately and cannot mutate Tab A.
+		listedTerminals = [termB];
+		await act(async () => {
+			useTabsStore.setState({ activeTabId: tabB });
+		});
+		await flush();
+		expect(document.querySelector('[role="dialog"]')).toBeNull();
+		// Even clicking the fading confirm button before exit animation unmounts must NOT mutate Tab A.
+		const fadingConfirm = document.querySelector("[data-terminal-switch-confirm]");
+		if (fadingConfirm) {
+			await act(async () => {
+				reactProp<() => void>(fadingConfirm, "onClick")?.();
+			});
+			await flush();
+		}
+		expect(commandForTab).not.toHaveBeenCalledWith(tabA, expect.objectContaining({ type: "terminal_open" }));
+		expect(commandForTab).not.toHaveBeenCalledWith(tabA, expect.objectContaining({ type: "terminal_close" }));
+	});
 });

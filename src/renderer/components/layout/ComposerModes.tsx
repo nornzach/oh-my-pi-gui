@@ -1,6 +1,5 @@
 import { useOverlayPresence } from "../../hooks/use-overlay-presence";
 import { useDisplayPreference } from "../../lib/display-preferences";
-import { onEscape } from "../../lib/keymap";
 /**
  * Compact composer entry for session modes and lower-frequency coding
  * toggles. The trigger surfaces active mode count; the menu keeps every
@@ -15,6 +14,7 @@ import type { RpcResponse, RpcSessionState } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { loopConditionText, loopLimitText, parseLoopLimit } from "../../lib/loop-mode";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { type SessionStore, useSessionStore } from "../../stores/session";
@@ -94,14 +94,19 @@ export function ComposerModes() {
 			setMenuOpen(false);
 		};
 		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.defaultPrevented || isImeKeyEvent(event)) return;
+			if (event.key !== "Escape") return;
 			if (document.querySelector('[role="dialog"]')) return;
-			onEscape(event, () => setMenuOpen(false));
+			event.preventDefault();
+			event.stopImmediatePropagation();
+			setMenuOpen(false);
+			triggerRef.current?.focus();
 		};
 		document.addEventListener("pointerdown", onDown);
-		document.addEventListener("keydown", onKeyDown);
+		document.addEventListener("keydown", onKeyDown, true);
 		return () => {
 			document.removeEventListener("pointerdown", onDown);
-			document.removeEventListener("keydown", onKeyDown);
+			document.removeEventListener("keydown", onKeyDown, true);
 		};
 	}, [menuOpen]);
 

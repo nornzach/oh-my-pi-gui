@@ -460,4 +460,43 @@ sleep 30
 
 		await supervisor.dispose();
 	});
+
+	test("UX-A02: applyAgentSeed unlinks legacy models.yaml after writing canonical models.yml so deleted providers never resurrect", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-native-uxa02-"));
+		cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
+		const dataDir = path.join(root, "data");
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(agentDir, { recursive: true });
+		await fs.writeFile(
+			path.join(agentDir, "models.yaml"),
+			[
+				"providers:",
+				"  deleted-bad:",
+				"    baseUrl: https://bad.example/v1",
+				"  keep-remote:",
+				"    baseUrl: https://keep.example/v1",
+				"",
+			].join("\n"),
+		);
+
+		const supervisor = new NativeHostSupervisor({ dataDir, agentDir, ompBin: process.execPath });
+		const seedB64 = packSeedBase64([
+			{ path: "models.yml", content: "providers:\n  seed-ok:\n    baseUrl: https://seed-ok.example/v1\n" },
+		]);
+
+		// Sync 1 removes `deleted-bad` and unlinks legacy `models.yaml`.
+		await supervisor.applyAgentSeed(seedB64, [], { preferSeed: true, removedProviders: ["deleted-bad"] });
+		const afterSync1 = await fs.readFile(path.join(agentDir, "models.yml"), "utf8");
+		expect(afterSync1).toContain("keep-remote");
+		expect(afterSync1).toContain("seed-ok");
+		expect(afterSync1).not.toContain("deleted-bad");
+		await expect(fs.stat(path.join(agentDir, "models.yaml"))).rejects.toThrow();
+
+		// Sync 2 with empty removedProviders must NEVER resurrect `deleted-bad`.
+		await supervisor.applyAgentSeed(seedB64, [], { preferSeed: true, removedProviders: [] });
+		const afterSync2 = await fs.readFile(path.join(agentDir, "models.yml"), "utf8");
+		expect(afterSync2).toContain("keep-remote");
+		expect(afterSync2).toContain("seed-ok");
+		expect(afterSync2).not.toContain("deleted-bad");
+	});
 });

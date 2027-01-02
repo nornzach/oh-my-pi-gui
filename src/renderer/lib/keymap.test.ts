@@ -11,7 +11,7 @@
  * here touches the TUI's keybindings.yml.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { NATIVE_CHORDS } from "../../shared/hotkeys";
 import {
 	chordFromEvent,
@@ -28,6 +28,7 @@ import {
 	isFollowUpSend,
 	isSelectAll,
 	KEYMAP_ACTIONS,
+	onEscape,
 	parseChord,
 	SHORTCUT_ENTRIES,
 	sanitizeDisabled,
@@ -407,5 +408,33 @@ describe("platform shortcut formatting (#158)", () => {
 		expect(formatPlatformShortcutText("Enter to send · ⌘/Ctrl+Enter to draft · Esc to close", "windows")).toBe(
 			"Enter to send · Ctrl+Enter to draft · Esc to close",
 		);
+	});
+});
+
+describe("onEscape (UX-B03)", () => {
+	it("dismisses and consumes a plain Escape event", () => {
+		const preventDefault = vi.fn();
+		const dismiss = vi.fn();
+		const handled = onEscape({ key: "Escape", defaultPrevented: false, preventDefault }, dismiss);
+		expect(handled).toBe(true);
+		expect(preventDefault).toHaveBeenCalledOnce();
+		expect(dismiss).toHaveBeenCalledOnce();
+	});
+
+	it("returns false without calling dismiss when event.defaultPrevented is already true", () => {
+		const preventDefault = vi.fn();
+		const dismiss = vi.fn();
+		const handled = onEscape({ key: "Escape", defaultPrevented: true, preventDefault }, dismiss);
+		expect(handled).toBe(false);
+		expect(preventDefault).not.toHaveBeenCalled();
+		expect(dismiss).not.toHaveBeenCalled();
+	});
+
+	it("ignores IME-composing or non-Escape events", () => {
+		const preventDefault = vi.fn();
+		const dismiss = vi.fn();
+		expect(onEscape({ key: "Escape", isComposing: true, preventDefault }, dismiss)).toBe(false);
+		expect(onEscape({ key: "Enter", preventDefault }, dismiss)).toBe(false);
+		expect(dismiss).not.toHaveBeenCalled();
 	});
 });

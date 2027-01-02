@@ -31,11 +31,13 @@ import type { BrowserWindow } from "electron";
 import {
 	IPC_EVENTS,
 	type IpcSessionOwner,
+	type IpcSidecarStatusPayload,
 	type IpcTabGroup,
 	type IpcTabInfo,
 	type IpcTabRetry,
 	type IpcTabStatusPayload,
 	type IpcTabWorktree,
+	type SidecarErrorCode,
 } from "../shared/ipc-types";
 import {
 	type AgentMessage,
@@ -161,6 +163,8 @@ interface PoolEntry {
 	attentionShown?: boolean;
 	/** The auto-retry in flight, so a tab shown mid-saga renders its retry row. */
 	retry?: IpcTabRetry;
+	/** Structured sidecar error code (e.g. `"missing_workspace"`, UX-B02); null explicitly clears it. */
+	errorCode?: SidecarErrorCode | null;
 	/** Session meta cached from session_info_update (TAB_STATUS / GET_TABS). */
 	sessionId?: string;
 	/**
@@ -579,9 +583,14 @@ export class SidecarPool {
 	/** Per-tab light wiring, attached for the entry's whole life: TAB_STATUS pushes. */
 	#wireLight(entry: PoolEntry): void {
 		const { sidecar, win } = entry;
-		sidecar.on("status", (payload: SidecarStatusPayload) => {
+		sidecar.on("status", (payload: IpcSidecarStatusPayload) => {
 			const wasReady = entry.status === "ready";
 			entry.status = payload.status;
+			if (payload.status === "error") {
+				entry.errorCode = payload.errorCode ?? null;
+			} else if (entry.errorCode !== undefined) {
+				entry.errorCode = null;
+			}
 			if (payload.status === "ready") {
 				this.sidecarLifecycle?.ready({ tabId: entry.tabId, kind: entry.kind, sidecar, win });
 				if (entry.kind === "agent" && !entry.worktree) this.#scheduleSpare(sidecar.cwd);
@@ -1132,21 +1141,45 @@ export class SidecarPool {
 		return null;
 	}
 
+	/** Return any ready pooled sidecar (preferring live tabs, then warm spares) for stateless RPC fallbacks (UX-B02). */
+	anyReadySidecar(): SidecarManager | null {
+		for (const entry of this.#entries) {
+			if (entry.status === "ready" && entry.sidecar.status === "ready" && entry.sidecar.rpcClient) {
+				return entry.sidecar;
+			}
+		}
+		for (const spare of this.#spares.values()) {
+			if (spare.sidecar.status === "ready" && spare.sidecar.rpcClient) {
+				return spare.sidecar;
+			}
+		}
+		return null;
+	}
+
 	/**
 	 * Record the session file a tab's sidecar is attached to. ipc.ts reports
 	 * this from the RPC passthrough (switch_session success, get_state — the
 	 * only main-observable carriers of the file path; session_info_update
-	 * itself carries just the id). Null unregisters (fresh unsaved session).
+	 * itself carries just the id). Null unregisters (fresh unsaved session)
+	 * and clears stale cached title/sessionId (UX-B10).
 	 */
 	noteSessionFile(tabId: string, sessionFile: string | null, sessionId?: string): void {
 		const entry = this.#byTabId.get(tabId);
 		if (!entry) return;
 		const previous = entry.sessionFile;
 		const previousId = entry.sessionId;
+		const previousTitle = entry.title;
 		if (sessionId) entry.sessionId = sessionId;
-		if (sessionFile) this.#registerSessionFile(entry, sessionFile);
-		else this.#unregisterSessionFile(entry);
-		if (entry.sessionFile !== previous || entry.sessionId !== previousId) {
+		if (sessionFile) {
+			this.#registerSessionFile(entry, sessionFile);
+		} else {
+			this.#unregisterSessionFile(entry);
+			// UX-B10: Detaching a deleted/cleared session must also clear cached title & sessionId
+			// so asleep/background restored tabs do not keep displaying the deleted session's title.
+			entry.title = null;
+			entry.sessionId = undefined;
+		}
+		if (entry.sessionFile !== previous || entry.sessionId !== previousId || entry.title !== previousTitle) {
 			const status = tabStatusPayload(entry);
 			if (previous && sessionFile && previous !== sessionFile && sessionId && sessionId === previousId) {
 				status.relocatedFrom = previous;
@@ -1424,5 +1457,6 @@ function tabStatusPayload(entry: PoolEntry): IpcTabStatusPayload {
 		payload.retry = entry.retry ?? null;
 	}
 	if (entry.attentionDetail !== undefined) payload.attentionDetail = entry.attentionDetail;
+	if (entry.errorCode !== undefined) payload.errorCode = entry.errorCode;
 	return payload;
 }

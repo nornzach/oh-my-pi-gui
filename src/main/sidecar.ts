@@ -8,6 +8,7 @@ import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
+import type { IpcSidecarStatusPayload, SidecarErrorCode } from "../shared/ipc-types";
 import { type FlagDenylist, parseLaunchProfile, profileToFlags, stripDenylistedFlags } from "../shared/launch-profile";
 import { DEFAULT_ROLE_MODEL_SELECTOR, parseModelRestoreFailure } from "../shared/model-restore";
 import type {
@@ -32,7 +33,6 @@ import type {
 	SessionSettledFrame,
 	SidecarRestartProgress,
 	SidecarStatus,
-	SidecarStatusPayload,
 	SubagentFrame,
 } from "../shared/rpc-types";
 import {
@@ -266,7 +266,7 @@ export function missingSidecarMessage(packaged: boolean, resourcesPath?: string)
 }
 
 export interface SidecarEvents {
-	status: (payload: SidecarStatusPayload) => void;
+	status: (payload: IpcSidecarStatusPayload) => void;
 	events: (events: AgentSessionEvent[]) => void;
 	extensionUi: (request: ExtensionUIRequest) => void;
 	hostToolCall: (request: HostToolCallRequest) => void;
@@ -311,6 +311,7 @@ export class SidecarManager extends EventEmitter {
 	 * "is a spawn already under way?" is answerable from this field alone.
 	 */
 	#status: SidecarStatus = "asleep";
+	#errorCode: SidecarErrorCode | null = null;
 	#options: SidecarOptions;
 	#proxyEnvVars: Record<string, string> = {};
 	#shellEnvVars: Record<string, string> = {};
@@ -348,6 +349,10 @@ export class SidecarManager extends EventEmitter {
 
 	get status(): SidecarStatus {
 		return this.#status;
+	}
+
+	get errorCode(): SidecarErrorCode | null {
+		return this.#errorCode;
 	}
 
 	get pid(): number | null {
@@ -428,7 +433,7 @@ export class SidecarManager extends EventEmitter {
 		// missing binary (issue #97). Check `cwd` first so renamed/deleted folders fail
 		// fast with a clear message instead of retrying 3 times and blaming the install.
 		if (!isExistingDirectory(cwd)) {
-			this.#setStatus("error", missingWorkspaceMessage(cwd));
+			this.#setStatus("error", missingWorkspaceMessage(cwd), undefined, undefined, "missing_workspace");
 			return;
 		}
 
@@ -911,9 +916,24 @@ export class SidecarManager extends EventEmitter {
 		return true;
 	}
 
-	#setStatus(status: SidecarStatus, message?: string, restart?: SidecarRestartProgress, modelFallback?: string): void {
+	#setStatus(
+		status: SidecarStatus,
+		message?: string,
+		restart?: SidecarRestartProgress,
+		modelFallback?: string,
+		errorCode?: SidecarErrorCode | null,
+	): void {
 		this.#status = status;
-		this.emit("status", { status, message, cwd: this.#options.cwd, restart, modelFallback });
+		this.#errorCode = status === "error" ? (errorCode ?? null) : null;
+		const payload: IpcSidecarStatusPayload = {
+			status,
+			message,
+			cwd: this.#options.cwd,
+			restart,
+			modelFallback,
+			...(this.#errorCode ? { errorCode: this.#errorCode } : {}),
+		};
+		this.emit("status", payload);
 	}
 
 	#cleanup(): void {

@@ -362,8 +362,12 @@ export function BotBrainPanel({ onDirtyChange }: BotBrainPanelProps) {
 					data-brain-tab="history"
 					aria-pressed={tab === "history"}
 					onClick={() => {
-						setTab("history");
-						if (commits.length === 0) void refreshCommits();
+						if (tab === "history") return;
+						runWithDirtyCheck(() => {
+							setDraftContent(fileContent);
+							setTab("history");
+							if (commits.length === 0) void refreshCommits();
+						});
 					}}
 					className={cx(
 						"relative z-1 flex flex-1 items-center justify-center gap-1 rounded-[8px] px-2 py-1 text-omp-xxs font-medium transition-colors",
@@ -612,7 +616,7 @@ export function BotBrainPanel({ onDirtyChange }: BotBrainPanelProps) {
 												disabled={reverting || isRemoteDisconnected}
 												title={t("bots.brain.revertCheckpoint")}
 												aria-label={t("bots.brain.revertCheckpoint")}
-												onClick={() => setRevertTarget(commit)}
+												onClick={() => runWithDirtyCheck(() => setRevertTarget(commit))}
 												className="rounded-md border border-(--omp-border-muted) p-1 text-(--omp-muted) hover:border-(--omp-warning)/50 hover:text-(--omp-warning) disabled:opacity-50"
 											>
 												<RotateCcw size={10} />

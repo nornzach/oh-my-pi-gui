@@ -29,8 +29,13 @@ function normalizeFormDraft(draft: FormDraft | undefined): FormDraftState | unde
 	return Array.isArray(draft) ? { fields: draft } : draft;
 }
 
+export type QueuedExtensionUIRequest = ExtensionUIRequest & {
+	/** Client clock (Date.now()) when the request entered the renderer queue (UX-B06). */
+	receivedAt?: number;
+};
+
 export interface ExtensionUiSnapshot {
-	pendingRequests: ExtensionUIRequest[];
+	pendingRequests: QueuedExtensionUIRequest[];
 	statusWidgets: Record<string, string>;
 	widgetPanels: Record<string, string[]>;
 	widgetPlacement: Record<string, string>;
@@ -42,7 +47,7 @@ export interface ExtensionUiSnapshot {
 }
 
 export interface ExtensionUiStore extends ExtensionUiSnapshot {
-	pushRequest: (request: ExtensionUIRequest) => void;
+	pushRequest: (request: QueuedExtensionUIRequest) => void;
 	removeRequest: (id: string) => void;
 	forgetFormDraft: (id: string) => void;
 	setStatus: (key: string, text: string | undefined) => void;
@@ -53,13 +58,17 @@ export interface ExtensionUiStore extends ExtensionUiSnapshot {
 /** Pure request reducer shared by the visible store and parked tab bundles. */
 export function applyExtensionUiRequest(
 	snapshot: ExtensionUiSnapshot,
-	request: ExtensionUIRequest,
+	request: QueuedExtensionUIRequest,
 ): ExtensionUiSnapshot {
 	if (request.method === "setWorkingMessage") return { ...snapshot, workingMessage: request.message };
 	if (request.method === "customView" && snapshot.pendingRequests.some(item => item.id === request.id)) {
 		return {
 			...snapshot,
-			pendingRequests: snapshot.pendingRequests.map(item => (item.id === request.id ? request : item)),
+			pendingRequests: snapshot.pendingRequests.map(item =>
+				item.id === request.id
+					? { ...request, receivedAt: item.receivedAt ?? request.receivedAt ?? Date.now() }
+					: item,
+			),
 		};
 	}
 	if (request.method === "setPanel") {
@@ -90,7 +99,8 @@ export function applyExtensionUiRequest(
 			pendingRequests: snapshot.pendingRequests.filter(item => item.id !== request.targetId),
 		};
 	}
-	return { ...snapshot, pendingRequests: [...snapshot.pendingRequests, request] };
+	const queued: QueuedExtensionUIRequest = { ...request, receivedAt: request.receivedAt ?? Date.now() };
+	return { ...snapshot, pendingRequests: [...snapshot.pendingRequests, queued] };
 }
 
 export const createExtensionUiStore = () =>
@@ -165,7 +175,7 @@ function runtimeExtensionStores(): { tabId: string | null; store: StoreApi<Exten
 	);
 }
 
-let pendingCache: ExtensionUIRequest[] = [];
+let pendingCache: QueuedExtensionUIRequest[] = [];
 let pendingBlockingTabsCache: ReadonlySet<string> = new Set();
 const aggregateListeners = new Set<() => void>();
 const perStoreUnsubs = new Map<StoreApi<ExtensionUiStore>, () => void>();
@@ -176,7 +186,7 @@ function recomputePendingCache(): boolean {
 	const focusedTab = focusedRuntimeTabId();
 	const stores = runtimeExtensionStores();
 	stores.sort((a, b) => (a.tabId === focusedTab ? -1 : b.tabId === focusedTab ? 1 : 0));
-	const next: ExtensionUIRequest[] = [];
+	const next: QueuedExtensionUIRequest[] = [];
 	const nextBlockingTabs = new Set<string>();
 	for (const { tabId, store } of stores) {
 		const requests = store.getState().pendingRequests;
@@ -241,7 +251,7 @@ function subscribeAggregate(onChange: () => void): () => void {
 }
 
 /** Pending extension-UI requests across every tab (focused tab first). */
-export function useAllPendingRequests(): ExtensionUIRequest[] {
+export function useAllPendingRequests(): QueuedExtensionUIRequest[] {
 	return useSyncExternalStore(subscribeAggregate, () => pendingCache);
 }
 

@@ -1213,4 +1213,34 @@ describe("SidecarManager warm spare", () => {
 			await fs.rm(tempDir, { recursive: true, force: true });
 		}
 	}, 10_000);
+
+	it("UX-B02: emits structured errorCode 'missing_workspace' when cwd does not exist and clears it on valid restart", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gui-sidecar-missing-ws-"));
+		const deletedCwd = path.join(tempDir, "deleted-repo");
+		const events: Array<{ status: string; error?: string; errorCode?: string | null }> = [];
+		const sidecar = new SidecarManager({
+			binaryPath: process.execPath,
+			cwd: deletedCwd,
+		});
+		sidecar.on("status", payload => {
+			events.push({ status: payload.status, error: payload.error, errorCode: payload.errorCode });
+		});
+		try {
+			sidecar.start();
+			await expect.poll(() => sidecar.status, { timeout: 3_000, interval: 20 }).toBe("error");
+			expect(sidecar.errorCode).toBe("missing_workspace");
+			expect(events.at(-1)).toMatchObject({
+				status: "error",
+				errorCode: "missing_workspace",
+			});
+
+			// Restarting onto an existing directory clears errorCode immediately on the starting transition.
+			sidecar.restart(tempDir);
+			expect(sidecar.errorCode).toBeNull();
+			expect(events.some(e => e.status === "starting" && e.errorCode == null)).toBe(true);
+		} finally {
+			sidecar.dispose();
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	}, 10_000);
 });

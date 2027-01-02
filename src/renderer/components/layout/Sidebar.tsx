@@ -2594,6 +2594,24 @@ export function Sidebar() {
 										]
 									: [
 											{
+												id: "group-remove",
+												label: t("sidebar.removeWorkspace"),
+												icon: FolderMinus,
+												onSelect: () => {
+													const targetCwd = groupMenu.group.cwd;
+													const prefs = useSidebarPrefs.getState();
+													if (prefs.registeredWorkspaces.includes(targetCwd)) {
+														void prefs.removeWorkspace(targetCwd);
+													} else {
+														if (prefs.pinnedGroups.includes(targetCwd))
+															void prefs.toggleGroupPin(targetCwd);
+														if (targetCwd in prefs.groupAliases)
+															void prefs.setGroupAlias(targetCwd, null);
+													}
+													setGroupMenu(null);
+												},
+											},
+											{
 												id: "group-delete",
 												label: t("sidebar.menu.deleteSessions"),
 												icon: Trash2,

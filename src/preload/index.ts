@@ -44,15 +44,20 @@ import type {
 	IpcFsReadResult,
 	IpcFsSaveEditPayload,
 	IpcMemoryChange,
+	IpcNotifyModelsChangedPayload,
+	IpcOfflineSessionReadResult,
 	IpcOpenPathResult,
 	IpcPluginInspection,
 	IpcPluginInspectPayload,
 	IpcResolvedPath,
+	IpcRpcDispatchOptions,
 	IpcSaveCustomThemeResult,
 	IpcSessionOpenNewWindowPayload,
 	IpcSessionOwner,
 	IpcSetTabOrderPayload,
 	IpcSetTabViewPayload,
+	IpcSidebarPrefsBlob,
+	IpcSidebarPrefsPatch,
 	IpcSidecarRestartPayload,
 	IpcSidecarStatusPayload,
 	IpcSpawnTabPayload,
@@ -427,11 +432,18 @@ const api: OmpApi = {
 
 	rpc: {
 		...createSessionRpcClient(rpcCommand),
-		commandForTab: (tabId: string, cmd: RpcCommand, timeoutMs?: number) =>
+		commandWithOptions: (cmd: RpcCommand, options?: IpcRpcDispatchOptions, timeoutMs?: number) =>
+			ipcRenderer.invoke(IPC_COMMANDS.RPC_COMMAND, {
+				command: cmd,
+				timeoutMs: timeoutMs ?? timeoutForCommand(cmd),
+				...(options ?? {}),
+			}) as Promise<RpcResponse>,
+		commandForTab: (tabId: string, cmd: RpcCommand, timeoutMs?: number, options?: IpcRpcDispatchOptions) =>
 			ipcRenderer.invoke(IPC_COMMANDS.RPC_COMMAND_FOR_TAB, {
 				tabId,
 				command: cmd,
 				timeoutMs: timeoutMs ?? timeoutForCommand(cmd),
+				...(options ?? {}),
 			}) as Promise<RpcResponse>,
 	},
 
@@ -638,6 +650,10 @@ const api: OmpApi = {
 			ipcRenderer.invoke(IPC_COMMANDS.SESSIONS_DELETE, { sessionPath }) as Promise<void>,
 		rename: (sessionPath: string, name: string) =>
 			ipcRenderer.invoke(IPC_COMMANDS.SESSIONS_RENAME, { sessionPath, name }) as Promise<void>,
+		readOffline: (sessionPath: string) =>
+			ipcRenderer.invoke(IPC_COMMANDS.SESSIONS_READ_OFFLINE, {
+				sessionPath,
+			}) as Promise<IpcOfflineSessionReadResult>,
 		search: (query: string, scope: "local" | "global") =>
 			ipcRenderer.invoke(IPC_COMMANDS.SESSIONS_SEARCH, { query, scope }) as Promise<SessionContentMatch[]>,
 		searchConversations: (query: string, cwd?: string | null, options?: ConversationSearchQueryOptions) =>
@@ -750,12 +766,15 @@ const api: OmpApi = {
 	prefs: {
 		onLanguageChanged: callback => subscribe<Language>(IPC_EVENTS.LANGUAGE_CHANGED, callback),
 		onKeymapChanged: callback => subscribe<void>(IPC_EVENTS.KEYMAP_CHANGED, () => callback()),
+		onSidebarPrefsChanged: callback => subscribe<IpcSidebarPrefsBlob>(IPC_EVENTS.SIDEBAR_PREFS_CHANGED, callback),
 		windowToggleStatus: () =>
 			ipcRenderer.invoke(IPC_COMMANDS.PREFS_WINDOW_TOGGLE_STATUS) as Promise<IpcWindowToggleStatus>,
 		...botIpcNamespaces.prefs,
 		setKeyboardLayout: layout => ipcRenderer.invoke(IPC_COMMANDS.PREFS_KEYBOARD_LAYOUT, layout),
 		get: (key?: string) => ipcRenderer.invoke(IPC_COMMANDS.PREFS_GET, { key }),
 		set: (key: string, value: unknown) => ipcRenderer.invoke(IPC_COMMANDS.PREFS_SET, { key, value }),
+		patchSidebar: (patch: IpcSidebarPrefsPatch) =>
+			ipcRenderer.invoke(IPC_COMMANDS.PREFS_PATCH_SIDEBAR, patch) as Promise<IpcSidebarPrefsBlob>,
 		updateLaunchProfile: (cwd, patch) => ipcRenderer.invoke(IPC_COMMANDS.PREFS_UPDATE_LAUNCH_PROFILE, { cwd, patch }),
 	},
 
@@ -807,6 +826,8 @@ const api: OmpApi = {
 			ipcRenderer.invoke(IPC_COMMANDS.MODELS_IMAGE_BUDGET_SET, value) as Promise<void>,
 		openConfig: () =>
 			ipcRenderer.invoke(IPC_COMMANDS.MODELS_CONFIG_OPEN) as Promise<{ path: string; opened: boolean }>,
+		notifyCredentialsChanged: (payload?: IpcNotifyModelsChangedPayload) =>
+			ipcRenderer.invoke(IPC_COMMANDS.MODELS_NOTIFY_CREDENTIALS_CHANGED, payload) as Promise<void>,
 		onChanged: callback => {
 			const handler = (_event: Electron.IpcRendererEvent, payload: Parameters<typeof callback>[0]) =>
 				callback(payload);

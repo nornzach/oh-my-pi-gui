@@ -2,7 +2,9 @@ import { parseHTML } from "linkedom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { I18nProvider } from "../../lib/i18n";
+import { I18nProvider, translate } from "../../lib/i18n";
+import { useAgentPagesStore } from "../../stores/agent-pages";
+import type { ExtensionUiStore } from "../../stores/extension-ui";
 import {
 	deleteSessionRuntime,
 	SessionRuntimeProvider,
@@ -37,6 +39,8 @@ afterEach(async () => {
 	await act(async () => root?.unmount());
 	container?.remove();
 	deleteSessionRuntime("t-page");
+	deleteSessionRuntime("t-other");
+	useAgentPagesStore.getState().reset();
 	useTabsStore.setState({ activeTabId: null, split: null, groups: [], tabs: [] });
 	Reflect.deleteProperty(window, "omp");
 });
@@ -335,5 +339,88 @@ describe("AgentPage & AgentBeside", () => {
 			props?.onPointerMove?.({ clientX: 300, pointerId: 7, currentTarget: target });
 		});
 		expect(separator.getAttribute("aria-valuenow")).toBe("70");
+	});
+
+	it("shows a sticky parent-awaiting-approval banner when parent tab has a blocking request and returns on click (UX-B06)", async () => {
+		createTabRuntime("t-page");
+		createTabRuntime("t-other");
+		sessionRuntimeStore<SubagentsStore>("t-page", "subagents")!
+			.getState()
+			.setSnapshots([
+				{ id: "agent-a", index: 0, agent: "scout", description: "Alpha task", status: "running", lastUpdate: 1 },
+			]);
+		useTabsStore.setState({
+			tabs: [
+				{ id: "t-page", cwd: "/work", status: "ready", kind: "agent", unreadDone: false },
+				{ id: "t-other", cwd: "/work", status: "ready", kind: "agent", unreadDone: false },
+			],
+			activeTabId: "t-page",
+		});
+		useAgentPagesStore.getState().open("t-page", "agent-a");
+		expect(useAgentPagesStore.getState().shown["t-page"]).toBe("agent-a");
+
+		Reflect.set(window, "omp", {
+			rpc: {
+				commandForTab: vi.fn(async () => ({
+					type: "response",
+					command: "get_subagent_messages",
+					success: true,
+					data: { messages: [], nextByte: 0 },
+				})),
+			},
+		});
+
+		container = document.createElement("div") as unknown as HTMLElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<SessionRuntimeProvider runtime={sessionRuntime("t-page")!}>
+						<AgentPage agentId="agent-a" tabId="t-page" />
+					</SessionRuntimeProvider>
+				</I18nProvider>,
+			);
+		});
+		expect(container.querySelector("[data-parent-awaiting-approval]")).toBeNull();
+
+		// A blocking request on a DIFFERENT tab must not trigger the banner on t-page.
+		await act(async () => {
+			sessionRuntimeStore<ExtensionUiStore>("t-other", "extensionUi")!
+				.getState()
+				.pushRequest({
+					type: "extension_ui_request",
+					id: "other-approval",
+					method: "select",
+					title: "Allow tool: bash\ncommand: ls",
+					options: ["Approve", "Deny"],
+				});
+		});
+		expect(container.querySelector("[data-parent-awaiting-approval]")).toBeNull();
+
+		// A blocking approval on the parent tab (t-page) renders the sticky banner.
+		await act(async () => {
+			sessionRuntimeStore<ExtensionUiStore>("t-page", "extensionUi")!
+				.getState()
+				.pushRequest({
+					type: "extension_ui_request",
+					id: "parent-approval",
+					method: "select",
+					title: "Allow tool: bash\ncommand: rm -rf tmp",
+					options: ["Approve", "Deny"],
+				});
+		});
+		const banner = container.querySelector("[data-parent-awaiting-approval]");
+		expect(banner).not.toBeNull();
+		expect(banner?.textContent).toContain(translate("agent.parentAwaitingApproval"));
+		const returnBtn = container.querySelector("[data-return-to-parent]") as HTMLButtonElement | null;
+		expect(returnBtn).not.toBeNull();
+		expect(returnBtn?.textContent).toContain(translate("agent.returnToParent"));
+
+		await act(async () => {
+			returnBtn?.click();
+		});
+		expect(useAgentPagesStore.getState().shown["t-page"]).toBeNull();
 	});
 });

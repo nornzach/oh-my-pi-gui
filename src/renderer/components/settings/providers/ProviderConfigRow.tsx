@@ -14,12 +14,14 @@ export function ProviderConfigRow({
 	displayName,
 	onEdit,
 	onDelete,
+	deleteLabel,
 	t,
 }: {
 	provider: CustomProviderView;
 	displayName?: string;
 	onEdit?: (provider: CustomProviderView) => void;
 	onDelete?: (provider: CustomProviderView) => void;
+	deleteLabel?: string;
 	t: TFn;
 }) {
 	const primaryLabel = displayName && displayName !== provider.id ? displayName : provider.id;
@@ -67,9 +69,12 @@ export function ProviderConfigRow({
 							size="sm"
 							variant="ghost"
 							icon={<Trash2 size={12} />}
-							aria-label={t("providerCfg.list.delete")}
+							aria-label={deleteLabel ?? t("providerCfg.list.delete")}
+							title={deleteLabel ?? t("providerCfg.list.delete")}
 							onClick={() => onDelete(provider)}
-						/>
+						>
+							{deleteLabel}
+						</Button>
 					)}
 				</div>
 			)}

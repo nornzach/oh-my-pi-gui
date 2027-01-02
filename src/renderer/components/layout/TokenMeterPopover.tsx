@@ -10,6 +10,7 @@ import { createPortal } from "react-dom";
 import type { AgentMessage, ModelCost, ModelInfo, SessionStats } from "../../../shared/rpc-types";
 import { cx, formatCost, formatDuration, formatPercent, formatTokens } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { onEscape } from "../../lib/keymap";
 import {
 	effectiveRateCard,
@@ -20,6 +21,7 @@ import {
 	tariffMultiplier,
 } from "../../lib/model-pricing";
 import { effectiveCostPerMillion, lastTurnFacts, useLiveThroughput } from "../../lib/token-meter";
+import { isTopmostFloatingLayer, registerFloatingLayer } from "../common/dialog-layer";
 import { sessionCacheHitPercent } from "./session-metrics";
 
 // A dated rate card can be farther out than a browser timer can represent.
@@ -113,24 +115,36 @@ export function TokenMeterPopover({
 		};
 	}, [cost]);
 
+	const onCloseRef = useRef(onClose);
+	onCloseRef.current = onClose;
+
 	useEffect(() => {
+		const unregister = registerFloatingLayer(panelRef.current, anchorRef?.current ?? null, () =>
+			onCloseRef.current(),
+		);
 		const onPointerDown = (event: PointerEvent) => {
 			const target = event.target as Node;
 			if (panelRef.current?.contains(target) || anchorRef?.current?.contains(target)) return;
-			onClose();
+			onCloseRef.current();
 		};
 		// Claim the keystroke: App.tsx aborts the running turn on an unclaimed
 		// Escape, and reading the meter must not kill the stream it measures.
 		const onKeyDown = (event: KeyboardEvent) => {
-			onEscape(event, onClose);
+			if (event.defaultPrevented || isImeKeyEvent(event) || event.key !== "Escape") return;
+			if (!isTopmostFloatingLayer(panelRef.current)) return;
+			if (onEscape(event, () => onCloseRef.current())) {
+				event.stopImmediatePropagation();
+				event.stopPropagation();
+			}
 		};
 		document.addEventListener("pointerdown", onPointerDown);
-		document.addEventListener("keydown", onKeyDown);
+		document.addEventListener("keydown", onKeyDown, true);
 		return () => {
+			unregister();
 			document.removeEventListener("pointerdown", onPointerDown);
-			document.removeEventListener("keydown", onKeyDown);
+			document.removeEventListener("keydown", onKeyDown, true);
 		};
-	}, [anchorRef, onClose]);
+	}, [anchorRef]);
 
 	return createPortal(
 		<div

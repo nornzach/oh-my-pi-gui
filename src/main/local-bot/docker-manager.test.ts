@@ -267,4 +267,57 @@ describe("LocalDockerManager (SB-P2-5)", () => {
 		expect(upCall?.env?.NO_PROXY).toContain("omp-bot-host-supervisor");
 		expect(upCall?.env?.no_proxy).toContain("omp-bot-host-supervisor");
 	});
+
+	it("always creates and mounts /omp-seed read-write (never :ro) even when no initial seed files exist (#177 Bug #1)", async () => {
+		const userDataDir = await makeTempDir("omp-ldm-rwseed-");
+		const composeDir = await makeTempDir("omp-ldm-rwseed-compose-");
+		const emptyAgentDir = await makeTempDir("omp-ldm-empty-agent-");
+		const composePath = path.join(composeDir, "compose.yml");
+		await fs.writeFile(composePath, "services:\n  host: {}\n", "utf8");
+
+		const prevPiDir = process.env.PI_CODING_AGENT_DIR;
+		const prevOmpDir = process.env.OMP_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = emptyAgentDir;
+		process.env.OMP_CODING_AGENT_DIR = emptyAgentDir;
+		cleanups.push(() => {
+			if (prevPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevPiDir;
+			if (prevOmpDir === undefined) delete process.env.OMP_CODING_AGENT_DIR;
+			else process.env.OMP_CODING_AGENT_DIR = prevOmpDir;
+		});
+
+		let running = false;
+		const execCommand: DockerExecCommand = async (_file, args) => {
+			if (args[0] === "info") return { stdout: "ok\n", stderr: "" };
+			if (args[0] === "image" && args[1] === "inspect") return { stdout: "[]\n", stderr: "" };
+			if (args[0] === "context") return { stdout: "unix:///var/run/docker.sock\n", stderr: "" };
+			if (args[0] === "network" && args[1] === "inspect") return { stdout: "[]\n", stderr: "" };
+			if (args[0] === "compose" && args.includes("ps")) {
+				return { stdout: running ? "cid-omp-host\n" : "", stderr: "" };
+			}
+			if (args[0] === "inspect") {
+				return { stdout: `${running ? "true" : "false"}|cid-omp-host|2027-01-02T00:00:00Z\n`, stderr: "" };
+			}
+			if (args[0] === "compose" && args.includes("up")) {
+				running = true;
+				return { stdout: "", stderr: "" };
+			}
+			if (args[0] === "compose" && args.includes("logs")) {
+				return { stdout: "[bot-host] ready; pairing code RWSEED1\n", stderr: "" };
+			}
+			return { stdout: "", stderr: "" };
+		};
+
+		const manager = new LocalDockerManager(userDataDir, composePath, { execCommand });
+		const started = await manager.start();
+		expect(started.running).toBe(true);
+
+		const seedDir = path.join(userDataDir, "agent-seed");
+		expect((await fs.stat(seedDir)).isDirectory()).toBe(true);
+
+		const overrideYaml = await fs.readFile(path.join(userDataDir, "local-bot-docker-override.yml"), "utf8");
+		expect(overrideYaml).toContain('OMP_BOT_AGENT_SEED_DIR: "/omp-seed"');
+		expect(overrideYaml).toContain(JSON.stringify(`${seedDir}:/omp-seed`));
+		expect(overrideYaml).not.toContain("/omp-seed:ro");
+	});
 });

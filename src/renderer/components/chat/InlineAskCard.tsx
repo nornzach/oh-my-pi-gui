@@ -7,6 +7,7 @@ import {
 	AskQuestionsBody,
 	answerAskQuestionsRequest,
 	answerExtensionRequest,
+	expireExtensionRequest,
 	TimeoutFooter,
 	useCountdown,
 	useInlineAskRequest,
@@ -40,13 +41,12 @@ export function InlineAskCard() {
 		if (!requestId) return;
 		cardRef.current?.scrollIntoView?.({ block: "nearest" });
 	}, [requestId]);
-	// Inline requests bypass ExtensionDialog's global modal, so their deadline is
-	// enforced here too.
+	// Fallback deadline enforcement when mounted standalone without ExtensionDialog;
+	// `expireExtensionRequest` deduplicates against ExtensionDialog's global timer.
 	useEffect(() => {
-		if (!requestId || remaining === null || remaining > 0) return;
-		forgetFormDraft(requestId);
-		answerExtensionRequest(requestId, { cancelled: true, timedOut: true });
-	}, [requestId, remaining]);
+		if (!request || remaining === null || remaining > 0) return;
+		expireExtensionRequest(request);
+	}, [request, remaining]);
 	if (readOnly !== null || !request) return null;
 	return (
 		<section

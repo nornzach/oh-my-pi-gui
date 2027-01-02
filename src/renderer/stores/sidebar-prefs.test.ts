@@ -167,3 +167,113 @@ describe("sidebar-prefs store", () => {
 		);
 	});
 });
+
+describe("sidebar-prefs atomic patch & cross-window sync (UX-B01)", () => {
+	it("routes mutations through patchSidebar, reconciles authoritative response, and syncs onSidebarPrefsChanged", async () => {
+		const prevWindow = (globalThis as Record<string, unknown>).window;
+		const changeListeners: Array<(blob: Record<string, unknown>) => void> = [];
+		const unsubscribe = vi.fn();
+		const patchSidebar = vi.fn(
+			async (patch: Record<string, unknown>): Promise<Record<string, unknown>> => ({
+				pinnedGroups: patch.op === "toggleGroupPin" ? ["/work/peer", String(patch.cwd)] : ["/work/peer"],
+				pinnedSessions: [],
+				groupAliases: { "/work/peer": "Peer Win" },
+				workspaceLastUsed: patch.op === "touchWorkspace" ? { [String(patch.cwd)]: Number(patch.timestamp) } : {},
+				registeredWorkspaces: patch.op === "addWorkspace" ? [String(patch.cwd)] : [],
+				collapsedGroups: [],
+				starredSessions: [],
+				workspaceOrder: [],
+				archivedWorkspaces: [],
+				archivedSessions: [],
+				workspaceColors: {},
+			}),
+		);
+		const onSidebarPrefsChanged = vi.fn((cb: (blob: Record<string, unknown>) => void) => {
+			changeListeners.push(cb);
+			return unsubscribe;
+		});
+		const atomicGet = vi.fn(async () => ({
+			pinnedGroups: ["/work/initial"],
+			pinnedSessions: [],
+			groupAliases: {},
+			workspaceLastUsed: {},
+		}));
+		const atomicSet = vi.fn(async () => {});
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				prefs: {
+					get: atomicGet,
+					set: atomicSet,
+					patchSidebar,
+					onSidebarPrefsChanged,
+				},
+			},
+		};
+
+		try {
+			await useSidebarPrefs.getState().hydrate();
+			expect(onSidebarPrefsChanged).toHaveBeenCalledOnce();
+			expect(useSidebarPrefs.getState().pinnedGroups).toEqual(["/work/initial"]);
+
+			// Mutation uses atomic patchSidebar (never full-blob prefs.set) and merges peer window state.
+			await useSidebarPrefs.getState().toggleGroupPin("/work/mine");
+			expect(patchSidebar).toHaveBeenCalledWith({ op: "toggleGroupPin", cwd: "/work/mine" });
+			expect(atomicSet).not.toHaveBeenCalled();
+			expect(useSidebarPrefs.getState().pinnedGroups).toEqual(["/work/peer", "/work/mine"]);
+			expect(useSidebarPrefs.getState().groupAliases).toEqual({ "/work/peer": "Peer Win" });
+
+			// touchWorkspace sends an atomic touch patch without overwriting peer pins/aliases.
+			await useSidebarPrefs.getState().touchWorkspace("/work/mine");
+			expect(patchSidebar).toHaveBeenLastCalledWith({
+				op: "touchWorkspace",
+				cwd: "/work/mine",
+				timestamp: expect.any(Number),
+			});
+			expect(useSidebarPrefs.getState().pinnedGroups).toEqual(["/work/peer"]);
+			expect(useSidebarPrefs.getState().groupAliases).toEqual({ "/work/peer": "Peer Win" });
+
+			// removeWorkspace removes an unregistered workspace that has an alias or pin (UX-B02 alignment).
+			patchSidebar.mockResolvedValueOnce({
+				pinnedGroups: [],
+				pinnedSessions: [],
+				groupAliases: {},
+				workspaceLastUsed: {},
+				registeredWorkspaces: [],
+				collapsedGroups: [],
+				starredSessions: [],
+				workspaceOrder: [],
+				archivedWorkspaces: [],
+				archivedSessions: [],
+				workspaceColors: {},
+			});
+			await useSidebarPrefs.getState().removeWorkspace("/work/peer");
+			expect(patchSidebar).toHaveBeenLastCalledWith({ op: "removeWorkspace", cwd: "/work/peer" });
+			expect(useSidebarPrefs.getState().pinnedGroups).toEqual([]);
+			expect(useSidebarPrefs.getState().groupAliases).toEqual({});
+
+			// External broadcast from main reconciles live store state immediately.
+			for (const listener of changeListeners) {
+				listener({
+					pinnedGroups: ["/work/broadcast"],
+					groupAliases: { "/work/broadcast": "From Window B" },
+				});
+			}
+			expect(useSidebarPrefs.getState().pinnedGroups).toEqual(["/work/broadcast"]);
+			expect(useSidebarPrefs.getState().groupAliases).toEqual({ "/work/broadcast": "From Window B" });
+
+			// Rejected patchSidebar rolls back optimistic state and toasts an error.
+			patchSidebar.mockRejectedValueOnce(new Error("disk full"));
+			await useSidebarPrefs.getState().toggleGroupPin("/work/fail");
+			expect(useSidebarPrefs.getState().pinnedGroups).toEqual(["/work/broadcast"]);
+			expect(useToastStore.getState().toasts).toContainEqual(
+				expect.objectContaining({ variant: "error", title: translate("sidebar.pinFailed") }),
+			);
+
+			// Reset tears down the sidebar change subscription.
+			useSidebarPrefs.getState().reset();
+			expect(unsubscribe).toHaveBeenCalledOnce();
+		} finally {
+			(globalThis as Record<string, unknown>).window = prevWindow;
+		}
+	});
+});

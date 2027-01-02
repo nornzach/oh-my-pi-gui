@@ -1001,24 +1001,47 @@ export interface MessagingChannelConfig {
 	domain?: "feishu" | "lark";
 	chatId?: string | null;
 	webhookUrl?: string | null;
-	/** Allowed channel / chat IDs for inbound two-way commands (Slack / Discord / Feishu). */
+	/** Allowed channel / chat IDs for inbound two-way commands (Slack / Discord / Feishu). Pass `[]` in an update patch to clear. */
 	allowedChannelIds?: string[];
-	/** Allowed user / sender IDs for inbound two-way commands and interactive button actions. */
+	/** Allowed user / sender IDs for inbound two-way commands and interactive button actions. Pass `[]` in an update patch to clear. */
 	allowedUserIds?: string[];
-	/** Optional Discord Gateway v10 intents bitmask override. */
+	/** Optional Discord Gateway v10 intents bitmask override. Pass `null` in an update patch to clear back to default. */
 	intents?: number;
 	deliverTiers?: BotBriefingTier[];
 	allowApprovals?: boolean;
 	allowInboundCommands?: boolean;
-	/** Optional routing filter: only deliver outbound events originating from these bot IDs (F-23). */
+	/** Optional routing filter: only deliver outbound events originating from these bot IDs (F-23). Pass `[]` in an update patch to clear. */
 	botIds?: string[];
-	/** Optional routing filter: only deliver outbound events originating from these group IDs (F-23). */
+	/** Optional routing filter: only deliver outbound events originating from these group IDs (F-23). Pass `[]` in an update patch to clear. */
 	groupIds?: string[];
-	/** Optional routing filter: restrict which outbound event types are delivered (F-23). */
+	/** Optional routing filter: restrict which outbound event types are delivered (F-23). Pass `[]` in an update patch to clear. */
 	eventTypes?: ChannelEventFilterType[];
-	/** Optional minimum briefing tier threshold ("digest" | "proactive" | "urgent") (F-23). */
+	/** Optional minimum briefing tier threshold ("digest" | "proactive" | "urgent"); pass `""` or `null` in an update patch to clear (F-23 / UX-C02). */
 	minTier?: BotBriefingTier;
 	updatedAt: number;
+}
+
+/**
+ * Update payload for a messaging channel in `updateExecutiveSettings` (UX-C02).
+ * Explicit clear sentinels (`[]`, `null`, `""`) erase previously saved routing
+ * filters, allowlists, headers, `minTier`, or Discord `intents`; omitted
+ * (`undefined`) fields preserve their previously stored values.
+ */
+export interface MessagingChannelConfigPatch
+	extends Omit<
+		MessagingChannelConfig,
+		"minTier" | "intents" | "botIds" | "groupIds" | "eventTypes" | "allowedChannelIds" | "allowedUserIds"
+	> {
+	allowedChatIds?: string[];
+	signingSecret?: string;
+	headers?: Record<string, string> | null;
+	minTier?: BotBriefingTier | "" | null;
+	intents?: number | null;
+	botIds?: string[] | null;
+	groupIds?: string[] | null;
+	eventTypes?: ChannelEventFilterType[] | null;
+	allowedChannelIds?: string[] | null;
+	allowedUserIds?: string[] | null;
 }
 
 export interface BotExecutiveSettings {
@@ -1458,7 +1481,7 @@ export type BotEvent =
 	| { type: "bot.updated"; bot: BotProfile }
 	| { type: "bot.created"; bot: BotProfile }
 	| { type: "bot.deleted"; botId: string }
-	| { type: "message.created"; message: BotMessage }
+	| { type: "message.created"; message: BotMessage; suppressUnread?: boolean }
 	| { type: "message.updated"; message: BotMessage }
 	| { type: "message.deleted"; botId: string; messageId: string; threadId?: string | null; runId?: string | null }
 	| {
@@ -1520,7 +1543,7 @@ export type BotEvent =
 	| { type: "group.created"; group: BotGroup }
 	| { type: "group.updated"; group: BotGroup }
 	| { type: "group.deleted"; groupId: string }
-	| { type: "group.message.created"; message: BotGroupMessage }
+	| { type: "group.message.created"; message: BotGroupMessage; suppressUnread?: boolean }
 	| { type: "group.message.updated"; message: BotGroupMessage }
 	| { type: "group.messages.cleared"; groupId: string; clearedCount?: number }
 	| { type: "group.delta"; groupId: string; botId: string; runId: string; delta: string; replace?: boolean }

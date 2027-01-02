@@ -14,12 +14,17 @@ export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 	const t = useT();
 	const fieldId = useId();
 	const hostMode = useBotHostStore(s => s.hostMode);
+	const hostBackend = useBotHostStore(s => s.hostBackend);
+	const hostCapabilities = useBotHostStore(s => s.hostCapabilities);
 	const connectionState = useBotHostStore(s => s.connectionState);
 	const connected = useBotHostStore(s => s.connected);
 	const connectionBaseUrl = useBotHostStore(s => s.connection?.baseUrl ?? "");
 	const bots = useBotHostStore(s => s.bots);
 	const createGroup = useBotHostStore(s => s.createGroup);
 	const hostDisconnected = hostMode !== "local" && !connected && connectionState !== "connected";
+	const isNativeRemote =
+		hostMode === "remote" && (hostBackend === "native" || hostCapabilities.includes("native-host"));
+	const isDockerHost = hostMode === "local-docker" || (hostMode === "remote" && !isNativeRemote);
 
 	const [name, setName] = useState("");
 	const [notice, setNotice] = useState("");
@@ -116,7 +121,7 @@ export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 				memberIds: validMemberIds,
 				mode,
 				adminBotId: resolvedAdmin,
-				...(trimmedWorkDir ? { workDir: trimmedWorkDir } : {}),
+				...(!isDockerHost && trimmedWorkDir ? { workDir: trimmedWorkDir } : {}),
 			});
 			if (session !== sessionSeqRef.current) return;
 			setName("");
@@ -175,20 +180,33 @@ export function CreateGroupDialog({ open, onClose }: CreateGroupDialogProps) {
 					/>
 				</div>
 
-				<div className="flex flex-col gap-1 text-omp-xs">
-					<label htmlFor={`${fieldId}-workdir`} className="font-medium text-(--omp-text-secondary)">
-						{t("bots.settings.workDir")}
-					</label>
-					<Input
-						id={`${fieldId}-workdir`}
-						data-group-create-workdir=""
-						compact
-						value={workDir}
-						onChange={event => setWorkDir(event.target.value)}
-						placeholder={t("bots.settings.workDirPlaceholder")}
-						className="font-mono"
-					/>
-				</div>
+				{isDockerHost ? (
+					<div
+						data-group-workdir-docker-fixed=""
+						className="flex flex-col gap-1 rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-2 text-omp-xxs"
+					>
+						<div className="flex items-center justify-between gap-2">
+							<span className="font-medium text-(--omp-text-secondary)">{t("bots.settings.workDir")}</span>
+							<code className="font-mono text-(--omp-text-secondary)">/data/workspace</code>
+						</div>
+						<span className="leading-snug text-(--omp-dim)">{t("bots.workDir.dockerFixedHint")}</span>
+					</div>
+				) : (
+					<div className="flex flex-col gap-1 text-omp-xs">
+						<label htmlFor={`${fieldId}-workdir`} className="font-medium text-(--omp-text-secondary)">
+							{t("bots.settings.workDir")}
+						</label>
+						<Input
+							id={`${fieldId}-workdir`}
+							data-group-create-workdir=""
+							compact
+							value={workDir}
+							onChange={event => setWorkDir(event.target.value)}
+							placeholder={t("bots.settings.workDirPlaceholder")}
+							className="font-mono"
+						/>
+					</div>
+				)}
 
 				<label className="flex flex-col gap-1 text-omp-xs">
 					<span className="font-medium text-(--omp-text-secondary)">{t("bots.dispatchMode")}</span>

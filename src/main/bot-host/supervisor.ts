@@ -288,6 +288,9 @@ export async function provisionBotGatewayAuth(
 		onlyIfMissing: false,
 		runDockerBytes,
 	});
+	if (existingYaml !== null) {
+		await runDocker(["exec", container, "rm", "-f", "--", "/data/.omp/agent/models.yaml"], undefined, 10_000);
+	}
 }
 
 async function revokeBotGatewayAuth(botId: string): Promise<void> {
@@ -1129,7 +1132,14 @@ export async function applySeedToHostDir(
 				preferSeed,
 				removedProviders,
 			});
-			await fs.writeFile(targetModelsPath, merged, { encoding: "utf8", mode: 0o600 });
+			const tmpPath = path.join(targetSeedDir, `.models.yml.${randomUUID()}.tmp`);
+			await fs.writeFile(tmpPath, merged, { encoding: "utf8", mode: 0o600 });
+			await fs.rename(tmpPath, targetModelsPath);
+			// Remove legacy models.yaml after atomically writing canonical models.yml so deleted
+			// providers never resurrect on subsequent syncs when removedProviders is empty (UX-A02).
+			if (existingYaml !== null) {
+				await fs.rm(targetModelsYamlPath, { force: true }).catch(() => undefined);
+			}
 		}
 	}
 
@@ -1517,6 +1527,15 @@ async function seedContainerAgentFilesFromSupervisor(
 				new TextEncoder().encode(merged),
 				{ onlyIfMissing: false, runDockerBytes },
 			);
+			// Remove legacy /data/.omp/agent/models.yaml after writing canonical models.yml so
+			// deleted providers never resurrect on subsequent syncs when removedProviders is empty (UX-A02).
+			if (existingYaml !== null) {
+				await runDocker(
+					["exec", containerNameValue, "rm", "-f", "--", "/data/.omp/agent/models.yaml"],
+					undefined,
+					10_000,
+				);
+			}
 		}
 	}
 

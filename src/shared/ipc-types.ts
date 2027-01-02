@@ -184,6 +184,8 @@ export const IPC_EVENTS = {
 	LANGUAGE_CHANGED: "prefs:language-changed",
 	/** The user's saved shortcuts changed in some app window. */
 	KEYMAP_CHANGED: "prefs:keymap-changed",
+	/** Sidebar preferences changed in any window (atomic cross-window sync, UX-B01). */
+	SIDEBAR_PREFS_CHANGED: "prefs:sidebar-changed",
 	/** Local model config (models.yml) or credentials changed in main process. */
 	MODELS_CONFIG_CHANGED: "models:config-changed",
 	/** Batched agent session events (16ms cadence) */
@@ -328,6 +330,8 @@ export const IPC_COMMANDS = {
 	SESSIONS_DELETE: "sessions:delete",
 	/** Rename a saved session without switching the active tab */
 	SESSIONS_RENAME: "sessions:rename",
+	/** Read-only offline transcript loader for sessions whose workspace directory is missing (UX-B02) */
+	SESSIONS_READ_OFFLINE: "sessions:read-offline",
 	/** Full-content search over session files; returns matching paths with optional snippets */
 	SESSIONS_SEARCH: "sessions:search",
 	/** Message-level search over what was said in sessions (user and assistant text only). */
@@ -381,6 +385,8 @@ export const IPC_COMMANDS = {
 	PREFS_GET: "prefs:get",
 	/** Set GUI preferences */
 	PREFS_SET: "prefs:set",
+	/** Atomic read-merge-write patch for sidebar preferences with cross-window broadcast (UX-B01). */
+	PREFS_PATCH_SIDEBAR: "prefs:patch-sidebar",
 	PREFS_UPDATE_LAUNCH_PROFILE: "prefs:update-launch-profile",
 	/** Export portable settings JSON bundle via native Save dialog (#104). */
 	SETTINGS_EXPORT: "settings:export",
@@ -416,6 +422,8 @@ export const IPC_COMMANDS = {
 	MODELS_IMAGE_BUDGET_SET: "models:image-budget-set",
 	/** Open the agent's models.yml in the system editor (created when missing; falls back to revealing it in the file manager) */
 	MODELS_CONFIG_OPEN: "models:config-open",
+	/** Broadcast a coalesced local credentials/models change across all open windows (UX-A03). */
+	MODELS_NOTIFY_CREDENTIALS_CHANGED: "models:notify-credentials-changed",
 	/** List workspace files as a tree (main-process readdir, no sidecar needed) */
 	FS_LIST: "fs:list",
 	FS_EXPLORE: "fs:explore",
@@ -845,6 +853,59 @@ export interface ModelsConfigChangedPayload {
 	at: number;
 }
 
+export interface IpcNotifyModelsChangedPayload {
+	reason?: ModelsConfigChangedPayload["reason"];
+	removedProviders?: string[];
+	removedCredentialProviders?: string[];
+}
+
+export type SidecarErrorCode = "missing_workspace";
+
+export interface IpcSidebarPrefsBlob {
+	registeredWorkspaces: string[];
+	pinnedGroups: string[];
+	pinnedSessions: string[];
+	pinnedNavIds: string[] | null;
+	archivedSessions: string[];
+	groupAliases: Record<string, string>;
+	sessionTags: Record<string, string[]>;
+	workspaceLastUsed: Record<string, number>;
+	workspaceSort: "recent" | "name";
+}
+
+export type IpcSidebarPrefsPatch =
+	| { op: "addWorkspace"; cwd: string }
+	| { op: "removeWorkspace"; cwd: string }
+	| { op: "toggleGroupPin"; cwd: string }
+	| { op: "toggleSessionPin"; path: string }
+	| { op: "toggleSessionTag"; path: string; tag: string }
+	| { op: "setSessionTags"; path: string; tags: string[] }
+	| { op: "setSessionsArchived"; paths: string[]; archived: boolean }
+	| { op: "forgetSessions"; paths: string[] }
+	| { op: "inheritSessions"; heirs: Record<string, string> }
+	| { op: "setGroupAlias"; cwd: string; alias: string | null }
+	| { op: "setWorkspaceSort"; sort: "recent" | "name" }
+	| { op: "setPinnedNavIds"; ids: string[] | null }
+	| { op: "touchWorkspace"; cwd: string; timestamp?: number };
+
+export interface IpcOfflineSessionMessage {
+	id: string;
+	role: "user" | "assistant" | "system";
+	text: string;
+	timestamp?: number;
+}
+
+export interface IpcOfflineSessionReadResult {
+	ok: boolean;
+	sessionPath: string;
+	sessionId?: string;
+	title?: string | null;
+	cwd?: string;
+	messages: IpcOfflineSessionMessage[];
+	truncated?: boolean;
+	error?: string;
+}
+
 /** Run-progress state pushed by the renderer (terminal.showProgress): dock badge + window progress bar. */
 export type RunProgressState = "working" | "waiting" | "idle";
 
@@ -949,7 +1010,16 @@ export interface TrayState {
 // IPC Payload Types
 // ============================================================================
 
-export interface IpcRpcCommandPayload {
+export interface IpcRpcDispatchOptions {
+	/** Optional canonical credential-store key (`provider.storeCredentialsAs`) for cross-window sync (UX-A03). */
+	credentialTarget?: string;
+	/** Optional explicit credential provider IDs removed by this call (UX-A03). */
+	removedCredentialProviders?: string[];
+	/** When true, suppresses per-call MODELS_CONFIG_CHANGED broadcast so multi-account logouts can emit one coalesced event. */
+	suppressBroadcast?: boolean;
+}
+
+export interface IpcRpcCommandPayload extends IpcRpcDispatchOptions {
 	command: RpcCommand;
 	/** Per-call timeout override (ms) for slow commands (voice STT/TTS model load). */
 	timeoutMs?: number;
@@ -961,7 +1031,7 @@ export interface IpcRpcCommandPayload {
  * worktree close prompt queries/removes on the tab being closed without
  * yanking the user onto it (plan/20).
  */
-export interface IpcRpcCommandForTabPayload {
+export interface IpcRpcCommandForTabPayload extends IpcRpcDispatchOptions {
 	tabId: string;
 	command: RpcCommand;
 	timeoutMs?: number;
@@ -972,7 +1042,9 @@ export interface IpcEventsBatchPayload {
 }
 
 /** The sidecar's `status` event forwarded verbatim (the pool re-stamps `cwd`). */
-export type IpcSidecarStatusPayload = SidecarStatusPayload;
+export interface IpcSidecarStatusPayload extends SidecarStatusPayload {
+	errorCode?: SidecarErrorCode | null;
+}
 
 export interface IpcExtensionUiPayload {
 	tabId: string;
@@ -1500,6 +1572,8 @@ export interface IpcTabInfo {
 	attention?: "retrying" | "failed" | null;
 	/** Provider error behind `attention: "failed"`. */
 	attentionDetail?: string;
+	/** Structured error code when `status === "error"` (e.g. `"missing_workspace"`, UX-B02). Null clears it. */
+	errorCode?: SidecarErrorCode | null;
 	/** The auto-retry in flight (null clears), so a tab shown mid-saga can render it. */
 	retry?: IpcTabRetry | null;
 }
@@ -2354,7 +2428,13 @@ export interface OmpApi {
 	};
 	rpc: {
 		command(cmd: RpcCommand, timeoutMs?: number): Promise<RpcResponse>;
-		commandForTab(tabId: string, cmd: RpcCommand, timeoutMs?: number): Promise<RpcResponse>;
+		commandWithOptions?(cmd: RpcCommand, options?: IpcRpcDispatchOptions, timeoutMs?: number): Promise<RpcResponse>;
+		commandForTab(
+			tabId: string,
+			cmd: RpcCommand,
+			timeoutMs?: number,
+			options?: IpcRpcDispatchOptions,
+		): Promise<RpcResponse>;
 		getState(): Promise<RpcResponse>;
 		prompt(
 			message: string,
@@ -2748,6 +2828,8 @@ export interface OmpApi {
 		list(scope: "local" | "global"): Promise<SessionInfo[]>;
 		delete(sessionPath: string): Promise<void>;
 		rename(sessionPath: string, name: string): Promise<void>;
+		/** Read-only transcript fallback when the session's workspace directory is missing and sidecar cannot boot (UX-B02). */
+		readOffline(sessionPath: string): Promise<IpcOfflineSessionReadResult>;
 		search(query: string, scope: "local" | "global"): Promise<SessionContentMatch[]>;
 		/** Message-level search over user and assistant text; `cwd` limits it to one project. */
 		searchConversations(
@@ -2843,9 +2925,13 @@ export interface OmpApi {
 	prefs: {
 		get(key?: string): Promise<unknown>;
 		set(key: string, value: unknown): Promise<void>;
+		/** Atomically read-merge-write sidebar preferences in Main and broadcast to peer windows (UX-B01). */
+		patchSidebar(patch: IpcSidebarPrefsPatch): Promise<IpcSidebarPrefsBlob>;
 		onLanguageChanged(callback: (language: Language) => void): () => void;
 		/** Fires in every window after any window saves shortcut changes. */
 		onKeymapChanged(callback: () => void): () => void;
+		/** Fires in every peer window after any window mutates sidebar preferences (UX-B01). */
+		onSidebarPrefsChanged(callback: (blob: IpcSidebarPrefsBlob) => void): () => void;
 		windowToggleStatus(): Promise<IpcWindowToggleStatus>;
 		screenAskShortcutStatus(): Promise<IpcWindowToggleStatus>;
 		/** Report the keyboard layout in use: code → the character its key types unshifted. */
@@ -2878,6 +2964,7 @@ export interface OmpApi {
 		getFallbackImageCountBudget(): Promise<number | "off" | null>;
 		setFallbackImageCountBudget(value: number | "off" | null): Promise<void>;
 		openConfig(): Promise<{ path: string; opened: boolean }>;
+		notifyCredentialsChanged?(payload?: IpcNotifyModelsChangedPayload): Promise<void>;
 		onChanged?(callback: (payload: ModelsConfigChangedPayload) => void): () => void;
 	};
 	fs: {

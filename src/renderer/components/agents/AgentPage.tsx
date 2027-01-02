@@ -9,7 +9,7 @@
  * sidecar, which the page runtime refuses.
  */
 
-import { Bot, Check, CornerDownRight, MoreHorizontal, RefreshCw, Square, X } from "lucide-react";
+import { Bot, Check, CornerDownRight, MoreHorizontal, RefreshCw, ShieldAlert, Square, X } from "lucide-react";
 import { type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
 	type AgentMessage,
@@ -24,6 +24,7 @@ import { isNarrationThinkingBlock } from "../../lib/messages";
 import { useNowTick } from "../../lib/now-tick";
 import { useTabRpc } from "../../lib/tab-rpc";
 import { markFailuresSeen, useAgentPagesStore } from "../../stores/agent-pages";
+import { usePendingBlockingTabIds } from "../../stores/extension-ui";
 import type { MessagesStore } from "../../stores/messages";
 import { useModelStore } from "../../stores/model";
 import { useSessionStore } from "../../stores/session";
@@ -155,6 +156,8 @@ export function AgentPage({ tabId, agentId, beside = false }: { tabId: string; a
 	// update without double-polling the focused tab.
 	const isUnfocusedPane = useTabsStore(state => state.activeTabId !== null && state.activeTabId !== tabId);
 	const botsOpen = useUiStore(state => state.botsOpen);
+	const pendingBlockingTabs = usePendingBlockingTabIds();
+	const parentAwaitingApproval = !beside && pendingBlockingTabs.has(tabId);
 	const refreshSubagents = useSubagentsStore(state => state.refresh);
 	const activity = agent ? subagentActivity(agent) : null;
 	const needsUnfocusedPoll =
@@ -168,23 +171,48 @@ export function AgentPage({ tabId, agentId, beside = false }: { tabId: string; a
 		return () => clearInterval(timer);
 	}, [needsUnfocusedPoll, refreshSubagents]);
 
+	const parentAwaitingBanner = parentAwaitingApproval ? (
+		<div
+			role="status"
+			data-parent-awaiting-approval=""
+			className="sticky top-0 z-20 flex shrink-0 items-center justify-between gap-2 border-b border-(--omp-warning)/40 bg-(--omp-warning-dim) px-3 py-1.5 text-omp-xs text-(--omp-text)"
+		>
+			<span className="flex min-w-0 items-center gap-1.5">
+				<ShieldAlert aria-hidden className="shrink-0 text-(--omp-warning)" size={14} />
+				<span className="truncate font-medium">{t("agent.parentAwaitingApproval")}</span>
+			</span>
+			<button
+				type="button"
+				data-return-to-parent=""
+				onClick={() => useAgentPagesStore.getState().show(tabId, null)}
+				className="omp-pressable shrink-0 rounded-md border border-(--omp-warning)/50 bg-(--omp-bg-elevated) px-2 py-0.5 text-omp-xs font-medium text-(--omp-text) hover:bg-(--omp-selected-bg)"
+			>
+				{t("agent.returnToParent")}
+			</button>
+		</div>
+	) : null;
+
 	if (!agent || !activity) {
 		return (
-			<div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 text-omp-md text-[var(--omp-muted)]">
-				{t("agents.page.gone")}
-				<button
-					className="omp-pressable rounded-full border border-[var(--omp-border)] px-3 py-1 text-omp-sm text-[var(--omp-text)] hover:bg-[var(--omp-selected-bg)]"
-					onClick={() => useAgentPagesStore.getState().close(tabId, agentId)}
-					type="button"
-				>
-					{t("agents.page.closePage")}
-				</button>
+			<div className="relative flex min-h-0 flex-1 flex-col">
+				{parentAwaitingBanner}
+				<div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 text-omp-md text-[var(--omp-muted)]">
+					{t("agents.page.gone")}
+					<button
+						className="omp-pressable rounded-full border border-[var(--omp-border)] px-3 py-1 text-omp-sm text-[var(--omp-text)] hover:bg-[var(--omp-selected-bg)]"
+						onClick={() => useAgentPagesStore.getState().close(tabId, agentId)}
+						type="button"
+					>
+						{t("agents.page.closePage")}
+					</button>
+				</div>
 			</div>
 		);
 	}
 
 	return (
 		<div className="omp-agent-page relative flex min-h-0 flex-1 flex-col" data-activity={activity}>
+			{parentAwaitingBanner}
 			{beside && <AgentPaneHeader agent={agent} tabId={tabId} />}
 			<SessionRuntimeProvider runtime={runtime}>
 				<ReadOnlyTranscriptContext.Provider value={readOnly}>

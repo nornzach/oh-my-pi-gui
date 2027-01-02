@@ -801,7 +801,7 @@ export function BotAutonomyMonitor({ botId, onClose }: BotAutonomyMonitorProps) 
 
 	const handleSaveExecutiveSettings = async (event: FormEvent) => {
 		event.preventDefault();
-		if (savingExecRef.current || isRemoteDisconnected) return;
+		if (savingExecRef.current || isRemoteDisconnected || !executiveSettings) return;
 		const trimmedTz = quietTzDraft.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 		if (!isValidTimeZone(trimmedTz)) {
 			setActionError(t("bots.executive.quietHours.invalidTimezone", { tz: trimmedTz }));
@@ -1434,197 +1434,206 @@ export function BotAutonomyMonitor({ botId, onClose }: BotAutonomyMonitorProps) 
 					</span>
 				</button>
 
-				{settingsOpen && (
-					<form
-						data-autonomy-settings-form=""
-						onSubmit={event => void handleSaveExecutiveSettings(event)}
-						className="mt-2.5 flex flex-col gap-2.5 border-t border-(--omp-border-muted) pt-2.5 text-omp-xxs"
-					>
-						<div className="flex items-start justify-between gap-2">
-							<div className="min-w-0">
-								<div className="font-medium text-(--omp-text)">{t("bots.executive.enabled")}</div>
-								<div className="leading-snug text-(--omp-muted)">{t("bots.executive.enabledHint")}</div>
-							</div>
-							<button
-								type="button"
-								role="switch"
-								data-exec-master-toggle=""
-								disabled={savingExecSettings || isRemoteDisconnected}
-								aria-checked={execEnabledDraft}
-								aria-label={t("bots.executive.enabled")}
-								onClick={() => {
-									execDraftDirtyRef.current = true;
-									setExecEnabledDraft(v => !v);
-								}}
-								className="mt-0.5 shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)"
-							>
-								<SwitchTrack on={execEnabledDraft} />
-							</button>
+				{settingsOpen &&
+					(executiveSettings === null ? (
+						<div
+							data-autonomy-settings-loading=""
+							className="mt-2.5 flex items-center gap-2 border-t border-(--omp-border-muted) pt-2.5 text-omp-xxs text-(--omp-muted)"
+						>
+							<Spinner size="sm" />
+							<span>{t("bots.autonomy.loadingExecutiveSettings")}</span>
 						</div>
-
-						<div className="flex flex-col gap-2 rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) p-2">
-							<div className="flex items-center justify-between gap-2">
-								<span className="font-medium text-(--omp-text)">{t("bots.executive.quietHours.title")}</span>
-								<button
-									type="button"
-									role="switch"
-									data-exec-quiet-toggle=""
-									disabled={savingExecSettings || isRemoteDisconnected}
-									aria-checked={quietEnabledDraft}
-									aria-label={t("bots.executive.quietHours.enabled")}
-									onClick={() => {
-										execDraftDirtyRef.current = true;
-										setQuietEnabledDraft(v => !v);
-									}}
-									className="shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)"
-								>
-									<SwitchTrack on={quietEnabledDraft} />
-								</button>
-							</div>
-							{quietEnabledDraft && (
-								<div className="grid grid-cols-2 gap-1.5">
-									<label className="flex flex-col gap-0.5 text-(--omp-muted)">
-										<span>{t("bots.executive.quietHours.startHour")}</span>
-										<select
-											data-exec-quiet-start=""
-											value={quietStartDraft}
-											onChange={event => {
-												execDraftDirtyRef.current = true;
-												setQuietStartDraft(Number(event.target.value));
-											}}
-											className="h-7 rounded border border-(--omp-border) bg-(--omp-bg-elevated) px-1.5 text-omp-xxs text-(--omp-text)"
-										>
-											{Array.from({ length: 24 }, (_, hour) => (
-												<option key={hour} value={hour}>
-													{`${String(hour).padStart(2, "0")}:00`}
-												</option>
-											))}
-										</select>
-									</label>
-									<label className="flex flex-col gap-0.5 text-(--omp-muted)">
-										<span>{t("bots.executive.quietHours.endHour")}</span>
-										<select
-											data-exec-quiet-end=""
-											value={quietEndDraft}
-											onChange={event => {
-												execDraftDirtyRef.current = true;
-												setQuietEndDraft(Number(event.target.value));
-											}}
-											className="h-7 rounded border border-(--omp-border) bg-(--omp-bg-elevated) px-1.5 text-omp-xxs text-(--omp-text)"
-										>
-											{Array.from({ length: 24 }, (_, hour) => (
-												<option key={hour} value={hour}>
-													{`${String(hour).padStart(2, "0")}:00`}
-												</option>
-											))}
-										</select>
-									</label>
-									<label className="col-span-2 flex flex-col gap-0.5 text-(--omp-muted)">
-										<span>{t("bots.executive.quietHours.timezone")}</span>
-										<Input
-											fieldSize="xs"
-											data-exec-quiet-tz=""
-											value={quietTzDraft}
-											onChange={event => {
-												execDraftDirtyRef.current = true;
-												setQuietTzDraft(event.target.value);
-											}}
-											placeholder="UTC"
-											className="min-h-7 font-mono"
-										/>
-									</label>
-								</div>
-							)}
-						</div>
-
-						<div className="flex flex-col gap-2 rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) p-2">
+					) : (
+						<form
+							data-autonomy-settings-form=""
+							onSubmit={event => void handleSaveExecutiveSettings(event)}
+							className="mt-2.5 flex flex-col gap-2.5 border-t border-(--omp-border-muted) pt-2.5 text-omp-xxs"
+						>
 							<div className="flex items-start justify-between gap-2">
 								<div className="min-w-0">
-									<div className="font-medium text-(--omp-text)">{t("bots.executive.shadowAdvisor")}</div>
-									<div className="leading-snug text-(--omp-muted)">
-										{t("bots.executive.shadowAdvisorHint")}
-									</div>
+									<div className="font-medium text-(--omp-text)">{t("bots.executive.enabled")}</div>
+									<div className="leading-snug text-(--omp-muted)">{t("bots.executive.enabledHint")}</div>
 								</div>
 								<button
 									type="button"
 									role="switch"
-									data-exec-advisor-toggle=""
+									data-exec-master-toggle=""
 									disabled={savingExecSettings || isRemoteDisconnected}
-									aria-checked={advisorEnabledDraft}
-									aria-label={t("bots.executive.shadowAdvisor")}
+									aria-checked={execEnabledDraft}
+									aria-label={t("bots.executive.enabled")}
 									onClick={() => {
 										execDraftDirtyRef.current = true;
-										setAdvisorEnabledDraft(v => !v);
+										setExecEnabledDraft(v => !v);
 									}}
 									className="mt-0.5 shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)"
 								>
-									<SwitchTrack on={advisorEnabledDraft} />
+									<SwitchTrack on={execEnabledDraft} />
 								</button>
 							</div>
-							{advisorEnabledDraft && (
-								<label className="flex items-center justify-between gap-2 text-(--omp-muted)">
-									<span>{t("bots.executive.shadowAdvisorMaxRounds")}</span>
-									<select
-										data-exec-advisor-rounds=""
-										value={advisorMaxRoundsDraft}
-										onChange={event => {
+
+							<div className="flex flex-col gap-2 rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) p-2">
+								<div className="flex items-center justify-between gap-2">
+									<span className="font-medium text-(--omp-text)">{t("bots.executive.quietHours.title")}</span>
+									<button
+										type="button"
+										role="switch"
+										data-exec-quiet-toggle=""
+										disabled={savingExecSettings || isRemoteDisconnected}
+										aria-checked={quietEnabledDraft}
+										aria-label={t("bots.executive.quietHours.enabled")}
+										onClick={() => {
 											execDraftDirtyRef.current = true;
-											setAdvisorMaxRoundsDraft(Number(event.target.value));
+											setQuietEnabledDraft(v => !v);
 										}}
-										className="h-7 rounded border border-(--omp-border) bg-(--omp-bg-elevated) px-2 text-omp-xxs text-(--omp-text)"
+										className="shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)"
 									>
-										<option value={1}>1</option>
-										<option value={2}>2</option>
-										<option value={3}>3</option>
-									</select>
-								</label>
-							)}
-						</div>
+										<SwitchTrack on={quietEnabledDraft} />
+									</button>
+								</div>
+								{quietEnabledDraft && (
+									<div className="grid grid-cols-2 gap-1.5">
+										<label className="flex flex-col gap-0.5 text-(--omp-muted)">
+											<span>{t("bots.executive.quietHours.startHour")}</span>
+											<select
+												data-exec-quiet-start=""
+												value={quietStartDraft}
+												onChange={event => {
+													execDraftDirtyRef.current = true;
+													setQuietStartDraft(Number(event.target.value));
+												}}
+												className="h-7 rounded border border-(--omp-border) bg-(--omp-bg-elevated) px-1.5 text-omp-xxs text-(--omp-text)"
+											>
+												{Array.from({ length: 24 }, (_, hour) => (
+													<option key={hour} value={hour}>
+														{`${String(hour).padStart(2, "0")}:00`}
+													</option>
+												))}
+											</select>
+										</label>
+										<label className="flex flex-col gap-0.5 text-(--omp-muted)">
+											<span>{t("bots.executive.quietHours.endHour")}</span>
+											<select
+												data-exec-quiet-end=""
+												value={quietEndDraft}
+												onChange={event => {
+													execDraftDirtyRef.current = true;
+													setQuietEndDraft(Number(event.target.value));
+												}}
+												className="h-7 rounded border border-(--omp-border) bg-(--omp-bg-elevated) px-1.5 text-omp-xxs text-(--omp-text)"
+											>
+												{Array.from({ length: 24 }, (_, hour) => (
+													<option key={hour} value={hour}>
+														{`${String(hour).padStart(2, "0")}:00`}
+													</option>
+												))}
+											</select>
+										</label>
+										<label className="col-span-2 flex flex-col gap-0.5 text-(--omp-muted)">
+											<span>{t("bots.executive.quietHours.timezone")}</span>
+											<Input
+												fieldSize="xs"
+												data-exec-quiet-tz=""
+												value={quietTzDraft}
+												onChange={event => {
+													execDraftDirtyRef.current = true;
+													setQuietTzDraft(event.target.value);
+												}}
+												placeholder="UTC"
+												className="min-h-7 font-mono"
+											/>
+										</label>
+									</div>
+								)}
+							</div>
 
-						<div className="flex items-center justify-between gap-2">
-							<span className="font-medium text-(--omp-text)">{t("bots.executive.allowSpeculative")}</span>
-							<button
-								type="button"
-								role="switch"
-								data-exec-speculative-toggle=""
-								disabled={savingExecSettings || isRemoteDisconnected}
-								aria-checked={speculativeDraft}
-								aria-label={t("bots.executive.allowSpeculative")}
-								onClick={() => {
-									execDraftDirtyRef.current = true;
-									setSpeculativeDraft(v => !v);
-								}}
-								className="shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)"
-							>
-								<SwitchTrack on={speculativeDraft} />
-							</button>
-						</div>
+							<div className="flex flex-col gap-2 rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) p-2">
+								<div className="flex items-start justify-between gap-2">
+									<div className="min-w-0">
+										<div className="font-medium text-(--omp-text)">{t("bots.executive.shadowAdvisor")}</div>
+										<div className="leading-snug text-(--omp-muted)">
+											{t("bots.executive.shadowAdvisorHint")}
+										</div>
+									</div>
+									<button
+										type="button"
+										role="switch"
+										data-exec-advisor-toggle=""
+										disabled={savingExecSettings || isRemoteDisconnected}
+										aria-checked={advisorEnabledDraft}
+										aria-label={t("bots.executive.shadowAdvisor")}
+										onClick={() => {
+											execDraftDirtyRef.current = true;
+											setAdvisorEnabledDraft(v => !v);
+										}}
+										className="mt-0.5 shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)"
+									>
+										<SwitchTrack on={advisorEnabledDraft} />
+									</button>
+								</div>
+								{advisorEnabledDraft && (
+									<label className="flex items-center justify-between gap-2 text-(--omp-muted)">
+										<span>{t("bots.executive.shadowAdvisorMaxRounds")}</span>
+										<select
+											data-exec-advisor-rounds=""
+											value={advisorMaxRoundsDraft}
+											onChange={event => {
+												execDraftDirtyRef.current = true;
+												setAdvisorMaxRoundsDraft(Number(event.target.value));
+											}}
+											className="h-7 rounded border border-(--omp-border) bg-(--omp-bg-elevated) px-2 text-omp-xxs text-(--omp-text)"
+										>
+											<option value={1}>1</option>
+											<option value={2}>2</option>
+											<option value={3}>3</option>
+										</select>
+									</label>
+								)}
+							</div>
 
-						<div className="flex items-center justify-between gap-2 pt-0.5">
-							{execSettingsSaved ? (
-								<span
-									data-exec-settings-saved=""
-									className="inline-flex items-center gap-1 text-(--omp-success)"
+							<div className="flex items-center justify-between gap-2">
+								<span className="font-medium text-(--omp-text)">{t("bots.executive.allowSpeculative")}</span>
+								<button
+									type="button"
+									role="switch"
+									data-exec-speculative-toggle=""
+									disabled={savingExecSettings || isRemoteDisconnected}
+									aria-checked={speculativeDraft}
+									aria-label={t("bots.executive.allowSpeculative")}
+									onClick={() => {
+										execDraftDirtyRef.current = true;
+										setSpeculativeDraft(v => !v);
+									}}
+									className="shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--omp-accent)"
 								>
-									<Check size={11} />
-									{t("bots.executive.settingsSaved")}
-								</span>
-							) : (
-								<span />
-							)}
-							<Button
-								type="submit"
-								size="sm"
-								variant="primary"
-								data-exec-settings-save=""
-								disabled={savingExecSettings || isRemoteDisconnected}
-							>
-								{savingExecSettings ? <RefreshCw size={11} className="mr-1 animate-spin" /> : null}
-								{t("common.save")}
-							</Button>
-						</div>
-					</form>
-				)}
+									<SwitchTrack on={speculativeDraft} />
+								</button>
+							</div>
+
+							<div className="flex items-center justify-between gap-2 pt-0.5">
+								{execSettingsSaved ? (
+									<span
+										data-exec-settings-saved=""
+										className="inline-flex items-center gap-1 text-(--omp-success)"
+									>
+										<Check size={11} />
+										{t("bots.executive.settingsSaved")}
+									</span>
+								) : (
+									<span />
+								)}
+								<Button
+									type="submit"
+									size="sm"
+									variant="primary"
+									data-exec-settings-save=""
+									disabled={savingExecSettings || isRemoteDisconnected}
+								>
+									{savingExecSettings ? <RefreshCw size={11} className="mr-1 animate-spin" /> : null}
+									{t("common.save")}
+								</Button>
+							</div>
+						</form>
+					))}
 			</section>
 
 			{/* Interactive Open Loops Management (F-05) */}

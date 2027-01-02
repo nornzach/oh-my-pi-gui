@@ -1,5 +1,6 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+	AlertTriangle,
 	ArrowDown,
 	BookOpen,
 	Bug,
@@ -19,6 +20,7 @@ import {
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { isScheduledTaskHarnessPrompt } from "../../../shared/bot-message-preview";
+import type { IpcOfflineSessionReadResult } from "../../../shared/ipc-types";
 import type { RpcQueuedMessage } from "../../../shared/rpc-types";
 import { useDisplayPreference } from "../../lib/display-preferences";
 import { buildEditCandidates } from "../../lib/edit-candidates";
@@ -806,6 +808,50 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 	// view and mark it. Earlier-than-compaction history opens first; a folded
 	// process group opens to show it. A message on another branch says so.
 	const sessionFile = useSessionStore(s => s.sessionFile);
+	const tabSessionPath = useTabsStore(state => {
+		const effectiveTabId = tabId ?? state.activeTabId;
+		const tab = state.tabs.find(candidate => candidate.id === effectiveTabId);
+		return tab?.sessionPath ?? tab?.pendingSessionPath ?? null;
+	});
+	const offlineSessionFile = sessionFile ?? tabSessionPath;
+	const shouldLoadOffline =
+		readOnly === null &&
+		(status === "error" || status === "exited") &&
+		Boolean(offlineSessionFile) &&
+		displayMessages.length === 0;
+	const [offlineState, setOfflineState] = useState<{
+		sessionPath: string;
+		result: IpcOfflineSessionReadResult;
+	} | null>(null);
+	useEffect(() => {
+		if (!shouldLoadOffline || !offlineSessionFile) {
+			setOfflineState(null);
+			return;
+		}
+		const readOffline = window.omp?.sessions?.readOffline;
+		if (typeof readOffline !== "function") {
+			setOfflineState(null);
+			return;
+		}
+		let cancelled = false;
+		void readOffline(offlineSessionFile)
+			.then(result => {
+				if (cancelled) return;
+				if (result?.ok) {
+					setOfflineState({ sessionPath: offlineSessionFile, result });
+				} else {
+					setOfflineState(null);
+				}
+			})
+			.catch(() => {
+				if (!cancelled) setOfflineState(null);
+			});
+		return () => {
+			cancelled = true;
+		};
+	}, [shouldLoadOffline, offlineSessionFile]);
+	const activeOffline =
+		shouldLoadOffline && offlineState?.sessionPath === offlineSessionFile ? offlineState.result : null;
 	const focusTarget = useTranscriptFocusStore(s => s.target);
 	const settleFocus = useTranscriptFocusStore(s => s.settle);
 	const [foundKey, setFoundKey] = useState<string | null>(null);
@@ -1007,43 +1053,95 @@ function SessionTranscript({ footer }: { footer?: ReactNode }) {
 					</div>
 				)}
 				{awaitingTranscript && rows.length === 0 && !switchPending && <TranscriptLoading />}
-				{!awaitingTranscript && rows.length === 0 && !isStreaming && !switchPending && readOnly === null && (
-					<div className="omp-empty-canvas flex min-h-full flex-col justify-center pb-20">
-						<div className="omp-empty-logo mb-6 flex h-12 w-12 items-center justify-center rounded-2xl border border-[color-mix(in_srgb,var(--omp-accent)_25%,var(--omp-border-muted))] bg-[var(--omp-accent-dim)] text-[var(--omp-accent)] shadow-[var(--omp-shadow-sm)]">
-							<PiLogo size={22} />
+				{!awaitingTranscript &&
+					rows.length === 0 &&
+					!isStreaming &&
+					!switchPending &&
+					readOnly === null &&
+					activeOffline && (
+						<div data-offline-transcript="" className="mx-auto flex w-full max-w-4xl flex-col gap-3 px-6 py-4">
+							<div
+								role="status"
+								data-offline-transcript-notice=""
+								className="flex items-center gap-2 rounded-xl border border-[var(--omp-warning)]/30 bg-[var(--omp-warning-dim)] px-3.5 py-2.5 text-omp-sm text-[var(--omp-warning)]"
+							>
+								<AlertTriangle aria-hidden size={14} className="shrink-0" />
+								<span className="min-w-0 flex-1">{t("sidecar.offlineTranscriptNotice")}</span>
+							</div>
+							{activeOffline.messages.length > 0 && (
+								<div className="flex flex-col gap-3 pb-10">
+									{activeOffline.messages.map(msg => (
+										<article
+											key={msg.id}
+											data-offline-message-role={msg.role}
+											className={cx(
+												"rounded-xl border px-4 py-3 text-omp-md leading-relaxed",
+												msg.role === "user"
+													? "border-[var(--omp-border)] bg-[var(--omp-bg-elevated)] text-[var(--omp-text)]"
+													: msg.role === "assistant"
+														? "border-[var(--omp-border-muted)] bg-transparent text-[var(--omp-text)]"
+														: "border-dashed border-[var(--omp-border-muted)] bg-transparent text-[var(--omp-muted)]",
+											)}
+										>
+											<div className="mb-1 flex items-center justify-between gap-2 text-omp-xs font-medium text-[var(--omp-dim)]">
+												{msg.role !== "system" && (
+													<span>
+														{msg.role === "user" ? t("search.role.user") : t("search.role.assistant")}
+													</span>
+												)}
+												{typeof msg.timestamp === "number" && Number.isFinite(msg.timestamp) && (
+													<span className="ml-auto tabular-nums">{formatClock(msg.timestamp)}</span>
+												)}
+											</div>
+											<div className="select-text whitespace-pre-wrap break-words">{msg.text}</div>
+										</article>
+									))}
+								</div>
+							)}
 						</div>
-						<h1 className="font-display text-omp-display font-semibold leading-tight tracking-[-0.025em] text-[var(--omp-text)]">
-							{isChat ? t("chat.empty.title.chat") : t("chat.empty.title")}
-						</h1>
-						<p className="mt-2 max-w-2xl text-omp-xl leading-relaxed text-[var(--omp-muted)]">
-							{isChat ? t("chat.empty.subtitle.chat") : t("chat.empty.subtitle")}
-						</p>
-						<div className="omp-starter-grid mt-8 grid grid-cols-2 gap-3 max-sm:grid-cols-1">
-							{starters.map(({ icon: Icon, title, prompt }) => (
-								<button
-									key={title}
-									type="button"
-									onClick={() =>
-										window.dispatchEvent(
-											new CustomEvent("omp:fill-composer", { detail: { text: prompt, tabId } }),
-										)
-									}
-									className="omp-starter-card group flex min-h-20 items-start gap-3.5 rounded-2xl border border-[var(--omp-border-muted)] p-4 text-left"
-								>
-									<span className="omp-starter-icon flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--omp-selected-bg)] text-[var(--omp-accent)]">
-										<Icon size={17} />
-									</span>
-									<span className="min-w-0">
-										<span className="block text-omp-md font-semibold text-[var(--omp-text)]">{title}</span>
-										<span className="mt-1 block text-omp-sm leading-relaxed text-[var(--omp-muted)]">
-											{prompt}
+					)}
+				{!awaitingTranscript &&
+					rows.length === 0 &&
+					!isStreaming &&
+					!switchPending &&
+					readOnly === null &&
+					!activeOffline && (
+						<div className="omp-empty-canvas flex min-h-full flex-col justify-center pb-20">
+							<div className="omp-empty-logo mb-6 flex h-12 w-12 items-center justify-center rounded-2xl border border-[color-mix(in_srgb,var(--omp-accent)_25%,var(--omp-border-muted))] bg-[var(--omp-accent-dim)] text-[var(--omp-accent)] shadow-[var(--omp-shadow-sm)]">
+								<PiLogo size={22} />
+							</div>
+							<h1 className="font-display text-omp-display font-semibold leading-tight tracking-[-0.025em] text-[var(--omp-text)]">
+								{isChat ? t("chat.empty.title.chat") : t("chat.empty.title")}
+							</h1>
+							<p className="mt-2 max-w-2xl text-omp-xl leading-relaxed text-[var(--omp-muted)]">
+								{isChat ? t("chat.empty.subtitle.chat") : t("chat.empty.subtitle")}
+							</p>
+							<div className="omp-starter-grid mt-8 grid grid-cols-2 gap-3 max-sm:grid-cols-1">
+								{starters.map(({ icon: Icon, title, prompt }) => (
+									<button
+										key={title}
+										type="button"
+										onClick={() =>
+											window.dispatchEvent(
+												new CustomEvent("omp:fill-composer", { detail: { text: prompt, tabId } }),
+											)
+										}
+										className="omp-starter-card group flex min-h-20 items-start gap-3.5 rounded-2xl border border-[var(--omp-border-muted)] p-4 text-left"
+									>
+										<span className="omp-starter-icon flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--omp-selected-bg)] text-[var(--omp-accent)]">
+											<Icon size={17} />
 										</span>
-									</span>
-								</button>
-							))}
+										<span className="min-w-0">
+											<span className="block text-omp-md font-semibold text-[var(--omp-text)]">{title}</span>
+											<span className="mt-1 block text-omp-sm leading-relaxed text-[var(--omp-muted)]">
+												{prompt}
+											</span>
+										</span>
+									</button>
+								))}
+							</div>
 						</div>
-					</div>
-				)}
+					)}
 				<WaitRunContext.Provider value={waitRuns}>
 					<div
 						ref={canvasRef}

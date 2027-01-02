@@ -20,7 +20,9 @@ Object.assign(globals, { document, window, HTMLElement, Element, Node, IS_REACT_
 globals.requestAnimationFrame = (callback: () => void) => setTimeout(callback, 0);
 
 const restart = vi.fn(() => Promise.resolve());
-Object.assign(window, { omp: { sidecar: { restart } } });
+const setProject = vi.fn(async () => true);
+const showOpenDialog = vi.fn(async () => null as string[] | null);
+Object.assign(window, { omp: { sidecar: { restart, setProject }, system: { showOpenDialog } } });
 
 interface TestElement {
 	textContent: string | null;
@@ -67,6 +69,9 @@ afterEach(async () => {
 		sidecarBannerByTab: {},
 	});
 	restart.mockClear();
+	setProject.mockClear();
+	showOpenDialog.mockReset();
+	showOpenDialog.mockResolvedValue(null);
 });
 
 describe("SidecarBanner", () => {
@@ -175,5 +180,75 @@ describe("SidecarBanner", () => {
 		});
 		expect(container.textContent).toContain("Agent unavailable");
 		expect((container as unknown as Element).querySelector("[title]")?.getAttribute("title")).toBe("Tab A crashed");
+	});
+
+	it("shows missing-workspace hint and Choose Folder CTA that relocates the tab cwd (UX-B02)", async () => {
+		const relocateTabCwd = vi.fn(async () => true);
+		showOpenDialog.mockResolvedValueOnce(["/Users/test/recovered-project"]);
+		useTabsStore.setState({
+			activeTabId: "tab-missing",
+			tabs: [
+				{
+					id: "tab-missing",
+					cwd: "/Users/test/deleted-project",
+					status: "error",
+					errorCode: "missing_workspace",
+					kind: "agent",
+					unreadDone: false,
+				},
+			],
+			relocateTabCwd,
+		});
+		useSessionStore.getState().setStatus("error", "/Users/test/deleted-project", "missing_workspace");
+		useUiStore.getState().setSidecarError("Workspace directory does not exist", null, "tab-missing");
+		await mount(<SidecarBanner />);
+
+		expect(container.textContent).toContain(
+			"This folder no longer exists on disk. Choose a replacement folder to recover this tab.",
+		);
+		const buttons = container.querySelectorAll("button");
+		const chooseBtn = buttons.find(btn => (btn.textContent ?? "").includes("Choose Folder"));
+		const restartBtn = buttons.find(btn => (btn.textContent ?? "").includes("Restart"));
+		expect(chooseBtn).toBeDefined();
+		expect(restartBtn).toBeDefined();
+
+		await act(async () => {
+			chooseBtn?.click();
+			await Promise.resolve();
+		});
+		expect(showOpenDialog).toHaveBeenCalledWith(undefined, { directory: true });
+		expect(relocateTabCwd).toHaveBeenCalledWith("tab-missing", "/Users/test/recovered-project");
+	});
+
+	it("does nothing when Choose Folder dialog is cancelled (UX-B02)", async () => {
+		const relocateTabCwd = vi.fn(async () => true);
+		showOpenDialog.mockResolvedValueOnce(null);
+		useTabsStore.setState({
+			activeTabId: "tab-missing-cancel",
+			tabs: [
+				{
+					id: "tab-missing-cancel",
+					cwd: "/Users/test/deleted-project",
+					status: "error",
+					errorCode: "missing_workspace",
+					kind: "agent",
+					unreadDone: false,
+				},
+			],
+			relocateTabCwd,
+		});
+		useSessionStore.getState().setStatus("error", "/Users/test/deleted-project", "missing_workspace");
+		await mount(<SidecarBanner />);
+
+		const chooseBtn = container
+			.querySelectorAll("button")
+			.find(btn => (btn.textContent ?? "").includes("Choose Folder"));
+		expect(chooseBtn).toBeDefined();
+		await act(async () => {
+			chooseBtn?.click();
+			await Promise.resolve();
+		});
+		expect(showOpenDialog).toHaveBeenCalledOnce();
+		expect(relocateTabCwd).not.toHaveBeenCalled();
 	});
 });

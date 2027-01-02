@@ -468,7 +468,7 @@ describe("agent-seed", () => {
 		expect(validEmptySnap.credentialProviders).toEqual([]);
 	});
 
-	it("reads models.yaml (and merges with models.yml) and cleans stale entries in materializeLocalAgentSeedDir (P1-31)", async () => {
+	it("reads models.yaml fallback consistently, treats models.yml as canonical without resurrecting stale models.yaml, and cleans stale entries (P1-31 / UX-A02)", async () => {
 		const yamlOnlyDir = await fs.mkdtemp(path.join(tmpdir(), "omp-seed-yaml-only-"));
 		tempDirs.push(yamlOnlyDir);
 		await fs.writeFile(
@@ -480,8 +480,12 @@ describe("agent-seed", () => {
 		const yamlEntry = yamlOnlyRes.files.find(f => f.name === "models.yml");
 		expect(yamlEntry).toBeDefined();
 		expect(yamlEntry!.content.toString("utf8")).toContain("yaml-prov");
+		const yamlOnlyAuthSnap = await buildLocalModelAuthSeed(yamlOnlyDir);
+		expect(yamlOnlyAuthSnap.customProviders).toEqual(["yaml-prov"]);
 
-		// When both models.yml and models.yaml exist, providers from both are preserved (models.yml wins on conflict).
+		// UX-A02: When both models.yml and stale legacy models.yaml exist on disk, models.yml is canonical
+		// for BOTH collectLocalAgentSeedFilesDetailed and buildLocalModelAuthSeed so providers deleted from
+		// models.yml are never resurrected from stale models.yaml.
 		const bothDir = await fs.mkdtemp(path.join(tmpdir(), "omp-seed-both-yaml-"));
 		tempDirs.push(bothDir);
 		await fs.writeFile(
@@ -491,13 +495,15 @@ describe("agent-seed", () => {
 		);
 		await fs.writeFile(
 			path.join(bothDir, "models.yaml"),
-			"providers:\n  yaml-extra:\n    baseUrl: https://extra.example/v1\n",
+			"providers:\n  deleted-legacy-prov:\n    baseUrl: https://stale.example/v1\n",
 			"utf8",
 		);
 		const bothRes = await collectLocalAgentSeedFilesDetailed(bothDir);
-		const mergedText = bothRes.files.find(f => f.name === "models.yml")?.content.toString("utf8") ?? "";
-		expect(mergedText).toContain("yml-prov");
-		expect(mergedText).toContain("yaml-extra");
+		const canonicalText = bothRes.files.find(f => f.name === "models.yml")?.content.toString("utf8") ?? "";
+		expect(canonicalText).toContain("yml-prov");
+		expect(canonicalText).not.toContain("deleted-legacy-prov");
+		const bothAuthSnap = await buildLocalModelAuthSeed(bothDir);
+		expect(bothAuthSnap.customProviders).toEqual(["yml-prov"]);
 
 		// materializeLocalAgentSeedDir removes stale files and stale skill directories while preserving targetDir inode.
 		const targetDir = await fs.mkdtemp(path.join(tmpdir(), "omp-seed-mat-"));

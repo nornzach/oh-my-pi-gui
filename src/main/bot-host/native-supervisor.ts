@@ -1041,6 +1041,11 @@ export class NativeHostSupervisor implements BotHostSupervisor {
 					removedProviders,
 				});
 				await writePrivateFileNoFollow(modelsPath, merged);
+				// Remove legacy models.yaml after writing canonical models.yml so deleted providers
+				// never resurrect on subsequent syncs when removedProviders is empty (UX-A02).
+				if (existingYaml !== null) {
+					await fs.rm(modelsYamlPath, { force: true }).catch(() => undefined);
+				}
 			}
 		}
 		if (authEntry || removedAuthJsonProviders.length > 0) {

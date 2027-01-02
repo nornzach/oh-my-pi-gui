@@ -475,4 +475,288 @@ describe("BotStore audit wave regressions", () => {
 		store.closeAgentWait(wait.id, "closed");
 		expect(store.extendAgentWait(wait.id, 12, now)).toBeNull();
 	});
+
+	test("UX-C02 & UX-C03: updateExecutiveSettings clears channel filters/allowlists/intents on explicit empty/null sentinels, and updateWorkspaceSettings rejects spend caps < $0.01", () => {
+		const { store } = createTempStore();
+
+		// UX-C02: Seed Discord + Slack channels with routing filters, allowlists, minTier, and Discord intents
+		const seeded = store.updateExecutiveSettings({
+			messagingChannels: [
+				{
+					id: "disc-1",
+					kind: "discord",
+					name: "Ops Discord",
+					enabled: true,
+					mode: "gateway",
+					botToken: "discord-token-1",
+					intents: 37376,
+					botIds: ["bot-a"],
+					groupIds: ["grp-a"],
+					eventTypes: ["briefing", "approval"],
+					minTier: "urgent",
+					allowedChannelIds: ["111"],
+					allowedUserIds: ["222"],
+					updatedAt: Date.now(),
+				},
+			],
+		});
+		const discInitial = seeded.messagingChannels.find(c => c.id === "disc-1");
+		expect(discInitial?.botIds).toEqual(["bot-a"]);
+		expect(discInitial?.groupIds).toEqual(["grp-a"]);
+		expect(discInitial?.eventTypes).toEqual(["briefing", "approval"]);
+		expect(discInitial?.minTier).toBe("urgent");
+		expect(discInitial?.allowedChannelIds).toEqual(["111"]);
+		expect(discInitial?.allowedUserIds).toEqual(["222"]);
+		expect(discInitial?.intents).toBe(37376);
+
+		// Omitting fields preserves previous values (partial update safety)
+		const preserved = store.updateExecutiveSettings({
+			messagingChannels: [
+				{
+					id: "disc-1",
+					kind: "discord",
+					name: "Ops Discord Renamed",
+					enabled: true,
+					mode: "gateway",
+					updatedAt: Date.now(),
+				},
+			],
+		});
+		const discPreserved = preserved.messagingChannels.find(c => c.id === "disc-1");
+		expect(discPreserved?.botIds).toEqual(["bot-a"]);
+		expect(discPreserved?.intents).toBe(37376);
+		expect(discPreserved?.minTier).toBe("urgent");
+
+		// Explicit clear sentinels ([], null, "") MUST clear instead of snapping back to prev!
+		const cleared = store.updateExecutiveSettings({
+			messagingChannels: [
+				{
+					id: "disc-1",
+					kind: "discord",
+					name: "Ops Discord Renamed",
+					enabled: true,
+					mode: "gateway",
+					botIds: [],
+					groupIds: [],
+					eventTypes: [],
+					minTier: "",
+					allowedChannelIds: [],
+					allowedUserIds: [],
+					intents: null,
+					updatedAt: Date.now(),
+				},
+			],
+		});
+		const discCleared = cleared.messagingChannels.find(c => c.id === "disc-1");
+		expect(discCleared?.botIds).toBeUndefined();
+		expect(discCleared?.groupIds).toBeUndefined();
+		expect(discCleared?.eventTypes).toBeUndefined();
+		expect(discCleared?.minTier).toBeUndefined();
+		expect(discCleared?.allowedChannelIds).toBeUndefined();
+		expect(discCleared?.allowedUserIds).toBeUndefined();
+		expect(discCleared?.intents).toBeUndefined();
+
+		const liveCleared = store.getChannelConfigs().find(c => c.id === "disc-1");
+		expect(liveCleared?.kind).toBe("discord");
+		if (liveCleared?.kind === "discord") {
+			expect(liveCleared.botIds).toBeUndefined();
+			expect(liveCleared.eventTypes).toBeUndefined();
+			expect(liveCleared.minTier).toBeUndefined();
+			expect(liveCleared.allowedChannelIds).toBeUndefined();
+			expect(liveCleared.allowedUserIds).toBeUndefined();
+			expect(liveCleared.intents).toBeUndefined();
+		}
+
+		// UX-C03: Reject spend caps < $0.01 (including 0 and negative); allow null and >= 0.01
+		expect(() => store.updateWorkspaceSettings({ dailySpendCapUsd: 0 })).toThrow(/0\.01/);
+		expect(() => store.updateWorkspaceSettings({ dailySpendCapUsd: -5 })).toThrow(/0\.01/);
+		expect(() => store.updateWorkspaceSettings({ monthlySpendCapUsd: 0 })).toThrow(/0\.01/);
+		expect(() => store.updateWorkspaceSettings({ monthlySpendCapUsd: 0.005 })).toThrow(/0\.01/);
+		const okWs = store.updateWorkspaceSettings({ dailySpendCapUsd: 0.01, monthlySpendCapUsd: 25 });
+		expect(okWs.dailySpendCapUsd).toBe(0.01);
+		expect(okWs.monthlySpendCapUsd).toBe(25);
+		const unlimitedWs = store.updateWorkspaceSettings({ dailySpendCapUsd: null, monthlySpendCapUsd: null });
+		expect(unlimitedWs.dailySpendCapUsd).toBeNull();
+		expect(unlimitedWs.monthlySpendCapUsd).toBeNull();
+	});
+
+	test("Wave 6: listTargetSummaries aligns DM & group unread counts with isSilentUnreadBotRun, isInternalHandoffUnreadSuppressed, and noop sentinel filtering", () => {
+		const { store } = createTempStore();
+		const chief = store.ensureChiefBot();
+		const subBot = store.createBot({ name: "Analyst", parentBotId: chief.id });
+		const group = store.createGroup({
+			name: "Daily Ops",
+			memberIds: [chief.id, subBot.id],
+			ownerBotId: chief.id,
+		});
+		const baseTs = Date.now() - 10_000;
+		store.markTargetRead(`bot:${chief.id}`, baseTs);
+		store.markTargetRead(`bot:${subBot.id}`, baseTs);
+		store.markTargetRead(`group:${group.id}`, baseTs);
+
+		const customSubRoutine = store.createRoutine(
+			{
+				botId: subBot.id,
+				name: "Daily KPI Report",
+				prompt: "Summarize daily KPIs",
+				schedule: { kind: "interval", everyMs: 3_600_000, anchor: baseTs },
+				track: "custom",
+				mode: "full",
+				suppressNoop: true,
+				targetGroupId: group.id,
+				enabled: true,
+			},
+			baseTs + 3_600_000,
+		);
+		const heartbeatRoutine = store.createRoutine(
+			{
+				botId: chief.id,
+				name: "Quiet Heartbeat",
+				prompt: "Check quietly",
+				schedule: { kind: "interval", everyMs: 3_600_000, anchor: baseTs },
+				track: "custom",
+				mode: "heartbeat",
+				suppressNoop: false,
+				enabled: true,
+			},
+			baseTs + 3_600_000,
+		);
+		const execUuidRoutine = store.createRoutine(
+			{
+				botId: chief.id,
+				name: "Proactive Exec",
+				prompt: "Background T3 patrol",
+				schedule: { kind: "interval", everyMs: 3_600_000, anchor: baseTs },
+				track: "proactive_exec",
+				mode: "full",
+				suppressNoop: false,
+				enabled: true,
+			},
+			baseTs + 3_600_000,
+		);
+
+		// 1. Custom non-heartbeat routine with suppressNoop=true & targetGroupId: substantive DM counts as unread, wrapped noops do not
+		const customDmRun = store.createRun(subBot.id, "routine", customSubRoutine.id);
+		store.addMessage(subBot.id, "assistant", "Revenue grew 14% WoW.", customDmRun.id, { source: "routine" });
+		store.addMessage(subBot.id, "assistant", "  **[HEARTBEAT_OK]**! ", customDmRun.id, { source: "routine" });
+		store.addMessage(subBot.id, "assistant", "`[pass]`.", customDmRun.id, { source: "routine" });
+		store.addMessage(subBot.id, "assistant", "_[NO_OP]_。", customDmRun.id, { source: "routine" });
+
+		// 2. Sub-bot internal handoff stays 0, while upward sub-bot handoff to Chief (is_main=1) counts!
+		const workerHandoffRun = store.createRun(subBot.id, "routine", customSubRoutine.id);
+		store.addMessage(subBot.id, "assistant", "Internal worker handoff note", workerHandoffRun.id, {
+			source: "handoff",
+			workRef: "W2",
+		});
+
+		const chiefUpwardRun = store.createRun(chief.id, "routine", customSubRoutine.id);
+		store.addMessage(chief.id, "assistant", "Received Analyst KPI summary: +14% WoW.", chiefUpwardRun.id, {
+			source: "handoff",
+			workRef: "W1",
+		});
+		// Companion RPC handoff on Chief MUST remain suppressed even with is_main=1
+		store.addMessage(chief.id, "assistant", "Internal companion RPC response", chiefUpwardRun.id, {
+			source: "handoff",
+			workRef: "companion:mac-mini:chief",
+		});
+
+		// 3. Executive tracks (track:* and UUID track != 'custom'), heartbeat mode, and untyped routine (routineId=null) stay 0
+		const trackPrefixRun = store.createRun(chief.id, "routine", "track:proactive_exec");
+		store.addMessage(chief.id, "assistant", "Silent track prefix output", trackPrefixRun.id, { source: "routine" });
+		const execUuidRun = store.createRun(chief.id, "routine", execUuidRoutine.id);
+		store.addMessage(chief.id, "assistant", "Silent executive UUID routine output", execUuidRun.id, {
+			source: "routine",
+		});
+		const hbRun = store.createRun(chief.id, "routine", heartbeatRoutine.id);
+		store.addMessage(chief.id, "assistant", "Heartbeat status text", hbRun.id, { source: "routine" });
+		const untypedRoutineRun = store.createRun(chief.id, "routine", null);
+		store.addMessage(chief.id, "assistant", "Untyped check-back output", untypedRoutineRun.id, {
+			source: "routine",
+		});
+
+		// 4. Group unread: custom non-heartbeat routine visible post + non-sync synthesis count; noops & silent tracks/heartbeat stay 0
+		const customGroupRun = store.createRun(subBot.id, "routine", customSubRoutine.id, group.id);
+		store.addGroupMessage(
+			group.id,
+			"bot",
+			subBot.id,
+			"Daily Ops KPI update ready.",
+			[],
+			"visible",
+			customGroupRun.id,
+		);
+		store.addGroupMessage(group.id, "bot", subBot.id, "**[HEARTBEAT_OK]**", [], "visible", customGroupRun.id);
+		store.addGroupMessage(group.id, "bot", subBot.id, "[PASS]", [], "visible", customGroupRun.id);
+
+		const customSession = store.createGroupSession({
+			groupId: group.id,
+			groupName: group.name,
+			initiatedByBotId: chief.id,
+			originRunId: customGroupRun.id,
+			topic: "Custom routine roundtable",
+			maxRounds: 1,
+			participantIds: [chief.id, subBot.id],
+			syncWithOrigin: false,
+		});
+		store.addGroupMessage(
+			group.id,
+			"bot",
+			subBot.id,
+			"Mid-session input",
+			[],
+			"visible",
+			customGroupRun.id,
+			undefined,
+			{
+				sessionId: customSession.id,
+				round: 1,
+				stance: "input",
+			},
+		);
+		store.addGroupMessage(
+			group.id,
+			"bot",
+			chief.id,
+			"Custom roundtable synthesis conclusion.",
+			[],
+			"visible",
+			customGroupRun.id,
+			undefined,
+			{ sessionId: customSession.id, round: 1, stance: "synthesis" },
+		);
+
+		// Silent group posts (executive track, heartbeat, untyped routine, and executive-origin synthesis) stay excluded
+		const silentGroupRun = store.createRun(chief.id, "routine", "track:proactive_exec", group.id);
+		store.addGroupMessage(group.id, "bot", chief.id, "Silent T3 group update", [], "visible", silentGroupRun.id);
+		const hbGroupRun = store.createRun(chief.id, "routine", heartbeatRoutine.id, group.id);
+		store.addGroupMessage(group.id, "bot", chief.id, "Silent heartbeat group note", [], "visible", hbGroupRun.id);
+		const untypedGroupRun = store.createRun(chief.id, "routine", null, group.id);
+		store.addGroupMessage(group.id, "bot", chief.id, "Silent untyped group note", [], "visible", untypedGroupRun.id);
+		const silentSession = store.createGroupSession({
+			groupId: group.id,
+			groupName: group.name,
+			initiatedByBotId: chief.id,
+			originRunId: silentGroupRun.id,
+			topic: "Silent T3 roundtable",
+			maxRounds: 1,
+			participantIds: [chief.id, subBot.id],
+			syncWithOrigin: false,
+		});
+		store.addGroupMessage(
+			group.id,
+			"bot",
+			chief.id,
+			"Silent T3 roundtable synthesis",
+			[],
+			"visible",
+			null,
+			undefined,
+			{ sessionId: silentSession.id, round: 1, stance: "synthesis", companionLabel: "Mac · Scout" },
+		);
+
+		const summaries = store.listTargetSummaries();
+		expect(summaries[`bot:${subBot.id}`]?.unreadCount).toBe(1);
+		expect(summaries[`bot:${chief.id}`]?.unreadCount).toBe(1);
+		expect(summaries[`group:${group.id}`]?.unreadCount).toBe(2);
+	});
 });

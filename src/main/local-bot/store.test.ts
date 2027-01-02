@@ -1535,4 +1535,153 @@ describe("LocalBotStore", () => {
 			await fs.rm(rootDir, { recursive: true, force: true });
 		}
 	});
+
+	it("UX-C03: rejects workspace spend caps below $0.01 while accepting >= $0.01 and null (unlimited)", () => {
+		const store = new LocalBotStore(":memory:");
+		try {
+			expect(() => store.updateWorkspaceSettings({ dailySpendCapUsd: 0 })).toThrow(/dailySpendCapUsd.*0\.01/);
+			expect(() => store.updateWorkspaceSettings({ dailySpendCapUsd: -5 })).toThrow(/dailySpendCapUsd.*0\.01/);
+			expect(() => store.updateWorkspaceSettings({ dailySpendCapUsd: 0.005 })).toThrow(/dailySpendCapUsd.*0\.01/);
+			expect(() => store.updateWorkspaceSettings({ dailySpendCapUsd: Number.NaN })).toThrow(
+				/dailySpendCapUsd.*0\.01/,
+			);
+			expect(() => store.updateWorkspaceSettings({ monthlySpendCapUsd: 0 })).toThrow(/monthlySpendCapUsd.*0\.01/);
+			expect(() => store.updateWorkspaceSettings({ monthlySpendCapUsd: -1 })).toThrow(/monthlySpendCapUsd.*0\.01/);
+			expect(() => store.updateWorkspaceSettings({ monthlySpendCapUsd: 0.009 })).toThrow(
+				/monthlySpendCapUsd.*0\.01/,
+			);
+
+			const set = store.updateWorkspaceSettings({ dailySpendCapUsd: 0.01, monthlySpendCapUsd: 12.5 });
+			expect(set.dailySpendCapUsd).toBe(0.01);
+			expect(set.monthlySpendCapUsd).toBe(12.5);
+
+			// Invalid patch must not overwrite previously persisted caps.
+			expect(() => store.updateWorkspaceSettings({ dailySpendCapUsd: 0 })).toThrow(/dailySpendCapUsd/);
+			expect(store.getWorkspaceSettings().dailySpendCapUsd).toBe(0.01);
+
+			// Explicit null clears caps to unlimited.
+			const cleared = store.updateWorkspaceSettings({ dailySpendCapUsd: null, monthlySpendCapUsd: null });
+			expect(cleared.dailySpendCapUsd).toBeUndefined();
+			expect(cleared.monthlySpendCapUsd).toBeUndefined();
+		} finally {
+			store.close();
+		}
+	});
+
+	it("Wave 6: listTargetSummaries aligns DM & group unread SQL with custom routines, upward Chief handoffs, companion/worker suppression, and silent noops", () => {
+		const store = new LocalBotStore(":memory:");
+		try {
+			const chief = store.ensureChiefBot("/tmp/work");
+			const worker = store.createBot({ name: "Analyst", instructions: "Analyze" });
+			const group = store.createGroup({
+				name: "Ops Group",
+				memberIds: [chief.id, worker.id],
+				adminBotId: chief.id,
+				mode: "admin",
+			});
+			const baseCutoff = Date.now() - 10_000;
+			store.markTargetRead(`bot:${chief.id}`, baseCutoff);
+			store.markTargetRead(`bot:${worker.id}`, baseCutoff);
+			store.markTargetRead(`group:${group.id}`, baseCutoff);
+
+			const customRoutine = store.createRoutine(
+				{
+					botId: worker.id,
+					name: "Daily Analyst Digest",
+					prompt: "Summarize metrics",
+					schedule: { kind: "interval", everyMs: 3_600_000, anchor: Date.now() },
+					mode: "full",
+					track: "custom",
+					suppressNoop: true,
+				},
+				Date.now() + 60_000,
+			);
+			const heartbeatRoutine = store.createRoutine(
+				{
+					botId: chief.id,
+					name: "Quiet Heartbeat",
+					prompt: "Check health",
+					schedule: { kind: "interval", everyMs: 1_800_000, anchor: Date.now() },
+					mode: "heartbeat",
+					track: "custom",
+					suppressNoop: true,
+				},
+				Date.now() + 60_000,
+			);
+			const groupCustomRoutine = store.createRoutine(
+				{
+					botId: worker.id,
+					name: "Group Digest",
+					prompt: "Post digest",
+					schedule: { kind: "interval", everyMs: 3_600_000, anchor: Date.now() },
+					mode: "full",
+					track: "custom",
+					suppressNoop: true,
+					targetGroupId: group.id,
+				},
+				Date.now() + 60_000,
+			);
+
+			// 1. Custom non-heartbeat routine with substantive output -> counts as unread (+1 on worker)
+			const customRun = store.createRun(worker.id, "routine", customRoutine.id, null);
+			store.addMessage(worker.id, "assistant", "Revenue rose 12% today.", customRun.id, { source: "routine" });
+			// 2. Silent sentinel noops on custom routine -> excluded (0), matching asymmetric BOT_SILENT_SENTINEL_RE.
+			store.addMessage(worker.id, "assistant", "[HEARTBEAT_OK]", customRun.id, { source: "routine" });
+			store.addMessage(worker.id, "assistant", "**[PASS]**", customRun.id, { source: "routine" });
+			store.addMessage(worker.id, "assistant", "> [noop].", customRun.id, { source: "routine" });
+			store.addMessage(worker.id, "assistant", "`[NO_OP]`!", customRun.id, { source: "routine" });
+			// Asymmetric edge cases (leading '.' or trailing '>') are NOT silent sentinels per BOT_SILENT_SENTINEL_RE.
+			store.addMessage(worker.id, "assistant", ".[HEARTBEAT_OK]", customRun.id, { source: "routine" });
+			store.addMessage(worker.id, "assistant", "[PASS]>", customRun.id, { source: "routine" });
+			// 3. Internal worker handoff (is_main = 0, source='handoff', work_ref='W1', sender_bot_id=null) -> excluded (0)
+			const workerHandoffRun = store.createRun(worker.id, "routine", customRoutine.id, null);
+			store.addMessage(worker.id, "assistant", "Internal worker handoff reply", workerHandoffRun.id, {
+				source: "handoff",
+				workRef: "W1",
+			});
+
+			// 4. Upward sub-bot-to-Chief handoff (is_main = 1, work_ref='W2', custom routineId) -> counts on Chief (+1)
+			const chiefUpwardRun = store.createRun(chief.id, "routine", customRoutine.id, null);
+			store.addMessage(chief.id, "assistant", "Analyst report delivered to Chief.", chiefUpwardRun.id, {
+				source: "handoff",
+				workRef: "W2",
+			});
+			// 5. Companion RPC plumbing on Chief (work_ref='companion:xyz') -> excluded (0)
+			const chiefCompanionRun = store.createRun(chief.id, "message", null, null);
+			store.addMessage(chief.id, "assistant", "Companion RPC reply", chiefCompanionRun.id, {
+				source: "handoff",
+				workRef: "companion:xyz",
+			});
+			// 6. T3 track:proactive_exec, heartbeat routine, and untyped background routine -> excluded (0)
+			const t3Run = store.createRun(chief.id, "routine", "track:proactive_exec", null);
+			store.addMessage(chief.id, "assistant", "Silent T3 reflection", t3Run.id, { source: "routine" });
+			const hbRun = store.createRun(chief.id, "routine", heartbeatRoutine.id, null);
+			store.addMessage(chief.id, "assistant", "Heartbeat note", hbRun.id, { source: "routine" });
+			const untypedRun = store.createRun(chief.id, "routine", null, null);
+			store.addMessage(chief.id, "assistant", "Untyped background note", untypedRun.id, { source: "routine" });
+
+			// 7. Group custom non-heartbeat routine -> counts (+1), while silent sentinels / T3 / heartbeat / untyped stay 0.
+			const groupCustomRun = store.createRun(worker.id, "routine", groupCustomRoutine.id, group.id);
+			store.addGroupMessage(
+				group.id,
+				"bot",
+				worker.id,
+				"Weekly group KPI summary",
+				[],
+				"visible",
+				groupCustomRun.id,
+			);
+			store.addGroupMessage(group.id, "bot", worker.id, "[PASS]", [], "visible", groupCustomRun.id);
+			store.addGroupMessage(group.id, "bot", chief.id, "T3 group post", [], "visible", t3Run.id);
+			store.addGroupMessage(group.id, "bot", chief.id, "HB group post", [], "visible", hbRun.id);
+			store.addGroupMessage(group.id, "bot", chief.id, "Untyped group post", [], "visible", untypedRun.id);
+
+			const summaries = store.listTargetSummaries();
+			expect(summaries[`bot:${worker.id}`]?.unreadCount).toBe(3);
+			expect(summaries[`bot:${chief.id}`]?.unreadCount).toBe(1);
+			expect(summaries[`group:${group.id}`]?.unreadCount).toBe(1);
+		} finally {
+			store.close();
+		}
+	});
 });

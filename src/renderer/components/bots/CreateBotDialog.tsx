@@ -154,7 +154,7 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 				instructions: instructions.trim(),
 				model: chosenModel,
 				...(thinkingLevel ? { thinkingLevel } : {}),
-				...(trimmedWorkDir ? { workDir: trimmedWorkDir } : {}),
+				...(!isDockerHost && trimmedWorkDir ? { workDir: trimmedWorkDir } : {}),
 				approvalMode,
 				trustZone,
 				actMode: "auto",
@@ -443,20 +443,33 @@ export function CreateBotDialog({ open, onClose }: CreateBotDialogProps) {
 					</summary>
 
 					<div className="flex flex-col gap-2.5 p-3">
-						<div className="flex flex-col gap-1 text-omp-xxs">
-							<label htmlFor={`${fieldId}-workdir`} className="text-(--omp-muted)">
-								{t("bots.settings.workDir")}
-							</label>
-							<Input
-								id={`${fieldId}-workdir`}
-								data-bot-create-workdir=""
-								compact
-								value={workDir}
-								onChange={event => setWorkDir(event.target.value)}
-								placeholder={t("bots.settings.workDirPlaceholder")}
-								className="font-mono"
-							/>
-						</div>
+						{isDockerHost ? (
+							<div
+								data-bot-workdir-docker-fixed=""
+								className="flex flex-col gap-1 rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) px-2.5 py-2 text-omp-xxs"
+							>
+								<div className="flex items-center justify-between gap-2">
+									<span className="text-(--omp-muted)">{t("bots.settings.workDir")}</span>
+									<code className="font-mono text-(--omp-text-secondary)">/data/workspace</code>
+								</div>
+								<span className="leading-snug text-(--omp-dim)">{t("bots.workDir.dockerFixedHint")}</span>
+							</div>
+						) : (
+							<div className="flex flex-col gap-1 text-omp-xxs">
+								<label htmlFor={`${fieldId}-workdir`} className="text-(--omp-muted)">
+									{t("bots.settings.workDir")}
+								</label>
+								<Input
+									id={`${fieldId}-workdir`}
+									data-bot-create-workdir=""
+									compact
+									value={workDir}
+									onChange={event => setWorkDir(event.target.value)}
+									placeholder={t("bots.settings.workDirPlaceholder")}
+									className="font-mono"
+								/>
+							</div>
+						)}
 
 						<label className="flex flex-col gap-1 text-omp-xxs">
 							<span className="text-(--omp-muted)">{t("bots.approvalMode")}</span>

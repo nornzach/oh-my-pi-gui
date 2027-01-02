@@ -1,9 +1,15 @@
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionUIRequest } from "../../shared/rpc-types";
-import { useAllPendingRequests, useExtensionUiStore, watchSignInRequests, writeFormDraft } from "./extension-ui";
+import {
+	applyExtensionUiRequest,
+	useAllPendingRequests,
+	useExtensionUiStore,
+	watchSignInRequests,
+	writeFormDraft,
+} from "./extension-ui";
 
 afterEach(() => useExtensionUiStore.getState().clearAll());
 
@@ -130,6 +136,69 @@ describe("useAllPendingRequests stability", () => {
 			await act(async () => root.unmount());
 			container.remove();
 			Object.assign(globals, prev);
+		}
+	});
+});
+
+describe("receivedAt queue timestamp (UX-B06)", () => {
+	it("stamps receivedAt on enqueue and preserves it across customView updates", () => {
+		const nowSpy = vi.spyOn(Date, "now");
+		try {
+			nowSpy.mockReturnValue(1_700_000_000_000);
+			const store = useExtensionUiStore.getState();
+			store.pushRequest({
+				type: "extension_ui_request",
+				id: "confirm-1",
+				method: "confirm",
+				title: "Proceed?",
+				message: "Confirm action",
+				timeout: 30,
+			});
+			expect(useExtensionUiStore.getState().pendingRequests[0]?.receivedAt).toBe(1_700_000_000_000);
+
+			// Custom view update must keep the original enqueue receivedAt rather than resetting the deadline.
+			nowSpy.mockReturnValue(1_700_000_005_000);
+			store.pushRequest({
+				type: "extension_ui_request",
+				id: "cv-1",
+				method: "customView",
+				rows: [{ kind: "text", text: "Step 1" }],
+			});
+			expect(useExtensionUiStore.getState().pendingRequests[1]?.receivedAt).toBe(1_700_000_005_000);
+
+			nowSpy.mockReturnValue(1_700_000_012_000);
+			store.pushRequest({
+				type: "extension_ui_request",
+				id: "cv-1",
+				method: "customView",
+				rows: [{ kind: "text", text: "Step 2" }],
+			});
+			const updated = useExtensionUiStore.getState().pendingRequests.find(req => req.id === "cv-1");
+			expect(updated?.method === "customView" && updated.rows[0]?.text).toBe("Step 2");
+			expect(updated?.receivedAt).toBe(1_700_000_005_000);
+
+			// Explicit receivedAt passed into reducer is preserved verbatim.
+			const snap = applyExtensionUiRequest(
+				{
+					pendingRequests: [],
+					statusWidgets: {},
+					widgetPanels: {},
+					widgetPlacement: {},
+					workingMessage: undefined,
+					panels: {},
+					formDrafts: {},
+				},
+				{
+					type: "extension_ui_request",
+					id: "explicit-1",
+					method: "input",
+					title: "Token",
+					receivedAt: 123_456,
+				},
+			);
+			expect(snap.pendingRequests[0]?.receivedAt).toBe(123_456);
+		} finally {
+			nowSpy.mockRestore();
 		}
 	});
 });

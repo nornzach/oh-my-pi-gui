@@ -5,7 +5,7 @@ import { useTabRpc } from "../../lib/tab-rpc";
  * Login triggers the existing extension_ui open_url flow via rpc.login().
  */
 
-import { Edit, ExternalLink, Globe, KeyRound, LogIn, LogOut, Plus, RefreshCw } from "lucide-react";
+import { Edit, ExternalLink, Globe, KeyRound, LogIn, LogOut, Plus, RefreshCw, RotateCcw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { customProviderNeedsApiKey } from "../../../shared/custom-provider";
 import type { CustomProviderView } from "../../../shared/ipc-types";
@@ -15,6 +15,7 @@ import { useT } from "../../lib/i18n";
 import { watchSignInRequests } from "../../stores/extension-ui";
 import { type CustomProvidersLoadStatus, useCustomProvidersStore, useModelStore } from "../../stores/model";
 import { useSessionStore } from "../../stores/session";
+import { useRuntimeTabId } from "../../stores/session-runtime-context";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { Badge, Button, ConfirmDialog, Input, LongTaskStatus, Modal, Spinner } from "../common";
@@ -197,9 +198,9 @@ function groupAvailableProviders(
 	return entries;
 }
 
-/** models.yml entries that declare `auth: none`: usable with no credential at all. */
+/** models.yml entries that declare `auth: none`: usable with no credential at all (including built-in overrides). */
 function keylessProviderIds(customConfigs: CustomProviderView[]): Set<string> {
-	return new Set(customConfigs.filter(config => !config.builtin && config.auth === "none").map(config => config.id));
+	return new Set(customConfigs.filter(config => config.auth === "none").map(config => config.id));
 }
 
 function AuthBadge({ provider, keyless, t }: { provider: ProviderInfo; keyless: boolean; t: (k: string) => string }) {
@@ -215,7 +216,12 @@ function AuthBadge({ provider, keyless, t }: { provider: ProviderInfo; keyless: 
 				{t("providers.badge.oauth")}
 			</Badge>
 		);
-	if (provider.authKind === "env") return <Badge variant="info">{t("providers.badge.env")}</Badge>;
+	if (provider.authKind === "env")
+		return (
+			<span title={t("providers.envManagedHint")}>
+				<Badge variant="info">{t("providers.badge.env")}</Badge>
+			</span>
+		);
 	return (
 		<Badge variant="success" dot>
 			{t("providers.badge.apikey")}
@@ -223,19 +229,25 @@ function AuthBadge({ provider, keyless, t }: { provider: ProviderInfo; keyless: 
 	);
 }
 
-type ProviderEditAction = { kind: "login" } | { kind: "config"; provider: CustomProviderView } | null;
+type ProviderEditAction =
+	{ kind: "login" } | { kind: "apiKey" } | { kind: "config"; provider: CustomProviderView } | null;
 
 /**
- * Resolve the provider's editable resource: registered credential flow first,
- * then a user-owned models.yml entry. Catalog-only providers are read-only.
+ * Resolve the provider's editable resource:
+ * - API-key-authenticated built-in providers without a models.yml override edit via ApiKeyDialog (UX-A04).
+ * - Registered credential flows open interactive login.
+ * - models.yml entries (both custom providers and built-in overrides) open ProviderConfigDialog (UX-A01).
  */
 export function resolveProviderEditAction(
 	provider: ProviderInfo,
 	customConfigs: CustomProviderView[],
 ): ProviderEditAction {
-	if (provider.loginAvailable) return { kind: "login" };
 	const config = customConfigs.find(candidate => candidate.id === provider.id);
-	return config && !config.builtin ? { kind: "config", provider: config } : null;
+	if (!config && provider.authenticated && provider.authKind !== "oauth" && provider.apiKeyLogin) {
+		return { kind: "apiKey" };
+	}
+	if (provider.loginAvailable) return { kind: "login" };
+	return config ? { kind: "config", provider: config } : null;
 }
 
 /** Only user-required discovery failures should become settings errors. */
@@ -262,6 +274,8 @@ export function ProviderRow({
 	onApiKey,
 	onLogout,
 	onEdit,
+	onEditOverride,
+	onResetOverride,
 	busy,
 	signInStartedAt,
 	sidecarReady = true,
@@ -277,6 +291,8 @@ export function ProviderRow({
 	onApiKey: (id: string) => void;
 	onLogout: (id: string) => void;
 	onEdit: (id: string) => void;
+	onEditOverride?: (config: CustomProviderView) => void;
+	onResetOverride?: (config: CustomProviderView, displayName: string) => void;
 	busy: boolean;
 	/** When this row's login started; set while the user signs in in the browser. */
 	signInStartedAt?: number;
@@ -285,20 +301,21 @@ export function ProviderRow({
 }) {
 	const label = displayName || provider.name;
 	const editAction = resolveProviderEditAction(provider, customConfigs);
-	const custom = customConfigs.some(config => config.id === provider.id && !config.builtin);
+	const overrideConfig = customConfigs.find(config => config.id === provider.id) ?? null;
+	const isBuiltinOverride = Boolean(overrideConfig?.builtin);
+	const custom = Boolean(overrideConfig && !overrideConfig.builtin);
 	const keyless = keylessProviderIds(customConfigs).has(provider.id);
-	const showEdit = editAction?.kind === "config" || (editAction?.kind === "login" && provider.authenticated);
+	const isEnvManaged = provider.authenticated && provider.authKind === "env";
+	const showEdit =
+		editAction?.kind === "apiKey" ||
+		(editAction?.kind === "config" && !isBuiltinOverride) ||
+		(editAction?.kind === "login" && provider.authenticated && !(isBuiltinOverride && overrideConfig?.hasApiKey));
 	// A key written in models.yml is reinstalled by every catalog reload, so
 	// signing out clears a credential the provider never used: the row would stay
-	// authenticated and the button would look broken. Editing the entry is the
-	// action that actually removes it. OAuth providers never read models.yml keys
-	// so their Logout stays available even if models.yml fails to load; non-OAuth
-	// providers wait until customConfigs are loaded so custom rows never flash Logout (#132).
+	// authenticated and the button would look broken. Editing/resetting the entry is the
+	// action that actually removes it. Env-var credentials also cannot be signed out in-app (UX-A05).
 	const canEvaluateLogout = provider.authKind === "oauth" || customConfigsStatus === "loaded";
-	const showLogout =
-		canEvaluateLogout &&
-		provider.authenticated &&
-		!customConfigs.some(config => config.id === provider.id && config.hasApiKey);
+	const showLogout = canEvaluateLogout && provider.authenticated && !isEnvManaged && !overrideConfig?.hasApiKey;
 	const loginExpiry = provider.loginExpiry;
 	const loginExpired = loginExpiry !== undefined && loginExpiry.remainingMs <= 0;
 	const showLoginExpiry = loginExpiry !== undefined && (loginExpired || loginExpiry.daysLeft <= 3);
@@ -313,6 +330,11 @@ export function ProviderRow({
 				<div className="flex flex-wrap items-center gap-2">
 					<span className="text-omp-lg font-semibold text-[var(--omp-text)]">{label}</span>
 					<AuthBadge provider={provider} keyless={keyless} t={t} />
+					{isBuiltinOverride && (
+						<span data-provider-override-badge="">
+							<Badge variant="warning">{t("providers.badge.override")}</Badge>
+						</span>
+					)}
 					{provider.disabled && <Badge variant="warning">{t("providers.badge.disabled")}</Badge>}
 					{showLoginExpiry && loginExpiry && (
 						<Badge variant={loginExpired ? "error" : "warning"} dot>
@@ -324,7 +346,7 @@ export function ProviderRow({
 						</Badge>
 					)}
 				</div>
-				<div className="flex items-center gap-3 text-omp-sm text-[var(--omp-dim)]">
+				<div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-omp-sm text-[var(--omp-dim)]">
 					{provider.account && <span>{provider.account}</span>}
 					{provider.modelCount > 0 && (
 						<span>
@@ -335,10 +357,15 @@ export function ProviderRow({
 						</span>
 					)}
 					{/* A catalog endpoint says nothing until the provider is in use. */}
-					{provider.baseUrl && (provider.authenticated || custom) && (
+					{provider.baseUrl && (provider.authenticated || custom || isBuiltinOverride) && (
 						<span className="flex items-center gap-1">
 							<Globe size={10} />
 							{provider.baseUrl}
+						</span>
+					)}
+					{isEnvManaged && (
+						<span data-provider-env-hint="" className="text-omp-xs text-[var(--omp-muted)]">
+							{t("providers.envManagedHint")}
 						</span>
 					)}
 				</div>
@@ -351,7 +378,33 @@ export function ProviderRow({
 					/>
 				)}
 			</div>
-			<div className="flex shrink-0 items-center gap-1.5">
+			<div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+				{isBuiltinOverride && overrideConfig && (
+					<>
+						<Button
+							size="sm"
+							variant="ghost"
+							icon={<Edit size={12} />}
+							data-provider-edit-override={provider.id}
+							disabled={busy}
+							onClick={() => (onEditOverride ? onEditOverride(overrideConfig) : onEdit(provider.id))}
+						>
+							{t("providers.editOverride")}
+						</Button>
+						{onResetOverride && (
+							<Button
+								size="sm"
+								variant="ghost"
+								icon={<RotateCcw size={12} />}
+								data-provider-reset-override={provider.id}
+								disabled={busy}
+								onClick={() => onResetOverride(overrideConfig, label)}
+							>
+								{t("providers.resetOverride")}
+							</Button>
+						)}
+					</>
+				)}
 				{showEdit && editAction && (
 					<Button
 						size="sm"
@@ -359,12 +412,18 @@ export function ProviderRow({
 						icon={<Edit size={12} />}
 						onClick={() => onEdit(provider.id)}
 						aria-label={
-							editAction.kind === "login"
-								? t("providers.updateCredentials", { provider: provider.name })
-								: t("providers.edit")
+							editAction.kind === "apiKey"
+								? t("providers.updateApiKey", { provider: provider.name })
+								: editAction.kind === "login"
+									? t("providers.updateCredentials", { provider: provider.name })
+									: t("providers.edit")
 						}
-						disabled={busy || (editAction.kind === "login" && !sidecarReady)}
-						title={!sidecarReady && editAction.kind === "login" ? t("providers.notConnected") : undefined}
+						disabled={busy || ((editAction.kind === "login" || editAction.kind === "apiKey") && !sidecarReady)}
+						title={
+							!sidecarReady && (editAction.kind === "login" || editAction.kind === "apiKey")
+								? t("providers.notConnected")
+								: undefined
+						}
 					/>
 				)}
 				{showLoginExpiry && (
@@ -429,20 +488,25 @@ export interface ProvidersCatalogBodyProps {
 	pollMs?: number;
 }
 
-function notifyLocalCredentialsChanged(options?: { removedCredentialProviders?: string[] }): void {
+function notifyLocalCredentialsChanged(options?: {
+	removedProviders?: string[];
+	removedCredentialProviders?: string[];
+}): void {
 	try {
 		if (
 			typeof window !== "undefined" &&
 			typeof window.dispatchEvent === "function" &&
 			typeof CustomEvent === "function"
 		) {
+			const removedProviders = options?.removedProviders?.map(provider => provider.trim()).filter(Boolean);
 			const removedCredentialProviders = options?.removedCredentialProviders
 				?.map(provider => provider.trim())
 				.filter(Boolean);
 			window.dispatchEvent(
 				new CustomEvent("omp:local-models-changed", {
 					detail: {
-						reason: "credentials",
+						reason: removedProviders && removedProviders.length > 0 ? "provider-deleted" : "credentials",
+						...(removedProviders && removedProviders.length > 0 ? { removedProviders } : {}),
 						...(removedCredentialProviders && removedCredentialProviders.length > 0
 							? { removedCredentialProviders }
 							: {}),
@@ -457,6 +521,7 @@ function notifyLocalCredentialsChanged(options?: { removedCredentialProviders?: 
 
 export function ProvidersCatalogBody({ active, embedded = false, pollMs = 10_000 }: ProvidersCatalogBodyProps) {
 	const tabRpc = useTabRpc();
+	const runtimeTabId = useRuntimeTabId();
 	const t = useT();
 	const openProviderConfig = useUiStore(s => s.openProviderConfig);
 	const providerConfigOpen = useUiStore(s => s.providerConfigOpen);
@@ -476,6 +541,7 @@ export function ProvidersCatalogBody({ active, embedded = false, pollMs = 10_000
 	const [busyProvider, setBusyProvider] = useState<string | null>(null);
 	const [signIn, setSignIn] = useState<{ providerId: string; startedAt: number } | null>(null);
 	const [pendingLogout, setPendingLogout] = useState<{ id: string; name: string } | null>(null);
+	const [pendingResetOverride, setPendingResetOverride] = useState<{ id: string; name: string } | null>(null);
 	const [query, setQuery] = useState("");
 	const requestVersion = useRef(0);
 	const loadingRef = useRef(false);
@@ -648,7 +714,18 @@ export function ProvidersCatalogBody({ active, embedded = false, pollMs = 10_000
 		const target = providers.find(p => p.id === providerId);
 		const name = target?.name ?? providerId;
 		const credentialTarget = target?.storeCredentialsAs ?? providerId;
+		const removedCredentialProviders = Array.from(new Set([credentialTarget, providerId].filter(Boolean)));
 		setBusyProvider(providerId);
+		let loggedOutCount = 0;
+		let shouldCoalesce = false;
+		const syncPartialLogout = async () => {
+			if (loggedOutCount <= 0) return;
+			if (shouldCoalesce) {
+				await window.omp?.models?.notifyCredentialsChanged?.({ reason: "credentials" }).catch(() => {});
+			}
+			await load(true).catch(() => {});
+			notifyLocalCredentialsChanged();
+		};
 		try {
 			// Upstream logout is credential-scoped: sign out every stored
 			// credential for the provider to preserve the row's "log out"
@@ -659,23 +736,50 @@ export function ProvidersCatalogBody({ active, embedded = false, pollMs = 10_000
 				return;
 			}
 			const accounts = (accountsRes.data as { accounts?: LogoutAccount[] } | undefined)?.accounts ?? [];
+			// UX-A05: If no stored credentials exist (e.g. env-var or models.yml-only auth),
+			// do not emit removal broadcasts or falsely claim logout succeeded.
+			if (accounts.length === 0) {
+				toast({ variant: "info", message: t("providers.logoutNoStoredAccounts", { provider: name }) });
+				return;
+			}
+			const rpcApi = typeof window !== "undefined" ? window.omp?.rpc : undefined;
+			const canSuppressBroadcast =
+				typeof rpcApi?.commandWithOptions === "function" ||
+				(Boolean(runtimeTabId) && typeof rpcApi?.commandForTab === "function");
+			shouldCoalesce = accounts.length > 1 && canSuppressBroadcast;
 			for (const account of accounts) {
-				const res = await tabRpc.logout(providerId, account.credentialId);
+				const cmd = { type: "logout" as const, providerId, credentialId: account.credentialId };
+				const dispatchOpts = {
+					credentialTarget,
+					removedCredentialProviders,
+					...(shouldCoalesce ? { suppressBroadcast: true } : {}),
+				};
+				const res =
+					canSuppressBroadcast && runtimeTabId && typeof rpcApi?.commandForTab === "function"
+						? await rpcApi.commandForTab(runtimeTabId, cmd, undefined, dispatchOpts)
+						: canSuppressBroadcast && typeof rpcApi?.commandWithOptions === "function"
+							? await rpcApi.commandWithOptions(cmd, dispatchOpts)
+							: await tabRpc.logout(providerId, account.credentialId);
 				if (!res.success) {
 					toast({ variant: "error", title: t("providers.logoutFailed"), message: res.error });
+					await syncPartialLogout();
 					return;
 				}
+				loggedOutCount += 1;
 				const signOutError = (res.data as { signOutError?: string } | undefined)?.signOutError;
 				if (signOutError) {
 					toast({ variant: "warning", message: t("providers.signOutWarning", { error: signOutError }) });
 				}
 			}
+			if (shouldCoalesce) {
+				await window.omp?.models
+					?.notifyCredentialsChanged?.({ reason: "credentials", removedCredentialProviders })
+					.catch(() => {});
+			}
 			// Non-forced is answered from a cache row that is still fresh, which is
 			// how a signed-out provider used to keep showing as authenticated.
 			const fresh = await load(true);
-			notifyLocalCredentialsChanged({
-				removedCredentialProviders: Array.from(new Set([credentialTarget, providerId].filter(Boolean))),
-			});
+			notifyLocalCredentialsChanged({ removedCredentialProviders });
 			toast({ variant: "success", message: t("providers.logoutSuccess", { provider: name }) });
 			if (
 				fresh?.providers.some(
@@ -686,6 +790,27 @@ export function ProvidersCatalogBody({ active, embedded = false, pollMs = 10_000
 			}
 		} catch (cause) {
 			toast({ variant: "error", title: t("providers.logoutFailed"), message: String(cause) });
+			await syncPartialLogout();
+		} finally {
+			setBusyProvider(null);
+		}
+	};
+
+	const handleResetOverride = async (providerId: string, name: string) => {
+		if (busyProvider !== null) return;
+		setPendingResetOverride(null);
+		setBusyProvider(providerId);
+		try {
+			await window.omp.models.deleteProvider(providerId);
+			await window.omp.models
+				.listProviders()
+				.then(list => setCustomConfigs(list))
+				.catch(() => {});
+			await load(true);
+			notifyLocalCredentialsChanged({ removedProviders: [providerId] });
+			toast({ variant: "success", message: t("providers.resetOverrideDone", { provider: name }) });
+		} catch (cause) {
+			toast({ variant: "error", title: t("providerCfg.toast.deleteFailed"), message: describeError(cause) });
 		} finally {
 			setBusyProvider(null);
 		}
@@ -709,6 +834,10 @@ export function ProvidersCatalogBody({ active, embedded = false, pollMs = 10_000
 			openProviderConfig(action.provider);
 			return;
 		}
+		if (action.kind === "apiKey") {
+			setApiKeyFor(providerId);
+			return;
+		}
 		await handleLogin(providerId);
 	};
 
@@ -729,19 +858,17 @@ export function ProvidersCatalogBody({ active, embedded = false, pollMs = 10_000
 	const availableEntries = groupAvailableProviders(unauthenticated, providers, isReady);
 	const readyCount = deduplicateAuthenticatedProviders(providers.filter(isReady)).length;
 	// The agent drops all of models.yml over one invalid entry, so every custom
-	// provider vanishes at once. Name the entry; nothing else on screen can.
-	const rejectedConfig = customConfigs.find(
-		config =>
-			!config.builtin &&
-			customProviderNeedsApiKey({
-				auth: config.auth,
-				hasApiKey: config.hasApiKey,
-				modelCount: config.models.length,
-			}),
+	// provider (including built-in overrides) vanishes at once. Name the entry; nothing else on screen can.
+	const rejectedConfig = customConfigs.find(config =>
+		customProviderNeedsApiKey({
+			auth: config.auth,
+			hasApiKey: config.hasApiKey,
+			modelCount: config.models.length,
+		}),
 	);
 	const providersInUse = new Set([
 		...authenticated.map(provider => provider.id),
-		...customConfigs.filter(config => !config.builtin).map(config => config.id),
+		...customConfigs.map(config => config.id),
 	]);
 	const discoveryErrors = providerDiscoveryErrors(
 		discoveryStates,
@@ -896,6 +1023,10 @@ export function ProvidersCatalogBody({ active, embedded = false, pollMs = 10_000
 								onApiKey={setApiKeyFor}
 								onLogout={requestLogout}
 								onEdit={handleEdit}
+								onEditOverride={cfg => openProviderConfig(cfg)}
+								onResetOverride={(cfg, displayLabel) =>
+									setPendingResetOverride({ id: cfg.id, name: displayLabel })
+								}
 								// One credential flow at a time: a second Login would overwrite the
 								// first one's waiting state and its result toast.
 								busy={busyProvider !== null}
@@ -1002,6 +1133,17 @@ export function ProvidersCatalogBody({ active, embedded = false, pollMs = 10_000
 				onCancel={() => setPendingLogout(null)}
 				onConfirm={() => {
 					if (pendingLogout) void handleLogout(pendingLogout.id);
+				}}
+			/>
+			<ConfirmDialog
+				open={pendingResetOverride !== null}
+				title={t("providers.resetOverrideTitle", { provider: pendingResetOverride?.name ?? "" })}
+				message={t("providers.resetOverrideBody", { provider: pendingResetOverride?.name ?? "" })}
+				confirmLabel={t("providers.resetOverride")}
+				busy={pendingResetOverride !== null && busyProvider === pendingResetOverride.id}
+				onCancel={() => setPendingResetOverride(null)}
+				onConfirm={() => {
+					if (pendingResetOverride) void handleResetOverride(pendingResetOverride.id, pendingResetOverride.name);
 				}}
 			/>
 		</>

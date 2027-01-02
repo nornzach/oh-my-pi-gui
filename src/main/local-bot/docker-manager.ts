@@ -468,7 +468,11 @@ export class LocalDockerManager {
 		proxyEnv: Record<string, string>,
 	): Promise<string> {
 		const seedDir = path.join(this.#userDataDir, "agent-seed");
-		const hasSeed = await materializeLocalAgentSeedDir(seedDir, undefined, { includePlugins: true });
+		await materializeLocalAgentSeedDir(seedDir, undefined, { includePlugins: true });
+		// Always ensure the seed directory exists and mount it read-write (matching Remote Docker
+		// install-bot-host.sh) so POST /seed/apply persists refreshed/synced credentials into /omp-seed
+		// for newly created or restarted sub-bot containers instead of failing with EROFS (#177 Bug #1).
+		await fs.mkdir(seedDir, { recursive: true, mode: 0o700 });
 		const proxyLines = Object.entries(proxyEnv).map(([k, v]) => `      ${k}: ${JSON.stringify(v)}`);
 		// Mount agent-seed into supervisor via Compose volume (handles Windows C:\ paths & non-1000 Linux UIDs)
 		// and let supervisor copy writable files (including auth.json) into bot containers via `docker exec`.
@@ -476,9 +480,7 @@ export class LocalDockerManager {
 		if (dockerSock && dockerSock !== "/var/run/docker.sock") {
 			supervisorVolumes.push(`      - ${JSON.stringify(`${dockerSock}:/var/run/docker.sock`)}`);
 		}
-		if (hasSeed) {
-			supervisorVolumes.push(`      - ${JSON.stringify(`${seedDir}:/omp-seed:ro`)}`);
-		}
+		supervisorVolumes.push(`      - ${JSON.stringify(`${seedDir}:/omp-seed`)}`);
 		const lines = [
 			"services:",
 			"  supervisor:",
@@ -486,7 +488,7 @@ export class LocalDockerManager {
 			"    environment:",
 			`      SUPERVISOR_TOKEN: ${JSON.stringify(token)}`,
 			`      OMP_BOT_IMAGE: ${JSON.stringify(desktopImage)}`,
-			...(hasSeed ? ['      OMP_BOT_AGENT_SEED_DIR: "/omp-seed"'] : []),
+			'      OMP_BOT_AGENT_SEED_DIR: "/omp-seed"',
 			...proxyLines,
 			...(supervisorVolumes.length > 0 ? ["    volumes:", ...supervisorVolumes] : []),
 			"  host:",

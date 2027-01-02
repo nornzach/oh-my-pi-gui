@@ -87,10 +87,11 @@ import {
 	withSessionRuntime,
 } from "../../stores/session-runtime-context";
 import { notePendingRestart, type PendingRestart, usePendingRestarts } from "../../stores/settings-restart";
+import { useTabsStore } from "../../stores/tabs";
 import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { CodeBlock } from "../chat/CodeBlock";
-import { Button, Input, Spinner, type TabItem, TextArea } from "../common";
+import { Button, ConfirmDialog, Input, Spinner, type TabItem, TextArea } from "../common";
 import {
 	floatingPortalForDialog,
 	hasBlockingPopup,
@@ -109,6 +110,7 @@ import { ProvidersCatalogBody } from "./ProvidersWindow";
 import { AdvancedTab } from "./pages/AdvancedTab";
 import { CapabilitiesHome, type CapabilityTarget } from "./pages/CapabilitiesHome";
 import { SchemaTabContent } from "./pages/SchemaTabContent";
+import { SettingsDirtyContext } from "./SchemaSettingRow";
 import { SecuritySettingsPage } from "./SecuritySettingsPage";
 import { SettingsTransferSection } from "./SettingsTransferSection";
 import { ShortcutsSettingsPage } from "./ShortcutsSettingsPage";
@@ -854,6 +856,16 @@ function SettingsWindowOpen({ open }: { open: boolean }) {
 					: null
 				: restart();
 			if (restarted) await restarted;
+			const restartedTabId = restarted ? origin?.tabId : undefined;
+			const openTabs = useTabsStore.getState().tabs;
+			const proxyLabel = t("settings.gui.proxy");
+			for (const openTab of openTabs) {
+				if (openTab.id === restartedTabId) continue;
+				notePendingRestart(openTab.id, { path: key, label: proxyLabel });
+			}
+			if (!restarted && origin?.tabId && !openTabs.some(openTab => openTab.id === origin.tabId)) {
+				notePendingRestart(origin.tabId, { path: key, label: proxyLabel });
+			}
 			toast({
 				variant: "info",
 				message: t(restarted ? "settings.gui.proxyApplied" : "settings.gui.proxySavedPending"),
@@ -992,6 +1004,29 @@ function SettingsWindowOpen({ open }: { open: boolean }) {
 	const showGlobalSearch = true;
 
 	const dialogRef = useRef<HTMLDivElement>(null);
+	const dirtyPathsRef = useRef<Set<string>>(new Set());
+	const [pendingNavAction, setPendingNavAction] = useState<(() => void) | null>(null);
+	const dirtyContextValue = useMemo(
+		() => ({
+			setDirty: (path: string, dirty: boolean) => {
+				if (dirty) dirtyPathsRef.current.add(path);
+				else dirtyPathsRef.current.delete(path);
+			},
+		}),
+		[],
+	);
+	useEffect(() => {
+		if (open) return;
+		dirtyPathsRef.current.clear();
+		setPendingNavAction(null);
+	}, [open]);
+	const guardDirtyNavigation = useCallback((action: () => void) => {
+		if (dirtyPathsRef.current.size > 0) {
+			setPendingNavAction(() => action);
+			return;
+		}
+		action();
+	}, []);
 
 	// The search field advertises Cmd/Ctrl+K. Capture it while Settings is open
 	// so the application's global command palette does not steal the shortcut.
@@ -1149,12 +1184,12 @@ function SettingsWindowOpen({ open }: { open: boolean }) {
 				if ((event.target as Partial<Element> | null)?.closest?.("[data-owns-escape]")) return;
 				if (hasBlockingPopup(dialogRef.current, { includeListbox: true })) return;
 				event.preventDefault();
-				close();
+				guardDirtyNavigation(close);
 			}
 		};
 		document.addEventListener("keydown", onKey, true);
 		return () => document.removeEventListener("keydown", onKey, true);
-	}, [open, close]);
+	}, [open, close, guardDirtyNavigation]);
 
 	const openWorkspaceFromSettings = useCallback(
 		(openPage: () => void) => {
@@ -1372,1298 +1407,1355 @@ function SettingsWindowOpen({ open }: { open: boolean }) {
 	};
 
 	return createPortal(
-		<div
-			aria-label={t("settings.title")}
-			aria-modal="true"
-			className={
-				"omp-settings-window fixed inset-0 z-50 flex flex-col bg-(--omp-bg-primary) text-(--omp-text)" /* surface-ok: fullscreen settings window canvas */
-			}
-			ref={dialogRef}
-			role="dialog"
-		>
-			<div className="omp-settings-layout flex min-h-0 flex-1">
-				<nav
-					aria-label={t("settings.title")}
-					className="settings-sidebar flex shrink-0 flex-col border-r border-(--omp-border-muted)"
-				>
-					<div aria-hidden className="omp-window-caption drag-region" />
-					<div className="px-3 pb-3 pt-2">
-						<button
-							className="no-drag mb-2 flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-omp-sm text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
-							onClick={close}
-							type="button"
-						>
-							<ArrowLeft aria-hidden="true" size={15} />
-							{t(botsOpen ? "settings.backToBots" : "settings.backToChat")}
-						</button>
-						<div className="mb-2 px-2 text-omp-lg font-semibold">{t("settings.title")}</div>
-						{showGlobalSearch && (
-							<div className="no-drag relative min-w-0">
-								<Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-(--omp-dim)" size={14} />
-								<input
-									aria-label={t("settings.searchPlaceholder")}
-									className="h-8 w-full rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) pl-8 pr-2 text-omp-sm text-(--omp-text) outline-none transition-colors placeholder:text-(--omp-dim) focus:border-(--omp-input-focus-border) min-[1080px]:pr-10"
-									onChange={event => setQuery(event.target.value)}
-									placeholder={t("settings.searchPlaceholder")}
-									ref={searchInputRef}
-									spellCheck={false}
-									value={query}
-								/>
-								<span className="pointer-events-none absolute right-2 top-1/2 hidden -translate-y-1/2 text-omp-xxs text-(--omp-dim) min-[1080px]:inline">
-									{platformChord("⌘K")}
-								</span>
-							</div>
-						)}
-					</div>
-					<div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-3 pb-4">
-						{navGroups.map((group, groupIndex) => (
-							<Fragment key={group.id}>
-								<div
-									className={cx(
-										"settings-nav-group-label px-2.5 pb-1 text-omp-xxs font-semibold tracking-[0.04em] text-(--omp-dim) uppercase max-[600px]:hidden",
-										groupIndex > 0 ? "pt-3" : "pt-0.5",
-									)}
-									data-settings-nav-group={group.id}
-								>
-									{t(group.labelKey)}
-								</div>
-								{group.items.map(item => {
-									const active = item.id === tab;
-									const Icon = SETTINGS_NAV_ICONS[item.id] ?? SlidersHorizontal;
-									const title = tabTitle(item);
-									return (
-										<button
-											aria-current={active ? "page" : undefined}
-											className="settings-nav-item flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-left text-omp-md text-(--omp-muted) transition-colors hover:bg-(--omp-bg-tertiary) hover:text-(--omp-text)"
-											key={item.id}
-											onClick={() => {
-												setTab(item.id);
-												setQuery("");
-												setFocusedSetting(null);
-											}}
-											ref={active ? activeNavRef : undefined}
-											title={title}
-											type="button"
-										>
-											<Icon aria-hidden="true" className="shrink-0" size={15} />
-											<span className="settings-nav-label min-w-0 truncate">{title}</span>
-										</button>
-									);
-								})}
-							</Fragment>
-						))}
-					</div>
-				</nav>
-				<main className="settings-main-canvas flex min-w-0 flex-1 flex-col overflow-hidden">
-					<header
-						className={cx(
-							"settings-page-frame drag-region flex min-h-16 shrink-0 items-center gap-3",
-							!wideTab && "settings-page-frame--form",
-						)}
+		<SettingsDirtyContext.Provider value={dirtyContextValue}>
+			<div
+				aria-label={t("settings.title")}
+				aria-modal="true"
+				className={
+					"omp-settings-window fixed inset-0 z-50 flex flex-col bg-(--omp-bg-primary) text-(--omp-text)" /* surface-ok: fullscreen settings window canvas */
+				}
+				ref={dialogRef}
+				role="dialog"
+			>
+				<div className="omp-settings-layout flex min-h-0 flex-1">
+					<nav
+						aria-label={t("settings.title")}
+						className="settings-sidebar flex shrink-0 flex-col border-r border-(--omp-border-muted)"
 					>
-						<div className="min-w-0 flex-1">
-							<h1 className="truncate text-omp-2xl font-semibold tracking-[-0.025em] text-(--omp-text)">
-								{tabTitle({ id: tab, label: tab })}
-							</h1>
+						<div aria-hidden className="omp-window-caption drag-region" />
+						<div className="px-3 pb-3 pt-2">
+							<button
+								className="no-drag mb-2 flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-omp-sm text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text)"
+								onClick={() => guardDirtyNavigation(close)}
+								type="button"
+							>
+								<ArrowLeft aria-hidden="true" size={15} />
+								{t(botsOpen ? "settings.backToBots" : "settings.backToChat")}
+							</button>
+							<div className="mb-2 px-2 text-omp-lg font-semibold">{t("settings.title")}</div>
+							{showGlobalSearch && (
+								<div className="no-drag relative min-w-0">
+									<Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-(--omp-dim)" size={14} />
+									<input
+										aria-label={t("settings.searchPlaceholder")}
+										className="h-8 w-full rounded-lg border border-(--omp-border-muted) bg-(--omp-input-bg) pl-8 pr-2 text-omp-sm text-(--omp-text) outline-none transition-colors placeholder:text-(--omp-dim) focus:border-(--omp-input-focus-border) min-[1080px]:pr-10"
+										onChange={event => {
+											const next = event.target.value;
+											if (
+												!isManagementSearchTab &&
+												query.trim() === "" &&
+												next.trim() !== "" &&
+												dirtyPathsRef.current.size > 0
+											) {
+												guardDirtyNavigation(() => setQuery(next));
+												return;
+											}
+											setQuery(next);
+										}}
+										placeholder={t("settings.searchPlaceholder")}
+										ref={searchInputRef}
+										spellCheck={false}
+										value={query}
+									/>
+									<span className="pointer-events-none absolute right-2 top-1/2 hidden -translate-y-1/2 text-omp-xxs text-(--omp-dim) min-[1080px]:inline">
+										{platformChord("⌘K")}
+									</span>
+								</div>
+							)}
 						</div>
-					</header>
-					{/* The scroller spans the whole canvas so its bar sits at the window edge;
-					    the page inside shares the header's column, so every page title and
-					    every page body start on the same left edge. */}
-					<div className="settings-scroll min-h-0 flex-1 overflow-y-auto" ref={contentRef}>
-						<div
+						<div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-3 pb-4">
+							{navGroups.map((group, groupIndex) => (
+								<Fragment key={group.id}>
+									<div
+										className={cx(
+											"settings-nav-group-label px-2.5 pb-1 text-omp-xxs font-semibold tracking-[0.04em] text-(--omp-dim) uppercase max-[600px]:hidden",
+											groupIndex > 0 ? "pt-3" : "pt-0.5",
+										)}
+										data-settings-nav-group={group.id}
+									>
+										{t(group.labelKey)}
+									</div>
+									{group.items.map(item => {
+										const active = item.id === tab;
+										const Icon = SETTINGS_NAV_ICONS[item.id] ?? SlidersHorizontal;
+										const title = tabTitle(item);
+										return (
+											<button
+												aria-current={active ? "page" : undefined}
+												className="settings-nav-item flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-left text-omp-md text-(--omp-muted) transition-colors hover:bg-(--omp-bg-tertiary) hover:text-(--omp-text)"
+												key={item.id}
+												onClick={() => {
+													if (item.id === tab && !query) return;
+													guardDirtyNavigation(() => {
+														setTab(item.id);
+														setQuery("");
+														setFocusedSetting(null);
+													});
+												}}
+												ref={active ? activeNavRef : undefined}
+												title={title}
+												type="button"
+											>
+												<Icon aria-hidden="true" className="shrink-0" size={15} />
+												<span className="settings-nav-label min-w-0 truncate">{title}</span>
+											</button>
+										);
+									})}
+								</Fragment>
+							))}
+						</div>
+					</nav>
+					<main className="settings-main-canvas flex min-w-0 flex-1 flex-col overflow-hidden">
+						<header
 							className={cx(
-								"settings-page-frame pb-8 pt-1",
+								"settings-page-frame drag-region flex min-h-16 shrink-0 items-center gap-3",
 								!wideTab && "settings-page-frame--form",
-								fillsHeight && "flex h-full flex-col",
 							)}
 						>
+							<div className="min-w-0 flex-1">
+								<h1 className="truncate text-omp-2xl font-semibold tracking-[-0.025em] text-(--omp-text)">
+									{tabTitle({ id: tab, label: tab })}
+								</h1>
+							</div>
+						</header>
+						{/* The scroller spans the whole canvas so its bar sits at the window edge;
+					    the page inside shares the header's column, so every page title and
+					    every page body start on the same left edge. */}
+						<div className="settings-scroll min-h-0 flex-1 overflow-y-auto" ref={contentRef}>
 							<div
-								key={searchGroups === null ? tab : "__search__"}
 								className={cx(
-									"settings-content",
-									// Forms keep a reading measure so a switch stays beside its label;
-									// management pages (lists with detail panes) use the full column.
-									!wideTab && "settings-form-measure",
-									fillsHeight && "flex min-h-0 flex-1 flex-col",
+									"settings-page-frame pb-8 pt-1",
+									!wideTab && "settings-page-frame--form",
+									fillsHeight && "flex h-full flex-col",
 								)}
 							>
-								{!sidecarReady && showsSchemaSettings && (
-									<SettingsConnectionNotice
+								<div
+									key={searchGroups === null ? tab : "__search__"}
+									className={cx(
+										"settings-content",
+										// Forms keep a reading measure so a switch stays beside its label;
+										// management pages (lists with detail panes) use the full column.
+										!wideTab && "settings-form-measure",
+										fillsHeight && "flex min-h-0 flex-1 flex-col",
+									)}
+								>
+									{!sidecarReady && showsSchemaSettings && (
+										<SettingsConnectionNotice
+											busy={sidecarBusy}
+											error={sidecarError}
+											hasCachedSchema={schema !== null}
+											onRetry={retrySettingsConnection}
+											status={sidecarStatus}
+										/>
+									)}
+									<PendingRestartBanner
 										busy={sidecarBusy}
-										error={sidecarError}
-										hasCachedSchema={schema !== null}
-										onRetry={retrySettingsConnection}
-										status={sidecarStatus}
+										onRestart={restartForPendingSettings}
+										pending={pendingRestarts}
 									/>
-								)}
-								<PendingRestartBanner
-									busy={sidecarBusy}
-									onRestart={restartForPendingSettings}
-									pending={pendingRestarts}
-								/>
-								{searchGroups === null ? (
-									<>
-										{tab === SKILLS_TAB_ID && <SkillsSettingsPage query={query} />}
-										{open &&
-											sidecarReady &&
-											(tab === GUI_TAB_ID || tab === CAPABILITIES_TAB_ID || tab === ADVANCED_TAB_ID) && (
-												<ForeignConfigReview
-													onReview={tab !== ADVANCED_TAB_ID ? () => setTab(ADVANCED_TAB_ID) : undefined}
+									{searchGroups === null ? (
+										<>
+											{tab === SKILLS_TAB_ID && <SkillsSettingsPage query={query} />}
+											{open &&
+												sidecarReady &&
+												(tab === GUI_TAB_ID || tab === CAPABILITIES_TAB_ID || tab === ADVANCED_TAB_ID) && (
+													<ForeignConfigReview
+														onReview={tab !== ADVANCED_TAB_ID ? () => setTab(ADVANCED_TAB_ID) : undefined}
+													/>
+												)}
+											{tab === MCP_TAB_ID && <ExtensionSettingsPage query={query} tabId="mcp" />}
+											{tab === RESOURCES_TAB_ID && (
+												<InventorySettingsPage initialTab={resourceTab} query={query} />
+											)}
+											{tab === HOOKS_TAB_ID && <ExtensionSettingsPage query={query} tabId="hooks" />}
+											{tab === COMMANDS_TAB_ID && <ExtensionSettingsPage query={query} tabId="commands" />}
+											{tab === SECURITY_TAB_ID && <SecuritySettingsPage />}
+											{tab === SSH_TAB_ID && <SshSettingsPage />}
+											{tab === UPDATES_TAB_ID && <UpdatesSettingsPage />}
+											{tab === SHORTCUTS_TAB_ID && <ShortcutsSettingsPage />}
+											{tab === CAPABILITIES_TAB_ID && (
+												<CapabilitiesHome
+													advisorActive={advisorActive}
+													advisorEnabled={values["advisor.enabled"] === true}
+													memoryBackend={
+														typeof values["memory.backend"] === "string" ? values["memory.backend"] : ""
+													}
+													onConfigureAdvisor={() => {
+														setTab("model");
+														setQuery("advisor");
+													}}
+													onConfigureTtsr={() => {
+														setTab("context");
+														setQuery("ttsr");
+													}}
+													onOpenAgents={() =>
+														openWorkspaceFromSettings(() =>
+															useUiStore.getState().openAgentHub("definitions"),
+														)
+													}
+													onOpenGoal={() =>
+														openWorkspaceFromSettings(() => useUiStore.getState().openModes("goal"))
+													}
+													onOpenLoop={() =>
+														openWorkspaceFromSettings(() => useUiStore.getState().openModes("loop"))
+													}
+													onOpenMemory={() => {
+														setTab("memory");
+														setQuery("");
+													}}
+													onOpenTools={() => {
+														setTab("tools");
+														setQuery("");
+													}}
+													onOpenCommandCenter={() => {
+														close();
+														useUiStore.getState().openCommandPalette();
+													}}
+													onOpenTarget={openCapabilityTarget}
+													onOpenModelRoles={() =>
+														openWorkspaceFromSettings(() => useUiStore.getState().openModelRoles())
+													}
+													ready={loadState === "ready" && sidecarReady}
+													ttsrEnabled={values["ttsr.enabled"] === true}
 												/>
 											)}
-										{tab === MCP_TAB_ID && <ExtensionSettingsPage query={query} tabId="mcp" />}
-										{tab === RESOURCES_TAB_ID && (
-											<InventorySettingsPage initialTab={resourceTab} query={query} />
-										)}
-										{tab === HOOKS_TAB_ID && <ExtensionSettingsPage query={query} tabId="hooks" />}
-										{tab === COMMANDS_TAB_ID && <ExtensionSettingsPage query={query} tabId="commands" />}
-										{tab === SECURITY_TAB_ID && <SecuritySettingsPage />}
-										{tab === SSH_TAB_ID && <SshSettingsPage />}
-										{tab === UPDATES_TAB_ID && <UpdatesSettingsPage />}
-										{tab === SHORTCUTS_TAB_ID && <ShortcutsSettingsPage />}
-										{tab === CAPABILITIES_TAB_ID && (
-											<CapabilitiesHome
-												advisorActive={advisorActive}
-												advisorEnabled={values["advisor.enabled"] === true}
-												memoryBackend={
-													typeof values["memory.backend"] === "string" ? values["memory.backend"] : ""
-												}
-												onConfigureAdvisor={() => {
-													setTab("model");
-													setQuery("advisor");
-												}}
-												onConfigureTtsr={() => {
-													setTab("context");
-													setQuery("ttsr");
-												}}
-												onOpenAgents={() =>
-													openWorkspaceFromSettings(() =>
-														useUiStore.getState().openAgentHub("definitions"),
-													)
-												}
-												onOpenGoal={() =>
-													openWorkspaceFromSettings(() => useUiStore.getState().openModes("goal"))
-												}
-												onOpenLoop={() =>
-													openWorkspaceFromSettings(() => useUiStore.getState().openModes("loop"))
-												}
-												onOpenMemory={() => {
-													setTab("memory");
-													setQuery("");
-												}}
-												onOpenTools={() => {
-													setTab("tools");
-													setQuery("");
-												}}
-												onOpenCommandCenter={() => {
-													close();
-													useUiStore.getState().openCommandPalette();
-												}}
-												onOpenTarget={openCapabilityTarget}
-												onOpenModelRoles={() =>
-													openWorkspaceFromSettings(() => useUiStore.getState().openModelRoles())
-												}
-												ready={loadState === "ready" && sidecarReady}
-												ttsrEnabled={values["ttsr.enabled"] === true}
-											/>
-										)}
 
-										{tab === GUI_TAB_ID && (
-											<>
-												{/* 1. Appearance & Typography */}
-												<Section title={t("settings.gui.group.appearance")}>
-													<div className="space-y-3 divide-y divide-(--omp-border-muted)/70">
-														<div id="setting-gui-language" className="scroll-mt-4 pb-1">
-															<SegmentedField
-																label={t("lang.switch")}
-																onChange={setLang}
-																options={LANGUAGES.map(item => ({
-																	value: item.id,
-																	label: item.name,
-																}))}
-																value={lang}
-															/>
-														</div>
-
-														<div id="setting-gui-theme" className="scroll-mt-4 space-y-2.5 pt-3">
-															<SegmentedField
-																label={t("settings.gui.themeSection")}
-																onChange={applyThemeModePreference}
-																options={[
-																	{ value: "light", label: t("chat.quickView.themeLight") },
-																	{ value: "dark", label: t("chat.quickView.themeDark") },
-																	{ value: "system", label: t("chat.quickView.themeSystem") },
-																]}
-																value={theme}
-															/>
-															<div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
-																<Button
-																	icon={<Palette size={13} />}
-																	onClick={() => {
-																		close();
-																		useUiStore.getState().openThemePicker();
-																	}}
-																	size="sm"
-																	variant="secondary"
-																>
-																	{t("settings.gui.theme")}
-																</Button>
-															</div>
-															<div id="setting-gui-followAgentTheme" className="scroll-mt-4">
-																<Toggle
-																	className="omp-settings-row"
-																	checked={followAgentTheme}
-																	label={t("settings.gui.followAgentTheme")}
-																	description={t("settings.gui.followAgentThemeDesc")}
-																	onChange={value => applyDisplayPreference("followAgentTheme", value)}
+											{tab === GUI_TAB_ID && (
+												<>
+													{/* 1. Appearance & Typography */}
+													<Section title={t("settings.gui.group.appearance")}>
+														<div className="space-y-3 divide-y divide-(--omp-border-muted)/70">
+															<div id="setting-gui-language" className="scroll-mt-4 pb-1">
+																<SegmentedField
+																	label={t("lang.switch")}
+																	onChange={setLang}
+																	options={LANGUAGES.map(item => ({
+																		value: item.id,
+																		label: item.name,
+																	}))}
+																	value={lang}
 																/>
 															</div>
-														</div>
 
-														<div className="pt-2">
-															<SegmentedField
-																id="setting-gui-chatWidth"
-																label={t("settings.gui.chatWidth")}
-																onChange={applyChatWidth}
-																options={[
-																	{
-																		value: "standard",
-																		label: t("settings.gui.chatWidth.standard"),
-																		description: t("settings.gui.chatWidth.standardDesc"),
-																	},
-																	{
-																		value: "wide",
-																		label: t("settings.gui.chatWidth.wide"),
-																		description: t("settings.gui.chatWidth.wideDesc"),
-																	},
-																	{
-																		value: "full",
-																		label: t("settings.gui.chatWidth.full"),
-																		description: t("settings.gui.chatWidth.fullDesc"),
-																	},
-																]}
-																value={chatWidth}
-															/>
-														</div>
-
-														<div id="setting-gui-fontSize" className="scroll-mt-4 pt-3">
-															<div className="omp-settings-row flex items-center justify-between gap-4">
-																<div className="min-w-0">
-																	<div className="text-omp-md font-medium text-(--omp-text)">
-																		{t("settings.gui.fontSize")}
-																	</div>
-																	<p className="mt-0.5 text-omp-xs text-(--omp-muted)">
-																		{t("settings.gui.fontSizeDesc")}
-																	</p>
-																</div>
-																<div className="flex shrink-0 items-center gap-0.5 rounded-lg border border-(--omp-border-muted) p-0.5">
-																	<button
-																		type="button"
-																		disabled={fontSize <= FONT_SIZE_MIN}
-																		aria-label={t("chat.quickView.fontDecrease")}
-																		onClick={() => applyFontSizePreference(fontSize - 1)}
-																		className="omp-pressable flex h-7 w-7 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:pointer-events-none disabled:opacity-35"
+															<div id="setting-gui-theme" className="scroll-mt-4 space-y-2.5 pt-3">
+																<SegmentedField
+																	label={t("settings.gui.themeSection")}
+																	onChange={applyThemeModePreference}
+																	options={[
+																		{ value: "light", label: t("chat.quickView.themeLight") },
+																		{ value: "dark", label: t("chat.quickView.themeDark") },
+																		{ value: "system", label: t("chat.quickView.themeSystem") },
+																	]}
+																	value={theme}
+																/>
+																<div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
+																	<Button
+																		icon={<Palette size={13} />}
+																		onClick={() => {
+																			close();
+																			useUiStore.getState().openThemePicker();
+																		}}
+																		size="sm"
+																		variant="secondary"
 																	>
-																		<Minus aria-hidden="true" size={13} />
-																	</button>
-																	<button
-																		type="button"
-																		title={t("chat.quickView.fontReset", { size: FONT_SIZE_DEFAULT })}
-																		onClick={() => resetFontSizePreference()}
-																		className="omp-pressable min-w-[48px] rounded-md px-2 py-1 text-center font-mono text-omp-sm tabular-nums text-(--omp-text) hover:bg-(--omp-selected-bg)"
-																	>
-																		{fontSize}px
-																	</button>
-																	<button
-																		type="button"
-																		disabled={fontSize >= FONT_SIZE_MAX}
-																		aria-label={t("chat.quickView.fontIncrease")}
-																		onClick={() => applyFontSizePreference(fontSize + 1)}
-																		className="omp-pressable flex h-7 w-7 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:pointer-events-none disabled:opacity-35"
-																	>
-																		<Plus aria-hidden="true" size={13} />
-																	</button>
+																		{t("settings.gui.theme")}
+																	</Button>
+																</div>
+																<div id="setting-gui-followAgentTheme" className="scroll-mt-4">
+																	<Toggle
+																		className="omp-settings-row"
+																		checked={followAgentTheme}
+																		label={t("settings.gui.followAgentTheme")}
+																		description={t("settings.gui.followAgentThemeDesc")}
+																		onChange={value =>
+																			applyDisplayPreference("followAgentTheme", value)
+																		}
+																	/>
 																</div>
 															</div>
-														</div>
 
-														<ComposerSizeRow field="composerRows" />
-														<ComposerSizeRow field="composerFontScale" />
-														<div id="setting-gui-interfaceFont" className="scroll-mt-4 pt-3">
-															<div className="omp-settings-row grid grid-cols-[minmax(0,1fr)_minmax(8rem,40%)] items-center gap-4">
-																<div className="min-w-0">
-																	<div className="text-omp-md font-medium text-(--omp-text)">
-																		{t("settings.gui.interfaceFont")}
+															<div className="pt-2">
+																<SegmentedField
+																	id="setting-gui-chatWidth"
+																	label={t("settings.gui.chatWidth")}
+																	onChange={applyChatWidth}
+																	options={[
+																		{
+																			value: "standard",
+																			label: t("settings.gui.chatWidth.standard"),
+																			description: t("settings.gui.chatWidth.standardDesc"),
+																		},
+																		{
+																			value: "wide",
+																			label: t("settings.gui.chatWidth.wide"),
+																			description: t("settings.gui.chatWidth.wideDesc"),
+																		},
+																		{
+																			value: "full",
+																			label: t("settings.gui.chatWidth.full"),
+																			description: t("settings.gui.chatWidth.fullDesc"),
+																		},
+																	]}
+																	value={chatWidth}
+																/>
+															</div>
+
+															<div id="setting-gui-fontSize" className="scroll-mt-4 pt-3">
+																<div className="omp-settings-row flex items-center justify-between gap-4">
+																	<div className="min-w-0">
+																		<div className="text-omp-md font-medium text-(--omp-text)">
+																			{t("settings.gui.fontSize")}
+																		</div>
+																		<p className="mt-0.5 text-omp-xs text-(--omp-muted)">
+																			{t("settings.gui.fontSizeDesc")}
+																		</p>
 																	</div>
-																	<p className="mt-0.5 text-omp-xs text-(--omp-muted)">
-																		{t("settings.gui.fontFamilyDesc")}
-																	</p>
-																</div>
-																<Input
-																	aria-label={t("settings.gui.interfaceFont")}
-																	compact
-																	data-owns-escape={interfaceFontDraft !== interfaceFont || undefined}
-																	maxLength={120}
-																	onBlur={event => {
-																		if (cancelledInterfaceFontRef.current) {
-																			cancelledInterfaceFontRef.current = false;
-																			setInterfaceFontDraft(interfaceFont);
-																			return;
-																		}
-																		void saveFontFamilyPreference(
-																			"interfaceFont",
-																			event.currentTarget.value,
-																		);
-																	}}
-																	onChange={event => setInterfaceFontDraft(event.target.value)}
-																	onKeyDown={event => {
-																		if (isImeKeyEvent(event)) return;
-																		if (event.key === "Enter") event.currentTarget.blur();
-																		else if (
-																			event.key === "Escape" &&
-																			interfaceFontDraft !== interfaceFont
-																		) {
-																			event.preventDefault();
-																			event.stopPropagation();
-																			cancelledInterfaceFontRef.current = true;
-																			setInterfaceFontDraft(interfaceFont);
-																			event.currentTarget.blur();
-																		}
-																	}}
-																	placeholder={t("settings.gui.fontFamilyDefault")}
-																	spellCheck={false}
-																	value={interfaceFontDraft}
-																/>
-															</div>
-														</div>
-
-														<div id="setting-gui-codeFont" className="scroll-mt-4 pt-3">
-															<div className="omp-settings-row grid grid-cols-[minmax(0,1fr)_minmax(8rem,40%)] items-center gap-4">
-																<div className="min-w-0">
-																	<div className="text-omp-md font-medium text-(--omp-text)">
-																		{t("settings.gui.codeFont")}
+																	<div className="flex shrink-0 items-center gap-0.5 rounded-lg border border-(--omp-border-muted) p-0.5">
+																		<button
+																			type="button"
+																			disabled={fontSize <= FONT_SIZE_MIN}
+																			aria-label={t("chat.quickView.fontDecrease")}
+																			onClick={() => applyFontSizePreference(fontSize - 1)}
+																			className="omp-pressable flex h-7 w-7 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:pointer-events-none disabled:opacity-35"
+																		>
+																			<Minus aria-hidden="true" size={13} />
+																		</button>
+																		<button
+																			type="button"
+																			title={t("chat.quickView.fontReset", {
+																				size: FONT_SIZE_DEFAULT,
+																			})}
+																			onClick={() => resetFontSizePreference()}
+																			className="omp-pressable min-w-[48px] rounded-md px-2 py-1 text-center font-mono text-omp-sm tabular-nums text-(--omp-text) hover:bg-(--omp-selected-bg)"
+																		>
+																			{fontSize}px
+																		</button>
+																		<button
+																			type="button"
+																			disabled={fontSize >= FONT_SIZE_MAX}
+																			aria-label={t("chat.quickView.fontIncrease")}
+																			onClick={() => applyFontSizePreference(fontSize + 1)}
+																			className="omp-pressable flex h-7 w-7 items-center justify-center rounded-md text-(--omp-muted) hover:bg-(--omp-selected-bg) hover:text-(--omp-text) disabled:pointer-events-none disabled:opacity-35"
+																		>
+																			<Plus aria-hidden="true" size={13} />
+																		</button>
 																	</div>
-																	<p className="mt-0.5 text-omp-xs text-(--omp-muted)">
-																		{t("settings.gui.fontFamilyDesc")}
-																	</p>
 																</div>
-																<Input
-																	aria-label={t("settings.gui.codeFont")}
-																	compact
-																	data-owns-escape={codeFontDraft !== codeFont || undefined}
-																	maxLength={120}
-																	onBlur={event => {
-																		if (cancelledCodeFontRef.current) {
-																			cancelledCodeFontRef.current = false;
-																			setCodeFontDraft(codeFont);
-																			return;
-																		}
-																		void saveFontFamilyPreference(
-																			"codeFont",
-																			event.currentTarget.value,
-																		);
-																	}}
-																	onChange={event => setCodeFontDraft(event.target.value)}
-																	onKeyDown={event => {
-																		if (isImeKeyEvent(event)) return;
-																		if (event.key === "Enter") event.currentTarget.blur();
-																		else if (event.key === "Escape" && codeFontDraft !== codeFont) {
-																			event.preventDefault();
-																			event.stopPropagation();
-																			cancelledCodeFontRef.current = true;
-																			setCodeFontDraft(codeFont);
-																			event.currentTarget.blur();
-																		}
-																	}}
-																	placeholder={t("settings.gui.fontFamilyDefault")}
-																	spellCheck={false}
-																	value={codeFontDraft}
-																/>
 															</div>
-														</div>
 
-														<div id="setting-gui-readability" className="scroll-mt-4 space-y-2 pt-3">
-															<Toggle
-																className="omp-settings-row"
-																checked={compactDensity}
-																label={t("settings.gui.compactDensity")}
-																description={t("settings.gui.compactDensityDesc")}
-																onChange={value => applyDisplayPreference("compactDensity", value)}
-															/>
-															<Toggle
-																className="omp-settings-row"
-																checked={colorBlindMode}
-																label={t("settings.gui.colorBlindMode")}
-																onChange={value => applyDisplayPreference("colorBlindMode", value)}
-															/>
-														</div>
-													</div>
-												</Section>
-
-												{/* 2. Conversation & Code */}
-												<Section title={t("settings.gui.group.conversation")}>
-													<div className="space-y-3 divide-y divide-(--omp-border-muted)/70">
-														<div>
-															<SegmentedField
-																id="setting-gui-transcriptDetail"
-																label={t("settings.gui.transcriptDetail")}
-																onChange={applyTranscriptDetail}
-																options={[
-																	{
-																		value: "compact",
-																		label: t("settings.gui.transcript.compact"),
-																		description: t("settings.gui.transcript.compactDesc"),
-																	},
-																	{
-																		value: "full",
-																		label: t("settings.gui.transcript.full"),
-																		description: t("settings.gui.transcript.fullDesc"),
-																	},
-																]}
-																value={transcriptDetail}
-															/>
-														</div>
-
-														<div id="setting-gui-thinkingExpanded" className="scroll-mt-4 space-y-2 pt-3">
-															<Toggle
-																className="omp-settings-row"
-																checked={thinkingExpanded}
-																description={t("settings.gui.thinkingExpandedDesc")}
-																label={t("settings.gui.thinkingExpanded")}
-																onChange={applyThinkingExpanded}
-															/>
-															<div id="setting-gui-autoCollapseProcess" className="scroll-mt-4">
-																<Toggle
-																	className="omp-settings-row"
-																	checked={autoCollapseProcess}
-																	description={t("settings.gui.autoCollapseProcessDesc")}
-																	label={t("settings.gui.autoCollapseProcess")}
-																	onChange={applyAutoCollapseProcess}
-																/>
-															</div>
-															<div id="setting-gui-lineNumbers" className="scroll-mt-4">
-																<Toggle
-																	className="omp-settings-row"
-																	checked={codeLineNumbers}
-																	description={t("codeblock.lineNumbersDesc")}
-																	label={t("codeblock.lineNumbers")}
-																	onChange={applyCodeLineNumbers}
-																/>
-															</div>
-															<div id="setting-gui-askInline" className="scroll-mt-4">
-																<Toggle
-																	className="omp-settings-row"
-																	checked={askInline}
-																	description={t("settings.gui.askInlineDesc")}
-																	label={t("settings.gui.askInline")}
-																	onChange={applyAskInline}
-																/>
-															</div>
-															<div id="setting-gui-approvalInline" className="scroll-mt-4">
-																<Toggle
-																	className="omp-settings-row"
-																	checked={approvalInline}
-																	description={t("settings.gui.approvalInlineDesc")}
-																	label={t("settings.gui.approvalInline")}
-																	onChange={applyApprovalInline}
-																/>
-															</div>
-														</div>
-
-														<div id="setting-gui-display" className="scroll-mt-4 pt-3">
-															<div className="mb-1 text-omp-sm font-medium text-(--omp-text)">
-																{t("settings.display.title")}
-															</div>
-															<p className="mb-3 text-omp-xs text-(--omp-muted)">
-																{t("settings.display.scope")}
-															</p>
-															<div className="space-y-3">
-																{GUI_DISPLAY_BOOL_FIELDS.map(field => (
-																	<DisplayPreferenceRow key={field} field={field} />
-																))}
-															</div>
-														</div>
-													</div>
-												</Section>
-
-												{/* 3. Workspace & Navigation */}
-												<Section title={t("settings.gui.group.workspace")}>
-													<div className="space-y-3 divide-y divide-(--omp-border-muted)/70">
-														<div id="setting-gui-tabStrip" className="scroll-mt-4 space-y-2">
-															<SegmentedField
-																label={t("settings.gui.tabStrip")}
-																onChange={applyTabWidth}
-																options={[
-																	{
-																		value: "compact",
-																		label: t("settings.gui.tabWidth.compact"),
-																		description: t("settings.gui.tabWidth.compactDesc"),
-																	},
-																	{
-																		value: "default",
-																		label: t("settings.gui.tabWidth.default"),
-																		description: t("settings.gui.tabWidth.defaultDesc"),
-																	},
-																	{
-																		value: "wide",
-																		label: t("settings.gui.tabWidth.wide"),
-																		description: t("settings.gui.tabWidth.wideDesc"),
-																	},
-																]}
-																value={tabWidth}
-															/>
-															<Toggle
-																className="omp-settings-row"
-																checked={tabRows === "multi"}
-																description={t("settings.gui.tabRowsDesc")}
-																label={t("settings.gui.tabRows")}
-																onChange={applyTabRows}
-															/>
-															<Toggle
-																className="omp-settings-row"
-																checked={tabProjectName}
-																description={t("settings.gui.tabProjectNameDesc")}
-																label={t("settings.gui.tabProjectName")}
-																onChange={applyTabProjectName}
-															/>
-															<div id="setting-gui-singleTabMode" className="scroll-mt-4">
-																<Toggle
-																	className="omp-settings-row"
-																	checked={singleTabMode}
-																	description={t("settings.gui.singleTabModeDesc")}
-																	label={t("settings.gui.singleTabMode")}
-																	onChange={applySingleTabMode}
-																/>
-															</div>
-														</div>
-
-														<div className="pt-2">
-															<SegmentedField
-																id="setting-gui-linkOpenMode"
-																label={t("settings.gui.linkOpenMode")}
-																onChange={applyLinkOpenMode}
-																options={[
-																	{
-																		value: "panel",
-																		label: t("settings.gui.linkOpenMode.panel"),
-																		description: t("settings.gui.linkOpenMode.panelDesc"),
-																	},
-																	{
-																		value: "external",
-																		label: t("settings.gui.linkOpenMode.external"),
-																		description: t("settings.gui.linkOpenMode.externalDesc"),
-																	},
-																]}
-																value={linkOpenMode}
-															/>
-															<SegmentedField
-																id="setting-gui-externalTextFiles"
-																label={t("settings.gui.textFileOpenMode")}
-																value={externalTextFiles ? "external" : "panel"}
-																options={[
-																	{ value: "panel", label: t("settings.gui.filePanel") },
-																	{ value: "external", label: t("links.openWithDefaultApp") },
-																]}
-																onChange={mode => {
-																	const next = mode === "external";
-																	void saveGuiPreference("externalTextFiles", next, () =>
-																		useUiStore.setState({ externalTextFiles: next }),
-																	);
-																}}
-															/>
-															<div id="setting-gui-chatImagePopup" className="scroll-mt-4">
-																<Toggle
-																	className="omp-settings-row"
-																	checked={chatImagePopup}
-																	label={t("settings.gui.chatImagePopup")}
-																	onChange={applyChatImagePopup}
-																/>
-															</div>
-														</div>
-
-														<div className="pt-2">
-															<SegmentedField
-																id="setting-gui-panelDefault"
-																label={t("settings.gui.panelDefault")}
-																onChange={applyPanelTab}
-																options={[
-																	{ value: "overview", label: t("panel.tabs.overview") },
-																	{ value: "diff", label: t("settings.gui.panel.diff") },
-																	{ value: "files", label: t("settings.gui.panel.files") },
-																]}
-																value={
-																	panelTab === "diff" || panelTab === "files" ? panelTab : "overview"
-																}
-															/>
-														</div>
-
-														<div className="space-y-2.5 pt-3">
-															<div id="setting-gui-collapseLargePastes" className="scroll-mt-4">
-																<Toggle
-																	className="omp-settings-row"
-																	checked={collapseLargePastes}
-																	description={t("settings.gui.collapseLargePastesDesc")}
-																	label={t("settings.gui.collapseLargePastes")}
-																	onChange={applyCollapseLargePastes}
-																/>
-															</div>
-															<div
-																id="setting-gui-pasteMenuThreshold"
-																className="omp-settings-row flex scroll-mt-4 items-center justify-between gap-4"
-															>
-																<span className="text-omp-md font-medium text-(--omp-text)">
-																	{t("settings.display.pasteMenuThreshold")}
-																</span>
-																<div className="w-24 shrink-0">
+															<ComposerSizeRow field="composerRows" />
+															<ComposerSizeRow field="composerFontScale" />
+															<div id="setting-gui-interfaceFont" className="scroll-mt-4 pt-3">
+																<div className="omp-settings-row grid grid-cols-[minmax(0,1fr)_minmax(8rem,40%)] items-center gap-4">
+																	<div className="min-w-0">
+																		<div className="text-omp-md font-medium text-(--omp-text)">
+																			{t("settings.gui.interfaceFont")}
+																		</div>
+																		<p className="mt-0.5 text-omp-xs text-(--omp-muted)">
+																			{t("settings.gui.fontFamilyDesc")}
+																		</p>
+																	</div>
 																	<Input
+																		aria-label={t("settings.gui.interfaceFont")}
 																		compact
-																		aria-label={t("settings.display.pasteMenuThreshold")}
-																		data-owns-escape={pasteThresholdDraft !== null || undefined}
-																		type="number"
-																		min={0}
-																		step={1}
-																		value={pasteThresholdDraft ?? String(pasteMenuThreshold)}
-																		onChange={event => setPasteThresholdDraft(event.target.value)}
+																		data-owns-escape={
+																			interfaceFontDraft !== interfaceFont || undefined
+																		}
+																		maxLength={120}
+																		onBlur={event => {
+																			if (cancelledInterfaceFontRef.current) {
+																				cancelledInterfaceFontRef.current = false;
+																				setInterfaceFontDraft(interfaceFont);
+																				return;
+																			}
+																			void saveFontFamilyPreference(
+																				"interfaceFont",
+																				event.currentTarget.value,
+																			);
+																		}}
+																		onChange={event => setInterfaceFontDraft(event.target.value)}
 																		onKeyDown={event => {
 																			if (isImeKeyEvent(event)) return;
 																			if (event.key === "Enter") event.currentTarget.blur();
 																			else if (
 																				event.key === "Escape" &&
-																				pasteThresholdDraft !== null
+																				interfaceFontDraft !== interfaceFont
 																			) {
 																				event.preventDefault();
 																				event.stopPropagation();
-																				cancelledPasteThresholdRef.current = true;
-																				setPasteThresholdDraft(null);
+																				cancelledInterfaceFontRef.current = true;
+																				setInterfaceFontDraft(interfaceFont);
 																				event.currentTarget.blur();
 																			}
 																		}}
-																		onBlur={() => {
-																			if (cancelledPasteThresholdRef.current) {
-																				cancelledPasteThresholdRef.current = false;
-																				setPasteThresholdDraft(null);
-																				return;
-																			}
-																			if (pasteThresholdDraft === null) return;
-																			const value = Number(pasteThresholdDraft);
-																			if (
-																				pasteThresholdDraft.trim() === "" ||
-																				!Number.isInteger(value) ||
-																				value < 0
-																			) {
-																				toast({
-																					variant: "error",
-																					message: t("settings.editors.errNumber"),
-																				});
-																				return;
-																			}
-																			void setDisplayPreference("pasteMenuThreshold", value).then(
-																				ok => {
-																					if (ok) setPasteThresholdDraft(null);
-																				},
-																			);
-																		}}
+																		placeholder={t("settings.gui.fontFamilyDefault")}
+																		spellCheck={false}
+																		value={interfaceFontDraft}
 																	/>
 																</div>
 															</div>
-															<div id="setting-gui-sidebarQuotas" className="scroll-mt-4">
-																<Toggle
-																	className="omp-settings-row"
-																	checked={sidebarQuotas}
-																	description={t("settings.gui.sidebarQuotasDesc")}
-																	label={t("settings.gui.sidebarQuotas")}
-																	onChange={applySidebarQuotas}
-																/>
-															</div>
-															<div id="setting-gui-sidebarSessionModel" className="scroll-mt-4">
-																<Toggle
-																	className="omp-settings-row"
-																	checked={sidebarSessionModel}
-																	description={t("settings.gui.sidebarSessionModelDesc")}
-																	label={t("settings.gui.sidebarSessionModel")}
-																	onChange={applySidebarSessionModel}
-																/>
-															</div>
-														</div>
 
-														{window.omp?.platform === "darwin" && (
-															<div className="pt-3">
-																<ConfigEditorSetting key={reloadToken} />
+															<div id="setting-gui-codeFont" className="scroll-mt-4 pt-3">
+																<div className="omp-settings-row grid grid-cols-[minmax(0,1fr)_minmax(8rem,40%)] items-center gap-4">
+																	<div className="min-w-0">
+																		<div className="text-omp-md font-medium text-(--omp-text)">
+																			{t("settings.gui.codeFont")}
+																		</div>
+																		<p className="mt-0.5 text-omp-xs text-(--omp-muted)">
+																			{t("settings.gui.fontFamilyDesc")}
+																		</p>
+																	</div>
+																	<Input
+																		aria-label={t("settings.gui.codeFont")}
+																		compact
+																		data-owns-escape={codeFontDraft !== codeFont || undefined}
+																		maxLength={120}
+																		onBlur={event => {
+																			if (cancelledCodeFontRef.current) {
+																				cancelledCodeFontRef.current = false;
+																				setCodeFontDraft(codeFont);
+																				return;
+																			}
+																			void saveFontFamilyPreference(
+																				"codeFont",
+																				event.currentTarget.value,
+																			);
+																		}}
+																		onChange={event => setCodeFontDraft(event.target.value)}
+																		onKeyDown={event => {
+																			if (isImeKeyEvent(event)) return;
+																			if (event.key === "Enter") event.currentTarget.blur();
+																			else if (
+																				event.key === "Escape" &&
+																				codeFontDraft !== codeFont
+																			) {
+																				event.preventDefault();
+																				event.stopPropagation();
+																				cancelledCodeFontRef.current = true;
+																				setCodeFontDraft(codeFont);
+																				event.currentTarget.blur();
+																			}
+																		}}
+																		placeholder={t("settings.gui.fontFamilyDefault")}
+																		spellCheck={false}
+																		value={codeFontDraft}
+																	/>
+																</div>
 															</div>
-														)}
-													</div>
-												</Section>
 
-												{/* 4. Notifications & Confirmations */}
-												<Section title={t("settings.gui.group.notifications")}>
-													<div className="space-y-2.5">
-														<div id="setting-gui-notifications" className="scroll-mt-4 space-y-2">
-															<Toggle
-																className="omp-settings-row"
-																checked={notifications}
-																description={t("settings.gui.notificationsDesc")}
-																label={t("settings.gui.notifications")}
-																onChange={applyNotifications}
-															/>
-															<Toggle
-																className="omp-settings-row"
-																checked={notificationsWhenFocused}
-																description={t("settings.gui.notificationsWhenFocusedDesc")}
-																disabled={!notifications}
-																label={t("settings.gui.notificationsWhenFocused")}
-																onChange={applyNotificationsWhenFocused}
-															/>
-															<div id="setting-gui-notificationBadges" className="scroll-mt-4">
+															<div id="setting-gui-readability" className="scroll-mt-4 space-y-2 pt-3">
 																<Toggle
 																	className="omp-settings-row"
-																	checked={notificationBadges}
-																	description={t("settings.gui.notificationBadgesDesc")}
-																	label={t("settings.gui.notificationBadges")}
-																	onChange={applyNotificationBadges}
+																	checked={compactDensity}
+																	label={t("settings.gui.compactDensity")}
+																	description={t("settings.gui.compactDensityDesc")}
+																	onChange={value => applyDisplayPreference("compactDensity", value)}
+																/>
+																<Toggle
+																	className="omp-settings-row"
+																	checked={colorBlindMode}
+																	label={t("settings.gui.colorBlindMode")}
+																	onChange={value => applyDisplayPreference("colorBlindMode", value)}
 																/>
 															</div>
 														</div>
-														<div
-															id="setting-gui-confirmSessionDelete"
-															className="scroll-mt-4 border-t border-(--omp-border-muted)/70 pt-2.5"
-														>
-															<Toggle
-																className="omp-settings-row"
-																checked={confirmSessionDelete}
-																description={t("settings.gui.confirmSessionDeleteDesc")}
-																label={t("settings.gui.confirmSessionDelete")}
-																onChange={value =>
-																	saveGuiPreference("confirmSessionDelete", value, () =>
-																		useUiStore.setState({ confirmSessionDelete: value }),
-																	)
-																}
-															/>
-														</div>
-														{window.omp?.platform !== "darwin" && (
+													</Section>
+
+													{/* 2. Conversation & Code */}
+													<Section title={t("settings.gui.group.conversation")}>
+														<div className="space-y-3 divide-y divide-(--omp-border-muted)/70">
+															<div>
+																<SegmentedField
+																	id="setting-gui-transcriptDetail"
+																	label={t("settings.gui.transcriptDetail")}
+																	onChange={applyTranscriptDetail}
+																	options={[
+																		{
+																			value: "compact",
+																			label: t("settings.gui.transcript.compact"),
+																			description: t("settings.gui.transcript.compactDesc"),
+																		},
+																		{
+																			value: "full",
+																			label: t("settings.gui.transcript.full"),
+																			description: t("settings.gui.transcript.fullDesc"),
+																		},
+																	]}
+																	value={transcriptDetail}
+																/>
+															</div>
+
 															<div
-																id="setting-gui-closeToTray"
+																id="setting-gui-thinkingExpanded"
+																className="scroll-mt-4 space-y-2 pt-3"
+															>
+																<Toggle
+																	className="omp-settings-row"
+																	checked={thinkingExpanded}
+																	description={t("settings.gui.thinkingExpandedDesc")}
+																	label={t("settings.gui.thinkingExpanded")}
+																	onChange={applyThinkingExpanded}
+																/>
+																<div id="setting-gui-autoCollapseProcess" className="scroll-mt-4">
+																	<Toggle
+																		className="omp-settings-row"
+																		checked={autoCollapseProcess}
+																		description={t("settings.gui.autoCollapseProcessDesc")}
+																		label={t("settings.gui.autoCollapseProcess")}
+																		onChange={applyAutoCollapseProcess}
+																	/>
+																</div>
+																<div id="setting-gui-lineNumbers" className="scroll-mt-4">
+																	<Toggle
+																		className="omp-settings-row"
+																		checked={codeLineNumbers}
+																		description={t("codeblock.lineNumbersDesc")}
+																		label={t("codeblock.lineNumbers")}
+																		onChange={applyCodeLineNumbers}
+																	/>
+																</div>
+																<div id="setting-gui-askInline" className="scroll-mt-4">
+																	<Toggle
+																		className="omp-settings-row"
+																		checked={askInline}
+																		description={t("settings.gui.askInlineDesc")}
+																		label={t("settings.gui.askInline")}
+																		onChange={applyAskInline}
+																	/>
+																</div>
+																<div id="setting-gui-approvalInline" className="scroll-mt-4">
+																	<Toggle
+																		className="omp-settings-row"
+																		checked={approvalInline}
+																		description={t("settings.gui.approvalInlineDesc")}
+																		label={t("settings.gui.approvalInline")}
+																		onChange={applyApprovalInline}
+																	/>
+																</div>
+															</div>
+
+															<div id="setting-gui-display" className="scroll-mt-4 pt-3">
+																<div className="mb-1 text-omp-sm font-medium text-(--omp-text)">
+																	{t("settings.display.title")}
+																</div>
+																<p className="mb-3 text-omp-xs text-(--omp-muted)">
+																	{t("settings.display.scope")}
+																</p>
+																<div className="space-y-3">
+																	{GUI_DISPLAY_BOOL_FIELDS.map(field => (
+																		<DisplayPreferenceRow key={field} field={field} />
+																	))}
+																</div>
+															</div>
+														</div>
+													</Section>
+
+													{/* 3. Workspace & Navigation */}
+													<Section title={t("settings.gui.group.workspace")}>
+														<div className="space-y-3 divide-y divide-(--omp-border-muted)/70">
+															<div id="setting-gui-tabStrip" className="scroll-mt-4 space-y-2">
+																<SegmentedField
+																	label={t("settings.gui.tabStrip")}
+																	onChange={applyTabWidth}
+																	options={[
+																		{
+																			value: "compact",
+																			label: t("settings.gui.tabWidth.compact"),
+																			description: t("settings.gui.tabWidth.compactDesc"),
+																		},
+																		{
+																			value: "default",
+																			label: t("settings.gui.tabWidth.default"),
+																			description: t("settings.gui.tabWidth.defaultDesc"),
+																		},
+																		{
+																			value: "wide",
+																			label: t("settings.gui.tabWidth.wide"),
+																			description: t("settings.gui.tabWidth.wideDesc"),
+																		},
+																	]}
+																	value={tabWidth}
+																/>
+																<Toggle
+																	className="omp-settings-row"
+																	checked={tabRows === "multi"}
+																	description={t("settings.gui.tabRowsDesc")}
+																	label={t("settings.gui.tabRows")}
+																	onChange={applyTabRows}
+																/>
+																<Toggle
+																	className="omp-settings-row"
+																	checked={tabProjectName}
+																	description={t("settings.gui.tabProjectNameDesc")}
+																	label={t("settings.gui.tabProjectName")}
+																	onChange={applyTabProjectName}
+																/>
+																<div id="setting-gui-singleTabMode" className="scroll-mt-4">
+																	<Toggle
+																		className="omp-settings-row"
+																		checked={singleTabMode}
+																		description={t("settings.gui.singleTabModeDesc")}
+																		label={t("settings.gui.singleTabMode")}
+																		onChange={applySingleTabMode}
+																	/>
+																</div>
+															</div>
+
+															<div className="pt-2">
+																<SegmentedField
+																	id="setting-gui-linkOpenMode"
+																	label={t("settings.gui.linkOpenMode")}
+																	onChange={applyLinkOpenMode}
+																	options={[
+																		{
+																			value: "panel",
+																			label: t("settings.gui.linkOpenMode.panel"),
+																			description: t("settings.gui.linkOpenMode.panelDesc"),
+																		},
+																		{
+																			value: "external",
+																			label: t("settings.gui.linkOpenMode.external"),
+																			description: t("settings.gui.linkOpenMode.externalDesc"),
+																		},
+																	]}
+																	value={linkOpenMode}
+																/>
+																<SegmentedField
+																	id="setting-gui-externalTextFiles"
+																	label={t("settings.gui.textFileOpenMode")}
+																	value={externalTextFiles ? "external" : "panel"}
+																	options={[
+																		{ value: "panel", label: t("settings.gui.filePanel") },
+																		{ value: "external", label: t("links.openWithDefaultApp") },
+																	]}
+																	onChange={mode => {
+																		const next = mode === "external";
+																		void saveGuiPreference("externalTextFiles", next, () =>
+																			useUiStore.setState({ externalTextFiles: next }),
+																		);
+																	}}
+																/>
+																<div id="setting-gui-chatImagePopup" className="scroll-mt-4">
+																	<Toggle
+																		className="omp-settings-row"
+																		checked={chatImagePopup}
+																		label={t("settings.gui.chatImagePopup")}
+																		onChange={applyChatImagePopup}
+																	/>
+																</div>
+															</div>
+
+															<div className="pt-2">
+																<SegmentedField
+																	id="setting-gui-panelDefault"
+																	label={t("settings.gui.panelDefault")}
+																	onChange={applyPanelTab}
+																	options={[
+																		{ value: "overview", label: t("panel.tabs.overview") },
+																		{ value: "diff", label: t("settings.gui.panel.diff") },
+																		{ value: "files", label: t("settings.gui.panel.files") },
+																	]}
+																	value={
+																		panelTab === "diff" || panelTab === "files"
+																			? panelTab
+																			: "overview"
+																	}
+																/>
+															</div>
+
+															<div className="space-y-2.5 pt-3">
+																<div id="setting-gui-collapseLargePastes" className="scroll-mt-4">
+																	<Toggle
+																		className="omp-settings-row"
+																		checked={collapseLargePastes}
+																		description={t("settings.gui.collapseLargePastesDesc")}
+																		label={t("settings.gui.collapseLargePastes")}
+																		onChange={applyCollapseLargePastes}
+																	/>
+																</div>
+																<div
+																	id="setting-gui-pasteMenuThreshold"
+																	className="omp-settings-row flex scroll-mt-4 items-center justify-between gap-4"
+																>
+																	<span className="text-omp-md font-medium text-(--omp-text)">
+																		{t("settings.display.pasteMenuThreshold")}
+																	</span>
+																	<div className="w-24 shrink-0">
+																		<Input
+																			compact
+																			aria-label={t("settings.display.pasteMenuThreshold")}
+																			data-owns-escape={pasteThresholdDraft !== null || undefined}
+																			type="number"
+																			min={0}
+																			step={1}
+																			value={pasteThresholdDraft ?? String(pasteMenuThreshold)}
+																			onChange={event => setPasteThresholdDraft(event.target.value)}
+																			onKeyDown={event => {
+																				if (isImeKeyEvent(event)) return;
+																				if (event.key === "Enter") event.currentTarget.blur();
+																				else if (
+																					event.key === "Escape" &&
+																					pasteThresholdDraft !== null
+																				) {
+																					event.preventDefault();
+																					event.stopPropagation();
+																					cancelledPasteThresholdRef.current = true;
+																					setPasteThresholdDraft(null);
+																					event.currentTarget.blur();
+																				}
+																			}}
+																			onBlur={() => {
+																				if (cancelledPasteThresholdRef.current) {
+																					cancelledPasteThresholdRef.current = false;
+																					setPasteThresholdDraft(null);
+																					return;
+																				}
+																				if (pasteThresholdDraft === null) return;
+																				const value = Number(pasteThresholdDraft);
+																				if (
+																					pasteThresholdDraft.trim() === "" ||
+																					!Number.isInteger(value) ||
+																					value < 0
+																				) {
+																					toast({
+																						variant: "error",
+																						message: t("settings.editors.errNumber"),
+																					});
+																					return;
+																				}
+																				void setDisplayPreference("pasteMenuThreshold", value).then(
+																					ok => {
+																						if (ok) setPasteThresholdDraft(null);
+																					},
+																				);
+																			}}
+																		/>
+																	</div>
+																</div>
+																<div id="setting-gui-sidebarQuotas" className="scroll-mt-4">
+																	<Toggle
+																		className="omp-settings-row"
+																		checked={sidebarQuotas}
+																		description={t("settings.gui.sidebarQuotasDesc")}
+																		label={t("settings.gui.sidebarQuotas")}
+																		onChange={applySidebarQuotas}
+																	/>
+																</div>
+																<div id="setting-gui-sidebarSessionModel" className="scroll-mt-4">
+																	<Toggle
+																		className="omp-settings-row"
+																		checked={sidebarSessionModel}
+																		description={t("settings.gui.sidebarSessionModelDesc")}
+																		label={t("settings.gui.sidebarSessionModel")}
+																		onChange={applySidebarSessionModel}
+																	/>
+																</div>
+															</div>
+
+															{window.omp?.platform === "darwin" && (
+																<div className="pt-3">
+																	<ConfigEditorSetting key={reloadToken} />
+																</div>
+															)}
+														</div>
+													</Section>
+
+													{/* 4. Notifications & Confirmations */}
+													<Section title={t("settings.gui.group.notifications")}>
+														<div className="space-y-2.5">
+															<div id="setting-gui-notifications" className="scroll-mt-4 space-y-2">
+																<Toggle
+																	className="omp-settings-row"
+																	checked={notifications}
+																	description={t("settings.gui.notificationsDesc")}
+																	label={t("settings.gui.notifications")}
+																	onChange={applyNotifications}
+																/>
+																<Toggle
+																	className="omp-settings-row"
+																	checked={notificationsWhenFocused}
+																	description={t("settings.gui.notificationsWhenFocusedDesc")}
+																	disabled={!notifications}
+																	label={t("settings.gui.notificationsWhenFocused")}
+																	onChange={applyNotificationsWhenFocused}
+																/>
+																<div id="setting-gui-notificationBadges" className="scroll-mt-4">
+																	<Toggle
+																		className="omp-settings-row"
+																		checked={notificationBadges}
+																		description={t("settings.gui.notificationBadgesDesc")}
+																		label={t("settings.gui.notificationBadges")}
+																		onChange={applyNotificationBadges}
+																	/>
+																</div>
+															</div>
+															<div
+																id="setting-gui-confirmSessionDelete"
 																className="scroll-mt-4 border-t border-(--omp-border-muted)/70 pt-2.5"
 															>
 																<Toggle
 																	className="omp-settings-row"
-																	checked={closeToTray}
-																	description={t("settings.gui.closeToTrayDesc")}
-																	label={t("settings.gui.closeToTray")}
+																	checked={confirmSessionDelete}
+																	description={t("settings.gui.confirmSessionDeleteDesc")}
+																	label={t("settings.gui.confirmSessionDelete")}
 																	onChange={value =>
-																		saveGuiPreference("closeToTray", value, () =>
-																			useUiStore.setState({ closeToTray: value }),
+																		saveGuiPreference("confirmSessionDelete", value, () =>
+																			useUiStore.setState({ confirmSessionDelete: value }),
 																		)
 																	}
 																/>
 															</div>
-														)}
-														{gpuStatus && (
-															<div
-																id="setting-gui-hardwareAcceleration"
-																className="scroll-mt-4 border-t border-(--omp-border-muted)/70 pt-2.5"
-															>
-																<div className="omp-settings-row flex items-start justify-between gap-4 py-1">
-																	<div className="min-w-0 flex-1 space-y-1">
-																		<div className="flex flex-wrap items-center gap-2">
-																			<span className="text-omp-sm font-medium text-(--omp-text)">
-																				{t("settings.gui.hardwareAcceleration")}
-																			</span>
-																			<span
-																				className={cx(
-																					"inline-flex items-center rounded-full border px-2 py-0.5 text-omp-xs font-medium",
-																					gpuStatus.hardwareAcceleration
-																						? "border-(--omp-success)/35 text-(--omp-success)"
-																						: "border-(--omp-warning)/45 text-(--omp-warning)",
-																				)}
-																			>
-																				{gpuStatus.hardwareAcceleration
-																					? t("settings.gui.hardwareAccelerationActive")
-																					: t("settings.gui.hardwareAccelerationFallback")}
-																			</span>
-																		</div>
-																		<p className="text-omp-xs leading-relaxed text-(--omp-muted)">
-																			{gpuStatus.hardwareAcceleration
-																				? t("settings.gui.hardwareAccelerationActiveDesc")
-																				: gpuStatus.disabledBy === "switch"
-																					? t("settings.gui.hardwareAccelerationSwitchDesc")
-																					: gpuStatus.sticky
-																						? t("settings.gui.hardwareAccelerationStickyDesc", {
-																								crashes: gpuStatus.crashes,
-																							})
-																						: t("settings.gui.hardwareAccelerationTemporaryDesc")}
-																		</p>
-																	</div>
-																	{!gpuStatus.hardwareAcceleration &&
-																		gpuStatus.disabledBy === "marker" && (
-																			<Button
-																				className="shrink-0"
-																				disabled={gpuReenabling}
-																				onClick={() => {
-																					if (gpuReenabling) return;
-																					setGpuReenabling(true);
-																					void window.omp.system
-																						.reenableGpu()
-																						.catch(cause => {
-																							toast({
-																								variant: "error",
-																								title: t("settings.saveFailed"),
-																								message: describeError(cause),
-																							});
-																						})
-																						.finally(() => setGpuReenabling(false));
-																				}}
-																				size="sm"
-																				variant="secondary"
-																			>
-																				<RotateCw
-																					className={cx(
-																						"h-3.5 w-3.5",
-																						gpuReenabling && "animate-spin",
-																					)}
-																				/>
-																				{t("settings.gui.hardwareAccelerationReenable")}
-																			</Button>
-																		)}
+															{window.omp?.platform !== "darwin" && (
+																<div
+																	id="setting-gui-closeToTray"
+																	className="scroll-mt-4 border-t border-(--omp-border-muted)/70 pt-2.5"
+																>
+																	<Toggle
+																		className="omp-settings-row"
+																		checked={closeToTray}
+																		description={t("settings.gui.closeToTrayDesc")}
+																		label={t("settings.gui.closeToTray")}
+																		onChange={value =>
+																			saveGuiPreference("closeToTray", value, () =>
+																				useUiStore.setState({ closeToTray: value }),
+																			)
+																		}
+																	/>
 																</div>
-															</div>
-														)}
-													</div>
-												</Section>
+															)}
+															{gpuStatus && (
+																<div
+																	id="setting-gui-hardwareAcceleration"
+																	className="scroll-mt-4 border-t border-(--omp-border-muted)/70 pt-2.5"
+																>
+																	<div className="omp-settings-row flex items-start justify-between gap-4 py-1">
+																		<div className="min-w-0 flex-1 space-y-1">
+																			<div className="flex flex-wrap items-center gap-2">
+																				<span className="text-omp-sm font-medium text-(--omp-text)">
+																					{t("settings.gui.hardwareAcceleration")}
+																				</span>
+																				<span
+																					className={cx(
+																						"inline-flex items-center rounded-full border px-2 py-0.5 text-omp-xs font-medium",
+																						gpuStatus.hardwareAcceleration
+																							? "border-(--omp-success)/35 text-(--omp-success)"
+																							: "border-(--omp-warning)/45 text-(--omp-warning)",
+																					)}
+																				>
+																					{gpuStatus.hardwareAcceleration
+																						? t("settings.gui.hardwareAccelerationActive")
+																						: t("settings.gui.hardwareAccelerationFallback")}
+																				</span>
+																			</div>
+																			<p className="text-omp-xs leading-relaxed text-(--omp-muted)">
+																				{gpuStatus.hardwareAcceleration
+																					? t("settings.gui.hardwareAccelerationActiveDesc")
+																					: gpuStatus.disabledBy === "switch"
+																						? t("settings.gui.hardwareAccelerationSwitchDesc")
+																						: gpuStatus.sticky
+																							? t(
+																									"settings.gui.hardwareAccelerationStickyDesc",
+																									{
+																										crashes: gpuStatus.crashes,
+																									},
+																								)
+																							: t(
+																									"settings.gui.hardwareAccelerationTemporaryDesc",
+																								)}
+																			</p>
+																		</div>
+																		{!gpuStatus.hardwareAcceleration &&
+																			gpuStatus.disabledBy === "marker" && (
+																				<Button
+																					className="shrink-0"
+																					disabled={gpuReenabling}
+																					onClick={() => {
+																						if (gpuReenabling) return;
+																						setGpuReenabling(true);
+																						void window.omp.system
+																							.reenableGpu()
+																							.catch(cause => {
+																								toast({
+																									variant: "error",
+																									title: t("settings.saveFailed"),
+																									message: describeError(cause),
+																								});
+																							})
+																							.finally(() => setGpuReenabling(false));
+																					}}
+																					size="sm"
+																					variant="secondary"
+																				>
+																					<RotateCw
+																						className={cx(
+																							"h-3.5 w-3.5",
+																							gpuReenabling && "animate-spin",
+																						)}
+																					/>
+																					{t("settings.gui.hardwareAccelerationReenable")}
+																				</Button>
+																			)}
+																	</div>
+																</div>
+															)}
+														</div>
+													</Section>
 
-												{/* 5. Settings Backup & Transfer (#104) */}
-												<Section title={t("settings.gui.group.transfer")}>
-													<SettingsTransferSection
-														onImported={(appliedGuiPrefs, restartRequired) => {
-															if (typeof appliedGuiPrefs.proxyUrl === "string") {
-																setSavedProxy(appliedGuiPrefs.proxyUrl);
-																setProxyDraft(null);
-															}
-															if (typeof appliedGuiPrefs.proxyDirect === "boolean") {
-																setProxyDirect(appliedGuiPrefs.proxyDirect);
-															}
-															if (typeof appliedGuiPrefs.codeLineNumbers === "boolean") {
-																setCodeLineNumbers(appliedGuiPrefs.codeLineNumbers);
-															}
-															const runtime = focusedSessionRuntime();
-															if (restartRequired && runtime?.tabId) {
-																notePendingRestart(runtime.tabId, {
-																	path: "settingsTransfer",
-																	label: t("settings.transfer.title"),
+													{/* 5. Settings Backup & Transfer (#104) */}
+													<Section title={t("settings.gui.group.transfer")}>
+														<SettingsTransferSection
+															onImported={(appliedGuiPrefs, restartRequired) => {
+																if (typeof appliedGuiPrefs.proxyUrl === "string") {
+																	setSavedProxy(appliedGuiPrefs.proxyUrl);
+																	setProxyDraft(null);
+																}
+																if (typeof appliedGuiPrefs.proxyDirect === "boolean") {
+																	setProxyDirect(appliedGuiPrefs.proxyDirect);
+																}
+																if (typeof appliedGuiPrefs.codeLineNumbers === "boolean") {
+																	setCodeLineNumbers(appliedGuiPrefs.codeLineNumbers);
+																}
+																const runtime = focusedSessionRuntime();
+																if (restartRequired && runtime?.tabId) {
+																	notePendingRestart(runtime.tabId, {
+																		path: "settingsTransfer",
+																		label: t("settings.transfer.title"),
+																	});
+																}
+																setReloadToken(token => token + 1);
+															}}
+															onRestartAgent={async () => {
+																const runtime = focusedSessionRuntime();
+																const sessionFile = useSessionStore.getState().sessionFile;
+																await window.omp.sidecar.restart({
+																	tabId: runtime?.tabId,
+																	sessionPath: sessionFile ?? undefined,
 																});
-															}
-															setReloadToken(token => token + 1);
-														}}
-														onRestartAgent={async () => {
-															const runtime = focusedSessionRuntime();
-															const sessionFile = useSessionStore.getState().sessionFile;
-															await window.omp.sidecar.restart({
-																tabId: runtime?.tabId,
-																sessionPath: sessionFile ?? undefined,
-															});
-														}}
-														rpc={tabRpc}
-														schema={schema}
-													/>
-												</Section>
-											</>
-										)}
-										{tab === ADVANCED_TAB_ID && (
-											<>
-												<Section id="setting-gui-proxy" title={t("settings.gui.proxy")}>
-													<Toggle
-														className="omp-settings-row"
-														checked={proxyDirect}
-														description={t("settings.gui.proxyDirectDesc")}
-														disabled={proxySaving}
-														label={t("settings.gui.proxyDirect")}
-														onChange={applyProxyDirect}
-													/>
-													<Input
-														compact
-														data-owns-escape={proxyDraft !== null || undefined}
-														disabled={proxySaving || proxyDirect}
-														onBlur={() => void commitProxy()}
-														onChange={event => setProxyDraft(event.target.value)}
-														onKeyDown={event => {
-															if (isImeKeyEvent(event)) return;
-															if (event.key === "Enter") event.currentTarget.blur();
-															else if (event.key === "Escape" && proxyDraft !== null) {
-																event.preventDefault();
-																event.stopPropagation();
-																cancelledProxyRef.current = true;
-																setProxyDraft(null);
-																event.currentTarget.blur();
-															}
-														}}
-														placeholder="http://127.0.0.1:7890"
-														spellCheck={false}
-														value={proxyDraft ?? savedProxy}
-													/>
-													{isUnsupportedProxyUrl(proxyDraft ?? savedProxy) ? (
-														<p className="mt-1.5 text-omp-sm text-(--omp-error)" role="alert">
-															{t("settings.gui.proxyUnsupported")}
-														</p>
-													) : (
-														<p className="mt-1.5 text-omp-sm text-(--omp-muted)">
-															{t("settings.gui.proxyDesc")}
-														</p>
-													)}
-												</Section>
-												<Section id="setting-gui-launch" title={t("settings.launch.title")}>
-													<fieldset className="space-y-3" disabled={launchSaving || launchRestarting}>
-														<div>
-															<span className="mb-1 block text-omp-md font-medium text-(--omp-text)">
-																{t("settings.launch.systemPrompt")}
-															</span>
-															<TextArea
-																compact
-																mono
-																onBlur={() => commitLaunchField("systemPrompt")}
-																onChange={event =>
-																	setLaunchDrafts(prev => ({
-																		...prev,
-																		systemPrompt: event.target.value,
-																	}))
+															}}
+															rpc={tabRpc}
+															schema={schema}
+														/>
+													</Section>
+												</>
+											)}
+											{tab === ADVANCED_TAB_ID && (
+												<>
+													<Section id="setting-gui-proxy" title={t("settings.gui.proxy")}>
+														<Toggle
+															className="omp-settings-row"
+															checked={proxyDirect}
+															description={t("settings.gui.proxyDirectDesc")}
+															disabled={proxySaving}
+															label={t("settings.gui.proxyDirect")}
+															onChange={applyProxyDirect}
+														/>
+														<Input
+															compact
+															data-owns-escape={proxyDraft !== null || undefined}
+															disabled={proxySaving || proxyDirect}
+															onBlur={() => void commitProxy()}
+															onChange={event => setProxyDraft(event.target.value)}
+															onKeyDown={event => {
+																if (isImeKeyEvent(event)) return;
+																if (event.key === "Enter") event.currentTarget.blur();
+																else if (event.key === "Escape" && proxyDraft !== null) {
+																	event.preventDefault();
+																	event.stopPropagation();
+																	cancelledProxyRef.current = true;
+																	setProxyDraft(null);
+																	event.currentTarget.blur();
 																}
-																placeholder={t("settings.launch.systemPromptPlaceholder")}
-																rows={4}
-																spellCheck={false}
-																value={launchDrafts.systemPrompt ?? launchProfile.systemPrompt ?? ""}
+															}}
+															placeholder="http://127.0.0.1:7890"
+															spellCheck={false}
+															value={proxyDraft ?? savedProxy}
+														/>
+														{isUnsupportedProxyUrl(proxyDraft ?? savedProxy) ? (
+															<p className="mt-1.5 text-omp-sm text-(--omp-error)" role="alert">
+																{t("settings.gui.proxyUnsupported")}
+															</p>
+														) : (
+															<p className="mt-1.5 text-omp-sm text-(--omp-muted)">
+																{t("settings.gui.proxyDesc")}
+															</p>
+														)}
+													</Section>
+													<Section id="setting-gui-launch" title={t("settings.launch.title")}>
+														<fieldset className="space-y-3" disabled={launchSaving || launchRestarting}>
+															<div>
+																<span className="mb-1 block text-omp-md font-medium text-(--omp-text)">
+																	{t("settings.launch.systemPrompt")}
+																</span>
+																<TextArea
+																	compact
+																	mono
+																	onBlur={() => commitLaunchField("systemPrompt")}
+																	onChange={event =>
+																		setLaunchDrafts(prev => ({
+																			...prev,
+																			systemPrompt: event.target.value,
+																		}))
+																	}
+																	placeholder={t("settings.launch.systemPromptPlaceholder")}
+																	rows={4}
+																	spellCheck={false}
+																	value={launchDrafts.systemPrompt ?? launchProfile.systemPrompt ?? ""}
+																/>
+															</div>
+															<div>
+																<span className="mb-1 block text-omp-md font-medium text-(--omp-text)">
+																	{t("settings.launch.appendSystemPrompt")}
+																</span>
+																<TextArea
+																	compact
+																	mono
+																	onBlur={() => commitLaunchField("appendSystemPrompt")}
+																	onChange={event =>
+																		setLaunchDrafts(prev => ({
+																			...prev,
+																			appendSystemPrompt: event.target.value,
+																		}))
+																	}
+																	placeholder={t("settings.launch.appendSystemPromptPlaceholder")}
+																	rows={4}
+																	spellCheck={false}
+																	value={
+																		launchDrafts.appendSystemPrompt ??
+																		launchProfile.appendSystemPrompt ??
+																		""
+																	}
+																/>
+															</div>
+															<div>
+																<span className="mb-1 block text-omp-md font-medium text-(--omp-text)">
+																	{t("settings.launch.addDirs")}
+																</span>
+																<ArrayChipEditor
+																	onCommit={dirs => updateLaunchProfile({ addDirs: dirs })}
+																	placeholder={t("settings.launch.addDirsPlaceholder")}
+																	splitCommas={false}
+																	values={launchProfile.addDirs ?? []}
+																/>
+																<div className="mt-1.5">
+																	<Button
+																		onClick={() => void pickLaunchAddDirs()}
+																		size="sm"
+																		type="button"
+																		variant="secondary"
+																	>
+																		{t("settings.launch.addDirPick")}
+																	</Button>
+																</div>
+																<p className="mt-1.5 text-omp-sm text-(--omp-muted)">
+																	{t("settings.launch.addDirsDesc")}
+																</p>
+															</div>
+															<div>
+																<span className="mb-1 block text-omp-md font-medium text-(--omp-text)">
+																	{t("settings.launch.tools")}
+																</span>
+																<ArrayChipEditor
+																	onCommit={tools => updateLaunchProfile({ tools })}
+																	values={launchProfile.tools ?? []}
+																/>
+																<p className="mt-1.5 text-omp-sm text-(--omp-muted)">
+																	{t("settings.launch.toolsDesc")}
+																</p>
+															</div>
+															<Toggle
+																className="omp-settings-row"
+																checked={launchProfile.noRules === true}
+																description={t("settings.launch.noRulesDesc")}
+																label={t("settings.launch.noRules")}
+																onChange={value => updateLaunchProfile({ noRules: value })}
 															/>
-														</div>
-														<div>
-															<span className="mb-1 block text-omp-md font-medium text-(--omp-text)">
-																{t("settings.launch.appendSystemPrompt")}
-															</span>
-															<TextArea
-																compact
-																mono
-																onBlur={() => commitLaunchField("appendSystemPrompt")}
-																onChange={event =>
-																	setLaunchDrafts(prev => ({
-																		...prev,
-																		appendSystemPrompt: event.target.value,
-																	}))
-																}
-																placeholder={t("settings.launch.appendSystemPromptPlaceholder")}
-																rows={4}
-																spellCheck={false}
-																value={
-																	launchDrafts.appendSystemPrompt ??
-																	launchProfile.appendSystemPrompt ??
-																	""
-																}
+															<Toggle
+																className="omp-settings-row"
+																checked={launchProfile.noLsp === true}
+																description={t("settings.launch.noLspDesc")}
+																label={t("settings.launch.noLsp")}
+																onChange={value => updateLaunchProfile({ noLsp: value })}
 															/>
-														</div>
-														<div>
-															<span className="mb-1 block text-omp-md font-medium text-(--omp-text)">
-																{t("settings.launch.addDirs")}
-															</span>
-															<ArrayChipEditor
-																onCommit={dirs => updateLaunchProfile({ addDirs: dirs })}
-																placeholder={t("settings.launch.addDirsPlaceholder")}
-																splitCommas={false}
-																values={launchProfile.addDirs ?? []}
+															<Toggle
+																className="omp-settings-row"
+																checked={launchProfile.planYolo === true}
+																description={t("settings.launch.planYoloDesc")}
+																label={t("settings.launch.planYolo")}
+																onChange={value => updateLaunchProfile({ planYolo: value })}
 															/>
-															<div className="mt-1.5">
+															<div>
+																<span className="mb-1 block text-omp-md font-medium text-(--omp-text)">
+																	{t("settings.launch.profile")}
+																</span>
+																<Input
+																	compact
+																	onBlur={() => commitLaunchField("profile")}
+																	onChange={event =>
+																		setLaunchDrafts(prev => ({
+																			...prev,
+																			profile: event.target.value,
+																		}))
+																	}
+																	onKeyDown={event => {
+																		if (isImeKeyEvent(event)) return;
+																		if (event.key === "Enter") event.currentTarget.blur();
+																	}}
+																	placeholder={t("settings.launch.profilePlaceholder")}
+																	spellCheck={false}
+																	value={launchDrafts.profile ?? launchProfile.profile ?? ""}
+																/>
+															</div>
+															<div>
+																<span className="mb-1 block text-omp-md font-medium text-(--omp-text)">
+																	{t("settings.launch.sessionDir")}
+																</span>
+																<Input
+																	compact
+																	onBlur={() => commitLaunchField("sessionDir")}
+																	onChange={event =>
+																		setLaunchDrafts(prev => ({
+																			...prev,
+																			sessionDir: event.target.value,
+																		}))
+																	}
+																	onKeyDown={event => {
+																		if (isImeKeyEvent(event)) return;
+																		if (event.key === "Enter") event.currentTarget.blur();
+																	}}
+																	placeholder={t("settings.launch.sessionDirPlaceholder")}
+																	spellCheck={false}
+																	value={launchDrafts.sessionDir ?? launchProfile.sessionDir ?? ""}
+																/>
+															</div>
+															<div>
+																<span className="mb-1 block text-omp-md font-medium text-(--omp-text)">
+																	{t("settings.launch.config")}
+																</span>
+																<Input
+																	compact
+																	onBlur={() => commitLaunchField("config")}
+																	onChange={event =>
+																		setLaunchDrafts(prev => ({ ...prev, config: event.target.value }))
+																	}
+																	onKeyDown={event => {
+																		if (isImeKeyEvent(event)) return;
+																		if (event.key === "Enter") event.currentTarget.blur();
+																	}}
+																	placeholder={t("settings.launch.configPlaceholder")}
+																	spellCheck={false}
+																	value={launchDrafts.config ?? launchProfile.config ?? ""}
+																/>
+															</div>
+															<div>
+																<span className="mb-1 block text-omp-md font-medium text-(--omp-text)">
+																	{t("settings.launch.preview")}
+																</span>
+																<CodeBlock
+																	code={launchPreview}
+																	language="bash"
+																	showCopy={false}
+																	showLineNumbers={false}
+																/>
+															</div>
+															<div className="flex items-center gap-3 rounded-md border border-[var(--omp-warning)]/40 px-3 py-2">
+																<span className="min-w-0 flex-1 text-omp-sm text-[var(--omp-warning)]">
+																	{t("settings.launch.restartNote")}
+																</span>
 																<Button
-																	onClick={() => void pickLaunchAddDirs()}
+																	disabled={
+																		sidecarBusy ||
+																		launchRestarting ||
+																		launchSaving ||
+																		Object.keys(launchDrafts).length > 0
+																	}
+																	onClick={restartForLaunchProfile}
 																	size="sm"
 																	type="button"
 																	variant="secondary"
 																>
-																	{t("settings.launch.addDirPick")}
+																	{launchRestarting
+																		? t("settings.launch.restarting")
+																		: t("settings.launch.restartNow")}
 																</Button>
 															</div>
-															<p className="mt-1.5 text-omp-sm text-(--omp-muted)">
-																{t("settings.launch.addDirsDesc")}
-															</p>
-														</div>
-														<div>
-															<span className="mb-1 block text-omp-md font-medium text-(--omp-text)">
-																{t("settings.launch.tools")}
-															</span>
-															<ArrayChipEditor
-																onCommit={tools => updateLaunchProfile({ tools })}
-																values={launchProfile.tools ?? []}
-															/>
-															<p className="mt-1.5 text-omp-sm text-(--omp-muted)">
-																{t("settings.launch.toolsDesc")}
-															</p>
-														</div>
-														<Toggle
-															className="omp-settings-row"
-															checked={launchProfile.noRules === true}
-															description={t("settings.launch.noRulesDesc")}
-															label={t("settings.launch.noRules")}
-															onChange={value => updateLaunchProfile({ noRules: value })}
-														/>
-														<Toggle
-															className="omp-settings-row"
-															checked={launchProfile.noLsp === true}
-															description={t("settings.launch.noLspDesc")}
-															label={t("settings.launch.noLsp")}
-															onChange={value => updateLaunchProfile({ noLsp: value })}
-														/>
-														<Toggle
-															className="omp-settings-row"
-															checked={launchProfile.planYolo === true}
-															description={t("settings.launch.planYoloDesc")}
-															label={t("settings.launch.planYolo")}
-															onChange={value => updateLaunchProfile({ planYolo: value })}
-														/>
-														<div>
-															<span className="mb-1 block text-omp-md font-medium text-(--omp-text)">
-																{t("settings.launch.profile")}
-															</span>
-															<Input
-																compact
-																onBlur={() => commitLaunchField("profile")}
-																onChange={event =>
-																	setLaunchDrafts(prev => ({ ...prev, profile: event.target.value }))
-																}
-																onKeyDown={event => {
-																	if (isImeKeyEvent(event)) return;
-																	if (event.key === "Enter") event.currentTarget.blur();
-																}}
-																placeholder={t("settings.launch.profilePlaceholder")}
-																spellCheck={false}
-																value={launchDrafts.profile ?? launchProfile.profile ?? ""}
-															/>
-														</div>
-														<div>
-															<span className="mb-1 block text-omp-md font-medium text-(--omp-text)">
-																{t("settings.launch.sessionDir")}
-															</span>
-															<Input
-																compact
-																onBlur={() => commitLaunchField("sessionDir")}
-																onChange={event =>
-																	setLaunchDrafts(prev => ({
-																		...prev,
-																		sessionDir: event.target.value,
-																	}))
-																}
-																onKeyDown={event => {
-																	if (isImeKeyEvent(event)) return;
-																	if (event.key === "Enter") event.currentTarget.blur();
-																}}
-																placeholder={t("settings.launch.sessionDirPlaceholder")}
-																spellCheck={false}
-																value={launchDrafts.sessionDir ?? launchProfile.sessionDir ?? ""}
-															/>
-														</div>
-														<div>
-															<span className="mb-1 block text-omp-md font-medium text-(--omp-text)">
-																{t("settings.launch.config")}
-															</span>
-															<Input
-																compact
-																onBlur={() => commitLaunchField("config")}
-																onChange={event =>
-																	setLaunchDrafts(prev => ({ ...prev, config: event.target.value }))
-																}
-																onKeyDown={event => {
-																	if (isImeKeyEvent(event)) return;
-																	if (event.key === "Enter") event.currentTarget.blur();
-																}}
-																placeholder={t("settings.launch.configPlaceholder")}
-																spellCheck={false}
-																value={launchDrafts.config ?? launchProfile.config ?? ""}
-															/>
-														</div>
-														<div>
-															<span className="mb-1 block text-omp-md font-medium text-(--omp-text)">
-																{t("settings.launch.preview")}
-															</span>
-															<CodeBlock
-																code={launchPreview}
-																language="bash"
-																showCopy={false}
-																showLineNumbers={false}
-															/>
-														</div>
-														<div className="flex items-center gap-3 rounded-md border border-[var(--omp-warning)]/40 px-3 py-2">
-															<span className="min-w-0 flex-1 text-omp-sm text-[var(--omp-warning)]">
-																{t("settings.launch.restartNote")}
-															</span>
-															<Button
-																disabled={
-																	sidecarBusy ||
-																	launchRestarting ||
-																	launchSaving ||
-																	Object.keys(launchDrafts).length > 0
-																}
-																onClick={restartForLaunchProfile}
-																size="sm"
-																type="button"
-																variant="secondary"
-															>
-																{launchRestarting
-																	? t("settings.launch.restarting")
-																	: t("settings.launch.restartNow")}
-															</Button>
-														</div>
-														{sidecarBusy && (
-															<p className="text-omp-sm text-(--omp-muted)">
-																{t("settings.launch.busyHint")}
-															</p>
-														)}
-													</fieldset>
-												</Section>
-											</>
-										)}
+															{sidecarBusy && (
+																<p className="text-omp-sm text-(--omp-muted)">
+																	{t("settings.launch.busyHint")}
+																</p>
+															)}
+														</fieldset>
+													</Section>
+												</>
+											)}
 
-										{tab === PROVIDERS_TAB_ID && <ProvidersCatalogBody active={open} embedded />}
+											{tab === PROVIDERS_TAB_ID && <ProvidersCatalogBody active={open} embedded />}
 
-										{showsSchemaSettings && sidecarReady && loadState === "loading" && (
-											<div className="flex items-center justify-center gap-2 py-10">
-												<Spinner size="sm" />
-												<span className="text-omp-xs text-(--omp-muted)">
-													{t("settings.schemaLoading")}
-												</span>
-											</div>
-										)}
-										{showsSchemaSettings && sidecarReady && loadState === "error" && (
-											<div className="flex flex-col items-center gap-3 py-10">
-												<span className="text-omp-xs text-(--omp-error)">
-													{loadError ?? t("settings.schemaLoadFailed")}
-												</span>
-												<span className="text-omp-xs text-(--omp-dim)">
-													{t("settings.schemaUnavailable")}
-												</span>
-												<Button
-													onClick={() => {
-														setAttempt(current => current + 1);
-														setReloadToken(token => token + 1);
-													}}
-													size="sm"
-													type="button"
-													variant="secondary"
-												>
-													{t("common.retry")}
-												</Button>
-											</div>
-										)}
-										{tab === "model" && !(loadState === "ready" && sidecarReady && schema) && (
-											<DefaultModelSetting />
-										)}
-										{loadState === "ready" &&
-											sidecarReady &&
-											schema &&
-											schemaTabs?.map(schemaTab => {
-												if (schemaTab.id === PROVIDERS_TAB_ID) {
-													const hasVisibleProtocolEntries = schema.entries.some(
-														entry =>
-															entry.tab === schemaTab.id &&
-															isSettingVisibleInGui(entry, values, "global"),
-													);
-													if (!hasVisibleProtocolEntries) return null;
-													return (
-														<details
-															key={schemaTab.id}
-															className="mt-6 rounded-xl border border-(--omp-border-muted) px-4 py-3"
-														>
-															<summary className="cursor-pointer select-none text-omp-md font-semibold text-(--omp-text)">
-																{t("settings.providers.advancedProtocol")}
-															</summary>
-															<div className="mt-4">
-																<SchemaTabContent
-																	entries={schema.entries}
-																	groups={schemaTab.groups ?? []}
-																	onCommitted={handleCommitted}
-																	scope="global"
-																	tabId={schemaTab.id}
-																	values={values}
-																/>
-															</div>
-														</details>
-													);
-												}
-												return (
-													<Fragment key={schemaTab.id}>
-														{general && (
-															<h2 className="mt-7 mb-3 text-omp-xl font-semibold">
-																{tabTitle(schemaTab)}
-															</h2>
-														)}
-														{schemaTab.id === "model" && <DefaultModelSetting />}
-														<SchemaTabContent
-															entries={schema.entries}
-															groups={schemaTab.groups ?? []}
-															onCommitted={handleCommitted}
-															scope="global"
-															tabId={schemaTab.id}
-															values={values}
-														/>
-													</Fragment>
-												);
-											})}
-										{loadState === "ready" && sidecarReady && schema && tab === ADVANCED_TAB_ID && (
-											<AdvancedTab
-												entries={schema.entries}
-												onCommitted={handleCommitted}
-												scope="global"
-												values={values}
-											/>
-										)}
-									</>
-								) : searchGroups.size === 0 && guiSearchResults.length === 0 ? (
-									<div className="py-10 text-center text-omp-xs text-(--omp-dim)">
-										{t("settings.noMatches")}
-									</div>
-								) : (
-									<>
-										{guiSearchResults.map(item => (
-											<button
-												key={item.id}
-												type="button"
-												className="mb-2 block w-full rounded-lg border border-(--omp-border-muted) p-3 text-left hover:bg-(--omp-selected-bg)"
-												onClick={() =>
-													locateSetting(
-														"tabId" in item ? item.tabId : GUI_TAB_ID,
-														`setting-gui-${item.id === "followAgentTheme" ? "theme" : item.id}`,
-													)
-												}
-											>
-												<span className="text-omp-md">{t(item.labelKey)}</span>
-												<span className="mt-1 block text-omp-xs text-(--omp-dim)">
-													{t("tabId" in item ? `settings.tabs.${item.tabId}` : "settings.tabs.gui")} ·{" "}
-													{item.id}
-												</span>
-											</button>
-										))}
-										{[...searchGroups.entries()].map(([tabId, entries]) => (
-											<Section key={tabId} title={tabTitle({ id: tabId, label: tabId })}>
-												{entries.map(entry => (
-													<button
-														key={entry.path}
+											{showsSchemaSettings && sidecarReady && loadState === "loading" && (
+												<div className="flex items-center justify-center gap-2 py-10">
+													<Spinner size="sm" />
+													<span className="text-omp-xs text-(--omp-muted)">
+														{t("settings.schemaLoading")}
+													</span>
+												</div>
+											)}
+											{showsSchemaSettings && sidecarReady && loadState === "error" && (
+												<div className="flex flex-col items-center gap-3 py-10">
+													<span className="text-omp-xs text-(--omp-error)">
+														{loadError ?? t("settings.schemaLoadFailed")}
+													</span>
+													<span className="text-omp-xs text-(--omp-dim)">
+														{t("settings.schemaUnavailable")}
+													</span>
+													<Button
+														onClick={() => {
+															setAttempt(current => current + 1);
+															setReloadToken(token => token + 1);
+														}}
+														size="sm"
 														type="button"
-														className="mb-2 block w-full rounded-lg border border-(--omp-border-muted) p-3 text-left hover:bg-(--omp-selected-bg)"
-														onClick={() => locateSetting(tabId, `setting-${entry.path}`)}
+														variant="secondary"
 													>
-														<span className="text-omp-md">
-															{settingTranslation(lang, entry.path)?.label ?? entry.label ?? entry.path}
-														</span>
-														<span className="mt-1 block text-omp-xs text-(--omp-dim)">{entry.path}</span>
-													</button>
-												))}
-											</Section>
-										))}
-									</>
-								)}
-								{!managementTab && (
-									<div className="mt-8 border-t border-(--omp-border-muted) pt-4">
-										<span className="text-omp-sm text-(--omp-dim)">{t("settings.applyImmediately")}</span>
-									</div>
-								)}
+														{t("common.retry")}
+													</Button>
+												</div>
+											)}
+											{tab === "model" && !(loadState === "ready" && sidecarReady && schema) && (
+												<DefaultModelSetting />
+											)}
+											{loadState === "ready" &&
+												sidecarReady &&
+												schema &&
+												schemaTabs?.map(schemaTab => {
+													if (schemaTab.id === PROVIDERS_TAB_ID) {
+														const hasVisibleProtocolEntries = schema.entries.some(
+															entry =>
+																entry.tab === schemaTab.id &&
+																isSettingVisibleInGui(entry, values, "global"),
+														);
+														if (!hasVisibleProtocolEntries) return null;
+														return (
+															<details
+																key={schemaTab.id}
+																className="mt-6 rounded-xl border border-(--omp-border-muted) px-4 py-3"
+															>
+																<summary className="cursor-pointer select-none text-omp-md font-semibold text-(--omp-text)">
+																	{t("settings.providers.advancedProtocol")}
+																</summary>
+																<div className="mt-4">
+																	<SchemaTabContent
+																		entries={schema.entries}
+																		groups={schemaTab.groups ?? []}
+																		onCommitted={handleCommitted}
+																		scope="global"
+																		tabId={schemaTab.id}
+																		values={values}
+																	/>
+																</div>
+															</details>
+														);
+													}
+													return (
+														<Fragment key={schemaTab.id}>
+															{general && (
+																<h2 className="mt-7 mb-3 text-omp-xl font-semibold">
+																	{tabTitle(schemaTab)}
+																</h2>
+															)}
+															{schemaTab.id === "model" && <DefaultModelSetting />}
+															<SchemaTabContent
+																entries={schema.entries}
+																groups={schemaTab.groups ?? []}
+																onCommitted={handleCommitted}
+																scope="global"
+																tabId={schemaTab.id}
+																values={values}
+															/>
+														</Fragment>
+													);
+												})}
+											{loadState === "ready" && sidecarReady && schema && tab === ADVANCED_TAB_ID && (
+												<AdvancedTab
+													entries={schema.entries}
+													onCommitted={handleCommitted}
+													scope="global"
+													values={values}
+												/>
+											)}
+										</>
+									) : searchGroups.size === 0 && guiSearchResults.length === 0 ? (
+										<div className="py-10 text-center text-omp-xs text-(--omp-dim)">
+											{t("settings.noMatches")}
+										</div>
+									) : (
+										<>
+											{guiSearchResults.map(item => (
+												<button
+													key={item.id}
+													type="button"
+													className="mb-2 block w-full rounded-lg border border-(--omp-border-muted) p-3 text-left hover:bg-(--omp-selected-bg)"
+													onClick={() =>
+														locateSetting(
+															"tabId" in item ? item.tabId : GUI_TAB_ID,
+															`setting-gui-${item.id === "followAgentTheme" ? "theme" : item.id}`,
+														)
+													}
+												>
+													<span className="text-omp-md">{t(item.labelKey)}</span>
+													<span className="mt-1 block text-omp-xs text-(--omp-dim)">
+														{t("tabId" in item ? `settings.tabs.${item.tabId}` : "settings.tabs.gui")} ·{" "}
+														{item.id}
+													</span>
+												</button>
+											))}
+											{[...searchGroups.entries()].map(([tabId, entries]) => (
+												<Section key={tabId} title={tabTitle({ id: tabId, label: tabId })}>
+													{entries.map(entry => (
+														<button
+															key={entry.path}
+															type="button"
+															className="mb-2 block w-full rounded-lg border border-(--omp-border-muted) p-3 text-left hover:bg-(--omp-selected-bg)"
+															onClick={() => locateSetting(tabId, `setting-${entry.path}`)}
+														>
+															<span className="text-omp-md">
+																{settingTranslation(lang, entry.path)?.label ??
+																	entry.label ??
+																	entry.path}
+															</span>
+															<span className="mt-1 block text-omp-xs text-(--omp-dim)">
+																{entry.path}
+															</span>
+														</button>
+													))}
+												</Section>
+											))}
+										</>
+									)}
+									{!managementTab && (
+										<div className="mt-8 border-t border-(--omp-border-muted) pt-4">
+											<span className="text-omp-sm text-(--omp-dim)">{t("settings.applyImmediately")}</span>
+										</div>
+									)}
+								</div>
 							</div>
 						</div>
-					</div>
-				</main>
+					</main>
+				</div>
+				<ConfirmDialog
+					cancelLabel={t("common.cancel")}
+					confirmLabel={t("settings.unsavedDraftsDiscard")}
+					message={t("settings.unsavedDraftsBody")}
+					onCancel={() => setPendingNavAction(null)}
+					onConfirm={() => {
+						const action = pendingNavAction;
+						dirtyPathsRef.current.clear();
+						setPendingNavAction(null);
+						action?.();
+					}}
+					open={pendingNavAction !== null}
+					title={t("settings.unsavedDraftsTitle")}
+				/>
 			</div>
-		</div>,
+		</SettingsDirtyContext.Provider>,
 		document.body,
 	);
 }

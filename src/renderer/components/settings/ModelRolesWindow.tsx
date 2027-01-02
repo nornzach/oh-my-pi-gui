@@ -98,7 +98,7 @@ function RoleRow({
 	return (
 		<div className="omp-list-row flex items-center gap-3 rounded-lg border border-[var(--omp-border-muted)] px-3 py-2.5">
 			<div className="flex min-w-0 flex-1 flex-col gap-0.5">
-				<div className="flex items-center gap-2">
+				<div className="flex flex-wrap items-center gap-2">
 					<Tag size={12} style={{ color }} />
 					<span className="text-omp-lg font-semibold text-[var(--omp-text)]">{role.name}</span>
 					{role.tag && (
@@ -107,6 +107,14 @@ function RoleRow({
 							style={{ backgroundColor: `${color}20`, color }}
 						>
 							{role.tag}
+						</span>
+					)}
+					{savedOnly && (
+						<span
+							data-role-unavailable=""
+							className="rounded border border-(--omp-warning)/40 bg-(--omp-warning-dim) px-1.5 py-px text-omp-xxs font-medium text-(--omp-warning)"
+						>
+							{t("modelRoles.unavailableBadge")}
 						</span>
 					)}
 				</div>
@@ -148,7 +156,7 @@ function RoleRow({
 					value={selectedKey ?? ""}
 				/>
 			</div>
-			{currentCandidate && levelOptions.length > 0 && (
+			{selectedKey && (levelOptions.length > 0 || savedLevel !== "inherit") && (
 				<select
 					aria-label={t("modelRoles.thinking", { role: role.name })}
 					className="h-7 shrink-0 rounded-md border border-[var(--omp-border-muted)] bg-[var(--omp-input-bg)] px-1.5 text-omp-sm text-[var(--omp-text)] focus:border-[var(--omp-border-accent)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
@@ -156,15 +164,18 @@ function RoleRow({
 					onChange={event =>
 						onChange({
 							role: role.id,
-							modelId: candidateKey(currentCandidate),
+							modelId: currentCandidate ? candidateKey(currentCandidate) : selectedKey,
 							thinkingLevel: event.target.value as ThinkingSelector,
 						})
 					}
 					title={!sidecarReady ? t("modelRoles.notConnected") : t("modelRoles.thinking", { role: role.name })}
 					value={savedLevel}
 				>
+					{!levelOptions.includes("inherit") && (
+						<option value="inherit">{t("modelRoles.thinking.inherit")}</option>
+					)}
 					{/* A hand-written level the model does not list still shows as saved. */}
-					{!levelOptions.includes(savedLevel) && (
+					{savedLevel !== "inherit" && !levelOptions.includes(savedLevel) && (
 						<option value={savedLevel}>
 							{t("modelRoles.thinking.saved", { level: levelName(savedLevel, t) })}
 						</option>

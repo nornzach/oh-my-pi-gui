@@ -12,6 +12,7 @@ const {
 	appQuitMock,
 	openExternalMock,
 	showSaveDialogMock,
+	showOpenDialogMock,
 	menuPopupMock,
 	fromWebContentsMock,
 	getAllWindowsMock,
@@ -23,9 +24,10 @@ const {
 	appQuitMock: vi.fn(),
 	openExternalMock: vi.fn(async () => {}),
 	showSaveDialogMock: vi.fn(),
+	showOpenDialogMock: vi.fn(),
 	menuPopupMock: vi.fn(),
 	fromWebContentsMock: vi.fn(),
-	getAllWindowsMock: vi.fn(() => []),
+	getAllWindowsMock: vi.fn<() => unknown[]>(() => []),
 	runtimeLogPathMock: vi.fn(() => ""),
 	createdNotifications: [] as Array<{
 		options: unknown;
@@ -68,7 +70,7 @@ vi.mock("electron", () => {
 			getAllWindows: getAllWindowsMock,
 		},
 		clipboard: { readText: () => "" },
-		dialog: { showSaveDialog: showSaveDialogMock, showOpenDialog: vi.fn() },
+		dialog: { showSaveDialog: showSaveDialogMock, showOpenDialog: showOpenDialogMock },
 		session: { fromPartition: vi.fn() },
 		ipcMain: {
 			handle: (channel: string, handler: (...args: unknown[]) => unknown) => {
@@ -132,6 +134,8 @@ interface MockSender extends EventEmitter {
 interface MockWindow {
 	webContents: MockSender;
 	isDestroyed: () => boolean;
+	isVisible: () => boolean;
+	isMinimized: () => boolean;
 	isFullScreen: () => boolean;
 	destroyNow: () => void;
 }
@@ -156,6 +160,8 @@ function makeWindow(sender: MockSender): MockWindow {
 	return {
 		webContents: sender,
 		isDestroyed: () => destroyed,
+		isVisible: () => !destroyed,
+		isMinimized: () => false,
 		isFullScreen: () => false,
 		destroyNow: () => {
 			destroyed = true;
@@ -176,6 +182,7 @@ beforeEach(async () => {
 	appQuitMock.mockClear();
 	openExternalMock.mockClear();
 	showSaveDialogMock.mockReset();
+	showOpenDialogMock.mockReset();
 	menuPopupMock.mockClear();
 	fromWebContentsMock.mockReset();
 	getAllWindowsMock.mockReturnValue([]);
@@ -1407,5 +1414,386 @@ describe("registerIpcHandlers security & lifecycle fixes", () => {
 		// Unrelated prefs must NOT recycle bot sidecars
 		await prefsSet({ sender }, { key: "theme", value: "dark" });
 		expect(recycleSidecarsOnProxyChange).toHaveBeenCalledTimes(2);
+	});
+
+	it("UX-B01: PREFS_PATCH_SIDEBAR atomically merges multi-window mutations and broadcasts SIDEBAR_PREFS_CHANGED to peer windows", async () => {
+		const senderB = makeSender(9);
+		const winB = makeWindow(senderB);
+		getAllWindowsMock.mockReturnValue([win, winB]);
+
+		const patchSidebar = handleMap.get(IPC_COMMANDS.PREFS_PATCH_SIDEBAR)!;
+		const prefsGet = handleMap.get(IPC_COMMANDS.PREFS_GET)!;
+
+		// Window A adds workspace + alias + archives a session.
+		await patchSidebar({ sender }, { op: "addWorkspace", cwd: "/repo/a" });
+		await patchSidebar({ sender }, { op: "setGroupAlias", cwd: "/repo/a", alias: "Repo A" });
+		await patchSidebar({ sender }, { op: "setSessionsArchived", paths: ["/s/old.jsonl"], archived: true });
+
+		// Window B touches another workspace concurrently -> MUST NOT clobber Window A's writes!
+		sender.send.mockClear();
+		senderB.send.mockClear();
+		const merged = await patchSidebar({ sender: senderB }, { op: "touchWorkspace", cwd: "/repo/b", timestamp: 5000 });
+		expect(merged).toMatchObject({
+			registeredWorkspaces: ["/repo/a"],
+			groupAliases: { "/repo/a": "Repo A" },
+			archivedSessions: ["/s/old.jsonl"],
+			workspaceLastUsed: { "/repo/b": 5000 },
+		});
+
+		// Peer window A receives SIDEBAR_PREFS_CHANGED; originating window B does not get echoed back.
+		expect(sender.send).toHaveBeenCalledWith(IPC_EVENTS.SIDEBAR_PREFS_CHANGED, merged);
+		expect(senderB.send).not.toHaveBeenCalledWith(IPC_EVENTS.SIDEBAR_PREFS_CHANGED, expect.anything());
+		expect(await prefsGet({ sender }, { key: "sidebar" })).toEqual(merged);
+	});
+
+	it("UX-A03: caches storeCredentialsAs on get_providers, honors suppressBroadcast on logout, and coalesces via MODELS_NOTIFY_CREDENTIALS_CHANGED", async () => {
+		getAllWindowsMock.mockReturnValue([win]);
+		const sidecarCommand = vi.fn(async (cmd: { type: string }) => {
+			if (cmd.type === "get_providers") {
+				return {
+					type: "response",
+					command: "get_providers",
+					success: true,
+					data: {
+						providers: [{ id: "stepfun-plan", storeCredentialsAs: "stepfun" }],
+					},
+				};
+			}
+			return { type: "response", command: cmd.type, success: true, data: {} };
+		});
+		const fakeSidecar = { status: "ready", cwd: workspaceDir, rpcClient: { command: sidecarCommand } };
+
+		handleMap.clear();
+		onMap.clear();
+		registerIpcHandlers({
+			sidecarPool: {
+				sidecarForWindow: () => fakeSidecar,
+				sidecarForTab: () => fakeSidecar,
+				tabForSidecar: () => ({ tabId: "tab-1", kind: "agent", sessionFile: null }),
+				activeTabForWindow: () => "tab-1",
+				refreshSpare: vi.fn(),
+				hostToolExecutor: null,
+			},
+			browserHost: {},
+			sessionIndex: { sessionsDir, onChange: null },
+			statsClient: { port: 0 },
+			statsRestart: () => "exhausted",
+			logWatcher: { onLines: null, getSnapshot: () => ({ lines: [], nextSequence: 0 }) },
+			memoryWatcher: { onChange: null, onError: null },
+			customThemesWatcher: { onChange: null, dir: workspaceDir },
+			conversationIndex: null,
+			windowManager: {
+				recordFor: () => ({ cwd: workspaceDir }),
+				subscribeWindowClosed: vi.fn(),
+				getAllWindows: () => [win],
+				getTargetWindow: () => win,
+				setRunProgress: vi.fn(),
+			},
+			benchmarkBinaryPath: process.execPath,
+			benchmarkEnv: async () => process.env,
+			proxyWarnings: async () => [],
+			spawnWindow: vi.fn(() => null),
+			initialCwd: () => workspaceDir,
+			schedulerHost: null,
+		} as never);
+
+		const rpcCmd = handleMap.get(IPC_COMMANDS.RPC_COMMAND)!;
+		const notifyCreds = handleMap.get(IPC_COMMANDS.MODELS_NOTIFY_CREDENTIALS_CHANGED)!;
+
+		// Learn provider.id -> storeCredentialsAs from get_providers.
+		await rpcCmd({ sender }, { command: { type: "get_providers" } });
+		sender.send.mockClear();
+
+		// Logout with suppressBroadcast: true emits NO premature broadcast.
+		await rpcCmd({ sender }, { command: { type: "logout", providerId: "stepfun-plan" }, suppressBroadcast: true });
+		expect(sender.send).not.toHaveBeenCalledWith(IPC_EVENTS.MODELS_CONFIG_CHANGED, expect.anything());
+
+		// Normal logout automatically includes both providerId AND cached storeCredentialsAs.
+		await rpcCmd({ sender }, { command: { type: "logout", providerId: "stepfun-plan" } });
+		expect(sender.send).toHaveBeenCalledWith(
+			IPC_EVENTS.MODELS_CONFIG_CHANGED,
+			expect.objectContaining({
+				reason: "credentials",
+				removedCredentialProviders: expect.arrayContaining(["stepfun-plan", "stepfun"]),
+			}),
+		);
+
+		// Explicit coalesced notification broadcasts cleanly with deduplicated providers.
+		sender.send.mockClear();
+		await notifyCreds(
+			{ sender },
+			{ reason: "credentials", removedCredentialProviders: ["stepfun-plan", "stepfun", "stepfun"] },
+		);
+		expect(sender.send).toHaveBeenCalledWith(
+			IPC_EVENTS.MODELS_CONFIG_CHANGED,
+			expect.objectContaining({
+				reason: "credentials",
+				removedCredentialProviders: ["stepfun-plan", "stepfun"],
+			}),
+		);
+	});
+
+	it("UX-B02: SESSIONS_RENAME falls back to anyReadySidecar then direct JSONL append, SESSIONS_READ_OFFLINE jails reads, and SIDECAR_STATUS_GET surfaces errorCode", async () => {
+		const sessionFile = path.join(sessionsDir, "past-session.jsonl");
+		await fsp.writeFile(
+			sessionFile,
+			[
+				JSON.stringify({ type: "session", id: "s-offline", cwd: "/deleted/repo", title: "Before" }),
+				JSON.stringify({
+					type: "message",
+					id: "m-1",
+					timestamp: "2026-12-01T00:00:00.000Z",
+					message: { role: "user", content: "Hello" },
+				}),
+				JSON.stringify({
+					type: "message",
+					id: "m-2",
+					timestamp: "2026-12-01T00:00:05.000Z",
+					message: { role: "assistant", content: [{ type: "text", text: "Hi there" }] },
+				}),
+			].join("\n"),
+			"utf8",
+		);
+		const outsideFile = path.join(workspaceDir, "outside.jsonl");
+		await fsp.writeFile(outsideFile, '{"type":"session","id":"escape"}\n', "utf8");
+
+		const pooledCommand = vi.fn(async () => ({
+			type: "response",
+			command: "set_session_name",
+			success: true,
+			data: {},
+		}));
+		let pooledReadySidecar: { status: string; rpcClient: { command: typeof pooledCommand } } | null = {
+			status: "ready",
+			rpcClient: { command: pooledCommand },
+		};
+		const deadSidecar = {
+			status: "error",
+			cwd: "/deleted/repo",
+			error: "Workspace folder not found: /deleted/repo",
+			errorCode: "missing_workspace",
+			rpcClient: null,
+		};
+
+		handleMap.clear();
+		onMap.clear();
+		registerIpcHandlers({
+			sidecarPool: {
+				sidecarForWindow: () => deadSidecar,
+				sidecarForTab: () => deadSidecar,
+				tabForSidecar: () => ({ tabId: "tab-dead", kind: "agent", sessionFile: null }),
+				activeTabForWindow: () => "tab-dead",
+				sessionOwner: () => null,
+				sessionOwnerIsLive: () => false,
+				anyReadySidecar: () => pooledReadySidecar,
+				refreshSpare: vi.fn(),
+				hostToolExecutor: null,
+			},
+			browserHost: {},
+			sessionIndex: { sessionsDir, onChange: null },
+			statsClient: { port: 0 },
+			statsRestart: () => "exhausted",
+			logWatcher: { onLines: null, getSnapshot: () => ({ lines: [], nextSequence: 0 }) },
+			memoryWatcher: { onChange: null, onError: null },
+			customThemesWatcher: { onChange: null, dir: workspaceDir },
+			conversationIndex: null,
+			windowManager: {
+				recordFor: () => ({ cwd: "/deleted/repo" }),
+				subscribeWindowClosed: vi.fn(),
+				getAllWindows: () => [win],
+				getTargetWindow: () => win,
+				setRunProgress: vi.fn(),
+			},
+			benchmarkBinaryPath: process.execPath,
+			benchmarkEnv: async () => process.env,
+			proxyWarnings: async () => [],
+			spawnWindow: vi.fn(() => null),
+			initialCwd: () => "/deleted/repo",
+			schedulerHost: null,
+		} as never);
+
+		// 1. SIDECAR_STATUS_GET surfaces errorCode: "missing_workspace".
+		const statusGet = handleMap.get(IPC_COMMANDS.SIDECAR_STATUS_GET)!;
+		expect(await statusGet({ sender })).toMatchObject({
+			status: "error",
+			errorCode: "missing_workspace",
+		});
+
+		// 2. SESSIONS_RENAME falls back to another ready pooled sidecar when caller tab is dead.
+		const rename = handleMap.get(IPC_COMMANDS.SESSIONS_RENAME)!;
+		await rename({ sender }, { sessionPath: sessionFile, name: "Renamed Via Pool" });
+		expect(pooledCommand).toHaveBeenCalledWith({
+			type: "set_session_name",
+			name: "Renamed Via Pool",
+			sessionPath: sessionFile,
+		});
+
+		// 3. When NO sidecar is ready anywhere, SESSIONS_RENAME appends Core's title_change JSONL entry directly on disk
+		//    and broadcasts SESSIONS_CHANGED via sessionIndex.onChange.
+		pooledReadySidecar = null;
+		sender.send.mockClear();
+		await rename({ sender }, { sessionPath: sessionFile, name: "Renamed Offline" });
+		expect(sender.send).toHaveBeenCalledWith(IPC_EVENTS.SESSIONS_CHANGED, undefined);
+
+		// 4. SESSIONS_READ_OFFLINE reads the transcript (including the offline title_change) and blocks path traversal.
+		const readOffline = handleMap.get(IPC_COMMANDS.SESSIONS_READ_OFFLINE)!;
+		const offlineRes = (await readOffline({ sender }, { sessionPath: sessionFile })) as {
+			ok: boolean;
+			sessionId?: string;
+			title?: string | null;
+			cwd?: string;
+			messages: Array<{ role: string; text: string }>;
+		};
+		expect(offlineRes.ok).toBe(true);
+		expect(offlineRes.sessionId).toBe("s-offline");
+		expect(offlineRes.title).toBe("Renamed Offline");
+		expect(offlineRes.cwd).toBe("/deleted/repo");
+		expect(offlineRes.messages).toMatchObject([
+			{ role: "user", text: "Hello" },
+			{ role: "assistant", text: "Hi there" },
+		]);
+
+		const escapedRes = (await readOffline({ sender }, { sessionPath: outsideFile })) as {
+			ok: boolean;
+			error?: string;
+		};
+		expect(escapedRes.ok).toBe(false);
+		expect(escapedRes.error).toMatch(/escapes/i);
+	});
+
+	it("UX-A03: external models.yml deletion via editor emits MODELS_CONFIG_CHANGED with removedProviders", async () => {
+		const agentDirTmp = await makeTempDir("omp-ipc-models-watch-");
+		const modelsYml = path.join(agentDirTmp, "models.yml");
+		await fsp.writeFile(
+			modelsYml,
+			"providers:\n  keep-gw:\n    api: openai-completions\n    baseUrl: https://keep.example/v1\n  ext-removed:\n    api: openai-completions\n    baseUrl: https://gone.example/v1\n",
+			"utf8",
+		);
+		const origAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = agentDirTmp;
+		try {
+			getAllWindowsMock.mockReturnValue([win]);
+			handleMap.clear();
+			onMap.clear();
+			registerIpcHandlers({
+				sidecarPool: {
+					sidecarForWindow: () => null,
+					sidecarForTab: () => null,
+					tabForSidecar: () => null,
+					activeTabForWindow: () => null,
+					refreshSpare: vi.fn(),
+					hostToolExecutor: null,
+				},
+				browserHost: {},
+				sessionIndex: { sessionsDir, onChange: null },
+				statsClient: { port: 0 },
+				statsRestart: () => "exhausted",
+				logWatcher: { onLines: null, getSnapshot: () => ({ lines: [], nextSequence: 0 }) },
+				memoryWatcher: { onChange: null, onError: null },
+				customThemesWatcher: { onChange: null, dir: workspaceDir },
+				conversationIndex: null,
+				windowManager: {
+					recordFor: () => ({ cwd: workspaceDir }),
+					subscribeWindowClosed: vi.fn(),
+					getAllWindows: () => [win],
+					getTargetWindow: () => win,
+					setRunProgress: vi.fn(),
+				},
+				benchmarkBinaryPath: process.execPath,
+				benchmarkEnv: async () => process.env,
+				proxyWarnings: async () => [],
+				spawnWindow: vi.fn(() => null),
+				initialCwd: () => workspaceDir,
+				schedulerHost: null,
+			} as never);
+
+			sender.send.mockClear();
+			await fsp.writeFile(
+				modelsYml,
+				"providers:\n  keep-gw:\n    api: openai-completions\n    baseUrl: https://keep.example/v1\n",
+				"utf8",
+			);
+
+			await expect
+				.poll(
+					() =>
+						sender.send.mock.calls.find(
+							call => call[0] === IPC_EVENTS.MODELS_CONFIG_CHANGED && call[1]?.reason === "provider-deleted",
+						)?.[1],
+					{ timeout: 3_500, interval: 100 },
+				)
+				.toMatchObject({
+					reason: "provider-deleted",
+					removedProviders: ["ext-removed"],
+				});
+		} finally {
+			if (origAgentDir !== undefined) process.env.PI_CODING_AGENT_DIR = origAgentDir;
+			else delete process.env.PI_CODING_AGENT_DIR;
+		}
+	});
+
+	it("UX-B01: SETTINGS_IMPORT_APPLY broadcasts SIDEBAR_PREFS_CHANGED on workspace import and stays silent when gui is unchecked", async () => {
+		const senderB = makeSender(11);
+		const winB = makeWindow(senderB);
+		getAllWindowsMock.mockReturnValue([win, winB]);
+
+		const importPick = handleMap.get(IPC_COMMANDS.SETTINGS_IMPORT_PICK)!;
+		const importApply = handleMap.get(IPC_COMMANDS.SETTINGS_IMPORT_APPLY)!;
+
+		// Bundle 1: Environment workspaces only (no sidebarPortable) -> MUST broadcast SIDEBAR_PREFS_CHANGED.
+		const envBundlePath = path.join(workspaceDir, "env-only-bundle.json");
+		await fsp.writeFile(
+			envBundlePath,
+			JSON.stringify({
+				schemaVersion: 1,
+				exportedAt: "2026-12-06T00:00:00.000Z",
+				appVersion: "1.4.0",
+				sourcePlatform: process.platform,
+				sourceHomeDir: os.homedir(),
+				environment: {
+					workspaces: {
+						registered: [workspaceDir],
+						pinned: [workspaceDir],
+						aliases: { [workspaceDir]: "Imported WS" },
+					},
+				},
+			}),
+			"utf8",
+		);
+		showOpenDialogMock.mockResolvedValueOnce({ canceled: false, filePaths: [envBundlePath] });
+		const envPreview = (await importPick({ sender })) as { previewId: string };
+		sender.send.mockClear();
+		senderB.send.mockClear();
+		await importApply({ sender }, { previewId: envPreview.previewId, categories: ["environment"] });
+		expect(senderB.send).toHaveBeenCalledWith(
+			IPC_EVENTS.SIDEBAR_PREFS_CHANGED,
+			expect.objectContaining({
+				registeredWorkspaces: expect.arrayContaining([workspaceDir]),
+				pinnedGroups: expect.arrayContaining([workspaceDir]),
+				groupAliases: expect.objectContaining({ [workspaceDir]: "Imported WS" }),
+			}),
+		);
+
+		// Bundle 2: Contains sidebarPortable, but user only imports `keymapsAndThemes` (gui unchecked) -> MUST NOT broadcast.
+		const guiUncheckedBundlePath = path.join(workspaceDir, "gui-unchecked-bundle.json");
+		await fsp.writeFile(
+			guiUncheckedBundlePath,
+			JSON.stringify({
+				schemaVersion: 1,
+				exportedAt: "2026-12-06T00:00:00.000Z",
+				appVersion: "1.4.0",
+				sourcePlatform: process.platform,
+				sourceHomeDir: os.homedir(),
+				sidebarPortable: { workspaceSort: "name" },
+			}),
+			"utf8",
+		);
+		showOpenDialogMock.mockResolvedValueOnce({ canceled: false, filePaths: [guiUncheckedBundlePath] });
+		const uncheckedPreview = (await importPick({ sender })) as { previewId: string };
+		sender.send.mockClear();
+		senderB.send.mockClear();
+		await importApply({ sender }, { previewId: uncheckedPreview.previewId, categories: ["keymapsAndThemes"] });
+		expect(sender.send).not.toHaveBeenCalledWith(IPC_EVENTS.SIDEBAR_PREFS_CHANGED, expect.anything());
+		expect(senderB.send).not.toHaveBeenCalledWith(IPC_EVENTS.SIDEBAR_PREFS_CHANGED, expect.anything());
 	});
 });

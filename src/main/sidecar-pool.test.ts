@@ -65,9 +65,9 @@ class FakeSidecar extends EventEmitter {
 	sendSideChannel(frame: object): void {
 		this.sentFrames.push(frame);
 	}
-	emitStatus(status: SidecarStatus): void {
+	emitStatus(status: SidecarStatus, extra?: { error?: string; errorCode?: "missing_workspace" | null }): void {
 		this.currentStatus = status;
-		this.emit("status", { status, cwd: this.cwd });
+		this.emit("status", { status, cwd: this.cwd, ...extra });
 	}
 	emitSessionInfo(frame: Omit<SessionInfoUpdateFrame, "type">): void {
 		this.emit("sessionInfoUpdate", { type: "session_info_update", ...frame });
@@ -1709,6 +1709,62 @@ describe("SidecarPool warm spare", () => {
 		a?.emitSessionInfo({ sessionId: "sess-1", cwd: "/repo", worktree: null });
 		expect(pool.tabsForWindow(fw.win)[0]?.worktree).toBeUndefined();
 		expect(activeCwdUpdates).toEqual([{ win: fw.win, cwd: "/repo" }]);
+
+		pool.disposeAll();
+	});
+
+	it("UX-B02 & UX-B10: propagates errorCode 'missing_workspace', finds anyReadySidecar(), and clears title/sessionId on noteSessionFile(tabId, null)", () => {
+		const { pool, sidecars } = fakePool();
+		const fw = fakeWindow(1);
+
+		pool.acquire("/deleted-ws", fw.win, "tab-dead");
+		pool.acquire("/healthy-ws", fw.win, "tab-live", "/sessions/live.jsonl");
+		const [deadSc, liveSc] = sidecars;
+
+		// Dead tab reports missing_workspace errorCode -> propagated in TAB_STATUS and tabsForWindow.
+		fw.sent.length = 0;
+		deadSc?.emitStatus("error", { error: "Workspace folder not found: /deleted-ws", errorCode: "missing_workspace" });
+		expect(pool.tabsForWindow(fw.win).find(t => t.tabId === "tab-dead")?.errorCode).toBe("missing_workspace");
+		expect(fw.sentTo(IPC_EVENTS.TAB_STATUS).at(-1)?.data).toMatchObject({
+			tabId: "tab-dead",
+			status: "error",
+			errorCode: "missing_workspace",
+		});
+
+		// Recovery clears errorCode back to null.
+		fw.sent.length = 0;
+		deadSc?.emitStatus("starting");
+		expect(pool.tabsForWindow(fw.win).find(t => t.tabId === "tab-dead")?.errorCode).toBeNull();
+		expect(fw.sentTo(IPC_EVENTS.TAB_STATUS).at(-1)?.data).toMatchObject({
+			tabId: "tab-dead",
+			status: "starting",
+			errorCode: null,
+		});
+
+		// anyReadySidecar() finds a ready sidecar from another tab when the active tab is down.
+		expect(pool.anyReadySidecar()).toBeNull();
+		liveSc?.emitStatus("ready");
+		expect(pool.anyReadySidecar()).toBe(liveSc);
+
+		// UX-B10: noteSessionFile(tabId, null) clears cached title and sessionId and emits TAB_STATUS.
+		liveSc?.emitSessionInfo({ sessionId: "sess-live", title: "Old Title" });
+		expect(pool.tabsForWindow(fw.win).find(t => t.tabId === "tab-live")).toMatchObject({
+			sessionPath: "/sessions/live.jsonl",
+			sessionId: "sess-live",
+			title: "Old Title",
+		});
+		fw.sent.length = 0;
+		pool.noteSessionFile("tab-live", null);
+		expect(pool.tabsForWindow(fw.win).find(t => t.tabId === "tab-live")).toMatchObject({
+			sessionPath: null,
+			title: null,
+		});
+		expect(pool.tabsForWindow(fw.win).find(t => t.tabId === "tab-live")?.sessionId).toBeUndefined();
+		expect(fw.sentTo(IPC_EVENTS.TAB_STATUS).at(-1)?.data).toMatchObject({
+			tabId: "tab-live",
+			sessionPath: null,
+			title: null,
+		});
 
 		pool.disposeAll();
 	});

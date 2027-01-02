@@ -411,6 +411,48 @@ describe("ProviderConfigDialog", () => {
 		expect(upsertProvider).not.toHaveBeenCalled();
 		expect(text()).toContain(translate("providerCfg.form.extraBodyInvalid"));
 	});
+
+	it("UX-A01: unlocks editing and Reset to built-in for built-in overrides while enforcing Core apiKey validation when custom models remain", async () => {
+		const builtinOverride: CustomProviderView = {
+			...mockProvider(),
+			id: "openai",
+			auth: "apiKey",
+			builtin: true,
+			hasApiKey: false,
+		};
+		listProviders.mockResolvedValue([builtinOverride]);
+		useUiStore.getState().openProviderConfig(builtinOverride);
+		await mountDialog();
+
+		expect(document.body.querySelector("[data-provider-builtin-override-notice]")).not.toBeNull();
+		const idInput = document.body.querySelector<HTMLInputElement>("input[value='openai']");
+		expect(idInput?.disabled).toBe(true);
+
+		// Built-in override with declared custom models and no API key is rejected (matches Core validateDeclaredModelsRoute).
+		await click(translate("providerCfg.form.save"));
+		expect(upsertProvider).not.toHaveBeenCalled();
+		expect(text()).toContain(translate("providerCfg.form.apiKeyRequired"));
+
+		// Built-in override with auth="none" can save without an API key.
+		await click(translate("providerCfg.form.advanced"));
+		const authSelect = Array.from(document.body.querySelectorAll("select")).find(select =>
+			Array.from(select.querySelectorAll("option")).some(option => option.getAttribute("value") === "none"),
+		);
+		if (!authSelect) throw new Error("no auth select");
+		const record = authSelect as unknown as Record<string, unknown>;
+		const propsKey = Object.getOwnPropertyNames(record).find(key => key.startsWith("__reactProps$"));
+		const props = propsKey ? (record[propsKey] as { onChange?: (event: object) => void }) : undefined;
+		Object.defineProperty(authSelect, "value", { configurable: true, value: "none" });
+		await act(async () => props?.onChange?.({ target: authSelect, currentTarget: authSelect }));
+		await click(translate("providerCfg.form.save"));
+		expect(upsertProvider).toHaveBeenCalledTimes(1);
+
+		// Reset to built-in triggers deleteProvider with reset copy.
+		await click(translate("providerCfg.list.resetToBuiltin"));
+		expect(text()).toContain(translate("providerCfg.delete.resetTitle"));
+		await click(translate("providerCfg.delete.resetConfirm"));
+		expect(deleteProvider).toHaveBeenCalledWith("openai");
+	});
 });
 
 describe("mergeFetchedModels", () => {

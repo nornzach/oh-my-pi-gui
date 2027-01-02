@@ -9,15 +9,16 @@ import { toast } from "../../stores/toast";
 import { useUiStore } from "../../stores/ui";
 import { StreamingMarkdown } from "../chat/StreamingText";
 import { Button, Spinner } from "../common";
-import { botErrorMessage } from "./BotFeedback";
+import { BotActionError, botErrorMessage } from "./BotFeedback";
 
 export interface BotSideQuestionPanelProps {
 	bot: BotProfile;
+	groupId?: string | null;
 	initialQuestion?: string | null;
 	onClose?: () => void;
 }
 
-export function BotSideQuestionPanel({ bot, initialQuestion, onClose }: BotSideQuestionPanelProps) {
+export function BotSideQuestionPanel({ bot, groupId, initialQuestion, onClose }: BotSideQuestionPanelProps) {
 	const t = useT();
 	const shiftEnterToSend = useUiStore(state => state.shiftEnterToSend);
 	const aside = useBotHostStore(s => s.asideByBot[bot.id] ?? null);
@@ -29,6 +30,7 @@ export function BotSideQuestionPanel({ bot, initialQuestion, onClose }: BotSideQ
 	const [draft, setDraft] = useState(initialQuestion ?? "");
 	const [submitting, setSubmitting] = useState(false);
 	const [promoting, setPromoting] = useState(false);
+	const [promoteError, setPromoteError] = useState<string | null>(null);
 	const [copied, setCopied] = useState(false);
 	const copiedTimerRef = useRef<number | null>(null);
 	const mountedRef = useRef(true);
@@ -53,8 +55,15 @@ export function BotSideQuestionPanel({ bot, initialQuestion, onClose }: BotSideQ
 
 	useEffect(() => {
 		void bot.id;
+		void groupId;
+		setPromoteError(null);
 		inputRef.current?.focus();
-	}, [bot.id]);
+	}, [bot.id, groupId]);
+
+	useEffect(() => {
+		void aside?.id;
+		setPromoteError(null);
+	}, [aside?.id]);
 
 	const isRunning = aside?.status === "running" || submitting;
 	const canPromote = Boolean(aside && aside.status !== "running" && aside.status !== "error" && aside.answer.trim());
@@ -77,13 +86,22 @@ export function BotSideQuestionPanel({ bot, initialQuestion, onClose }: BotSideQ
 	const handlePromote = async () => {
 		if (!aside || promoting || !canPromote) return;
 		setPromoting(true);
+		setPromoteError(null);
 		try {
-			await promoteAsideToChat(bot.id);
+			const res = groupId ? await promoteAsideToChat(bot.id, { groupId }) : await promoteAsideToChat(bot.id);
+			if (res && res.ok === false) {
+				const message = res.error || t("bots.error.generic");
+				if (mountedRef.current) setPromoteError(message);
+				toast({ variant: "error", title: t("bots.actionFailed"), message });
+				return;
+			}
 			onClose?.();
 		} catch (err) {
-			toast({ variant: "error", title: t("bots.actionFailed"), message: botErrorMessage(err) });
+			const message = botErrorMessage(err);
+			if (mountedRef.current) setPromoteError(message);
+			toast({ variant: "error", title: t("bots.actionFailed"), message });
 		} finally {
-			setPromoting(false);
+			if (mountedRef.current) setPromoting(false);
 		}
 	};
 
@@ -116,6 +134,7 @@ export function BotSideQuestionPanel({ bot, initialQuestion, onClose }: BotSideQ
 			</div>
 
 			<div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3.5 py-3">
+				<BotActionError message={promoteError} onDismiss={() => setPromoteError(null)} />
 				{aside ? (
 					<div className="flex flex-col gap-2.5">
 						<div

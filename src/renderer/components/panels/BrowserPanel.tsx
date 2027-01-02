@@ -5,6 +5,7 @@ import { prefillComposer } from "../../lib/command-registry";
 import { describeError } from "../../lib/errors";
 import { cx } from "../../lib/format";
 import { useT } from "../../lib/i18n";
+import { isImeKeyEvent } from "../../lib/ime";
 import { onEscape } from "../../lib/keymap";
 import { scrollStripOnWheel, useActiveChipInView } from "../../lib/strip-scroll";
 import { applyBrowserState, useTabBrowser } from "../../stores/browser";
@@ -450,6 +451,10 @@ export function BrowserPanel() {
 						}}
 						onChange={event => setAddress(event.target.value)}
 						onKeyDown={event => {
+							if (event.key === "Enter" && isImeKeyEvent(event)) {
+								event.preventDefault();
+								return;
+							}
 							// Claimed, or App's Escape would stop the agent's turn.
 							const input = event.currentTarget;
 							onEscape(event, () => {

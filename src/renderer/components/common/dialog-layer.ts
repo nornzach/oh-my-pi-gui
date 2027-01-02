@@ -12,16 +12,45 @@ interface FloatingLayerEntry {
 
 const floatingLayers: FloatingLayerEntry[] = [];
 
+function safeClosest(node: Element | HTMLElement | null | undefined, selector: string): HTMLElement | null {
+	return node && typeof node.closest === "function" ? node.closest<HTMLElement>(selector) : null;
+}
+
+function safeContains(parent: HTMLElement | null | undefined, child: Node | null | undefined): boolean {
+	return Boolean(parent && child && typeof parent.contains === "function" && parent.contains(child));
+}
+
+function safeQueryAll(selector: string): ArrayLike<HTMLElement> {
+	return typeof document !== "undefined" && typeof document.querySelectorAll === "function"
+		? document.querySelectorAll<HTMLElement>(selector)
+		: [];
+}
+
 function pruneDisconnectedFloatingLayers(keepPanel?: HTMLElement | null): void {
 	for (let index = floatingLayers.length - 1; index >= 0; index--) {
 		const entry = floatingLayers[index];
-		if (entry && !entry.panel.isConnected && entry.panel !== keepPanel) {
+		if (entry && entry.panel.isConnected === false && entry.panel !== keepPanel) {
 			floatingLayers.splice(index, 1);
 		}
 	}
 }
 
+function isRegisteredFloatingPanel(element: HTMLElement): boolean {
+	return floatingLayers.some(entry => entry.panel === element || safeContains(entry.panel, element));
+}
+
+function findTopmostDomDialog(): HTMLElement | undefined {
+	const dialogs = safeQueryAll('[role="dialog"]');
+	for (let index = dialogs.length - 1; index >= 0; index--) {
+		const candidate = dialogs[index];
+		if (!candidate || isRegisteredFloatingPanel(candidate)) continue;
+		return candidate;
+	}
+	return undefined;
+}
+
 function resolveTopmostDialogElement(): HTMLElement | null {
+	pruneDisconnectedFloatingLayers();
 	let registeredTop: HTMLElement | undefined;
 	for (let index = dialogLayers.length - 1; index >= 0; index--) {
 		const candidate = dialogLayers[index];
@@ -32,8 +61,7 @@ function resolveTopmostDialogElement(): HTMLElement | null {
 		registeredTop = candidate;
 		break;
 	}
-	const dialogs = document.querySelectorAll<HTMLElement>('[role="dialog"]');
-	const domTop = dialogs[dialogs.length - 1];
+	const domTop = findTopmostDomDialog();
 	if (domTop && !dialogLayers.includes(domTop)) return domTop;
 	return registeredTop ?? domTop ?? null;
 }
@@ -51,7 +79,7 @@ export function registerFloatingLayer(
 ): () => void {
 	if (!panel) return () => {};
 	pruneDisconnectedFloatingLayers(panel);
-	const ownerDialog = anchor?.closest<HTMLElement>('[role="dialog"]') ?? null;
+	const ownerDialog = safeClosest(anchor, '[role="dialog"]');
 	const existing = floatingLayers.findIndex(entry => entry.panel === panel);
 	if (existing >= 0) floatingLayers.splice(existing, 1);
 	floatingLayers.push({ panel, anchor, ownerDialog, onDismiss });
@@ -80,12 +108,12 @@ export function floatingPortalForDialog(dialog: HTMLElement | null, node: Node |
 	pruneDisconnectedFloatingLayers();
 	for (let index = floatingLayers.length - 1; index >= 0; index--) {
 		const entry = floatingLayers[index];
-		if (entry && entry.ownerDialog === dialog && entry.panel.contains(node)) {
+		if (entry && entry.ownerDialog === dialog && safeContains(entry.panel, node)) {
 			return entry.panel;
 		}
 	}
-	if (node instanceof Element) {
-		const rawPortal = node.closest<HTMLElement>("[data-floating-portal]");
+	if (typeof Element !== "undefined" && node instanceof Element) {
+		const rawPortal = safeClosest(node, "[data-floating-portal]");
 		if (rawPortal && !floatingLayers.some(entry => entry.panel === rawPortal) && isTopmostDialog(dialog)) {
 			return rawPortal;
 		}
@@ -171,7 +199,7 @@ export function registerDialogLayer(dialog: HTMLElement | null): () => void {
 	// so underlying dropdowns never float over or compete with a newer modal.
 	pruneDisconnectedFloatingLayers();
 	for (const entry of [...floatingLayers]) {
-		if (entry.ownerDialog !== dialog && (!entry.anchor || !dialog.contains(entry.anchor))) {
+		if (entry.ownerDialog !== dialog && (!entry.anchor || !safeContains(dialog, entry.anchor))) {
 			entry.onDismiss?.();
 		}
 	}
@@ -187,6 +215,7 @@ export function registerDialogLayer(dialog: HTMLElement | null): () => void {
 /** Whether this dialog is the most recently opened visible interaction layer. */
 export function isTopmostDialog(dialog: HTMLElement | null): boolean {
 	if (!dialog) return false;
+	pruneDisconnectedFloatingLayers();
 	let registeredTop: HTMLElement | undefined;
 	for (let index = dialogLayers.length - 1; index >= 0; index--) {
 		const candidate = dialogLayers[index];
@@ -200,8 +229,7 @@ export function isTopmostDialog(dialog: HTMLElement | null): boolean {
 		registeredTop = candidate;
 		break;
 	}
-	const dialogs = document.querySelectorAll<HTMLElement>('[role="dialog"]');
-	const domTop = dialogs[dialogs.length - 1];
+	const domTop = findTopmostDomDialog();
 	// A legacy/custom dialog that has not adopted registration still covers
 	// registered layers when it is appended above them.
 	if (domTop && !dialogLayers.includes(domTop)) return domTop === dialog;
@@ -228,15 +256,15 @@ export function hasBlockingPopup(
 	const selector = options?.includeListbox
 		? '[role="menu"]:not([data-yields-to-dialog]), [data-escape-popup]:not([data-yields-to-dialog]), [role="listbox"]:not([data-yields-to-dialog])'
 		: '[role="menu"]:not([data-yields-to-dialog]), [data-escape-popup]:not([data-yields-to-dialog])';
-	for (const popup of document.querySelectorAll<HTMLElement>(selector)) {
-		if (options?.ignore?.contains(popup)) continue;
-		const registered = floatingLayers.find(entry => entry.panel === popup || entry.panel.contains(popup));
+	for (const popup of Array.from(safeQueryAll(selector))) {
+		if (safeContains(options?.ignore, popup)) continue;
+		const registered = floatingLayers.find(entry => entry.panel === popup || safeContains(entry.panel, popup));
 		if (registered) {
-			if (registered.anchor && options?.ignore?.contains(registered.anchor)) continue;
+			if (registered.anchor && safeContains(options?.ignore, registered.anchor)) continue;
 			if (registered.ownerDialog === ownDialog) return true;
 			continue;
 		}
-		const owner = popup.closest<HTMLElement>('[role="dialog"]');
+		const owner = safeClosest(popup, '[role="dialog"]');
 		if (!owner || owner === ownDialog) return true;
 	}
 	return false;

@@ -255,10 +255,11 @@ describe("Wave 4 Audit UI Closures (frontend-ui)", () => {
 		expect(openTerminal).toHaveBeenCalledTimes(1);
 		expect(closeTerminal).not.toHaveBeenCalled();
 
-		// Open terminal search and verify IME Enter does not preventDefault.
+		// Open terminal search and verify IME Escape does not close search and non-IME Escape stops propagation (UX-D07).
 		await click(document.querySelector("[data-bot-terminal-search-toggle]"));
 		const searchInput = document.querySelector<HTMLInputElement>("[data-bot-terminal-search-input]");
 		expect(searchInput).not.toBeNull();
+		expect(searchInput?.hasAttribute("data-owns-escape")).toBe(true);
 		await act(async () => {
 			setReactControlValue(searchInput, "中文");
 			await Promise.resolve();
@@ -267,13 +268,31 @@ describe("Wave 4 Audit UI Closures (frontend-ui)", () => {
 		await act(async () => {
 			const props = getReactProps(searchInput) as { onKeyDown?: (e: object) => void };
 			props.onKeyDown?.({
-				key: "Enter",
+				key: "Escape",
 				shiftKey: false,
 				preventDefault: preventDefaultIme,
-				nativeEvent: { key: "Enter", isComposing: true },
+				stopPropagation: vi.fn(),
+				nativeEvent: { key: "Escape", isComposing: true },
 			});
 		});
 		expect(preventDefaultIme).not.toHaveBeenCalled();
+		expect(document.querySelector("[data-bot-terminal-search-input]")).not.toBeNull();
+
+		const preventDefaultEsc = vi.fn();
+		const stopPropEsc = vi.fn();
+		await act(async () => {
+			const props = getReactProps(searchInput) as { onKeyDown?: (e: object) => void };
+			props.onKeyDown?.({
+				key: "Escape",
+				shiftKey: false,
+				preventDefault: preventDefaultEsc,
+				stopPropagation: stopPropEsc,
+				nativeEvent: { key: "Escape", isComposing: false, stopImmediatePropagation: vi.fn() },
+			});
+		});
+		expect(preventDefaultEsc).toHaveBeenCalledTimes(1);
+		expect(stopPropEsc).toHaveBeenCalledTimes(1);
+		expect(document.querySelector("[data-bot-terminal-search-input]")).toBeNull();
 
 		// Unmounting closes the PTY cleanly.
 		await act(async () => {

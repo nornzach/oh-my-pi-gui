@@ -342,4 +342,112 @@ describe("settings-transfer main engine", () => {
 			]),
 		);
 	});
+
+	it("UX-A06: rotates anonymous auth_credentials in place, ensures schema_version/WAL on fresh DB, and unlinks legacy models.yaml", async () => {
+		const dstRoot = await makeTempDir("omp-transfer-uxa06-");
+		const dstAgentDir = path.join(dstRoot, "agent");
+		const dstThemesDir = path.join(dstRoot, "themes");
+		await fs.mkdir(dstAgentDir, { recursive: true });
+
+		// Seed legacy models.yaml ONLY on destination before import.
+		const legacyYamlPath = path.join(dstAgentDir, "models.yaml");
+		const canonicalYmlPath = path.join(dstAgentDir, "models.yml");
+		await fs.writeFile(
+			legacyYamlPath,
+			"providers:\n  legacy-only:\n    baseUrl: http://127.0.0.1:11434/v1\n",
+			"utf8",
+		);
+
+		const dstEnv: SettingsTransferEnv = {
+			prefsStore: makeFakeStore(),
+			agentDir: dstAgentDir,
+			customThemesDir: dstThemesDir,
+			platform: "darwin",
+			homeDir: "/Users/bob",
+			appVersion: "1.4.0",
+			pathExists: () => true,
+		};
+
+		// First import bootstraps a fresh agent.db with an anonymous api_key (identity_key = null).
+		const first = await applySettingsTransferBundle(
+			dstEnv,
+			{
+				schemaVersion: 1,
+				exportedAt: "2026-12-06T00:00:00.000Z",
+				appVersion: "1.4.0",
+				sourcePlatform: "darwin",
+				sourceHomeDir: "/Users/alice",
+				credentials: {
+					authCredentials: [
+						{
+							provider: "anthropic",
+							credentialType: "api_key",
+							data: '{"type":"api_key","key":"sk-ant-old"}',
+							identityKey: null,
+						},
+					],
+					modelsYaml: "providers:\n  imported-gw:\n    baseUrl: https://gw.example/v1\n",
+					sealedCount: 0,
+				},
+			},
+			["credentials"],
+		);
+		expect(first.importedCounts.credentials).toBeGreaterThanOrEqual(2);
+
+		// Legacy models.yaml must be reconciled into canonical models.yml and unlinked.
+		await expect(fs.stat(legacyYamlPath)).rejects.toThrow();
+		const mergedYaml = await fs.readFile(canonicalYmlPath, "utf8");
+		expect(mergedYaml).toContain("legacy-only");
+		expect(mergedYaml).toContain("imported-gw");
+
+		// Second import rotates the anonymous api_key with a new key -> MUST update in place (1 row, not 2!).
+		await applySettingsTransferBundle(
+			dstEnv,
+			{
+				schemaVersion: 1,
+				exportedAt: "2026-12-07T00:00:00.000Z",
+				appVersion: "1.4.0",
+				sourcePlatform: "darwin",
+				sourceHomeDir: "/Users/alice",
+				credentials: {
+					authCredentials: [
+						{
+							provider: "anthropic",
+							credentialType: "api_key",
+							data: '{"type":"api_key","key":"sk-ant-rotated"}',
+							identityKey: null,
+						},
+					],
+					sealedCount: 0,
+				},
+			},
+			["credentials"],
+		);
+
+		const db = new DatabaseSync(path.join(dstAgentDir, "agent.db"));
+		try {
+			const rows = db
+				.prepare("SELECT provider, credential_type, data, identity_key FROM auth_credentials")
+				.all() as Array<{ provider: string; credential_type: string; data: string; identity_key: string | null }>;
+			expect(rows).toHaveLength(1);
+			expect(rows[0]).toMatchObject({
+				provider: "anthropic",
+				credential_type: "api_key",
+				data: '{"type":"api_key","key":"sk-ant-rotated"}',
+				identity_key: null,
+			});
+
+			// schema_version table exists (left empty so Core executes full first-run table migrations cleanly).
+			const tables = db
+				.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'")
+				.all() as Array<{ name: string }>;
+			expect(tables).toHaveLength(1);
+
+			const journalMode = (db.prepare("PRAGMA journal_mode").get() as { journal_mode?: string } | undefined)
+				?.journal_mode;
+			expect(journalMode?.toLowerCase()).toBe("wal");
+		} finally {
+			db.close();
+		}
+	});
 });

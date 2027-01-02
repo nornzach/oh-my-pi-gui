@@ -1206,3 +1206,185 @@ describe("ExtensionDialog safety & double-submit guards", () => {
 		});
 	});
 });
+
+describe("ExtensionDialog global deadline enforcement & persistent inline countdown (UX-B06)", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("auto-cancels background-tab timed inline approval and inline form requests even when inline cards are unmounted", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+		createTabRuntime("tab-fg");
+		createTabRuntime("tab-bg");
+		setFocusedSessionRuntime("tab-fg");
+		const bgStore = sessionRuntimeStore<ExtensionUiStore>("tab-bg", "extensionUi");
+		if (!bgStore) throw new Error("missing background store");
+
+		respondExtensionUi = vi.fn();
+		const ompWindow = window as unknown as {
+			omp: {
+				ui: { respondExtensionUi: typeof respondExtensionUi };
+				rpc: { commandForTab: (tabId: string, command: RpcCommand) => Promise<RpcResponse> };
+			};
+		};
+		ompWindow.omp = {
+			ui: { respondExtensionUi },
+			rpc: {
+				commandForTab: vi.fn(
+					async (_tabId: string, command: RpcCommand): Promise<RpcResponse> => ({
+						type: "response",
+						command: command.type,
+						success: true,
+						data: {},
+					}),
+				),
+			},
+		};
+
+		container = document.createElement("div") as unknown as TestElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+		await act(async () => {
+			useUiStore.setState({ askInline: true, approvalInline: true });
+			root.render(
+				<I18nProvider>
+					<ExtensionDialog />
+				</I18nProvider>,
+			);
+		});
+
+		await act(async () => {
+			bgStore.getState().pushRequest({
+				type: "extension_ui_request",
+				id: "bg-inline-form",
+				method: "form",
+				sections: [{ title: [{ text: "Setup" }], blocks: [] }],
+				timeout: 3000,
+			});
+			bgStore.getState().pushRequest({
+				type: "extension_ui_request",
+				id: "bg-inline-approval",
+				method: "select",
+				title: "Allow tool: bash\ncommand: ls",
+				options: ["Approve", "Deny"],
+				timeout: 5000,
+			});
+		});
+
+		// Inline-suppressed requests never open a modal, yet ExtensionDialog still enforces their deadlines.
+		expect(document.querySelector(".omp-dialog-overlay")).toBeNull();
+
+		await act(async () => {
+			vi.advanceTimersByTime(3000);
+		});
+		expect(respondExtensionUi).toHaveBeenCalledTimes(1);
+		expect(respondExtensionUi).toHaveBeenCalledWith({
+			type: "extension_ui_response",
+			id: "bg-inline-form",
+			cancelled: true,
+			timedOut: true,
+		});
+
+		await act(async () => {
+			vi.advanceTimersByTime(2000);
+		});
+		expect(respondExtensionUi).toHaveBeenCalledTimes(2);
+		expect(respondExtensionUi).toHaveBeenLastCalledWith({
+			type: "extension_ui_response",
+			id: "bg-inline-approval",
+			cancelled: true,
+			timedOut: true,
+		});
+		expect(bgStore.getState().pendingRequests).toEqual([]);
+	});
+
+	it("preserves remaining countdown from receivedAt across InlineApprovalCard / InlineAskCard remounts and avoids duplicate timeout responses", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+		respondExtensionUi = vi.fn();
+		const ompWindow = window as unknown as {
+			omp: {
+				ui: { respondExtensionUi: typeof respondExtensionUi };
+				rpc: { commandForTab: (tabId: string, command: RpcCommand) => Promise<RpcResponse> };
+			};
+		};
+		ompWindow.omp = {
+			ui: { respondExtensionUi },
+			rpc: {
+				commandForTab: vi.fn(
+					async (_tabId: string, command: RpcCommand): Promise<RpcResponse> => ({
+						type: "response",
+						command: command.type,
+						success: true,
+						data: {},
+					}),
+				),
+			},
+		};
+
+		container = document.createElement("div") as unknown as TestElement;
+		document.body.appendChild(container as never);
+		root = createRoot(container as unknown as Element);
+
+		const renderTree = async (showInlineCards: boolean) => {
+			await act(async () => {
+				root.render(
+					<I18nProvider>
+						<ExtensionDialog />
+						{showInlineCards && (
+							<>
+								<InlineApprovalCard />
+								<InlineAskCard />
+							</>
+						)}
+					</I18nProvider>,
+				);
+			});
+		};
+
+		await act(async () => {
+			useUiStore.setState({ askInline: true, approvalInline: true });
+			useExtensionUiStore.getState().pushRequest({
+				type: "extension_ui_request",
+				id: "remount-approval",
+				method: "select",
+				title: "Allow tool: bash\ncommand: pwd",
+				options: ["Approve", "Deny"],
+				timeout: 10_000,
+			});
+			useExtensionUiStore.getState().pushRequest({
+				type: "extension_ui_request",
+				id: "remount-ask",
+				method: "form",
+				sections: [{ title: [{ text: "Q" }], blocks: [] }],
+				timeout: 10_000,
+			});
+		});
+
+		await renderTree(true);
+		expect(document.querySelector("[data-inline-approval]")?.textContent).toContain("10s");
+		expect(document.querySelector("[data-inline-ask]")?.textContent).toContain("10s");
+
+		// Simulate switching tabs away (inline cards unmount) for 4 seconds, then returning.
+		await renderTree(false);
+		await act(async () => {
+			vi.advanceTimersByTime(4_000);
+		});
+		await renderTree(true);
+
+		expect(document.querySelector("[data-inline-approval]")?.textContent).toContain("6s");
+		expect(document.querySelector("[data-inline-ask]")?.textContent).toContain("6s");
+		expect(respondExtensionUi).not.toHaveBeenCalled();
+
+		// Advance past remaining 6 seconds: each request must auto-cancel ONCE (never double-sent).
+		await act(async () => {
+			vi.advanceTimersByTime(6_500);
+		});
+		expect(respondExtensionUi).toHaveBeenCalledTimes(2);
+		expect(respondExtensionUi.mock.calls.map(([res]) => res).sort((a, b) => a.id.localeCompare(b.id))).toEqual([
+			{ type: "extension_ui_response", id: "remount-approval", cancelled: true, timedOut: true },
+			{ type: "extension_ui_response", id: "remount-ask", cancelled: true, timedOut: true },
+		]);
+	});
+});

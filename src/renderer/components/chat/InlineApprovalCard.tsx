@@ -7,6 +7,7 @@ import { Badge } from "../common";
 import { ApprovalBody, approvalToolMeta } from "../dialogs/ApprovalDialog";
 import {
 	answerExtensionRequest,
+	expireExtensionRequest,
 	TimeoutFooter,
 	useCountdown,
 	useInlineApprovalRequest,
@@ -50,11 +51,12 @@ export function InlineApprovalCard() {
 		cardRef.current?.scrollIntoView?.({ block: "nearest" });
 	}, [requestId]);
 
-	// Inline requests bypass ExtensionDialog's global modal, so enforce timeout here too.
+	// Fallback deadline enforcement when mounted standalone without ExtensionDialog;
+	// `expireExtensionRequest` deduplicates against ExtensionDialog's global timer.
 	useEffect(() => {
-		if (!requestId || remaining === null || remaining > 0) return;
-		answerExtensionRequest(requestId, { cancelled: true, timedOut: true });
-	}, [requestId, remaining]);
+		if (!request || remaining === null || remaining > 0) return;
+		expireExtensionRequest(request);
+	}, [request, remaining]);
 
 	if (readOnly !== null || !request || !meta) return null;
 

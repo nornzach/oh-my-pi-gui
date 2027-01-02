@@ -95,6 +95,7 @@ import {
 	type BotTrustZone,
 	type BotUsageRunRecord,
 	type BotWebhook,
+	type ChannelEventFilterType,
 	type CreateBotAgentWaitInput,
 	type CreateBotMcpGrantInput,
 	type CreateBotMcpGrantResult,
@@ -562,10 +563,21 @@ export function createDefaultExecutiveSettings(): BotExecutiveSettings {
 	return defaultExecutiveSettings();
 }
 
-export interface ExecutiveChannelSecretUpdate extends MessagingChannelConfig {
+export interface ExecutiveChannelSecretUpdate
+	extends Omit<
+		MessagingChannelConfig,
+		"minTier" | "intents" | "botIds" | "groupIds" | "eventTypes" | "allowedChannelIds" | "allowedUserIds"
+	> {
 	allowedChatIds?: string[];
 	signingSecret?: string;
-	headers?: Record<string, string>;
+	headers?: Record<string, string> | null;
+	minTier?: BotBriefingTier | "" | null;
+	intents?: number | null;
+	botIds?: string[] | null;
+	groupIds?: string[] | null;
+	eventTypes?: ChannelEventFilterType[] | null;
+	allowedChannelIds?: string[] | null;
+	allowedUserIds?: string[] | null;
 }
 
 export type UpdateExecutiveSettingsInput = Partial<
@@ -759,6 +771,8 @@ function clampStoreLimit(limit: number, fallback: number, max: number): number {
 }
 
 const HIDDEN_STUB_TRIM_CHARS = " \t\n\r\f\v\u00A0\u3000.。,，:：;；-–—•·…!?！？";
+const SILENT_NOOP_LTRIM_CHARS = " \t\n\r\f\v\u00A0\u3000`*_~>-–—";
+const SILENT_NOOP_RTRIM_CHARS = " \t\n\r\f\v\u00A0\u3000`*_~.-–—!！。";
 const MAX_TOOL_ARG_STRING_CHARS = 4096;
 const MAX_TOOL_ARG_ARRAY_ITEMS = 64;
 const MAX_TOOL_ARG_DEPTH = 6;
@@ -2302,18 +2316,22 @@ export class BotStore implements BotMcpStoreAdapter {
 				} else if (
 					typeof parsed.dailySpendCapUsd === "number" &&
 					Number.isFinite(parsed.dailySpendCapUsd) &&
-					parsed.dailySpendCapUsd >= 0
+					parsed.dailySpendCapUsd >= 0.01
 				) {
 					settings.dailySpendCapUsd = parsed.dailySpendCapUsd;
+				} else if (typeof parsed.dailySpendCapUsd === "number") {
+					settings.dailySpendCapUsd = null;
 				}
 				if (parsed.monthlySpendCapUsd === null) {
 					settings.monthlySpendCapUsd = null;
 				} else if (
 					typeof parsed.monthlySpendCapUsd === "number" &&
 					Number.isFinite(parsed.monthlySpendCapUsd) &&
-					parsed.monthlySpendCapUsd >= 0
+					parsed.monthlySpendCapUsd >= 0.01
 				) {
 					settings.monthlySpendCapUsd = parsed.monthlySpendCapUsd;
+				} else if (typeof parsed.monthlySpendCapUsd === "number") {
+					settings.monthlySpendCapUsd = null;
 				}
 				if (Array.isArray(parsed.budgetAlertThresholds)) {
 					const cleanThresholds = parsed.budgetAlertThresholds
@@ -2348,27 +2366,35 @@ export class BotStore implements BotMcpStoreAdapter {
 			defaultApprovalMode: nextMode,
 			promptSuggestionsEnabled: nextSuggestions,
 		};
-		const nextDailyCap =
-			patch.dailySpendCapUsd !== undefined
-				? patch.dailySpendCapUsd === null
-					? null
-					: typeof patch.dailySpendCapUsd === "number" &&
-							Number.isFinite(patch.dailySpendCapUsd) &&
-							patch.dailySpendCapUsd > 0
-						? patch.dailySpendCapUsd
-						: null
-				: current.dailySpendCapUsd;
+		let nextDailyCap = current.dailySpendCapUsd;
+		if (patch.dailySpendCapUsd !== undefined) {
+			if (patch.dailySpendCapUsd === null) {
+				nextDailyCap = null;
+			} else if (
+				typeof patch.dailySpendCapUsd === "number" &&
+				Number.isFinite(patch.dailySpendCapUsd) &&
+				patch.dailySpendCapUsd >= 0.01
+			) {
+				nextDailyCap = patch.dailySpendCapUsd;
+			} else {
+				throw new Error("dailySpendCapUsd must be at least $0.01 (or null for unlimited).");
+			}
+		}
 		if (nextDailyCap !== undefined) next.dailySpendCapUsd = nextDailyCap;
-		const nextMonthlyCap =
-			patch.monthlySpendCapUsd !== undefined
-				? patch.monthlySpendCapUsd === null
-					? null
-					: typeof patch.monthlySpendCapUsd === "number" &&
-							Number.isFinite(patch.monthlySpendCapUsd) &&
-							patch.monthlySpendCapUsd > 0
-						? patch.monthlySpendCapUsd
-						: null
-				: current.monthlySpendCapUsd;
+		let nextMonthlyCap = current.monthlySpendCapUsd;
+		if (patch.monthlySpendCapUsd !== undefined) {
+			if (patch.monthlySpendCapUsd === null) {
+				nextMonthlyCap = null;
+			} else if (
+				typeof patch.monthlySpendCapUsd === "number" &&
+				Number.isFinite(patch.monthlySpendCapUsd) &&
+				patch.monthlySpendCapUsd >= 0.01
+			) {
+				nextMonthlyCap = patch.monthlySpendCapUsd;
+			} else {
+				throw new Error("monthlySpendCapUsd must be at least $0.01 (or null for unlimited).");
+			}
+		}
 		if (nextMonthlyCap !== undefined) next.monthlySpendCapUsd = nextMonthlyCap;
 		const nextThresholds =
 			patch.budgetAlertThresholds !== undefined
@@ -2688,9 +2714,11 @@ export class BotStore implements BotMcpStoreAdapter {
 				const name = typeof ch.name === "string" && ch.name.trim() ? ch.name.trim() : id;
 				const enabled = Boolean(ch.enabled);
 				const deliverTiers =
-					ch.deliverTiers !== undefined
-						? sanitizeDeliverTiers(ch.deliverTiers)
-						: (prev?.deliverTiers ?? prevPub?.deliverTiers);
+					ch.deliverTiers === null
+						? undefined
+						: ch.deliverTiers !== undefined
+							? sanitizeDeliverTiers(ch.deliverTiers)
+							: (prev?.deliverTiers ?? prevPub?.deliverTiers);
 				const allowApprovals =
 					typeof ch.allowApprovals === "boolean"
 						? ch.allowApprovals
@@ -2712,9 +2740,19 @@ export class BotStore implements BotMcpStoreAdapter {
 					return clean.length > 0 ? clean : undefined;
 				};
 				const validEventTypes = new Set(["briefing", "approval", "human_request"]);
-				const botIds = ch.botIds !== undefined ? sanitizeStringIds(ch.botIds) : (prev?.botIds ?? prevPub?.botIds);
+				// UX-C02: Respect explicit clear sentinels ([], null, "") instead of snapping back to prev.
+				const botIds =
+					ch.botIds === null
+						? undefined
+						: ch.botIds !== undefined
+							? sanitizeStringIds(ch.botIds)
+							: (prev?.botIds ?? prevPub?.botIds);
 				const groupIds =
-					ch.groupIds !== undefined ? sanitizeStringIds(ch.groupIds) : (prev?.groupIds ?? prevPub?.groupIds);
+					ch.groupIds === null
+						? undefined
+						: ch.groupIds !== undefined
+							? sanitizeStringIds(ch.groupIds)
+							: (prev?.groupIds ?? prevPub?.groupIds);
 				const sanitizeEventTypes = (raw: unknown): Array<"briefing" | "approval" | "human_request"> | undefined => {
 					if (!Array.isArray(raw)) return undefined;
 					const filtered = [
@@ -2728,15 +2766,19 @@ export class BotStore implements BotMcpStoreAdapter {
 					return filtered.length > 0 ? filtered : undefined;
 				};
 				const eventTypes =
-					ch.eventTypes !== undefined
-						? sanitizeEventTypes(ch.eventTypes)
-						: sanitizeEventTypes(prev?.eventTypes ?? prevPub?.eventTypes);
+					ch.eventTypes === null
+						? undefined
+						: ch.eventTypes !== undefined
+							? sanitizeEventTypes(ch.eventTypes)
+							: sanitizeEventTypes(prev?.eventTypes ?? prevPub?.eventTypes);
 				const sanitizeMinTier = (raw: unknown): "digest" | "proactive" | "urgent" | undefined =>
 					raw === "digest" || raw === "proactive" || raw === "urgent" ? raw : undefined;
 				const minTier =
-					ch.minTier !== undefined
-						? sanitizeMinTier(ch.minTier)
-						: sanitizeMinTier(prev?.minTier ?? prevPub?.minTier);
+					ch.minTier === null || ch.minTier === ""
+						? undefined
+						: ch.minTier !== undefined
+							? sanitizeMinTier(ch.minTier)
+							: sanitizeMinTier(prev?.minTier ?? prevPub?.minTier);
 				const sharedPolicy = {
 					...(deliverTiers !== undefined ? { deliverTiers } : {}),
 					...(botIds && botIds.length > 0 ? { botIds } : {}),
@@ -2812,19 +2854,28 @@ export class BotStore implements BotMcpStoreAdapter {
 						typeof ch.signingSecret === "string" && ch.signingSecret.trim()
 							? ch.signingSecret.trim()
 							: prevWh?.signingSecret;
-					const headers = ch.headers !== undefined ? sanitizeChannelHeaders(ch.headers) : prevHeaders;
+					const headers =
+						ch.headers === null
+							? undefined
+							: ch.headers !== undefined
+								? sanitizeChannelHeaders(ch.headers)
+								: prevHeaders;
 					const allowedChannelIds =
-						ch.allowedChannelIds !== undefined
-							? sanitizeStringIds(ch.allowedChannelIds)
-							: prevWh && prevWh.kind !== "webhook"
-								? prevWh.allowedChannelIds
-								: prevPub?.allowedChannelIds;
+						ch.allowedChannelIds === null
+							? undefined
+							: ch.allowedChannelIds !== undefined
+								? sanitizeStringIds(ch.allowedChannelIds)
+								: prevWh && prevWh.kind !== "webhook"
+									? prevWh.allowedChannelIds
+									: prevPub?.allowedChannelIds;
 					const allowedUserIds =
-						ch.allowedUserIds !== undefined
-							? sanitizeStringIds(ch.allowedUserIds)
-							: prevWh && prevWh.kind !== "webhook"
-								? prevWh.allowedUserIds
-								: prevPub?.allowedUserIds;
+						ch.allowedUserIds === null
+							? undefined
+							: ch.allowedUserIds !== undefined
+								? sanitizeStringIds(ch.allowedUserIds)
+								: prevWh && prevWh.kind !== "webhook"
+									? prevWh.allowedUserIds
+									: prevPub?.allowedUserIds;
 
 					if (ch.kind === "feishu") {
 						const prevFeishu = prevWh as FeishuChannelConfig | undefined;
@@ -2909,9 +2960,13 @@ export class BotStore implements BotMcpStoreAdapter {
 						const botToken =
 							typeof ch.botToken === "string" && ch.botToken.trim() ? ch.botToken.trim() : prevDiscord?.botToken;
 						const intents =
-							typeof ch.intents === "number" && Number.isFinite(ch.intents) && ch.intents >= 0
-								? Math.floor(ch.intents)
-								: (prevDiscord?.intents ?? prevPub?.intents);
+							ch.intents === null
+								? undefined
+								: ch.intents !== undefined
+									? typeof ch.intents === "number" && Number.isFinite(ch.intents) && ch.intents >= 0
+										? Math.floor(ch.intents)
+										: undefined
+									: (prevDiscord?.intents ?? prevPub?.intents);
 						if (hasUnreadableChannelConfigs && !botToken && !signingSecret && prevPub?.botTokenConfigured) {
 							preserveUnreadableBlob = true;
 						}
@@ -3872,6 +3927,7 @@ export class BotStore implements BotMcpStoreAdapter {
 		const botUnreadRows = this.#db
 			.query(
 				`SELECT m.bot_id, COUNT(*) AS cnt FROM messages m
+				LEFT JOIN bots b ON b.id = m.bot_id
 				LEFT JOIN read_cursors rc ON rc.target_key = 'bot:' || m.bot_id
 				LEFT JOIN (
 					SELECT bot_id, MAX(created_at) AS latest_user_at
@@ -3883,21 +3939,30 @@ export class BotStore implements BotMcpStoreAdapter {
 				LEFT JOIN routines rt ON rt.id = r.routine_id
 				WHERE m.thread_id IS NULL AND m.role = 'assistant' AND m.run_id IS NOT NULL
 					AND m.created_at > COALESCE(rc.last_read_at, lu.latest_user_at, 0)
-					AND NOT (COALESCE(m.source, 'chat') = 'handoff' AND m.work_ref IS NOT NULL AND m.sender_bot_id IS NULL)
-					AND COALESCE(r.trigger, '') != 'routine'
+					AND NOT (
+						COALESCE(m.source, 'chat') = 'handoff'
+						AND TRIM(COALESCE(m.work_ref, '')) != ''
+						AND TRIM(COALESCE(m.sender_bot_id, '')) = ''
+						AND (COALESCE(b.is_main, 0) = 0 OR TRIM(COALESCE(m.work_ref, '')) LIKE 'companion:%')
+					)
+					AND NOT (COALESCE(r.trigger, '') = 'routine' AND r.routine_id IS NULL)
 					AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
 					AND COALESCE(rt.track, 'custom') = 'custom'
-					AND COALESCE(rt.suppress_noop, 0) != 1
 					AND COALESCE(rt.mode, '') != 'heartbeat'
-					AND NOT (rt.target_group_id IS NOT NULL AND COALESCE(rt.suppress_noop, 1) != 0)
 					AND (
 						m.view_card_json IS NOT NULL
 						OR (m.attachments_json IS NOT NULL AND m.attachments_json != '[]' AND m.attachments_json != 'null')
-						OR TRIM(m.content, ?) != ''
+						OR (
+							TRIM(m.content, ?) != ''
+							AND UPPER(RTRIM(LTRIM(m.content, ?), ?)) NOT IN ('[HEARTBEAT_OK]', '[PASS]', '[NOOP]', '[NO_OP]')
+						)
 					)
 				GROUP BY m.bot_id`,
 			)
-			.all(HIDDEN_STUB_TRIM_CHARS) as Array<{ bot_id: string; cnt: number }>;
+			.all(HIDDEN_STUB_TRIM_CHARS, SILENT_NOOP_LTRIM_CHARS, SILENT_NOOP_RTRIM_CHARS) as Array<{
+			bot_id: string;
+			cnt: number;
+		}>;
 		const botUnreadById = new Map<string, number>();
 		for (const row of botUnreadRows) {
 			botUnreadById.set(row.bot_id, Number(row.cnt ?? 0));
@@ -3947,26 +4012,28 @@ export class BotStore implements BotMcpStoreAdapter {
 					)
 					AND (m.session_id IS NULL OR COALESCE(m.stance, '') = 'synthesis')
 					AND COALESCE(gs.sync_with_origin, 0) != 1
-					AND COALESCE(r.trigger, '') != 'routine'
+					AND NOT (COALESCE(r.trigger, '') = 'routine' AND r.routine_id IS NULL)
 					AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
 					AND COALESCE(rt.track, 'custom') = 'custom'
-					AND COALESCE(rt.suppress_noop, 0) != 1
 					AND COALESCE(rt.mode, '') != 'heartbeat'
-					AND NOT (rt.target_group_id IS NOT NULL AND COALESCE(rt.suppress_noop, 1) != 0)
-					AND COALESCE(osr.trigger, '') != 'routine'
+					AND NOT (COALESCE(osr.trigger, '') = 'routine' AND osr.routine_id IS NULL)
 					AND COALESCE(osr.routine_id, '') NOT LIKE 'track:%'
 					AND COALESCE(osrt.track, 'custom') = 'custom'
-					AND COALESCE(osrt.suppress_noop, 0) != 1
 					AND COALESCE(osrt.mode, '') != 'heartbeat'
-					AND NOT (osrt.target_group_id IS NOT NULL AND COALESCE(osrt.suppress_noop, 1) != 0)
 					AND (
 						m.view_card_json IS NOT NULL
 						OR (m.attachments_json IS NOT NULL AND m.attachments_json != '[]' AND m.attachments_json != 'null')
-						OR TRIM(m.content, ?) != ''
+						OR (
+							TRIM(m.content, ?) != ''
+							AND UPPER(RTRIM(LTRIM(m.content, ?), ?)) NOT IN ('[HEARTBEAT_OK]', '[PASS]', '[NOOP]', '[NO_OP]')
+						)
 					)
 				GROUP BY m.group_id`,
 			)
-			.all(HIDDEN_STUB_TRIM_CHARS) as Array<{ group_id: string; cnt: number }>;
+			.all(HIDDEN_STUB_TRIM_CHARS, SILENT_NOOP_LTRIM_CHARS, SILENT_NOOP_RTRIM_CHARS) as Array<{
+			group_id: string;
+			cnt: number;
+		}>;
 		const groupUnreadById = new Map<string, number>();
 		for (const row of groupUnreadRows) {
 			groupUnreadById.set(row.group_id, Number(row.cnt ?? 0));

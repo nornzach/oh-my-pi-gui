@@ -1813,4 +1813,74 @@ for (let i = 1; i < chunks.length; i += 1) {
 		expect(capturedEnv?.NO_PROXY).toContain("169.254.0.0/16");
 		expect(capturedEnv?.NO_PROXY).toContain("metadata.google.internal");
 	});
+
+	test("UX-A02: applyAgentSeed unlinks legacy models.yaml on both host seed dir and bot containers so deleted providers never resurrect", async () => {
+		const botId = "a02a02a0-2a02-4a02-8a02-a02a02a02a02";
+		const hostSeedDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-docker-uxa02-"));
+		cleanups.push(() => fs.rm(hostSeedDir, { recursive: true, force: true }));
+		const legacyYaml = [
+			"providers:",
+			"  deleted-bad:",
+			"    baseUrl: https://bad.example/v1",
+			"  keep-remote:",
+			"    baseUrl: https://keep.example/v1",
+			"",
+		].join("\n");
+		await fs.writeFile(path.join(hostSeedDir, "models.yaml"), legacyYaml);
+
+		const containerFiles = new Map<string, Uint8Array>();
+		const enc = new TextEncoder();
+		const dec = new TextDecoder();
+		containerFiles.set("/data/.omp/agent/models.yaml", enc.encode(legacyYaml));
+
+		const { client } = startTestSupervisor({
+			seedDir: hostSeedDir,
+			inspectContainer: async () => ({ exists: true, attached: true, state: "running" }),
+			runDocker: async args => {
+				if (args[2] === "cat" && args[3] === "--" && args[4]) {
+					const bytes = containerFiles.get(args[4]);
+					if (!bytes) return { stdout: "", stderr: "ENOENT", exitCode: 1 };
+					return { stdout: dec.decode(bytes), stderr: "", exitCode: 0 };
+				}
+				if (args[2] === "rm" && args[3] === "-f" && args[4] === "--" && args[5]) {
+					containerFiles.delete(args[5]);
+					return { stdout: "", stderr: "", exitCode: 0 };
+				}
+				return { stdout: "", stderr: "", exitCode: 0 };
+			},
+			runDockerBytes: async (args, stdin) => {
+				if (args[3] === "sh" && args[4] === "-c" && stdin && args[7]) {
+					containerFiles.set(args[7], new Uint8Array(stdin));
+				}
+				return { stdout: new Uint8Array(), stderr: "", exitCode: 0 };
+			},
+		});
+
+		const seedB64 = buildTarGzBase64([
+			{ name: "models.yml", content: "providers:\n  seed-ok:\n    baseUrl: https://seed-ok.example/v1\n" },
+		]);
+
+		// Sync 1 removes `deleted-bad` and unlinks legacy `models.yaml` on both host seed dir and container.
+		await client.applyAgentSeed(seedB64, [botId], { preferSeed: true, removedProviders: ["deleted-bad"] });
+		const hostAfter1 = await fs.readFile(path.join(hostSeedDir, "models.yml"), "utf8");
+		expect(hostAfter1).toContain("keep-remote");
+		expect(hostAfter1).toContain("seed-ok");
+		expect(hostAfter1).not.toContain("deleted-bad");
+		await expect(fs.stat(path.join(hostSeedDir, "models.yaml"))).rejects.toThrow();
+
+		const containerAfter1 = dec.decode(containerFiles.get("/data/.omp/agent/models.yml")!);
+		expect(containerAfter1).toContain("keep-remote");
+		expect(containerAfter1).toContain("seed-ok");
+		expect(containerAfter1).not.toContain("deleted-bad");
+		expect(containerFiles.has("/data/.omp/agent/models.yaml")).toBe(false);
+
+		// Sync 2 with empty removedProviders must NEVER resurrect `deleted-bad` on host or container.
+		await client.applyAgentSeed(seedB64, [botId], { preferSeed: true, removedProviders: [] });
+		const hostAfter2 = await fs.readFile(path.join(hostSeedDir, "models.yml"), "utf8");
+		const containerAfter2 = dec.decode(containerFiles.get("/data/.omp/agent/models.yml")!);
+		expect(hostAfter2).not.toContain("deleted-bad");
+		expect(containerAfter2).not.toContain("deleted-bad");
+		expect(hostAfter2).toContain("keep-remote");
+		expect(containerAfter2).toContain("keep-remote");
+	});
 });

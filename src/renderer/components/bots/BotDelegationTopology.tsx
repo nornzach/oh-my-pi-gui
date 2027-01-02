@@ -421,6 +421,8 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 	const cancellingRefsRef = useRef<Set<string>>(new Set());
 	const [retryingRefs, setRetryingRefs] = useState<Record<string, boolean>>({});
 	const retryingRefsRef = useRef<Set<string>>(new Set());
+	const [actionErrorsByRef, setActionErrorsByRef] = useState<Record<string, string>>({});
+	const [chainActionError, setChainActionError] = useState<string | null>(null);
 	const mountedRef = useRef(true);
 	const prevAttentionRef = useRef(hasLive || hasWaiting);
 
@@ -466,14 +468,48 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 	const forest = useMemo(() => buildDelegationForest(delegations), [delegations]);
 	if (mode === "hidden" || delegations.length === 0) return null;
 
+	const formatActionFailure = (raw: unknown): string => {
+		const detail =
+			raw instanceof Error
+				? raw.message
+				: typeof raw === "string" && raw.trim()
+					? raw.trim()
+					: t("bots.error.generic");
+		return t("bots.delegation.actionFailed", { error: detail });
+	};
+
+	const setNodeActionError = (workRef: string, message: string) => {
+		setActionErrorsByRef(prev => ({ ...prev, [workRef]: message }));
+	};
+
+	const clearNodeActionError = (workRef: string) => {
+		setActionErrorsByRef(prev => {
+			if (!(workRef in prev)) return prev;
+			const next = { ...prev };
+			delete next[workRef];
+			return next;
+		});
+	};
+
 	const handleCancelOne = (workRef: string) => {
 		if (cancellingRefsRef.current.has(workRef)) return;
 		cancellingRefsRef.current.add(workRef);
 		setCancellingRefs(prev => ({ ...prev, [workRef]: true }));
+		clearNodeActionError(workRef);
 		const cancelFn = onCancelDelegation ?? storeCancelDelegation;
 		void Promise.resolve()
 			.then(() => cancelFn(workRef))
-			.catch(() => undefined)
+			.then(res => {
+				if (!mountedRef.current) return;
+				if (res && typeof res === "object" && "ok" in res && (res as { ok?: unknown }).ok === false) {
+					const rawErr = "error" in res ? (res as { error?: unknown }).error : undefined;
+					setNodeActionError(workRef, formatActionFailure(rawErr));
+				}
+			})
+			.catch(err => {
+				if (!mountedRef.current) return;
+				setNodeActionError(workRef, formatActionFailure(err));
+			})
 			.finally(() => {
 				cancellingRefsRef.current.delete(workRef);
 				if (mountedRef.current) {
@@ -491,10 +527,21 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 		if (retryingRefsRef.current.has(workRef)) return;
 		retryingRefsRef.current.add(workRef);
 		setRetryingRefs(prev => ({ ...prev, [workRef]: true }));
+		clearNodeActionError(workRef);
 		const retryFn = onRetryDelegation ?? storeRetryDelegation;
 		void Promise.resolve()
 			.then(() => retryFn(workRef))
-			.catch(() => undefined)
+			.then(res => {
+				if (!mountedRef.current) return;
+				if (res && typeof res === "object" && "ok" in res && (res as { ok?: unknown }).ok === false) {
+					const rawErr = "error" in res ? (res as { error?: unknown }).error : undefined;
+					setNodeActionError(workRef, formatActionFailure(rawErr));
+				}
+			})
+			.catch(err => {
+				if (!mountedRef.current) return;
+				setNodeActionError(workRef, formatActionFailure(err));
+			})
 			.finally(() => {
 				retryingRefsRef.current.delete(workRef);
 				if (mountedRef.current) {
@@ -512,10 +559,29 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 		if (liveWorkRefs.length === 0 || stoppingAllRef.current) return;
 		stoppingAllRef.current = true;
 		setStoppingAll(true);
+		setChainActionError(null);
 		const cancelAllFn = onCancelDelegations ?? storeCancelDelegations;
 		void Promise.resolve()
 			.then(() => cancelAllFn(liveWorkRefs))
-			.catch(() => undefined)
+			.then(res => {
+				if (!mountedRef.current) return;
+				if (res && typeof res === "object") {
+					if ("ok" in res && (res as { ok?: unknown }).ok === false) {
+						const rawErr = "error" in res ? (res as { error?: unknown }).error : undefined;
+						setChainActionError(formatActionFailure(rawErr));
+					} else if ("failed" in res && typeof (res as { failed?: unknown }).failed === "number") {
+						const failed = (res as { failed: number }).failed;
+						if (failed > 0) {
+							const rawErr = "error" in res ? (res as { error?: unknown }).error : undefined;
+							setChainActionError(formatActionFailure(rawErr));
+						}
+					}
+				}
+			})
+			.catch(err => {
+				if (!mountedRef.current) return;
+				setChainActionError(formatActionFailure(err));
+			})
 			.finally(() => {
 				stoppingAllRef.current = false;
 				if (mountedRef.current) setStoppingAll(false);
@@ -715,6 +781,24 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 							</div>
 						)}
 
+						{actionErrorsByRef[delegation.workRef] && (
+							<div
+								role="alert"
+								data-bot-delegation-action-error={delegation.workRef}
+								className="mt-1.5 flex items-center justify-between gap-2 rounded-lg border border-(--omp-error)/30 bg-(--omp-error-dim) px-2 py-1 text-omp-xxs text-(--omp-error)"
+							>
+								<span className="min-w-0 flex-1 break-words">{actionErrorsByRef[delegation.workRef]}</span>
+								<button
+									type="button"
+									onClick={() => clearNodeActionError(delegation.workRef)}
+									aria-label={t("common.close")}
+									className="shrink-0 rounded p-0.5 hover:bg-(--omp-error)/15"
+								>
+									<X size={10} />
+								</button>
+							</div>
+						)}
+
 						{delegation.state === "waiting" && onAnswerDelegation && (
 							<InlineAskBackInput
 								key={delegation.id}
@@ -815,6 +899,24 @@ export const DelegationChainCard = memo(function DelegationChainCard({
 					<Square size={8} className="fill-current" />
 					{t("bots.delegation.stopAll", { count: liveWorkRefs.length })}
 				</button>
+			)}
+
+			{chainActionError && (
+				<div
+					role="alert"
+					data-bot-delegation-chain-error=""
+					className="flex w-full items-center justify-between gap-2 rounded-lg border border-(--omp-error)/30 bg-(--omp-error-dim) px-2.5 py-1 text-omp-xxs text-(--omp-error)"
+				>
+					<span className="min-w-0 flex-1 break-words">{chainActionError}</span>
+					<button
+						type="button"
+						onClick={() => setChainActionError(null)}
+						aria-label={t("common.close")}
+						className="shrink-0 rounded p-0.5 hover:bg-(--omp-error)/15"
+					>
+						<X size={10} />
+					</button>
+				</div>
 			)}
 
 			{showBody && (

@@ -1380,13 +1380,17 @@ export function BotRosterSidebar({
 
 	const unreadBriefingsByBot = useMemo(() => {
 		const counts = new Map<string, number>();
+		const mainBotId = bots.find(b => b.isMain)?.id ?? null;
 		for (const item of briefings) {
 			if (item.tier !== "silent_log" && item.readAt === null) {
 				counts.set(item.botId, (counts.get(item.botId) ?? 0) + 1);
+				if (mainBotId && item.botId !== mainBotId) {
+					counts.set(mainBotId, (counts.get(mainBotId) ?? 0) + 1);
+				}
 			}
 		}
 		return counts;
-	}, [briefings]);
+	}, [briefings, bots]);
 
 	const pendingExecutiveByBot = useMemo(() => {
 		const counts = new Map<string, number>();
@@ -1630,7 +1634,7 @@ export function BotRosterSidebar({
 				(pendingApprovalsByBot.get(bot.id) ?? 0) +
 				(pendingProposalsByBot.get(bot.id) ?? 0) +
 				(pendingExecutiveByBot.get(bot.id) ?? 0);
-			const unread = Math.max(unreadCounts[`bot:${bot.id}`] ?? 0, unreadBriefingsByBot.get(bot.id) ?? 0);
+			const unread = (unreadCounts[`bot:${bot.id}`] ?? 0) + (unreadBriefingsByBot.get(bot.id) ?? 0);
 			const working = activeRunBotIds.has(bot.id) || bot.status === "provisioning";
 			const failed = Boolean(failedRunByBot.get(bot.id) || failedAttention[`bot:${bot.id}`]);
 			const tier = computeBotAttention(bot, computers[bot.id], pending, unread, working, failed).tier;
@@ -1671,7 +1675,7 @@ export function BotRosterSidebar({
 						(pendingApprovalsByBot.get(bot.id) ?? 0) +
 						(pendingProposalsByBot.get(bot.id) ?? 0) +
 						(pendingExecutiveByBot.get(bot.id) ?? 0);
-					const unread = Math.max(unreadCounts[`bot:${bot.id}`] ?? 0, unreadBriefingsByBot.get(bot.id) ?? 0);
+					const unread = (unreadCounts[`bot:${bot.id}`] ?? 0) + (unreadBriefingsByBot.get(bot.id) ?? 0);
 					const working = activeRunBotIds.has(bot.id) || bot.status === "provisioning";
 					const failed = Boolean(failedRunByBot.get(bot.id) || failedAttention[`bot:${bot.id}`]);
 					const { tier } = computeBotAttention(bot, computers[bot.id], pending, unread, working, failed);
@@ -1722,7 +1726,7 @@ export function BotRosterSidebar({
 				(pendingApprovalsByBot.get(bot.id) ?? 0) +
 				(pendingProposalsByBot.get(bot.id) ?? 0) +
 				(pendingExecutiveByBot.get(bot.id) ?? 0);
-			const unread = Math.max(unreadCounts[`bot:${bot.id}`] ?? 0, unreadBriefingsByBot.get(bot.id) ?? 0);
+			const unread = (unreadCounts[`bot:${bot.id}`] ?? 0) + (unreadBriefingsByBot.get(bot.id) ?? 0);
 			const working = activeRunBotIds.has(bot.id) || bot.status === "provisioning";
 			const failed = Boolean(failedRunByBot.get(bot.id) || failedAttention[`bot:${bot.id}`]);
 			const { tier } = computeBotAttention(bot, computers[bot.id], pending, unread, working, failed);
@@ -2346,7 +2350,7 @@ export function BotRosterSidebar({
 	const renderActiveBotRow = (bot: BotProfile, tierKind: "chief" | "sub", subbotDepth = 0) => {
 		const selected = effectiveTarget?.kind === "bot" && effectiveTarget.id === bot.id;
 		const targetKey = `bot:${bot.id}`;
-		const unread = Math.max(unreadCounts[targetKey] ?? 0, unreadBriefingsByBot.get(bot.id) ?? 0);
+		const unread = (unreadCounts[targetKey] ?? 0) + (unreadBriefingsByBot.get(bot.id) ?? 0);
 		const pendingCount = pendingApprovalsByBot.get(bot.id) ?? 0;
 		const pendingProposals = pendingProposalsByBot.get(bot.id) ?? 0;
 		const pendingExecutive = pendingExecutiveByBot.get(bot.id) ?? 0;

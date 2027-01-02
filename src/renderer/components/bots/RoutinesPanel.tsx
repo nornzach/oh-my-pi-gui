@@ -39,6 +39,7 @@ import { useMinuteTick } from "../../lib/now-tick";
 import { useBotHostStore } from "../../stores/bot-host";
 import { Button, ConfirmDialog, Input, Modal, TextArea } from "../common";
 import { SwitchTrack } from "../common/SwitchTrack";
+import { ModelValueSelect } from "../settings/ModelValueSelect";
 import { scheduleLabel, untilLabel } from "../tasks/task-format";
 import { BotActionError, botErrorMessage } from "./BotFeedback";
 import { formatBotExactDateTime, formatBotMessageTimestamp } from "./bot-time";
@@ -222,6 +223,11 @@ export function RoutinesPanel({ bot = null, group = null, onClose }: RoutinesPan
 	const allProposals = useBotHostStore(state => state.routineProposals);
 	const allRuns = useBotHostStore(state => state.runs);
 	const dailyRoutineRunsByBot = useBotHostStore(state => state.dailyRoutineRunsByBot);
+	const remoteModels = useBotHostStore(state => state.remoteModels);
+	const remoteModelsLoaded = useBotHostStore(state => state.remoteModelsLoaded);
+	const remoteModelsLoading = useBotHostStore(state => state.remoteModelsLoading);
+	const remoteModelsError = useBotHostStore(state => state.remoteModelsError);
+	const loadRemoteModels = useBotHostStore(state => state.loadRemoteModels);
 	const sendMessage = useBotHostStore(state => state.sendMessage);
 	const sendGroupMessage = useBotHostStore(state => state.sendGroupMessage);
 	const createRoutine = useBotHostStore(state => state.createRoutine);
@@ -755,6 +761,19 @@ export function RoutinesPanel({ bot = null, group = null, onClose }: RoutinesPan
 	const [savingEditor, setSavingEditor] = useState(false);
 	const [editorError, setEditorError] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
+
+	const isRemoteConnected = hostMode !== "local" && (connected || connectionState === "connected");
+	const modelsLoading = isRemoteConnected && !remoteModelsLoaded;
+	const remoteCandidates = useMemo(
+		() => remoteModels.map(item => ({ provider: item.provider, id: item.id, name: item.name })),
+		[remoteModels],
+	);
+
+	useEffect(() => {
+		if (editorOpen && isRemoteConnected) {
+			void loadRemoteModels(effectiveBot?.id);
+		}
+	}, [editorOpen, isRemoteConnected, effectiveBot?.id, loadRemoteModels]);
 
 	const openCreateEditor = () => {
 		setEditingRoutine(null);
@@ -2044,28 +2063,58 @@ export function RoutinesPanel({ bot = null, group = null, onClose }: RoutinesPan
 									<label className="block text-(--omp-muted)" htmlFor={`${fieldId}-routine-model`}>
 										{t("bots.routines.modelLabel")}
 									</label>
-									<Input
+									<ModelValueSelect
 										id={`${fieldId}-routine-model`}
-										data-routine-model=""
-										fieldSize="xs"
+										kind="model"
 										value={editModel}
-										onChange={e => setEditModel(e.target.value)}
+										onCommit={setEditModel}
 										placeholder={t("bots.routines.modelPlaceholder")}
-										className="min-h-8 font-mono"
+										candidates={hostMode !== "local" ? remoteCandidates : undefined}
+										candidatesLoading={hostMode !== "local" ? modelsLoading : undefined}
+										candidatesError={hostMode !== "local" ? remoteModelsError : undefined}
+										refreshingCandidates={hostMode !== "local" ? remoteModelsLoading : false}
+										onRefreshCandidates={
+											hostMode !== "local" && !isRemoteDisconnected
+												? () => void loadRemoteModels(effectiveBot?.id, { refresh: true })
+												: undefined
+										}
+										onRetryCandidates={
+											hostMode !== "local" && !isRemoteDisconnected
+												? () => void loadRemoteModels(effectiveBot?.id)
+												: undefined
+										}
+										allowCustom
+										triggerProps={{ "data-routine-model": "" }}
+										triggerClassName="h-8 py-1 text-omp-xs"
 									/>
 								</div>
 								<div className="space-y-1">
 									<label className="block text-(--omp-muted)" htmlFor={`${fieldId}-routine-gate-model`}>
 										{t("bots.routines.gateModelLabel")}
 									</label>
-									<Input
+									<ModelValueSelect
 										id={`${fieldId}-routine-gate-model`}
-										data-routine-gate-model=""
-										fieldSize="xs"
+										kind="model"
 										value={editGateModel}
-										onChange={e => setEditGateModel(e.target.value)}
+										onCommit={setEditGateModel}
 										placeholder={t("bots.routines.gateModelPlaceholder")}
-										className="min-h-8 font-mono"
+										candidates={hostMode !== "local" ? remoteCandidates : undefined}
+										candidatesLoading={hostMode !== "local" ? modelsLoading : undefined}
+										candidatesError={hostMode !== "local" ? remoteModelsError : undefined}
+										refreshingCandidates={hostMode !== "local" ? remoteModelsLoading : false}
+										onRefreshCandidates={
+											hostMode !== "local" && !isRemoteDisconnected
+												? () => void loadRemoteModels(effectiveBot?.id, { refresh: true })
+												: undefined
+										}
+										onRetryCandidates={
+											hostMode !== "local" && !isRemoteDisconnected
+												? () => void loadRemoteModels(effectiveBot?.id)
+												: undefined
+										}
+										allowCustom
+										triggerProps={{ "data-routine-gate-model": "" }}
+										triggerClassName="h-8 py-1 text-omp-xs"
 									/>
 								</div>
 							</div>

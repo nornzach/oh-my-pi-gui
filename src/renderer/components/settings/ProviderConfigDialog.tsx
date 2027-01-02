@@ -133,7 +133,10 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 	const refreshProviders = useModelStore(state => state.refreshProviders);
 	const rpc = useTabRpc();
 	const nextKey = useRef(1);
-	const readonly = editing?.builtin ?? false;
+	// UX-A01: Existing legacy models.yml overrides of built-in providers are editable
+	// (keeping `id` immutable) so users can fix URL/models/API key, remove API key, or reset to built-in.
+	const isBuiltinOverride = editing?.builtin === true;
+	const readonly = false;
 
 	const [id, setId] = useState(editing?.id ?? "");
 	const [api, setApi] = useState<CustomProviderApi>(
@@ -466,9 +469,12 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 	return (
 		<div className="flex max-h-[70vh] flex-col">
 			<div ref={formRef} className="flex flex-1 flex-col gap-3 overflow-y-auto p-4">
-				{readonly && (
-					<div className="rounded-md border border-(--omp-border-muted) bg-transparent px-3 py-2 text-omp-md text-(--omp-muted)">
-						{t("providerCfg.form.builtinReadonly")}
+				{isBuiltinOverride && (
+					<div
+						data-provider-builtin-override-notice=""
+						className="rounded-md border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-3 py-2 text-omp-md text-(--omp-text)"
+					>
+						{t("providerCfg.form.builtinOverrideNotice")}
 					</div>
 				)}
 
@@ -918,7 +924,7 @@ function ProviderForm({ editing, existing, directEdit, onBack, onSaved, onCancel
 						onClick={onDelete}
 						disabled={submitting}
 					>
-						{t("providerCfg.list.delete")}
+						{isBuiltinOverride ? t("providerCfg.list.resetToBuiltin") : t("providerCfg.list.delete")}
 					</Button>
 				)}
 				<Button variant="ghost" onClick={close} disabled={submitting}>
@@ -1008,11 +1014,11 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 			if (loadSeqRef.current !== seq) return;
 			useCustomProvidersStore.getState().setConfigs(list);
 			setProviders(list);
-			// Opening without an explicit provider when zero custom providers exist skips
+			// Opening without an explicit provider when zero models.yml entries exist skips
 			// the empty list so the user lands directly on the add-provider form.
 			if (!autoRedirectCheckedRef.current && editProviderRef.current === null) {
 				autoRedirectCheckedRef.current = true;
-				if (list.every(provider => provider.builtin)) {
+				if (list.length === 0) {
 					setAutoOpenedNew(true);
 					setView({ kind: "form", editing: null });
 				}
@@ -1272,6 +1278,9 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 													key={provider.id}
 													provider={provider}
 													displayName={displayNameById.get(provider.id)}
+													onEdit={p => setView({ kind: "form", editing: p })}
+													onDelete={setPendingDelete}
+													deleteLabel={t("providerCfg.list.resetToBuiltin")}
 													t={t}
 												/>
 											))}
@@ -1291,14 +1300,18 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 					if (!deleting) setPendingDelete(null);
 				}}
 				size="sm"
-				title={t("providerCfg.delete.title")}
+				title={pendingDelete?.builtin ? t("providerCfg.delete.resetTitle") : t("providerCfg.delete.title")}
 			>
 				<p className="text-omp-lg leading-relaxed text-(--omp-muted)">
-					{t("providerCfg.delete.body", { id: pendingDelete ? friendlyProviderLabel(pendingDelete.id) : "" })}
+					{pendingDelete?.builtin
+						? t("providerCfg.delete.resetBody", { id: friendlyProviderLabel(pendingDelete.id) })
+						: t("providerCfg.delete.body", {
+								id: pendingDelete ? friendlyProviderLabel(pendingDelete.id) : "",
+							})}
 				</p>
 				{/* Deleting the provider the session runs on leaves the composer on a
 					model that no longer exists; say so before, not after the next send. */}
-				{pendingDelete && activeModel?.provider === pendingDelete.id && (
+				{pendingDelete && !pendingDelete.builtin && activeModel?.provider === pendingDelete.id && (
 					<p role="alert" className="mt-3 text-omp-md leading-relaxed text-(--omp-warning)">
 						{t("providerCfg.delete.inUse", { model: activeModel.name ?? activeModel.id })}
 					</p>
@@ -1308,7 +1321,7 @@ export function ProviderConfigDialog({ open, onClose, editProvider = null }: Pro
 						{t("providerCfg.delete.cancel")}
 					</Button>
 					<Button loading={deleting} onClick={() => void confirmDelete()} variant="danger">
-						{t("providerCfg.delete.confirm")}
+						{pendingDelete?.builtin ? t("providerCfg.delete.resetConfirm") : t("providerCfg.delete.confirm")}
 					</Button>
 				</div>
 			</Modal>

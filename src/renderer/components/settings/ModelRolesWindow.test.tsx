@@ -352,4 +352,41 @@ describe("ModelRolesWindow thinking levels", () => {
 		expect(listbox?.hasAttribute("data-owns-escape")).toBe(true);
 		expect(useUiStore.getState().modelRolesOpen).toBe(true);
 	});
+
+	it("UX-A07c: flags unavailable saved models with a badge and keeps the thinking selector visible to reset level", async () => {
+		const { setModelRole } = installRpc(async () => ({
+			success: true,
+			data: {
+				roles: [
+					{
+						id: "smol",
+						name: "Fast",
+						section: "chat",
+						source: "settings",
+						model: "removed-provider/ghost:high",
+						selected: { provider: "removed-provider", id: "ghost", thinkingLevel: "high" },
+						candidates: [
+							{ provider: "acme", id: "lite", name: "Lite", kind: "chat", thinkingLevels: ["inherit", "off"] },
+						],
+					},
+				],
+			},
+		}));
+		useSessionStore.getState().setStatus("ready", "/repo");
+		useUiStore.getState().openModelRoles();
+		await mount(<ModelRolesWindow />);
+
+		expect(document.body.querySelector("[data-role-unavailable]")).not.toBeNull();
+		const select = byLabel("Thinking level for Fast") as HTMLSelectElement | undefined;
+		expect(select).toBeDefined();
+		expect(select?.value).toBe("high");
+
+		const inherit = [...(select?.querySelectorAll("option") ?? [])].find(option => option.value === "inherit");
+		expect(inherit).toBeDefined();
+		await act(async () => {
+			if (inherit) inherit.selected = true;
+			select?.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		expect(setModelRole).toHaveBeenCalledWith("smol", "removed-provider/ghost", "inherit");
+	});
 });

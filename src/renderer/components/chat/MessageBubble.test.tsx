@@ -4,10 +4,11 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentMessage, ImageContent } from "../../../shared/rpc-types";
-import { I18nProvider } from "../../lib/i18n";
+import { I18nProvider, translate } from "../../lib/i18n";
 import { useMessagesStore } from "../../stores/messages";
 import { useSessionStore } from "../../stores/session";
 import { useSettingsStore } from "../../stores/settings";
+import { useTabsStore } from "../../stores/tabs";
 import { useToastStore } from "../../stores/toast";
 import { useToolsStore } from "../../stores/tools";
 import { useUiStore } from "../../stores/ui";
@@ -1101,6 +1102,137 @@ describe("MessageBubble ended replies", () => {
 			host.remove();
 			delete (window as unknown as { omp?: unknown }).omp;
 			useMessagesStore.setState({ messages: [], liveMessages: [] });
+			useToastStore.setState({ toasts: [] });
+		}
+	});
+
+	it("prompts with ConfirmDialog before interrupting an active streaming turn on Edit or Branch (UX-B11)", async () => {
+		const branch = vi.fn(async () => ({
+			type: "response" as const,
+			command: "branch",
+			success: true as const,
+			data: { text: "original prompt", cancelled: false },
+		}));
+		const prompt = vi.fn(async () => ({
+			type: "response" as const,
+			command: "prompt",
+			success: true as const,
+			data: {},
+		}));
+		const forkFrom = vi.fn(async () => ({
+			type: "response" as const,
+			command: "fork_from",
+			success: true as const,
+			data: { sessionPath: "/tmp/forked.jsonl" },
+		}));
+		const getState = vi.fn(async () => ({
+			type: "response" as const,
+			command: "get_state",
+			success: true as const,
+			data: {},
+		}));
+		const getTranscript = vi.fn(async () => ({
+			type: "response" as const,
+			command: "get_transcript",
+			success: true as const,
+			data: { messages: [] },
+		}));
+		(window as unknown as { omp?: unknown }).omp = {
+			rpc: { branch, prompt, forkFrom, getState, getTranscript, getSessionTree: vi.fn() },
+			tabs: { create: vi.fn(async () => null) },
+		};
+		useTabsStore.setState({
+			tabs: [{ id: "tab-stream", cwd: "/work", status: "running", kind: "agent", unreadDone: false }],
+			activeTabId: "tab-stream",
+		});
+		useSessionStore.setState({ isStreaming: true, status: "ready", switchPending: null });
+
+		const userMessage: AgentMessage = {
+			role: "user",
+			entryId: "user-stream-entry",
+			content: [{ type: "text", text: "original prompt" }],
+			timestamp: "2026-08-06T00:00:00.000Z",
+		};
+		const host = document.createElement("div");
+		document.body.appendChild(host);
+		const root = createRoot(host as never);
+
+		const reactProps = (element: Element): Record<string, (...args: unknown[]) => void> => {
+			const key = Object.keys(element).find(name => name.startsWith("__reactProps$"));
+			return key
+				? ((element as unknown as Record<string, unknown>)[key] as Record<string, (...args: unknown[]) => void>)
+				: {};
+		};
+
+		try {
+			await act(async () => {
+				root.render(
+					<I18nProvider>
+						<MessageBubble message={userMessage} />
+					</I18nProvider>,
+				);
+			});
+
+			// 1. Trigger Edit while streaming, submit edit -> ConfirmDialog appears without branching yet.
+			await act(async () => {
+				reactProps(host.querySelector('button[aria-label="Edit and resend from here"]')!).onClick?.();
+			});
+			await act(async () => {
+				reactProps(host.querySelector("textarea")!).onChange?.({ target: { value: "edited while streaming" } });
+			});
+			const sendButton = [...host.querySelectorAll("button")].find(btn => btn.textContent?.trim() === "Send")!;
+			await act(async () => {
+				reactProps(sendButton).onClick?.();
+			});
+			expect(branch).not.toHaveBeenCalled();
+			expect(document.body.textContent).toContain(translate("message.interruptStreamingTitle"));
+			expect(document.body.textContent).toContain(translate("message.interruptStreamingBody"));
+
+			// Cancelling keeps the inline editor open and never interrupts.
+			const cancelBtn = [...document.body.querySelectorAll('[role="dialog"] button')].find(
+				btn => btn.textContent?.trim() === translate("common.cancel"),
+			)!;
+			await act(async () => {
+				reactProps(cancelBtn).onClick?.();
+			});
+			expect(branch).not.toHaveBeenCalled();
+			expect(host.querySelector("textarea")).not.toBeNull();
+
+			// Submitting again and confirming proceeds with branch(entryId, true) + prompt.
+			await act(async () => {
+				reactProps(sendButton).onClick?.();
+			});
+			const confirmBtn = [...document.body.querySelectorAll('[role="dialog"] button')].find(
+				btn => btn.textContent?.trim() === translate("message.interruptStreamingConfirm"),
+			)!;
+			await act(async () => {
+				reactProps(confirmBtn).onClick?.();
+			});
+			expect(branch).toHaveBeenCalledWith("user-stream-entry", true);
+			expect(prompt).toHaveBeenCalledWith("edited while streaming", undefined);
+
+			// 2. Trigger Branch while still streaming -> ConfirmDialog appears before forking.
+			useSessionStore.setState({ isStreaming: true });
+			const branchBtn = host.querySelector('button[aria-label="Branch to a new tab from here"]')!;
+			await act(async () => {
+				reactProps(branchBtn).onClick?.();
+			});
+			expect(forkFrom).not.toHaveBeenCalled();
+			expect(document.body.textContent).toContain(translate("message.interruptStreamingTitle"));
+
+			const confirmBranchBtn = [...document.body.querySelectorAll('[role="dialog"] button')].find(
+				btn => btn.textContent?.trim() === translate("message.interruptStreamingConfirm"),
+			)!;
+			await act(async () => {
+				reactProps(confirmBranchBtn).onClick?.();
+			});
+			expect(forkFrom).toHaveBeenCalledWith("user-stream-entry");
+		} finally {
+			await act(async () => root.unmount());
+			host.remove();
+			delete (window as unknown as { omp?: unknown }).omp;
+			useSessionStore.setState({ isStreaming: false, switchPending: null });
+			useTabsStore.setState({ tabs: [], activeTabId: null });
 			useToastStore.setState({ toasts: [] });
 		}
 	});

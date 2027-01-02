@@ -558,6 +558,7 @@ export const BotTerminalPane = memo(function BotTerminalPane({ botId, disabled =
 					<Input
 						fieldSize="xs"
 						data-bot-terminal-search-input=""
+						data-owns-escape=""
 						wrapperClassName="min-w-0 flex-1"
 						value={searchQuery}
 						onChange={event => {
@@ -572,6 +573,9 @@ export const BotTerminalPane = memo(function BotTerminalPane({ botId, disabled =
 								if (event.shiftKey) searchRef.current?.findPrevious(searchQuery);
 								else searchRef.current?.findNext(searchQuery);
 							} else if (event.key === "Escape") {
+								event.preventDefault();
+								event.stopPropagation();
+								event.nativeEvent.stopImmediatePropagation?.();
 								setSearchOpen(false);
 							}
 						}}

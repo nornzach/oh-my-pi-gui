@@ -200,8 +200,8 @@ export function DefaultModelSetting() {
 						<ModelValueSelect
 							kind="model"
 							value={currentValue}
-							candidates={candidates.length > 0 ? candidates : undefined}
-							allowCustom={candidates.length === 0}
+							candidates={candidates}
+							allowCustom={false}
 							disabled={!sidecarReady || busy}
 							placeholder={t("modelRoles.default")}
 							onCommit={value => void commitModel(value)}

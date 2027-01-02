@@ -1,6 +1,12 @@
 import { parseHTML } from "linkedom";
 import { afterEach, describe, expect, it } from "vitest";
-import { hasBlockingPopup, isTopmostDialog, registerDialogLayer } from "./dialog-layer";
+import {
+	hasBlockingPopup,
+	isTopmostDialog,
+	isTopmostFloatingLayer,
+	registerDialogLayer,
+	registerFloatingLayer,
+} from "./dialog-layer";
 
 const parsed = parseHTML("<html><body></body></html>");
 Object.assign(globalThis, {
@@ -113,5 +119,35 @@ describe("dialog interaction layers", () => {
 		contextMenu.setAttribute("role", "menu");
 		parsed.document.body.appendChild(contextMenu);
 		expect(hasBlockingPopup(topDialog, { ignore: selectWrapper })).toBe(true);
+	});
+
+	it("registered floating [role='dialog'] popovers never block isTopmostDialog and auto-dismiss on modal open (UX-B03)", () => {
+		const modal = parsed.document.createElement("div");
+		modal.setAttribute("role", "dialog");
+		const floatingPopover = parsed.document.createElement("div");
+		floatingPopover.setAttribute("role", "dialog");
+		const trigger = parsed.document.createElement("button");
+		const onDismiss = () => {
+			dismissCount += 1;
+		};
+		let dismissCount = 0;
+
+		// Floating popover is open first and owns Escape while no modal is open.
+		parsed.document.body.append(trigger, floatingPopover);
+		cleanups.push(registerFloatingLayer(floatingPopover, trigger, onDismiss));
+		expect(isTopmostFloatingLayer(floatingPopover)).toBe(true);
+
+		// Even when the modal is inserted earlier in DOM than the floating popover,
+		// the floating popover must never hijack isTopmostDialog from a registered modal.
+		parsed.document.body.insertBefore(modal, floatingPopover);
+		const unregisterModal = registerDialogLayer(modal);
+		cleanups.push(unregisterModal);
+		expect(dismissCount).toBe(1);
+		expect(isTopmostDialog(modal)).toBe(true);
+		expect(isTopmostFloatingLayer(floatingPopover)).toBe(false);
+
+		unregisterModal();
+		modal.remove();
+		expect(isTopmostFloatingLayer(floatingPopover)).toBe(true);
 	});
 });

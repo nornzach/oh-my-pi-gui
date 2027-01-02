@@ -7,12 +7,14 @@
  * the persist rejects, so a row never stays pinned across a restart.
  */
 import { create } from "zustand";
+import type { IpcSidebarPrefsBlob, IpcSidebarPrefsPatch } from "../../shared/ipc-types";
 import { describeError } from "../lib/errors";
 import { translate } from "../lib/i18n";
 import { optimisticWrite } from "../lib/optimistic";
 import { toast } from "./toast";
 
 const PREFS_KEY = "sidebar";
+let unsubscribeSidebarChanged: (() => void) | null = null;
 
 interface SidebarPrefsBlob {
 	registeredWorkspaces?: string[];
@@ -130,14 +132,60 @@ function prefsBlob(state: SidebarPrefsStore): SidebarPrefsBlob {
 	};
 }
 
-/** Recency bookkeeping: a lost write costs an ordering hint, nothing the user
- *  set out to do, so it stays fire-and-forget. */
-function persist(get: () => SidebarPrefsStore): void {
-	void writePrefs(get);
+function normalizeSidebarBlob(
+	blob: Partial<IpcSidebarPrefsBlob> | SidebarPrefsBlob | null | undefined,
+): Pick<
+	SidebarPrefsStore,
+	| "registeredWorkspaces"
+	| "pinnedGroups"
+	| "pinnedSessions"
+	| "pinnedNavIds"
+	| "archivedSessions"
+	| "groupAliases"
+	| "sessionTags"
+	| "workspaceLastUsed"
+	| "workspaceSort"
+> {
+	return {
+		registeredWorkspaces: Array.isArray(blob?.registeredWorkspaces)
+			? [...new Set(blob.registeredWorkspaces.filter(path => typeof path === "string" && path.length > 0))]
+			: [],
+		pinnedGroups: Array.isArray(blob?.pinnedGroups) ? blob.pinnedGroups : [],
+		pinnedSessions: Array.isArray(blob?.pinnedSessions) ? blob.pinnedSessions : [],
+		pinnedNavIds: Array.isArray(blob?.pinnedNavIds)
+			? [...new Set(blob.pinnedNavIds.filter((id): id is string => typeof id === "string" && id.length > 0))]
+			: null,
+		archivedSessions: Array.isArray(blob?.archivedSessions) ? blob.archivedSessions : [],
+		groupAliases: blob?.groupAliases && typeof blob.groupAliases === "object" ? blob.groupAliases : {},
+		sessionTags: validTagsMap(blob?.sessionTags),
+		workspaceLastUsed: validRecencyMap(blob?.workspaceLastUsed),
+		workspaceSort: blob?.workspaceSort === "name" ? "name" : "recent",
+	};
 }
 
-async function writePrefs(get: () => SidebarPrefsStore): Promise<{ success: boolean; error?: string }> {
+/** Recency/cleanup bookkeeping: fire-and-forget atomic patch (or fallback full write). */
+function persistPatchFireAndForget(
+	patch: IpcSidebarPrefsPatch,
+	get: () => SidebarPrefsStore,
+	set: (partial: Partial<SidebarPrefsStore>) => void,
+): void {
+	void writePrefsPatch(patch, get, set);
+}
+
+async function writePrefsPatch(
+	patch: IpcSidebarPrefsPatch,
+	get: () => SidebarPrefsStore,
+	set: (partial: Partial<SidebarPrefsStore>) => void,
+): Promise<{ success: boolean; error?: string }> {
 	try {
+		const patchSidebar = window.omp?.prefs?.patchSidebar;
+		if (typeof patchSidebar === "function") {
+			const updated = await patchSidebar(patch);
+			if (updated && typeof updated === "object") {
+				set(normalizeSidebarBlob(updated));
+			}
+			return { success: true };
+		}
 		await window.omp.prefs.set(PREFS_KEY, prefsBlob(get()));
 		return { success: true };
 	} catch (cause) {
@@ -159,22 +207,15 @@ export const useSidebarPrefs = create<SidebarPrefsStore>()((set, get) => ({
 
 	hydrate: async () => {
 		if (get().hydrated) return;
+		if (!unsubscribeSidebarChanged && typeof window.omp?.prefs?.onSidebarPrefsChanged === "function") {
+			unsubscribeSidebarChanged = window.omp.prefs.onSidebarPrefsChanged(blob => {
+				set({ ...normalizeSidebarBlob(blob), hydrated: true });
+			});
+		}
 		try {
 			const blob = (await window.omp.prefs.get(PREFS_KEY)) as SidebarPrefsBlob | null | undefined;
 			set({
-				registeredWorkspaces: Array.isArray(blob?.registeredWorkspaces)
-					? [...new Set(blob.registeredWorkspaces.filter(path => typeof path === "string" && path.length > 0))]
-					: [],
-				pinnedGroups: Array.isArray(blob?.pinnedGroups) ? blob.pinnedGroups : [],
-				pinnedSessions: Array.isArray(blob?.pinnedSessions) ? blob.pinnedSessions : [],
-				pinnedNavIds: Array.isArray(blob?.pinnedNavIds)
-					? [...new Set(blob.pinnedNavIds.filter((id): id is string => typeof id === "string" && id.length > 0))]
-					: null,
-				archivedSessions: Array.isArray(blob?.archivedSessions) ? blob.archivedSessions : [],
-				groupAliases: blob?.groupAliases && typeof blob.groupAliases === "object" ? blob.groupAliases : {},
-				sessionTags: validTagsMap(blob?.sessionTags),
-				workspaceLastUsed: validRecencyMap(blob?.workspaceLastUsed),
-				workspaceSort: blob?.workspaceSort === "name" ? "name" : "recent",
+				...normalizeSidebarBlob(blob),
 				hydrated: true,
 			});
 		} catch {
@@ -187,13 +228,20 @@ export const useSidebarPrefs = create<SidebarPrefsStore>()((set, get) => ({
 		await optimisticWrite({
 			store: { getState: get, setState: set },
 			mutate: state => ({ registeredWorkspaces: [...state.registeredWorkspaces, cwd] }),
-			persist: () => writePrefs(get),
+			persist: () => writePrefsPatch({ op: "addWorkspace", cwd }, get, set),
 			onFailure: message => toast({ variant: "error", title: translate("titlebar.openProjectFailed"), message }),
 		});
 	},
 
 	removeWorkspace: async cwd => {
-		if (!get().registeredWorkspaces.includes(cwd)) return;
+		const current = get();
+		if (
+			!current.registeredWorkspaces.includes(cwd) &&
+			!current.pinnedGroups.includes(cwd) &&
+			!(cwd in current.groupAliases)
+		) {
+			return;
+		}
 		await optimisticWrite({
 			store: { getState: get, setState: set },
 			mutate: state => ({
@@ -201,7 +249,7 @@ export const useSidebarPrefs = create<SidebarPrefsStore>()((set, get) => ({
 				pinnedGroups: state.pinnedGroups.filter(item => item !== cwd),
 				groupAliases: Object.fromEntries(Object.entries(state.groupAliases).filter(([key]) => key !== cwd)),
 			}),
-			persist: () => writePrefs(get),
+			persist: () => writePrefsPatch({ op: "removeWorkspace", cwd }, get, set),
 			onFailure: message => toast({ variant: "error", title: translate("sidebar.removeWorkspaceFailed"), message }),
 		});
 	},
@@ -214,7 +262,7 @@ export const useSidebarPrefs = create<SidebarPrefsStore>()((set, get) => ({
 					? state.pinnedGroups.filter(item => item !== cwd)
 					: [...state.pinnedGroups, cwd],
 			}),
-			persist: () => writePrefs(get),
+			persist: () => writePrefsPatch({ op: "toggleGroupPin", cwd }, get, set),
 			onFailure: message => toast({ variant: "error", title: translate("sidebar.pinFailed"), message }),
 		}),
 
@@ -226,7 +274,7 @@ export const useSidebarPrefs = create<SidebarPrefsStore>()((set, get) => ({
 					? state.pinnedSessions.filter(item => item !== path)
 					: [...state.pinnedSessions, path],
 			}),
-			persist: () => writePrefs(get),
+			persist: () => writePrefsPatch({ op: "toggleSessionPin", path }, get, set),
 			onFailure: message => toast({ variant: "error", title: translate("sidebar.pinFailed"), message }),
 		}),
 
@@ -243,7 +291,7 @@ export const useSidebarPrefs = create<SidebarPrefsStore>()((set, get) => ({
 				else delete sessionTags[path];
 				return { sessionTags };
 			},
-			persist: () => writePrefs(get),
+			persist: () => writePrefsPatch({ op: "toggleSessionTag", path, tag }, get, set),
 			onFailure: message => toast({ variant: "error", title: translate("sidebar.tagFailed"), message }),
 		});
 	},
@@ -259,7 +307,7 @@ export const useSidebarPrefs = create<SidebarPrefsStore>()((set, get) => ({
 				else delete sessionTags[path];
 				return { sessionTags };
 			},
-			persist: () => writePrefs(get),
+			persist: () => writePrefsPatch({ op: "setSessionTags", path, tags: clean }, get, set),
 			onFailure: message => toast({ variant: "error", title: translate("sidebar.tagFailed"), message }),
 		});
 	},
@@ -272,7 +320,7 @@ export const useSidebarPrefs = create<SidebarPrefsStore>()((set, get) => ({
 				const rest = state.archivedSessions.filter(path => !changed.has(path));
 				return { archivedSessions: archived ? [...rest, ...changed] : rest };
 			},
-			persist: () => writePrefs(get),
+			persist: () => writePrefsPatch({ op: "setSessionsArchived", paths: [...paths], archived }, get, set),
 			onFailure: message => toast({ variant: "error", title: translate("sidebar.archiveFailed"), message }),
 		}),
 
@@ -294,7 +342,7 @@ export const useSidebarPrefs = create<SidebarPrefsStore>()((set, get) => ({
 			archivedSessions: state.archivedSessions.filter(path => !gone.has(path)),
 			sessionTags,
 		});
-		persist(get);
+		persistPatchFireAndForget({ op: "forgetSessions", paths: [...paths] }, get, set);
 	},
 
 	inheritSessions: heirs => {
@@ -320,27 +368,29 @@ export const useSidebarPrefs = create<SidebarPrefsStore>()((set, get) => ({
 			archivedSessions: inherited(state.archivedSessions),
 			sessionTags,
 		});
-		persist(get);
+		persistPatchFireAndForget({ op: "inheritSessions", heirs: Object.fromEntries(heirs.entries()) }, get, set);
 	},
 
-	setGroupAlias: (cwd, alias) =>
-		optimisticWrite({
+	setGroupAlias: (cwd, alias) => {
+		const normalizedAlias = alias?.trim() ? alias.trim() : null;
+		return optimisticWrite({
 			store: { getState: get, setState: set },
 			mutate: state => {
 				const groupAliases = { ...state.groupAliases };
-				if (alias?.trim()) groupAliases[cwd] = alias.trim();
+				if (normalizedAlias) groupAliases[cwd] = normalizedAlias;
 				else delete groupAliases[cwd];
 				return { groupAliases };
 			},
-			persist: () => writePrefs(get),
+			persist: () => writePrefsPatch({ op: "setGroupAlias", cwd, alias: normalizedAlias }, get, set),
 			onFailure: message => toast({ variant: "error", title: translate("sidebar.renameFailed"), message }),
-		}),
+		});
+	},
 
 	setWorkspaceSort: sort =>
 		optimisticWrite({
 			store: { getState: get, setState: set },
 			mutate: () => ({ workspaceSort: sort }),
-			persist: () => writePrefs(get),
+			persist: () => writePrefsPatch({ op: "setWorkspaceSort", sort }, get, set),
 			onFailure: message => toast({ variant: "error", title: translate("sidebar.sort.failed"), message }),
 		}),
 
@@ -348,7 +398,7 @@ export const useSidebarPrefs = create<SidebarPrefsStore>()((set, get) => ({
 		optimisticWrite({
 			store: { getState: get, setState: set },
 			mutate: () => ({ pinnedNavIds: ids }),
-			persist: () => writePrefs(get),
+			persist: () => writePrefsPatch({ op: "setPinnedNavIds", ids }, get, set),
 			onFailure: message => toast({ variant: "error", title: translate("sidebar.pinFailed"), message }),
 		}),
 
@@ -357,10 +407,12 @@ export const useSidebarPrefs = create<SidebarPrefsStore>()((set, get) => ({
 		const state = get();
 		const timestamp = nextTimestamp(state.workspaceLastUsed);
 		set({ workspaceLastUsed: touchedMap(state.workspaceLastUsed, cwd, timestamp, MAX_RECENT_WORKSPACES) });
-		persist(get);
+		persistPatchFireAndForget({ op: "touchWorkspace", cwd, timestamp }, get, set);
 	},
 
-	reset: () =>
+	reset: () => {
+		unsubscribeSidebarChanged?.();
+		unsubscribeSidebarChanged = null;
 		set({
 			registeredWorkspaces: [],
 			pinnedGroups: [],
@@ -372,5 +424,6 @@ export const useSidebarPrefs = create<SidebarPrefsStore>()((set, get) => ({
 			workspaceLastUsed: {},
 			workspaceSort: "recent",
 			hydrated: false,
-		}),
+		});
+	},
 }));

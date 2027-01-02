@@ -55,12 +55,15 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 	const [kindFilter, setKindFilter] = useState<"all" | BotMemoryKind>("all");
 	const [includeInvalidated, setIncludeInvalidated] = useState(false);
 	const [highlightedId, setHighlightedId] = useState<string | null>(null);
-	const [pendingFocusId, setPendingFocusId] = useState<string | null>(null);
+	const [pendingFocus, setPendingFocus] = useState<{ id: string; minEpoch: number } | null>(null);
+	const [refNotice, setRefNotice] = useState<string | null>(null);
+	const [refreshEpoch, setRefreshEpoch] = useState(0);
 	const [query, setQuery] = useState("");
 	const [items, setItems] = useState<BotMemoryItem[]>([]);
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState<string | null>(null);
 	const requestIdRef = useRef(0);
+	const refreshEpochRef = useRef(0);
 	const mountedRef = useRef(true);
 	const prevQueryRef = useRef("");
 	const savingRef = useRef(false);
@@ -108,6 +111,8 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 		setDeleteTarget(null);
 		setDeleteError(null);
 		setError(null);
+		setPendingFocus(null);
+		setRefNotice(null);
 	}, [scopeKey]);
 
 	const memoryRev = useBotHostStore(
@@ -139,7 +144,11 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 			if (!mountedRef.current || reqId !== requestIdRef.current) return;
 			setError(botErrorMessage(err));
 		} finally {
-			if (mountedRef.current && reqId === requestIdRef.current) setLoading(false);
+			if (mountedRef.current && reqId === requestIdRef.current) {
+				refreshEpochRef.current += 1;
+				setRefreshEpoch(refreshEpochRef.current);
+				setLoading(false);
+			}
 		}
 	}, [canQuery, includeInvalidated, kindFilter, listMemories, query, scope, scopeId]);
 
@@ -156,44 +165,68 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 	}, [highlightedId]);
 
 	useEffect(() => {
-		if (!pendingFocusId || !visibleItems.some(item => item.id === pendingFocusId)) return;
-		const node = itemRefs.current.get(pendingFocusId);
-		if (node) {
-			node.scrollIntoView?.({ block: "center", behavior: "smooth" });
-			setHighlightedId(pendingFocusId);
-			setPendingFocusId(null);
+		if (!pendingFocus) return;
+		if (visibleItems.some(item => item.id === pendingFocus.id)) {
+			const node = itemRefs.current.get(pendingFocus.id);
+			if (node) {
+				node.scrollIntoView?.({ block: "center", behavior: "smooth" });
+				setHighlightedId(pendingFocus.id);
+				setPendingFocus(null);
+				setRefNotice(null);
+			}
+			return;
 		}
-	}, [pendingFocusId, visibleItems]);
+		if (!loading && refreshEpoch >= pendingFocus.minEpoch) {
+			setPendingFocus(null);
+			setRefNotice(t("bots.memory.refNotFound"));
+		}
+	}, [loading, pendingFocus, refreshEpoch, t, visibleItems]);
 
 	const handleNavigateMemoryRef = useCallback(
 		(targetId: string, enableHistory = false) => {
+			setRefNotice(null);
+			let willRefetch = false;
 			if (enableHistory && !includeInvalidated) {
 				setIncludeInvalidated(true);
+				willRefetch = true;
 			}
 			if (kindFilter !== "all") {
 				const matched = itemsById.get(targetId);
 				if (!matched || matched.kind !== kindFilter) {
 					setKindFilter("all");
+					willRefetch = true;
 				}
 			}
-			const existingNode = itemRefs.current.get(targetId);
-			if (existingNode) {
-				existingNode.scrollIntoView?.({ block: "center", behavior: "smooth" });
-				setHighlightedId(targetId);
-			} else {
-				setPendingFocusId(targetId);
+			if (!itemsById.has(targetId) && query.trim()) {
+				setQuery("");
+				willRefetch = true;
 			}
+			if (!willRefetch) {
+				const existingNode = itemRefs.current.get(targetId);
+				if (existingNode) {
+					existingNode.scrollIntoView?.({ block: "center", behavior: "smooth" });
+					setHighlightedId(targetId);
+					setPendingFocus(null);
+					return;
+				}
+				if (!loading) {
+					setPendingFocus(null);
+					setRefNotice(t("bots.memory.refNotFound"));
+					return;
+				}
+			}
+			setPendingFocus({ id: targetId, minEpoch: refreshEpochRef.current + 1 });
 		},
-		[includeInvalidated, itemsById, kindFilter],
+		[includeInvalidated, itemsById, kindFilter, loading, query, t],
 	);
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: memoryRev triggers live reload when bot writes memory
 	useEffect(() => {
 		const queryChanged = prevQueryRef.current !== query;
 		prevQueryRef.current = query;
-		// Only debounce live search typing; initial open and scope changes load immediately
-		// so the panel never flashes "No memories yet" for 120ms (#139).
-		if (!queryChanged) {
+		// Only debounce live search typing; initial open, clearing search, and scope changes load immediately
+		// so the panel never flashes "No memories yet" for 120ms (#139) or delays ref navigation (UX-D11).
+		if (!queryChanged || !query.trim()) {
 			void refresh();
 			return;
 		}
@@ -419,6 +452,24 @@ export function BotMemoryPanel({ botId, groupId }: BotMemoryPanelProps) {
 			{error && (
 				<div className="mt-2 shrink-0">
 					<BotActionError message={error} onDismiss={() => setError(null)} />
+				</div>
+			)}
+
+			{refNotice && (
+				<div
+					data-memory-ref-notice=""
+					role="status"
+					className="mt-2 flex shrink-0 items-center justify-between gap-2 rounded-lg border border-(--omp-warning)/35 bg-(--omp-warning-dim) px-2.5 py-1.5 text-omp-xxs text-(--omp-warning)"
+				>
+					<span className="min-w-0 flex-1">{refNotice}</span>
+					<button
+						type="button"
+						aria-label={t("common.close")}
+						onClick={() => setRefNotice(null)}
+						className="shrink-0 rounded p-0.5 text-(--omp-warning) hover:bg-(--omp-warning)/15"
+					>
+						<X size={11} />
+					</button>
 				</div>
 			)}
 

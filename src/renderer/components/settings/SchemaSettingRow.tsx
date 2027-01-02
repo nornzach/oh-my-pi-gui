@@ -6,7 +6,7 @@ import { type TabRpc, useTabRpc } from "../../lib/tab-rpc";
  */
 
 import { AlertTriangle, Check, Eye, EyeOff, RotateCw } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { SettingEntry, SettingProvenance } from "../../../shared/rpc-types";
 import { describeError } from "../../lib/errors";
 import { cx } from "../../lib/format";
@@ -141,6 +141,12 @@ const MODEL_KEYED_RECORD_PATHS = new Set([
 	"tools.textToolCallModels",
 ]);
 
+export interface SettingsDirtyContextValue {
+	setDirty: (path: string, dirty: boolean) => void;
+}
+
+export const SettingsDirtyContext = createContext<SettingsDirtyContextValue | null>(null);
+
 function SchemaSettingRow({
 	entry,
 	value,
@@ -204,6 +210,14 @@ function SchemaSettingRow({
 			: (localizedEntry?.description ?? entry.description);
 	const baseDraft = draftFor(entry, value);
 	const dirty = draft !== null && draft !== baseDraft;
+	const dirtyContext = useContext(SettingsDirtyContext);
+	useEffect(() => {
+		if (!dirtyContext) return;
+		dirtyContext.setDirty(entry.path, dirty);
+		return () => {
+			dirtyContext.setDirty(entry.path, false);
+		};
+	}, [dirtyContext, entry.path, dirty]);
 
 	const commit = useCallback(
 		async (next: unknown): Promise<SaveOutcome> => {

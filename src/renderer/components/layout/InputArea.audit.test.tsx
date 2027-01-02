@@ -17,6 +17,7 @@ import { type SettingsStore, useSettingsStore } from "../../stores/settings";
 import { ensureTabRuntime } from "../../stores/tab-runtime";
 import { useTabsStore } from "../../stores/tabs";
 import { useUiStore } from "../../stores/ui";
+import { registerDialogLayer } from "../common/dialog-layer";
 import { InputArea } from "./InputArea";
 
 const { document, window, Event, CustomEvent, HTMLElement, Element, Node } = parseHTML("<html><body></body></html>");
@@ -57,12 +58,13 @@ const prefs = {
 	get: vi.fn(async () => undefined),
 	set: vi.fn(async () => {}),
 };
+const pathForFile = vi.fn((_file: File) => "");
 Object.assign(window, {
 	omp: {
 		rpc: { commandForTab, command: commandForTab },
 		events,
 		prefs,
-		app: { pathForFile: () => "" },
+		app: { pathForFile },
 	},
 });
 
@@ -72,6 +74,9 @@ let root: Root;
 beforeEach(() => {
 	commandForTab.mockReset();
 	commandForTab.mockResolvedValue({ type: "response" as const, command: "noop", success: true as const });
+	pathForFile.mockReset();
+	pathForFile.mockReturnValue("");
+	(window as unknown as { innerWidth: number }).innerWidth = 1280;
 	container = document.createElement("div") as unknown as HTMLElement;
 	document.body.appendChild(container as never);
 	root = createRoot(container as unknown as globalThis.Element);
@@ -517,5 +522,216 @@ describe("InputArea audit regressions", () => {
 		});
 		expect(document.querySelector("[data-current-workspace-control]")).toBeNull();
 		deleteSessionRuntime("tab-ws");
+	});
+
+	it("stages pasted non-image/non-audio files as attachments instead of falling through to text/plain (UX-B08)", async () => {
+		const runtime = ensureTabRuntime("tab-a");
+		sessionRuntimeStore<SessionStore>("tab-a", "session")?.setState({
+			sessionId: "s-a",
+			status: "ready",
+			cwd: "/work",
+		});
+		useTabsStore.setState({
+			tabs: [{ id: "tab-a", cwd: "/work", status: "ready", kind: "agent", unreadDone: false }],
+			activeTabId: "tab-a",
+		});
+		setFocusedSessionRuntime("tab-a");
+		pathForFile.mockImplementation((file: File) => `/work/docs/${file.name}`);
+
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<SessionRuntimeProvider runtime={runtime}>
+						<InputArea />
+					</SessionRuntimeProvider>
+				</I18nProvider>,
+			);
+		});
+
+		const textarea = container.querySelector("textarea") as unknown as HTMLTextAreaElement;
+		const pdfFile = new File(["%PDF-1.7"], "spec.pdf", { type: "application/pdf" });
+		const tsFile = new File(["export const x = 1;"], "index.ts", { type: "text/typescript" });
+		const pasteEvent = Object.assign(new Event("paste", { bubbles: true, cancelable: true }), {
+			clipboardData: {
+				files: [pdfFile, tsFile],
+				getData: () => "spec.pdf\nindex.ts",
+			},
+		});
+
+		await act(async () => {
+			textarea.dispatchEvent(pasteEvent);
+		});
+
+		expect(pasteEvent.defaultPrevented).toBe(true);
+		const composer = sessionRuntimeStore<ComposerStore>("tab-a", "composer")?.getState();
+		expect(composer?.draft).toBe("");
+		expect(composer?.files).toEqual([
+			{ name: "spec.pdf", path: "/work/docs/spec.pdf", mention: "@docs/spec.pdf" },
+			{ name: "index.ts", path: "/work/docs/index.ts", mention: "@docs/index.ts" },
+		]);
+	});
+
+	it("registers schedulePopover as a floating layer that yields to and auto-dismisses for overlying dialogs (UX-B03)", async () => {
+		const runtime = ensureTabRuntime("tab-a");
+		sessionRuntimeStore<SessionStore>("tab-a", "session")?.setState({
+			sessionId: "s-a",
+			status: "ready",
+			cwd: "/work",
+		});
+		useTabsStore.setState({
+			tabs: [{ id: "tab-a", cwd: "/work", status: "ready", kind: "agent", unreadDone: false }],
+			activeTabId: "tab-a",
+		});
+		setFocusedSessionRuntime("tab-a");
+
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<SessionRuntimeProvider runtime={runtime}>
+						<InputArea />
+					</SessionRuntimeProvider>
+				</I18nProvider>,
+			);
+		});
+
+		const scheduleTrigger = container.querySelector(
+			`button[aria-label="${translate("schedule.button")}"]`,
+		) as HTMLButtonElement | null;
+		expect(scheduleTrigger).not.toBeNull();
+
+		await act(async () => {
+			scheduleTrigger?.click();
+		});
+		expect(document.querySelector(".omp-schedule-popover")).not.toBeNull();
+
+		// Opening a registered modal dialog above schedulePopover auto-dismisses it cleanly.
+		const modal = document.createElement("div") as unknown as HTMLElement;
+		modal.setAttribute("role", "dialog");
+		document.body.appendChild(modal);
+		let unregisterModal: () => void = () => {};
+		await act(async () => {
+			unregisterModal = registerDialogLayer(modal);
+		});
+		expect(scheduleTrigger?.getAttribute("aria-expanded")).toBe("false");
+		unregisterModal();
+		modal.remove();
+	});
+
+	it("preserves YOLO ConfirmDialog and ComposerModes Escape/click isolation inside compact runSettingsMenu (UX-B04)", async () => {
+		(window as unknown as { innerWidth: number }).innerWidth = 480;
+		const runtime = ensureTabRuntime("tab-a");
+		sessionRuntimeStore<SessionStore>("tab-a", "session")?.setState({
+			sessionId: "s-a",
+			status: "ready",
+			cwd: "/work",
+		});
+		sessionRuntimeStore<SettingsStore>("tab-a", "settings")?.setState({
+			approvalMode: "write",
+			approvalModeOverridden: false,
+		});
+		useSettingsStore.setState({ approvalMode: "write", approvalModeOverridden: false });
+		useTabsStore.setState({
+			tabs: [{ id: "tab-a", cwd: "/work", status: "ready", kind: "agent", unreadDone: false }],
+			activeTabId: "tab-a",
+		});
+		setFocusedSessionRuntime("tab-a");
+
+		await act(async () => {
+			root.render(
+				<I18nProvider>
+					<SessionRuntimeProvider runtime={runtime}>
+						<InputArea />
+					</SessionRuntimeProvider>
+				</I18nProvider>,
+			);
+		});
+
+		const overflowTrigger = container.querySelector(
+			"[data-run-settings-overflow-trigger]",
+		) as HTMLButtonElement | null;
+		expect(overflowTrigger).not.toBeNull();
+
+		// 1. Open compact runSettingsMenu -> ComposerModes -> Escape closes ONLY ComposerModes.
+		await act(async () => {
+			overflowTrigger?.click();
+		});
+		expect(document.querySelector("[data-run-settings-menu]")).not.toBeNull();
+
+		const modesTrigger = [...document.querySelectorAll("[data-run-settings-menu] button")].find(btn =>
+			(btn.textContent ?? "").includes(translate("modesPanel.title")),
+		) as HTMLButtonElement | undefined;
+		expect(modesTrigger).toBeDefined();
+		await act(async () => {
+			modesTrigger?.click();
+		});
+		expect(modesTrigger?.getAttribute("aria-expanded")).toBe("true");
+
+		// Clicking a toggle inside nested portaled ComposerModes does not collapse runSettingsMenu.
+		const autoRetryToggle = [...document.querySelectorAll('[role="menuitemcheckbox"]')].find(btn =>
+			(btn.textContent ?? "").includes(translate("input.more.autoRetry")),
+		) as HTMLButtonElement | undefined;
+		expect(autoRetryToggle).toBeDefined();
+		await act(async () => {
+			autoRetryToggle?.click();
+		});
+		expect(overflowTrigger?.getAttribute("aria-expanded")).toBe("true");
+
+		// First Escape closes only ComposerModes; runSettingsMenu stays open.
+		const esc1 = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), { key: "Escape" });
+		await act(async () => {
+			document.dispatchEvent(esc1);
+		});
+		expect(modesTrigger?.getAttribute("aria-expanded")).toBe("false");
+		expect(overflowTrigger?.getAttribute("aria-expanded")).toBe("true");
+
+		// Second Escape closes runSettingsMenu once ComposerModes is closed.
+		const esc2 = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), { key: "Escape" });
+		await act(async () => {
+			document.dispatchEvent(esc2);
+		});
+		expect(overflowTrigger?.getAttribute("aria-expanded")).toBe("false");
+
+		// Re-open runSettingsMenu for YOLO confirmation flow.
+		await act(async () => {
+			overflowTrigger?.click();
+		});
+		expect(overflowTrigger?.getAttribute("aria-expanded")).toBe("true");
+
+		// 2. Open ApprovalControl inside compact runSettingsMenu -> select YOLO -> ConfirmDialog stays alive and confirms!
+		const approvalTrigger = [...document.querySelectorAll("[data-run-settings-menu] button")].find(btn =>
+			(btn.textContent ?? "").includes(translate("input.approval.write")),
+		) as HTMLButtonElement | undefined;
+		expect(approvalTrigger).toBeDefined();
+		await act(async () => {
+			approvalTrigger?.click();
+		});
+
+		const yoloOption = [...document.querySelectorAll('[role="menuitemradio"]')].find(btn =>
+			(btn.textContent ?? "").includes(translate("input.approval.yolo")),
+		) as HTMLButtonElement | undefined;
+		expect(yoloOption).toBeDefined();
+		await act(async () => {
+			yoloOption?.click();
+		});
+
+		// ConfirmDialog is mounted and survives even if runSettingsMenu closes afterwards.
+		expect(document.body.textContent ?? "").toContain(translate("input.approval.yoloConfirmTitle"));
+		await act(async () => {
+			document.body.dispatchEvent(new Event("click", { bubbles: true }));
+		});
+		expect(document.body.textContent ?? "").toContain(translate("input.approval.yoloConfirmTitle"));
+
+		const confirmBtn = [...document.querySelectorAll("button")].find(
+			btn => (btn.textContent ?? "").trim() === translate("input.approval.yoloConfirmAction"),
+		) as HTMLButtonElement | undefined;
+		expect(confirmBtn).toBeDefined();
+		await act(async () => {
+			confirmBtn?.click();
+		});
+		expect(commandForTab).toHaveBeenCalledWith(
+			"tab-a",
+			expect.objectContaining({ type: "set_setting", path: "tools.approvalMode", value: "yolo", scope: "runtime" }),
+			undefined,
+		);
 	});
 });

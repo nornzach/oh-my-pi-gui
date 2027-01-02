@@ -40,6 +40,7 @@ import { normalizeFallbackModels } from "../../shared/bot-retry";
 import { nextFireAfter, validateRoutineSchedule } from "../../shared/schedule";
 import type { ChannelConfig } from "./channels/types";
 import { getBotHostBuildInfo } from "./host-build-info";
+import { validateNativeWorkDir } from "./native-supervisor";
 import type {
 	BotActMode,
 	BotApprovalMode,
@@ -2096,9 +2097,9 @@ export class BotHostServer {
 						} else if (
 							typeof body.dailySpendCapUsd !== "number" ||
 							!Number.isFinite(body.dailySpendCapUsd) ||
-							body.dailySpendCapUsd < 0
+							body.dailySpendCapUsd < 0.01
 						) {
-							return error("Invalid dailySpendCapUsd.", 400);
+							return error("dailySpendCapUsd must be at least $0.01 (or null for unlimited).", 400);
 						} else {
 							dailySpendCapUsd = body.dailySpendCapUsd;
 						}
@@ -2110,9 +2111,9 @@ export class BotHostServer {
 						} else if (
 							typeof body.monthlySpendCapUsd !== "number" ||
 							!Number.isFinite(body.monthlySpendCapUsd) ||
-							body.monthlySpendCapUsd < 0
+							body.monthlySpendCapUsd < 0.01
 						) {
-							return error("Invalid monthlySpendCapUsd.", 400);
+							return error("monthlySpendCapUsd must be at least $0.01 (or null for unlimited).", 400);
 						} else {
 							monthlySpendCapUsd = body.monthlySpendCapUsd;
 						}
@@ -2145,11 +2146,35 @@ export class BotHostServer {
 				const botIds = body.botIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0);
 				return json(await this.#runtime.bulkRetireBots(botIds));
 			}
+			// UX-C04: On Native hosts, validate workDir with validateNativeWorkDir (HTTP 400 on relative/'~'/forbidden paths).
+			// On Docker hosts, containers always execute in /data/workspace so custom workDir is stripped.
+			const validateWorkDirForHost = (rawWorkDir: string | null | undefined): string | null | undefined => {
+				if (rawWorkDir === undefined || rawWorkDir === null) return rawWorkDir;
+				const trimmed = rawWorkDir.trim();
+				if (!trimmed) return null;
+				if ((this.#runtime.hostBackend ?? "docker") !== "native") {
+					return null;
+				}
+				const validated = validateNativeWorkDir(
+					trimmed,
+					(this.#runtime.hostPlatform ?? process.platform) as NodeJS.Platform,
+				);
+				if (!validated) {
+					throw new RequestBodyError(
+						"Invalid workDir: must be an absolute non-system directory path (relative paths, '~', and system/root directories are not allowed).",
+						400,
+					);
+				}
+				return validated;
+			};
 			if (route.length === 1 && route[0] === "bots") {
 				if (request.method === "GET") return json({ bots: this.#store.listBots() });
 				if (request.method === "POST") {
 					const raw = await readLimitedJson<unknown>(request);
 					const input = parseCreateBotInput(raw);
+					if (input.workDir !== undefined) {
+						input.workDir = validateWorkDirForHost(input.workDir);
+					}
 					return json({ bot: await this.#runtime.createBot(input) }, 201);
 				}
 			}
@@ -2162,6 +2187,9 @@ export class BotHostServer {
 					if (request.method === "PATCH") {
 						const raw = await readLimitedJson<unknown>(request);
 						const patch = parseUpdateBotInput(raw);
+						if (patch.workDir !== undefined) {
+							patch.workDir = validateWorkDirForHost(patch.workDir);
+						}
 						const updated = await this.#runtime.updateBot(botId, patch);
 						return updated ? json({ bot: updated }) : error("Bot not found.", 404);
 					}
@@ -2892,7 +2920,9 @@ export class BotHostServer {
 								? { originRunId: body.originRunId }
 								: {}),
 							...(typeof body.archived === "boolean" ? { archived: body.archived } : {}),
-							...(typeof body.workDir === "string" || body.workDir === null ? { workDir: body.workDir } : {}),
+							...(typeof body.workDir === "string" || body.workDir === null
+								? { workDir: validateWorkDirForHost(body.workDir) }
+								: {}),
 							...(typeof body.section === "string" || body.section === null ? { section: body.section } : {}),
 							...(typeof body.pinned === "boolean" ? { pinned: body.pinned } : {}),
 						};
@@ -2946,7 +2976,9 @@ export class BotHostServer {
 								...(raw.mode === "admin" || raw.mode === "everyone" ? { mode: raw.mode } : {}),
 								...(raw.kind === "persistent" || raw.kind === "mission" ? { kind: raw.kind } : {}),
 								...(typeof raw.archived === "boolean" ? { archived: raw.archived } : {}),
-								...(typeof raw.workDir === "string" || raw.workDir === null ? { workDir: raw.workDir } : {}),
+								...(typeof raw.workDir === "string" || raw.workDir === null
+									? { workDir: validateWorkDirForHost(raw.workDir) }
+									: {}),
 								...(typeof raw.section === "string" || raw.section === null ? { section: raw.section } : {}),
 								...(typeof raw.pinned === "boolean" ? { pinned: raw.pinned } : {}),
 							};

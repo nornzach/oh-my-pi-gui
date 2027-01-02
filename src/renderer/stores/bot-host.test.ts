@@ -26,6 +26,7 @@ import {
 	buildCandidateHostUrls,
 	computeBotTotalAttention,
 	connectorItemKey,
+	countGroupUnreadMessages,
 	deriveConnectorItemAfterAction,
 	getHostSwitchGeneration,
 	mergeBriefingSummaryIntoTargets,
@@ -8264,7 +8265,8 @@ describe("Plan 25 Chief of Staff executive store state, actions, events & compan
 			useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.unreadCounts?.[`bot:${chief.id}`],
 		).toBeUndefined();
 
-		// With 1 unread DM message + 1 unread briefing, Math.max is 1 (not 2!), and reading briefing leaves DM unread = 1.
+		// With 1 unread DM message + 1 unread briefing, Wave 6 combines them additively (1 + 1 = 2)
+		// without inflating messageUnreadCounts, and reading the briefing leaves DM unread = 1.
 		useBotHostStore.getState().applyBackgroundHostEvent("remote:host-b", {
 			type: "message.created",
 			message: { id: "bg-m1", botId: chief.id, runId: "r-bg", role: "assistant", content: "Hello", createdAt: 300 },
@@ -8272,7 +8274,10 @@ describe("Plan 25 Chief of Staff executive store state, actions, events & compan
 		useBotHostStore
 			.getState()
 			.applyBackgroundHostEvent("remote:host-b", { type: "briefing.created", briefing: { ...bf, id: "bg-bf-2" } });
-		expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.unreadCounts?.[`bot:${chief.id}`]).toBe(1);
+		expect(useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.unreadCounts?.[`bot:${chief.id}`]).toBe(2);
+		expect(
+			useBotHostStore.getState().hostRostersByKey["remote:host-b"]?.messageUnreadCounts?.[`bot:${chief.id}`],
+		).toBe(1);
 		useBotHostStore.getState().applyBackgroundHostEvent("remote:host-b", {
 			type: "briefing.updated",
 			briefing: { ...bf, id: "bg-bf-2", readAt: 400 },
@@ -9887,5 +9892,831 @@ describe("Plan 25 Chief of Staff executive store state, actions, events & compan
 			.setExternalVaultProvider("1password", { enabled: true, vault: "Private" });
 		expect(updated.enabled).toBe(true);
 		expect(setExternalVaultProvider).toHaveBeenCalledWith("1password", { enabled: true, vault: "Private" });
+	});
+
+	it("Wave 5 UX-C02/UX-D01/UX-D04: preserves channel clear sentinels on Local IPC, promotes aside safely with groupId support, preserves archived branches in requestJumpToRun, and returns page counts from loadOlderMessages/loadOlderGroupMessages", async () => {
+		const chief = { ...bot("chief"), name: "Chief", isMain: true };
+		const updateExecutiveSettings = vi.fn(async (patch: Record<string, unknown>) => ({
+			settings: {
+				quietHours: { enabled: false, startHour: 22, endHour: 8, timezone: "UTC" },
+				messagingChannels: [],
+				activitySources: { enabledSources: {} },
+				...patch,
+			},
+		}));
+		const sendMessage = vi.fn().mockRejectedValueOnce(new Error("Host busy")).mockResolvedValueOnce(undefined);
+		const sendGroupMessage = vi.fn(async () => {});
+		const listThreads = vi.fn(async (_botId: string, includeArchived?: boolean) =>
+			includeArchived
+				? [
+						{
+							id: "th-arch-remote",
+							botId: "chief",
+							title: "Archived Incident Branch",
+							branchMessageId: "m-root",
+							archived: true,
+							createdAt: 10,
+							updatedAt: 20,
+						},
+					]
+				: [],
+		);
+		const loadMessages = vi.fn(
+			async (_botId: string, options?: { limit?: number; beforeCreatedAt?: number; threadId?: string }) => {
+				if (options?.beforeCreatedAt === 200) {
+					return [
+						{
+							id: "m-old-1",
+							botId: "chief",
+							runId: null,
+							role: "user" as const,
+							content: "Earlier 1",
+							createdAt: 100,
+						},
+						{
+							id: "m-old-2",
+							botId: "chief",
+							runId: null,
+							role: "assistant" as const,
+							content: "Earlier 2",
+							createdAt: 150,
+						},
+					];
+				}
+				return [];
+			},
+		);
+		const loadGroupMessages = vi.fn(
+			async (_groupId: string, options?: { limit?: number; beforeCreatedAt?: number }) => {
+				if (options?.beforeCreatedAt === 500) {
+					return [
+						{
+							id: "gm-old-1",
+							groupId: "g1",
+							runId: null,
+							senderKind: "user" as const,
+							senderBotId: null,
+							content: "Earlier group msg",
+							mentions: [],
+							intent: "visible" as const,
+							createdAt: 300,
+						},
+					];
+				}
+				return [];
+			},
+		);
+
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => bootstrap([chief])),
+					loadMessages,
+					loadGroupMessages,
+					sendMessage,
+					sendGroupMessage,
+					listThreads,
+					updateExecutiveSettings,
+					onEvent: () => () => {},
+				},
+				botHost: credentialStore,
+			},
+		};
+
+		await useBotHostStore.getState().switchHostMode("local");
+
+		// 1. UX-C02: updateExecutiveSettings forwards explicit clear sentinels ([], null, "") untouched.
+		await useBotHostStore.getState().updateExecutiveSettings({
+			messagingChannels: [
+				{
+					id: "ch-feishu",
+					kind: "feishu",
+					name: "Feishu Ops",
+					enabled: true,
+					mode: "ws",
+					allowedChatIds: [],
+					botToken: null,
+					webhookUrl: "",
+					appSecret: null,
+					updatedAt: 1000,
+				},
+			],
+		});
+		expect(updateExecutiveSettings).toHaveBeenCalledWith({
+			messagingChannels: [
+				{
+					id: "ch-feishu",
+					kind: "feishu",
+					name: "Feishu Ops",
+					enabled: true,
+					mode: "ws",
+					allowedChatIds: [],
+					botToken: null,
+					webhookUrl: "",
+					appSecret: null,
+					updatedAt: 1000,
+				},
+			],
+		});
+
+		// 2. UX-D01: promoteAsideToChat preserves aside on error, clears only on success, and supports { groupId }.
+		expect(await useBotHostStore.getState().promoteAsideToChat("chief")).toEqual({
+			ok: false,
+			error: "No active side question to promote.",
+		});
+
+		const asideSnap = {
+			id: "aside-1",
+			botId: "chief",
+			question: "Check SLA?",
+			answer: "99.95% uptime",
+			status: "complete" as const,
+			createdAt: 1000,
+			updatedAt: 1001,
+		};
+		useBotHostStore.setState({ asideByBot: { chief: asideSnap } });
+
+		const failedPromote = await useBotHostStore.getState().promoteAsideToChat("chief");
+		expect(failedPromote).toEqual({ ok: false, error: "Host busy" });
+		// Aside MUST still be intact after failure so the user does not lose their draft/answer!
+		expect(useBotHostStore.getState().asideByBot.chief?.id).toBe("aside-1");
+
+		const okDmPromote = await useBotHostStore.getState().promoteAsideToChat("chief");
+		expect(okDmPromote).toEqual({ ok: true });
+		expect(useBotHostStore.getState().asideByBot.chief).toBeUndefined();
+
+		useBotHostStore.setState({
+			asideByBot: { chief: { ...asideSnap, id: "aside-2", question: "Share in war room" } },
+			groups: [
+				{
+					id: "g1",
+					name: "War Room",
+					notice: "",
+					memberIds: ["chief"],
+					adminBotId: "chief",
+					mode: "everyone",
+					workDir: null,
+					createdAt: 1,
+					updatedAt: 1,
+				},
+			],
+		});
+		const okGroupPromote = await useBotHostStore.getState().promoteAsideToChat("chief", { groupId: "g1" });
+		expect(okGroupPromote).toEqual({ ok: true });
+		expect(sendGroupMessage).toHaveBeenCalledWith(
+			"g1",
+			expect.stringContaining("Share in war room"),
+			undefined,
+			expect.any(String),
+		);
+		expect(useBotHostStore.getState().asideByBot.chief).toBeUndefined();
+
+		// 3. UX-D04: requestJumpToRun detects archived branch without coercing threadId to null & hydrates title.
+		useBotHostStore.setState({
+			threadsByBot: {
+				chief: [
+					{
+						id: "th-active",
+						botId: "chief",
+						parentThreadId: null,
+						title: "Active Branch",
+						branchMessageId: "m-1",
+						archived: false,
+						createdAt: 1,
+						updatedAt: 2,
+					},
+					{
+						id: "th-arch-local",
+						botId: "chief",
+						parentThreadId: null,
+						title: "Known Archived Branch",
+						branchMessageId: "m-2",
+						archived: true,
+						createdAt: 3,
+						updatedAt: 4,
+					},
+				],
+			},
+			activeThreadIdByBot: { chief: "th-active" },
+			runs: [
+				{
+					id: "run-arch-known",
+					botId: "chief",
+					groupId: null,
+					threadId: "th-arch-local",
+					routineId: null,
+					state: "succeeded",
+					trigger: "manual",
+					createdAt: 5,
+					startedAt: 5,
+					endedAt: 6,
+					error: null,
+				},
+			],
+		});
+
+		// Case 3a: archived thread already known in threadsByBot resolves title immediately.
+		useBotHostStore.getState().requestJumpToRun({ kind: "bot", id: "chief" }, "run-arch-known");
+		expect(useBotHostStore.getState().jumpToRunRequest).toMatchObject({
+			target: { kind: "bot", id: "chief" },
+			runId: "run-arch-known",
+			threadId: "th-arch-local",
+			archivedThreadId: "th-arch-local",
+			archivedThreadTitle: "Known Archived Branch",
+		});
+		// Active thread is NOT silently coerced to null.
+		expect(useBotHostStore.getState().activeThreadIdByBot.chief).toBe("th-active");
+
+		// Case 3b: archived thread absent from active threadsByBot triggers listArchivedThreads title hydration.
+		useBotHostStore
+			.getState()
+			.requestJumpToRun({ kind: "bot", id: "chief" }, "run-arch-remote", "msg-9", "th-arch-remote");
+		expect(useBotHostStore.getState().jumpToRunRequest).toMatchObject({
+			threadId: "th-arch-remote",
+			archivedThreadId: "th-arch-remote",
+			archivedThreadTitle: null,
+		});
+		await vi.waitFor(() => {
+			expect(useBotHostStore.getState().jumpToRunRequest?.archivedThreadTitle).toBe("Archived Incident Branch");
+		});
+
+		// 4. UX-D04: loadOlderMessages & loadOlderGroupMessages return exact newly prepended message counts.
+		useBotHostStore.setState({
+			messages: {
+				chief: [
+					{
+						id: "m-curr",
+						botId: "chief",
+						runId: null,
+						role: "user",
+						content: "Current",
+						createdAt: 200,
+					},
+				],
+			},
+			hasMoreMessagesByBot: { chief: true },
+			groupMessages: {
+				g1: [
+					{
+						id: "gm-curr",
+						groupId: "g1",
+						runId: null,
+						senderKind: "user",
+						senderBotId: null,
+						content: "Current group",
+						mentions: [],
+						intent: "visible",
+						createdAt: 500,
+					},
+				],
+			},
+			hasMoreGroupMessages: { g1: true },
+		});
+		const olderDmCount = await useBotHostStore.getState().loadOlderMessages("chief");
+		expect(olderDmCount).toBe(2);
+		const emptyDmCount = await useBotHostStore.getState().loadOlderMessages("chief");
+		expect(emptyDmCount).toBe(0);
+
+		const olderGroupCount = await useBotHostStore.getState().loadOlderGroupMessages("g1");
+		expect(olderGroupCount).toBe(1);
+		const emptyGroupCount = await useBotHostStore.getState().loadOlderGroupMessages("g1");
+		expect(emptyGroupCount).toBe(0);
+	});
+
+	it("Wave 6: honors authoritative suppressUnread, counts custom scheduled routines & Chief upward handoffs, keeps T1-T4/noop/internal handoffs silent, and rolls sub-bot briefings into background Chief without double-counting totalAttention", async () => {
+		const chief = { ...bot("chief"), name: "Chief", isMain: true };
+		const worker = { ...bot("worker"), name: "Worker", isMain: false };
+		const group: BotGroup = {
+			id: "grp-w6",
+			name: "Ops Group",
+			notice: "",
+			memberIds: ["chief", "worker"],
+			adminBotId: "chief",
+			mode: "everyone",
+			workDir: null,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		let localHandler: ((event: BotEvent) => void) | null = null;
+		const markRead = vi.fn(async () => {});
+		(globalThis as Record<string, unknown>).window = {
+			omp: {
+				bots: {
+					bootstrap: vi.fn(async () => ({
+						...bootstrap([chief, worker]),
+						groups: [group],
+					})),
+					loadMessages: vi.fn(async () => []),
+					loadGroupMessages: vi.fn(async () => []),
+					markRead,
+					onEvent: (cb: (event: BotEvent) => void) => {
+						localHandler = cb;
+						return () => {
+							localHandler = null;
+						};
+					},
+				},
+				botHost: credentialStore,
+			},
+		};
+		useUiStore.setState({ botsOpen: false, notifications: false });
+		await useBotHostStore.getState().switchHostMode("local");
+
+		const customRoutine: BotRoutine = {
+			id: "rt-custom-daily",
+			botId: "chief",
+			name: "Daily Report",
+			prompt: "Summarize",
+			schedule: { kind: "cron", expr: "0 9 * * *", tz: "UTC" },
+			enabled: true,
+			track: "custom",
+			mode: "full",
+			suppressNoop: true,
+			nextRunAt: null,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		const heartbeatRoutine: BotRoutine = {
+			id: "rt-hb",
+			botId: "chief",
+			name: "Heartbeat",
+			prompt: "Pulse",
+			schedule: { kind: "interval", everyMs: 1_800_000, anchor: 0 },
+			enabled: true,
+			track: "custom",
+			mode: "heartbeat",
+			suppressNoop: true,
+			nextRunAt: null,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		useBotHostStore.setState({
+			routines: [customRoutine, heartbeatRoutine],
+			runs: [
+				{
+					id: "run-custom-rt",
+					botId: "chief",
+					groupId: null,
+					routineId: "rt-custom-daily",
+					trigger: "routine",
+					state: "succeeded",
+					createdAt: 100,
+					startedAt: 100,
+					endedAt: 110,
+					error: null,
+				},
+				{
+					id: "run-track-t3",
+					botId: "chief",
+					groupId: null,
+					routineId: "track:proactive_exec",
+					trigger: "routine",
+					state: "succeeded",
+					createdAt: 120,
+					startedAt: 120,
+					endedAt: 130,
+					error: null,
+				},
+				{
+					id: "run-hb",
+					botId: "chief",
+					groupId: null,
+					routineId: "rt-hb",
+					trigger: "routine",
+					state: "succeeded",
+					createdAt: 140,
+					startedAt: 140,
+					endedAt: 150,
+					error: null,
+				},
+				{
+					id: "run-untyped",
+					botId: "chief",
+					groupId: null,
+					routineId: null,
+					trigger: "routine",
+					state: "succeeded",
+					createdAt: 160,
+					startedAt: 160,
+					endedAt: 170,
+					error: null,
+				},
+				{
+					id: "run-group-custom",
+					botId: "worker",
+					groupId: "grp-w6",
+					routineId: "rt-custom-daily",
+					trigger: "routine",
+					state: "succeeded",
+					createdAt: 180,
+					startedAt: 180,
+					endedAt: 190,
+					error: null,
+				},
+			],
+		});
+
+		// 1. Authoritative suppressUnread: false increments unread EVEN when runId is missing from state.runs!
+		localHandler!({
+			type: "message.created",
+			suppressUnread: false,
+			message: {
+				id: "m-auth-1",
+				botId: "chief",
+				runId: "run-not-in-cache",
+				role: "assistant",
+				content: "Substantive report",
+				createdAt: 200,
+			},
+		});
+		expect(useBotHostStore.getState().unreadCounts["bot:chief"]).toBe(1);
+
+		// Duplicate replay of same message ID does NOT double-increment.
+		localHandler!({
+			type: "message.created",
+			suppressUnread: false,
+			message: {
+				id: "m-auth-1",
+				botId: "chief",
+				runId: "run-not-in-cache",
+				role: "assistant",
+				content: "Substantive report",
+				createdAt: 200,
+			},
+		});
+		expect(useBotHostStore.getState().unreadCounts["bot:chief"]).toBe(1);
+
+		// Authoritative suppressUnread: true keeps unread untouched even for normal assistant message.
+		localHandler!({
+			type: "message.created",
+			suppressUnread: true,
+			message: {
+				id: "m-auth-suppressed",
+				botId: "chief",
+				runId: "run-custom-rt",
+				role: "assistant",
+				content: "Should be suppressed",
+				createdAt: 210,
+			},
+		});
+		expect(useBotHostStore.getState().unreadCounts["bot:chief"]).toBe(1);
+
+		// 2. Legacy fallback (suppressUnread undefined): custom non-heartbeat scheduled routine counts!
+		localHandler!({
+			type: "message.created",
+			message: {
+				id: "m-custom-rt",
+				botId: "chief",
+				runId: "run-custom-rt",
+				role: "assistant",
+				content: "Daily KPI summary ready",
+				createdAt: 220,
+			},
+		});
+		expect(useBotHostStore.getState().unreadCounts["bot:chief"]).toBe(2);
+
+		// Legacy fallback: upward sub-bot handoff report to Chief (isMain: true) counts!
+		localHandler!({
+			type: "message.created",
+			message: {
+				id: "m-chief-handoff",
+				botId: "chief",
+				runId: "run-custom-rt",
+				role: "assistant",
+				source: "handoff",
+				workRef: "del-99",
+				senderBotId: null,
+				content: "Worker finished audit",
+				createdAt: 230,
+			},
+		});
+		expect(useBotHostStore.getState().unreadCounts["bot:chief"]).toBe(3);
+
+		// Legacy fallback: T1-T4 track, heartbeat, untyped routine, [HEARTBEAT_OK], companion:*, and sub-bot internal handoff stay silent!
+		for (const silentMsg of [
+			{
+				id: "m-t3",
+				botId: "chief",
+				runId: "run-track-t3",
+				role: "assistant" as const,
+				content: "Internal track note",
+				createdAt: 240,
+			},
+			{
+				id: "m-hb",
+				botId: "chief",
+				runId: "run-hb",
+				role: "assistant" as const,
+				content: "Heartbeat note",
+				createdAt: 250,
+			},
+			{
+				id: "m-untyped",
+				botId: "chief",
+				runId: "run-untyped",
+				role: "assistant" as const,
+				content: "Internal background wake",
+				createdAt: 260,
+			},
+			{
+				id: "m-noop",
+				botId: "chief",
+				runId: "run-custom-rt",
+				role: "assistant" as const,
+				content: "[HEARTBEAT_OK]",
+				createdAt: 270,
+			},
+			{
+				id: "m-companion",
+				botId: "chief",
+				runId: "run-custom-rt",
+				role: "assistant" as const,
+				source: "handoff" as const,
+				workRef: "companion:req-1",
+				senderBotId: null,
+				content: "Companion RPC",
+				createdAt: 280,
+			},
+			{
+				id: "m-worker-handoff",
+				botId: "worker",
+				runId: "run-custom-rt",
+				role: "assistant" as const,
+				source: "handoff" as const,
+				workRef: "del-99",
+				senderBotId: null,
+				content: "Internal worker handoff",
+				createdAt: 290,
+			},
+		]) {
+			localHandler!({ type: "message.created", message: silentMsg });
+		}
+		expect(useBotHostStore.getState().unreadCounts["bot:chief"]).toBe(3);
+		expect(useBotHostStore.getState().unreadCounts["bot:worker"]).toBeUndefined();
+
+		// 3. Group messages: authoritative suppressUnread + legacy custom scheduled routine parity.
+		localHandler!({
+			type: "group.message.created",
+			suppressUnread: false,
+			message: {
+				id: "gm-auth-1",
+				groupId: "grp-w6",
+				runId: "run-group-missing",
+				senderKind: "bot",
+				senderBotId: "worker",
+				content: "Group alert",
+				mentions: [],
+				intent: "visible",
+				createdAt: 300,
+			},
+		});
+		localHandler!({
+			type: "group.message.created",
+			suppressUnread: true,
+			message: {
+				id: "gm-auth-suppressed",
+				groupId: "grp-w6",
+				runId: "run-group-custom",
+				senderKind: "bot",
+				senderBotId: "worker",
+				content: "Suppressed group alert",
+				mentions: [],
+				intent: "visible",
+				createdAt: 305,
+			},
+		});
+		localHandler!({
+			type: "group.message.created",
+			message: {
+				id: "gm-legacy-custom",
+				groupId: "grp-w6",
+				runId: "run-group-custom",
+				senderKind: "bot",
+				senderBotId: "worker",
+				content: "Custom routine group report",
+				mentions: [],
+				intent: "visible",
+				createdAt: 310,
+			},
+		});
+		localHandler!({
+			type: "group.message.created",
+			message: {
+				id: "gm-legacy-noop",
+				groupId: "grp-w6",
+				runId: "run-group-custom",
+				senderKind: "bot",
+				senderBotId: "worker",
+				content: "[PASS]",
+				mentions: [],
+				intent: "visible",
+				createdAt: 315,
+			},
+		});
+		expect(useBotHostStore.getState().unreadCounts["group:grp-w6"]).toBe(2);
+		expect(
+			countGroupUnreadMessages(
+				[
+					{
+						id: "gm-legacy-custom",
+						groupId: "grp-w6",
+						runId: "run-group-custom",
+						senderKind: "bot",
+						senderBotId: "worker",
+						content: "Custom routine group report",
+						mentions: [],
+						intent: "visible",
+						createdAt: 310,
+					},
+					{
+						id: "gm-legacy-noop",
+						groupId: "grp-w6",
+						runId: "run-group-custom",
+						senderKind: "bot",
+						senderBotId: "worker",
+						content: "[PASS]",
+						mentions: [],
+						intent: "visible",
+						createdAt: 315,
+					},
+				],
+				null,
+				{ runs: useBotHostStore.getState().runs, routines: useBotHostStore.getState().routines },
+			),
+		).toBe(1);
+
+		// 4. Sub-bot briefing rollup onto background Chief WITHOUT double-counting active computeBotTotalAttention!
+		useBotHostStore.setState({
+			unreadCounts: { "bot:chief": 1 },
+			briefings: [
+				{
+					id: "bf-sub-1",
+					botId: "worker",
+					tier: "proactive",
+					title: "Worker Finding",
+					summary: "Latency spike",
+					bodyMd: "Details",
+					topicTags: [],
+					deliveredAt: 400,
+					readAt: null,
+					rating: 0,
+					createdAt: 400,
+				},
+				{
+					id: "bf-sub-silent",
+					botId: "worker",
+					tier: "silent_log",
+					title: "Silent",
+					summary: "Ignored",
+					bodyMd: "",
+					topicTags: [],
+					deliveredAt: 401,
+					readAt: null,
+					rating: 0,
+					createdAt: 401,
+				},
+			],
+		});
+		// Active host state.unreadCounts remains message-only; computeBotTotalAttention counts bf-sub-1 ONCE (1 DM + 1 briefing = 2).
+		expect(useBotHostStore.getState().unreadCounts).toEqual({ "bot:chief": 1 });
+		expect(computeBotTotalAttention(useBotHostStore.getState())).toBe(2);
+		const cachedActive = buildActiveHostCacheEntry(useBotHostStore.getState());
+		expect(cachedActive?.unreadCounts).toEqual({ "bot:chief": 2, "bot:worker": 1 });
+		expect(cachedActive?.messageUnreadCounts).toEqual({ "bot:chief": 1 });
+
+		// Background host roster rolls Worker's non-silent_log briefing into BOTH worker (1) and Chief (1 DM + 1 = 2)!
+		useBotHostStore.setState({
+			hostRostersByKey: {
+				"remote:bg-w6": {
+					hostKey: "remote:bg-w6",
+					status: "online",
+					latencyMs: 10,
+					appVersion: "1.14.0",
+					gitCommit: null,
+					hostVersion: "2",
+					backend: "native",
+					capabilities: [],
+					canSelfUpgrade: true,
+					bots: [chief, worker],
+					groups: [group],
+					loadedAt: Date.now(),
+					error: null,
+				},
+			},
+		});
+		useBotHostStore.getState().applyBackgroundHostEvent("remote:bg-w6", {
+			type: "message.created",
+			suppressUnread: false,
+			message: {
+				id: "bg-w6-m1",
+				botId: "chief",
+				runId: "bg-missing-run",
+				role: "assistant",
+				content: "Chief background update",
+				createdAt: 500,
+			},
+		});
+		useBotHostStore.getState().applyBackgroundHostEvent("remote:bg-w6", {
+			type: "briefing.created",
+			briefing: {
+				id: "bg-bf-worker",
+				botId: "worker",
+				tier: "proactive",
+				title: "Worker Brief",
+				summary: "Summary",
+				bodyMd: "Body",
+				topicTags: [],
+				deliveredAt: 510,
+				readAt: null,
+				rating: 0,
+				createdAt: 510,
+			},
+		});
+		useBotHostStore.getState().applyBackgroundHostEvent("remote:bg-w6", {
+			type: "briefing.created",
+			briefing: {
+				id: "bg-bf-silent",
+				botId: "worker",
+				tier: "silent_log",
+				title: "Silent",
+				summary: "Ignored",
+				bodyMd: "",
+				topicTags: [],
+				deliveredAt: 515,
+				readAt: null,
+				rating: 0,
+				createdAt: 515,
+			},
+		});
+		expect(useBotHostStore.getState().hostRostersByKey["remote:bg-w6"]?.unreadCounts).toEqual({
+			"bot:chief": 2,
+			"bot:worker": 1,
+		});
+		expect(useBotHostStore.getState().hostRostersByKey["remote:bg-w6"]?.messageUnreadCounts).toEqual({
+			"bot:chief": 1,
+		});
+
+		// Marking Worker's briefing read drops Worker to undefined and Chief back to 1 (its DM unread).
+		useBotHostStore.getState().applyBackgroundHostEvent("remote:bg-w6", {
+			type: "briefing.updated",
+			briefing: {
+				id: "bg-bf-worker",
+				botId: "worker",
+				tier: "proactive",
+				title: "Worker Brief",
+				summary: "Summary",
+				bodyMd: "Body",
+				topicTags: [],
+				deliveredAt: 510,
+				readAt: 520,
+				rating: 0,
+				createdAt: 510,
+			},
+		});
+		expect(useBotHostStore.getState().hostRostersByKey["remote:bg-w6"]?.unreadCounts).toEqual({
+			"bot:chief": 1,
+		});
+
+		// 5. Active-host sub-bot proactive/urgent briefing does NOT fire a redundant OS toast while Chief is actively viewed!
+		useToastStore.setState({ toasts: [] });
+		useUiStore.setState({ botsOpen: true, notifications: false });
+		useBotHostStore.setState({ activeTarget: { kind: "bot", id: "chief" } });
+		localHandler!({
+			type: "briefing.created",
+			briefing: {
+				id: "bf-sub-viewed-on-chief",
+				botId: "worker",
+				tier: "urgent",
+				title: "Worker Alert",
+				summary: "Already visible in Chief DM",
+				bodyMd: "Details",
+				topicTags: [],
+				deliveredAt: 600,
+				readAt: null,
+				rating: 0,
+				createdAt: 600,
+			},
+		});
+		expect(useToastStore.getState().toasts).toHaveLength(0);
+
+		// When Chief is NOT actively viewed (bots panel closed), sub-bot urgent briefing still notifies normally.
+		useUiStore.setState({ botsOpen: false, notifications: false });
+		localHandler!({
+			type: "briefing.created",
+			briefing: {
+				id: "bf-sub-unviewed",
+				botId: "worker",
+				tier: "urgent",
+				title: "Worker Alert Away",
+				summary: "Notify when away",
+				bodyMd: "Details",
+				topicTags: [],
+				deliveredAt: 610,
+				readAt: null,
+				rating: 0,
+				createdAt: 610,
+			},
+		});
+		expect(useToastStore.getState().toasts.some(t => t.message.includes("Notify when away"))).toBe(true);
 	});
 });

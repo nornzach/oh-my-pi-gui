@@ -13,6 +13,7 @@ import { useSessionStore } from "../../stores/session";
 import { useTabsStore } from "../../stores/tabs";
 import { useTranscriptFocusStore } from "../../stores/transcript-focus";
 import { useUiStore } from "../../stores/ui";
+import { registerFloatingLayer } from "../common/dialog-layer";
 import { ConversationSearchDialog } from "./ConversationSearchDialog";
 
 const { document, window, Event, HTMLElement, Node } = parseHTML("<html><body></body></html>");
@@ -73,8 +74,8 @@ function reactProps(element: Element | null): Record<string, ((event: object) =>
 	return (key ? record[key] : {}) as Record<string, ((event: object) => unknown) | undefined>;
 }
 
-const input = () => container.querySelector("input") as unknown as HTMLInputElement;
-const dialog = () => container.querySelector("[role=dialog]");
+const input = () => document.body.querySelector("input") as unknown as HTMLInputElement;
+const dialog = () => document.body.querySelector("[role=dialog]");
 
 async function type(text: string): Promise<void> {
 	await act(async () => reactProps(input()).onChange?.({ target: { value: text } }));
@@ -124,7 +125,7 @@ describe("ConversationSearchDialog", () => {
 		await type("notarize");
 		await act(async () => reactProps(input()).onChange?.({ target: { value: "release" } }));
 		await press("Enter", { metaKey: true });
-		const staleHit = container.querySelector("[data-search-index='0']");
+		const staleHit = document.body.querySelector("[data-search-index='0']");
 		expect(staleHit?.hasAttribute("disabled")).toBe(true);
 		expect(openTab).not.toHaveBeenCalled();
 		expect(useUiStore.getState().conversationSearchOpen).toBe(true);
@@ -138,7 +139,7 @@ describe("ConversationSearchDialog", () => {
 	it("retries a failed query in place without retyping it", async () => {
 		search.mockRejectedValueOnce(new Error("index unavailable"));
 		await type("notarize");
-		const retry = [...container.querySelectorAll("button")].find(button => button.textContent === "Retry");
+		const retry = [...document.body.querySelectorAll("button")].find(button => button.textContent === "Retry");
 		await act(async () => reactProps(retry ?? null).onClick?.({}));
 		await act(async () => {
 			await vi.advanceTimersByTimeAsync(200);
@@ -152,7 +153,7 @@ describe("ConversationSearchDialog", () => {
 		await type("  notarize ");
 		expect(search).toHaveBeenLastCalledWith("notarize", HERE);
 
-		const all = [...container.querySelectorAll("button[aria-pressed]")].find(
+		const all = [...document.body.querySelectorAll("button[aria-pressed]")].find(
 			button => button.textContent === "All projects",
 		);
 		await act(async () => reactProps(all ?? null).onClick?.({}));
@@ -165,7 +166,7 @@ describe("ConversationSearchDialog", () => {
 
 	it("opens the selected message, in a new tab with ⌘↵, and remembers the search", async () => {
 		await type("notarize");
-		expect(container.querySelectorAll("mark")).toHaveLength(3);
+		expect(document.body.querySelectorAll("mark")).toHaveLength(3);
 
 		await press("ArrowDown");
 		await press("Enter", { metaKey: true });
@@ -197,9 +198,9 @@ describe("ConversationSearchDialog", () => {
 			await vi.advanceTimersByTimeAsync(50);
 		});
 		expect(search).toHaveBeenLastCalledWith("", HERE);
-		expect(container.textContent).toContain("2 sessions searchable");
-		expect(container.textContent).toContain("Find anything from your sessions");
-		expect(container.querySelectorAll("mark")).toHaveLength(0);
+		expect(document.body.textContent).toContain("2 sessions searchable");
+		expect(document.body.textContent).toContain("Find anything from your sessions");
+		expect(document.body.querySelectorAll("mark")).toHaveLength(0);
 
 		await press("Enter");
 		expect(openTab).not.toHaveBeenCalled();
@@ -208,15 +209,15 @@ describe("ConversationSearchDialog", () => {
 	it("asks again while sessions are being read, then shows what is searchable", async () => {
 		search.mockResolvedValueOnce(response({ results: [], indexed: 1, indexing: { done: 1, total: 2 } }));
 		await type("notarize");
-		expect(container.textContent).toContain("Reading sessions 1/2");
+		expect(document.body.textContent).toContain("Reading sessions 1/2");
 		expect(search).toHaveBeenCalledTimes(1);
 
 		await act(async () => {
 			await vi.advanceTimersByTimeAsync(800);
 		});
 		expect(search).toHaveBeenCalledTimes(2);
-		expect(container.textContent).toContain("2 sessions searchable");
-		expect(container.textContent).toContain("Release build");
+		expect(document.body.textContent).toContain("2 sessions searchable");
+		expect(document.body.textContent).toContain("Release build");
 
 		await act(async () => {
 			await vi.advanceTimersByTimeAsync(2000);
@@ -227,9 +228,9 @@ describe("ConversationSearchDialog", () => {
 	it("toggles case sensitivity, regex, and oldest-first sort and persists them", async () => {
 		await type("ERR_\\d+");
 
-		const matchCaseBtn = container.querySelector('button[aria-label="Match case"]');
-		const regexBtn = container.querySelector('button[aria-label="Use regular expression"]');
-		const sortBtn = container.querySelector('button[aria-label="Sort oldest first"]');
+		const matchCaseBtn = document.body.querySelector('button[aria-label="Match case"]');
+		const regexBtn = document.body.querySelector('button[aria-label="Use regular expression"]');
+		const sortBtn = document.body.querySelector('button[aria-label="Sort oldest first"]');
 		expect(matchCaseBtn).toBeTruthy();
 		expect(regexBtn).toBeTruthy();
 		expect(sortBtn).toBeTruthy();
@@ -258,20 +259,20 @@ describe("ConversationSearchDialog", () => {
 		search.mockResolvedValueOnce(
 			response({ results: [], regexError: "Invalid regular expression: /[foo/: Unterminated character class" }),
 		);
-		const regexBtn = container.querySelector('button[aria-label="Use regular expression"]');
+		const regexBtn = document.body.querySelector('button[aria-label="Use regular expression"]');
 		await act(async () => reactProps(regexBtn).onClick?.({}));
 		await type("[foo");
 
-		expect(container.textContent).toContain("Invalid regular expression");
-		expect(container.textContent).toContain("Unterminated character class");
-		expect(container.textContent).not.toContain("/[foo/:");
-		expect(container.textContent).not.toContain("Search failed");
+		expect(document.body.textContent).toContain("Invalid regular expression");
+		expect(document.body.textContent).toContain("Unterminated character class");
+		expect(document.body.textContent).not.toContain("/[foo/:");
+		expect(document.body.textContent).not.toContain("Search failed");
 		await press("Enter");
 		expect(openTab).not.toHaveBeenCalled();
 
 		search.mockResolvedValueOnce(response({ truncated: true }));
 		await type("notarize");
-		expect(container.textContent).toContain("Partial results — narrow query");
+		expect(document.body.textContent).toContain("Partial results — narrow query");
 	});
 
 	it("does not fire redundant IPC when toggling options on an empty query", async () => {
@@ -279,7 +280,7 @@ describe("ConversationSearchDialog", () => {
 			await vi.advanceTimersByTimeAsync(50);
 		});
 		const callsAfterMount = search.mock.calls.length;
-		const matchCaseBtn = container.querySelector('button[aria-label="Match case"]');
+		const matchCaseBtn = document.body.querySelector('button[aria-label="Match case"]');
 		await act(async () => reactProps(matchCaseBtn).onClick?.({}));
 		await act(async () => {
 			await vi.advanceTimersByTimeAsync(200);
@@ -288,7 +289,7 @@ describe("ConversationSearchDialog", () => {
 	});
 
 	it("closes when clicking the esc chip", async () => {
-		const escBtn = container.querySelector('button[aria-label="Close"]');
+		const escBtn = document.body.querySelector('button[aria-label="Close"]');
 		expect(escBtn?.textContent).toBe("esc");
 		await act(async () => reactProps(escBtn).onClick?.({}));
 		expect(useUiStore.getState().conversationSearchOpen).toBe(false);
@@ -333,7 +334,29 @@ describe("ConversationSearchDialog", () => {
 			}),
 		);
 		await type("safe");
-		expect(container.textContent).toContain("Corrupt timestamp");
+		expect(document.body.textContent).toContain("Corrupt timestamp");
+	});
+
+	it("portals to document.body and closes cleanly on Escape even with a registered floating [role='dialog'] in DOM (UX-B03)", async () => {
+		expect(container.querySelector(".omp-dialog-overlay")).toBeNull();
+		expect(document.body.querySelector(".omp-dialog-overlay")).not.toBeNull();
+
+		const floating = document.createElement("div") as unknown as HTMLElement;
+		floating.setAttribute("role", "dialog");
+		document.body.appendChild(floating);
+		const unregister = registerFloatingLayer(floating, null);
+
+		try {
+			const esc = new Event("keydown", { bubbles: true, cancelable: true });
+			Object.defineProperty(esc, "key", { value: "Escape" });
+			await act(async () => {
+				document.dispatchEvent(esc);
+			});
+			expect(useUiStore.getState().conversationSearchOpen).toBe(false);
+		} finally {
+			unregister();
+			floating.remove();
+		}
 	});
 
 	it("yields Escape to an open menu or [data-owns-escape] target before closing on the next Escape", async () => {

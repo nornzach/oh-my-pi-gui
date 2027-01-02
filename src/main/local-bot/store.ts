@@ -841,6 +841,8 @@ function clampStoreLimit(limit: number, fallback: number, max: number): number {
 }
 
 const HIDDEN_STUB_TRIM_CHARS = " \t\n\r\f\v\u00A0\u3000.。,，:：;；-–—•·…!?！？";
+const SILENT_NOOP_LTRIM_CHARS = " \t\n\r\f\v\u00A0\u3000`*_~>-–—";
+const SILENT_NOOP_RTRIM_CHARS = " \t\n\r\f\v\u00A0\u3000`*_~.-–—!！。";
 const MAX_TOOL_ARG_STRING_CHARS = 4096;
 const MAX_TOOL_ARG_ARRAY_ITEMS = 64;
 const MAX_TOOL_ARG_DEPTH = 6;
@@ -1899,22 +1901,34 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 			typeof patch.promptSuggestionsEnabled === "boolean"
 				? patch.promptSuggestionsEnabled
 				: (current.promptSuggestionsEnabled ?? true);
-		const nextDailyCap =
-			patch.dailySpendCapUsd !== undefined
-				? typeof patch.dailySpendCapUsd === "number" &&
-					Number.isFinite(patch.dailySpendCapUsd) &&
-					patch.dailySpendCapUsd > 0
-					? patch.dailySpendCapUsd
-					: null
-				: (current.dailySpendCapUsd ?? null);
-		const nextMonthlyCap =
-			patch.monthlySpendCapUsd !== undefined
-				? typeof patch.monthlySpendCapUsd === "number" &&
-					Number.isFinite(patch.monthlySpendCapUsd) &&
-					patch.monthlySpendCapUsd > 0
-					? patch.monthlySpendCapUsd
-					: null
-				: (current.monthlySpendCapUsd ?? null);
+		let nextDailyCap: number | null = current.dailySpendCapUsd ?? null;
+		if (patch.dailySpendCapUsd !== undefined) {
+			if (patch.dailySpendCapUsd === null) {
+				nextDailyCap = null;
+			} else if (
+				typeof patch.dailySpendCapUsd !== "number" ||
+				!Number.isFinite(patch.dailySpendCapUsd) ||
+				patch.dailySpendCapUsd < 0.01
+			) {
+				throw new Error("dailySpendCapUsd must be at least $0.01 (or null for unlimited).");
+			} else {
+				nextDailyCap = patch.dailySpendCapUsd;
+			}
+		}
+		let nextMonthlyCap: number | null = current.monthlySpendCapUsd ?? null;
+		if (patch.monthlySpendCapUsd !== undefined) {
+			if (patch.monthlySpendCapUsd === null) {
+				nextMonthlyCap = null;
+			} else if (
+				typeof patch.monthlySpendCapUsd !== "number" ||
+				!Number.isFinite(patch.monthlySpendCapUsd) ||
+				patch.monthlySpendCapUsd < 0.01
+			) {
+				throw new Error("monthlySpendCapUsd must be at least $0.01 (or null for unlimited).");
+			} else {
+				nextMonthlyCap = patch.monthlySpendCapUsd;
+			}
+		}
 		const nextThresholds =
 			patch.budgetAlertThresholds !== undefined
 				? normalizeBudgetAlertThresholds(patch.budgetAlertThresholds)
@@ -3674,6 +3688,7 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 			const botUnreadRows = this.#stmt(
 				`WITH bot_cutoffs AS MATERIALIZED (
 					SELECT b.id AS bot_id,
+						b.is_main AS is_main,
 						COALESCE(
 							rc.last_read_at,
 							(SELECT COALESCE(MAX(mu.created_at), 0) FROM messages mu WHERE mu.bot_id = b.id AND mu.thread_id IS NULL AND mu.role = 'user' AND COALESCE(mu.source, 'chat') = 'chat')
@@ -3687,20 +3702,29 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 				LEFT JOIN runs r ON r.id = m.run_id
 				LEFT JOIN routines rt ON rt.id = r.routine_id
 				WHERE m.bot_id = bc.bot_id AND m.thread_id IS NULL AND m.role = 'assistant' AND m.run_id IS NOT NULL AND m.created_at > bc.cutoff_ts
-					AND NOT (COALESCE(m.source, 'chat') = 'handoff' AND m.work_ref IS NOT NULL AND m.sender_bot_id IS NULL)
-					AND COALESCE(r.trigger, '') != 'routine'
+					AND NOT (
+						COALESCE(m.source, 'chat') = 'handoff'
+						AND TRIM(COALESCE(m.work_ref, '')) != ''
+						AND COALESCE(m.sender_bot_id, '') = ''
+						AND (COALESCE(bc.is_main, 0) = 0 OR TRIM(COALESCE(m.work_ref, '')) LIKE 'companion:%')
+					)
+					AND NOT (COALESCE(r.trigger, '') = 'routine' AND r.routine_id IS NULL)
 					AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
 					AND COALESCE(rt.track, 'custom') = 'custom'
-					AND COALESCE(rt.suppress_noop, 0) != 1
 					AND COALESCE(rt.mode, '') != 'heartbeat'
-					AND NOT (rt.target_group_id IS NOT NULL AND COALESCE(rt.suppress_noop, 1) != 0)
 					AND (
 						m.view_card_json IS NOT NULL
 						OR (m.attachments_json IS NOT NULL AND m.attachments_json != '[]' AND m.attachments_json != 'null')
-						OR TRIM(m.content, ?) != ''
+						OR (
+							TRIM(m.content, ?) != ''
+							AND UPPER(RTRIM(LTRIM(m.content, ?), ?)) NOT IN ('[HEARTBEAT_OK]', '[PASS]', '[NOOP]', '[NO_OP]')
+						)
 					)
 				GROUP BY bc.bot_id`,
-			).all(HIDDEN_STUB_TRIM_CHARS) as unknown as Array<{ bot_id: string; cnt: number }>;
+			).all(HIDDEN_STUB_TRIM_CHARS, SILENT_NOOP_LTRIM_CHARS, SILENT_NOOP_RTRIM_CHARS) as unknown as Array<{
+				bot_id: string;
+				cnt: number;
+			}>;
 			for (const row of botUnreadRows) {
 				botUnreadCounts.set(row.bot_id, Number(row.cnt ?? 0));
 			}
@@ -3751,27 +3775,29 @@ export class LocalBotStore implements BotMcpStoreAdapter {
 				LEFT JOIN routines osrt ON osrt.id = osr.routine_id
 				WHERE m.group_id = gc.group_id AND m.sender_kind = 'bot' AND m.created_at > gc.cutoff_ts
 					AND (gc.last_read_at IS NOT NULL OR m.run_id IS NOT NULL OR m.companion_label IS NOT NULL)
-					AND COALESCE(r.trigger, '') != 'routine'
+					AND NOT (COALESCE(r.trigger, '') = 'routine' AND r.routine_id IS NULL)
 					AND COALESCE(r.routine_id, '') NOT LIKE 'track:%'
 					AND COALESCE(rt.track, 'custom') = 'custom'
-					AND COALESCE(rt.suppress_noop, 0) != 1
 					AND COALESCE(rt.mode, '') != 'heartbeat'
-					AND NOT (rt.target_group_id IS NOT NULL AND COALESCE(rt.suppress_noop, 1) != 0)
-					AND COALESCE(osr.trigger, '') != 'routine'
+					AND NOT (COALESCE(osr.trigger, '') = 'routine' AND osr.routine_id IS NULL)
 					AND COALESCE(osr.routine_id, '') NOT LIKE 'track:%'
 					AND COALESCE(osrt.track, 'custom') = 'custom'
-					AND COALESCE(osrt.suppress_noop, 0) != 1
 					AND COALESCE(osrt.mode, '') != 'heartbeat'
-					AND NOT (osrt.target_group_id IS NOT NULL AND COALESCE(osrt.suppress_noop, 1) != 0)
 					AND (m.session_id IS NULL OR COALESCE(m.stance, '') = 'synthesis')
 					AND COALESCE(gs.sync_with_origin, 0) != 1
 					AND (
 						m.view_card_json IS NOT NULL
 						OR (m.attachments_json IS NOT NULL AND m.attachments_json != '[]' AND m.attachments_json != 'null')
-						OR TRIM(m.content, ?) != ''
+						OR (
+							TRIM(m.content, ?) != ''
+							AND UPPER(RTRIM(LTRIM(m.content, ?), ?)) NOT IN ('[HEARTBEAT_OK]', '[PASS]', '[NOOP]', '[NO_OP]')
+						)
 					)
 				GROUP BY gc.group_id`,
-			).all(HIDDEN_STUB_TRIM_CHARS) as unknown as Array<{ group_id: string; cnt: number }>;
+			).all(HIDDEN_STUB_TRIM_CHARS, SILENT_NOOP_LTRIM_CHARS, SILENT_NOOP_RTRIM_CHARS) as unknown as Array<{
+				group_id: string;
+				cnt: number;
+			}>;
 			for (const row of groupUnreadRows) {
 				groupUnreadCounts.set(row.group_id, Number(row.cnt ?? 0));
 			}

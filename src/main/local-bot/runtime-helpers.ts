@@ -4,6 +4,11 @@ import { realpathSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { CIRCUIT_BREAKER_THRESHOLD } from "../../shared/bot-core/autonomy-snapshot";
+import {
+	isInternalHandoffUnreadSuppressed,
+	isSilentNoopMessageContent,
+	isSilentUnreadBotRun,
+} from "../../shared/bot-core/background-runs";
 import type { BotBrainFs } from "../../shared/bot-core/brain-fs";
 import { isRecord } from "../../shared/bot-core/message-utils";
 import {
@@ -13,19 +18,45 @@ import {
 	validatePrecheckArgv,
 } from "../../shared/bot-core/precheck";
 import type { BotResourceLockHolder } from "../../shared/bot-core/resource-locks";
+import { isHiddenBotStubMessage } from "../../shared/bot-message-preview";
 import type {
+	ActivitySourceId,
+	BotActMode,
 	BotAttachment,
+	BotComputerTakeover,
 	BotDoctorCheck,
 	BotDoctorCheckStatus,
 	BotDoctorReport,
+	BotExecutionMode,
+	BotExecutiveSettings,
+	BotGroupMessage,
+	BotGroupSession,
 	BotManagedExtensionInfo,
+	BotMessage,
 	BotProfile,
+	BotQuietHours,
 	BotRoutine,
+	BotRoutineTrack,
+	BotRun,
+	BotTrustZone,
 	MessagingChannelConfig,
 } from "../../shared/bot-protocol";
+import {
+	BOT_SIDECAR_RETRY_YAML,
+	isDefaultPrimaryModelKey,
+	normalizeFallbackModels,
+	resolvePrimaryModelKey,
+} from "../../shared/bot-retry";
+import { isMcpForbiddenHostToolCall } from "../../shared/bot-risk";
 import type { ChannelStatusSnapshot } from "../../shared/ipc-types";
 import type { RpcMcpServerInput } from "../../shared/rpc-types";
+import {
+	type ActivitySourcesConfigPatch,
+	ALL_ACTIVITY_SOURCES,
+	type ActivitySourceId as HubActivitySourceId,
+} from "../activity-hub";
 import type { ChannelConfig, ChannelQuietHours } from "../bot-host/channels/types";
+import { parseExecutionModeArg as parseSharedExecutionModeArg } from "./prompts";
 import type { StoredChannelSecret } from "./store";
 
 export const MAX_PERSISTED_PREVIEW_CHARS = 450_000;
@@ -1215,4 +1246,528 @@ export async function buildLocalDoctorReport(params: {
 			error: errorCount,
 		},
 	};
+}
+
+const LOOP_TIME_UNITS = new Set([
+	"s",
+	"sec",
+	"secs",
+	"second",
+	"seconds",
+	"m",
+	"min",
+	"mins",
+	"minute",
+	"minutes",
+	"h",
+	"hr",
+	"hrs",
+	"hour",
+	"hours",
+]);
+
+/**
+ * Strips any trailing inline prompt prose from `loopArgs`, keeping ONLY budget tokens
+ * (`10`, `5m`, `10 minutes`, `1h30m`) and `--while`/`--until <command>` flags so Core's
+ * `set_loop_mode` enters `"waiting"` state cleanly and captures our upcoming real prompt
+ * without colliding with `AgentBusyError`.
+ */
+export function sanitizeLoopDirectiveArgs(raw?: string | null): string {
+	const trimmed = raw?.trim() ?? "";
+	if (!trimmed) return "";
+	let rest = trimmed;
+	const kept: string[] = [];
+
+	// 1. Optional leading limit token (`10`, `10 minutes`, `5m`, `1h30m`).
+	const firstMatch = /^(\S+)([\s\S]*)$/.exec(rest);
+	if (firstMatch) {
+		const token = firstMatch[1]!;
+		const afterFirst = firstMatch[2]!.trim();
+		const lower = token.toLowerCase();
+		if (/^\d+$/.test(lower) && Number(lower) > 0) {
+			kept.push(token);
+			const unitMatch = /^(\S+)([\s\S]*)$/.exec(afterFirst);
+			if (unitMatch && LOOP_TIME_UNITS.has(unitMatch[1]!.toLowerCase())) {
+				kept.push(unitMatch[1]!);
+				rest = unitMatch[2]!.trim();
+			} else {
+				rest = afterFirst;
+			}
+		} else if (/^(?:\d+[a-z]+)+$/.test(lower)) {
+			const segments = lower.match(/\d+[a-z]+/g) ?? [];
+			const validDuration =
+				segments.length > 0 &&
+				segments.every(seg => {
+					const m = /^(\d+)([a-z]+)$/.exec(seg);
+					return m !== null && Number(m[1]) > 0 && LOOP_TIME_UNITS.has(m[2]!);
+				});
+			if (validDuration) {
+				kept.push(token);
+				rest = afterFirst;
+			}
+		}
+	}
+
+	// 2. Optional `--while` or `--until` flag + single shell-quoted or bare command argument.
+	const flagMatch = /^(--(?:while|until))(?:\s+|=)([\s\S]+)$/.exec(rest);
+	if (flagMatch) {
+		const flag = flagMatch[1]!;
+		const afterFlag = flagMatch[2]!.trimStart();
+		if (afterFlag.startsWith("'") || afterFlag.startsWith('"')) {
+			const quote = afterFlag[0]!;
+			let i = 1;
+			let escaped = false;
+			while (i < afterFlag.length) {
+				const ch = afterFlag[i]!;
+				if (quote === '"' && escaped) {
+					escaped = false;
+					i += 1;
+					continue;
+				}
+				if (quote === '"' && ch === "\\") {
+					escaped = true;
+					i += 1;
+					continue;
+				}
+				if (ch === quote) {
+					i += 1;
+					break;
+				}
+				i += 1;
+			}
+			const quotedVal = afterFlag.slice(0, i);
+			if (quotedVal.length >= 2 && quotedVal.endsWith(quote)) {
+				kept.push(flag, quotedVal);
+			}
+		} else {
+			const wordMatch = /^(\S+)/.exec(afterFlag);
+			if (wordMatch && !wordMatch[1]!.startsWith("-")) {
+				kept.push(flag, wordMatch[1]!);
+			}
+		}
+	}
+
+	return kept.join(" ").trim();
+}
+
+export function defaultExecutionModeForTrack(track?: BotRoutineTrack | null): BotExecutionMode | null {
+	if (track === "sleep_dream") {
+		return {
+			strategy: "goal",
+			goalObjective:
+				"Complete sleep-time memory consolidation, distill MEMORY.md/USER.md, and refresh SLEEP_PRECOMPUTE.md. If after inspection nothing genuinely new or meaningful needs consolidation or warrants disturbing the user, reply with exactly [HEARTBEAT_OK] to cleanly satisfy this goal without forcing a filler update or briefing.",
+		};
+	}
+	if (track === "weekly_evolution") {
+		return {
+			strategy: "goal",
+			goalObjective:
+				"Complete weekly self-evolution review, telemetry analysis, reflection writeup, and deliver a Living Mirror briefing only when there are genuinely valuable insights. If after inspection nothing genuinely new or high-ROI warrants disturbing the user, reply with exactly [HEARTBEAT_OK] to cleanly satisfy this goal without forcing a filler briefing.",
+		};
+	}
+	if (track === "proactive_exec") {
+		return {
+			strategy: "goal",
+			advisor: true,
+			goalObjective:
+				"Inspect pending inner thoughts and due open loops, execute the highest-ROI proactive opportunity if one exists, and deliver verified results via deliver_briefing. If after inspection nothing genuinely new or high-ROI warrants disturbing the user, reply with exactly [HEARTBEAT_OK] to cleanly satisfy this goal without forcing a filler briefing.",
+		};
+	}
+	return null;
+}
+
+export function canonicalizeToolArgs(value: unknown): string {
+	const sortVal = (v: unknown): unknown => {
+		if (Array.isArray(v)) return v.map(sortVal);
+		if (v && typeof v === "object") {
+			const sorted: Record<string, unknown> = {};
+			for (const key of Object.keys(v as Record<string, unknown>).sort()) {
+				const child = (v as Record<string, unknown>)[key];
+				if (child !== undefined) sorted[key] = sortVal(child);
+			}
+			return sorted;
+		}
+		return v;
+	};
+	try {
+		return JSON.stringify(sortVal(value));
+	} catch {
+		return String(value);
+	}
+}
+
+export function extractBashCommandFromApproval(args: Record<string, unknown>, rawBody?: string): string | null {
+	if (typeof args.command === "string" && args.command.trim()) return args.command.trim();
+	if (typeof rawBody === "string" && rawBody.trim()) {
+		const m = /(?:^|\n)Command:\s*([^\n]+)/i.exec(rawBody.trim());
+		if (m?.[1]?.trim()) return m[1].trim();
+	}
+	return null;
+}
+
+export function extractSkillNameFromToolCall(toolName: string, args: Record<string, unknown>): string | null {
+	const lower = toolName.trim().toLowerCase();
+	if (lower === "skill" || lower === "use_skill" || lower === "run_skill") {
+		const name =
+			(typeof args.name === "string" && args.name.trim()) ||
+			(typeof args.skill === "string" && args.skill.trim()) ||
+			"";
+		return name || null;
+	}
+	if (lower === "read") {
+		const p =
+			(typeof args.path === "string" && args.path) || (typeof args.file_path === "string" && args.file_path) || "";
+		const match = /(?:^|[\\/])(?:managed-skills|skills)[\\/]([^\\/]+)[\\/]SKILL\.md$/i.exec(p.trim());
+		if (match?.[1]?.trim()) return match[1].trim();
+	}
+	return null;
+}
+
+export function summarizeFirstParagraph(markdown: string, maxChars = 300): string {
+	const paragraphs = markdown
+		.split(/\r?\n\s*\r?\n/)
+		.map(p =>
+			p
+				.replace(/^#+\s*/gm, "")
+				.replace(/\s+/g, " ")
+				.trim(),
+		)
+		.filter(Boolean);
+	const first = paragraphs[0] ?? markdown.replace(/\s+/g, " ").trim();
+	return first.length > maxChars ? `${first.slice(0, maxChars - 1).trimEnd()}…` : first;
+}
+
+export interface InheritedChildModelInput {
+	/** Explicit model passed by the caller (`args.model` / `task.model`), or `undefined` if omitted. */
+	explicitModel?: string;
+	/**
+	 * Explicit `fallbackModels` passed by the caller (`args.fallbackModels`), or `undefined` if omitted.
+	 * An explicit empty array `[]` opts out of parent fallback inheritance.
+	 */
+	explicitFallbackModels?: readonly string[];
+	/** Calling parent bot (e.g. Chief or specialist spawning a child). */
+	parentBot: Pick<BotProfile, "model" | "fallbackModels">;
+	/** Optional existing template bot when `swarm_fanout` clones a busy worker. */
+	templateBot?: Pick<BotProfile, "model" | "fallbackModels"> | null;
+	/**
+	 * Active working fallback model that the calling parent's run has already failed over to,
+	 * or `null`/`undefined` when the parent is running on its configured primary model.
+	 */
+	parentActiveFailoverModel?: string | null;
+}
+
+export interface InheritedChildModelConfig {
+	model: string;
+	fallbackModels?: string[];
+}
+
+/**
+ * Resolves a newly created/spawned sub-bot's effective primary `model` and `fallbackModels`:
+ * 1. When no explicit `model` override is supplied and the parent's active run has already
+ *    failed over to a working fallback model, inherit that working model as the child's primary
+ *    so the child does not immediately hit the same 401/429 model the parent failed over from.
+ * 2. When no explicit `fallbackModels` is supplied, inherit normalized, deduplicated fallbacks
+ *    from `templateBot` (if cloning) and `parentBot`, excluding the child's effective primary model
+ *    and prioritizing the active working fallback / untried tail ahead of earlier entries.
+ */
+export function resolveInheritedChildModelConfig(input: InheritedChildModelInput): InheritedChildModelConfig {
+	const parentPrimaryRaw = input.parentBot.model?.trim() ?? "";
+	const parentPrimaryKey = resolvePrimaryModelKey(parentPrimaryRaw);
+	const rawFailover = input.parentActiveFailoverModel?.trim() ?? "";
+	const activeFailover = rawFailover && !isDefaultPrimaryModelKey(rawFailover) ? rawFailover : null;
+
+	let effectiveModel: string;
+	if (input.explicitModel !== undefined) {
+		effectiveModel = input.explicitModel.trim();
+	} else if (input.templateBot) {
+		const templatePrimaryRaw = input.templateBot.model?.trim() ?? "";
+		const templateMatchesParentPrimary = resolvePrimaryModelKey(templatePrimaryRaw) === parentPrimaryKey;
+		effectiveModel =
+			templateMatchesParentPrimary && activeFailover ? activeFailover : templatePrimaryRaw || parentPrimaryRaw;
+	} else {
+		effectiveModel = activeFailover ?? parentPrimaryRaw;
+	}
+
+	if (input.explicitFallbackModels !== undefined) {
+		return {
+			model: effectiveModel,
+			fallbackModels: normalizeFallbackModels(input.explicitFallbackModels, effectiveModel),
+		};
+	}
+
+	const parentFallbacks = normalizeFallbackModels(input.parentBot.fallbackModels, parentPrimaryRaw);
+	let orderedParentFallbacks = parentFallbacks;
+	if (activeFailover) {
+		const activeIdx = parentFallbacks.indexOf(activeFailover);
+		orderedParentFallbacks =
+			activeIdx >= 0
+				? [activeFailover, ...parentFallbacks.slice(activeIdx + 1), ...parentFallbacks.slice(0, activeIdx)]
+				: [activeFailover, ...parentFallbacks];
+	}
+
+	const candidatePool: string[] = [
+		...(Array.isArray(input.templateBot?.fallbackModels) ? input.templateBot.fallbackModels : []),
+		...orderedParentFallbacks,
+	];
+	const normalizedInherited = normalizeFallbackModels(candidatePool, effectiveModel);
+	if (normalizedInherited.length > 0) {
+		return { model: effectiveModel, fallbackModels: normalizedInherited };
+	}
+	if (parentFallbacks.length > 0 || (input.templateBot?.fallbackModels?.length ?? 0) > 0) {
+		return { model: effectiveModel, fallbackModels: [] };
+	}
+	return { model: effectiveModel };
+}
+
+type UnreadRunLike = Pick<BotRun, "routineId" | "trigger" | "groupId">;
+type UnreadRoutineLike = Pick<BotRoutine, "id" | "track" | "mode" | "suppressNoop" | "targetGroupId">;
+
+export interface LocalMessageUnreadContext {
+	message: BotMessage;
+	targetBotIsMain: boolean;
+	run?: UnreadRunLike | null;
+	routine?: UnreadRoutineLike | null;
+}
+
+/**
+ * Computes authoritative `suppressUnread` for a DM `message.created` event, aligned 1:1
+ * with `LocalBotStore.listTargetSummaries()` and the shared Wave 6 unread contract.
+ */
+export function computeLocalMessageSuppressUnread(ctx: LocalMessageUnreadContext): boolean {
+	const { message } = ctx;
+	if (message.role !== "assistant") return true;
+	if (message.threadId != null) return true;
+	if (!message.runId) return true;
+	if (isInternalHandoffUnreadSuppressed(message, ctx.targetBotIsMain)) return true;
+	const hasVisualPayload = Boolean(message.viewCard || (message.attachments && message.attachments.length > 0));
+	if (!hasVisualPayload && (isHiddenBotStubMessage(message) || isSilentNoopMessageContent(message.content))) {
+		return true;
+	}
+	if (ctx.run && isSilentUnreadBotRun(ctx.run, ctx.routine ? [ctx.routine] : undefined)) {
+		return true;
+	}
+	return false;
+}
+
+export interface LocalGroupMessageUnreadContext {
+	message: BotGroupMessage;
+	run?: UnreadRunLike | null;
+	routine?: UnreadRoutineLike | null;
+	session?: Pick<BotGroupSession, "syncWithOrigin" | "originRunId"> | null;
+	originRun?: UnreadRunLike | null;
+	originRoutine?: UnreadRoutineLike | null;
+}
+
+/**
+ * Computes authoritative `suppressUnread` for a `group.message.created` event, aligned 1:1
+ * with `LocalBotStore.listTargetSummaries()` and the shared Wave 6 unread contract.
+ */
+export function computeLocalGroupMessageSuppressUnread(ctx: LocalGroupMessageUnreadContext): boolean {
+	const { message } = ctx;
+	if (message.senderKind !== "bot") return true;
+	if (message.sessionId && message.stance !== "synthesis") return true;
+	if (ctx.session?.syncWithOrigin) return true;
+	const hasVisualPayload = Boolean(message.viewCard || (message.attachments && message.attachments.length > 0));
+	if (!hasVisualPayload && (isHiddenBotStubMessage(message) || isSilentNoopMessageContent(message.content))) {
+		return true;
+	}
+	if (ctx.run && isSilentUnreadBotRun(ctx.run, ctx.routine ? [ctx.routine] : undefined)) {
+		return true;
+	}
+	if (ctx.originRun && isSilentUnreadBotRun(ctx.originRun, ctx.originRoutine ? [ctx.originRoutine] : undefined)) {
+		return true;
+	}
+	return false;
+}
+
+/**
+ * Resolves the child `routineId` when spawning a background/delegated/wake run from a silent parent:
+ * - Foreground parent (`!silentChrome`) -> `null`.
+ * - Silent-unread parent (T1–T4 `track:*`, `heartbeat`, or untyped routine) -> preserve `track:*` or `"track:background"`.
+ * - Custom non-heartbeat scheduled routine (`silentChrome && !silentUnread`) -> preserve the custom
+ *   non-`track:` `routineId` so streaming chrome stays quiet while substantive outputs (including
+ *   upward reports to Chief) remain eligible for unread badges.
+ */
+export function resolveSilentChildRoutineId(
+	silentChrome: boolean,
+	silentUnread: boolean,
+	parentRoutineId: string | null | undefined,
+	fallbackCustomRoutineId?: string | null,
+): string | null {
+	if (!silentChrome) return null;
+	if (silentUnread) {
+		return parentRoutineId?.startsWith("track:") ? parentRoutineId : "track:background";
+	}
+	if (parentRoutineId && !parentRoutineId.startsWith("track:")) {
+		return parentRoutineId;
+	}
+	if (fallbackCustomRoutineId && !fallbackCustomRoutineId.startsWith("track:")) {
+		return fallbackCustomRoutineId;
+	}
+	return null;
+}
+
+const VALID_HUB_SOURCE_SET: ReadonlySet<string> = new Set(ALL_ACTIVITY_SOURCES);
+const VALID_ACT_MODES = new Set<BotActMode>(["auto", "on", "off"]);
+const VALID_TAKEOVER_POLICIES = new Set<BotComputerTakeover>(["fallback", "foreground", "always", "refuse"]);
+const YAML_CONFIG_THINKING_LEVELS: ReadonlySet<string> = new Set([
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max",
+	"persistent",
+	"auto",
+]);
+
+export function toChannelQuietHours(qh: BotQuietHours | undefined): ChannelQuietHours | undefined {
+	if (!qh) return undefined;
+	const fmtHour = (h: number) => `${String(Math.max(0, Math.min(23, Math.floor(h)))).padStart(2, "0")}:00`;
+	return {
+		enabled: qh.enabled,
+		start: fmtHour(qh.startHour),
+		end: fmtHour(qh.endHour),
+		...(qh.timezone ? { timeZone: qh.timezone } : {}),
+	};
+}
+
+export function toHubActivityConfig(
+	settings: BotExecutiveSettings,
+	registeredWorkspaces?: readonly string[],
+): ActivitySourcesConfigPatch {
+	const enabledSources: Partial<Record<HubActivitySourceId, boolean>> = {};
+	for (const src of ALL_ACTIVITY_SOURCES) {
+		enabledSources[src] = Boolean(settings.activitySources.enabledSources[src]);
+	}
+	const screenpipeUrl = settings.activitySources.screenpipeMcpServer?.trim() || undefined;
+	const activityWatchUrl = settings.activitySources.activityWatchMcpServer?.trim() || undefined;
+	return {
+		enabledSources,
+		excludedPaths: [...settings.activitySources.excludedPaths],
+		...(registeredWorkspaces ? { registeredWorkspaces: [...registeredWorkspaces] } : {}),
+		screenpipeUrl,
+		activityWatchUrl,
+	};
+}
+
+/**
+ * Maps requested `ActivitySourceId[]` to ActivityHub-supported sources.
+ * Returns `undefined` ONLY when `sources` is omitted/empty (meaning "all enabled sources").
+ * When the caller explicitly requests non-hub sources only (e.g. `["norn-m"]`), returns `[]`
+ * so `ActivityHub.digest()` returns an empty digest instead of triggering a full 9-source scan.
+ */
+export function filterHubSources(sources?: readonly ActivitySourceId[]): HubActivitySourceId[] | undefined {
+	if (!Array.isArray(sources) || sources.length === 0) return undefined;
+	return sources.filter((s): s is HubActivitySourceId => VALID_HUB_SOURCE_SET.has(s));
+}
+
+export function parseExecutionModeArg(
+	raw: unknown,
+	worktreeShorthand?: unknown,
+	fallbackRepoCwd?: string,
+): BotExecutionMode | null {
+	if (isRecord(raw)) {
+		const merged =
+			worktreeShorthand !== undefined &&
+			raw.speculativeWorktree === undefined &&
+			raw.speculative_worktree === undefined
+				? { ...raw, speculativeWorktree: worktreeShorthand }
+				: raw;
+		return parseSharedExecutionModeArg(merged, fallbackRepoCwd) ?? null;
+	}
+	if (worktreeShorthand !== undefined) {
+		return parseSharedExecutionModeArg({ speculativeWorktree: worktreeShorthand }, fallbackRepoCwd) ?? null;
+	}
+	return null;
+}
+
+export function wantsBooleanSpeculativeWorktree(args: Record<string, unknown>): boolean {
+	if (args.speculativeWorktree === true || args.speculative_worktree === true) return true;
+	const nested = isRecord(args.executionMode)
+		? args.executionMode
+		: isRecord(args.execution_mode)
+			? args.execution_mode
+			: null;
+	if (nested && (nested.speculativeWorktree === true || nested.speculative_worktree === true)) return true;
+	return false;
+}
+
+export function resolveEffectiveTrustZone(
+	botTrustZone: BotTrustZone | null | undefined,
+	override?: BotTrustZone | null,
+): BotTrustZone {
+	if (botTrustZone === "quarantined" || override === "quarantined") return "quarantined";
+	return override ?? botTrustZone ?? "privileged";
+}
+
+export function escapeTagFence(raw: string, tagName: string): string {
+	const pattern = new RegExp(`<(\\s*\\/?\\s*)${tagName}\\b`, "gi");
+	return raw.replace(pattern, (_match, prefix: string) => `<\\${prefix}${tagName}`);
+}
+
+export function canonicalizeWorkspaceLockPath(raw: string): string {
+	const resolved = path.resolve(raw.trim());
+	try {
+		return realpathSync(resolved);
+	} catch {
+		let cur = resolved;
+		const tail: string[] = [];
+		while (true) {
+			const parent = path.dirname(cur);
+			if (parent === cur) return resolved;
+			tail.unshift(path.basename(cur));
+			cur = parent;
+			try {
+				return path.join(realpathSync(cur), ...tail);
+			} catch {
+				// walk up to deepest existing ancestor
+			}
+		}
+	}
+}
+
+export function checkMcpForbiddenToolCall(
+	toolName: string,
+	args: Record<string, unknown>,
+	rawBody?: string,
+): string | null {
+	if (rawBody === undefined) {
+		return isMcpForbiddenHostToolCall(toolName, args);
+	}
+	const checkArgs: Record<string, unknown> = { ...args };
+	if (checkArgs.command === undefined && rawBody.trim().length > 0) {
+		checkArgs.command = rawBody;
+	}
+	if (checkArgs.path === undefined) {
+		const pathLine = /(?:^|\n)\s*(?:path|file|target)\s*:\s*([^\r\n]+)/i.exec(rawBody);
+		if (pathLine?.[1]?.trim()) {
+			checkArgs.path = pathLine[1].trim();
+		} else {
+			const firstLine = rawBody.trim().split(/\r?\n/)[0]?.trim();
+			if (firstLine) checkArgs.path = firstLine;
+		}
+	}
+	return isMcpForbiddenHostToolCall(toolName, checkArgs);
+}
+
+export function buildBotConfigOverlayYaml(bot: BotProfile, thinkingLevel?: string | null): string {
+	const actEnabled: BotActMode = bot.actMode && VALID_ACT_MODES.has(bot.actMode) ? bot.actMode : "auto";
+	const computerTakeover: BotComputerTakeover =
+		bot.computerTakeover && VALID_TAKEOVER_POLICIES.has(bot.computerTakeover) ? bot.computerTakeover : "fallback";
+	const lines = [
+		"act:",
+		`  enabled: ${actEnabled}`,
+		"computer:",
+		`  enabled: ${Boolean(bot.computerEnabled)}`,
+		`  takeover: ${computerTakeover}`,
+		"task:",
+		`  crossInstance: ${Boolean(bot.crossInstance)}`,
+	];
+	const trimmedThinking = thinkingLevel?.trim();
+	if (trimmedThinking && YAML_CONFIG_THINKING_LEVELS.has(trimmedThinking)) {
+		lines.push(`defaultThinkingLevel: ${trimmedThinking}`);
+	}
+	lines.push(BOT_SIDECAR_RETRY_YAML, "");
+	return lines.join("\n");
 }

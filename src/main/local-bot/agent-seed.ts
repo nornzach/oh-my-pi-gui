@@ -654,6 +654,37 @@ export interface LocalAgentSeedOptions {
 	includePlugins?: boolean;
 }
 
+type CanonicalModelsReadResult =
+	| { status: "ok"; filename: "models.yml" | "models.yaml"; content: Buffer }
+	| { status: "missing" }
+	| { status: "unreadable" };
+
+/**
+ * Reads the canonical local models config consistently across full seed exports
+ * and fast model-auth syncs (UX-A02):
+ * - If `models.yml` exists, it is authoritative (legacy sibling `models.yaml` is NOT merged
+ *   underneath it, preventing providers deleted from `models.yml` from resurrecting).
+ * - Only when `models.yml` is absent (`ENOENT`) do we fall back to legacy `models.yaml`.
+ */
+async function readCanonicalLocalModelsFile(agentDir: string): Promise<CanonicalModelsReadResult> {
+	for (const filename of ["models.yml", "models.yaml"] as const) {
+		let buf: Buffer;
+		try {
+			buf = await fs.readFile(path.join(agentDir, filename));
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+				continue;
+			}
+			return { status: "unreadable" };
+		}
+		if (buf.byteLength === 0 || buf.byteLength > MAX_MODELS_YML_BYTES) {
+			return { status: "unreadable" };
+		}
+		return { status: "ok", filename, content: buf };
+	}
+	return { status: "missing" };
+}
+
 export async function collectLocalAgentSeedFilesDetailed(
 	agentDir = resolveAgentDir(),
 	options?: LocalAgentSeedOptions,
@@ -673,59 +704,9 @@ export async function collectLocalAgentSeedFilesDetailed(
 		);
 	}
 
-	const loadedModels: Array<{ filename: "models.yml" | "models.yaml"; content: Buffer }> = [];
-	for (const filename of ["models.yml", "models.yaml"] as const) {
-		try {
-			const rawModels = await fs.readFile(path.join(agentDir, filename));
-			if (rawModels.byteLength > 0 && rawModels.byteLength <= MAX_MODELS_YML_BYTES) {
-				loadedModels.push({ filename, content: rawModels });
-			}
-		} catch {
-			// models.yml / models.yaml are optional
-		}
-	}
-	if (loadedModels.length === 1) {
-		files.push({ name: "models.yml", content: loadedModels[0]!.content });
-	} else if (loadedModels.length === 2) {
-		// Merge models.yaml underneath models.yml so custom providers in either file are preserved.
-		let mergedContent = loadedModels[0]!.content;
-		try {
-			const primaryDoc = parseYaml(loadedModels[0]!.content.toString("utf8")) as unknown;
-			const secondaryDoc = parseYaml(loadedModels[1]!.content.toString("utf8")) as unknown;
-			if (
-				primaryDoc &&
-				typeof primaryDoc === "object" &&
-				!Array.isArray(primaryDoc) &&
-				secondaryDoc &&
-				typeof secondaryDoc === "object" &&
-				!Array.isArray(secondaryDoc)
-			) {
-				const primaryRec = primaryDoc as Record<string, unknown>;
-				const secondaryRec = secondaryDoc as Record<string, unknown>;
-				const primaryProviders =
-					primaryRec.providers && typeof primaryRec.providers === "object" && !Array.isArray(primaryRec.providers)
-						? (primaryRec.providers as Record<string, unknown>)
-						: {};
-				const secondaryProviders =
-					secondaryRec.providers &&
-					typeof secondaryRec.providers === "object" &&
-					!Array.isArray(secondaryRec.providers)
-						? (secondaryRec.providers as Record<string, unknown>)
-						: {};
-				const mergedDoc = {
-					...secondaryRec,
-					...primaryRec,
-					providers: { ...secondaryProviders, ...primaryProviders },
-				};
-				const serialized = stringifyYaml(mergedDoc);
-				if (Buffer.byteLength(serialized, "utf8") <= MAX_MODELS_YML_BYTES) {
-					mergedContent = Buffer.from(serialized, "utf8");
-				}
-			}
-		} catch {
-			// Keep models.yml verbatim on YAML parse failure
-		}
-		files.push({ name: "models.yml", content: mergedContent });
+	const modelsResult = await readCanonicalLocalModelsFile(agentDir);
+	if (modelsResult.status === "ok") {
+		files.push({ name: "models.yml", content: modelsResult.content });
 	}
 
 	try {
@@ -849,26 +830,11 @@ export async function buildLocalModelAuthSeed(agentDir = resolveAgentDir()): Pro
 
 	let modelsRaw: Buffer | null = null;
 	let customProviders: string[] | undefined;
-	let foundModelsFile = false;
-	let modelsReadFailed = false;
-	for (const filename of ["models.yml", "models.yaml"] as const) {
-		let buf: Buffer;
-		try {
-			buf = await fs.readFile(path.join(agentDir, filename));
-		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-				continue;
-			}
-			modelsReadFailed = true;
-			break;
-		}
-		foundModelsFile = true;
-		if (buf.byteLength === 0 || buf.byteLength > MAX_MODELS_YML_BYTES) {
-			// Treat 0-byte transient non-atomic writes or oversized files as unreadable (`undefined`), never confirmed-empty (`[]`).
-			customProviders = undefined;
-			break;
-		}
-		modelsRaw = buf;
+	const modelsResult = await readCanonicalLocalModelsFile(agentDir);
+	if (modelsResult.status === "missing") {
+		customProviders = [];
+	} else if (modelsResult.status === "ok") {
+		modelsRaw = modelsResult.content;
 		files.push({ name: "models.yml", content: modelsRaw });
 		try {
 			const parsed = parseYaml(modelsRaw.toString("utf8")) as unknown;
@@ -894,11 +860,8 @@ export async function buildLocalModelAuthSeed(agentDir = resolveAgentDir()): Pro
 			// YAML parse error -> unreadable (`undefined`), never confirmed-empty (`[]`).
 			customProviders = undefined;
 		}
-		break;
 	}
-	if (!foundModelsFile && !modelsReadFailed) {
-		customProviders = [];
-	}
+	// modelsResult.status === "unreadable" (0-byte transient write, oversized, or I/O error) keeps customProviders = undefined.
 	hasher.update("\0models.yml\0");
 	if (modelsRaw) hasher.update(modelsRaw);
 

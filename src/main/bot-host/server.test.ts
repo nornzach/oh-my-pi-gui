@@ -505,6 +505,8 @@ describe("BotHostServer audit wave regressions", () => {
 				store.updateMemoryItem(id, patch),
 			updateExecutiveSettings: async (patch: Parameters<BotStore["updateExecutiveSettings"]>[0]) =>
 				store.updateExecutiveSettings(patch),
+			updateWorkspaceSettings: (patch: Parameters<BotStore["updateWorkspaceSettings"]>[0]) =>
+				store.updateWorkspaceSettings(patch),
 			hasRoutineToken: (token: string) => token === "rtok-123",
 			listRoutinesForToken: (token: string, targetBotRef?: string) => {
 				listRoutinesCalls.push({ token, targetBotRef });
@@ -673,5 +675,25 @@ describe("BotHostServer audit wave regressions", () => {
 		});
 		expect(deleteGrantRes.status).toBe(200);
 		expect(cancelledGrants.map(c => c.grantId)).toEqual([g1.id, g2.id]);
+
+		// UX-C03: PATCH /api/workspace-settings rejects spend caps < $0.01 with HTTP 400 and accepts null / >= 0.01
+		const zeroDailyRes = await fetch(`${baseUrl}/api/workspace-settings`, {
+			method: "PATCH",
+			headers: authHeaders,
+			body: JSON.stringify({ dailySpendCapUsd: 0 }),
+		});
+		expect(zeroDailyRes.status).toBe(400);
+		const tinyMonthlyRes = await fetch(`${baseUrl}/api/workspace-settings`, {
+			method: "PATCH",
+			headers: authHeaders,
+			body: JSON.stringify({ monthlySpendCapUsd: 0.005 }),
+		});
+		expect(tinyMonthlyRes.status).toBe(400);
+		const validCapsRes = await fetch(`${baseUrl}/api/workspace-settings`, {
+			method: "PATCH",
+			headers: authHeaders,
+			body: JSON.stringify({ dailySpendCapUsd: 0.5, monthlySpendCapUsd: null }),
+		});
+		expect(validCapsRes.status).toBe(200);
 	});
 });

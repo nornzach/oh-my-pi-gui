@@ -74,6 +74,7 @@ import type {
 	ChannelEventFilterType,
 	CreateBotMcpGrantResult,
 	MessagingChannelConfig,
+	MessagingChannelConfigPatch,
 	MessagingChannelKind,
 	MessagingChannelMode,
 	RemoteHostBackend,
@@ -241,10 +242,7 @@ function doctorStatusTone(status: BotDoctorCheckStatus): string {
 	return "bg-(--omp-error-dim) text-(--omp-error)";
 }
 
-interface MessagingChannelWriteConfig extends MessagingChannelConfig {
-	allowedChatIds?: string[];
-	signingSecret?: string;
-}
+type MessagingChannelWriteConfig = MessagingChannelConfigPatch;
 
 interface ChannelTestPayload extends MessagingChannelTestInput {
 	channelId?: string;
@@ -506,6 +504,8 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 	const [pairingCode, setPairingCode] = useState("");
 	const [remoteName, setRemoteName] = useState("");
 	const [remoteDescription, setRemoteDescription] = useState("");
+	const [repairingHostId, setRepairingHostId] = useState<string | null>(null);
+	const pairFormRef = useRef<HTMLFormElement | null>(null);
 	const [editingMetaHostId, setEditingMetaHostId] = useState<string | null>(null);
 	const [metaDraftName, setMetaDraftName] = useState("");
 	const [metaDraftDesc, setMetaDraftDesc] = useState("");
@@ -576,6 +576,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 	const [editChannelMinTier, setEditChannelMinTier] = useState<"" | BotBriefingTier>("");
 	const [expandedChannelHistoryIds, setExpandedChannelHistoryIds] = useState<Record<string, boolean>>({});
 	const [channelSaving, setChannelSaving] = useState(false);
+	const [channelError, setChannelError] = useState<string | null>(null);
 	const [testingChannelId, setTestingChannelId] = useState<string | null>(null);
 	const [channelFeedbackById, setChannelFeedbackById] = useState<Record<string, ChannelTestFeedback>>({});
 
@@ -584,6 +585,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 	const [mcpLocalPortInput, setMcpLocalPortInput] = useState("18791");
 	const [mcpPortApplying, setMcpPortApplying] = useState(false);
 	const [mcpPortError, setMcpPortError] = useState<string | null>(null);
+	const [mcpFormError, setMcpFormError] = useState<string | null>(null);
 	const [mcpGrantName, setMcpGrantName] = useState("");
 	const [mcpSelectedActions, setMcpSelectedActions] = useState<BotMcpGrantAction[]>(["read_status", "chat"]);
 	const [mcpAllowedBotIds, setMcpAllowedBotIds] = useState<string[]>(["*"]);
@@ -640,7 +642,10 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 	const [providerBinaryDraft, setProviderBinaryDraft] = useState("");
 	const [providerVaultDraft, setProviderVaultDraft] = useState("");
 	const [providerTokenDraft, setProviderTokenDraft] = useState("");
-	const [providerFeedback, setProviderFeedback] = useState<string | null>(null);
+	const [providerClearToken, setProviderClearToken] = useState(false);
+	const [providerFeedback, setProviderFeedback] = useState<{ tone: "success" | "warning"; message: string } | null>(
+		null,
+	);
 
 	// Collapsed-by-default Health Doctor & Self-Healing state (#94 §5)
 	const [doctorSectionOpen, setDoctorSectionOpen] = useState(false);
@@ -855,6 +860,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 			setRemoteUrl("");
 			setRemoteName("");
 			setRemoteDescription("");
+			setRepairingHostId(null);
 			setEditingMetaHostId(null);
 			setAddOpen(false);
 			setAddTab("deploy");
@@ -890,6 +896,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 			setEditChannelEventTypes([]);
 			setEditChannelMinTier("");
 			setExpandedChannelHistoryIds({});
+			setChannelError(null);
 			setChannelFeedbackById({});
 			setCompanionFeedback(null);
 			setBundleSectionOpen(false);
@@ -902,6 +909,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 			spendCapsDirtyRef.current = false;
 			setMcpSectionOpen(false);
 			setMcpPortError(null);
+			setMcpFormError(null);
 			setMcpGrantName("");
 			setMcpSelectedActions(["read_status", "chat"]);
 			setMcpAllowedBotIds(["*"]);
@@ -934,6 +942,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 			setProviderBinaryDraft("");
 			setProviderVaultDraft("");
 			setProviderTokenDraft("");
+			setProviderClearToken(false);
 			setProviderFeedback(null);
 			setDoctorSectionOpen(false);
 			setDoctorReport(null);
@@ -1222,11 +1231,13 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 		try {
 			const trimmedName = remoteName.trim();
 			const trimmedDesc = remoteDescription.trim();
-			if (trimmedName || trimmedDesc) {
-				await connect(remoteUrl, pairingCode, "remote", {
-					...(trimmedName ? { name: trimmedName } : {}),
-					...(trimmedDesc ? { description: trimmedDesc } : {}),
-				});
+			const connectOpts = {
+				...(trimmedName ? { name: trimmedName } : {}),
+				...(trimmedDesc ? { description: trimmedDesc } : {}),
+				...(repairingHostId ? { replaceSavedHostId: repairingHostId } : {}),
+			};
+			if (Object.keys(connectOpts).length > 0) {
+				await connect(remoteUrl, pairingCode, "remote", connectOpts);
 			} else {
 				await connect(remoteUrl, pairingCode, "remote");
 			}
@@ -1235,6 +1246,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 			setRemoteUrl("");
 			setRemoteName("");
 			setRemoteDescription("");
+			setRepairingHostId(null);
 			setAddOpen(false);
 			setSyncOpen(false);
 			setSyncResult(null);
@@ -1492,14 +1504,14 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 		if (trimmedBudget !== "") {
 			const parsedBudget = Number.parseFloat(trimmedBudget);
 			if (!Number.isFinite(parsedBudget) || parsedBudget < 0) {
-				setError(t("bots.mcp.dailyBudgetInvalid"));
+				setMcpFormError(t("bots.mcp.dailyBudgetInvalid"));
 				return;
 			}
 			dailyBudgetUsd = parsedBudget;
 		}
 		const sessionId = modalSessionRef.current;
 		setMcpSubmitting(true);
-		setError(null);
+		setMcpFormError(null);
 		try {
 			const result = await createMcpGrant({
 				name: trimmedName,
@@ -1517,6 +1529,8 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 				setMcpMaxConcurrent("2");
 				setMcpDailyBudget("");
 			}
+		} catch (err) {
+			if (sessionId === modalSessionRef.current) setMcpFormError(botErrorMessage(err));
 		} finally {
 			if (sessionId === modalSessionRef.current) setMcpSubmitting(false);
 		}
@@ -1530,7 +1544,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 		setEditMcpRateLimit(String(grant.rateLimitPerHour));
 		setEditMcpMaxConcurrent(String(grant.maxConcurrent));
 		setEditMcpDailyBudget(grant.dailyBudgetUsd !== null ? String(grant.dailyBudgetUsd) : "");
-		setError(null);
+		setMcpFormError(null);
 	};
 
 	const handleUpdateMcpGrant = async (event: FormEvent, grantId: string) => {
@@ -1546,14 +1560,14 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 		if (trimmedBudget !== "") {
 			const parsedBudget = Number.parseFloat(trimmedBudget);
 			if (!Number.isFinite(parsedBudget) || parsedBudget < 0) {
-				setError(t("bots.mcp.dailyBudgetInvalid"));
+				setMcpFormError(t("bots.mcp.dailyBudgetInvalid"));
 				return;
 			}
 			dailyBudgetUsd = parsedBudget;
 		}
 		const sessionId = modalSessionRef.current;
 		setMcpUpdatingGrantId(grantId);
-		setError(null);
+		setMcpFormError(null);
 		try {
 			const updated = await updateMcpGrant(grantId, {
 				name: trimmedName,
@@ -1567,7 +1581,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 				setEditingMcpGrantId(null);
 			}
 		} catch (err) {
-			if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
+			if (sessionId === modalSessionRef.current) setMcpFormError(botErrorMessage(err));
 		} finally {
 			if (sessionId === modalSessionRef.current) setMcpUpdatingGrantId(null);
 		}
@@ -1604,17 +1618,21 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 	const handleSaveSpendCaps = async (event: FormEvent) => {
 		event.preventDefault();
 		if (spendCapsSaving || isRemoteDisconnected) return;
-		const parseCap = (raw: string): { ok: true; value: number | null } | { ok: false } => {
+		const parseCap = (raw: string): { ok: true; value: number | null } | { ok: false; reason: "min" | "nan" } => {
 			const trimmed = raw.trim();
 			if (!trimmed) return { ok: true, value: null };
 			const parsed = Number(trimmed);
-			if (!Number.isFinite(parsed) || parsed < 0) return { ok: false };
-			return { ok: true, value: Math.round(parsed * 100) / 100 };
+			if (!Number.isFinite(parsed)) return { ok: false, reason: "nan" };
+			const rounded = Math.round(parsed * 100) / 100;
+			if (rounded < 0.01) return { ok: false, reason: "min" };
+			return { ok: true, value: rounded };
 		};
 		const dailyCheck = parseCap(dailyCapDraft);
 		const monthlyCheck = parseCap(monthlyCapDraft);
 		if (!dailyCheck.ok || !monthlyCheck.ok) {
-			setSpendCapsError(t("bots.spendCaps.invalidNumber"));
+			const isMinErr =
+				(!dailyCheck.ok && dailyCheck.reason === "min") || (!monthlyCheck.ok && monthlyCheck.reason === "min");
+			setSpendCapsError(isMinErr ? t("bots.spendCap.minError") : t("bots.spendCaps.invalidNumber"));
 			return;
 		}
 		const rawThresholds = thresholdsDraft
@@ -1843,6 +1861,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 		setProviderBinaryDraft(provider.binaryPath ?? "");
 		setProviderVaultDraft(provider.vault ?? "");
 		setProviderTokenDraft("");
+		setProviderClearToken(false);
 		setProviderFeedback(null);
 		setVaultError(null);
 	};
@@ -1866,7 +1885,11 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 					? prev.map(item => (item.id === updated.id ? updated : item))
 					: [...prev, updated],
 			);
-			setProviderFeedback(t("bots.vault.providerSaved"));
+			setProviderFeedback(
+				updated.enabled && !updated.available
+					? { tone: "warning", message: t("bots.vault.enabledUnavailable") }
+					: { tone: "success", message: t("bots.vault.providerSaved") },
+			);
 		} catch (err) {
 			if (sessionId === modalSessionRef.current) setVaultError(botErrorMessage(err));
 		} finally {
@@ -1885,15 +1908,20 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 			const trimmedBinary = providerBinaryDraft.trim();
 			const trimmedVault = providerVaultDraft.trim();
 			const trimmedToken = providerTokenDraft.trim();
+			const tokenPatch = trimmedToken
+				? provider.id === "1password"
+					? { serviceAccountToken: trimmedToken }
+					: { sessionToken: trimmedToken }
+				: providerClearToken
+					? provider.id === "1password"
+						? { serviceAccountToken: null }
+						: { sessionToken: null }
+					: {};
 			const config: BotExternalVaultProviderConfig = {
 				enabled: provider.enabled,
 				binaryPath: trimmedBinary || null,
 				...(provider.id === "1password" ? { vault: trimmedVault || null } : {}),
-				...(trimmedToken
-					? provider.id === "1password"
-						? { serviceAccountToken: trimmedToken }
-						: { sessionToken: trimmedToken }
-					: {}),
+				...tokenPatch,
 			};
 			const updated = await setExternalVaultProvider(provider.id, config);
 			if (sessionId !== modalSessionRef.current) return;
@@ -1904,7 +1932,12 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 			);
 			setEditingProviderId(null);
 			setProviderTokenDraft("");
-			setProviderFeedback(t("bots.vault.providerSaved"));
+			setProviderClearToken(false);
+			setProviderFeedback(
+				updated.enabled && !updated.available
+					? { tone: "warning", message: t("bots.vault.enabledUnavailable") }
+					: { tone: "success", message: t("bots.vault.providerSaved") },
+			);
 		} catch (err) {
 			if (sessionId === modalSessionRef.current) setVaultError(botErrorMessage(err));
 		} finally {
@@ -1996,8 +2029,11 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 		if (mcpBusyGrantId) return;
 		const sessionId = modalSessionRef.current;
 		setMcpBusyGrantId(grantId);
+		setMcpFormError(null);
 		try {
 			await revokeMcpGrant(grantId);
+		} catch (err) {
+			if (sessionId === modalSessionRef.current) setMcpFormError(botErrorMessage(err));
 		} finally {
 			if (sessionId === modalSessionRef.current) setMcpBusyGrantId(null);
 		}
@@ -2083,6 +2119,9 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 		return map;
 	}, [channelStatuses]);
 	const parsedNewAllowedChatIds = useMemo(() => parseChatIds(newAllowedChatIds), [newAllowedChatIds]);
+	const parsedNewAllowedChannels = useMemo(() => parseChatIds(newAllowedChannelIds), [newAllowedChannelIds]);
+	const parsedNewAllowedUsers = useMemo(() => parseChatIds(newAllowedUserIds), [newAllowedUserIds]);
+	const hasNewTwoWayAllowlist = parsedNewAllowedChannels.length > 0 || parsedNewAllowedUsers.length > 0;
 	const newChannelEffectiveMode: MessagingChannelMode = useMemo(() => {
 		const supported = getTwoWayModeForKind(newChannelKind);
 		return supported && newChannelMode === supported ? supported : "webhook";
@@ -2093,13 +2132,13 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 			return Boolean(newBotToken.trim()) && parsedNewAllowedChatIds.length > 0;
 		}
 		if (newChannelKind === "slack" && newChannelEffectiveMode === "socket") {
-			return Boolean(newAppToken.trim()) && Boolean(newBotToken.trim());
+			return Boolean(newAppToken.trim()) && Boolean(newBotToken.trim()) && hasNewTwoWayAllowlist;
 		}
 		if (newChannelKind === "discord" && newChannelEffectiveMode === "gateway") {
-			return Boolean(newBotToken.trim());
+			return Boolean(newBotToken.trim()) && hasNewTwoWayAllowlist;
 		}
 		if (newChannelKind === "feishu" && newChannelEffectiveMode === "ws") {
-			return Boolean(newAppId.trim()) && Boolean(newAppSecret.trim());
+			return Boolean(newAppId.trim()) && Boolean(newAppSecret.trim()) && hasNewTwoWayAllowlist;
 		}
 		return Boolean(newWebhookUrl.trim());
 	}, [
@@ -2112,6 +2151,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 		newAppId,
 		newAppSecret,
 		parsedNewAllowedChatIds,
+		hasNewTwoWayAllowlist,
 		newWebhookUrl,
 	]);
 
@@ -2124,17 +2164,19 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 			}
 			const supported = getTwoWayModeForKind(channel.kind);
 			const effectiveMode: MessagingChannelMode = supported && editChannelMode === supported ? supported : "webhook";
+			const hasEditTwoWayAllowlist =
+				parseChatIds(editAllowedChannelIds).length > 0 || parseChatIds(editAllowedUserIds).length > 0;
 			if (channel.kind === "slack" && effectiveMode === "socket") {
 				const hasApp = Boolean(editAppToken.trim() || channel.appTokenConfigured);
 				const hasBot = Boolean(editBotToken.trim() || channel.botTokenConfigured);
-				return hasApp && hasBot;
+				return hasApp && hasBot && hasEditTwoWayAllowlist;
 			}
 			if (channel.kind === "discord" && effectiveMode === "gateway") {
-				return Boolean(editBotToken.trim() || channel.botTokenConfigured);
+				return Boolean(editBotToken.trim() || channel.botTokenConfigured) && hasEditTwoWayAllowlist;
 			}
 			if (channel.kind === "feishu" && effectiveMode === "ws") {
 				const hasSecret = Boolean(editAppSecret.trim() || channel.appSecretConfigured);
-				return Boolean(editAppId.trim()) && hasSecret;
+				return Boolean(editAppId.trim()) && hasSecret && hasEditTwoWayAllowlist;
 			}
 			return Boolean(editWebhookUrl.trim());
 		},
@@ -2147,6 +2189,8 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 			editAppId,
 			editAppSecret,
 			editAllowedChatIds,
+			editAllowedChannelIds,
+			editAllowedUserIds,
 			editWebhookUrl,
 		],
 	);
@@ -2242,7 +2286,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 		if (channelSaving || isRemoteDisconnected) return;
 		const sessionId = modalSessionRef.current;
 		setChannelSaving(true);
-		setError(null);
+		setChannelError(null);
 		try {
 			const nextChannels: MessagingChannelConfig[] = configuredChannels.map(item =>
 				item.id === channel.id ? { ...item, enabled: !item.enabled } : item,
@@ -2250,7 +2294,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 			await updateExecutiveSettings({ messagingChannels: nextChannels });
 			if (sessionId === modalSessionRef.current) void loadChannelStatuses().catch(() => undefined);
 		} catch (err) {
-			if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
+			if (sessionId === modalSessionRef.current) setChannelError(botErrorMessage(err));
 		} finally {
 			if (sessionId === modalSessionRef.current) setChannelSaving(false);
 		}
@@ -2260,7 +2304,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 		if (channelSaving || isRemoteDisconnected) return;
 		const sessionId = modalSessionRef.current;
 		setChannelSaving(true);
-		setError(null);
+		setChannelError(null);
 		try {
 			const nextChannels = configuredChannels.filter(item => item.id !== channelId);
 			await updateExecutiveSettings({ messagingChannels: nextChannels });
@@ -2273,7 +2317,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 			});
 			void loadChannelStatuses().catch(() => undefined);
 		} catch (err) {
-			if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
+			if (sessionId === modalSessionRef.current) setChannelError(botErrorMessage(err));
 		} finally {
 			if (sessionId === modalSessionRef.current) setChannelSaving(false);
 		}
@@ -2281,6 +2325,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 
 	const startEditingChannel = (channel: MessagingChannelConfig) => {
 		const supported = getTwoWayModeForKind(channel.kind);
+		setChannelError(null);
 		setAddChannelOpen(false);
 		setEditingChannelId(channel.id);
 		setEditChannelMode(supported && channel.mode === supported ? supported : "webhook");
@@ -2306,24 +2351,24 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 		if (!canSubmitEditedChannel(channel)) return;
 		const sessionId = modalSessionRef.current;
 		setChannelSaving(true);
-		setError(null);
+		setChannelError(null);
 		try {
 			const kindLabel = t(`bots.executive.channels.kind.${channel.kind}`);
 			const allowedChatIds = parseChatIds(editAllowedChatIds);
 			const allowedChannelIds = parseChatIds(editAllowedChannelIds);
 			const allowedUserIds = parseChatIds(editAllowedUserIds);
 			const parsedIntents = Number.parseInt(editDiscordIntents.trim(), 10);
-			const intentsValue =
+			const intentsValue: number | null =
 				editDiscordIntents.trim() !== "" && Number.isFinite(parsedIntents) && parsedIntents >= 0
 					? parsedIntents
-					: undefined;
+					: null;
 			const supportedTwoWay = getTwoWayModeForKind(channel.kind);
 			const effectiveMode: MessagingChannelMode =
 				supportedTwoWay && editChannelMode === supportedTwoWay ? supportedTwoWay : "webhook";
-			const routingPatch: Pick<MessagingChannelConfig, "botIds" | "eventTypes" | "minTier"> = {
-				botIds: editChannelBotIds.length > 0 ? [...editChannelBotIds] : undefined,
-				eventTypes: editChannelEventTypes.length > 0 ? [...editChannelEventTypes] : undefined,
-				minTier: editChannelMinTier || undefined,
+			const routingPatch: Pick<MessagingChannelConfigPatch, "botIds" | "eventTypes" | "minTier"> = {
+				botIds: [...editChannelBotIds],
+				eventTypes: [...editChannelEventTypes],
+				minTier: editChannelMinTier || null,
 			};
 			const nextChannels: MessagingChannelWriteConfig[] = configuredChannels.map(item => {
 				if (item.id !== channel.id) return item;
@@ -2349,8 +2394,8 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 						mode: "socket",
 						...(trimmedApp ? { appToken: trimmedApp, appTokenConfigured: true } : {}),
 						...(trimmedBot ? { botToken: trimmedBot, botTokenConfigured: true } : {}),
-						allowedChannelIds: allowedChannelIds.length > 0 ? allowedChannelIds : undefined,
-						allowedUserIds: allowedUserIds.length > 0 ? allowedUserIds : undefined,
+						allowedChannelIds,
+						allowedUserIds,
 						allowApprovals: true,
 						allowInboundCommands: true,
 						updatedAt: Date.now(),
@@ -2365,8 +2410,8 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 						mode: "gateway",
 						...(trimmedBot ? { botToken: trimmedBot, botTokenConfigured: true } : {}),
 						intents: intentsValue,
-						allowedChannelIds: allowedChannelIds.length > 0 ? allowedChannelIds : undefined,
-						allowedUserIds: allowedUserIds.length > 0 ? allowedUserIds : undefined,
+						allowedChannelIds,
+						allowedUserIds,
 						allowApprovals: true,
 						allowInboundCommands: true,
 						updatedAt: Date.now(),
@@ -2382,8 +2427,8 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 						domain: editFeishuDomain,
 						appId: editAppId.trim(),
 						...(trimmedSecret ? { appSecret: trimmedSecret, appSecretConfigured: true } : {}),
-						allowedChannelIds: allowedChannelIds.length > 0 ? allowedChannelIds : undefined,
-						allowedUserIds: allowedUserIds.length > 0 ? allowedUserIds : undefined,
+						allowedChannelIds,
+						allowedUserIds,
 						allowApprovals: true,
 						allowInboundCommands: true,
 						updatedAt: Date.now(),
@@ -2413,7 +2458,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 			setEditSigningSecret("");
 			void loadChannelStatuses().catch(() => undefined);
 		} catch (err) {
-			if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
+			if (sessionId === modalSessionRef.current) setChannelError(botErrorMessage(err));
 		} finally {
 			if (sessionId === modalSessionRef.current) setChannelSaving(false);
 		}
@@ -2423,7 +2468,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 		if (testingChannelId) return;
 		const sessionId = modalSessionRef.current;
 		setTestingChannelId(channel.id);
-		setError(null);
+		setChannelError(null);
 		try {
 			const payload: ChannelTestPayload = {
 				id: channel.id,
@@ -2477,7 +2522,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 		if (!canSubmitChannel) return;
 		const sessionId = modalSessionRef.current;
 		setChannelSaving(true);
-		setError(null);
+		setChannelError(null);
 		try {
 			const kindLabel = t(`bots.executive.channels.kind.${newChannelKind}`);
 			const channelId = `ch-${newChannelKind}-${Date.now().toString(36)}`;
@@ -2599,7 +2644,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 			setAddChannelOpen(false);
 			void loadChannelStatuses().catch(() => undefined);
 		} catch (err) {
-			if (sessionId === modalSessionRef.current) setError(botErrorMessage(err));
+			if (sessionId === modalSessionRef.current) setChannelError(botErrorMessage(err));
 		} finally {
 			if (sessionId === modalSessionRef.current) setChannelSaving(false);
 		}
@@ -3368,10 +3413,20 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 																			setSyncOpen(false);
 																			setSyncResult(null);
 																			if (item.needsRepair) {
+																				setRepairingHostId(item.id);
 																				setRemoteUrl(item.baseUrl);
+																				setRemoteName(item.name ?? "");
+																				setRemoteDescription(item.description ?? "");
 																				setAddTab("pair");
 																				setAddOpen(true);
-																				setError(t("bots.savedHostRepairHint"));
+																				if (typeof requestAnimationFrame === "function") {
+																					requestAnimationFrame(() => {
+																						pairFormRef.current?.scrollIntoView?.({
+																							behavior: "smooth",
+																							block: "nearest",
+																						});
+																					});
+																				}
 																				return;
 																			}
 																			const attemptGen = ++connectAttemptGenRef.current;
@@ -3651,7 +3706,44 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 										</Button>
 									</div>
 								) : (
-									<form className="flex flex-col gap-2" onSubmit={event => void handleRemotePair(event)}>
+									<form
+										ref={pairFormRef}
+										className="flex flex-col gap-2"
+										onSubmit={event => void handleRemotePair(event)}
+									>
+										{repairingHostId &&
+											(() => {
+												const targetRepairHost = savedRemoteHosts.find(h => h.id === repairingHostId);
+												const repairHostName =
+													targetRepairHost?.name?.trim() ||
+													(targetRepairHost
+														? resolveRemoteUrlDisplayName(targetRepairHost.baseUrl)
+														: remoteName.trim() || remoteUrl.trim());
+												return (
+													<div
+														data-host-repairing-banner={repairingHostId}
+														className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--omp-warning)/40 bg-(--omp-warning-dim) px-2.5 py-2 text-omp-xxs text-(--omp-warning)"
+													>
+														<span className="min-w-0 flex-1 leading-snug">
+															{t("bots.savedHostRepairingBanner", { name: repairHostName })}
+														</span>
+														<button
+															type="button"
+															data-host-repair-cancel=""
+															onClick={() => {
+																setRepairingHostId(null);
+																setRemoteUrl("");
+																setRemoteName("");
+																setRemoteDescription("");
+																setPairingCode("");
+															}}
+															className="shrink-0 font-medium underline hover:opacity-80"
+														>
+															{t("bots.savedHostRepairCancel")}
+														</button>
+													</div>
+												);
+											})()}
 										<div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
 											<Input
 												compact
@@ -3959,7 +4051,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 										data-spend-cap-daily=""
 										compact
 										type="number"
-										min={0}
+										min={0.01}
 										step={0.5}
 										disabled={spendCapsSaving || isRemoteDisconnected}
 										value={dailyCapDraft}
@@ -3980,7 +4072,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 										data-spend-cap-monthly=""
 										compact
 										type="number"
-										min={0}
+										min={0.01}
 										step={1}
 										disabled={spendCapsSaving || isRemoteDisconnected}
 										value={monthlyCapDraft}
@@ -4543,6 +4635,7 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 										variant="secondary"
 										disabled={isRemoteDisconnected}
 										onClick={() => {
+											setChannelError(null);
 											setEditingChannelId(null);
 											setAddChannelOpen(prev => !prev);
 										}}
@@ -4552,6 +4645,10 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 										{t("bots.executive.channels.add")}
 									</Button>
 								</div>
+
+								{channelError && (
+									<BotActionError message={channelError} onDismiss={() => setChannelError(null)} />
+								)}
 
 								{channelsLoading && configuredChannels.length === 0 ? (
 									<div className="flex items-center gap-1.5 py-1 text-(--omp-muted)">
@@ -4592,6 +4689,25 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 											const historyOpen = Boolean(expandedChannelHistoryIds[channel.id]);
 											const queuedBriefings = liveStatus?.queuedBriefings ?? 0;
 											const queuedApprovals = liveStatus?.queuedApprovals ?? 0;
+											const missingTwoWayAllowlist =
+												channel.enabled &&
+												channelTwoWay &&
+												(channel.kind === "telegram"
+													? parseChatIds(channel.chatId ?? "").length === 0
+													: (channel.allowedChannelIds?.length ?? 0) === 0 &&
+														(channel.allowedUserIds?.length ?? 0) === 0);
+											const onlyUserIdsAllowlist =
+												channel.enabled &&
+												channelTwoWay &&
+												channel.kind !== "telegram" &&
+												(channel.allowedChannelIds?.length ?? 0) === 0 &&
+												(channel.allowedUserIds?.length ?? 0) > 0;
+											const editParsedAllowedChannels = parseChatIds(editAllowedChannelIds);
+											const editParsedAllowedUsers = parseChatIds(editAllowedUserIds);
+											const editMissingAllowlist =
+												editParsedAllowedChannels.length === 0 && editParsedAllowedUsers.length === 0;
+											const editOnlyUsersAllowlist =
+												editParsedAllowedChannels.length === 0 && editParsedAllowedUsers.length > 0;
 											return (
 												<div
 													key={channel.id}
@@ -4644,6 +4760,16 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 																		? t("bots.executive.channels.running")
 																		: t("bots.executive.channels.stopped")}
 																</span>
+																{missingTwoWayAllowlist && (
+																	<span
+																		data-channel-allowlist-misconfigured={channel.id}
+																		title={t("bots.executive.channels.allowlistMisconfiguredHint")}
+																		className="inline-flex items-center gap-0.5 rounded-full bg-(--omp-warning-dim) px-1.5 py-0.5 text-omp-xxs font-medium text-(--omp-warning)"
+																	>
+																		<AlertTriangle size={10} />
+																		{t("bots.executive.channels.allowlistMisconfigured")}
+																	</span>
+																)}
 																{liveStatus?.inQuietHours && (
 																	<span
 																		data-channel-quiet-hours={channel.id}
@@ -4676,6 +4802,22 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 															{targetLabel && (
 																<div className="mt-0.5 truncate font-mono text-omp-xxs text-(--omp-muted)">
 																	{targetLabel}
+																</div>
+															)}
+															{missingTwoWayAllowlist && (
+																<div
+																	data-channel-allowlist-misconfigured-hint={channel.id}
+																	className="mt-0.5 text-omp-xxs leading-snug text-(--omp-warning)"
+																>
+																	{t("bots.executive.channels.allowlistMisconfiguredHint")}
+																</div>
+															)}
+															{onlyUserIdsAllowlist && (
+																<div
+																	data-channel-outbound-note={channel.id}
+																	className="mt-0.5 text-omp-xxs leading-snug text-(--omp-muted)"
+																>
+																	{t("bots.executive.channels.outboundChannelNote")}
 																</div>
 															)}
 															<div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-omp-xxs text-(--omp-dim)">
@@ -4977,6 +5119,22 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 																			/>
 																		</div>
 																	</div>
+																	{editMissingAllowlist && (
+																		<span
+																			data-channel-edit-allowlist-required={channel.id}
+																			className="text-(--omp-warning)"
+																		>
+																			{t("bots.executive.channels.allowlistRequired")}
+																		</span>
+																	)}
+																	{editOnlyUsersAllowlist && (
+																		<span
+																			data-channel-edit-outbound-note={channel.id}
+																			className="text-(--omp-muted)"
+																		>
+																			{t("bots.executive.channels.outboundChannelNote")}
+																		</span>
+																	)}
 																</>
 															) : channel.kind === "discord" && editEffectiveMode === "gateway" ? (
 																<>
@@ -5067,6 +5225,22 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 																			/>
 																		</div>
 																	</div>
+																	{editMissingAllowlist && (
+																		<span
+																			data-channel-edit-allowlist-required={channel.id}
+																			className="text-(--omp-warning)"
+																		>
+																			{t("bots.executive.channels.allowlistRequired")}
+																		</span>
+																	)}
+																	{editOnlyUsersAllowlist && (
+																		<span
+																			data-channel-edit-outbound-note={channel.id}
+																			className="text-(--omp-muted)"
+																		>
+																			{t("bots.executive.channels.outboundChannelNote")}
+																		</span>
+																	)}
 																</>
 															) : channel.kind === "feishu" && editEffectiveMode === "ws" ? (
 																<>
@@ -5173,6 +5347,22 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 																			/>
 																		</div>
 																	</div>
+																	{editMissingAllowlist && (
+																		<span
+																			data-channel-edit-allowlist-required={channel.id}
+																			className="text-(--omp-warning)"
+																		>
+																			{t("bots.executive.channels.allowlistRequired")}
+																		</span>
+																	)}
+																	{editOnlyUsersAllowlist && (
+																		<span
+																			data-channel-edit-outbound-note={channel.id}
+																			className="text-(--omp-muted)"
+																		>
+																			{t("bots.executive.channels.outboundChannelNote")}
+																		</span>
+																	)}
 																</>
 															) : (
 																<>
@@ -5646,6 +5836,16 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 														/>
 													</div>
 												</div>
+												{!hasNewTwoWayAllowlist && (
+													<span data-channel-allowlist-required="" className="text-(--omp-warning)">
+														{t("bots.executive.channels.allowlistRequired")}
+													</span>
+												)}
+												{parsedNewAllowedChannels.length === 0 && parsedNewAllowedUsers.length > 0 && (
+													<span data-channel-add-outbound-note="" className="text-(--omp-muted)">
+														{t("bots.executive.channels.outboundChannelNote")}
+													</span>
+												)}
 											</>
 										) : newChannelKind === "discord" && newChannelEffectiveMode === "gateway" ? (
 											<>
@@ -5708,6 +5908,16 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 														/>
 													</div>
 												</div>
+												{!hasNewTwoWayAllowlist && (
+													<span data-channel-allowlist-required="" className="text-(--omp-warning)">
+														{t("bots.executive.channels.allowlistRequired")}
+													</span>
+												)}
+												{parsedNewAllowedChannels.length === 0 && parsedNewAllowedUsers.length > 0 && (
+													<span data-channel-add-outbound-note="" className="text-(--omp-muted)">
+														{t("bots.executive.channels.outboundChannelNote")}
+													</span>
+												)}
 											</>
 										) : newChannelKind === "feishu" && newChannelEffectiveMode === "ws" ? (
 											<>
@@ -5786,6 +5996,16 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 														/>
 													</div>
 												</div>
+												{!hasNewTwoWayAllowlist && (
+													<span data-channel-allowlist-required="" className="text-(--omp-warning)">
+														{t("bots.executive.channels.allowlistRequired")}
+													</span>
+												)}
+												{parsedNewAllowedChannels.length === 0 && parsedNewAllowedUsers.length > 0 && (
+													<span data-channel-add-outbound-note="" className="text-(--omp-muted)">
+														{t("bots.executive.channels.outboundChannelNote")}
+													</span>
+												)}
 											</>
 										) : (
 											<>
@@ -5970,7 +6190,12 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 								>
 									<p className="leading-snug text-(--omp-muted)">{t("bots.mcp.subtitle")}</p>
 
-									{mcpError && <BotActionError message={mcpError} />}
+									{(mcpFormError || mcpError) && (
+										<BotActionError
+											message={mcpFormError ?? mcpError ?? ""}
+											onDismiss={mcpFormError ? () => setMcpFormError(null) : undefined}
+										/>
+									)}
 
 									{mcpLoading && !mcpStatus ? (
 										<div className="flex items-center gap-1.5 py-1 text-(--omp-muted)">
@@ -6952,10 +7177,15 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 									{vaultError && <BotActionError message={vaultError} />}
 									{providerFeedback && (
 										<div
-											data-vault-provider-feedback=""
-											className="rounded-md bg-(--omp-success-dim) px-2 py-1 text-(--omp-success)"
+											data-vault-provider-feedback={providerFeedback.tone}
+											className={cx(
+												"rounded-md px-2 py-1",
+												providerFeedback.tone === "warning"
+													? "bg-(--omp-warning-dim) text-(--omp-warning)"
+													: "bg-(--omp-success-dim) text-(--omp-success)",
+											)}
 										>
-											{providerFeedback}
+											{providerFeedback.message}
 										</div>
 									)}
 
@@ -7105,14 +7335,38 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 																			)}
 																		</div>
 																		<div className="flex flex-col gap-1">
-																			<label
-																				htmlFor={`${fieldId}-vp-tok-${provider.id}`}
-																				className="text-(--omp-muted)"
-																			>
-																				{provider.id === "1password"
-																					? t("bots.vault.providerServiceAccountToken")
-																					: t("bots.vault.providerSessionToken")}
-																			</label>
+																			<div className="flex items-center justify-between gap-2">
+																				<label
+																					htmlFor={`${fieldId}-vp-tok-${provider.id}`}
+																					className="text-(--omp-muted)"
+																				>
+																					{provider.id === "1password"
+																						? t("bots.vault.providerServiceAccountToken")
+																						: t("bots.vault.providerSessionToken")}
+																				</label>
+																				{provider.hasToken && (
+																					<button
+																						type="button"
+																						data-vault-provider-clear-token={provider.id}
+																						disabled={isBusy}
+																						onClick={() => {
+																							setProviderClearToken(prev => {
+																								const next = !prev;
+																								if (next) setProviderTokenDraft("");
+																								return next;
+																							});
+																						}}
+																						className={cx(
+																							"text-omp-xxs font-medium hover:underline disabled:opacity-50",
+																							providerClearToken
+																								? "text-(--omp-warning)"
+																								: "text-(--omp-error)",
+																						)}
+																					>
+																						{t("bots.vault.clearToken")}
+																					</button>
+																				)}
+																			</div>
 																			<Input
 																				id={`${fieldId}-vp-tok-${provider.id}`}
 																				data-vault-provider-token={provider.id}
@@ -7120,13 +7374,26 @@ function HostSettingsModalBody({ open, onClose, initialIntent }: HostSettingsMod
 																				type="password"
 																				disabled={isBusy}
 																				value={providerTokenDraft}
-																				onChange={e => setProviderTokenDraft(e.target.value)}
+																				onChange={e => {
+																					setProviderTokenDraft(e.target.value);
+																					if (e.target.value.trim()) {
+																						setProviderClearToken(false);
+																					}
+																				}}
 																				placeholder={
 																					provider.hasToken
 																						? t("bots.vault.providerTokenKeepHint")
 																						: "••••••••"
 																				}
 																			/>
+																			{providerClearToken && (
+																				<span
+																					data-vault-provider-clear-queued={provider.id}
+																					className="text-omp-xxs text-(--omp-warning)"
+																				>
+																					{t("bots.vault.clearTokenQueued")}
+																				</span>
+																			)}
 																		</div>
 																		<div className="flex items-center justify-end gap-1.5">
 																			<Button
