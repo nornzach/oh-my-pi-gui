@@ -1,7 +1,7 @@
 export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	"0": "0",
-	steer: "직접 스티어링 (Steer)",
-	aside: "사이드 응답 (Aside)",
+	steer: "직접 스티어링",
+	aside: "사이드 응답",
 	"0 KB": "0 KB",
 	"0 lines": "0줄",
 	"0 steps": "0단계",
@@ -1460,8 +1460,8 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	Folder: "폴더",
 	"Where the session works; click to move it": "세션 작업 폴더(클릭하여 이동)",
 	"The branch and what changed": "브랜치와 변경 사항",
-	"Pull request": "Pull request",
-	"The branch's pull request": "현재 브랜치의 Pull request",
+	"Pull request": "풀 리퀘스트",
+	"The branch's pull request": "현재 브랜치의 풀 리퀘스트",
 	Cost: "비용",
 	"What the session spent": "세션에서 사용한 비용",
 	"Plan usage": "플랜 사용량",
@@ -1527,7 +1527,7 @@ export const KO_SCHEMA_OPTION_TEXT: Readonly<Record<string, string>> = {
 	Inception: "Inception",
 	"Inception shut down the Mercury API after 2026-12-28.":
 		"Inception은 2026-12-28 이후 Mercury API 서비스를 종료했습니다.",
-	"Enabled when a native judge is available (default)": "네이티브 judge를 사용할 수 있을 때 활성화 (기본값)",
+	"Enabled when a native judge is available (default)": "네이티브 판별 모델을 사용할 수 있을 때 활성화 (기본값)",
 	"Always classify text-only stops in interactive TUI sessions": "대화형 TUI 세션에서 텍스트 전용 중지를 항상 분류",
 	"Images: any available vision model. Recordings: only the active model or one you configured.":
 		"이미지: 사용 가능한 모든 비전 모델. 녹음: 활성 모델 또는 사용자가 구성한 모델만 사용.",

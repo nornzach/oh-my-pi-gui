@@ -356,9 +356,9 @@ const CHIEF_WELCOME_MESSAGES: Record<ChiefWelcomeLang, { local: string; remote: 
 			"Hi, I'm **Chief**, your remote host coordinator. You can assign me tasks directly, ask me to create specialist sub-bots or group chats, or schedule recurring workflows — what would you like to work on first?",
 	},
 	ko: {
-		local: "안녕하세요, 개인 전담 비서실장 **Chief**입니다. 바로 작업을 맡기거나 전문 팀을 꾸려 달라고 요청하셔도 좋고, 점검 주기나 관심 영역을 편하게 말씀해 주셔도 됩니다 — 무엇부터 시작할까요?",
+		local: "안녕하세요, 개인 전담 수석 비서 **Chief**입니다. 바로 작업을 맡기거나 전문 팀을 꾸려 달라고 요청하셔도 좋고, 점검 주기나 관심 영역을 편하게 말씀해 주셔도 됩니다 — 무엇부터 시작할까요?",
 		remote:
-			"안녕하세요, 원격 호스트 총괄 코디네이터 **Chief**입니다. 바로 작업을 지시하거나 전문 서브 Bot·그룹 채팅 생성, 반복 워크플로 예약을 요청하실 수 있습니다 — 무엇부터 도와드릴까요?",
+			"안녕하세요, 원격 호스트 총괄 코디네이터 **Chief**입니다. 바로 작업을 지시하거나 전문 서브 봇·그룹 채팅 생성, 반복 워크플로 예약을 요청하실 수 있습니다 — 무엇부터 도와드릴까요?",
 	},
 	ru: {
 		local: "Привет! Я **Chief**, ваш личный руководитель штаба. Вы можете сразу поставить мне задачу, попросить собрать команду профильных ботов или просто сказать, как настроить ритм проверок и приоритеты — с чего начнём?",
@@ -372,19 +372,42 @@ const CHIEF_WELCOME_MESSAGES: Record<ChiefWelcomeLang, { local: string; remote: 
 	},
 };
 
-const ALL_DEFAULT_CHIEF_WELCOMES = new Set<string>(
-	Object.values(CHIEF_WELCOME_MESSAGES).flatMap(entry => [entry.local, entry.remote]),
-);
+/** Previously shipped welcome texts kept for backward-compatible database previews. */
+const LEGACY_CHIEF_WELCOME_MESSAGES: Partial<Record<ChiefWelcomeLang, { local: string; remote: string }>> = {
+	ko: {
+		local: "안녕하세요, 개인 전담 비서실장 **Chief**입니다. 바로 작업을 맡기거나 전문 팀을 꾸려 달라고 요청하셔도 좋고, 점검 주기나 관심 영역을 편하게 말씀해 주셔도 됩니다 — 무엇부터 시작할까요?",
+		remote:
+			"안녕하세요, 원격 호스트 총괄 코디네이터 **Chief**입니다. 바로 작업을 지시하거나 전문 서브 Bot·그룹 채팅 생성, 반복 워크플로 예약을 요청하실 수 있습니다 — 무엇부터 도와드릴까요?",
+	},
+};
+
+const ALL_DEFAULT_CHIEF_WELCOMES = new Set<string>([
+	...Object.values(CHIEF_WELCOME_MESSAGES).flatMap(entry => [entry.local, entry.remote]),
+	...Object.values(LEGACY_CHIEF_WELCOME_MESSAGES).flatMap(entry =>
+		[entry?.local, entry?.remote].filter((text): text is string => typeof text === "string"),
+	),
+]);
 
 const ALL_DEFAULT_CHIEF_WELCOME_PLAIN = [...ALL_DEFAULT_CHIEF_WELCOMES].map(text => text.replace(/\*\*/g, ""));
+
+function matchesDefaultChiefWelcomeText(content: string): boolean {
+	const trimmed = content.trim();
+	if (!trimmed) return false;
+	const plain = trimmed.replace(/\*\*/g, "");
+	const withoutEllipsis = plain.endsWith("…") ? plain.slice(0, -1).trimEnd() : plain;
+	return (
+		ALL_DEFAULT_CHIEF_WELCOMES.has(trimmed) ||
+		(withoutEllipsis.length >= 12 &&
+			ALL_DEFAULT_CHIEF_WELCOME_PLAIN.some(welcome => welcome.startsWith(withoutEllipsis)))
+	);
+}
 
 export function defaultChiefWelcomeMessage(lang?: string, scope: "local" | "remote" = "local"): string {
 	return CHIEF_WELCOME_MESSAGES[normalizeChiefWelcomeLang(lang)][scope];
 }
 
 export function isDefaultChiefWelcomeMessage(content: string): boolean {
-	const trimmed = content.trim();
-	return ALL_DEFAULT_CHIEF_WELCOMES.has(trimmed);
+	return matchesDefaultChiefWelcomeText(content);
 }
 
 /**
@@ -397,15 +420,8 @@ export function localizeDefaultChiefPreview(
 	scope: "local" | "remote" = "local",
 ): string | null {
 	if (!preview) return null;
-	const trimmed = preview.trim();
-	if (!trimmed) return null;
-	const plain = trimmed.replace(/\*\*/g, "");
-	const withoutEllipsis = plain.endsWith("…") ? plain.slice(0, -1).trimEnd() : plain;
-	const matchesBuiltIn =
-		ALL_DEFAULT_CHIEF_WELCOMES.has(trimmed) ||
-		(withoutEllipsis.length >= 12 &&
-			ALL_DEFAULT_CHIEF_WELCOME_PLAIN.some(welcome => welcome.startsWith(withoutEllipsis)));
-	if (!matchesBuiltIn) return preview;
+	if (!preview.trim()) return null;
+	if (!matchesDefaultChiefWelcomeText(preview)) return preview;
 	return defaultChiefWelcomeMessage(lang, scope).replace(/\*\*/g, "");
 }
 

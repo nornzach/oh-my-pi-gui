@@ -348,7 +348,7 @@ export const KO_SETTINGS: Record<string, { label: string; description?: string }
 			"OpenAI GPT-5.6+에서 함께 시작된 서브에이전트 중 첫 번째가 공유 시스템 프롬프트를 캐시에 기록하고, 나머지는 첫 출력을 기다린 뒤 캐시에서 읽습니다.",
 	},
 	"live.provider": {
-		label: "라이브 음성 공급자",
+		label: "라이브 음성 제공자",
 		description: "실시간 음성 통화를 실행할 서비스입니다. live.endpoint가 설정되면 해당 값이 우선합니다.",
 	},
 	"live.idleStopMinutes": {
